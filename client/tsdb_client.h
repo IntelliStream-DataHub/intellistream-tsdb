@@ -19,6 +19,7 @@
 #define TSDB_CLIENT_H
 
 #include "tsdb.h"
+#include "tsdb_filter.h"
 #include "tsdb_wire.h"
 
 #ifdef __cplusplus
@@ -343,6 +344,18 @@ int tsdbc_lossy_rule_add(tsdbc *c, uint32_t volume, uint32_t sel_kind, const cha
                          uint32_t flags, uint64_t *rule_id);
 int tsdbc_lossy_rule_drop(tsdbc *c, uint32_t volume, uint64_t rule_id);
 int tsdbc_lossy_rule_list(tsdbc *c, uint32_t volume, tsdb_lossy_rule *out, size_t cap, size_t *count);
+/* Client-side deadband / swinging-door filter helpers (protocol 17+).
+ * Note: declaring a filter on the server requires TSDB_RIGHT_RETENTION (plus create/write as needed). */
+/* Declares a DEADBAND or SWINGDOOR filter on an existing series from TSDB_LOSSY_TS_NOW. */
+int tsdbc_filter_declare(tsdbc *c, tsdb_sid series, const tsdb_filter_cfg *cfg, int64_t *eff_from_ts);
+/* Creates a float32/float64 series with a declared DEADBAND or SWINGDOOR filter from TSDB_LOSSY_TS_ALL. */
+int tsdbc_series_create_filtered(tsdbc *c, const char *name, tsdb_type type, const char *path, uint32_t flags,
+                                 const tsdb_filter_cfg *cfg, tsdb_sid *id);
+/* Filters float32/float64 samples through f (flushing pending swinging-door point when flush is true)
+ * and sends any kept rows via tsdbc_insert_series_values. On error, f is rolled back to its pre-call
+ * state so the caller can safely retry the call. */
+int tsdbc_insert_series_filtered(tsdbc *c, tsdb_sid series, tsdb_filter *f, const int64_t *ts,
+                                 const tsdb_values *values, size_t n, bool flush);
 int tsdbc_set_retention(tsdbc *c, tsdb_sid series, int64_t limit_ms);
 /* Sets a persistent default retention for existing and future series across existing volumes
  * (in a cluster, fans out to all existing volumes; partial on error and idempotent to retry;

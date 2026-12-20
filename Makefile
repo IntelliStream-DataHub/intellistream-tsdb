@@ -343,7 +343,7 @@ $(B)/test_crypto: tests/test_crypto.c tests/rfc7677.h $(B)/tsdb_crypto.o
 
 # The C client with its test hooks (tests/client_hooks.h), which libtsdbclient.a does not have; linked before
 # $(CLIB), so the archive's own tsdb_client.o is not pulled in.
-$(B)/tsdb_client_hooks.o: client/tsdb_client.c client/tsdb_client.h client/tsdb_crypto.h client/tsdb_rdma.h include/tsdb_protocol.h \
+$(B)/tsdb_client_hooks.o: client/tsdb_client.c client/tsdb_client.h client/tsdb_filter.h client/tsdb_crypto.h client/tsdb_rdma.h include/tsdb_protocol.h \
                           include/tsdb.h include/tsdb_wire.h | $(B)
 	$(CC) $(CFLAGS) -DTSDBC_TEST_HOOKS -c -o $@ $<
 
@@ -523,7 +523,7 @@ BT_TARGETS := test-groups-1 test-groups-2 test-groups-3 test-groups-4 test-group
 UNITS_GROUPS := test-units-c test-units-d test-units-e test-units-f test-units-g test-units-h1 test-units-h2 test-units-h3 test-units-h4 test-units-h5 test-units-i
 UNITS_B_GROUPS := test-units-b2 test-units-b3 test-units-b4 test-units-b5 test-units-b6 test-units-b7 test-units-b8 test-units-b9
 # the binaries of `make test`, once: the groups below build the same set, so that a binary added here is built for every group
-TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_dlopen $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_fno $(B)/test_retclock $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_sectoreio $(B)/test_harness_hooks $(B)/log-writes-replay $(B)/test_log_writes_replay $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cbackup $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_busguard $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_quant $(B)/test_lossy $(B)/test_requantize $(B)/lossy-bench $(B)/test_delete $(B)/test_v012 $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/test_hooks $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/sim_place $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat
+TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_dlopen $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_fno $(B)/test_retclock $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_sectoreio $(B)/test_harness_hooks $(B)/log-writes-replay $(B)/test_log_writes_replay $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cbackup $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_busguard $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_quant $(B)/test_lossy $(B)/test_requantize $(B)/lossy-bench $(B)/test_delete $(B)/test_v012 $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_filter $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/test_hooks $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/sim_place $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat
 $(UNITS_GROUPS) test-groups $(BT_TARGETS): $(TEST_BINS)
 test: $(TEST_BINS)
 	./$(B)/test_tsdb $(SCRATCH)
@@ -894,7 +894,7 @@ test-meta-mutants-1 test-meta-mutants-2: test-meta-mutants-%: $(B)/test_meta_mut
 	tests/meta_mutants.sh --part $*/2 $(B)/test_meta_mut
 
 RDMAFAKE_ON := $(and $(filter 1,$(TSDB_TEST_HOOKS)),$(filter Linux,$(UNAME_S)))
-test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_server $(B)/test_server_multi $(B)/test_auth $(B)/test_auth_ops $(B)/test_stats_net $(B)/test_hooks $(B)/test_stability $(B)/busguard-client $(B)/tsdbd $(B)/tsdb $(CRASHFS_SO) $(if $(RDMAFAKE_ON),$(B)/tsdbd-rdmafake)
+test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_filter $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_server $(B)/test_server_multi $(B)/test_auth $(B)/test_auth_ops $(B)/test_stats_net $(B)/test_hooks $(B)/test_stability $(B)/busguard-client $(B)/tsdbd $(B)/tsdb $(CRASHFS_SO) $(if $(RDMAFAKE_ON),$(B)/tsdbd-rdmafake)
 	TSDBD=$(TSDBD) ./$(B)/test_ports
 	./$(B)/test_client
 	./$(B)/test_client_rdma_fallback
@@ -909,6 +909,7 @@ test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_spool $(
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_stats_net && \
 	    TSDBD_IO=$$io ./$(B)/test_hooks $(SCRATCH) && \
 	    $(if $(RDMAFAKE_ON),TSDBD_RDMAFAKE=$(B)/tsdbd-rdmafake TSDBD_IO=$$io tests/test_rdma_server.sh $(SCRATCH) &&) \
+	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_filter $(SCRATCH) && \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_spool $(SCRATCH) && \
 	    $(if $(findstring -fsanitize=thread,$(CFLAGS)),echo "test_busguard_server: skipped under ThreadSanitizer (no SIGBUS guard)" &&,B=$(B) TSDBD_IO=$$io tests/test_busguard_server.sh $(SCRATCH) &&) \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_stability || exit 1; done
@@ -1907,7 +1908,10 @@ fuzz-frames:
 	    ./build-fuzz-frames/fuzz_frames fuzz --seconds $(FUZZ_SECONDS) --out build-fuzz-frames/frames-new \
 	    tests/fuzz/frames $$(test -d build-fuzz-frames/frames-new && echo build-fuzz-frames/frames-new)
 
-$(B)/tsdb_client.o: client/tsdb_client.c client/tsdb_client.h client/tsdb_crypto.h client/tsdb_rdma.h \
+$(B)/tsdb_filter.o: client/tsdb_filter.c client/tsdb_filter.h include/tsdb.h | $(B)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(B)/tsdb_client.o: client/tsdb_client.c client/tsdb_client.h client/tsdb_filter.h client/tsdb_crypto.h client/tsdb_rdma.h \
                     include/tsdb_protocol.h include/tsdb.h include/tsdb_wire.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -1917,10 +1921,10 @@ $(B)/tsdb_rdma.o: client/tsdb_rdma.c client/tsdb_rdma.h client/tsdb_crypto.h inc
 $(B)/tsdb_pack.o: client/tsdb_pack.c client/tsdb_pack.h include/tsdb_protocol.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(B)/tsdb_spool.o: client/tsdb_spool.c client/tsdb_spool.h client/tsdb_client.h include/tsdb.h include/tsdb_wire.h | $(B)
+$(B)/tsdb_spool.o: client/tsdb_spool.c client/tsdb_spool.h client/tsdb_client.h client/tsdb_filter.h include/tsdb.h include/tsdb_wire.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-CLIB_OBJ := $(B)/tsdb_client.o $(B)/tsdb_rdma.o $(B)/tsdb_pack.o $(B)/tsdb_calendar.o $(B)/tsdb_crypto.o $(B)/tsdb_spool.o
+CLIB_OBJ := $(B)/tsdb_filter.o $(B)/tsdb_client.o $(B)/tsdb_rdma.o $(B)/tsdb_pack.o $(B)/tsdb_calendar.o $(B)/tsdb_crypto.o $(B)/tsdb_spool.o
 CLIB_LIBS := $(ZSTD_LIB) -lpthread -lm $(if $(filter 1,$(NO_RDMA)),,-Wl,--push-state,--as-needed -ldl -Wl,--pop-state) $(LINK_EXTRA)
 
 $(CLIB): $(CLIB_OBJ)
@@ -1930,7 +1934,7 @@ $(CLIB): $(CLIB_OBJ)
 # Built strictly from the Apache-2.0 client objects (same as libtsdbclient.a), with no liburing or libibverbs linkage.
 ifeq ($(UNAME_S),Darwin)
 $(B)/libtsdbclient.$(SOEXT): $(CLIB_OBJ) tools/libtsdbclient.map
-	nm -gUj $(CLIB_OBJ) | grep -E '^_tsdbc_' | grep -vE '^_(tsdbc_rdma_|tsdbc_test_)' | sort -u > $(B)/libtsdbclient.exports
+	nm -gUj $(CLIB_OBJ) | grep -E '^_(tsdbc_|tsdb_filter_)' | grep -vE '^_(tsdbc_rdma_|tsdbc_test_)' | sort -u > $(B)/libtsdbclient.exports
 	$(CC) $(CFLAGS) -dynamiclib -Wl,-exported_symbols_list,$(B)/libtsdbclient.exports \
 	    -install_name @rpath/libtsdbclient.dylib -o $@ $(CLIB_OBJ) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
 else
@@ -2020,8 +2024,11 @@ $(B)/test_ports: tests/test_ports.c tests/harness.h $(CLIB)
 $(B)/test_client: tests/test_client.c $(CLIB)
 	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
 
+$(B)/test_filter: tests/test_filter.c tests/harness.h tests/watchdog.h client/tsdb_filter.h client/tsdb_client.h $(CLIB)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+
 # the spool with its test hooks (tsdbc_test_spool_mutant), linked ahead of $(CLIB) so the archive's tsdb_spool.o is not
-$(B)/tsdb_spool_hooks.o: client/tsdb_spool.c client/tsdb_spool.h client/tsdb_client.h include/tsdb.h include/tsdb_wire.h | $(B)
+$(B)/tsdb_spool_hooks.o: client/tsdb_spool.c client/tsdb_spool.h client/tsdb_client.h client/tsdb_filter.h include/tsdb.h include/tsdb_wire.h | $(B)
 	$(CC) $(CFLAGS) -DTSDBC_TEST_HOOKS -c -o $@ $<
 
 $(B)/test_spool: tests/test_spool.c tests/harness.h tests/client_hooks.h client/tsdb_spool.h $(B)/tsdb_spool_hooks.o $(CLIB)

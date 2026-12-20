@@ -4001,6 +4001,344 @@ static void test_crash_sweeps(const char *root)
         printf("PASS: test_crash_sweeps\n");
 }
 
+typedef struct sp_count_ctx {
+    size_t count;
+} sp_count_ctx;
+
+static int sp_count_cb(void *ctx, const int64_t *ts, const tsdb_values *v, size_t n)
+{
+    (void)ts;
+    (void)v;
+    sp_count_ctx *cc = ctx;
+    cc->count += n;
+    return 0;
+}
+
+typedef struct flt_conc_arg {
+    tsdbc_spool *sp;
+    int is_flush;
+    const int64_t *ts;
+    const float *vals;
+    size_t n;
+    int rc;
+    pthread_mutex_t *mu;
+    pthread_cond_t *cv;
+    int *started;
+} flt_conc_arg;
+
+static void *flt_conc_fn(void *arg)
+{
+    flt_conc_arg *a = arg;
+    pthread_mutex_lock(a->mu);
+    (*a->started)++;
+    pthread_cond_signal(a->cv);
+    pthread_mutex_unlock(a->mu);
+    if (a->is_flush)
+        a->rc = tsdbc_spool_flush(a->sp, -1);
+    else
+        a->rc = tsdbc_spool_write(a->sp, "sp.conc", a->ts, a->vals, a->n);
+    return NULL;
+}
+
+static void test_spool_filters(const char *root)
+{
+    char dbdir[PATH_MAX], sdir[PATH_MAX], addr[64];
+    join_path(dbdir, sizeof dbdir, root, "t_flt_db");
+    join_path(sdir, sizeof sdir, root, "t_flt_sp");
+
+    srv s;
+    srv_start(&s, dbdir);
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+
+    /* Pre-create an existing lossless series to verify declaration from the batch's earliest timestamp,
+     * and a series that was lossy then reset to NONE to verify the TSDB_LOSSY_TS_NOW fallback retry. */
+    tsdbc *pre = NULL;
+    tsdb_sid pre_sid = TSDB_SID_NONE;
+    tsdb_sid reset_sid = TSDB_SID_NONE;
+    OK(connect_local(s.port, &pre));
+    OK(tsdbc_series_create(pre, "sp.preexisting", TSDB_FLOAT64, NULL, &pre_sid));
+    {
+        tsdb_lossy init_l = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.25, .from_ts = 50000, .max_gap_ms = 0};
+        tsdb_lossy none_l = {.mode = TSDB_LOSSY_NONE, .from_ts = 200000};
+        int64_t eff = 0;
+        OK(tsdbc_series_create_lossy(pre, "sp.reset_none", TSDB_FLOAT64, NULL, 0, &init_l, &reset_sid));
+        OK(tsdbc_series_set_lossy(pre, reset_sid, &none_l, &eff));
+    }
+    tsdbc_close(pre);
+
+    tsdbc_spool_options o;
+    tsdbc_spool_options_init(&o);
+    o.spool_dir = sdir;
+    o.initial_backoff_ms = 20;
+    o.max_backoff_ms = 100;
+    tsdbc_spool *sp = NULL;
+    OK(tsdbc_spool_open(addr, &o, &sp));
+
+    /* 1. Deadband f64 */
+    tsdb_filter_cfg db_cfg = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .max_gap_ms = 0};
+    OK(tsdbc_spool_set_filter(sp, "sp.db", &db_cfg));
+    int64_t db_ts[10];
+    double db_vals[10] = {20.0, 20.1, 20.3, 20.5, 20.8, 20.9, 21.0, 20.1, 20.2, 20.3};
+    for (int i = 0; i < 10; i++)
+        db_ts[i] = 100000 + (int64_t)i * 1000;
+    tsdb_values db_v = {.type = TSDB_FLOAT64, .values = db_vals, .valid = NULL};
+    OK(tsdbc_spool_write_values(sp, "sp.db", NULL, db_ts, &db_v, 10));
+
+    /* 2. Swinging-door f32 with pending point flushed by tsdbc_spool_flush */
+    tsdb_filter_cfg sd_cfg = {.mode = TSDB_LOSSY_SWINGDOOR, .band = 0.25, .max_gap_ms = 0};
+    OK(tsdbc_spool_set_filter(sp, "sp.sd", &sd_cfg));
+    int64_t sd_ts[20];
+    float sd_vals[20];
+    for (int i = 0; i < 20; i++) {
+        sd_ts[i] = 200000 + (int64_t)i * 1000;
+        sd_vals[i] = (i < 10) ? (float)(10.0 + 2.0 * (double)i) : (float)(28.0 - 1.5 * (double)(i - 9));
+    }
+    OK(tsdbc_spool_write(sp, "sp.sd", sd_ts, sd_vals, 20));
+
+    /* 3. Pre-existing lossless series gets declared via tsdbc_series_set_lossy */
+    OK(tsdbc_spool_set_filter(sp, "sp.preexisting", &db_cfg));
+    OK(tsdbc_spool_write_values(sp, "sp.preexisting", NULL, db_ts, &db_v, 10));
+
+    /* 3b. Series reset to NONE with history entry at 200000 (> db_ts[0]) retries with TSDB_LOSSY_TS_NOW */
+    OK(tsdbc_spool_set_filter(sp, "sp.reset_none", &db_cfg));
+    OK(tsdbc_spool_write_values(sp, "sp.reset_none", NULL, db_ts, &db_v, 10));
+
+    OK(tsdbc_spool_flush(sp, 10000));
+
+    /* 4. Clearing filter (cfg == NULL) disables filtering for later writes */
+    OK(tsdbc_spool_set_filter(sp, "sp.db", NULL));
+    int64_t extra_ts[2] = {120000, 121000};
+    double extra_vals[2] = {20.1, 20.1};
+    tsdb_values extra_v = {.type = TSDB_FLOAT64, .values = extra_vals, .valid = NULL};
+    OK(tsdbc_spool_write_values(sp, "sp.db", NULL, extra_ts, &extra_v, 2));
+    OK(tsdbc_spool_flush(sp, 10000));
+
+    /* 5. Nulls pass through spool filter and reset deadband anchor */
+    OK(tsdbc_spool_set_filter(sp, "sp.nulls", &db_cfg));
+    int64_t nts[5] = {300000, 301000, 302000, 303000, 304000};
+    double nvals[5] = {10.0, 10.1, 0.0, 10.1, 10.2};
+    uint8_t nvalid[1] = {0x1b}; /* bit 2 (ts=302000) is null */
+    tsdb_values nv = {.type = TSDB_FLOAT64, .values = nvals, .valid = nvalid};
+    OK(tsdbc_spool_write_values(sp, "sp.nulls", NULL, nts, &nv, 5));
+    OK(tsdbc_spool_flush(sp, 10000));
+    OK(tsdbc_spool_close(sp));
+
+    /* 6. Offline close flush + deterministic reopen (SIGSTOP server until filter is registered) */
+    {
+        char sdir2[PATH_MAX];
+        join_path(sdir2, sizeof sdir2, root, "t_flt_offline_sp");
+        tsdbc_spool_options o2;
+        tsdbc_spool_options_init(&o2);
+        o2.spool_dir = sdir2;
+        o2.initial_backoff_ms = 20;
+        o2.max_backoff_ms = 100;
+        tsdbc_spool *sp2 = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &o2, &sp2));
+        OK(tsdbc_spool_set_filter(sp2, "sp.close_flush", &sd_cfg));
+        OK(tsdbc_spool_write(sp2, "sp.close_flush", sd_ts, sd_vals, 20));
+        OK(tsdbc_spool_close(sp2));
+
+        safe_kill(s.pid, SIGSTOP);
+        OK(tsdbc_spool_open(addr, &o2, &sp2));
+        OK(tsdbc_spool_set_filter(sp2, "sp.close_flush", &sd_cfg));
+        safe_kill(s.pid, SIGCONT);
+        OK(tsdbc_spool_flush(sp2, 10000));
+        OK(tsdbc_spool_close(sp2));
+    }
+
+    /* 7. TSDBC_SPOOL_BLOCK + full spool + unreachable server + pending point must NOT hang flush/close
+     *    and MUST roll back on timed-out flush and persist the pending endpoint on close(). */
+    {
+        char sdir3[PATH_MAX];
+        join_path(sdir3, sizeof sdir3, root, "t_flt_blk_sp");
+        tsdbc_spool_options ob;
+        tsdbc_spool_options_init(&ob);
+        ob.spool_dir = sdir3;
+        ob.no_mem = 1;
+        ob.compression_set = 1;
+        ob.compression = 0;
+        ob.max_bytes = 256;
+        ob.full_policy = TSDBC_SPOOL_BLOCK;
+        ob.initial_backoff_ms = 5000;
+        ob.max_backoff_ms = 5000;
+        tsdbc_spool *spb = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &ob, &spb));
+        OK(tsdbc_spool_set_filter(spb, "sp.blk_sd", &sd_cfg));
+        /* Write a ramp (keeps start + elbow emitted, end pending in memory). */
+        OK(tsdbc_spool_write(spb, "sp.blk_sd", sd_ts, sd_vals, 20));
+        /* Fill remaining space with tiny 1-row bool frames (38 B each) so < 38 B remains,
+         * guaranteeing the 49 B pending float32 point cannot fit without hitting max_bytes. */
+        for (int k = 0; k < 20; k++) {
+            tsdbc_spool_stats sst;
+            OK(tsdbc_spool_stats_get(spb, &sst));
+            if (sst.queued_bytes + 38 > ob.max_bytes)
+                break;
+            int64_t kt = 500000 + k * 1000;
+            uint8_t bv = 1;
+            tsdb_values bvv = {.type = TSDB_BOOL, .values = &bv, .valid = NULL};
+            OK(tsdbc_spool_write_values(spb, "b", NULL, &kt, &bvv, 1));
+        }
+        /* Flush with short timeout must return TSDB_ERR_IO promptly and roll back pending state. */
+        int frc = tsdbc_spool_flush(spb, 150);
+        CHECK(frc == TSDB_ERR_IO);
+        /* Close must return promptly (not deadlock under BLOCK) and force-write the pending point. */
+        OK(tsdbc_spool_close(spb));
+
+        /* Reopen against live server with higher max_bytes and confirm all 3 points arrive. */
+        ob.max_bytes = 64 * 1024;
+        ob.initial_backoff_ms = 20;
+        ob.max_backoff_ms = 100;
+        safe_kill(s.pid, SIGSTOP);
+        OK(tsdbc_spool_open(addr, &ob, &spb));
+        OK(tsdbc_spool_set_filter(spb, "sp.blk_sd", &sd_cfg));
+        safe_kill(s.pid, SIGCONT);
+        OK(tsdbc_spool_flush(spb, 10000));
+        OK(tsdbc_spool_close(spb));
+    }
+
+    /* 8. Concurrent writers + flush blocked on filter_cv/space_cv during close() (UAF regression). */
+    {
+        char sdir4[PATH_MAX];
+        join_path(sdir4, sizeof sdir4, root, "t_flt_conc_sp");
+        tsdbc_spool_options oc;
+        tsdbc_spool_options_init(&oc);
+        oc.spool_dir = sdir4;
+        oc.no_mem = 1;
+        oc.compression_set = 1;
+        oc.compression = 0;
+        oc.max_bytes = 256;
+        oc.full_policy = TSDBC_SPOOL_BLOCK;
+        oc.initial_backoff_ms = 5000;
+        oc.max_backoff_ms = 5000;
+        tsdbc_spool *spc = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &oc, &spc));
+        OK(tsdbc_spool_set_filter(spc, "sp.conc", &sd_cfg));
+        /* Fill spool so subsequent filtered writers and flush all block. */
+        for (int k = 0; k < 20; k++) {
+            tsdbc_spool_stats sst;
+            OK(tsdbc_spool_stats_get(spc, &sst));
+            if (sst.queued_bytes + 38 > oc.max_bytes)
+                break;
+            int64_t kt = 600000 + k * 1000;
+            uint8_t bv = 1;
+            tsdb_values bvv = {.type = TSDB_BOOL, .values = &bv, .valid = NULL};
+            OK(tsdbc_spool_write_values(spc, "b", NULL, &kt, &bvv, 1));
+        }
+
+        pthread_mutex_t cmu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_cond_t ccv = PTHREAD_COND_INITIALIZER;
+        int started = 0;
+        flt_conc_arg args[3] = {
+            {.sp = spc, .is_flush = 0, .ts = sd_ts, .vals = sd_vals, .n = 20, .rc = 0, .mu = &cmu, .cv = &ccv, .started = &started},
+            {.sp = spc, .is_flush = 0, .ts = sd_ts, .vals = sd_vals, .n = 20, .rc = 0, .mu = &cmu, .cv = &ccv, .started = &started},
+            {.sp = spc, .is_flush = 1, .ts = NULL, .vals = NULL, .n = 0, .rc = 0, .mu = &cmu, .cv = &ccv, .started = &started},
+        };
+        pthread_t th[3];
+        for (int i = 0; i < 3; i++)
+            CHECK(pthread_create(&th[i], NULL, flt_conc_fn, &args[i]) == 0);
+        pthread_mutex_lock(&cmu);
+        while (started < 3)
+            pthread_cond_wait(&ccv, &cmu);
+        pthread_mutex_unlock(&cmu);
+        sched_yield();
+        OK(tsdbc_spool_close(spc));
+        for (int i = 0; i < 3; i++) {
+            pthread_join(th[i], NULL);
+            CHECK(args[i].rc == TSDB_ERR_STOPPED);
+        }
+        pthread_cond_destroy(&ccv);
+        pthread_mutex_destroy(&cmu);
+    }
+
+    tsdbc *c = NULL;
+    OK(connect_local(s.port, &c));
+
+    /* Check sp.db */
+    {
+        tsdb_sid sid = TSDB_SID_NONE;
+        OK(tsdbc_series(c, "sp.db", 0, &sid));
+        tsdb_lossy l;
+        OK(tsdbc_series_lossy(c, sid, &l));
+        CHECK(l.mode == TSDB_LOSSY_DEADBAND && l.band == 0.5 && l.max_gap_ms == 0 && l.from_ts == TSDB_LOSSY_TS_ALL);
+        sp_count_ctx cc = {0};
+        OK(tsdbc_query_values(c, sid, 0, 200000, NULL, sp_count_cb, &cc));
+        CHECK(cc.count == 5); /* 3 filtered + 2 unfiltered after clear */
+        tsdb_query_stats qst;
+        OK(tsdbc_last_query_stats(c, &qst));
+        CHECK((qst.lossy_flags & TSDB_LOSSY_F_DEADBAND) != 0);
+    }
+    /* Check sp.sd */
+    {
+        tsdb_sid sid = TSDB_SID_NONE;
+        OK(tsdbc_series(c, "sp.sd", 0, &sid));
+        tsdb_lossy l;
+        OK(tsdbc_series_lossy(c, sid, &l));
+        CHECK(l.mode == TSDB_LOSSY_SWINGDOOR && l.band == 0.25 && l.max_gap_ms == 0 &&
+              l.from_ts == TSDB_LOSSY_TS_ALL);
+        sp_count_ctx cc = {0};
+        OK(tsdbc_query_values(c, sid, 0, 300000, NULL, sp_count_cb, &cc));
+        CHECK(cc.count == 3);
+        tsdb_query_stats qst;
+        OK(tsdbc_last_query_stats(c, &qst));
+        CHECK((qst.lossy_flags & TSDB_LOSSY_F_SWINGDOOR) != 0);
+    }
+    /* Check sp.preexisting (MUST report TSDB_LOSSY_F_DEADBAND for backlog rows!) */
+    {
+        tsdb_lossy l;
+        OK(tsdbc_series_lossy(c, pre_sid, &l));
+        CHECK(l.mode == TSDB_LOSSY_DEADBAND && l.band == 0.5 && l.max_gap_ms == 0);
+        sp_count_ctx cc = {0};
+        OK(tsdbc_query_values(c, pre_sid, 0, 200000, NULL, sp_count_cb, &cc));
+        CHECK(cc.count == 3);
+        tsdb_query_stats qst;
+        OK(tsdbc_last_query_stats(c, &qst));
+        CHECK((qst.lossy_flags & TSDB_LOSSY_F_DEADBAND) != 0);
+    }
+    /* Check sp.reset_none (retried with TSDB_LOSSY_TS_NOW after history reset to NONE) */
+    {
+        tsdb_lossy l;
+        OK(tsdbc_series_lossy(c, reset_sid, &l));
+        CHECK(l.mode == TSDB_LOSSY_DEADBAND && l.band == 0.5 && l.max_gap_ms == 0);
+        sp_count_ctx cc = {0};
+        OK(tsdbc_query_values(c, reset_sid, 0, 200000, NULL, sp_count_cb, &cc));
+        CHECK(cc.count == 3);
+    }
+    /* Check sp.nulls (10.0, null, 10.1 = 3 points) */
+    {
+        tsdb_sid sid = TSDB_SID_NONE;
+        OK(tsdbc_series(c, "sp.nulls", 0, &sid));
+        sp_count_ctx cc = {0};
+        OK(tsdbc_query_values(c, sid, 0, 400000, NULL, sp_count_cb, &cc));
+        CHECK(cc.count == 3);
+    }
+    /* Check sp.close_flush */
+    {
+        tsdb_sid sid = TSDB_SID_NONE;
+        OK(tsdbc_series(c, "sp.close_flush", 0, &sid));
+        tsdb_lossy l;
+        OK(tsdbc_series_lossy(c, sid, &l));
+        CHECK(l.mode == TSDB_LOSSY_SWINGDOOR && l.band == 0.25);
+        sp_count_ctx cc = {0};
+        OK(tsdbc_query_values(c, sid, 0, 300000, NULL, sp_count_cb, &cc));
+        CHECK(cc.count == 3);
+    }
+    /* Check sp.blk_sd (verified rollback on timed-out flush + force-write on close!) */
+    {
+        tsdb_sid sid = TSDB_SID_NONE;
+        OK(tsdbc_series(c, "sp.blk_sd", 0, &sid));
+        tsdb_lossy l;
+        OK(tsdbc_series_lossy(c, sid, &l));
+        CHECK(l.mode == TSDB_LOSSY_SWINGDOOR && l.band == 0.25);
+        sp_count_ctx cc = {0};
+        OK(tsdbc_query_values(c, sid, 0, 300000, NULL, sp_count_cb, &cc));
+        CHECK(cc.count == 3);
+    }
+
+    tsdbc_close(c);
+    srv_stop(&s);
+    printf("PASS: test_spool_filters\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 10 && !strcmp(argv[1], "--crash-child")) {
@@ -4075,6 +4413,7 @@ int main(int argc, char **argv)
     test_flush_cursor_durable(root, false);
     test_flush_cursor_durable(root, true);
     test_open_under_unreadable_parent(root);
+    test_spool_filters(root);
 
     rm_rf(root);
     if (failures) {

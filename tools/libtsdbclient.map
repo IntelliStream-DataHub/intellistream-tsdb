@@ -1,11 +1,12 @@
 /* Exported symbols of libtsdbclient.so: the public Apache-2.0 client API of
- * client/tsdb_client.h and client/tsdb_spool.h.
+ * client/tsdb_client.h, client/tsdb_filter.h and client/tsdb_spool.h.
  * Internal helpers (tsdbc_rdma_*, tsdbc_test_*, tsdb_pack_*, tsdb_calendar_*,
  * tsdb_sha256_*, etc.) stay local so libtsdbclient.so never collides with
  * libtsdb.so if both are loaded in the same process. */
 {
     global:
         tsdbc_*;
+        tsdb_filter_*;
     local:
         tsdbc_rdma_close;
         tsdbc_rdma_connect;

@@ -3305,6 +3305,96 @@ int tsdbc_lossy_rule_list(tsdbc *c, uint32_t volume, tsdb_lossy_rule *out, size_
     return 0;
 }
 
+int tsdbc_filter_declare(tsdbc *c, tsdb_sid series, const tsdb_filter_cfg *cfg, int64_t *eff_from_ts)
+{
+    if (!c)
+        return TSDB_ERR_INVALID;
+    tsdb_lossy lossy;
+    int rc = tsdb_filter_cfg_to_lossy(cfg, TSDB_LOSSY_TS_NOW, &lossy);
+    if (rc != 0)
+        return rc;
+    return tsdbc_series_set_lossy(c, series, &lossy, eff_from_ts);
+}
+
+int tsdbc_series_create_filtered(tsdbc *c, const char *name, tsdb_type type, const char *path, uint32_t flags,
+                                 const tsdb_filter_cfg *cfg, tsdb_sid *id)
+{
+    if (!c)
+        return TSDB_ERR_INVALID;
+    tsdb_lossy lossy;
+    int rc = tsdb_filter_cfg_to_lossy(cfg, TSDB_LOSSY_TS_ALL, &lossy);
+    if (rc != 0)
+        return rc;
+    return tsdbc_series_create_lossy(c, name, type, path, flags, &lossy, id);
+}
+
+int tsdbc_insert_series_filtered(tsdbc *c, tsdb_sid series, tsdb_filter *f, const int64_t *ts,
+                                 const tsdb_values *values, size_t n, bool flush)
+{
+    if (!c || !f)
+        return TSDB_ERR_INVALID;
+    if (n == 0 && !flush)
+        return 0;
+    if (!values || (values->type != TSDB_FLOAT32 && values->type != TSDB_FLOAT64))
+        return TSDB_ERR_INVALID;
+    if (n > 0 && (!ts || !values->values))
+        return TSDB_ERR_INVALID;
+    if (n == SIZE_MAX)
+        return TSDB_ERR_INVALID;
+    if (n == 0 && flush && !f->has_pend)
+        return 0;
+
+    size_t cap = n + 1;
+    bool need_valid = (n > 0 && values->valid != NULL);
+    size_t vbytes = need_valid ? ((cap + 7u) / 8u) : 0u;
+    int64_t *out_ts = malloc(cap * sizeof *out_ts);
+    uint8_t *out_valid = need_valid ? calloc(vbytes, 1) : NULL;
+    if (!out_ts || (need_valid && !out_valid)) {
+        free(out_ts);
+        free(out_valid);
+        return TSDB_ERR_NOMEM;
+    }
+
+    int rc = 0;
+    size_t nout = 0;
+    tsdb_filter saved = *f;
+    if (values->type == TSDB_FLOAT64) {
+        double *out_vals = malloc(cap * sizeof *out_vals);
+        if (!out_vals) {
+            free(out_ts);
+            free(out_valid);
+            return TSDB_ERR_NOMEM;
+        }
+        rc = tsdb_filter_batch_f64(f, ts, (const double *)values->values, values->valid, n, flush, out_ts, out_vals,
+                                   out_valid, cap, &nout);
+        if (rc == 0 && nout > 0) {
+            tsdb_values ov = {.type = TSDB_FLOAT64, .values = out_vals, .valid = out_valid};
+            rc = tsdbc_insert_series_values(c, series, out_ts, &ov, nout);
+        }
+        free(out_vals);
+    } else {
+        float *out_vals = malloc(cap * sizeof *out_vals);
+        if (!out_vals) {
+            free(out_ts);
+            free(out_valid);
+            return TSDB_ERR_NOMEM;
+        }
+        rc = tsdb_filter_batch_f32(f, ts, (const float *)values->values, values->valid, n, flush, out_ts, out_vals,
+                                   out_valid, cap, &nout);
+        if (rc == 0 && nout > 0) {
+            tsdb_values ov = {.type = TSDB_FLOAT32, .values = out_vals, .valid = out_valid};
+            rc = tsdbc_insert_series_values(c, series, out_ts, &ov, nout);
+        }
+        free(out_vals);
+    }
+    if (rc != 0)
+        *f = saved;
+
+    free(out_ts);
+    free(out_valid);
+    return rc;
+}
+
 int tsdbc_set_retention(tsdbc *c, tsdb_sid series, int64_t limit_ms)
 {
     int rc = tsdbc_wait(c);
