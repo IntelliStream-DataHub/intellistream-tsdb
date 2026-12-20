@@ -2,6 +2,7 @@
 package ai.intellistream.tsdb.pulsar;
 
 import ai.intellistream.tsdb.Column;
+import ai.intellistream.tsdb.LossyConfig;
 import ai.intellistream.tsdb.Status;
 import ai.intellistream.tsdb.TsdbException;
 import ai.intellistream.tsdb.ValueType;
@@ -42,6 +43,8 @@ final class FakeTsdb implements TsdbConnection.Factory {
     final Set<String> volumes = new HashSet<>();
     /** The volume path each series was created with (null: the database directory). */
     final Map<String, String> volumeOf = new HashMap<>();
+    /** Declared filter configs set via createFiltered/declareFilter. */
+    final Map<String, LossyConfig> declaredFilters = new HashMap<>();
     /** STATE_NAME requests, to tell cache hits from lookups. */
     final java.util.concurrent.atomic.AtomicInteger stateCalls = new java.util.concurrent.atomic.AtomicInteger();
     final List<Row> rows = new ArrayList<>();
@@ -127,6 +130,26 @@ final class FakeTsdb implements TsdbConnection.Factory {
                     volumeOf.put(name, volume);
                 }
                 return new SeriesCache.Entry(e.id, e.type);
+            }
+        }
+
+        @Override
+        public SeriesCache.Entry createFiltered(String name, ValueType type, String volume, LossyConfig filter)
+                throws TsdbException {
+            SeriesCache.Entry e = create(name, type, volume);
+            synchronized (FakeTsdb.this) {
+                declaredFilters.put(name, filter);
+            }
+            return e;
+        }
+
+        @Override
+        public void declareFilter(long s, LossyConfig filter) throws TsdbException {
+            check();
+            synchronized (FakeTsdb.this) {
+                String name = names.get(s);
+                if (name != null)
+                    declaredFilters.put(name, filter);
             }
         }
 

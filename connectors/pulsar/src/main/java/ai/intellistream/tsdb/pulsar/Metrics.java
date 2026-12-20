@@ -18,6 +18,7 @@ public final class Metrics {
     final AtomicLong deadLetterFailures = new AtomicLong();
     final AtomicLong skippedRecords = new AtomicLong();
     final AtomicLong skippedPoints = new AtomicLong();
+    final AtomicLong filteredDropped = new AtomicLong();
 
     Metrics(SinkContext ctx) {
         this.ctx = ctx;
@@ -69,6 +70,23 @@ public final class Metrics {
     void deadLetterFailure() {
         deadLetterFailures.incrementAndGet();
         record("dead_letter_failures", 1);
+    }
+
+    /** Points dropped by the configured client-side deadband / swinging-door filter. */
+    void filteredDropped(long points) {
+        if (points > 0) {
+            filteredDropped.addAndGet(points);
+            record("filtered_dropped", points);
+        }
+    }
+
+    /**
+     * Points dropped by the configured client-side deadband / swinging-door filter.
+     *
+     * @return the count since open
+     */
+    public long filteredDropped() {
+        return filteredDropped.get();
     }
 
     /**

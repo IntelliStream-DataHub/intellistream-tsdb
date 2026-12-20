@@ -9,6 +9,7 @@ import ai.intellistream.tsdb.LatestOptions;
 import ai.intellistream.tsdb.LossyBound;
 import ai.intellistream.tsdb.LossyConfig;
 import ai.intellistream.tsdb.LossyMode;
+import ai.intellistream.tsdb.SeriesFilter;
 import ai.intellistream.tsdb.Order;
 import ai.intellistream.tsdb.Points;
 import ai.intellistream.tsdb.QueryStats;
@@ -2143,6 +2144,53 @@ public final class NativeTsdbClient implements AutoCloseable {
             return id.get(JAVA_LONG, 0);
         } finally {
             leaveHandle();
+        }
+    }
+
+    /**
+     * Creates a float series with a declared client-side deadband or swinging-door filter over the native C client
+     * (protocol 17).
+     */
+    public long createSeriesFiltered(String name, ValueType type, String path, int flags, LossyConfig filterCfg)
+            throws TsdbException {
+        validateFilterConfig(filterCfg);
+        return createLossySeries(name, type, path, flags, filterCfg);
+    }
+
+    /**
+     * Declares a client-side deadband or swinging-door filter on an existing float series over the native C client
+     * (protocol 17). Returns effective {@code from_ts}.
+     */
+    public long declareFilter(long seriesId, LossyConfig filterCfg) throws TsdbException {
+        validateFilterConfig(filterCfg);
+        return setLossy(seriesId, filterCfg);
+    }
+
+    /**
+     * Filters {@code (timestamps, values)} through {@code filter} and inserts any kept points into {@code seriesId}.
+     * Returns the number of kept points sent.
+     */
+    public int insertSeriesFiltered(long seriesId, SeriesFilter filter, long[] timestamps, Column values, boolean flush)
+            throws TsdbException {
+        Objects.requireNonNull(filter, "filter");
+        SeriesFilter.State snap = filter.snapshot();
+        SeriesFilter.FilteredColumn kept = filter.filterColumn(timestamps, values, flush);
+        if (kept.size() > 0) {
+            try {
+                insertSeriesValues(seriesId, kept.timestamps(), kept.values());
+            } catch (TsdbException | RuntimeException e) {
+                filter.restore(snap);
+                throw e;
+            }
+        }
+        return kept.size();
+    }
+
+    private static void validateFilterConfig(LossyConfig cfg) throws TsdbException {
+        try {
+            SeriesFilter.of(cfg);
+        } catch (IllegalArgumentException e) {
+            throw new TsdbException(Status.ERR_INVALID, e.getMessage(), e);
         }
     }
 

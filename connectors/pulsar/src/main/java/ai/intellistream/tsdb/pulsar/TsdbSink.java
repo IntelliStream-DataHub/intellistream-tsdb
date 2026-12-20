@@ -52,6 +52,11 @@ public class TsdbSink implements Sink<GenericObject> {
     /* only write() touches it, and Pulsar calls write() from one thread */
     private long nextSkipLog = 1;
     private TsdbConnection.Factory factory;
+    private Shard.HeldBudget heldBudget;
+
+    Shard.HeldBudget heldBudget() {
+        return heldBudget;
+    }
 
     /** Creates a sink; Pulsar calls {@link #open} next. */
     public TsdbSink() {
@@ -126,14 +131,27 @@ public class TsdbSink implements Sink<GenericObject> {
             factory = TsdbConnection.client(c);
         ErrorClassifier classifier = new ErrorClassifier(TsdbSinkConfig.codes(c.permanentCodes),
                 TsdbSinkConfig.codes(c.retryableCodes));
+        this.heldBudget = c.filterConfig() != null
+                ? new Shard.HeldBudget(c.maxInFlightRecords / 2, c.maxInFlightBytes / 2)
+                : null;
         shards = new Shard[c.connections];
         for (int i = 0; i < shards.length; i++)
-            shards[i] = new Shard(i, c, factory, classifier, metrics, this::settled, log);
+            shards[i] = new Shard(i, c, factory, classifier, metrics, this::settled, log, this.heldBudget);
+        if (c.filterConfig() != null) {
+            Shard[] ref = shards;
+            limiter.onWait(() -> {
+                for (Shard s : ref)
+                    s.requestFlushHeld();
+            });
+        }
         for (Shard s : shards)
             s.start();
         log.info("tsdb sink: {} connection(s) to {} {}, batches of {} rows / {} ms, in flight {} records / {} bytes; "
-                + "takes {}", c.connections, c.hosts, c.user.isEmpty() ? "without login" : "as user " + c.user,
-                c.batchRows, c.lingerMs, c.maxInFlightRecords, c.maxInFlightBytes, selection.describe());
+                + "takes {}; filter {}", c.connections, c.hosts,
+                c.user.isEmpty() ? "without login" : "as user " + c.user, c.batchRows, c.lingerMs,
+                c.maxInFlightRecords, c.maxInFlightBytes, selection.describe(),
+                c.filterConfig() == null ? "none"
+                        : c.filterMode + "(band=" + c.filterBand + ", maxGapMs=" + c.filterMaxGapMs + ")");
     }
 
     /**
@@ -305,8 +323,9 @@ public class TsdbSink implements Sink<GenericObject> {
             s.join();
         deadLetter.close();
         log.info("tsdb sink closed: {} records written, {} retries, {} dead-lettered, {} dropped by the selection "
-                + "({} points), {} left unacknowledged", metrics.written(), metrics.retries(),
-                metrics.deadLetteredCount(), metrics.skippedRecords(), metrics.skippedPoints(), limiter.count());
+                + "({} points), {} dropped by filter, {} left unacknowledged", metrics.written(), metrics.retries(),
+                metrics.deadLetteredCount(), metrics.skippedRecords(), metrics.skippedPoints(),
+                metrics.filteredDropped(), limiter.count());
     }
 
     /**

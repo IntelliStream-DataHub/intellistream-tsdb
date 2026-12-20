@@ -35,4 +35,20 @@ public record QueryStats(double elapsedS, long rows, long rowsDecoded, long rows
     public boolean isLossy() {
         return lossyFlags != 0;
     }
+
+    /**
+     * Returns a plain-language warning when the query span covers a declared deadband or swinging-door filter,
+     * advising callers to use TWA instead of counts, sums, or plain means; {@code null} otherwise.
+     *
+     * @return warning text, or {@code null} if no declared filter applies
+     */
+    public String lossyWarning() {
+        boolean db = (lossyFlags & LossyConfig.F_DEADBAND) != 0;
+        boolean sd = (lossyFlags & LossyConfig.F_SWINGDOOR) != 0;
+        if (!db && !sd)
+            return null;
+        String kind = db && sd ? "deadband/swinging door" : (db ? "deadband" : "swinging door");
+        return "rows filtered (" + kind + " ±" + maxAbsError
+                + "): counts, sums and plain means count kept rows only; use the TWA";
+    }
 }

@@ -333,6 +333,24 @@ class NativeTsdbClientTest {
                     && Math.abs(lqs.maxAbsError() - 0.05) < 1e-12);
             assertEquals(1, nat.seriesLossyHistory(lossy).size());
             assertTrue(nat.seriesLossyBound(lossy, T0, T0 + 1000).isLossy());
+
+            // Declared deadband filter + client-side filtering (E2)
+            ai.intellistream.tsdb.LossyConfig fltCfg = ai.intellistream.tsdb.LossyConfig.deadband(0.5, 0);
+            long fltSid = nat.createSeriesFiltered("nat.flt.s1", ValueType.FLOAT64, null, 0, fltCfg);
+            assertEquals(ai.intellistream.tsdb.LossyMode.DEADBAND, nat.seriesLossy(fltSid).mode());
+            ai.intellistream.tsdb.SeriesFilter sf = ai.intellistream.tsdb.SeriesFilter.of(fltCfg);
+            int kept = nat.insertSeriesFiltered(fltSid, sf,
+                    new long[] {T0, T0 + 1000, T0 + 2000, T0 + 3000},
+                    Column.ofDoubles(new double[] {10.0, 10.2, 10.5, 10.6}), true);
+            assertEquals(2, kept);
+            assertEquals(2, nat.queryValues(fltSid, T0, T0 + 4000).size());
+            QueryStats fqs = nat.lastQueryStats();
+            assertTrue((fqs.lossyFlags() & ai.intellistream.tsdb.LossyConfig.F_DEADBAND) != 0);
+            assertTrue(fqs.lossyWarning() != null && fqs.lossyWarning().contains("TWA"));
+
+            long fltSid2 = nat.seriesCreate("nat.flt.s2", ValueType.FLOAT64);
+            nat.declareFilter(fltSid2, ai.intellistream.tsdb.LossyConfig.swingdoor(0.1, 0));
+            assertEquals(ai.intellistream.tsdb.LossyMode.SWINGDOOR, nat.seriesLossy(fltSid2).mode());
         }
     }
 

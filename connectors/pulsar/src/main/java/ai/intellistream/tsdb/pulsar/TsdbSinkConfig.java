@@ -2,6 +2,7 @@
 package ai.intellistream.tsdb.pulsar;
 
 import ai.intellistream.tsdb.ConnectOptions;
+import ai.intellistream.tsdb.LossyConfig;
 import ai.intellistream.tsdb.ValueType;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -229,6 +230,25 @@ public class TsdbSinkConfig {
     public String retryableCodes = "";
 
     /**
+     * Optional client-side filter for float32/float64 series: {@code none} (default, 100% lossless),
+     * {@code store-on-change}, {@code deadband}, or {@code swingdoor}.
+     */
+    @FieldDoc(required = false, defaultValue = "none",
+            help = "optional client-side filter for float32/float64 series: none (default, lossless), "
+                    + "store-on-change, deadband, or swingdoor")
+    public String filterMode = "none";
+
+    /** Error band for {@code deadband} or {@code swingdoor} ({@code >= 0.0}; must be {@code 0.0} for others). */
+    @FieldDoc(required = false, defaultValue = "0.0",
+            help = "error band (>= 0.0) for deadband or swingdoor filterMode; must be 0.0 for none/store-on-change")
+    public double filterBand = 0.0;
+
+    /** Maximum gap in ms between kept points when {@link #filterMode} is active ({@code 0} = unbounded). */
+    @FieldDoc(required = false, defaultValue = "0",
+            help = "maximum gap in ms between kept points when filterMode is active (0 = unbounded)")
+    public long filterMaxGapMs = 0L;
+
+    /**
      * Reads a configuration map without secrets; unknown keys and wrong types are errors.
      *
      * @param map the sink configuration as Pulsar passes it to {@code open}
@@ -308,7 +328,43 @@ public class TsdbSinkConfig {
         codes(retryableCodes);
         for (String f : new String[] {seriesField, timestampField, valueField, typeField, pointsField})
             require(f != null && !f.isEmpty(), "field names must not be empty");
+        filterConfig();
         validateLogin();
+    }
+
+    /**
+     * Returns the declared filter {@link LossyConfig} configured by {@link #filterMode}, {@link #filterBand}, and
+     * {@link #filterMaxGapMs}, or {@code null} when {@link #filterMode} is {@code none} (default, 100% lossless).
+     *
+     * @return filter configuration, or {@code null} when filtering is disabled
+     * @throws IllegalArgumentException if any filter option is invalid
+     */
+    LossyConfig filterConfig() {
+        String m = filterMode == null ? "none" : filterMode.trim().toLowerCase(Locale.ROOT);
+        require(Double.isFinite(filterBand) && filterBand >= 0.0
+                && !(filterBand == 0.0 && Double.doubleToRawLongBits(filterBand) != 0L),
+                "filterBand must be finite and >= 0.0 (not -0.0)");
+        require(filterMaxGapMs >= 0L, "filterMaxGapMs must not be negative");
+        switch (m) {
+        case "":
+        case "none":
+            require(filterBand == 0.0, "filterBand must be 0.0 when filterMode is none");
+            require(filterMaxGapMs == 0L, "filterMaxGapMs must be 0 when filterMode is none");
+            return null;
+        case "store-on-change":
+        case "store_on_change":
+            require(filterBand == 0.0, "filterBand must be 0.0 when filterMode is store-on-change");
+            return LossyConfig.deadband(0.0, filterMaxGapMs);
+        case "deadband":
+            return LossyConfig.deadband(filterBand, filterMaxGapMs);
+        case "swingdoor":
+        case "swing-door":
+        case "swing_door":
+            return LossyConfig.swingdoor(filterBand, filterMaxGapMs);
+        default:
+            throw new IllegalArgumentException("tsdb sink config: unknown filterMode " + filterMode
+                    + " (expected none, store-on-change, deadband, or swingdoor)");
+        }
     }
 
     /* Mistakes in the login fail the sink at start: at connect they would only be retried, as a refused login is. */

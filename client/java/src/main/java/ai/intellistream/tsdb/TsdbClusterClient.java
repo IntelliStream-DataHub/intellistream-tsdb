@@ -1159,6 +1159,73 @@ public final class TsdbClusterClient implements AutoCloseable {
         return exec(() -> addrForPath(path), false, c -> c.createLossySeries(name, type, path, flags, lossy));
     }
 
+    /**
+     * Creates a float series with a declared deadband or swinging-door filter, routed to {@code path}'s leader.
+     *
+     * @param name series name
+     * @param type must be {@link ValueType#FLOAT32} or {@link ValueType#FLOAT64}
+     * @param path volume directory on the server, or {@code null} for the default volume
+     * @param flags immutable series flags bitmask (0 or {@link TsdbClient#SERIES_UNIQUE_TS})
+     * @param filterCfg declared filter config ({@link LossyMode#DEADBAND} or {@link LossyMode#SWINGDOOR})
+     * @return series id
+     * @throws TsdbException on validation, server, or transport error
+     */
+    public long createSeriesFiltered(String name, ValueType type, String path, int flags, LossyConfig filterCfg)
+            throws TsdbException {
+        try {
+            SeriesFilter.validateConfig(filterCfg);
+        } catch (IllegalArgumentException e) {
+            throw new TsdbException(Status.ERR_INVALID, e.getMessage(), e);
+        }
+        return exec(() -> addrForPath(path), false, c -> c.createSeriesFiltered(name, type, path, flags, filterCfg));
+    }
+
+    /**
+     * Declares a deadband or swinging-door filter on an existing float series, routed to its volume leader.
+     *
+     * @param seriesId series id
+     * @param filterCfg declared filter config ({@link LossyMode#DEADBAND} or {@link LossyMode#SWINGDOOR})
+     * @return effective {@code from_ts}
+     * @throws TsdbException on validation, server, or transport error
+     */
+    public long declareFilter(long seriesId, LossyConfig filterCfg) throws TsdbException {
+        try {
+            SeriesFilter.validateConfig(filterCfg);
+        } catch (IllegalArgumentException e) {
+            throw new TsdbException(Status.ERR_INVALID, e.getMessage(), e);
+        }
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), false, c -> c.declareFilter(seriesId, filterCfg));
+    }
+
+    /**
+     * Filters {@code (timestamps, values)} through {@code filter} and inserts any kept points into {@code seriesId},
+     * routed to its volume leader.
+     *
+     * @param seriesId series id
+     * @param filter client-side filter state for {@code seriesId}
+     * @param timestamps sample timestamps in ms since the epoch
+     * @param values float32 or float64 column matching {@code timestamps.length}
+     * @param flush if {@code true}, flush any pending swinging-door point after the batch
+     * @return number of kept points sent to the server
+     * @throws TsdbException on server or transport error
+     */
+    public int insertSeriesFiltered(long seriesId, SeriesFilter filter, long[] timestamps, Column values, boolean flush)
+            throws TsdbException {
+        java.util.Objects.requireNonNull(filter, "filter");
+        SeriesFilter.State snap = filter.snapshot();
+        SeriesFilter.FilteredColumn kept = filter.filterColumn(timestamps, values, flush);
+        if (kept.size() > 0) {
+            try {
+                insertSeriesValues(seriesId, kept.timestamps(), kept.values());
+            } catch (TsdbException | RuntimeException e) {
+                filter.restore(snap);
+                throw e;
+            }
+        }
+        return kept.size();
+    }
+
     /** Creates a series atomically with a full lossy history, routed to {@code path}'s leader. */
     public long createLossySeriesHistory(String name, ValueType type, String path, int flags, List<LossyConfig> history)
             throws TsdbException {

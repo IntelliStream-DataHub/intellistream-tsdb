@@ -145,6 +145,10 @@ tsdb /var/lib/tsdb user add pulsar-sink --password-file sink.pw
 tsdb /var/lib/tsdb user grant pulsar-sink insert,create prefix:plant1/
 ```
 
+When `filterMode` is enabled (anything other than `none`), the sink also declares
+and checks filter metadata on float series, so grant `read,insert,create,retention`
+instead.
+
 Then give the sink the user in its config, and the password in one of the two
 ways below. The sink refuses a `password` in the config itself: Pulsar keeps the
 config as plain text and shows it to anyone who may read the sink's settings
@@ -340,6 +344,9 @@ another sink for it, or it is gone.
 | `series`, `seriesPrefixes`, `seriesPattern` | all series | which series this instance takes; the rest are acknowledged and dropped (see above) |
 | `volumes` | empty | prefix or name to the absolute path of a volume for new series; longest prefix wins; the operator adds the volume first (see above) |
 | `permanentCodes`, `retryableCodes` | empty | tsdb status codes to treat as permanent or retryable, overriding the defaults below |
+| `filterMode` | `none` | optional client-side filter for float32/float64 series: `none` (default, 100% lossless), `store-on-change`, `deadband`, or `swingdoor`. Filtered series drop redundant points before writing and declare the filter on tsdbd (so counts, sums and plain means count kept rows only; use TWA). Requires `read,insert,create,retention` grants |
+| `filterBand` | `0.0` | error band (`>= 0.0`, finite, not `-0.0`) for `deadband` or `swingdoor`; must be `0.0` for `none` and `store-on-change` |
+| `filterMaxGapMs` | `0` | maximum gap in ms between kept points when `filterMode` is active; `0` is unbounded. The gap is checked only when a new sample arrives (with `swingdoor`, a silent series holds its latest pending record unacknowledged in memory until the next sample or `close()`, bounded by a sink-wide budget of half `maxInFlightRecords` and half `maxInFlightBytes`) |
 
 ## Errors
 

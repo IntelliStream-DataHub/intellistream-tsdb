@@ -14,16 +14,26 @@ final class InFlightLimiter {
     private long count;
     private long bytes;
     private boolean shutdown;
+    private volatile Runnable onWait;
 
     InFlightLimiter(long maxCount, long maxBytes) {
         this.maxCount = maxCount;
         this.maxBytes = maxBytes;
     }
 
+    /** Optional non-blocking callback invoked whenever {@link #acquire} must wait (e.g. flush held filter points). */
+    void onWait(Runnable callback) {
+        this.onWait = callback;
+    }
+
     /** Takes room for one record of {@code size} bytes; false (and no room taken) once {@link #shutdown}. */
     synchronized boolean acquire(long size) throws InterruptedException {
-        while (!shutdown && count > 0 && (count + 1 > maxCount || bytes + size > maxBytes))
+        while (!shutdown && count > 0 && (count + 1 > maxCount || bytes + size > maxBytes)) {
+            Runnable cb = onWait;
+            if (cb != null)
+                cb.run();
             wait();
+        }
         if (shutdown)
             return false;
         count++;
