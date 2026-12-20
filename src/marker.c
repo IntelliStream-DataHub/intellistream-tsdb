@@ -52,13 +52,18 @@ bool mk_type_known(uint16_t type)
     return type >= 1 && type <= MK_TYPE_LAST;
 }
 
-bool mk_type_admitted(uint16_t type, bool ec, bool tier)
+bool mk_type_admitted_ex(uint16_t type, uint16_t flags, bool ec, bool tier)
 {
     if (mk_test_mutant == MK_MUT_ADMIT_ALL)
         return true;
     if (type == MK_COLD)
-        return ec || tier;
+        return (flags & MK_COLD_SUMMARY) != 0 || ec || tier;
     return ec || (type != MK_GC && type != MK_DIGEST && type != MK_UNSETTLE && type != MK_DROP_OBJ);
+}
+
+bool mk_type_admitted(uint16_t type, bool ec, bool tier)
+{
+    return mk_type_admitted_ex(type, 0, ec, tier);
 }
 
 /* the types whose payload this file defines: their span is 1 (COMMIT: its events) */
@@ -607,7 +612,20 @@ int mk_decode(const uint8_t *p, size_t n, mk *m)
         m->u.now.now_ms = (int64_t)get64(b);
         break;
     case MK_COLD:
+        if ((m->flags & ~MK_COLD_SUMMARY) != 0)
+            return TSDB_ERR_CORRUPT;
         rc = decode_cold(b, bn, &m->u.cold);
+        if (rc == 0 && (m->flags & MK_COLD_SUMMARY)) {
+            const mk_cold *c = &m->u.cold;
+            if (c->nobjs != 0 || c->nretired != 0 || c->nfiles == 0 || c->stripe_version != 0)
+                return TSDB_ERR_CORRUPT;
+            size_t fp = 0;
+            mk_file mf;
+            while (mk_cold_file_next(c, &fp, &mf)) {
+                if (mf.kind != MK_FILE_Y)
+                    return TSDB_ERR_CORRUPT;
+            }
+        }
         break;
     case MK_GC:
         rc = decode_gc(b, bn, &m->u.gc);
@@ -862,10 +880,26 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
         break;
     case MK_COLD: {
         const mk_cold *c = &m->u.cold;
-        if (!counts_ok(c->nobjs, c->nfiles, c->nretired) || (c->objs_len && !c->objs) ||
-            (c->files_len && !c->files) || (c->nretired && !c->retired) || c->objs_len > ((size_t)1 << 27) ||
-            c->files_len > ((size_t)1 << 27))
+        if ((m->flags & ~MK_COLD_SUMMARY) != 0 || !counts_ok(c->nobjs, c->nfiles, c->nretired) ||
+            (c->objs_len && !c->objs) || (c->files_len && !c->files) || (c->nretired && !c->retired) ||
+            c->objs_len > ((size_t)1 << 27) || c->files_len > ((size_t)1 << 27))
             return TSDB_ERR_INVALID;
+        if ((m->flags & MK_COLD_SUMMARY)) {
+            if (c->nobjs != 0 || c->nretired != 0 || c->nfiles == 0 || c->stripe_version != 0)
+                return TSDB_ERR_INVALID;
+            size_t fp = 0;
+            uint32_t nf = 0;
+            mk_file mf;
+            while (fp < c->files_len) {
+                size_t sz = file_parse(c->files + fp, c->files_len - fp, &mf, true);
+                if (sz == 0 || mf.kind != MK_FILE_Y)
+                    return TSDB_ERR_INVALID;
+                fp += sz;
+                nf++;
+            }
+            if (nf != c->nfiles)
+                return TSDB_ERR_INVALID;
+        }
         bn = COLD_FIXED + c->objs_len + c->files_len + (size_t)c->nretired * MK_OID;
         break;
     }

@@ -43,6 +43,8 @@
 #include "cluster.h"
 #include "tier.h"
 #include "ecpart.h"
+#include "feed.h"
+#include "lossy.h"
 #include "coldops.h"
 #include "compat_triple.h"
 #include "cprepare.h"
@@ -20034,6 +20036,259 @@ static tsdb_sid redund_series(tsdbc *c, const char *name, const char *vol)
     }
 }
 #endif
+
+/* D4: cluster EC R10 re-encode with summaries (Trigger 3 + MK_COLD + MK_DIGEST across 3 real tsdbd ISR replicas). */
+#ifdef TSDB_EC
+static void res_ec_name(int srv, uint32_t vol, char *out, size_t cap)
+{
+    out[0] = '\0';
+    char d[PATH_MAX + 64];
+    server_dir(srv, d, sizeof d);
+    snprintf(d + strlen(d), sizeof d - strlen(d), "/v%" PRIu32, vol);
+    DIR *dp = opendir(d);
+    if (!dp)
+        return;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        size_t n = strlen(de->d_name);
+        if (de->d_name[0] == 'p' && n > 3 && strcmp(de->d_name + n - 3, ".ec") == 0) {
+            snprintf(out, cap, "%s", de->d_name);
+            break;
+        }
+    }
+    closedir(dp);
+}
+#endif
+
+static void scen_reencodesum(void)
+{
+    scenario("reencodesum");
+#ifndef TSDB_EC
+    printf("  skipped: this build has no erasure codec (x86-64 only)\n");
+    return;
+#else
+    static char xa[6][PATH_MAX + 256], r_env[4 * PATH_MAX + 128];
+    snprintf(r_env, sizeof r_env, "TSDB_ECGC_TEST=poll_ms=200,lifetime_s=0");
+    for (int i = 0; i < 6; i++) {
+        penv[i] = r_env;
+        xargs[i] = "--partition-classes 0";
+        start(i);
+    }
+    init_cluster(0, 600);
+    for (int i = 1; i < 6; i++)
+        node_add(0, i);
+    unsigned want = 5;
+    await_view(0, p_voters, &want, "five voters of six members");
+    for (int i = 0; i < 6; i++) {
+        char sd[PATH_MAX + 96];
+        snprintf(sd, sizeof sd, "%s/ecs%d", base, i);
+        disk_make(sd, "hdd");
+        snprintf(xa[i], sizeof xa[i],
+                 "--partition-classes 0 --disk %s:hdd --ec-settle-grace-s 0 --ec-settle-force-s 1 --merge-idle-s 1 "
+                 "--flush-interval-ms 200 --ec-settle-keep-s 1",
+                 sd);
+        restart_xargs(i, xa[i]);
+    }
+    await_view(5, p_six_placeable, NULL, "six members UP with their volumes open");
+
+    uint32_t num = 0;
+    char text[256];
+    int rc;
+    for (uint64_t t0 = now_ms(); (rc = vol_add_ec(0, "e42", 0, 4, 2, &num, text, sizeof text)) != 0; usleep(100000))
+        if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+            die("reencodesum: ec=4+2 add: %s (%s)", cluster_strerror(rc), text);
+    struct meta_volume e;
+    int L = ecgc_leader_of(num, 0, &e);
+    int reps[3], nreps = 0;
+    for (uint32_t k = 0; k < e.nrep && nreps < 3; k++)
+        reps[nreps++] = server_of(e.rep[k].node);
+    if (nreps != 3)
+        die("reencodesum: bad layout (nreps=%d)", nreps);
+
+    /* Write 180 raw rows (3 aligned 1-min intervals) on day0 (2024-01-01) and settle to 1 .ec part on all 3 replicas. */
+    tsdbc *c = client(L);
+    tsdb_sid id = ecb_series(c, "res.s0", "e42");
+    const int64_t day0 = 1704067200000LL;
+    int64_t ts[180];
+    float v[180];
+    for (int i = 0; i < 180; i++) {
+        ts[i] = day0 + 1000LL * i;
+        v[i] = 10.0f + (float)i * 0.5f;
+    }
+    if ((rc = tsdbc_insert_series(c, id, ts, v, 180)) != 0)
+        die("reencodesum: insert failed: %s", ers(rc));
+    tsdbc_close(c);
+    c = NULL;
+
+    char ec_before[128] = "";
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        char live[512];
+        int ok = ecb_ec_parts(L, num) == 1 && ecb_chunks(num) > 0;
+        for (int k = 0; k < 3; k++)
+            if (ecb_ec_parts(reps[k], num) != 1 || ecb_live_parts(reps[k], num, live, sizeof live) != 0)
+                ok = 0;
+        if (ok) {
+            res_ec_name(L, num, ec_before, sizeof ec_before);
+            break;
+        }
+        if (now_ms() - t0 > 90000)
+            die("reencodesum: initial settle did not complete (ec=%d/%d/%d)", ecb_ec_parts(reps[0], num),
+                ecb_ec_parts(reps[1], num), ecb_ec_parts(reps[2], num));
+    }
+
+    /* Stop all 3 replicas cleanly, record the summary policy identically on all 3 (simulating MK_LOSSY_SUMMARY), and
+     * restart so the real tsdbd leader's settle thread triggers Trigger 3 R10 re-encode with summaries. */
+    for (int k = 0; k < 3; k++)
+        stop(reps[k], SIGTERM);
+    tsdb_summary_policy pol = {.summarize_after_ms = 3LL * 86400000LL, .interval_ms = 60000LL};
+    for (int k = 0; k < 3; k++) {
+        char vdir[PATH_MAX + 64];
+        server_dir(reps[k], vdir, sizeof vdir);
+        snprintf(vdir + strlen(vdir), sizeof vdir - strlen(vdir), "/v%" PRIu32, num);
+        int dfd = open(vdir, O_RDONLY | O_DIRECTORY);
+        if (dfd < 0)
+            die("reencodesum: open %s: %s", vdir, strerror(errno));
+        series_dict sd;
+        memset(&sd, 0, sizeof sd);
+        if ((rc = series_open(&sd, dfd, "SERIES", true, false)) != 0)
+            die("reencodesum: series_open %s failed: %d", vdir, rc);
+        uint32_t lsid = 0;
+        rc = series_get(&sd, "res.s0", false, TSDB_FLOAT32, &lsid);
+        series_close(&sd);
+        if (rc != 0)
+            die("reencodesum: series_get res.s0 on %s failed: %d", vdir, rc);
+        if ((rc = meta_require(dfd, true, META_REQ_LOSSY)) != 0)
+            die("reencodesum: meta_require LOSSY on %s failed: %d", vdir, rc);
+        int lfd = openat(dfd, "LOSSY", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (lfd < 0)
+            die("reencodesum: open LOSSY on %s: %s", vdir, strerror(errno));
+        struct stat lst;
+        if (fstat(lfd, &lst) != 0)
+            die("reencodesum: fstat LOSSY on %s: %s", vdir, strerror(errno));
+        uint8_t rec[LOSSY_SUMMARY_REC_SIZE];
+        lossy_summary_rec_pack(rec, (uint64_t)lst.st_size, lsid, &pol);
+        ssize_t nw = write(lfd, rec, sizeof rec);
+        if (nw != (ssize_t)sizeof rec || fsync(lfd) != 0 || close(lfd) != 0)
+            die("reencodesum: write LOSSY on %s failed", vdir);
+        if (fsync(dfd) != 0 || close(dfd) != 0)
+            die("reencodesum: fsync/close %s failed", vdir);
+    }
+    int alive = -1;
+    for (int i = 0; i < 6; i++)
+        if (i != reps[0] && i != reps[1] && i != reps[2]) {
+            alive = i;
+            break;
+        }
+    struct view v0;
+    view(alive, &v0);
+    struct state_want ups[3];
+    for (int k = 0; k < 3; k++) {
+        const struct meta_member *mb = meta_member(&v0.m, ids[reps[k]]);
+        ups[k] = (struct state_want){ids[reps[k]], META_UP, mb ? mb->incarnation + 1 : 1};
+    }
+    view_free(&v0);
+    for (int k = 0; k < 3; k++) {
+        penv[reps[k]] = r_env;
+        xargs[reps[k]] = xa[reps[k]];
+        start(reps[k]);
+    }
+    for (int k = 0; k < 3; k++)
+        await_view(alive, p_member_state, &ups[k], "restarted replica UP after summary policy");
+    L = ecgc_leader_of(num, alive, &e);
+    await_isr(L, "e42", 3, 60000, "ISR=3 after summary policy restart");
+
+    /* Wait until Trigger 3 re-encodes the .ec part on the leader and all 3 replicas retire the old .ec cleanly. */
+    char ec_after[128] = "";
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        res_ec_name(L, num, ec_after, sizeof ec_after);
+        int ok = ec_after[0] != '\0' && strcmp(ec_after, ec_before) != 0;
+        for (int k = 0; k < 3; k++)
+            if (ecb_ec_parts(reps[k], num) != 1 || ecb_retired_ec(reps[k], num) != 0)
+                ok = 0;
+        if (ok)
+            break;
+        if (now_ms() - t0 > 90000)
+            die("reencodesum: Trigger 3 re-encode did not complete (before=%s after=%s ec=%d/%d/%d ret=%d/%d/%d)",
+                ec_before, ec_after, ecb_ec_parts(reps[0], num), ecb_ec_parts(reps[1], num), ecb_ec_parts(reps[2], num),
+                ecb_retired_ec(reps[0], num), ecb_retired_ec(reps[1], num), ecb_retired_ec(reps[2], num));
+    }
+    for (int k = 0; k < 3; k++)
+        if (log_has(reps[k], "DIVERGED"))
+            die("reencodesum: replica %d logged DIVERGED", reps[k]);
+
+    /* Transfer leadership across all 3 ISR replicas and verify identical summarized bucket aggregates. */
+    tsdb_bucket ref_b[3];
+    bool have_ref = false;
+    for (int step = 0; step < 3; step++) {
+        int tgt = reps[step];
+        L = ecgc_leader_of(num, 0, &e);
+        if (tgt != L) {
+            char why[256];
+            for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
+                if (now_ms() - t0 > 30000)
+                    die("reencodesum: transfer to %d: %s (%s)", tgt, cluster_strerror(rc), why);
+            for (uint64_t t0 = now_ms();; usleep(100000)) {
+                struct meta_volume mv;
+                if (vol_rec(tgt, "e42", &mv) && mv.leader == ids[tgt])
+                    break;
+                if (now_ms() - t0 > 30000)
+                    die("reencodesum: %d did not lead after transfer", tgt);
+            }
+        }
+        c = client(tgt);
+        tsdb_bucket *b = NULL;
+        size_t nb = 0;
+        if ((rc = tsdbc_query_agg(c, id, day0, day0 + 180000LL, 60000LL, &b, &nb)) != 0 || nb != 3)
+            die("reencodesum: query on %d failed: %s (nb=%zu)", tgt, ers(rc), nb);
+        if (!have_ref) {
+            memcpy(ref_b, b, sizeof ref_b);
+            have_ref = true;
+            for (int i = 0; i < 3; i++)
+                if (ref_b[i].count != 60)
+                    die("reencodesum: bucket %d count=%" PRIu64 " want 60", i, ref_b[i].count);
+        } else {
+            for (int i = 0; i < 3; i++)
+                if (b[i].start != ref_b[i].start || b[i].count != ref_b[i].count ||
+                    memcmp(&b[i].min, &ref_b[i].min, 8) != 0 || memcmp(&b[i].max, &ref_b[i].max, 8) != 0 ||
+                    memcmp(&b[i].sum, &ref_b[i].sum, 8) != 0)
+                    die("reencodesum: replica %d bucket %d mismatch", tgt, i);
+        }
+        free(b);
+        tsdbc_close(c);
+        c = NULL;
+    }
+
+    /* Offline verify all 3 replicas hold 3 physical GT_SUMMARY granules in their .ec part (no tier needed). */
+    for (int k = 0; k < 3; k++)
+        stop(reps[k], SIGTERM);
+    for (int k = 0; k < 3; k++) {
+        char vdir[PATH_MAX + 64];
+        server_dir(reps[k], vdir, sizeof vdir);
+        snprintf(vdir + strlen(vdir), sizeof vdir - strlen(vdir), "/v%" PRIu32, num);
+        int dfd = open(vdir, O_RDONLY | O_DIRECTORY);
+        DIR *dir = dfd >= 0 ? fdopendir(dup(dfd)) : NULL;
+        if (dfd < 0 || !dir)
+            die("reencodesum: opendir %s: %s", vdir, strerror(errno));
+        int found = 0;
+        struct dirent *de;
+        while ((de = readdir(dir)) != NULL) {
+            if (!ec_file_name(de->d_name) || strncmp(de->d_name, "retired_", 8) == 0)
+                continue;
+            part *p = NULL;
+            if ((rc = part_open_ec_at(dfd, de->d_name, de->d_name, true, false, &p)) != 0)
+                die("reencodesum: part_open_ec_at %s/%s failed: %d", vdir, de->d_name, rc);
+            if (atomic_load(&p->ec) != NULL && gix_may_have_summary(p) && p->ng == 3)
+                found++;
+            part_unref(p);
+        }
+        closedir(dir);
+        close(dfd);
+        if (found != 1)
+            die("reencodesum: replica %d did not hold 1 .ec part with 3 GT_SUMMARY granules (found=%d)", reps[k], found);
+    }
+    printf("  reencodesum: %s -> %s, 3 GT_SUMMARY granules verified on all 3 ISR replicas\n", ec_before, ec_after);
+#endif
+}
 
 /* redund (R10 r10-driver, §6.4, E2, E38, D26-D29): 7-node cluster with 4 concurrent writers.
  * Exercises replicas=3 -> ec=4+2 (conv-record Raft leader kill), 4+2 -> 4+3 (conv-grow Raft leader kill,
@@ -51810,7 +52065,7 @@ int main(int argc, char **argv)
                {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
-               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
+               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
                {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
                {"leasedown", scen_leasedown}, {"leasequorum", scen_leasequorum}, {"hardslot", scen_hardslot},
                {"repcheck", scen_repcheck}, {"rdma", scen_rdma}, {"openfast", scen_openfast},

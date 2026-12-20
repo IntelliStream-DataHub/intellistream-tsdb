@@ -211,6 +211,11 @@ typedef struct mk_now {
     int64_t now_ms;
 } mk_now;
 
+/* mk.flags for MK_COLD: leader-made summary rewrite (D4, docs/design-lossy.md §7.2):
+ *   nobjs == 0, nretired == 0, stripe_version == 0, nfiles >= 1 (all kind MK_FILE_Y .part files).
+ *   Admitted on non-EC, non-tier replicated volumes too (via mk_type_admitted_ex). */
+#define MK_COLD_SUMMARY 1u
+
 /* COLD (R8/R10, design-cluster-data.md 2.3 steps 4-6, E6): the settle or re-encode of partition key `key` cut at log
  * position Z. The leader's memtable held no row of the key above `flush_through` (F, as a COMMIT's: the leader's
  * wal_flushed after its rotate at the cut; a replica flushes through F only). The object records are opaque here
@@ -321,6 +326,8 @@ bool mk_type_known(uint16_t type);
  * next open would refuse is never logged): GC, DIGEST, UNSETTLE and DROP_OBJ only where META says requires=ec (`ec`),
  * COLD where it says ec or tier (`tier`); every other type, unknown ones included, as before (applied or skipped). */
 bool mk_type_admitted(uint16_t type, bool ec, bool tier);
+/* Like mk_type_admitted, also taking marker flags (MK_COLD_SUMMARY is admitted without requires=ec/tier). */
+bool mk_type_admitted_ex(uint16_t type, uint16_t flags, bool ec, bool tier);
 /* The span a marker of this type and content must have: events for COMMIT (at least 1), else 1. */
 uint32_t mk_span(const mk *m);
 

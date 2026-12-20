@@ -3581,6 +3581,8 @@ int64_t eng_cutoff_at(eng *db, uint32_t series, int64_t now);
 /* R8 (query.c): the rows of `series` in [start, end) of exactly parts[0 .. np), no clamp (src/ecdigest.c) */
 int eng_query_raw_parts(eng *db, part **parts, size_t np, uint32_t series, int64_t start, int64_t end, slot_fn fn,
                         void *ctx);
+int eng_query_raw_parts_nosum(eng *db, part **parts, size_t np, uint32_t series, int64_t start, int64_t end, slot_fn fn,
+                              void *ctx);
 int eng_set_retention(eng *db, uint32_t series, int64_t limit_ms);
 int eng_set_retention_all(eng *db, int64_t limit_ms);
 /* Replica only: the leader's RETENTION record for `series`, which has record_off in the leader's file (replica.c). */
@@ -3617,6 +3619,20 @@ static inline void sum_sel_plan_free(sum_sel_plan *sp)
 size_t ttl_select_locked(eng *db, part **sel, bool *dropped, bool *sync_wal, char drop_intent[64]);
 size_t summary_select_locked(eng *db, part **sel, bool *sync_wal, sum_sel_plan *plan_out);
 int merge_parts_summary(eng *db, part **src, size_t k, const sum_sel_plan *plan, part **out);
+int merge_parts_summary_pending(eng *db, part **src, size_t k, const sum_sel_plan *plan, part **out);
+int merge_parts_reencode_summary(struct eng *db, part **src, size_t k, const struct ecd_cut *cuts, size_t ncuts,
+                                 bool keep_tombs, const sum_sel_plan *plan, part **out);
+int sum_build_plan_for_parts(eng *db, part *const *pin, size_t np, int64_t now, sum_sel_plan *plan_out,
+                             bool *any_elig_out);
+int sum_build_plan_for_parts_locked(eng *db, part *const *pin, size_t np, int64_t now, sum_sel_plan *plan_out,
+                                    bool *any_elig_out);
+bool sum_plan_is_stale_pub(eng *db, const sum_sel_plan *plan);
+bool sum_key_is_open_locked(eng *db, part *const *parts, size_t np, int64_t now, const sum_sel_plan *plan,
+                            bool *sync_wal_out);
+/* Leader-made summary rewrite for replicated volumes (non-EC and cluster EC young-only keys; D4). */
+enum { SUM_LDR_PRE_MARKER = 1, SUM_LDR_POST_MARKER = 2, SUM_LDR_MID_INTENT = 3 };
+extern void (*_Atomic sum_leader_test_hook)(struct eng *db, int step);
+int eng_summary_rewrite_leader(eng *db, int64_t key);
 bool merge_commit_locked_summary(eng *db, part **src, size_t k, part *out, int rc, const sum_sel_plan *plan,
                                  bool *stale_out);
 /* R13 r13-fill: test mutant getters (always false when TSDB_TEST_HOOKS is off). */

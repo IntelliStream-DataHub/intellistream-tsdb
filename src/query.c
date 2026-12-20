@@ -2796,25 +2796,74 @@ static int cmp_src_first(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-/* Streams [start, end) of one series from a snapshot, in time order. */
-static int raw_range(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type, int64_t start,
-                     int64_t end, slot_fn fn, void *ctx)
+/* Streams [start, end) of one series from a snapshot, in time order. When skip_summary is true, GT_SUMMARY granules
+ * are omitted entirely (used by MK_DIGEST so summary granules are hashed via their full canonical fields). */
+static int raw_range_ex(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type, int64_t start,
+                        int64_t end, bool skip_summary, slot_fn fn, void *ctx)
 {
     size_t w = type_width(type);
     src cur_buf[64];
+    src *cur = cur_buf;
+    size_t cur_cap = sizeof cur_buf / sizeof cur_buf[0];
     size_t cur_need = sn->np + sn->nmem;
-    src *cur = cur_need <= sizeof cur_buf / sizeof cur_buf[0] ? cur_buf : calloc(cur_need + 1, sizeof *cur);
+    if (cur_need > cur_cap) {
+        cur = calloc(cur_need + 1, sizeof *cur);
+        cur_cap = cur ? cur_need + 1 : 0;
+    }
     size_t nc = 0;
     int rc = cur ? 0 : TSDB_ERR_NOMEM;
     (void)db;
     for (size_t i = 0; rc == 0 && i < sn->np; i++) {
         uint32_t gi, gj;
         snap_find(sn, i, series, start, end, &gi, &gj);
-        if (gi < gj) {
+        if (gi >= gj)
+            continue;
+        if (!skip_summary || !gix_may_have_summary(sn->parts[i])) {
+            if (nc == cur_cap) {
+                size_t ncap = cur_cap * 2;
+                src *nb = cur == cur_buf ? malloc(ncap * sizeof *nb) : realloc(cur, ncap * sizeof *nb);
+                if (!nb) {
+                    rc = TSDB_ERR_NOMEM;
+                    break;
+                }
+                if (cur == cur_buf)
+                    memcpy(nb, cur_buf, nc * sizeof *nb);
+                cur = nb;
+                cur_cap = ncap;
+            }
             src_init_part(&cur[nc++], sn->parts[i], gi, gj, type);
             QS_ADD(parts, 1);
             QS_ADD(granules, gj - gi);
+            continue;
         }
+        bool added_part = false;
+        uint32_t run_start = UINT32_MAX;
+        for (uint32_t k = gi; k <= gj; k++) {
+            bool is_raw = k < gj && !gx_is_summary(sn->parts[i], k);
+            if (is_raw) {
+                if (run_start == UINT32_MAX)
+                    run_start = k;
+            } else if (run_start != UINT32_MAX) {
+                if (nc == cur_cap) {
+                    size_t ncap = cur_cap * 2;
+                    src *nb = cur == cur_buf ? malloc(ncap * sizeof *nb) : realloc(cur, ncap * sizeof *nb);
+                    if (!nb) {
+                        rc = TSDB_ERR_NOMEM;
+                        break;
+                    }
+                    if (cur == cur_buf)
+                        memcpy(nb, cur_buf, nc * sizeof *nb);
+                    cur = nb;
+                    cur_cap = ncap;
+                }
+                src_init_part(&cur[nc++], sn->parts[i], run_start, k, type);
+                QS_ADD(granules, k - run_start);
+                added_part = true;
+                run_start = UINT32_MAX;
+            }
+        }
+        if (added_part)
+            QS_ADD(parts, 1);
     }
     /* memtable runs were cut to the snapshot's range: cut them to this one */
     mem_run clip_buf[16];
@@ -2826,6 +2875,18 @@ static int raw_range(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series
         size_t lo = lower_bound_i64(r->ts, r->n, start), hi = lower_bound_i64(r->ts, r->n, end);
         if (lo >= hi)
             continue;
+        if (nc == cur_cap) {
+            size_t ncap = cur_cap ? cur_cap * 2 : 16;
+            src *nb = cur == cur_buf ? malloc(ncap * sizeof *nb) : realloc(cur, ncap * sizeof *nb);
+            if (!nb) {
+                rc = TSDB_ERR_NOMEM;
+                break;
+            }
+            if (cur == cur_buf)
+                memcpy(nb, cur_buf, nc * sizeof *nb);
+            cur = nb;
+            cur_cap = ncap;
+        }
         clipped[i] = (mem_run){r->ts + lo, r->v + lo * w, hi - lo};
         if (mem_from_memtable(sn, i))
             QS_ADD(memtable_rows, hi - lo);
@@ -2898,6 +2959,12 @@ out:
     if (clipped != clip_buf)
         free(clipped);
     return rc;
+}
+
+static int raw_range(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type, int64_t start,
+                     int64_t end, slot_fn fn, void *ctx)
+{
+    return raw_range_ex(db, cc, sn, series, type, start, end, false, fn, ctx);
 }
 
 /* ascending with a limit: stop once enough rows went out */
@@ -3377,8 +3444,8 @@ int eng_query_raw_ex(eng *db, uint32_t series, int64_t start, int64_t end, bool 
  * partition, sorted by min_block; .ec parts read through the seam like any other), with their own tombstones and last
  * write wins among them as every query applies them, and nothing else: no memtable, no other part, no retention clamp
  * (the caller passes its own cutoff as `start`). The parts are referenced by the caller. */
-int eng_query_raw_parts(eng *db, part **parts, size_t np, uint32_t series, int64_t start, int64_t end, slot_fn fn,
-                        void *ctx)
+static int query_raw_parts_ex(eng *db, part **parts, size_t np, uint32_t series, int64_t start, int64_t end,
+                              bool skip_summary, slot_fn fn, void *ctx)
 {
     int type = eng_series_type(db, series);
     if (start >= end || type < 0)
@@ -3399,11 +3466,23 @@ int eng_query_raw_parts(eng *db, part **parts, size_t np, uint32_t series, int64
         snapshot_release(&sn);
         return TSDB_ERR_NOMEM;
     }
-    rc = raw_range(db, cc, &sn, series, type, start, end, fn, ctx);
+    rc = raw_range_ex(db, cc, &sn, series, type, start, end, skip_summary, fn, ctx);
     if (cc)
         cc_put(db, cc);
     snapshot_release(&sn);
     return rc;
+}
+
+int eng_query_raw_parts(eng *db, part **parts, size_t np, uint32_t series, int64_t start, int64_t end, slot_fn fn,
+                        void *ctx)
+{
+    return query_raw_parts_ex(db, parts, np, series, start, end, false, fn, ctx);
+}
+
+int eng_query_raw_parts_nosum(eng *db, part **parts, size_t np, uint32_t series, int64_t start, int64_t end, slot_fn fn,
+                              void *ctx)
+{
+    return query_raw_parts_ex(db, parts, np, series, start, end, true, fn, ctx);
 }
 
 /* ------------------------------------------------------------------- lttb */

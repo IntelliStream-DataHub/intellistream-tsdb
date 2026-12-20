@@ -847,6 +847,42 @@ static void test_lossy_marker(void)
     printf("  lossy marker: round-trip, truncations, admission, filter modes\n");
 }
 
+static void test_cold_summary(void)
+{
+    uint8_t files[256];
+    mk_file y1 = {"p5_1_4_1.part", 13, 1024, 0x1122334455667788ull, 0x8877665544332211ull, MK_FILE_Y};
+    size_t fl = mk_file_put(files, &y1);
+    mk m, d;
+    memset(&m, 0, sizeof m);
+    m.type = MK_COLD;
+    m.flags = MK_COLD_SUMMARY;
+    m.u.cold = (mk_cold){.z = 5000, .flush_through = 12, .stripe_version = 0, .key = 5,
+                         .nobjs = 0, .nfiles = 1, .nretired = 0, .files = files, .files_len = fl};
+    uint8_t *p = NULL;
+    size_t n = 0;
+    CHECK(mk_encode(&m, &p, &n) == 0);
+    CHECK(mk_decode(p, n, &d) == 0);
+    CHECK(d.type == MK_COLD && d.flags == MK_COLD_SUMMARY && d.u.cold.nobjs == 0 && d.u.cold.nretired == 0 &&
+          d.u.cold.nfiles == 1 && d.u.cold.key == 5 && d.u.cold.z == 5000 && d.u.cold.flush_through == 12);
+    truncations(p, n, "COLD_SUMMARY");
+    CHECK(mk_type_admitted_ex(MK_COLD, MK_COLD_SUMMARY, false, false));
+    CHECK(!mk_type_admitted(MK_COLD, false, false));
+    /* Reject unknown MK_COLD flags */
+    p[2] = 0x02;
+    CHECK(mk_decode(p, n, &d) == TSDB_ERR_CORRUPT);
+    free(p);
+
+    /* Reject MK_COLD_SUMMARY with stripe_version != 0 or EC file kind */
+    m.u.cold.stripe_version = 1;
+    CHECK(mk_encode(&m, &p, &n) == TSDB_ERR_INVALID);
+    m.u.cold.stripe_version = 0;
+    y1.kind = MK_FILE_EC;
+    fl = mk_file_put(files, &y1);
+    m.u.cold.files_len = fl;
+    CHECK(mk_encode(&m, &p, &n) == TSDB_ERR_INVALID);
+    printf("  cold_summary ok\n");
+}
+
 int main(int argc, char **argv)
 {
     int a = 1;
@@ -866,6 +902,7 @@ int main(int argc, char **argv)
     const char *scratch = a < argc ? argv[a] : "/tmp";
     printf("test_marker%s%s\n", mk_test_mutant ? ": mutant " : "", mk_test_mutant ? argv[2] : "");
     test_cold();
+    test_cold_summary();
     test_gc_digest();
     test_lossy_marker();
     test_bounds();

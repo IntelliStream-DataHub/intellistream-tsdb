@@ -1233,8 +1233,47 @@ static int eng_reencode_ex(eng *db, int64_t partition, part **sel, size_t n, siz
     }
     pthread_mutex_unlock(&db->ret_lock);
 
-    if (rc == 0)
-        rc = merge_parts_reencode(db, pin, np, cuts, ncuts, tombs_below, &merged);
+    sum_sel_plan sum_plan = {0};
+    bool sum_rewrote = false;
+    ec_ldigest d_expect = {0};
+    if (rc == 0 && atomic_load_explicit(&db->has_summary, memory_order_acquire))
+        rc = sum_build_plan_for_parts(db, pin, np, now, &sum_plan, &sum_rewrote);
+    if (rc == 0 && sum_rewrote) {
+        bool sw = false;
+        pthread_mutex_lock(&db->flush_lock);
+        cls_wtail_sort_listed(db);
+        pthread_mutex_lock(&db->lock);
+        size_t key_parts = 0, matched = 0;
+        for (size_t i = 0; i < db->nparts; i++) {
+            part *p = db->parts[i];
+            if (p->partition != partition)
+                continue;
+            key_parts++;
+            for (size_t j = 0; j < np; j++) {
+                if (pin[j] == p && !p->dropped) {
+                    matched++;
+                    break;
+                }
+            }
+        }
+        if (key_parts != np || matched != np || sum_key_is_open_locked(db, pin, np, now, &sum_plan, &sw)) {
+            /* Summarize only when re-encoding every listed part of the key with no open candidate interval. */
+            sum_rewrote = false;
+            sum_sel_plan_free(&sum_plan);
+        }
+        pthread_mutex_unlock(&db->lock);
+        pthread_mutex_unlock(&db->flush_lock);
+    }
+    if (rc == 0) {
+        if (sum_rewrote)
+            rc = merge_parts_reencode_summary(db, pin, np, cuts, ncuts, tombs_below, &sum_plan, &merged);
+        else
+            rc = merge_parts_reencode(db, pin, np, cuts, ncuts, tombs_below, &merged);
+    }
+    if (rc == 0 && merged && sum_rewrote) {
+        part *one[1] = {merged};
+        rc = ec_logical_digest_frozen(db, one, 1, partition, cuts, ncuts, tombs_below, &d_expect);
+    }
     if (rc == 0 && merged) {
         if (merged->ng > 0) {
             settle_in_reencode = true;
@@ -1256,7 +1295,11 @@ static int eng_reencode_ex(eng *db, int64_t partition, part **sel, size_t n, siz
      * inputs before swapping or retiring any old object. */
     if (rc == 0 && out) {
         ec_ldigest d_in = {0}, d_out = {0};
-        rc = ec_logical_digest_frozen(db, pin, np, partition, cuts, ncuts, tombs_below, &d_in);
+        if (sum_rewrote) {
+            d_in = d_expect;
+        } else {
+            rc = ec_logical_digest_frozen(db, pin, np, partition, cuts, ncuts, tombs_below, &d_in);
+        }
         if (rc == 0) {
             part *one[1] = {out};
             rc = ec_logical_digest_frozen(db, one, 1, partition, cuts, ncuts, tombs_below, &d_out);
@@ -1270,7 +1313,10 @@ static int eng_reencode_ex(eng *db, int64_t partition, part **sel, size_t n, siz
             rc = TSDB_ERR_CORRUPT;
         }
     }
+    if (rc == 0 && sum_rewrote && sum_plan_is_stale_pub(db, &sum_plan))
+        rc = TSDB_ERR_STOPPED;
     free(cuts);
+    sum_sel_plan_free(&sum_plan);
 
     if (rc == 0 && out) {
         rc = ec_swap_reencode(db, pin, np, out);

@@ -95,6 +95,12 @@ int ecdigest_leader_timed(struct eng *db, int64_t key, uint64_t z, struct part *
  * its log position in *pos_out when non-NULL). */
 int ecdigest_leader_reencode(struct eng *db, int64_t key, uint64_t z, struct part **in_set, size_t nin,
                              struct part **out_set, size_t nout, const uint8_t *oids, size_t noids, uint64_t *pos_out);
+/* Like ecdigest_leader_reencode for a re-encode that summarized raw granules into GT_SUMMARY granules (D4):
+ * verifies out_set (read back from chunk stores) against *expect_out (the pre-put summary digest) and commits
+ * MK_DIGEST with in_set's digest so replicas match their retired raw copies. */
+int ecdigest_leader_reencode_expect(struct eng *db, int64_t key, uint64_t z, struct part **in_set, size_t nin,
+                                    struct part **out_set, size_t nout, const ec_ldigest *expect_out,
+                                    const uint8_t *oids, size_t noids, uint64_t *pos_out);
 /* A committed MK_DIGEST at log position pos (m decoded): 0 once its comparison is queued (or done). */
 int ecdigest_apply(struct eng *db, uint64_t pos, const mk *m);
 

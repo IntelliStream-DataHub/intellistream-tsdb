@@ -1052,19 +1052,68 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
     memset(&f, 0, sizeof f);
     int64_t t_gate = 0;
 
-    if (rc == 0)
-        rc = merge_parts_reencode(db, pin, np, cuts, ncuts, tombs_below, &merged);
+    sum_sel_plan sum_plan = {0};
+    bool sum_rewrote = false;
+    ec_ldigest d_expect = {0};
+    ecd_cut *sum_cuts = NULL;
+    size_t sum_ncuts = 0;
+    if (rc == 0 && atomic_load_explicit(&db->has_summary, memory_order_acquire))
+        rc = sum_build_plan_for_parts(db, pin, np, now, &sum_plan, &sum_rewrote);
+    if (rc == 0 && sum_rewrote) {
+        bool sw = false;
+        pthread_mutex_lock(&db->flush_lock);
+        cls_wtail_sort_listed(db);
+        pthread_mutex_lock(&db->lock);
+        size_t key_parts = 0, matched = 0;
+        for (size_t i = 0; i < db->nparts; i++) {
+            part *p = db->parts[i];
+            if (p->partition != key)
+                continue;
+            key_parts++;
+            for (size_t j = 0; j < np; j++) {
+                if (pin[j] == p && !p->dropped) {
+                    matched++;
+                    break;
+                }
+            }
+        }
+        if (key_parts != np || matched != np || sum_key_is_open_locked(db, pin, np, now, &sum_plan, &sw)) {
+            /* Summarize only when re-encoding every listed part of the key with no open candidate interval. */
+            sum_rewrote = false;
+            sum_sel_plan_free(&sum_plan);
+        }
+        pthread_mutex_unlock(&db->lock);
+        pthread_mutex_unlock(&db->flush_lock);
+    }
+    if (rc == 0) {
+        if (sum_rewrote)
+            rc = merge_parts_reencode_summary(db, pin, np, cuts, ncuts, tombs_below, &sum_plan, &merged);
+        else
+            rc = merge_parts_reencode(db, pin, np, cuts, ncuts, tombs_below, &merged);
+    }
     if (rc == 0 && merged) {
         ec_ldigest d_in = {0}, d_m = {0};
-        rc = ec_logical_digest_frozen(db, pin, np, key, cuts, ncuts, tombs_below, &d_in);
-        if (rc == 0) {
-            part *one[1] = {merged};
-            rc = ec_logical_digest_frozen(db, one, 1, key, cuts, ncuts, tombs_below, &d_m);
-        }
-        if (rc == 0 && (d_in.rows != d_m.rows || d_in.series != d_m.series || d_in.xxh64 != d_m.xxh64)) {
-            fprintf(stderr, "tsdb: %s: cluster re-encode of key %lld aborted before put: logical digest mismatch\n",
-                    db->dir, (long long)key);
-            rc = TSDB_ERR_CORRUPT;
+        part *one[1] = {merged};
+        if (sum_rewrote) {
+            rc = ec_logical_digest_frozen(db, one, 1, key, cuts, ncuts, tombs_below, &d_expect);
+            if (rc == 0 && ncuts > 0) {
+                sum_cuts = malloc(ncuts * sizeof *sum_cuts);
+                if (!sum_cuts) {
+                    rc = TSDB_ERR_NOMEM;
+                } else {
+                    memcpy(sum_cuts, cuts, ncuts * sizeof *sum_cuts);
+                    sum_ncuts = ncuts;
+                }
+            }
+        } else {
+            rc = ec_logical_digest_frozen(db, pin, np, key, cuts, ncuts, tombs_below, &d_in);
+            if (rc == 0)
+                rc = ec_logical_digest_frozen(db, one, 1, key, cuts, ncuts, tombs_below, &d_m);
+            if (rc == 0 && (d_in.rows != d_m.rows || d_in.series != d_m.series || d_in.xxh64 != d_m.xxh64)) {
+                fprintf(stderr, "tsdb: %s: cluster re-encode of key %lld aborted before put: logical digest mismatch\n",
+                        db->dir, (long long)key);
+                rc = TSDB_ERR_CORRUPT;
+            }
         }
     }
     free(cuts);
@@ -1119,6 +1168,10 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
     cut.z = log_end(db);
     if (atomic_load(&db->ret_len_gen) != merge_len_gen) {
         rc = TSDB_ERR_STOPPED; /* retention lengthened since merge_parts_reencode ran */
+        goto out;
+    }
+    if (sum_rewrote && sum_plan_is_stale_pub(db, &sum_plan)) {
+        rc = TSDB_ERR_STOPPED; /* summary policy changed since selection */
         goto out;
     }
     uint64_t want_ep = have_rec ? epoch : coldvol_epoch(cv);
@@ -1339,8 +1392,28 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
             for (int try_n = 0; try_n < 3; try_n++) {
                 if (have_rec)
                     eccache_forget(db->tier, db->tier_vol, rec.oid); /* read output back through chunk stores */
-                drc = ecdigest_leader_reencode(db, key, cut.z, in_set, np + ny, out_set, 1 + ny,
-                                               have_rec ? rec.oid : NULL, have_rec ? 1 : 0, &digest_pos);
+                if (sum_rewrote) {
+                    /* Verify new summarized object read back from chunk stores matches pre-put digest d_expect, then
+                     * emit MK_DIGEST over in_set (matching replicas' retired raw copies). */
+                    part *one[1] = {out};
+                    ec_ldigest d_out_only = {0};
+                    drc = ec_logical_digest_frozen(db, one, 1, key, sum_cuts, sum_ncuts, tombs_below, &d_out_only);
+                    if (drc == 0 && (d_out_only.rows != d_expect.rows || d_out_only.series != d_expect.series ||
+                                     d_out_only.xxh64 != d_expect.xxh64)) {
+                        fprintf(stderr, "tsdb: %s: re-encode summary: key %" PRId64 ": chunk-store readback digest "
+                                        "mismatch (expected %" PRIu64 "/%" PRIu64 "/%016" PRIx64 ", got %" PRIu64
+                                        "/%" PRIu64 "/%016" PRIx64 ")\n",
+                                db->dir, key, d_expect.rows, d_expect.series, d_expect.xxh64, d_out_only.rows,
+                                d_out_only.series, d_out_only.xxh64);
+                        drc = TSDB_ERR_CORRUPT;
+                    }
+                    if (drc == 0)
+                        drc = ecdigest_leader_reencode_expect(db, key, cut.z, in_set, np + ny, NULL, 0, NULL,
+                                                              have_rec ? rec.oid : NULL, have_rec ? 1 : 0, &digest_pos);
+                } else {
+                    drc = ecdigest_leader_reencode(db, key, cut.z, in_set, np + ny, out_set, 1 + ny,
+                                                   have_rec ? rec.oid : NULL, have_rec ? 1 : 0, &digest_pos);
+                }
                 if (drc != TSDB_ERR_UNAVAILABLE || atomic_load(&db->stop) || !eccold_leader(db))
                     break;
                 struct timespec ts = {0, 200 * 1000000L};
@@ -1415,6 +1488,8 @@ out:
         atomic_fetch_sub_explicit(&db->cold_put_active, 1, memory_order_seq_cst);
     if (have_rec)
         ec_record_free(&rec);
+    free(sum_cuts);
+    sum_sel_plan_free(&sum_plan);
     cut.rc = rc;
     pthread_mutex_lock(&last_mu);
     last_cut = cut;

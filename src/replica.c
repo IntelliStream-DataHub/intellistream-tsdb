@@ -2301,12 +2301,16 @@ static int apply_cold(eng *db, struct replica *rp, uint64_t seq, const wal_rec *
                             "marker there names key %" PRId64 "\n", db->dir, last, rp->rs.cold_key, m->u.cold.key);
             return TSDB_ERR_CORRUPT;
         }
-        uint8_t *oids;
-        uint32_t n;
-        if ((rc = cold_oids(&m->u.cold, &oids, &n)) != 0)
-            return rc;
-        rc = ecapply_cold_decide_ex(db, m->u.cold.key, oids, n, m->u.cold.retired, m->u.cold.nretired);
-        free(oids);
+        if (m->flags & MK_COLD_SUMMARY) {
+            rc = ecapply_cold_decide_summary(db, &m->u.cold);
+        } else {
+            uint8_t *oids;
+            uint32_t n;
+            if ((rc = cold_oids(&m->u.cold, &oids, &n)) != 0)
+                return rc;
+            rc = ecapply_cold_decide_ex(db, m->u.cold.key, oids, n, m->u.cold.retired, m->u.cold.nretired);
+            free(oids);
+        }
         if (rc < 0) {
             fprintf(stderr, "tsdb: %s: the COLD at position %" PRIu64 " (key %" PRId64 ") was being carried out and what "
                             "is listed does not say whether it was\n", db->dir, last, m->u.cold.key);
@@ -4004,10 +4008,12 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
 
 /* ---- the leader's COLD (src/eccold.h; r8g-cut and r8h-apply build on it) ---- */
 
-int jr_cold(eng *db, mk *m, const char *const *src, size_t n, uint64_t *pos)
+int jr_cold_ex(eng *db, mk *m, const char *const *src, size_t n, uint64_t *pos, uint64_t *appended_fno)
 {
     const struct jr_ops *jr = eng_jr(db);
     *pos = 0;
+    if (appended_fno)
+        *appended_fno = 0;
     if (!jr || db->rp || !m || m->type != MK_COLD || n != m->u.cold.nfiles || n > MK_FILES_MAX || (n && !src))
         return TSDB_ERR_INVALID;
     uint64_t *keys = calloc(n ? n : 1, sizeof *keys);
@@ -4063,6 +4069,8 @@ int jr_cold(eng *db, mk *m, const char *const *src, size_t n, uint64_t *pos)
     uint64_t fno = 0, lst = 0;
     struct lnote ln = {keys, n};
     rc = wal_markers_mk_at(db, m, 1, &fno, &lst, leader_links_note, &ln);
+    if (appended_fno)
+        *appended_fno = fno;
     if (fno && leader_test_marker_hook)
         leader_test_marker_hook(db, fno);
     if (!fno) {
@@ -4076,6 +4084,11 @@ int jr_cold(eng *db, mk *m, const char *const *src, size_t n, uint64_t *pos)
     if (rc == 0)
         *pos = fno;
     return rc;
+}
+
+int jr_cold(eng *db, mk *m, const char *const *src, size_t n, uint64_t *pos)
+{
+    return jr_cold_ex(db, m, src, n, pos, NULL);
 }
 
 int jr_cold_precommit(eng *db, uint64_t pos, int64_t key)

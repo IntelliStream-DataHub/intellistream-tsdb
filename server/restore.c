@@ -939,7 +939,7 @@ static int validate_wal_segment(int dfd, const char *name, uint64_t p_bound, uin
             }
             if (last > *max_fno)
                 *max_fno = last;
-            if (wr.kind == WAL_KIND_MARKER && !mk_type_admitted(wr.mtype, false, false))
+            if (wr.kind == WAL_KIND_MARKER && !mk_type_admitted_ex(wr.mtype, wr.mflags, false, false))
                 *has_ec_mk = true;
             pos += sz;
         }

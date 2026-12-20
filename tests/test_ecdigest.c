@@ -534,6 +534,189 @@ static void case_time(void)
     printf("time: a row moved in time changes the digest\n");
     tw_close(&a), tw_close(&b);
 }
+/* Helper: build a part holding a single GT_SUMMARY granule `g` (plus optional raw row) for float32 or int64. */
+static part *make_summary_part(eng *db, int64_t key, uint32_t sid, const granule *g, uint64_t bnum)
+{
+    part_writer w;
+    if (pw_begin(&w, db, key, 1) != 0)
+        return NULL;
+    granule sg = *g;
+    sg.series = sid;
+    if (pw_add_summary(&w, &sg) != 0) {
+        pw_abort(&w);
+        return NULL;
+    }
+    part *p = NULL;
+    if (pw_finish(&w, bnum, bnum, 1, &p) != 0)
+        return NULL;
+    return p;
+}
+
+/* D4: MK_DIGEST hashes every canonical field of GT_SUMMARY granules and distinguishes GT_SUMMARY from raw end rows. */
+static void case_summary_granules(void)
+{
+    tw a;
+    tw_open(&a, "summary_dig", false);
+    int64_t key = T0 / DAY;
+    uint32_t sid = a.s[SA];
+    int64_t t0 = T0, t1 = T0 + 60000;
+    float f0 = 1.5f, f1 = 2.5f;
+    uint32_t b0, b1;
+    memcpy(&b0, &f0, 4);
+    memcpy(&b1, &f1, 4);
+
+    granule base;
+    memset(&base, 0, sizeof base);
+    base.series = sid;
+    base.ts_min = t0;
+    base.ts_max = t1;
+    base.count = 4;
+    base.nulls = 1;
+    base.fmin = 1.5;
+    base.fmax = 3.5;
+    base.fsum = 7.5;
+    base.fm2 = 2.0;
+    base.tw_first = 1.5;
+    base.tw_last = 2.5;
+    base.tw_step = 1234.5;
+    base.tw_lin = 2345.5;
+    base.tw_step_ms = 60000;
+    base.tw_lin_ms = 50000;
+    base.tw_gap = 20000;
+    base.tw_flags = GT_SUMMARY | GT_STRICT_TS;
+    base.sum_first_bits = b0;
+    base.sum_last_bits = b1;
+    base.sum_lnn_delta = 0;
+    base.sum_lnn_bits = 0;
+    CHECK(granule_summary_valid(&base));
+
+    /* 1. Compare GT_SUMMARY part against raw part holding only the two end rows (must differ!). */
+    part *ps = make_summary_part(a.db, key, sid, &base, 100);
+    CHECK(ps != NULL);
+    ec_ldigest ds;
+    CHECK(ec_logical_digest(a.db, &ps, 1, key, T0 + DAY, &ds) == 0);
+    CHECK(ds.rows == 4 && ds.series == 1);
+
+    part_writer rw;
+    CHECK(pw_begin(&rw, a.db, key, 1) == 0);
+    int64_t rts[2] = {t0, t1};
+    float rv[2] = {f0, f1};
+    CHECK(pw_add(&rw, sid, TSDB_FLOAT32, rts, rv, 2) == 0);
+    part *pr = NULL;
+    CHECK(pw_finish(&rw, 101, 101, 1, &pr) == 0);
+    ec_ldigest dr;
+    CHECK(ec_logical_digest(a.db, &pr, 1, key, T0 + DAY, &dr) == 0);
+    CHECK(!same(ds, dr));
+    part_unref(pr);
+
+    /* 2. Single-bit flip in every canonical field of GT_SUMMARY MUST change the digest! */
+    uint64_t bnum = 200;
+    for (int field = 0; field < 16; field++) {
+        granule m = base;
+        uint64_t tmp;
+        switch (field) {
+        case 0: m.ts_min += 1; break;
+        case 1: m.ts_max += 1; break;
+        case 2: m.count += 1; break;
+        case 3: m.nulls += 1; break;
+        case 4: memcpy(&tmp, &m.fmin, 8); tmp ^= 1; memcpy(&m.fmin, &tmp, 8); break;
+        case 5: memcpy(&tmp, &m.fmax, 8); tmp ^= 1; memcpy(&m.fmax, &tmp, 8); break;
+        case 6: memcpy(&tmp, &m.fsum, 8); tmp ^= 1; memcpy(&m.fsum, &tmp, 8); break;
+        case 7: memcpy(&tmp, &m.fm2, 8); tmp ^= 1; memcpy(&m.fm2, &tmp, 8); break;
+        case 8: memcpy(&tmp, &m.tw_first, 8); tmp ^= 1; memcpy(&m.tw_first, &tmp, 8); break;
+        case 9: memcpy(&tmp, &m.tw_last, 8); tmp ^= 1; memcpy(&m.tw_last, &tmp, 8); break;
+        case 10: memcpy(&tmp, &m.tw_step, 8); tmp ^= 1; memcpy(&m.tw_step, &tmp, 8); break;
+        case 11: memcpy(&tmp, &m.tw_lin, 8); tmp ^= 1; memcpy(&m.tw_lin, &tmp, 8); break;
+        case 12: m.tw_step_ms ^= 1; break;
+        case 13: m.tw_lin_ms ^= 1; break;
+        case 14: m.tw_gap ^= 1; break;
+        case 15: m.sum_first_bits ^= 1; break;
+        }
+        CHECK(granule_summary_valid(&m));
+        part *pm = make_summary_part(a.db, key, sid, &m, bnum++);
+        CHECK(pm != NULL);
+        ec_ldigest dm;
+        CHECK(ec_logical_digest(a.db, &pm, 1, key, T0 + DAY, &dm) == 0);
+        if (same(ds, dm))
+            fprintf(stderr, "FAIL: field %d flip did not change GT_SUMMARY digest!\n", field);
+        CHECK(!same(ds, dm));
+        part_unref(pm);
+    }
+
+    /* 3. Flip sum_last_bits, sum_lnn_delta, sum_lnn_bits, and tw_flags on a GT_LAST_NULL granule. */
+    granule ln = base;
+    ln.tw_flags = GT_SUMMARY | GT_LAST_NULL;
+    ln.sum_last_bits = 0x7fc00001u; /* float32 null pattern */
+    ln.sum_lnn_delta = 1000;
+    ln.sum_lnn_bits = b0;
+    CHECK(granule_summary_valid(&ln));
+    part *pl0 = make_summary_part(a.db, key, sid, &ln, bnum++);
+    CHECK(pl0 != NULL);
+    ec_ldigest dl0;
+    CHECK(ec_logical_digest(a.db, &pl0, 1, key, T0 + DAY, &dl0) == 0);
+    for (int field = 0; field < 4; field++) {
+        granule m = ln;
+        switch (field) {
+        case 0: m.sum_last_bits ^= 1; break;
+        case 1: m.sum_lnn_delta += 1; break;
+        case 2: m.sum_lnn_bits ^= 1; break;
+        case 3: m.tw_flags ^= GT_STRICT_TS; break;
+        }
+        CHECK(granule_summary_valid(&m));
+        part *pm = make_summary_part(a.db, key, sid, &m, bnum++);
+        CHECK(pm != NULL);
+        ec_ldigest dm;
+        CHECK(ec_logical_digest(a.db, &pm, 1, key, T0 + DAY, &dm) == 0);
+        if (same(dl0, dm))
+            fprintf(stderr, "FAIL: lnn field %d flip did not change GT_SUMMARY digest!\n", field);
+        CHECK(!same(dl0, dm));
+        part_unref(pm);
+    }
+    /* GT_LAST_NULL granule digest must differ from non-GT_LAST_NULL granule digest */
+    CHECK(!same(ds, dl0));
+
+    /* 4. Integer summary fields (isum_hi, isq1, isq2) flip check on TSDB_INT64. */
+    uint32_t isid = 0;
+    CHECK(eng_series_ex(a.db, "s_int", TSDB_INT64, 0, &isid) == 0);
+    granule ig;
+    memset(&ig, 0, sizeof ig);
+    ig.series = isid;
+    ig.ts_min = t0;
+    ig.ts_max = t1;
+    ig.count = 2;
+    ig.nulls = 0;
+    ig.imin = 1;
+    ig.imax = 100;
+    ig.isum_lo = 101;
+    ig.isum_hi = 1;
+    ig.isq0 = 10001;
+    ig.isq1 = 2;
+    ig.isq2 = 3;
+    ig.tw_flags = GT_SUMMARY;
+    CHECK(granule_summary_valid(&ig));
+    part *pi0 = make_summary_part(a.db, key, isid, &ig, bnum++);
+    CHECK(pi0 != NULL);
+    ec_ldigest di0;
+    CHECK(ec_logical_digest(a.db, &pi0, 1, key, T0 + DAY, &di0) == 0);
+    for (int field = 0; field < 3; field++) {
+        granule m = ig;
+        if (field == 0) m.isum_hi ^= 1;
+        else if (field == 1) m.isq1 ^= 1;
+        else m.isq2 ^= 1;
+        part *pm = make_summary_part(a.db, key, isid, &m, bnum++);
+        CHECK(pm != NULL);
+        ec_ldigest dm;
+        CHECK(ec_logical_digest(a.db, &pm, 1, key, T0 + DAY, &dm) == 0);
+        CHECK(!same(di0, dm));
+        part_unref(pm);
+    }
+
+    part_unref(pi0);
+    part_unref(pl0);
+    part_unref(ps);
+    printf("summary: GT_SUMMARY differs from raw end rows; 1-bit flip in every canonical field changes digest\n");
+    tw_close(&a);
+}
 #endif
 
 int main(int argc, char **argv)
@@ -568,6 +751,7 @@ int main(int argc, char **argv)
     case_dropafter();
     case_nobelow();
     case_time();
+    case_summary_granules();
     if (failures == 0)
         rm_rf(scratch);
     printf("test_ecdigest: %s (%d failures)\n", failures ? "FAILED" : "ok", failures);
