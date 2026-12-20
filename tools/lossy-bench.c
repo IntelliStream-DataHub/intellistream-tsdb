@@ -154,6 +154,8 @@ static int cmp_f64(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+static void fill_summary_granule(granule *g, uint32_t series, int type, const int64_t *ts, const void *v, size_t n);
+
 /* ---- 1. Self-test: Q2, Q4, Q5, Q6, Q7, deadband & swinging-door error bounds ---- */
 
 static int run_self_test(void)
@@ -464,8 +466,32 @@ static int run_self_test(void)
         }
     }
 
+    /* Summary-granule index encode/parse self-test (format 13 GT_SUMMARY) */
+    {
+        granule sgs[2];
+        size_t sn = 128;
+        int64_t sts[128];
+        float sv32[128];
+        double sv64[128];
+        for (size_t i = 0; i < sn; i++) {
+            sts[i] = 1704067200000LL + (int64_t)i * 1000;
+            sv32[i] = (float)(20.0 + 0.1 * (double)i);
+            sv64[i] = 20.0 + 0.1 * (double)i;
+        }
+        fill_summary_granule(&sgs[0], 0, TSDB_FLOAT32, sts, sv32, sn);
+        fill_summary_granule(&sgs[1], 1, TSDB_FLOAT64, sts, sv64, sn);
+        uint8_t *sbuf = NULL;
+        size_t slen = 0;
+        gix sparsed;
+        if (gix_encode_parsed(sgs, 2, &sbuf, &slen, &sparsed) != 0) {
+            fprintf(stderr, "FAIL summary-granule gix_encode_parsed\n");
+            return 1;
+        }
+        free(sbuf);
+    }
+
     printf("PASS: %zu quantizer specs (f32: %zu, f64: %zu) + rounding modes + monotonicity + zero-crossing codecs + "
-           "deadband (%zu/%zu) + swingdoor (%zu/%zu)\n",
+           "deadband (%zu/%zu) + swingdoor (%zu/%zu) + summary-entries\n",
            checks, nf32, nf64, kdb, nv, ksd, nv);
 
     free(raw32);
@@ -1111,6 +1137,10 @@ static void fill_summary_granule(granule *g, uint32_t series, int type, const in
     g->fsum = fsum;
     g->fm2 = m2;
     granule_twa(type, ts, v, n, g);
+    g->tw_flags |= GT_SUMMARY;
+    size_t w = type_width(type);
+    g->sum_first_bits = slot_get(v, w, 0);
+    g->sum_last_bits = slot_get(v, w, n - 1);
 }
 
 static int run_summary_entries(void)

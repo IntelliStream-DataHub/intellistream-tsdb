@@ -159,6 +159,10 @@ static int partition_has_row(eng *db, int64_t partition, uint32_t series, int64_
                     res = rc;
                     break;
                 }
+                if (granule_is_summary(&gl)) {
+                    res = 1;
+                    break;
+                }
                 rc = granule_read_map(cc, chk[i].p, &gl, 0, ts, NULL, chk[i].p->grows, true);
                 if (rc != 0) {
                     res = rc;

@@ -232,24 +232,36 @@ static inline void cur_heap_sift_down(cursor **h, size_t n, size_t i)
 
 static int64_t cut_of_frozen(const ecd_cut *cuts, size_t ncuts, uint32_t series);
 
-/* Refreshes the cached granule metadata (GW_TIME, series, cutoff, tombstone hit) once when entering granule gi. */
+/* Refreshes the cached granule metadata (GW_TIME, series, cutoff, tombstone hit) once when entering granule gi.
+ * Skips fully expired or whole-tombstone-covered summary granules immediately so they never compete on keys or ties. */
 static inline void cur_refresh(eng *db, cursor *c, bool ttl, bool reencode, const ecd_cut *cuts, size_t ncuts,
                                int64_t now)
 {
-    uint32_t s = cur_series(c);
-    c->mode = eng_series_mode(db, s);
-    gx_load(c->p, c->gi, GW_TIME, &c->gb);
-    c->gb.series = s;
-    if (ttl && s != c->cut_series) {
-        c->cut_series = s;
-        c->g_cut = reencode ? cut_of_frozen(cuts, ncuts, s) : eng_cutoff_at(db, s, now);
+    while (!cur_done(c)) {
+        uint32_t s = cur_series(c);
+        c->mode = eng_series_mode(db, s);
+        gx_load(c->p, c->gi, GW_TIME, &c->gb);
+        c->gb.tw_flags = (uint32_t)gix_get(&c->p->ix, c->gi, GF_FLAGS);
+        c->gb.series = s;
+        if (ttl && s != c->cut_series) {
+            c->cut_series = s;
+            c->g_cut = reencode ? cut_of_frozen(cuts, ncuts, s) : eng_cutoff_at(db, s, now);
+        }
+        int64_t gcut = ttl ? c->g_cut : INT64_MIN;
+        if (granule_is_summary(&c->gb) &&
+            (gcut > c->gb.ts_max || (c->hide.n && tomb_set_covers(&c->hide, s, c->gb.ts_min, c->gb.ts_max)))) {
+            c->gi++;
+            continue;
+        }
+        c->g_filter = gcut > c->gb.ts_min || (c->hide.n && tomb_set_hits(&c->hide, s, c->gb.ts_min, c->gb.ts_max));
+        return;
     }
-    int64_t gcut = ttl ? c->g_cut : INT64_MIN;
-    c->g_filter = gcut > c->gb.ts_min || (c->hide.n && tomb_set_hits(&c->hide, s, c->gb.ts_min, c->gb.ts_max));
 }
 
 static int cur_load(eng *db, codec_ctx *cc, cursor *c, bool reencode)
 {
+    if (granule_is_summary(&c->gb))
+        return TSDB_ERR_INVALID;
     if (!c->ts) {
         c->ts = malloc(c->p->grows * sizeof(int64_t));
         c->v = malloc(c->p->grows * sizeof(uint64_t));
@@ -419,7 +431,8 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
             cur[i].g_cut = INT64_MIN;
             if (!cur_done(&cur[i])) {
                 cur_refresh(db, &cur[i], ttl, reencode, cuts, ncuts, now);
-                active++;
+                if (!cur_done(&cur[i]))
+                    active++;
             }
         }
         use_heap = active > 8;
@@ -492,6 +505,50 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
         const granule *g = &c->gb;
         int64_t gcut = ttl ? c->g_cut : INT64_MIN;
         bool filter = c->g_filter;
+        if (!c->loaded && granule_is_summary(g)) {
+            /* Summary granules have no row payload: drop only when fully expired or covered by a whole tombstone;
+             * refuse partial tombstones or overlapping rows from another cursor cleanly without marking any part
+             * damaged (D2/D3 refine straddling retention cutoffs and refuse writes/partial deletes below horizon). */
+            bool full_tomb = c->hide.n && tomb_set_covers(&c->hide, g->series, g->ts_min, g->ts_max);
+            bool hit_tomb = c->hide.n && tomb_set_hits(&c->hide, g->series, g->ts_min, g->ts_max);
+            bool drop = gcut > g->ts_max || full_tomb;
+            if (!drop) {
+                if (hit_tomb) {
+                    rc = TSDB_ERR_INVALID;
+                    break;
+                }
+                bool overlap = has_bound && bs == g->series && bt <= g->ts_max;
+                if (!overlap && w.pend_n && w.pend_series == g->series) {
+                    bool strict = (g->tw_flags & GT_STRICT_TS) != 0;
+                    overlap = strict ? g->ts_min <= w.pend_ts[w.pend_n - 1] : g->ts_min < w.pend_ts[w.pend_n - 1];
+                }
+                if (!overlap && w.ng && w.idx[w.ng - 1].series == g->series) {
+                    bool strict = (g->tw_flags & GT_STRICT_TS) != 0;
+                    overlap = strict ? g->ts_min <= w.idx[w.ng - 1].ts_max : g->ts_min < w.idx[w.ng - 1].ts_max;
+                }
+                if (overlap) {
+                    rc = TSDB_ERR_INVALID;
+                    break;
+                }
+                if ((rc = pw_copy_granule(&w, c->p, c->gi)) != 0)
+                    break;
+                rows += g->count;
+                copied++;
+            }
+            c->gi++;
+            if (!cur_done(c))
+                cur_refresh(db, c, ttl, reencode, cuts, ncuts, now);
+            if (use_heap) {
+                if (cur_done(c)) {
+                    heap[0] = heap[--hn];
+                    if (hn)
+                        cur_heap_sift_down(heap, hn, 0);
+                } else {
+                    cur_heap_sift_down(heap, hn, 0);
+                }
+            }
+            continue;
+        }
         if (!c->loaded) {
             bool before_rest = !has_bound || g->series < bs || (g->series == bs && g->ts_max < bt);
             /* Copied only where one writer given these rows would cut them the same way (pw_copy_fits): a granule
@@ -704,13 +761,13 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
                 rc = cur_skip(db, cc, d, reencode);
                 if (rc)
                     break;
+                if (!d->loaded && !cur_done(d))
+                    cur_refresh(db, d, ttl, reencode, cuts, ncuts, now);
                 if (cur_done(d)) {
                     heap[0] = heap[--hn];
                     if (hn)
                         cur_heap_sift_down(heap, hn, 0);
                 } else {
-                    if (!d->loaded)
-                        cur_refresh(db, d, ttl, reencode, cuts, ncuts, now);
                     cur_heap_sift_down(heap, hn, 0);
                 }
             }

@@ -1125,8 +1125,8 @@ Float sums and spreads are combined granule by granule, and their last bits depe
   interval older than the horizon and closed (no row in a memtable or a WAL segment that may replay: the `wtail` rule)
   becomes one summary granule; later merges copy them verbatim. A settled `.ec` part is a barrier as today; summarizing
   settled data goes through the R10 re-encode path, leader-made on a cluster EC volume.
-- **Format**: a new kind of index entry (zero-length blocks plus a flag in `GF_FLAGS`): a `FORMAT_VERSION` bump to the
-  next free version (12 today; `requires=summary` alone would be a weaker guard), `gix_parse`, `tests/test_gindex.c`,
+- **Format**: a new kind of index entry (zero-length blocks plus a flag in `GF_FLAGS`): a `FORMAT_VERSION` bump to
+  13 (`requires=summary` alone would be a weaker guard), `gix_parse`, `tests/test_gindex.c`,
   `fuzz_part`, `pw_copy_fits`, the stats sweeper and the class rate measurement (summarized partitions are left out, or
   a series would jump to a longer class).
 - **Types**: float32, float64, int64, counter (integer sums stay exact). Not bool and state in the first version.
@@ -1504,7 +1504,7 @@ invariant or mutant that guards it is named.
 | O11 | The exhaustive float32 test runs in under a minute multithreaded | L1 |
 | O12 | Site plan Q10: a site's finer entry below central rows stamped past the change's now (a future-boundary drop, a site delete before the change whose frame central has not applied yet (X1, W15), a held delete with a fast clock, RS-7's rows kept past a site restore, whose floors only central knows: section 12) | site plan, owner |
 | O13 | The class switch's search reads part indexes unguarded today; L3's guard fixes it, until then it is the owner's | L3, owner |
-| O14 | Which `FORMAT_VERSION` phase D takes (12 is taken by Option B `BLK_QUANT_STEP`; 13 is next free) | D0 |
+| O14 | Which `FORMAT_VERSION` phase D takes | **Resolved in D1**: Phase D took 13 (`GT_SUMMARY` summary granules) |
 | O15 | Whether readers of the change feed other than the site shipper will ever need to say a row's bound (X1: today only the shipper does) | owner |
 | O16 | How a restored site gets central's histories for SR3's way back when no path leads from central to it (a diode). See site plan Q11 (recommended: a file per site written by the central operator with `tsdb site status`, recorded at the site with `feed new-id` before it writes or ships) | site plan Q11, owner |
 | O17 | Whether L2's pin (C1) also closes the same window for SERIES, STATE and RETENTION (a leader's record written after its commit while a flush marks the segment applied), or a task of its own does; found in round 28, not checked by a test yet | L2, owner |

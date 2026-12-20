@@ -821,12 +821,20 @@ static void test_sealed(void)
     };
     for (size_t k = 0; k < sizeof lay / sizeof *lay; k++) {
         granule s = g[lay[k].i];
-        if (lay[k].field == 0)
+        if (lay[k].field == 0) {
             g[lay[k].i].off = lay[k].val;
-        else if (lay[k].field == 1)
+        } else if (lay[k].field == 1) {
             g[lay[k].i].ts_len = (uint32_t)lay[k].val;
-        else
+        } else {
+            /* format 13: gix_parse / gix_encode strictly refuse a normal granule with ts_len == val_len == 0 */
             g[lay[k].i].ts_len = g[lay[k].i].val_len = 0;
+            uint8_t *enc = NULL;
+            size_t elen = 0;
+            CHECK(gix_encode(g, p->ng, &enc, &elen) == TSDB_ERR_CORRUPT && enc == NULL);
+            bad_cases++;
+            g[lay[k].i] = s;
+            continue;
+        }
         img = rebuild(orig, p, g, p->ng, &blen);
         CHECK(img != NULL);
         int rc = img ? open_image(db, bad, p, img, blen) : 0;
@@ -836,6 +844,71 @@ static void test_sealed(void)
         bad_cases++;
         free(img);
         g[lay[k].i] = s;
+    }
+    /* Crafted stride-0 summary index with constant GT_SUMMARY and sloped GF_TSMIN claiming 10^8 granules must be
+     * refused immediately by part_open_ec (via gix_parse's stride-0 cap). */
+    {
+        uint8_t ixbuf[256];
+        size_t ip = 0;
+        memset(ixbuf, 0, sizeof ixbuf);
+        ixbuf[ip++] = 1; /* nruns = 1 */
+        for (int f = 0; f < GF_N; f++) {
+            uint8_t w = 0, sk = 0;
+            uint64_t base = 0, slope = 0;
+            if (f == GF_COUNT)
+                base = 1;
+            else if (f == GF_FLAGS)
+                base = GT_SUMMARY;
+            else if (f == GF_TSMIN) {
+                base = 1000;
+                sk = 128;
+                slope = 2; /* zigzag(+1) */
+            }
+            ixbuf[ip++] = w;
+            ixbuf[ip++] = sk;
+            uint64_t v = base;
+            while (v >= 0x80) {
+                ixbuf[ip++] = (uint8_t)(v | 0x80);
+                v >>= 7;
+            }
+            ixbuf[ip++] = (uint8_t)v;
+            if (sk & 128) {
+                uint64_t sl = slope;
+                while (sl >= 0x80) {
+                    ixbuf[ip++] = (uint8_t)(sl | 0x80);
+                    sl >>= 7;
+                }
+                ixbuf[ip++] = (uint8_t)sl;
+            }
+        }
+        while (ip % 4)
+            ixbuf[ip++] = 0;
+        ip += 8; /* rser[0]=0, rstart[0]=0 */
+        while (ip % 8)
+            ixbuf[ip++] = 0;
+        size_t tlen = F - (HL + il);
+        size_t rlen = len - R;
+        size_t blen = HL + ip + tlen + FL + rlen;
+        uint8_t *img = calloc(1, blen);
+        CHECK(img != NULL);
+        if (img) {
+            memcpy(img, orig, HL);
+            memcpy(img + HL, ixbuf, ip);
+            memcpy(img + HL + ip, orig + HL + il, tlen);
+            part_footer nf;
+            memcpy(&nf, orig + F, FL);
+            nf.index_len = ip;
+            nf.ngranules = 100000000u;
+            nf.rows = 100000000u;
+            nf.min_ts = 1000;
+            nf.max_ts = 1000 + 99999999LL;
+            memcpy(img + HL + ip + tlen, &nf, FL);
+            memcpy(img + HL + ip + tlen + FL, orig + R, rlen);
+            reseal(img, blen);
+            CHECK(open_image(db, bad, p, img, blen) == TSDB_ERR_CORRUPT);
+            bad_cases++;
+            free(img);
+        }
     }
 #undef EDIT
 #undef SET64

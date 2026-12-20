@@ -87,6 +87,14 @@ bool tomb_set_hits(const tomb_set *s, uint32_t series, int64_t lo, int64_t hi)
     return i < s->n && s->t[i].series == series && s->t[i].start <= hi;
 }
 
+bool tomb_set_covers(const tomb_set *s, uint32_t series, int64_t lo, int64_t hi)
+{
+    size_t i = tomb_set_seek(s, series, lo);
+    if (i >= s->n || s->t[i].series != series || s->t[i].start > lo)
+        return false;
+    return s->t[i].end > hi || (hi == INT64_MAX && s->t[i].end == INT64_MAX);
+}
+
 size_t tomb_set_filter(const tomb_set *s, uint32_t series, int64_t cutoff, int64_t *ts, uint8_t *v, size_t w,
                        size_t n)
 {

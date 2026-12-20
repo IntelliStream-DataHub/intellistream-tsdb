@@ -689,23 +689,29 @@ static int sfill_prepare(sfill *f)
     if (gix_parse(idx, il, p->ng, &f->shadow->ix) != 0)
         return fail_part(f, TSDB_ERR_CORRUPT, "its index does not parse");
     f->shadow->ng = p->ng;
-    f->ng = p->ng;
-    if (!(f->g = calloc(f->ng, sizeof *f->g)))
+    if (p->ng && !(f->g = calloc(p->ng, sizeof *f->g)))
         return TSDB_ERR_NOMEM;
     f->pc = partition_class(db, p->partition);
     int64_t lo, hi;
     partition_range(db, p->partition, &lo, &hi);
-    uint32_t maxlen = 0;
+    uint32_t maxlen = 0, ng_pay = 0;
     const gix *ix = &f->shadow->ix;
     for (uint32_t r = 0; r < ix->nruns; r++) {
-        uint32_t s = ix->rser[r], i = gix_rstart(ix, r), j = r + 1 < ix->nruns ? gix_rstart(ix, r + 1) : f->ng;
+        uint32_t s = ix->rser[r], i = gix_rstart(ix, r), j = r + 1 < ix->nruns ? gix_rstart(ix, r + 1) : p->ng;
         bool strict = eng_series_mode(db, s) != TS_MODE_DUP;
         for (uint32_t k = i; k < j; k++) {
             granule g;
-            gx_load(f->shadow, k, GW_LOC | GW_TIME, &g);
-            gran *e = &f->g[k];
-            *e = (gran){.off = g.off, .len = g.ts_len + g.val_len, .crc = g.crc, .idx = k};
-            maxlen = MAX(maxlen, e->len);
+            gx_load(f->shadow, k, GW_LOC | GW_TIME | GW_SUM, &g);
+            bool is_sum = granule_is_summary(&g);
+            gran *e = NULL;
+            if (is_sum) {
+                if (!granule_summary_valid(&g))
+                    return fail_part(f, TSDB_ERR_CORRUPT, "series %u: summary granule %u is invalid", s, k);
+            } else {
+                e = &f->g[ng_pay++];
+                *e = (gran){.off = g.off, .len = g.ts_len + g.val_len, .crc = g.crc, .idx = k};
+                maxlen = MAX(maxlen, e->len);
+            }
             if (g.ts_min > g.ts_max ||
                 (k > i && (strict ? g.ts_min <= gx_ts_max(f->shadow, k - 1) : g.ts_min < gx_ts_max(f->shadow, k - 1))))
                 return fail_part(f, TSDB_ERR_CORRUPT, "series %u: granules out of time order", s);
@@ -721,10 +727,13 @@ static int sfill_prepare(sfill *f)
                 return fail_part(f, TSDB_ERR_CORRUPT,
                                  "series %u: rows %" PRId64 " .. %" PRId64 " in a partition of another class than "
                                  "CLASSES gives them", s, g.ts_min, g.ts_max);
-            e->decode = true;
+            if (!is_sum)
+                e->decode = true;
         }
     }
-    qsort(f->g, f->ng, sizeof *f->g, gran_cmp);
+    f->ng = ng_pay;
+    if (f->ng)
+        qsort(f->g, f->ng, sizeof *f->g, gran_cmp);
     for (uint32_t k = 0; k < f->ng; k++) {
         const gran *e = &f->g[k];
         if (e->len == 0 || e->off < f->hl || e->off + e->len > f->toff ||

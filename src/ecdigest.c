@@ -1076,7 +1076,11 @@ int ecdigest_job_check(eng *db, const ecd_job *j, ec_ldigest *got, size_t *bad)
                            * leave */
         for (uint32_t g = 0; g < set[i]->ng && !rot && ecdigest_mutant != ECDIGEST_MUT_NOCRCWALK; g++) {
             granule gr;
-            gx_load(set[i], g, GW_LOC, &gr);
+            gx_load(set[i], g, GW_LOC | GW_SUM, &gr);
+            if (granule_is_summary(&gr)) {
+                rot = !granule_summary_valid(&gr);
+                continue;
+            }
             uint64_t len = (uint64_t)gr.ts_len + gr.val_len;
             rot = gr.off < sizeof(part_header) || gr.off > set[i]->index_off || len > set[i]->index_off - gr.off ||
                   (uint32_t)xxh64(set[i]->map + gr.off, len, 0) != gr.crc;
@@ -1160,7 +1164,11 @@ bool ecdigest_copy_rotted(eng *db, const char *name)
     bool rot = false;
     for (uint32_t g = 0; g < p->ng && !rot; g++) {
         granule gr;
-        gx_load(p, g, GW_LOC, &gr);
+        gx_load(p, g, GW_LOC | GW_SUM, &gr);
+        if (granule_is_summary(&gr)) {
+            rot = !granule_summary_valid(&gr);
+            continue;
+        }
         uint64_t len = (uint64_t)gr.ts_len + gr.val_len;
         rot = gr.off < sizeof(part_header) || gr.off > p->index_off || len > p->index_off - gr.off ||
               (uint32_t)xxh64(p->map + gr.off, len, 0) != gr.crc;

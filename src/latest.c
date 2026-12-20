@@ -159,6 +159,55 @@ static int tombs_for(const lctx *x, const part *p, uint32_t series, tomb_set *h)
 /* Decodes granule s->cur whole, without the rows its tombstones hide, as the source's rows. Reuses s->dts/s->dv. */
 static int src_decode(lctx *x, lsrc *s, uint32_t series)
 {
+    if (gx_is_summary(s->p, s->cur)) {
+        granule gb;
+        memset(&gb, 0, sizeof gb);
+        gx_load(s->p, s->cur, GW_TIME | GW_LOC | GW_STAT | GW_SUM, &gb);
+        if (!granule_summary_valid(&gb))
+            return TSDB_ERR_CORRUPT;
+        if (s->dts_cap < 3) {
+            int64_t *ts = realloc(s->dts, 3 * sizeof *ts);
+            if (!ts)
+                return TSDB_ERR_NOMEM;
+            s->dts = ts;
+            s->dts_cap = 3;
+        }
+        if (s->dv_cap < 3 * x->w) {
+            uint8_t *v = realloc(s->dv, 3 * x->w);
+            if (!v)
+                return TSDB_ERR_NOMEM;
+            s->dv = v;
+            s->dv_cap = 3 * x->w;
+        }
+        size_t n = 0;
+        uint64_t null_slot = type_null(x->type);
+        uint64_t first_slot = (gb.tw_flags & GT_FIRST_NULL) ? null_slot : gb.sum_first_bits;
+        uint64_t last_slot = (gb.tw_flags & GT_LAST_NULL) ? null_slot : gb.sum_last_bits;
+        if (gb.count >= 2) {
+            s->dts[n] = gb.ts_min;
+            slot_put(s->dv, x->w, n, first_slot);
+            n++;
+        }
+        if ((gb.tw_flags & GT_LAST_NULL) && gb.nulls < gb.count) {
+            int64_t lnn_ts = (int64_t)((uint64_t)gb.ts_max - gb.sum_lnn_delta);
+            if (n == 0 || lnn_ts > gb.ts_min) {
+                s->dts[n] = lnn_ts;
+                slot_put(s->dv, x->w, n, gb.sum_lnn_bits);
+                n++;
+            }
+        }
+        s->dts[n] = gb.ts_max;
+        slot_put(s->dv, x->w, n, last_slot);
+        n++;
+        if (s->h.n)
+            n = tomb_set_filter(&s->h, series, INT64_MIN, s->dts, s->dv, x->w, n);
+        s->ts = s->dts;
+        s->v = s->dv;
+        s->n = n;
+        s->dec = true;
+        s->idx = false;
+        return 0;
+    }
     uint32_t cnt = gx_count(s->p, s->cur);
     size_t need_ts = cnt ? cnt : 1;
     size_t need_v = need_ts * x->w;

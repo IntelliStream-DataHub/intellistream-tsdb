@@ -7,19 +7,19 @@ protocol** (what tsdbd and its clients say to each other). Both have a version n
 | | where | now |
 |---|---|---|
 | release version | the file `VERSION`, `tsdb.h` (`TSDB_VERSION`), `tsdbd --version`, `tsdb --version` | 0.12.1 (unreleased dev tree) |
-| disk format version (`disk`) | `FORMAT_VERSION` in `src/internal.h`, in the `META` and `MANIFEST` files | 12 (next release; 0.12.x wrote 11, 0.11.0 wrote 10, 0.10.x wrote 9, 0.9.0 and 0.9.1 wrote 8) |
+| disk format version (`disk`) | `FORMAT_VERSION` in `src/internal.h`, in the `META` and `MANIFEST` files | 13 (next release; 0.12.x wrote 11, 0.11.0 wrote 10, 0.10.x wrote 9, 0.9.0 and 0.9.1 wrote 8) |
 | metadata snapshot version (`meta`) | `META_SNAP_VERSION` in `server/meta.h`, in cluster snapshots and `meta.snap` | 14 |
 | peer protocol version (`peer`) | `PL_CL_VERSION` in `server/peerlink.h` (covers client ops too, via forwarding) | 14 |
 | wire protocol version | `TSDB_PROTOCOL_VERSION` in `include/tsdb_protocol.h`, answered to `HELLO` | 17 |
 | oldest protocol spoken (the floor) | `TSDB_PROTOCOL_MIN` in `include/tsdb_protocol.h` | 16 |
 | embedded C ABI version | `TSDB_ABI_VERSION` in `include/tsdb.h`, `tsdb_abi_version()` | 9 |
-| compat triple (`disk meta peer`) | `src/compat_triple.h`, `tsdbd --compat`, `tsdb --compat` | `12 14 14` (`level 1`) |
+| compat triple (`disk meta peer`) | `src/compat_triple.h`, `tsdbd --compat`, `tsdb --compat` | `13 14 14` (`level 1`) |
 
 **What each release reads and speaks:**
 
 | release | reads disk format | wire protocol (floor) | embedded C ABI | clients it talks to |
 |---|---|---|---|---|
-| next (unreleased) | 12 (export/import from 0.12.x) | 17 (16) | 9 | protocol 16 and 17 clients |
+| next (unreleased) | 13 (export/import from 0.12.x) | 17 (16) | 9 | protocol 16 and 17 clients |
 | 0.12.x | 11 | 16 (16) | 8 | protocol 16 only |
 | 0.11.0 | 10 | 15 (12) | 7 | clients and servers of protocol 12, 13, 14 and 15 |
 | 0.10.1 | 9 (a format-8 database after `tsdb <dir> upgrade`, below) | 14 (12) | 7 | clients and servers of protocol 12, 13 and 14 |
@@ -71,6 +71,7 @@ the feed refuses the directory.
 
 | version | what changed |
 |---|---|
+| 13 | Summary granules (`GT_SUMMARY`, exact 64-bit end-row and last-non-null index fields `GF_SFIRST`..`GF_SLNNVAL`) in the packed granule index (`src/gindex.c`, Phase D downsampling). Older binaries do not know `GT_SUMMARY` or the new index fields and refuse format-13 databases at open |
 | 12 | `BLK_QUANT_STEP` (block kind 21): lossless arbitrary-step integer-grid / constant-slope-RLE float32/float64 value block codec (`src/quant.c`, Option B lossy storage). Older binaries do not know block kind 21 and must refuse format-12 databases at open |
 | 11 | `BLK_INT_FOR` (18), `BLK_BOOL_PACK` (19), `BLK_TS_FOR_BP` (20), dividing decimal/binary scales, and removal of the format-8 24-byte part-header reader |
 | 10 | columnar WAL records (kind 2, `WAL_KIND_COL`: a batch of 256 rows or more as column streams, zstd-compressed; `docs/design-cdc.md` 2.1) and the `F64_FOR` flag (0x40) in the scale byte of float64 fixed-point blocks (`BLK_F64_DECIMAL`, `docs/design.md`); nothing else: the other files are those of 9. The number went up so that 0.10.x refuses the database at open (a 0.10.x binary read a columnar record as a torn WAL tail and would have cut acknowledged rows without a word) |

@@ -203,7 +203,7 @@ have to be unpacked are unpacked in parallel.
 
 More detail: [docs/design.md](docs/design.md).
 
-**Version 0.12.x** ([CHANGELOG.md](CHANGELOG.md)) speaks wire protocol 16 (floor 16, protocol 16 only) and writes disk format 11; the unreleased development tree writes disk format 12 (earlier formats, including
+**Version 0.12.x** ([CHANGELOG.md](CHANGELOG.md)) speaks wire protocol 16 (floor 16, protocol 16 only) and writes disk format 11; the unreleased development tree writes disk format 13 (earlier formats, including
 0.12.x's format 11, carry over by export with the release that wrote them and import here; see
 [docs/compatibility.md](docs/compatibility.md)). Building on 0.10.x's latest-value cache, statistics and metadata group,
 0.11.0 adds replicated and erasure-coded cluster volumes with failover, leadership transfers, copy moves and snapshot

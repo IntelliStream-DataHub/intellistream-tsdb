@@ -102,6 +102,46 @@ int lf_granule(lfold **lf, size_t *n, size_t *cap, uint32_t series, int type, co
     return 0;
 }
 
+int lf_summary(lfold **lf, size_t *n, size_t *cap, uint32_t series, int type, const granule *sg)
+{
+    if (!sg || !sg->count)
+        return 0;
+    lfold *f;
+    if (*n && (*lf)[*n - 1].series == series) {
+        f = &(*lf)[*n - 1];
+    } else {
+        if (*n == *cap) {
+            size_t c = *cap ? 2 * *cap : 64;
+            lfold *x = realloc(*lf, c * sizeof *x);
+            if (!x)
+                return TSDB_ERR_NOMEM;
+            *lf = x;
+            *cap = c;
+        }
+        f = &(*lf)[(*n)++];
+        memset(f, 0, sizeof *f);
+        f->series = series;
+    }
+    if (sg->nulls < sg->count) {
+        f->flags |= LF_R;
+        if (!(sg->tw_flags & GT_LAST_NULL)) {
+            f->r_ts = sg->ts_max;
+            f->r_slot = type == TSDB_FLOAT32 ? (uint32_t)sg->sum_last_bits : sg->sum_last_bits;
+        } else {
+            f->r_ts = (int64_t)((uint64_t)sg->ts_max - sg->sum_lnn_delta);
+            f->r_slot = type == TSDB_FLOAT32 ? (uint32_t)sg->sum_lnn_bits : sg->sum_lnn_bits;
+        }
+    }
+    if (sg->nulls > 0) {
+        if (!(f->flags & LF_N)) {
+            f->flags |= LF_N;
+            f->n_lo = sg->ts_min;
+        }
+        f->n_hi = sg->ts_max;
+    }
+    return 0;
+}
+
 /* ---- pages and entries (the caller holds latest_rw; pages are made only for writing) ---- */
 
 /* Lazy-zero anonymous mapping on Linux (2 MiB-aligned + MADV_HUGEPAGE so the 2 MiB entry array
@@ -811,7 +851,7 @@ static int build_block(eng *db, ltab *t, uint32_t b0, uint32_t b1)
         uint32_t g = (uint32_t)pg->e[2 * i + 1];
         int type = eng_series_type(db, b0 + k);
         granule gb;
-        gx_load(p, g, GW_TWEND | GW_STAT, &gb);
+        gx_load(p, g, GW_TWEND | GW_STAT | GW_SUM, &gb);
         uint32_t cnt = gx_count(p, g);
         bool unknown = true;
         int64_t bound = ts;
@@ -820,6 +860,9 @@ static int build_block(eng *db, ltab *t, uint32_t b0, uint32_t b1)
             bound = gb.nulls == cnt && ts != INT64_MIN ? ts - 1 : ts;
         } else if (type < 0) {
             bound = ts;
+        } else if (granule_is_summary(&gb) && !(gb.tw_flags & GT_LAST_NULL)) {
+            slot = type == TSDB_FLOAT32 ? (uint32_t)gb.sum_last_bits : gb.sum_last_bits;
+            unknown = false;
         } else if (gb.tw_flags & GT_LAST_NULL) {
             ts_mode sm = eng_series_mode(db, b0 + k);
             if (sm == TS_MODE_UNIQUE) {

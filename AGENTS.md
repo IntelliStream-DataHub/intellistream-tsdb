@@ -1101,7 +1101,7 @@ cgroup, so `nice` does not keep your work out of its way.
   (`--tier`) and `storage.tier.cache` in R15.
 - `src/compat_triple.h`, `server/statever.h`, `server/cupgrade.[ch]`, `server/cprepare.[ch]`, `tools/check-compat.sh`
   (`tests/data/compat.txt`, `tests/test_statever.c`, `tests/test_check_compat.sh`; P1): folded compat triple
-  `(FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION)` (`12 14 13`, `tsdbd --compat`), `HELLO` v12 + `F_HELLO_REJECT`,
+  `(FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION)` (`13 14 14`, `tsdbd --compat`), `HELLO` v12 + `F_HELLO_REJECT`,
   `HBS_BUILD` (section `13`), `CLUSTER_VERSION` (`META_LEVEL` via `upgrade finish`), `tsdb_cluster_builds_mixed_seconds`,
   resumable `node prepare` Raft-leader duty (margin and voter-majority check, re-checked for READY with `prepared_unsafe` in `UPGRADE_STATUS` byte 3, hold, leadership/Raft hand-off, `balance.c` exclusion; mutants `preparenoquorum`, `make prepare-mutants`), `META_OP_COMPAT` (`upgrade finish` records the triple every member runs after an in-place window: the recorded triple changes by nothing else, and the op clears any prepare; `tests/upgrade/inplace.sh`, peer and level+peer builds; `make upgrade-window-mutants`: `finishnounheard finishnocompat`),
   read-only per-server state-file version preflight (`STATEVER_WINDOW_MSG`), and `tests/data/meta-snap-v14.bin`.
@@ -2061,7 +2061,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `include/tsdb.h`, the binaries and the manifests of the clients and the connector. A release is cut by
   `docs/release.md`; what 0.9.x and 1.0 promise is `docs/compatibility.md`; the notes are `CHANGELOG.md`.
   `make dist` names the tarball `tsdb-VERSION-x86_64-linux.tar.gz`.
-- The on-disk format is version 12 (`FORMAT_VERSION`; earlier versions including 8, 9, 10, and 11 are refused at open
+- The on-disk format is version 13 (`FORMAT_VERSION`; earlier versions including 8, 9, 10, 11, and 12 are refused at open
   with a message naming both versions, export with the release that wrote the database and import here;
   `EXPORT_ONLY_FORMAT_VERSION` = 9 names 0.10.x; `test_damage` `test_format_version` tests format refusal, refusal of
   legacy 24-byte format-8 part headers naming 0.12.x / `optimize` / export-import, and `TSDB_V010_CLI`

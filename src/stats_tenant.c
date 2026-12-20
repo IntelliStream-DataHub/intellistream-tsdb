@@ -1159,6 +1159,8 @@ static void entries_sum(const gix *gx, uint32_t a, uint32_t b, uint8_t wid, tent
     for (uint32_t e = a; e < b; e++) {
         cnt += gix_get(gx, e, GF_COUNT);
         x->nulls += gix_get(gx, e, GF_NULLS);
+        if (gix_get(gx, e, GF_FLAGS) & GT_SUMMARY)
+            continue;
         x->ts += gix_get(gx, e, GF_TSLEN);
         x->val += gix_get(gx, e, GF_VALLEN);
     }

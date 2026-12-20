@@ -1628,8 +1628,16 @@ static __attribute__((noinline)) int observe_at(eng *db, part *p)
         if (j <= i || s >= nser || (r > 0 && s <= p->ix.rser[r - 1]))
             continue;
         size_t n = 0;
-        for (uint32_t x = i; x < j; x++)
+        bool has_sum = false;
+        for (uint32_t x = i; x < j; x++) {
+            if (gx_is_summary(p, x)) {
+                has_sum = true;
+                break;
+            }
             n += gx_count(p, x);
+        }
+        if (has_sum)
+            continue; /* summarized partitions excluded from rate measurement */
         int64_t tmin = gx_ts_min(p, i), tmax = gx_ts_max(p, j - 1);
         double rate = (double)tmax - (double)tmin >= len / 2 ? (double)n / len : rate_of(n, tmin, tmax);
         if (rate < 0)
@@ -1674,6 +1682,8 @@ static int check_granule(eng *db, codec_ctx *cc, int64_t *ts, const part *p, con
         return 0;
     if (c != pc || cls_at(db, s, g->ts_max, &flo, &fhi) != pc)
         return check_fail(p, s, "rows in a partition of another class than CLASSES gives them", g->ts_min, g->ts_max);
+    if (granule_is_summary(g))
+        return 0; /* summary granule has no payload; [ts_min, ts_max] already checked */
     int rc = granule_read(cc, p, g, 0, ts, NULL, p->grows, db->opt.verify_checksums); /* ts holds grows */
     if (rc) {
         fprintf(stderr, "tsdb: part %s: series %u: a granule does not decode (%d)\n", p->name, s, rc);

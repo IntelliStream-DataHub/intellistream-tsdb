@@ -1392,6 +1392,32 @@ static void run(rec *r, codec_ctx *c)
             free(ix);
             free(gi);
         }
+        /* summary granule index encoding (GT_SUMMARY, 0 payload bytes, exact end-row/lnn fields) */
+        if ((x->type == TSDB_FLOAT32 || x->type == TSDB_FLOAT64 || x->type == TSDB_INT64) && x->n >= 2) {
+            granule sg[2];
+            memset(sg, 0, sizeof sg);
+            granule_stats(x->type, x->v, x->n, &sg[0]);
+            granule_twa(x->type, x->ts, x->v, x->n, &sg[0]);
+            sg[0].series = 0;
+            sg[0].count = (uint32_t)x->n;
+            sg[0].ts_min = x->ts[0];
+            sg[0].ts_max = x->ts[x->n - 1];
+            sg[0].tw_flags |= GT_SUMMARY | GT_STRICT_TS;
+            sg[0].sum_first_bits = w == 4 ? ((const uint32_t *)x->v)[0] : ((const uint64_t *)x->v)[0];
+            sg[0].sum_last_bits = w == 4 ? ((const uint32_t *)x->v)[x->n - 1] : ((const uint64_t *)x->v)[x->n - 1];
+            if ((sg[0].tw_flags & GT_LAST_NULL) && sg[0].nulls < sg[0].count) {
+                sg[0].sum_lnn_delta = 1;
+                sg[0].sum_lnn_bits = sg[0].sum_first_bits;
+            }
+            sg[1] = sg[0];
+            sg[1].series = 1;
+            sg[1].count = MAX_GRANULE_ROWS + 17;
+            uint8_t *ix = NULL;
+            size_t ilen = 0;
+            CHECK(gix_encode(sg, 2, &ix, &ilen) == 0);
+            put(r, "granule index summary", x->name, ix, ilen);
+            free(ix);
+        }
         /* TWA areas and LTTB picks (simd.c): gaps beyond 2^55 (dt rounds when converted), large time
          * offsets, every short prefix (the lanes' tails), equal areas (cy == ay: the area follows y alone) */
         /* Then a timeline across all of int64 (TSDB_TS_MIN is INT64_MIN): from near INT64_MIN, one jump of

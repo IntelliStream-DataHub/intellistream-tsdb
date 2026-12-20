@@ -4095,7 +4095,7 @@ static int requant_scan_series(eng *db, uint32_t sid, int stype, const quant_cfg
                 granule g;
                 if ((rc = gx_load_g(p, "requantize", gi, GW_LOC, &g)) != 0)
                     break;
-                if (g.count == 0)
+                if (g.count == 0 || granule_is_summary(&g))
                     continue;
                 if ((rc = granule_read(cc, p, &g, stype, ts_buf, v_buf, db->granule_rows, true)) != 0)
                     break;

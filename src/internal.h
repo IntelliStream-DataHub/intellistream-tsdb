@@ -48,8 +48,9 @@ typedef struct eng eng;
  * instead). The files are otherwise those of 9; a part written by this release says FORMAT_VERSION in its header and
  * footer. Databases of older versions are refused: export with the release that wrote them and import here.
  * 11: BLK_INT_FOR, BLK_BOOL_PACK, BLK_TS_FOR_BP, dividing scales, and 6-bit codec kind; 12: BLK_QUANT_STEP (kind 21,
- * lossless arbitrary-step integer-grid / constant-slope-RLE float32/float64 block codec for Option B lossy). */
-#define FORMAT_VERSION 12
+ * lossless arbitrary-step integer-grid / constant-slope-RLE float32/float64 block codec for Option B lossy);
+ * 13: summary granules (GT_SUMMARY, exact 64-bit summary end-row and last-non-null index fields GF_SFIRST..GF_SLNNVAL). */
+#define FORMAT_VERSION 13
 #ifdef TSDB_TEST_BUMP_FORMAT_DISK
 #if !defined(TSDB_TEST_HOOKS) || defined(RELEASE) || defined(TSDB_RELEASE)
 #error "TSDB_TEST_BUMP_FORMAT_DISK must not be enabled in release builds"
@@ -765,9 +766,39 @@ typedef struct granule {
     uint64_t tw_step_ms, tw_lin_ms;
     uint32_t tw_gap;
     uint32_t tw_flags;
+    /* Summary granule exact end-row and last-non-null fields (GT_SUMMARY only; 0 on normal granules). */
+    uint64_t sum_first_bits; /* exact 64-bit slot bits of first row (GT_SUMMARY only; 0 on normal) */
+    uint64_t sum_last_bits;  /* exact 64-bit slot bits of last row (GT_SUMMARY only; 0 on normal) */
+    uint64_t sum_lnn_delta;  /* ts_max - last_non_null_ts when (GT_LAST_NULL && nulls < count), else 0 */
+    uint64_t sum_lnn_bits;   /* exact 64-bit slot bits of last non-null row when (GT_LAST_NULL && nulls < count), else 0 */
 } granule;
-_Static_assert(sizeof(granule) == 160, "granule must be 160 bytes");
-enum { GT_FIRST_NULL = 1, GT_LAST_NULL = 2, GT_STRICT_TS = 4 };
+_Static_assert(sizeof(granule) == 192, "granule must be 192 bytes");
+enum { GT_FIRST_NULL = 1, GT_LAST_NULL = 2, GT_STRICT_TS = 4, GT_SUMMARY = 8 };
+#define GT_VALID_MASK (GT_FIRST_NULL | GT_LAST_NULL | GT_STRICT_TS | GT_SUMMARY)
+static inline bool granule_is_summary(const struct granule *g)
+{
+    return (g->tw_flags & GT_SUMMARY) != 0;
+}
+static inline bool granule_summary_valid(const struct granule *g)
+{
+    if (!(g->tw_flags & GT_SUMMARY) || (g->tw_flags & ~GT_VALID_MASK))
+        return false;
+    if (g->count == 0 || g->nulls > g->count || g->ts_min > g->ts_max)
+        return false;
+    if (g->nulls == g->count && (!(g->tw_flags & GT_FIRST_NULL) || !(g->tw_flags & GT_LAST_NULL)))
+        return false;
+    if (g->nulls == 0 && (g->tw_flags & (GT_FIRST_NULL | GT_LAST_NULL)))
+        return false;
+    if (g->ts_len != 0 || g->val_len != 0 || g->off != 0 || g->crc != 0)
+        return false;
+    uint64_t span = (uint64_t)g->ts_max - (uint64_t)g->ts_min;
+    if (g->sum_lnn_delta > span)
+        return false;
+    if ((!(g->tw_flags & GT_LAST_NULL) || g->nulls == g->count) &&
+        (g->sum_lnn_delta != 0 || g->sum_lnn_bits != 0))
+        return false;
+    return true;
+}
 /* The time-weighted statistics of a granule's rows (n >= 1, ts strictly increasing). */
 void granule_twa(int type, const int64_t *ts, const void *v, size_t n, struct granule *g);
 /* Granules of at most TWA_SEQ_MAX points add their segments' areas one after another (twa.c, compiled once: the
@@ -833,6 +864,8 @@ void tomb_set_free(tomb_set *s);
 size_t tomb_set_seek(const tomb_set *s, uint32_t series, int64_t ts);
 /* whether a range of `series` intersects [lo, hi] */
 bool tomb_set_hits(const tomb_set *s, uint32_t series, int64_t lo, int64_t hi);
+/* whether a coalesced range of `series` completely covers [lo, hi] */
+bool tomb_set_covers(const tomb_set *s, uint32_t series, int64_t lo, int64_t hi);
 /* Keeps the rows (ts ascending, slots of width w) at or after `cutoff` that no
  * range of `series` covers, in place; returns how many remain. */
 size_t tomb_set_filter(const tomb_set *s, uint32_t series, int64_t cutoff, int64_t *ts, uint8_t *v, size_t w,
@@ -846,11 +879,12 @@ size_t tomb_set_filter(const tomb_set *s, uint32_t series, int64_t cutoff, int64
  * heap, so the index pages stay shared page cache as before. */
 enum { GF_COUNT, GF_TSMIN, GF_SPAN, GF_OFF, GF_TSLEN, GF_VALLEN, GF_NULLS, GF_CRC, GF_MIN, GF_MAX, GF_SUM,
        GF_ISUMHI, GF_M2, GF_ISQ1, GF_ISQ2, GF_FIRST, GF_LAST, GF_STEP, GF_LIN, GF_STEPMS, GF_LINMS, GF_GAP,
-       GF_FLAGS, GF_N };
+       GF_FLAGS, GF_SFIRST, GF_SLAST, GF_SLNNDT, GF_SLNNVAL, GF_N };
 enum { GK_U64, GK_F32 };
 /* GF_FLAGS: tw_flags in the low 32 bits; these say tw_step / tw_lin are not stored but derived (gix_dstep) */
 #define GIX_STEP_DERIVED (1ull << 32)
 #define GIX_LIN_DERIVED (1ull << 33)
+#define GIX_VALID_FLAGS_MASK ((uint64_t)GT_VALID_MASK | GIX_STEP_DERIVED | GIX_LIN_DERIVED)
 typedef struct gix_field {
     uint64_t base, mask, slope;
     uint32_t byte;            /* of the 8 bytes loaded at entry + byte, bits [bit, bit + width) */
@@ -1017,7 +1051,7 @@ typedef struct part {
         uint64_t flags_word_;
     };
 } part;
-_Static_assert(sizeof(part) <= 1280, "struct part layout regression");
+_Static_assert(sizeof(part) <= 1408, "struct part layout regression");
 _Static_assert(offsetof(part, verify) < 64, "query-hot part fields must sit in cache line 0");
 _Static_assert(offsetof(part, ix) == 64, "part.ix must start on cache line 1");
 _Static_assert(offsetof(part, refs) >= offsetof(part, name) + sizeof(((part *)0)->name) + 64,
@@ -1059,9 +1093,14 @@ enum {
     GW_TWLIN = 64,   /* nulls, tw_lin, tw_lin_ms (and sum, tw_gap when derived) */
     GW_SERIES = 128,
     GW_INT = 256,    /* the series is an integer type: the upper words of its sums matter */
+    GW_SUM = 512,    /* sum_first_bits, sum_last_bits, sum_lnn_delta, sum_lnn_bits */
     GW_TW = GW_TWEND | GW_TWSTEP | GW_TWLIN,
-    GW_ALL = 511,
+    GW_ALL = 1023,
 };
+static inline bool gx_is_summary(const part *p, uint32_t i)
+{
+    return (gix_get(&p->ix, i, GF_FLAGS) & GT_SUMMARY) != 0;
+}
 static inline uint32_t gx_count(const part *p, uint32_t i) { return (uint32_t)gix_get(&p->ix, i, GF_COUNT); }
 static inline int64_t gx_ts_min(const part *p, uint32_t i) { return (int64_t)gix_get(&p->ix, i, GF_TSMIN); }
 static inline int64_t gx_ts_max(const part *p, uint32_t i)
@@ -1137,6 +1176,12 @@ static inline void gx_load(const part *p, uint32_t i, unsigned want, granule *g)
         }
         if ((want & GW_TW) == GW_TW)
             g->tw_gap = (uint32_t)gix_get(x, i, GF_GAP);
+    }
+    if (want & GW_SUM) {
+        g->sum_first_bits = gix_get(x, i, GF_SFIRST);
+        g->sum_last_bits = gix_get(x, i, GF_SLAST);
+        g->sum_lnn_delta = gix_get(x, i, GF_SLNNDT);
+        g->sum_lnn_bits = gix_get(x, i, GF_SLNNVAL);
     }
     if (want & GW_SERIES)
         g->series = gx_series(p, i);
@@ -1273,6 +1318,8 @@ typedef struct part_writer {
 int pw_begin(part_writer *w, struct eng *db, int64_t partition, uint64_t wal_seq);
 /* Rows of one series of `type` (v in its slots); (series, ts) order across calls. */
 int pw_add(part_writer *w, uint32_t series, int type, const int64_t *ts, const void *v, size_t n);
+/* A summary granule (GT_SUMMARY, no payload bytes); flushes pending rows first. */
+int pw_add_summary(part_writer *w, const granule *sg);
 /* entry i of src, copied as it is */
 int pw_copy_granule(part_writer *w, const part *src, uint32_t i);
 /* Whether a merge may copy entry i of src next (g: its series, count and window) and keep the layout one writer
@@ -3264,6 +3311,7 @@ void lt_drop_floor(eng *db, int64_t ts);
 /* the part writer's side: add the rows of one granule of `series` (strictly increasing ts, slots of type) */
 int lf_granule(struct lfold **lf, size_t *n, size_t *cap, uint32_t series, int type, const int64_t *ts,
                const void *v, size_t cnt, uint32_t nulls);
+int lf_summary(struct lfold **lf, size_t *n, size_t *cap, uint32_t series, int type, const struct granule *sg);
 /* LTTB downsampling to `threshold` points (>= 3) of the known, finite values; state series: TSDB_ERR_INVALID.
  * desc: the same points newest first; `keep` (0: all) is how many of them the caller takes at most, which bounds
  * what newest first holds in memory (fn still decides when to stop). */

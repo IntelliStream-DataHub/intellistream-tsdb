@@ -95,6 +95,48 @@ static uint64_t layout(gix *x)
     return pos;
 }
 
+static inline bool gix_entry_valid(const gix *x, uint32_t i)
+{
+    uint64_t fl = gix_get(x, i, GF_FLAGS);
+    if (fl & ~GIX_VALID_FLAGS_MASK)
+        return false;
+    uint64_t cnt = gix_get(x, i, GF_COUNT);
+    uint64_t nulls = gix_get(x, i, GF_NULLS);
+    if (cnt == 0 || cnt > UINT32_MAX || nulls > cnt)
+        return false;
+    uint64_t ts_min_u = gix_get(x, i, GF_TSMIN);
+    uint64_t span = gix_get(x, i, GF_SPAN);
+    if ((int64_t)(ts_min_u + span) < (int64_t)ts_min_u)
+        return false;
+    uint64_t ts_len = gix_get(x, i, GF_TSLEN);
+    uint64_t val_len = gix_get(x, i, GF_VALLEN);
+    uint64_t crc = gix_get(x, i, GF_CRC);
+    uint64_t gap = gix_get(x, i, GF_GAP);
+    if (ts_len > UINT32_MAX || val_len > UINT32_MAX || crc > UINT32_MAX || gap > UINT32_MAX)
+        return false;
+    uint64_t sfirst = gix_get(x, i, GF_SFIRST);
+    uint64_t slast = gix_get(x, i, GF_SLAST);
+    uint64_t slnndt = gix_get(x, i, GF_SLNNDT);
+    uint64_t slnnval = gix_get(x, i, GF_SLNNVAL);
+    if (fl & GT_SUMMARY) {
+        uint64_t off = gix_get(x, i, GF_OFF);
+        if (ts_len != 0 || val_len != 0 || off != 0 || crc != 0 || slnndt > span)
+            return false;
+        if (nulls == cnt && (!(fl & GT_FIRST_NULL) || !(fl & GT_LAST_NULL)))
+            return false;
+        if (nulls == 0 && (fl & (GT_FIRST_NULL | GT_LAST_NULL)))
+            return false;
+        if ((!(fl & GT_LAST_NULL) || nulls == cnt) && (slnndt != 0 || slnnval != 0))
+            return false;
+    } else {
+        if (ts_len == 0 || val_len == 0)
+            return false;
+        if (sfirst != 0 || slast != 0 || slnndt != 0 || slnnval != 0)
+            return false;
+    }
+    return true;
+}
+
 int gix_parse(const uint8_t *b, size_t len, uint32_t n, gix *x)
 {
     memset(x, 0, sizeof *x);
@@ -146,6 +188,34 @@ int gix_parse(const uint8_t *b, size_t len, uint32_t n, gix *x)
     for (; pos < len; pos++)
         if (b[pos])
             return TSDB_ERR_CORRUPT;
+    if (n > 0) {
+        /* A stride-0 index occupies 0 bytes per entry, so a crafted input of a few hundred bytes could otherwise
+         * claim up to UINT32_MAX granules (stalling gix_parse, ecpart open, scrub, and backup verify). The encoder
+         * ensures stride >= 1 whenever n > 65536, so refusing stride == 0 && n > 65536 bounds all walkers to
+         * max(65536, file_size). */
+        if (x->stride == 0 && n > 65536)
+            return TSDB_ERR_CORRUPT;
+        bool fl_const = x->f[GF_FLAGS].width == 0 && x->f[GF_FLAGS].slope == 0;
+        bool may_sum = !fl_const || (x->f[GF_FLAGS].base & GT_SUMMARY) != 0;
+        static const int vfields_norm[] = {GF_FLAGS, GF_COUNT, GF_NULLS, GF_TSMIN, GF_SPAN, GF_TSLEN, GF_VALLEN,
+                                           GF_CRC, GF_GAP, GF_SFIRST, GF_SLAST, GF_SLNNDT, GF_SLNNVAL};
+        static const int vfields_sum[] = {GF_FLAGS, GF_COUNT, GF_NULLS, GF_TSMIN, GF_SPAN, GF_OFF, GF_TSLEN,
+                                          GF_VALLEN, GF_CRC, GF_GAP, GF_SFIRST, GF_SLAST, GF_SLNNDT, GF_SLNNVAL};
+        const int *vf = may_sum ? vfields_sum : vfields_norm;
+        size_t nvf = may_sum ? sizeof vfields_sum / sizeof vfields_sum[0] : sizeof vfields_norm / sizeof vfields_norm[0];
+        bool all_const = true;
+        for (size_t k = 0; k < nvf; k++) {
+            const gix_field *d = &x->f[vf[k]];
+            if (d->width != 0 || d->slope != 0) {
+                all_const = false;
+                break;
+            }
+        }
+        uint32_t check_n = all_const ? 1 : n;
+        for (uint32_t i = 0; i < check_n; i++)
+            if (!gix_entry_valid(x, i))
+                return TSDB_ERR_CORRUPT;
+    }
     x->n = n;
     x->nruns = (uint32_t)nruns;
     return 0;
@@ -210,6 +280,10 @@ static inline void extract_fields(const granule *g, uint8_t sk, uint64_t fv[GF_N
     fv[GF_GAP] = g->tw_gap;
     fv[GF_FLAGS] = (uint64_t)g->tw_flags | ((uint64_t)(sk & 1) * GIX_STEP_DERIVED) |
                    ((uint64_t)((sk >> 1) & 1) * GIX_LIN_DERIVED);
+    fv[GF_SFIRST] = g->sum_first_bits;
+    fv[GF_SLAST] = g->sum_last_bits;
+    fv[GF_SLNNDT] = g->sum_lnn_delta;
+    fv[GF_SLNNVAL] = g->sum_lnn_bits;
 }
 
 /* Single-pass frame-of-reference tracker: unsigned and signed bounds plus the OR of (v ^ first).
@@ -479,6 +553,13 @@ static __attribute__((noinline)) int gix_encode_body(const granule *g, size_t n,
         }
     }
     uint64_t bits = layout(&x);
+    if (bits == 0 && n > 65536) {
+        /* Keep stride >= 1 above 65536 entries so gix_parse can reject crafted stride-0 indexes unconditionally. */
+        x.f[GF_FLAGS].width = 1;
+        x.f[GF_FLAGS].shift = 0;
+        x.f[GF_FLAGS].mask = 1;
+        bits = layout(&x);
+    }
     x.stride = (uint32_t)((bits + 7) / 8);
     cap = 16 + GF_N * 22 + 4 + 8 * (size_t)nruns + n * (size_t)x.stride + 16;
     rc = TSDB_ERR_NOMEM;

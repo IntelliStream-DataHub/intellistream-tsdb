@@ -877,22 +877,39 @@ static void obj_put(struct eccache_tier *c, co *o, bool stale, bool mark_degrade
 
 /* ------------------------------------------------------------ the read */
 
-static long gran_index(const part *p, uint64_t off)
+/* First non-summary entry index whose GF_OFF >= off (or ix->n if none).
+ * Non-summary entries are stored in ascending GF_OFF order; summary entries have GF_OFF == 0 and are skipped. */
+static uint32_t gix_seek_off(const gix *ix, uint64_t off)
 {
-    uint32_t lo = 0, hi = p->ix.n;
+    uint32_t lo = 0, hi = ix->n;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
-        if (gix_get(&p->ix, mid, GF_OFF) < off)
-            lo = mid + 1;
-        else
+        uint32_t r = mid;
+        while (r < hi && (gix_get(ix, r, GF_FLAGS) & GT_SUMMARY))
+            r++;
+        if (r == hi) {
             hi = mid;
+        } else if (gix_get(ix, r, GF_OFF) < off) {
+            lo = r + 1;
+        } else {
+            hi = mid;
+        }
     }
+    while (lo < ix->n && (gix_get(ix, lo, GF_FLAGS) & GT_SUMMARY))
+        lo++;
+    return lo;
+}
+
+static long gran_index(const part *p, uint64_t off)
+{
+    uint32_t lo = gix_seek_off(&p->ix, off);
     return lo < p->ix.n && gix_get(&p->ix, lo, GF_OFF) == off ? (long)lo : -1;
 }
 
 static long resolve_gran_index(const part *p, const granule *g, size_t gi)
 {
-    if (gi < p->ix.n && gix_get(&p->ix, (uint32_t)gi, GF_OFF) == g->off)
+    if (gi < p->ix.n && !(gix_get(&p->ix, (uint32_t)gi, GF_FLAGS) & GT_SUMMARY) &&
+        gix_get(&p->ix, (uint32_t)gi, GF_OFF) == g->off)
         return (long)gi;
     return gran_index(p, g->off);
 }
@@ -1612,15 +1629,7 @@ struct res_batch {
 static int res_seek(void *v)
 {
     struct res_batch *r = v;
-    uint32_t lo = 0, hi = r->p->ix.n;
-    while (lo < hi) {
-        uint32_t mid = lo + (hi - lo) / 2;
-        if (gix_get(&r->p->ix, mid, GF_OFF) < r->off)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    r->i = lo;
+    r->i = gix_seek_off(&r->p->ix, r->off);
     return 0;
 }
 
@@ -1631,6 +1640,8 @@ static int res_collect(void *v)
     r->k = 0;
     r->mask = 0;
     for (; r->i < n && r->k < 256; r->i++) {
+        if (gix_get(&r->p->ix, r->i, GF_FLAGS) & GT_SUMMARY)
+            continue;
         uint64_t o = gix_get(&r->p->ix, r->i, GF_OFF);
         if (o >= r->off + r->len)
             break;

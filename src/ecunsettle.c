@@ -224,13 +224,18 @@ static bool verify_part_full(const eng *db, const part *p, const part *ec, bool 
     int64_t lo = INT64_MAX, hi = INT64_MIN;
     for (uint32_t i = 0; i < p->ng; i++) {
         granule g;
-        gx_load(p, i, GW_LOC, &g);
-        uint64_t len = (uint64_t)g.ts_len + g.val_len;
-        if (g.off < end || g.off > p->index_off || len == 0 || len > p->index_off - g.off)
-            return false;
-        if ((uint32_t)xxh64(p->map + g.off, len, 0) != g.crc)
-            return false;
-        end = g.off + len;
+        gx_load(p, i, GW_LOC | GW_SUM, &g);
+        if (granule_is_summary(&g)) {
+            if (!granule_summary_valid(&g))
+                return false;
+        } else {
+            uint64_t len = (uint64_t)g.ts_len + g.val_len;
+            if (g.off < end || g.off > p->index_off || len == 0 || len > p->index_off - g.off)
+                return false;
+            if ((uint32_t)xxh64(p->map + g.off, len, 0) != g.crc)
+                return false;
+            end = g.off + len;
+        }
         rows += gx_count(p, i);
         lo = MIN(lo, gx_ts_min(p, i));
         hi = MAX(hi, gx_ts_max(p, i));

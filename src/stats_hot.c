@@ -457,6 +457,8 @@ static int res_pick_walk(void *v)
     uint32_t n = x->n;
     for (uint32_t s = 0; s < a->m; s++) {
         uint32_t e = (uint32_t)(((uint64_t)(2 * s + 1) * n) / (2 * (uint64_t)a->m));
+        if (gix_get(x, e, GF_FLAGS) & GT_SUMMARY)
+            continue;
         uint64_t off = gix_get(x, e, GF_OFF), len = gix_get(x, e, GF_TSLEN) + gix_get(x, e, GF_VALLEN);
         if (!p->ec && (off > p->map_len || len > p->map_len - off))
             continue; /* damaged index: no sample */

@@ -1097,9 +1097,22 @@ int bks_verify_part_fd(int fd, uint64_t expected_size)
         uint64_t span_u = gix_get(&ix, i, GF_SPAN);
         int64_t tmin = (int64_t)ts_min_u;
         int64_t tmax = (int64_t)(ts_min_u + span_u);
+        uint64_t flags = gix_get(&ix, i, GF_FLAGS);
         uint64_t glen = (uint64_t)ts_len + val_len;
-        if (cnt == 0 || cnt > h.granule_rows || glen == 0 || tmax < tmin || goff < end || goff > f.index_off ||
-            glen > f.index_off - goff) {
+        if (flags & GT_SUMMARY) {
+            if (cnt == 0 || ts_len != 0 || val_len != 0 || goff != 0 || crc != 0 || tmax < tmin) {
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
+            rows += cnt;
+            if (tmin < lo)
+                lo = tmin;
+            if (tmax > hi)
+                hi = tmax;
+            continue;
+        }
+        if (cnt == 0 || cnt > h.granule_rows || ts_len == 0 || val_len == 0 || tmax < tmin || goff < end ||
+            goff > f.index_off || glen > f.index_off - goff) {
             rc = TSDB_ERR_CORRUPT;
             break;
         }

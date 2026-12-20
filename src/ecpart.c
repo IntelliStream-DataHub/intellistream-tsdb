@@ -461,15 +461,11 @@ int part_open_ec_at(int dirfd, const char *file, const char *name, bool cluster_
     size_t ilen = (size_t)f.index_len, tlen = (size_t)(roff - FL - HL - f.index_len);
     if (r->object_len < (uint64_t)ilen + tlen + FL || r->object_len - ilen - tlen - FL != f.index_off)
         goto fail;
-    /* Every granule's blocks lie between the header and the index, at least a byte each, so the count is bounded by
-     * the object's data bytes. That bound is the object's, not this file's: a packed index of stride 0 (every field
-     * constant or linear) is a few bytes for any count, and a record's 8-byte sum may vouch for a cell of up to
-     * CHUNK_CELL_LIMIT. What keeps a crafted or damaged count from holding the open (a fuzz timeout: a sealed file of
-     * 536 bytes claimed 10^8 granules, then one of 656 bytes 2^30) is the walk below, which checks each granule's
-     * place first and stops at the first one out of place: constant offsets fail at the second. A count the walk
-     * accepts describes an object of at least that many bytes, whose open costs what its granules cost. */
-    if (f.ngranules > f.index_off - HL)
-        goto fail;
+    /* Normal granules hold payload blocks in [HL, f.index_off), at least a byte each, whereas GT_SUMMARY granules
+     * carry zero payload bytes. What keeps a crafted stride-0 index of a few hundred bytes from claiming up to 2^32
+     * granules (which previously caused fuzz timeouts on 10^8 and 2^30 granules) is gix_parse's unconditional cap
+     * refusing stride == 0 && n > 65536 (while stride >= 1 bounds n <= f.index_len); the layout walk below then
+     * verifies every normal granule's offset and every summary granule's zero-payload invariants. */
     const uint8_t *ib = p->map + HL;
     if (pin) { /* as part_open_as: the bytes checked are the bytes used */
         rc = TSDB_ERR_NOMEM;
@@ -506,11 +502,16 @@ int part_open_ec_at(int dirfd, const char *file, const char *name, bool cluster_
         for (uint32_t i = 0; i < p->ng; i++) {
             if (ecpart_mutant != EC_MUT_NOLAYOUT) {
                 granule g;
-                gx_load(p, i, GW_LOC, &g);
-                uint64_t len = (uint64_t)g.ts_len + g.val_len;
-                if (g.off < end || g.off > f.index_off || len == 0 || len > f.index_off - g.off)
-                    goto fail;
-                end = g.off + len;
+                gx_load(p, i, GW_LOC | GW_SUM, &g);
+                if (granule_is_summary(&g)) {
+                    if (!granule_summary_valid(&g))
+                        goto fail;
+                } else {
+                    uint64_t len = (uint64_t)g.ts_len + g.val_len;
+                    if (g.off < end || g.off > f.index_off || len == 0 || len > f.index_off - g.off)
+                        goto fail;
+                    end = g.off + len;
+                }
             }
             rows += gx_count(p, i);
             lo = MIN(lo, gx_ts_min(p, i));
