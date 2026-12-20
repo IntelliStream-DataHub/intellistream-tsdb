@@ -22,7 +22,10 @@ use crate::error::{Error, Result, Status};
 use crate::ha::{self, DEFAULT_RETRY_BUDGET, ErrorInfo, MOVED_HANDOFF, Topology};
 use crate::latest::{Latest, LatestOpts};
 use crate::tls::ReconnectOptions;
-use crate::types::{Bucket, Group, Points, QueryOpts, Rows, TwaBucket, TwaOpts};
+use crate::types::{
+    Bucket, Group, LOSSY_MULTI_MAX, LOSSY_RULE_ALL_VOLUMES, LossyBound, LossyConfig, LossyRule, LossySelector,
+    Points, QueryOpts, Rows, TwaBucket, TwaOpts,
+};
 use crate::value::{Bitmap, ColumnRef, Value, ValueType, ValuesRef};
 
 /// Role code for a volume's leader in `TOPOLOGY` (`TSDB_ROLE_OWNER`).
@@ -736,6 +739,175 @@ impl ClusterClient {
     /// Creates or looks up a typed series with [`crate::SERIES_UNIQUE_TS`] (last-write-wins).
     pub fn series_create_unique(&self, name: &str, ty: ValueType, path: Option<&str>) -> Result<SeriesId> {
         self.series_create_ex(name, ty, path, crate::SERIES_UNIQUE_TS)
+    }
+
+    /// Creates a series with opt-in lossy compression (`SERIES_CREATE_LOSSY`, protocol 17), routed to `path`'s leader.
+    pub fn create_lossy_series(
+        &self,
+        name: &str,
+        ty: ValueType,
+        path: Option<&str>,
+        flags: u32,
+        lossy: &LossyConfig,
+    ) -> Result<SeriesId> {
+        self.exec(
+            || self.shared.addr_for_path(path),
+            false,
+            |c| c.create_lossy_series(name, ty, path, flags, lossy),
+        )
+    }
+
+    /// Creates a series atomically with a full timestamp-ordered lossy history, routed to `path`'s leader.
+    pub fn create_lossy_series_history(
+        &self,
+        name: &str,
+        ty: ValueType,
+        path: Option<&str>,
+        flags: u32,
+        hist: &[LossyConfig],
+    ) -> Result<SeriesId> {
+        self.exec(
+            || self.shared.addr_for_path(path),
+            false,
+            |c| c.create_lossy_series_history(name, ty, path, flags, hist),
+        )
+    }
+
+    /// Changes an existing float series' lossy setting, routed directly to its volume leader.
+    pub fn set_lossy(&self, series: SeriesId, lossy: &LossyConfig) -> Result<i64> {
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), false, |c| c.set_lossy(series, lossy))
+    }
+
+    /// Changes the lossy setting of `series` across one or more cluster volumes (W14).
+    /// Rejects duplicate IDs across the full list before sending; groups by volume while preserving caller
+    /// indices; executes **one frame of one volume per `exec`** so retries never replay an already-applied
+    /// frame; returns `Status::Partial` if a later frame fails cleanly after any earlier frame succeeded.
+    pub fn set_lossy_multi(&self, series: &[SeriesId], lossy: &LossyConfig) -> Result<Vec<i64>> {
+        if series.is_empty() {
+            return Ok(Vec::new());
+        }
+        if series.len() > 1 {
+            let mut sorted = series.to_vec();
+            sorted.sort_unstable();
+            if sorted.windows(2).any(|w| w[0] == w[1]) {
+                return Err(Error::Server(Status::Invalid));
+            }
+        }
+        let mut by_vol: std::collections::BTreeMap<u16, (Vec<SeriesId>, Vec<usize>)> =
+            std::collections::BTreeMap::new();
+        for (idx, &id) in series.iter().enumerate() {
+            let entry = by_vol.entry(volume_of(id)).or_default();
+            entry.0.push(id);
+            entry.1.push(idx);
+        }
+        let mut out = vec![0i64; series.len()];
+        let mut any_applied = false;
+        for (vol, (ids, idxs)) in by_vol {
+            for (chunk_ids, chunk_idxs) in ids.chunks(LOSSY_MULTI_MAX).zip(idxs.chunks(LOSSY_MULTI_MAX)) {
+                match self.exec(|| self.shared.addr_for_volume(vol), false, |c| {
+                    c.set_lossy_multi_frame(chunk_ids, lossy)
+                }) {
+                    Ok(effs) => {
+                        for (&orig_idx, eff) in chunk_idxs.iter().zip(effs) {
+                            out[orig_idx] = eff;
+                        }
+                        any_applied = true;
+                    }
+                    Err(e) => {
+                        if any_applied && !matches!(e, Error::Io(_) | Error::Protocol(_)) {
+                            return Err(Error::Server(Status::Partial));
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads a series' active lossy setting, routed directly to its volume leader.
+    pub fn series_lossy(&self, series: SeriesId) -> Result<LossyConfig> {
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), true, |c| c.series_lossy(series))
+    }
+
+    /// Reads a series' full lossy setting history, routed directly to its volume leader.
+    pub fn series_lossy_history(&self, series: SeriesId) -> Result<Vec<LossyConfig>> {
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), true, |c| c.series_lossy_history(series))
+    }
+
+    /// Reads the conservative error bound for `series` over `range`, routed directly to its volume leader.
+    pub fn series_lossy_bound(&self, series: SeriesId, range: impl RangeBounds<i64>) -> Result<LossyBound> {
+        let (start, end) = crate::client::bounds(&range);
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), true, |c| c.series_lossy_bound(series, start..end))
+    }
+
+    /// Adds a rule-based lossy default on `volume` (or `LOSSY_RULE_ALL_VOLUMES`).
+    pub fn lossy_rule_add(
+        &self,
+        volume: u32,
+        selector: &LossySelector,
+        cfg: &LossyConfig,
+        flags: u32,
+    ) -> Result<u64> {
+        if volume < LOSSY_RULE_ALL_VOLUMES {
+            self.exec(
+                || self.shared.addr_for_volume(volume as u16),
+                false,
+                |c| c.lossy_rule_add(volume, selector, cfg, flags),
+            )
+        } else {
+            self.exec(|| self.shared.pick_any_addr(), false, |c| c.lossy_rule_add(volume, selector, cfg, flags))
+        }
+    }
+
+    /// Drops an active lossy rule by id on `volume`.
+    pub fn lossy_rule_drop(&self, volume: u32, rule_id: u64) -> Result<()> {
+        self.exec(|| self.shared.addr_for_volume(volume as u16), false, |c| c.lossy_rule_drop(volume, rule_id))
+    }
+
+    /// Lists active lossy rules on `volume` (or `LOSSY_RULE_ALL_VOLUMES`).
+    pub fn lossy_rule_list(&self, volume: u32) -> Result<Vec<LossyRule>> {
+        if volume < LOSSY_RULE_ALL_VOLUMES {
+            self.exec(|| self.shared.addr_for_volume(volume as u16), true, |c| c.lossy_rule_list(volume))
+        } else {
+            self.exec(|| self.shared.pick_any_addr(), true, |c| c.lossy_rule_list(volume))
+        }
+    }
+
+    /// Inserts typed values into one series with explicit write flags (`0` or [`crate::WRITE_EXACT`]).
+    pub fn insert_series_values_ex<'a>(
+        &self,
+        series: SeriesId,
+        ts: &[i64],
+        values: impl Into<ColumnRef<'a>>,
+        write_flags: u32,
+    ) -> Result<()> {
+        let col = values.into();
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), false, |c| {
+            c.insert_series_values_ex(series, ts, col, write_flags)
+        })
+    }
+
+    /// Replaces `[start, end)` in `series` with explicit write flags (`0` or [`crate::WRITE_EXACT`]).
+    pub fn replace_range_ex<'a>(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        ts: &[i64],
+        values: impl Into<ColumnRef<'a>>,
+        write_flags: u32,
+    ) -> Result<()> {
+        let (start, end) = crate::client::bounds(&range);
+        let col = values.into();
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), false, |c| {
+            c.replace_range_ex(series, start..end, ts, col, write_flags)
+        })
     }
 
     /// Returns the name of `id`, routed directly to `id`'s volume leader.

@@ -71,6 +71,15 @@ const auth_op auth_ops[256] = {
     [TSDB_OP_SERIES_TYPE] = ID0(NEED_ANY, S_STATUS),
     [TSDB_OP_SERIES_FLAGS] = ID0(NEED_ANY, S_STATUS),
     [TSDB_OP_SERIES_LIST] = {P_LOGIN, W_NONE, S_STATUS, 0, 0}, /* per-series R_READ check in handler */
+    [TSDB_OP_SERIES_CREATE_LOSSY] = {P_SERIES, W_NAME4, S_STATUS, R_CREATE | R_RETENTION, 0},
+    [TSDB_OP_SERIES_LOSSY_SET] = ID0(R_RETENTION, S_STATUS),
+    [TSDB_OP_SERIES_LOSSY_SET_MULTI] = {P_SERIES, W_MULTI, S_STATUS, R_RETENTION, 0},
+    [TSDB_OP_SERIES_LOSSY_GET] = ID0(R_READ, S_STATUS),
+    [TSDB_OP_SERIES_LOSSY_HISTORY] = ID0(R_READ, S_STATUS),
+    [TSDB_OP_SERIES_LOSSY_BOUND] = ID0(R_READ, S_STATUS),
+    [TSDB_OP_LOSSY_RULE_ADD] = {P_SERIES, W_NONE, S_STATUS, R_RETENTION, 0},
+    [TSDB_OP_LOSSY_RULE_DROP] = {P_SERIES, W_NONE, S_STATUS, R_RETENTION, 0},
+    [TSDB_OP_LOSSY_RULE_LIST] = {P_LOGIN, W_NONE, S_STATUS, 0, 0},
     [TSDB_OP_GET_RETENTION] = ID0(NEED_ANY, S_STATUS),
     [TSDB_OP_STATE] = {P_SERIES, W_ID0, S_STATUS, NEED_ANY, 9},
     [TSDB_OP_STATE_NAME] = ID0(NEED_ANY, S_STATUS),
@@ -1153,6 +1162,63 @@ bool auth_tenant_visible(const auth_conn *a, const char *prefix, size_t len)
 
 bool auth_all(const auth_conn *a, uint8_t need) { return !a->au || enough(a->au->all, need); }
 
+bool auth_selector_right(const auth_conn *a, uint32_t sel_kind, const char *pat, size_t len, uint8_t need)
+{
+    if (!a->au || a->au->superuser || enough(a->au->all, need))
+        return true;
+    if (sel_kind > SEL_GLOB || len > TSDB_LOSSY_RULE_PAT_MAX_WIRE)
+        return false;
+    if (len > 0 && (!pat || memchr(pat, 0, len) != NULL))
+        return false;
+    char norm[TSDB_LOSSY_RULE_PAT_MAX_WIRE + 1];
+    uint8_t nk = 0;
+    size_t nl = 0;
+    if (sel_kind == SEL_GLOB && len > GLOB_MAX)
+        return false;
+    if (sel_normalize((uint8_t)sel_kind, pat ? pat : "", len, &nk, norm, &nl) != 0)
+        return false;
+    if (nk == SEL_ALL)
+        return false; /* au->all already checked */
+    if (nk == SEL_NAME)
+        return enough(rights_of(a->au->u, norm, nl), need);
+    if (nk == SEL_PREFIX) {
+        for (uint32_t i = 0; i < a->au->u->ng; i++) {
+            const user_grant *g = &a->au->u->g[i];
+            uint8_t gr = (g->rights & R_ADMIN) ? R_EVERY : g->rights;
+            if (!enough(gr, need))
+                continue;
+            if (g->kind == SEL_ALL)
+                return true;
+            if (g->kind == SEL_PREFIX && g->len <= nl && memcmp(g->sel, norm, g->len) == 0)
+                return true;
+        }
+        return false;
+    }
+    /* SEL_GLOB: compute unescaped literal prefix before first wildcard */
+    char lit[GLOB_MAX + 1];
+    size_t lit_len = 0;
+    for (size_t i = 0; i < nl; i++) {
+        if (norm[i] == '*' || norm[i] == '?')
+            break;
+        if (norm[i] == '\\' && i + 1 < nl)
+            i++;
+        lit[lit_len++] = norm[i];
+    }
+    for (uint32_t i = 0; i < a->au->u->ng; i++) {
+        const user_grant *g = &a->au->u->g[i];
+        uint8_t gr = (g->rights & R_ADMIN) ? R_EVERY : g->rights;
+        if (!enough(gr, need))
+            continue;
+        if (g->kind == SEL_ALL)
+            return true;
+        if (g->kind == SEL_GLOB && g->len == nl && memcmp(g->sel, norm, nl) == 0)
+            return true;
+        if (g->kind == SEL_PREFIX && g->len <= lit_len && memcmp(g->sel, lit, g->len) == 0)
+            return true;
+    }
+    return false;
+}
+
 static _Atomic uint8_t *map_slot(auth_user *au, tsdb_sid id, bool make)
 {
     uint64_t vol = (id >> 32) - 1;
@@ -1367,6 +1433,10 @@ static int check_pre(auth_conn *a, const auth_op *e, uint8_t op, const uint8_t *
     *need = e->need;
     if (e->create_at && len >= e->create_at && p[e->create_at - 1])
         *need = op == TSDB_OP_SERIES ? R_CREATE : R_INSERT;
+    /* P8/D8: TSDB_EXACT write requires the setting right (R_RETENTION) in addition to write rights,
+     * raised here before the `au->all` shortcut so an ingest user with R_INSERT on `all` cannot bypass it. */
+    if ((op == TSDB_OP_INSERT_VALUES || op == TSDB_OP_REPLACE_RANGE) && len >= 6 && (p[5] & TSDB_EXACT))
+        *need |= R_RETENTION;
     return enough(au->all, *need) ? 0 : 1;
 }
 
@@ -1377,6 +1447,30 @@ int auth_check_login(auth_conn *a, uint8_t op, const uint8_t *p, size_t len)
     int rc = check_pre(a, e, op, p, len, &need, false);
     if (rc <= 0)
         return rc;
+    if (op == TSDB_OP_LOSSY_RULE_ADD) {
+        /* Header: u32 vol, u32 sel_kind, u32 flags, u16 pat_len, u16 0, 24B lossy, pat[pat_len]. */
+        if (len < 16 + TSDB_LOSSY_WIRE_REC)
+            return TSDB_ERR_INVALID;
+        uint32_t sk = 0;
+        uint16_t pl = 0, z16 = 0;
+        memcpy(&sk, p + 4, 4);
+        memcpy(&pl, p + 12, 2);
+        memcpy(&z16, p + 14, 2);
+        if (sk > SEL_GLOB || z16 != 0 || pl > TSDB_LOSSY_RULE_PAT_MAX_WIRE ||
+            len != 16 + TSDB_LOSSY_WIRE_REC + (size_t)pl)
+            return TSDB_ERR_INVALID;
+        const char *pat = pl ? (const char *)p + 16 + TSDB_LOSSY_WIRE_REC : "";
+        uint8_t nk = 0;
+        size_t nl = 0;
+        char norm[TSDB_LOSSY_RULE_PAT_MAX_WIRE + 1];
+        if (sk == SEL_GLOB && pl > GLOB_MAX)
+            return TSDB_ERR_INVALID;
+        if (sel_normalize((uint8_t)sk, pat, pl, &nk, norm, &nl) != 0)
+            return TSDB_ERR_INVALID;
+        return auth_selector_right(a, sk, pat, pl, R_RETENTION) ? 0 : TSDB_ERR_DENIED;
+    }
+    if (op == TSDB_OP_LOSSY_RULE_DROP)
+        return 0; /* handler checks auth_selector_right on the target rule's selector */
     switch (e->where) {
     case W_ID0:
     case W_ID8:

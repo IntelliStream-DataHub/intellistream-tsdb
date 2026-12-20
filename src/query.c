@@ -163,6 +163,7 @@ static int cut_take_range(eng *db, qcut *c, bool has_range, int64_t rstart, int6
         c->tails[c->ntails++] = db->tails[i].m;
     }
     c->tail_visible = atomic_load_explicit(&db->tail_lsn, memory_order_relaxed);
+    c->lossy_finer_seq = atomic_load_explicit(&db->lossy_finer_seq, memory_order_acquire);
     pthread_mutex_unlock(&db->buf_lock);
     pthread_mutex_unlock(&db->lock);
     return 0;
@@ -225,6 +226,7 @@ static int snapshot_cut(eng *db, const qcut *c, uint32_t series, size_t w, int64
 {
     int rc = 0;
     s->borrowed = true;
+    s->lossy_finer_seq = c->lossy_finer_seq;
     if (c->np == 0) {
         s->parts = NULL;
         s->parts_owned = false;
@@ -344,6 +346,7 @@ int snapshot_take(eng *db, uint32_t series, size_t w, int64_t start, int64_t end
     if (app < visible)
         visible = app;
     uint64_t tail_vis = atomic_load_explicit(&db->tail_lsn, memory_order_acquire);
+    s->lossy_finer_seq = atomic_load_explicit(&db->lossy_finer_seq, memory_order_acquire);
     if (db->nparts <= sizeof s->inline_parts / sizeof s->inline_parts[0]) {
         s->parts = s->inline_parts;
         s->parts_owned = false;
@@ -2426,6 +2429,8 @@ static __attribute__((noinline)) int query_buckets(eng *db, uint32_t series, int
                     .row = spread ? sizeof(tsdb_spread_bucket) : sizeof(tsdb_bucket)};
     if (rc == 0)
         rc = bucket_windows(&w, start, end, out, nout);
+    if (rc == 0 && *nout > 0)
+        lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
     free(q.items);
     free(q.cl);
     snapshot_release(&sn);
@@ -2739,6 +2744,20 @@ static bool snap_has_part_granules(const snapshot *sn)
     return false;
 }
 
+typedef struct raw_lossy_wrap {
+    slot_fn fn;
+    void *ctx;
+    bool emitted;
+} raw_lossy_wrap;
+
+static int raw_lossy_cb(void *arg, const int64_t *ts, const void *v, size_t n)
+{
+    raw_lossy_wrap *w = arg;
+    if (n > 0)
+        w->emitted = true;
+    return w->fn(w->ctx, ts, v, n);
+}
+
 int eng_query_raw_ex(eng *db, uint32_t series, int64_t start, int64_t end, bool descending, size_t limit,
                      slot_fn fn, void *ctx)
 {
@@ -2760,16 +2779,22 @@ int eng_query_raw_ex(eng *db, uint32_t series, int64_t start, int64_t end, bool 
         snapshot_release(&sn);
         return TSDB_ERR_NOMEM;
     }
+    bool track_lossy = cur_qstats && !cur_qstats_probe && atomic_load_explicit(&db->has_lossy, memory_order_acquire);
+    raw_lossy_wrap lw = {fn, ctx, false};
+    slot_fn eff_fn = track_lossy ? raw_lossy_cb : fn;
+    void *eff_ctx = track_lossy ? &lw : ctx;
     if (descending) {
-        rc = raw_desc(db, cc, &sn, series, type, start, end, limit, fn, ctx);
+        rc = raw_desc(db, cc, &sn, series, type, start, end, limit, eff_fn, eff_ctx);
     } else if (limit) {
-        limit_ctx l = {fn, ctx, limit, false};
+        limit_ctx l = {eff_fn, eff_ctx, limit, false};
         rc = raw_range(db, cc, &sn, series, type, start, end, limit_cb, &l);
         if (rc == TSDB_ERR_STOPPED && l.done)
             rc = 0;
     } else {
-        rc = raw_range(db, cc, &sn, series, type, start, end, fn, ctx);
+        rc = raw_range(db, cc, &sn, series, type, start, end, eff_fn, eff_ctx);
     }
+    if (track_lossy && lw.emitted)
+        lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
     if (cc)
         cc_put(db, cc);
     snapshot_release(&sn);
@@ -3377,6 +3402,8 @@ static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_
         rc = ring.err;
     if (rc == 0 && r->fn == lttb_ring_cb)
         rc = lttb_ring_send(&ring, fn, ctx);
+    if (rc == 0 && r->n > 0)
+        lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
 out:
     free(ring.ts);
     free(ring.v);

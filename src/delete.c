@@ -202,11 +202,13 @@ static int add_tomb_part(eng *db, uint32_t series, int64_t partition, int64_t st
     return rc;
 }
 
-int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t end, const int64_t *ts,
-                      const void *v, size_t n)
+int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int64_t end, const int64_t *ts,
+                         const void *v, size_t n, uint32_t write_flags)
 {
     if (db->opt.read_only || db->rp) /* a replica gets deletes as markers (replica.c) */
         return TSDB_ERR_READONLY;
+    if ((write_flags & ~(uint32_t)TSDB_WRITE_EXACT) != 0)
+        return TSDB_ERR_INVALID;
     int st = eng_series_type(db, series);
     if (st < 0 || (n && (type != st || !ts || !v)))
         return TSDB_ERR_INVALID;
@@ -261,13 +263,14 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
         return rc;
     }
 
-    /* one frozen class history from placing the rows until they are listed (classes.c) */
-    cls_freeze(db);
+    /* one frozen class/lossy history from placing the rows until they are listed (classes.c, lossy.c) */
+    bool held = cls_freeze(db);
+    bool do_quant = !(write_flags & TSDB_WRITE_EXACT) && held;
     part_list rows = {0}, all = {0};
-    if (n && (rc = insert_rows(db, st, NULL, series, ts, v, n, 0, &rows, true, cls_uniform(db, NULL, series, 0),
-                               NULL, NULL)) != 0) {
+    if (n && (rc = insert_rows_ex(db, st, NULL, series, ts, v, n, 0, &rows, true, cls_uniform(db, NULL, series, 0),
+                                  NULL, NULL, do_quant)) != 0) {
         lw_leave(db, &f);
-        cls_thaw(db);
+        cls_thaw(db, held);
         parts_discard(db, rows.p, rows.n);
         free(rows.p);
         if (idemp)
@@ -370,7 +373,7 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
     }
     pthread_mutex_unlock(&db->publish_lock);
     lw_leave(db, &f); /* published (newer small writes win from now on) or failed */
-    cls_thaw(db);
+    cls_thaw(db, held);
     free(before);
     free(now);
     if (rc == 0 && all.n) {
@@ -399,7 +402,13 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
     return rc;
 }
 
+int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t end, const int64_t *ts,
+                      const void *v, size_t n)
+{
+    return eng_replace_range_ex(db, type, series, start, end, ts, v, n, 0);
+}
+
 int eng_delete_range(eng *db, uint32_t series, int64_t start, int64_t end)
 {
-    return eng_replace_range(db, -1, series, start, end, NULL, NULL, 0);
+    return eng_replace_range_ex(db, -1, series, start, end, NULL, NULL, 0, 0);
 }

@@ -285,7 +285,8 @@ static void t_tail(struct fwdr_tab *tab)
     struct fwdr_tail t = {.flags = FWDR_T_STATS | FWDR_T_CLOSE};
     t.st = (tsdb_query_stats){.rows = 1, .rows_decoded = 2, .rows_from_stats = 3, .memtable_rows = 4, .bytes = 5,
                               .bytes_read = 6, .parts = 7, .granules = 8, .granules_from_stats = 9,
-                              .result_rows = 10, .elapsed_s = 1.5};
+                              .result_rows = 10, .elapsed_s = 1.5, .max_abs_error = 0.05,
+                              .max_rel_error = 0.00048828125, .lossy_flags = TSDB_LOSSY_F_ABS | TSDB_LOSSY_F_REL};
     memset(b, 0xab, 100);
     fwdr_tail_encode(b + 100, &t);
     struct fwdr_tail d;
@@ -301,9 +302,11 @@ static void t_tail(struct fwdr_tab *tab)
     CHECK(d.st.rows_from_stats == 3 && d.st.memtable_rows == 4 && d.st.bytes == 5 && d.st.bytes_read == 6);
     CHECK(d.st.parts == 7 && d.st.granules == 8 && d.st.granules_from_stats == 9 && d.st.result_rows == 10);
     CHECK(d.st.elapsed_s == 1.5);
+    CHECK(d.st.max_abs_error == 0.05 && d.st.max_rel_error == 0.00048828125 &&
+          d.st.lossy_flags == (TSDB_LOSSY_F_ABS | TSDB_LOSSY_F_REL));
     CHECK(fwdr_tail_decode(b + 100, FWDR_TAIL, &d) == 0);
     CHECK(fwdr_tail_decode(b + 101, FWDR_TAIL - 1, &d) == -1);
-    CHECK(fwdr_tail_decode(b, 100 + FWDR_TAIL - 1, &d) == -1); /* the last 96 bytes are not a tail */
+    CHECK(fwdr_tail_decode(b, 100 + FWDR_TAIL - 1, &d) == -1); /* the last 120 bytes are not a tail */
 }
 
 static void reply_written(struct fake *f, uint64_t id, uint32_t peer, int kind)

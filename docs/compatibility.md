@@ -6,19 +6,21 @@ protocol** (what tsdbd and its clients say to each other). Both have a version n
 
 | | where | now |
 |---|---|---|
-| release version | the file `VERSION`, `tsdb.h` (`TSDB_VERSION`), `tsdbd --version`, `tsdb --version` | 0.11.0 |
-| disk format version (`disk`) | `FORMAT_VERSION` in `src/internal.h`, in the `META` and `MANIFEST` files | 10 (0.11.0; 0.10.x wrote 9, 0.9.0 and 0.9.1 wrote 8) |
-| metadata snapshot version (`meta`) | `META_SNAP_VERSION` in `server/meta.h`, in cluster snapshots and `meta.snap` | 14 (0.11.0) |
-| peer protocol version (`peer`) | `PL_CL_VERSION` in `server/peerlink.h` (covers client ops too, via forwarding) | 12 (0.11.0) |
-| wire protocol version | `TSDB_PROTOCOL_VERSION` in `include/tsdb_protocol.h`, answered to `HELLO` | 15 |
-| oldest protocol spoken (the floor) | `TSDB_PROTOCOL_MIN` in `include/tsdb_protocol.h` | 12 |
-| embedded C ABI version | `TSDB_ABI_VERSION` in `include/tsdb.h`, `tsdb_abi_version()` | 7 |
-| compat triple (`disk meta peer`) | `src/compat_triple.h`, `tsdbd --compat`, `tsdb --compat` | `10 14 12` (`level 1`) |
+| release version | the file `VERSION`, `tsdb.h` (`TSDB_VERSION`), `tsdbd --version`, `tsdb --version` | 0.12.1 (unreleased dev tree) |
+| disk format version (`disk`) | `FORMAT_VERSION` in `src/internal.h`, in the `META` and `MANIFEST` files | 12 (next release; 0.12.x wrote 11, 0.11.0 wrote 10, 0.10.x wrote 9, 0.9.0 and 0.9.1 wrote 8) |
+| metadata snapshot version (`meta`) | `META_SNAP_VERSION` in `server/meta.h`, in cluster snapshots and `meta.snap` | 14 |
+| peer protocol version (`peer`) | `PL_CL_VERSION` in `server/peerlink.h` (covers client ops too, via forwarding) | 14 |
+| wire protocol version | `TSDB_PROTOCOL_VERSION` in `include/tsdb_protocol.h`, answered to `HELLO` | 17 |
+| oldest protocol spoken (the floor) | `TSDB_PROTOCOL_MIN` in `include/tsdb_protocol.h` | 16 |
+| embedded C ABI version | `TSDB_ABI_VERSION` in `include/tsdb.h`, `tsdb_abi_version()` | 9 |
+| compat triple (`disk meta peer`) | `src/compat_triple.h`, `tsdbd --compat`, `tsdb --compat` | `12 14 14` (`level 1`) |
 
 **What each release reads and speaks:**
 
 | release | reads disk format | wire protocol (floor) | embedded C ABI | clients it talks to |
 |---|---|---|---|---|
+| next (unreleased) | 12 (export/import from 0.12.x) | 17 (16) | 9 | protocol 16 and 17 clients |
+| 0.12.x | 11 | 16 (16) | 8 | protocol 16 only |
 | 0.11.0 | 10 | 15 (12) | 7 | clients and servers of protocol 12, 13, 14 and 15 |
 | 0.10.1 | 9 (a format-8 database after `tsdb <dir> upgrade`, below) | 14 (12) | 7 | clients and servers of protocol 12, 13 and 14 |
 | 0.10.0 | 9 (a format-8 database after `tsdb <dir> upgrade`, below) | 14 (12) | 7 | clients and servers of protocol 12, 13 and 14 |
@@ -69,6 +71,8 @@ the feed refuses the directory.
 
 | version | what changed |
 |---|---|
+| 12 | `BLK_QUANT_STEP` (block kind 21): lossless arbitrary-step integer-grid / constant-slope-RLE float32/float64 value block codec (`src/quant.c`, Option B lossy storage). Older binaries do not know block kind 21 and must refuse format-12 databases at open |
+| 11 | `BLK_INT_FOR` (18), `BLK_BOOL_PACK` (19), `BLK_TS_FOR_BP` (20), dividing decimal/binary scales, and removal of the format-8 24-byte part-header reader |
 | 10 | columnar WAL records (kind 2, `WAL_KIND_COL`: a batch of 256 rows or more as column streams, zstd-compressed; `docs/design-cdc.md` 2.1) and the `F64_FOR` flag (0x40) in the scale byte of float64 fixed-point blocks (`BLK_F64_DECIMAL`, `docs/design.md`); nothing else: the other files are those of 9. The number went up so that 0.10.x refuses the database at open (a 0.10.x binary read a columnar record as a torn WAL tail and would have cut acknowledged rows without a word) |
 | 9 | the WAL record has a 32-byte header with a log number (`fno`) and the group commit's time, and can be a marker (`docs/design-cdc.md` 2.1); the part header is 48 bytes (the range of log numbers its rows had, and the time they were written); each volume has an `FNO` file, the durable bound of the log numbers; `META` may say `requires=` (a feature this binary does not know is refused, and named); `MANIFEST` has an `fno_next` line (for followers) |
 | 8 | `CATALOG` is gone: a series id is `(volume + 1) << 32 \| local`, so it names its volume, and each volume's `META` holds its number (`volume=N`, checked at open) |
@@ -123,7 +127,7 @@ volume path, for example, changes both). So:
   way: a newer release's database is not read by an older release.
 - **Use the same release for the server and its clients.** On connect a client sends `HELLO` with the
   protocol version it speaks, and the server answers with the lower of its own and the client's. Each 0.x
-  release names the oldest protocol it speaks (the floor, 12 now): the server refuses a client below it,
+  release names the oldest protocol it speaks (the floor, 16 now): the server refuses a client below it,
   and a client refuses a server below it, with `TSDB_ERR_INVALID` at connect. The floor moved to 11 because
   every series id on the wire became 64 bits (a version-10 peer would read a `u32` where a `u64` is sent, so
   there is no operation both could do safely), and to 12 because every connection now logs in (a version-11

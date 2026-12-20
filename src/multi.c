@@ -21,6 +21,7 @@
  * Locks: c->m is a leaf; the callback and the queries run without it.
  */
 #include "internal.h"
+#include "qstats.h"
 #include "eccache.h"
 #include "tsdb_calendar.h"
 #include "tsdb_protocol.h"
@@ -211,6 +212,9 @@ static int trim_bounds(mcall *c, tsdb_sid id, int64_t s, int64_t e, const int64_
     const tsdb_multi_query *q = c->q;
     int64_t lo = s, hi = e == INT64_MIN ? INT64_MIN : e - 1;
     int rc = 0;
+    /* A4d: keep trim probe I/O in multi-query stats, but never let probes attach lossy error bounds. */
+    bool saved_probe = cur_qstats_probe;
+    cur_qstats_probe = true;
     if (q->trim & TSDB_MULTI_TRIM_LO) {
         tsdb_query_opts first = {TSDB_ASC, 1};
         lo = INT64_MAX;
@@ -221,6 +225,7 @@ static int trim_bounds(mcall *c, tsdb_sid id, int64_t s, int64_t e, const int64_
         hi = INT64_MIN;
         rc = tsdb_query_values(c->db, id, s, e, &last, first_ts, &hi);
     }
+    cur_qstats_probe = saved_probe;
     *nb = 0;
     if (rc || lo > hi)
         return rc;
@@ -587,8 +592,11 @@ int tsdb_query_multi(tsdb *db, const tsdb_multi_query *q, const tsdb_sid *series
     if (!db || !q || !fn || (n && !series) || q->kind < TSDB_MULTI_VALUES || q->kind > TSDB_MULTI_LTTB ||
         (q->nbounds && !q->bounds) || (q->trim & ~(TSDB_MULTI_TRIM_LO | TSDB_MULTI_TRIM_HI)))
         return TSDB_ERR_INVALID;
-    if (n == 0)
+    if (n == 0) {
+        if (!cur_qstats)
+            query_stats_forget();
         return 0;
+    }
     int threads = clamp_threads(db, mo);
     mcall c = {.db = db, .q = q, .series = series, .n = n, .mo = mo, .fn = fn, .ctx = ctx};
     /* once, not per series: 65,536 series over 33 M bounds (one frame of them) were 250 s of comparisons */

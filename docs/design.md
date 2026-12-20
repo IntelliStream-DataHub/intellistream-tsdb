@@ -1525,7 +1525,7 @@ point) uses the same sum, added to `k` in 64-bit integers.
 blocks at every width and at the limits.
 
 A portable build (`make dist`, baseline x86-64-v2) compiles the codec files
-(codec.c, codec_alp.c, codec_typed.c, codec_xor.c, values.c) three times, for
+(codec.c, codec_alp.c, codec_typed.c, codec_xor.c, quant.c, values.c) per level, for
 x86-64-v2, v3 and v4 (src/levels.h), and src/cpu.c picks one set at startup;
 `TSDB_CPU=v2|v3|v4` lowers the choice. A default `make` (`-march=native`)
 compiles them once. Every level must write identical blocks, since parts
@@ -1666,6 +1666,22 @@ faster sorted decoding.
 `build/type-bench` measures these: a totalizer in liters 0.93 bits a value,
 random 50k-70k rates 15.09, a sequence 0.05, a door contact sampled at 1 Hz
 0.02, coin flips 1.01, a machine mode 0.06.
+
+#### Opt-in error-bounded lossy compression (`src/quant.c`, `src/lossy.c`)
+
+All series created through standard APIs are strictly lossless by default (`TSDB_LOSSY_NONE`) and pay only a single
+relaxed atomic load (`has_lossy == false`) on writes and part encoding. For `float32` and `float64` series where a
+caller explicitly opts in (`tsdb_series_create_lossy` / `tsdb_series_set_lossy` / `tsdb create --lossy`), tsdb
+supports four error-bounded modes: decimal step (`STEP10`, `±10^-d / 2`), binary step (`STEP2`, `±2^-d / 2`),
+mantissa truncation (`MANTISSA`, relative error `±2^-(m+1)`), and arbitrary error-bound adaptive quantization +
+integer-slope PLA (`BOUND`, `±e` stored losslessly in `BLK_QUANT_STEP`, block kind 21, `FORMAT_VERSION` 12).
+
+Values are rounded/smoothed once on write before the WAL (never re-rounded during flush or merge, and bypassable via
+`TSDB_WRITE_EXACT` for repair and byte-faithful import). Each volume keeps an append-only checksummed `LOSSY` catalog
+recording timestamp-ordered setting histories (guarded by `requires=lossy` in `META`), and queries propagate the
+conservative worst-case error bounds (`max_abs_error`, `max_rel_error`, `lossy_flags`) through `tsdb_query_stats`
+(ABI 9) and `LAST_STATS` (Protocol 17). See [design-lossy.md](design-lossy.md) for the full architecture and
+[lossy-compression.md](lossy-compression.md) for the user guide.
 
 ### SIMD
 

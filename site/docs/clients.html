@@ -1056,7 +1056,9 @@ for (int i = 0; i &lt; pumps.length; i++) {
 <div class="tabpanel" role="tabpanel" data-key="c">
 <pre><code class="language-c" data-src="include/tsdb.h#@int tsdb_delete_range(../* ---- retention ----">int tsdb_delete_range(tsdb *db, tsdb_sid series, int64_t start, int64_t end);
 int tsdb_replace_range(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
-                       const tsdb_values *values, size_t n);</code></pre>
+                       const tsdb_values *values, size_t n);
+int tsdb_replace_range_ex(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
+                          const tsdb_values *values, size_t n, uint32_t write_flags);</code></pre>
 <pre><code class="language-c" data-src="include/tsdb.h#@int tsdb_set_retention(../* State dictionary:">int tsdb_set_retention(tsdb *db, tsdb_sid series, int64_t limit_ms);
 int tsdb_set_retention_all(tsdb *db, int64_t limit_ms);
 int tsdb_set_retention_multi(tsdb *db, const tsdb_sid *series, size_t n, int64_t limit_ms);
@@ -1371,6 +1373,147 @@ client.counterAdd(reqs, t0, 4L);
 client.counterAddBatch(reqs, new long[] {t0 + 60_000, t0 + 120_000}, new long[] {10L, 5L});
 
 long total = client.counterTotal(reqs, t0, t0 + 180_000); // 20</code></pre>
+</div>
+</div>
+
+<h2 id="lossy">10. Opt-in lossy compression</h2>
+<p>Every standard create method stays <strong>100% lossless</strong>. When you want smaller storage on noisy
+<code>float32</code> or <code>float64</code> sensor streams, call the explicit lossy create or set methods to pick
+a strict worst-case error bound (such as <code>bound(0.05)</code> for ±0.05, or <code>step10(2)</code> for 0.01
+decimal steps). Every query returns conservative error bounds on its query statistics, and you can inspect the full
+setting history or switch back to exact lossless at any time. See <a href="compression.html#lossy">Compression &rarr;
+Opt-in error-bounded lossy compression</a> for how each mode works.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="docs/site-examples.md#Opt-in lossy compression">/* C (libtsdbclient): create a series with a ±0.05 bound (default create stays 100% lossless) */
+tsdb_lossy cfg = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+tsdb_sid temp = 0;
+tsdbc_series_create_lossy(c, "pump1.temp", TSDB_FLOAT32, NULL, 0, &amp;cfg, &amp;temp);
+
+/* Check the guaranteed error bound over a time range */
+double max_abs = 0, max_rel = 0;
+uint32_t flags = 0;
+tsdbc_series_lossy_bound(c, temp, t0, t1, &amp;max_abs, &amp;max_rel, &amp;flags); /* max_abs &lt;= 0.05 */
+
+/* Switch back to exact lossless for future timestamps */
+tsdb_lossy exact = {.mode = TSDB_LOSSY_NONE, .from_ts = TSDB_LOSSY_TS_NOW};
+int64_t eff_ts = 0;
+tsdbc_series_set_lossy(c, temp, &amp;exact, &amp;eff_ts);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="docs/site-examples.md#Opt-in lossy compression">// Rust (intellistream-tsdb-client): opt-in ±0.05 bound (series_create stays 100% lossless)
+let cfg = LossyConfig::bound(0.05);
+let temp = client.create_lossy_series("pump1.temp", ValueType::Float32, None, 0, &amp;cfg)?;
+
+// Inspect the guaranteed error bound for a time window
+let bound = client.series_lossy_bound(temp, t0..t1)?; // bound.max_abs_error &lt;= 0.05
+
+// Switch back to exact lossless for future readings
+let effective_from = client.set_lossy(temp, &amp;LossyConfig::lossless())?;</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="docs/site-examples.md#Opt-in lossy compression"># Python (intellistream-tsdb-client): opt-in ±0.05 bound (series_create stays 100% lossless)
+from tsdb_client import LossyConfig
+
+temp = client.create_lossy_series("pump1.temp", "float32", LossyConfig.bound(0.05))
+
+# Inspect the guaranteed error bound for a time window
+bound = client.series_lossy_bound(temp, t0, t1)  # bound.max_abs_error &lt;= 0.05
+
+# Switch back to exact lossless for future readings
+effective_from = client.set_lossy(temp, LossyConfig.lossless())</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="docs/site-examples.md#Opt-in lossy compression">// Java (tsdb-client): opt-in ±0.05 bound (seriesCreate stays 100% lossless)
+long temp = client.createLossySeries("pump1.temp", ValueType.FLOAT32, null, 0, LossyConfig.bound(0.05));
+
+// Inspect the guaranteed error bound for a time window
+LossyBound bound = client.seriesLossyBound(temp, t0, t1); // bound.maxAbsError() &lt;= 0.05
+
+// Switch back to exact lossless for future readings
+long effectiveFrom = client.setLossy(temp, LossyConfig.lossless());</code></pre>
+</div>
+</div>
+
+<h3 id="lossy-rules">Rule-based lossy defaults</h3>
+<p>To apply a lossy setting automatically to groups of future float series (for example, <code>prefix:sensors/temp/</code>)
+while keeping all other series 100% lossless, add a durable lossy rule. Passing the existing-series flag
+(<code>TSDB_LOSSY_RULE_EXISTING</code> / <code>LOSSY_RULE_EXISTING</code> / <code>existing=True</code> /
+<code>LossyRule.FLAG_EXISTING</code>) updates already-existing matching float series too. Pass volume
+<code>0</code> to capture a single-volume rule id you can later drop, or <code>ALL_VOLUMES</code> to target every
+volume. See <a href="compression.html#lossy-rules">Compression &rarr; Automatic rules</a> for details.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="docs/site-examples.md#Rule-based lossy defaults">/* C (libtsdbclient): automatically apply ±0.05 to future sensors/temp/ series on volume 0
+ * (use TSDB_LOSSY_RULE_ALL_VOLUMES to apply to every volume; add TSDB_LOSSY_RULE_EXISTING
+ * to update already-existing matching float series too). Unmatched series stay 100% lossless. */
+tsdb_lossy cfg = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+uint64_t rule_id = 0;
+tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "sensors/temp/", &amp;cfg, 0, &amp;rule_id);
+
+/* List active rules on volume 0 (or TSDB_LOSSY_RULE_ALL_VOLUMES for all volumes) */
+size_t count = 0;
+tsdbc_lossy_rule_list(c, 0, NULL, 0, &amp;count);
+tsdb_lossy_rule *rules = count ? malloc(count * sizeof *rules) : NULL;
+if (rules) {
+    size_t got = count;
+    tsdbc_lossy_rule_list(c, 0, rules, count, &amp;got);
+    free(rules);
+}
+
+/* Drop the rule so future series no longer match it */
+tsdbc_lossy_rule_drop(c, 0, rule_id);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="docs/site-examples.md#Rule-based lossy defaults">// Rust (intellistream-tsdb-client): automatically apply ±0.05 to future sensors/temp/* series
+// (pass LOSSY_RULE_ALL_VOLUMES for every volume; pass LOSSY_RULE_EXISTING to include existing series)
+let sel = LossySelector::Prefix("sensors/temp/".into());
+let cfg = LossyConfig::bound(0.05);
+let rule_id = client.lossy_rule_add(0, &amp;sel, &amp;cfg, 0)?;
+
+// List active rules (or LOSSY_RULE_ALL_VOLUMES for all volumes) and drop by id
+let rules = client.lossy_rule_list(0)?;
+for r in &amp;rules {
+    println!("rule {} vol={} {:?} {:?}", r.id, r.volume, r.selector, r.config);
+}
+client.lossy_rule_drop(0, rule_id)?;</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="docs/site-examples.md#Rule-based lossy defaults"># Python (intellistream-tsdb-client): automatically apply ±0.05 to future sensors/temp/* series
+# (omit volume= to target all volumes; pass existing=True to update existing matching series too)
+from tsdb_client import LossyConfig
+
+rule_id = client.lossy_rule_add("prefix:sensors/temp/", LossyConfig.bound(0.05), volume=0)
+
+# List active rules and drop a rule by id
+for rule in client.lossy_rule_list(volume=0):
+    print(rule.id, rule.volume, rule.selector, rule.config.mode, rule.existing)
+client.lossy_rule_drop(rule_id, volume=0)</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="docs/site-examples.md#Rule-based lossy defaults">// Java (tsdb-client): automatically apply ±0.05 to future sensors/temp/* series on volume 0
+// (pass LossyRule.ALL_VOLUMES for every volume; pass LossyRule.FLAG_EXISTING to include existing series)
+long ruleId = client.lossyRuleAdd(
+        0, LossyRule.SEL_PREFIX, "sensors/temp/", LossyConfig.bound(0.05), 0);
+
+// List active rules and drop a rule by id
+for (LossyRule r : client.lossyRuleList(0)) {
+    System.out.printf("rule %d vol=%d %s existing=%s%n",
+            r.id(), r.volume(), r.selector(), r.existing());
+}
+client.lossyRuleDrop(0, ruleId);</code></pre>
 </div>
 </div>
 

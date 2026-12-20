@@ -25,6 +25,7 @@
  * work: a "3600 sample" window is an hour of 1 s data, 1.2 s of vibration.
  */
 #include "cbench.h"
+#include "quant_ref.h"
 #include "tsdb.h"
 #include "tsdb_calendar.h"
 
@@ -56,7 +57,47 @@ typedef struct cfg {
     bool optimize;  /* --load: merge after the load, as the server benchmark does */
     int vtype;      /* --type: a tsdb_type; -1 the float32 calls */
     bool no_stats;  /* --no-stats: tsdb_options.stats = -1 (the cost of the statistics, docs/design-stats.md) */
+    bool lossy_default; /* --lossy: per-kind sensible STEP10 quantization */
+    bool lossy_bound;   /* --lossy-bound: per-kind Option B TSDB_LOSSY_BOUND (arb-q + int-PLA) */
+    double bound_e;     /* --bound E: uniform Option B TSDB_LOSSY_BOUND error bound */
+    qr_spec qspec;      /* --quantize / --mantissa: uniform quantization spec */
 } cfg;
+
+static tsdb_lossy lossy_for_series(const cfg *c, ds_kind dk)
+{
+    tsdb_lossy out = {.mode = TSDB_LOSSY_NONE, .exp = 0, .band = 0.0, .from_ts = TSDB_LOSSY_TS_ALL};
+    if (c->bound_e > 0.0) {
+        out.mode = TSDB_LOSSY_BOUND;
+        out.band = c->bound_e;
+        return out;
+    }
+    if (c->lossy_bound) {
+        qr_spec qs = qr_default_for_ds((int)dk);
+        if (qs.mode == QR_STEP10) {
+            out.mode = TSDB_LOSSY_BOUND;
+            out.band = 0.5 * pow(10.0, -(double)qs.exp);
+        } else if (qs.mode == QR_STEP2) {
+            out.mode = TSDB_LOSSY_BOUND;
+            out.band = 0.5 * ldexp(1.0, -qs.exp);
+        } else if (qs.mode == QR_MANTISSA) {
+            out.mode = TSDB_LOSSY_MANTISSA;
+            out.exp = qs.exp;
+        }
+        return out;
+    }
+    qr_spec qs = c->lossy_default ? qr_default_for_ds((int)dk) : c->qspec;
+    if (qs.mode == QR_STEP10) {
+        out.mode = TSDB_LOSSY_STEP10;
+        out.exp = qs.exp;
+    } else if (qs.mode == QR_STEP2) {
+        out.mode = TSDB_LOSSY_STEP2;
+        out.exp = qs.exp;
+    } else if (qs.mode == QR_MANTISSA) {
+        out.mode = TSDB_LOSSY_MANTISSA;
+        out.exp = qs.exp;
+    }
+    return out;
+}
 
 static const int64_t T0 = 1704067200000; /* 2024-01-01 */
 
@@ -87,8 +128,13 @@ static void *writer(void *arg)
     const cfg *c = j->c;
     uint32_t ns = j->s1 - j->s0;
     ds_state *st = calloc(ns, sizeof *st);
-    for (uint32_t s = 0; s < ns; s++)
-        ds_init(&st[s], kind_of(c, j->s0 + s), j->s0 + s, T0);
+    qr_spec *qsp = calloc(ns, sizeof *qsp);
+    for (uint32_t s = 0; s < ns; s++) {
+        ds_kind dk = kind_of(c, j->s0 + s);
+        ds_init(&st[s], dk, j->s0 + s, T0);
+        qsp[s] = c->lossy_default ? qr_default_for_ds((int)dk) : c->qspec;
+    }
+    bool do_q = j->out != NULL && (c->lossy_default || c->qspec.mode != QR_NONE);
     tsdb_sid *sv = malloc(c->batch * sizeof *sv);
     int64_t *tv = malloc(c->batch * sizeof *tv);
     float *vv = malloc(c->batch * sizeof *vv);
@@ -103,6 +149,12 @@ static void *writer(void *arg)
                 ds_next(&st[s], &tv[n], &vv[n]);
                 n++;
             }
+        if (do_q && (c->vtype < 0 || c->vtype == TSDB_FLOAT32)) {
+            fp_mode fm = fp_nearest();
+            for (size_t k = 0; k < n; k++)
+                qr_quant_f32_body(&vv[k], &vv[k], 1, qsp[k % ns]);
+            fp_restore(fm);
+        }
         if (j->out) {
             for (size_t k = 0; k < n; k++) { /* RowBinary: UInt32 (the series number), DateTime64(3), Float32 */
                 uint32_t ix = j->s0 + (uint32_t)(k % ns);
@@ -118,6 +170,12 @@ static void *writer(void *arg)
                 tsdb_values col = {(tsdb_type)c->vtype, tv64 ? tv64 : vv, NULL};
                 for (size_t k = 0; k < n && c->vtype == TSDB_FLOAT64; k++)
                     ((double *)tv64)[k] = vv[k];
+                if (do_q && c->vtype == TSDB_FLOAT64) {
+                    fp_mode fm = fp_nearest();
+                    for (size_t k = 0; k < n; k++)
+                        qr_quant_f64_body(&((double *)tv64)[k], &((double *)tv64)[k], 1, qsp[k % ns]);
+                    fp_restore(fm);
+                }
                 for (size_t k = 0; k < n && c->vtype == TSDB_INT64; k++)
                     ((int64_t *)tv64)[k] = isfinite(vv[k]) ? llround((double)vv[k] * 1000) : 0;
                 rc = tsdb_insert_values(j->db, sv, tv, &col, n);
@@ -133,6 +191,7 @@ static void *writer(void *arg)
     free(tv);
     free(vv);
     free(tv64);
+    free(qsp);
     free(st);
     return NULL;
 }
@@ -511,7 +570,11 @@ int main(int argc, char **argv)
         {"verify", required_argument, 0, 'V'},  {"type", required_argument, 0, 'Y'},
         {"insert-zstd", required_argument, 0, 'I'}, {"merge-threads", required_argument, 0, 'M'},
         {"fresh", no_argument, 0, 'R'},         {"no-stats", no_argument, 0, 'N'},
+        {"lossy", no_argument, 0, 'X'},         {"quantize", required_argument, 0, 'U'},
+        {"mantissa", required_argument, 0, 'W'}, {"bound", required_argument, 0, 'B'},
+        {"lossy-bound", no_argument, 0, 'G'},
         {0, 0, 0, 0}};
+    const char *q_arg = NULL, *m_arg = NULL, *b_arg = NULL;
     int ch;
     while ((ch = getopt_long(argc, argv, "", opts, NULL)) != -1) {
         switch (ch) {
@@ -532,6 +595,11 @@ int main(int argc, char **argv)
         case 'M': c.merge_threads = atoi(optarg); break;
         case 'R': c.fresh = true; break;
         case 'N': c.no_stats = true; break;
+        case 'X': c.lossy_default = true; break;
+        case 'G': c.lossy_bound = true; break;
+        case 'B': b_arg = optarg; break;
+        case 'U': q_arg = optarg; break;
+        case 'W': m_arg = optarg; break;
         case 'F': c.fsync = 0; break;
         case 'k': c.keep = true; break;
         case 'q': c.query_only = c.keep = true; break;
@@ -557,19 +625,55 @@ int main(int argc, char **argv)
                     "usage: tsdb-bench --dir DIR [--series N] [--points N] [--dataset mixed|hdd_temp|cpu_temp|...]\n"
                     "       [--batch ROWS] [--threads N] [--zstd LEVEL] [--no-fsync] [--keep] [--query-only]\n"
                     "       [--insert-zstd LEVEL (-1: as --zstd)] [--merge-threads N] [--fresh (no optimize)]\n"
-                    "       [--type float32|float64|int64]\n"
-                    "       tsdb-bench --export FILE [--series N] [--points N] [--dataset ...]\n"
+                    "       [--type float32|float64|int64] [--lossy | --lossy-bound | --bound E | --quantize STEP | --mantissa M]\n"
+                    "       tsdb-bench --export FILE [--series N] [--points N] [--dataset ...] [--lossy]\n"
                     "       tsdb-bench --dir DIR --load FILE [--threads N] [--batch ROWS] [--no-fsync] [--optimize]\n"
                     "       tsdb-bench --dir DIR --verify FILE\n"
                     "       tsdb-bench --dir DIR --qps THREADS [--series N] [--points N] [--seconds S]\n");
             return 2;
         }
     }
+    if ((c.lossy_default ? 1 : 0) + (c.lossy_bound ? 1 : 0) + (b_arg ? 1 : 0) + (q_arg ? 1 : 0) + (m_arg ? 1 : 0) > 1) {
+        fprintf(stderr, "--lossy, --lossy-bound, --bound, --quantize and --mantissa are mutually exclusive\n");
+        return 2;
+    }
+    int qtype = c.vtype == TSDB_FLOAT64 ? TSDB_FLOAT64 : TSDB_FLOAT32;
+    if (b_arg) {
+        char *ep = NULL;
+        c.bound_e = strtod(b_arg, &ep);
+        if (!ep || *ep != '\0' || !isfinite(c.bound_e) || c.bound_e <= 0.0) {
+            fprintf(stderr, "invalid --bound '%s'\n", b_arg);
+            return 2;
+        }
+    }
+    if (q_arg && !qr_parse_step(q_arg, qtype, &c.qspec)) {
+        fprintf(stderr, "invalid --quantize step '%s'\n", q_arg);
+        return 2;
+    }
+    if (m_arg && !qr_parse_mantissa(m_arg, qtype, &c.qspec)) {
+        fprintf(stderr, "invalid --mantissa '%s'\n", m_arg);
+        return 2;
+    }
     if ((!c.dir && !c.export_path) || c.series == 0 || c.points == 0 || c.threads < 1)
         return 2;
     if (c.vtype >= 0 && (c.export_path || c.load_path || c.verify_path || c.qps > 0)) {
         fprintf(stderr, "--type: only for a generated load (the files and --qps are float32)\n");
         return 2;
+    }
+    bool any_lossy = c.lossy_default || c.lossy_bound || c.bound_e > 0.0 || c.qspec.mode != QR_NONE;
+    if (any_lossy) {
+        if (c.vtype == TSDB_INT64) {
+            fprintf(stderr, "--lossy/--lossy-bound/--bound/--quantize/--mantissa: only for float32 or float64 (not int64)\n");
+            return 2;
+        }
+        if (c.load_path || c.verify_path || c.qps > 0 || c.query_only) {
+            fprintf(stderr, "--lossy/--lossy-bound/--bound/--quantize/--mantissa: only for generated loads or --export\n");
+            return 2;
+        }
+        if (c.export_path && (c.lossy_bound || c.bound_e > 0.0)) {
+            fprintf(stderr, "--lossy-bound/--bound: only for database runs (not --export)\n");
+            return 2;
+        }
     }
     if (c.verify_path && c.dir)
         return mode_verify(&c);
@@ -624,19 +728,36 @@ int main(int argc, char **argv)
     sids = calloc(c.series ? c.series : 1, sizeof *sids);
     for (uint32_t s = 0; s < c.series; s++) {
         char name[64];
-        snprintf(name, sizeof name, "%s.%u", ds_info[kind_of(&c, s)].name, s);
-        rc = c.query_only ? tsdb_series_lookup(db, name, &sids[s])
-             : c.vtype < 0 ? tsdb_series(db, name, &sids[s])
-                           : tsdb_series_create(db, name, (tsdb_type)c.vtype, NULL, &sids[s]);
+        ds_kind dk = kind_of(&c, s);
+        snprintf(name, sizeof name, "%s.%u", ds_info[dk].name, s);
+        tsdb_lossy lcfg = lossy_for_series(&c, dk);
+        if (c.query_only)
+            rc = tsdb_series_lookup(db, name, &sids[s]);
+        else if (lcfg.mode != TSDB_LOSSY_NONE)
+            rc = tsdb_series_create_lossy(db, name, c.vtype < 0 ? TSDB_FLOAT32 : (tsdb_type)c.vtype, NULL, 0, &lcfg,
+                                          &sids[s]);
+        else if (c.vtype < 0)
+            rc = tsdb_series(db, name, &sids[s]);
+        else
+            rc = tsdb_series_create(db, name, (tsdb_type)c.vtype, NULL, &sids[s]);
         if (rc) {
             fprintf(stderr, "series %s: %s\n", name, tsdb_strerror(rc));
             return 1;
         }
     }
-    printf("tsdb-bench: %u series x %" PRIu64 " points = %.1f M rows, dataset %s, %s,\n"
+    char qbuf[64] = "off";
+    if (c.lossy_default)
+        snprintf(qbuf, sizeof qbuf, "per-kind (step10)");
+    else if (c.lossy_bound)
+        snprintf(qbuf, sizeof qbuf, "per-kind (bound)");
+    else if (c.bound_e > 0.0)
+        snprintf(qbuf, sizeof qbuf, "bound:%.6g", c.bound_e);
+    else if (c.qspec.mode != QR_NONE)
+        qr_fmt(c.qspec, qbuf);
+    printf("tsdb-bench: %u series x %" PRIu64 " points = %.1f M rows, dataset %s, %s, lossy %s,\n"
            "            batch %zu rows, %d writer threads, zstd %d (inserts %d), fsync %d, simd %s\n\n",
            c.series, c.points, total / 1e6, c.dataset < 0 ? "mixed" : ds_info[c.dataset].name,
-           c.vtype == TSDB_FLOAT64 ? "float64" : c.vtype == TSDB_INT64 ? "int64" : "float32", c.batch, c.threads,
+           c.vtype == TSDB_FLOAT64 ? "float64" : c.vtype == TSDB_INT64 ? "int64" : "float32", qbuf, c.batch, c.threads,
            c.zstd, o.insert_zstd_level < 0 ? c.zstd : o.insert_zstd_level, c.fsync, tsdb_simd_level());
 
     tsdb_stats st;

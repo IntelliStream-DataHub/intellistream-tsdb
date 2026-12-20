@@ -533,8 +533,11 @@ void series_close(series_dict *d)
  * dictionary (d->lock) never wait for a slow or hung disk; appends take turns, and each re-checks the name under
  * append_lock, so two creators of one name get one record. */
 static int dict_append(series_dict *d, const char *name, size_t len, uint64_t hash, int type, uint8_t flags,
-                       uint32_t *id)
+                       uint32_t *id, bool *created, int (*pre_sync)(void *ctx, uint32_t id),
+                       void (*post_sync)(void *ctx, int rc), void *pre_ctx)
 {
+    if (created)
+        *created = false;
     pthread_mutex_lock(&d->append_lock);
     pthread_mutex_lock(&d->lock);
     size_t slot;
@@ -559,19 +562,33 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
             errno = 0; /* broken: the creator whose append failed fails the engine, with its cause (dict_get) */
         return rc;
     }
-    /* A leader's marker and its commit point come before the record (jr_markers): the id stays untaken meanwhile,
-     * since only appends (append_lock) take one. A failure was handled where it happened (errno 0: dict_get does
-     * not fail the engine again). */
-    if (d->before_append && (rc = d->before_append(d->before_arg, atomic_load(&d->count), name, len, type, flags)) != 0) {
-        pthread_mutex_unlock(&d->append_lock);
-        errno = 0;
-        return rc;
-    }
+    /* Allocate record buffer before pre_sync so OOM here cannot leave LOSSY persisted without SERIES. */
     size_t size = rec_size(len);
     uint8_t *rec = calloc(1, size);
     if (!rec) {
         pthread_mutex_unlock(&d->append_lock);
         return TSDB_ERR_NOMEM;
+    }
+    /* A leader's marker and its commit point come before the record (jr_markers): the id stays untaken meanwhile,
+     * since only appends (append_lock) take one. When pre_sync is given (S5 MK_LOSSY create), it owns the single
+     * atomic marker instead of d->before_append so no split MK_SERIES is emitted. */
+    if ((!pre_sync || lossy_mutant_get() == LOSSY_MUT_CREATE_TWO_MARKERS) && d->before_append &&
+        (rc = d->before_append(d->before_arg, atomic_load(&d->count), name, len, type, flags)) != 0) {
+        free(rec);
+        pthread_mutex_unlock(&d->append_lock);
+        errno = 0;
+        return rc;
+    }
+    bool series_first = pre_sync && lossy_mutant_get() == LOSSY_MUT_CREATE_SERIES_FIRST;
+    bool pre_ok = false;
+    if (pre_sync && !series_first) {
+        if ((rc = pre_sync(pre_ctx, atomic_load_explicit(&d->count, memory_order_relaxed))) != 0) {
+            free(rec);
+            pthread_mutex_unlock(&d->append_lock);
+            errno = 0;
+            return rc;
+        }
+        pre_ok = true;
     }
     rec[4] = (uint8_t)(len & 0xff);
     rec[5] = (uint8_t)(len >> 8);
@@ -587,6 +604,10 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
         err = wr >= 0 && wr != (ssize_t)size ? ENOSPC : errno;
     }
     free(rec);
+    if (rc == 0 && series_first) {
+        if ((rc = pre_sync(pre_ctx, atomic_load_explicit(&d->count, memory_order_relaxed))) == 0)
+            pre_ok = true;
+    }
     /* Under append_lock, count, tab and tcap cannot change: prepare grown hash table, grown snapshot and name copy
      * outside d->lock so concurrent series_get lookups never stall on rehashing or page faults. */
     char *pre_copy = NULL;
@@ -623,6 +644,18 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
             pre_table = NULL;
         }
     }
+    if (rc == 0 && prep_ok && !pre_sync && d->on_plain_create) {
+        if (d->on_plain_create(d->on_plain_create_arg, atomic_load_explicit(&d->count, memory_order_relaxed), name, len,
+                               type) != 0) {
+            prep_ok = false;
+            free(pre_copy);
+            series_tab_free(pre_tab);
+            series_slot_free(pre_table, pre_tcap);
+            pre_copy = NULL;
+            pre_tab = NULL;
+            pre_table = NULL;
+        }
+    }
     pthread_mutex_lock(&d->lock);
     if (rc == 0) {
         d->last_off = off;
@@ -642,6 +675,8 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
             pre_copy = NULL;
             pre_tab = NULL;
             pre_table = NULL;
+            if (created)
+                *created = true;
         }
     } else {
         /* Set before append_lock is released: the caller fails the engine only after it, and another creator
@@ -655,6 +690,8 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
     series_tab_free(pre_tab);
     if (pre_table)
         series_slot_free(pre_table, pre_tcap);
+    if (pre_ok && post_sync)
+        post_sync(pre_ctx, rc);
     pthread_mutex_unlock(&d->append_lock);
     if (rc != 0)
         dict_hook(d, DICT_AT_FAILED, name);
@@ -663,8 +700,12 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
     return rc;
 }
 
-int series_get_ex(series_dict *d, const char *name, bool create, int type, uint8_t flags, uint32_t *id)
+int series_get_ex_hook(series_dict *d, const char *name, bool create, int type, uint8_t flags, uint32_t *id,
+                       bool *created, int (*pre_sync)(void *ctx, uint32_t id), void (*post_sync)(void *ctx, int rc),
+                       void *pre_ctx)
 {
+    if (created)
+        *created = false;
     size_t len = strlen(name);
     if (len == 0 || len > MAX_NAME || (create && (!type_valid(type) || !series_flags_valid(type, flags))))
         return TSDB_ERR_INVALID;
@@ -682,8 +723,13 @@ int series_get_ex(series_dict *d, const char *name, bool create, int type, uint8
     }
     pthread_mutex_unlock(&d->lock);
     if (found < 0 && create)
-        rc = dict_append(d, name, len, hash, type, flags, id);
+        rc = dict_append(d, name, len, hash, type, flags, id, created, pre_sync, post_sync, pre_ctx);
     return rc;
+}
+
+int series_get_ex(series_dict *d, const char *name, bool create, int type, uint8_t flags, uint32_t *id)
+{
+    return series_get_ex_hook(d, name, create, type, flags, id, NULL, NULL, NULL, NULL);
 }
 
 int series_get(series_dict *d, const char *name, bool create, int type, uint32_t *id)

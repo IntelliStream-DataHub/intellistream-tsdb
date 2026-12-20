@@ -7,9 +7,9 @@
  * costs speed: bit-packing, the XOR codecs' leading/trailing zero counts,
  * zigzag deltas and the int64 <-> double conversions of the decimal codecs
  * want BMI1/2, LZCNT, AVX2 and AVX-512DQ/VL, which v2 lacks. So the files
- * that hold them (codec.c, codec_alp.c, codec_typed.c, codec_xor.c, values.c)
- * are compiled three times, for the baseline and with -march=x86-64-v3 and
- * -march=x86-64-v4, and cpu.c picks one set at startup.
+ * that hold them (codec.c, codec_alp.c, codec_typed.c, codec_xor.c, quant.c, values.c)
+ * are compiled once for the baseline and once per enabled level (v3, v4, zen4, zen5),
+ * and cpu.c picks one set at startup.
  *
  * Why whole files rather than GCC target_clones or ifunc: the hot loops are in
  * static inline helpers (bits.h, bitpack.h) inlined into dozens of functions;
@@ -165,7 +165,31 @@
     XV(agg_fold_hint, (int type, const void *v, size_t n, bool may_be_null, agg_state *a, agg_dev *x),        \
        (type, v, n, may_be_null, a, x))                                                                       \
     XV(granule_stats, (int type, const void *v, size_t n, struct granule *g), (type, v, n, g))                \
-    XV(agg_from_granule, (int type, const struct granule *g, agg_state *a, agg_dev *x), (type, g, a, x))
+    XV(agg_from_granule, (int type, const struct granule *g, agg_state *a, agg_dev *x), (type, g, a, x))      \
+    X(bool, quant_cfg_valid, (int type, const struct quant_cfg *cfg), (type, cfg))                            \
+    X(int, quant_scale_idx, (int type, const struct quant_cfg *cfg), (type, cfg))                             \
+    X(double, quant_step_of, (int type, const struct quant_cfg *cfg), (type, cfg))                            \
+    X(double, quant_abs_error, (int type, const struct quant_cfg *cfg), (type, cfg))                          \
+    X(double, quant_rel_error, (const struct quant_cfg *cfg), (cfg))                                          \
+    XV(quant_f32, (const float *in, float *out, size_t n, const struct quant_cfg *cfg), (in, out, n, cfg))    \
+    XV(quant_f64, (const double *in, double *out, size_t n, const struct quant_cfg *cfg), (in, out, n, cfg))  \
+    XV(quant_vals, (int type, const void *in, void *out, size_t n, const struct quant_cfg *cfg),              \
+       (type, in, out, n, cfg))                                                                               \
+    X(size_t, quant_step_bound, (size_t n), (n))                                                              \
+    X(size_t, quant_step_encode_f32, (const float *in, size_t n, double step, uint8_t *out),                  \
+      (in, n, step, out))                                                                                     \
+    X(int, quant_step_decode_f32, (const uint8_t *in, size_t len, size_t n, float *out), (in, len, n, out))   \
+    X(size_t, quant_step_encode_f64, (const double *in, size_t n, double step, uint8_t *out),                 \
+      (in, n, step, out))                                                                                     \
+    X(int, quant_step_decode_f64, (const uint8_t *in, size_t len, size_t n, double *out), (in, len, n, out))  \
+    X(size_t, quant_step_try_f32,                                                                             \
+      (struct codec_ctx *c, int level, const float *v, size_t n, double hint_e, size_t best_len,              \
+       uint8_t *out),                                                                                         \
+      (c, level, v, n, hint_e, best_len, out))                                                                \
+    X(size_t, quant_step_try_f64,                                                                             \
+      (struct codec_ctx *c, int level, const double *v, size_t n, double hint_e, size_t best_len,             \
+       uint8_t *out),                                                                                         \
+      (c, level, v, n, hint_e, best_len, out))
 
 /* CPU levels; CPU_BASE is whatever the build's ARCH targets (x86-64-v2 in `make dist`). */
 enum { CPU_BASE, CPU_V3, CPU_V4, CPU_ZEN4, CPU_ZEN5, CPU_LEVELS };

@@ -2119,6 +2119,11 @@ static int apply_rows(eng *db, struct replica *rp, uint64_t seq, const wal_rec *
             return TSDB_ERR_CORRUPT;
         }
         int ty = eng_series_type(db, cr.cs);
+        if (lossy_mutant_get() == LOSSY_MUT_REPLICA_QUANT &&
+            (ty == TSDB_FLOAT32 || ty == TSDB_FLOAT64) && lossy_batch_active(db, ty, NULL, cr.cs, nrows)) {
+            quant_cfg bad = {.mode = QUANT_STEP10, .exp = 1};
+            quant_vals(ty, cr.vals, cr.vals, nrows, &bad);
+        }
         pthread_mutex_lock(&db->buf_lock);
         uint64_t app = atomic_load_explicit(&db->wal_appended, memory_order_relaxed);
         int rc = mt_reserve_rows(db->active, NULL, cr.cs, nrows);
@@ -2217,6 +2222,24 @@ static int apply_rows(eng *db, struct replica *rp, uint64_t seq, const wal_rec *
             size_t b = a + 1;
             while (b < k && ty[b] == ty[a] && b != split)
                 b++;
+            if (lossy_mutant_get() == LOSSY_MUT_REPLICA_QUANT &&
+                (ty[a] == TSDB_FLOAT32 || ty[a] == TSDB_FLOAT64) &&
+                lossy_batch_active(db, ty[a], ids + a, 0, b - a)) {
+                quant_cfg bad = {.mode = QUANT_STEP10, .exp = 1};
+                for (size_t j = a; j < b; j++) {
+                    if (ty[j] == TSDB_FLOAT32) {
+                        float fv;
+                        memcpy(&fv, &sl[j], 4);
+                        quant_vals(TSDB_FLOAT32, &fv, &fv, 1, &bad);
+                        memcpy(&sl[j], &fv, 4);
+                    } else {
+                        double dv;
+                        memcpy(&dv, &sl[j], 8);
+                        quant_vals(TSDB_FLOAT64, &dv, &dv, 1, &bad);
+                        memcpy(&sl[j], &dv, 8);
+                    }
+                }
+            }
             rc = mt_add(db->active, ids + a, 0, ts + a, sl + a, 8, b - a, app + a + 1, ty[a]);
             a = b;
             if (rc == 0 && a == split && split > 0 && split < k) {
@@ -2348,6 +2371,14 @@ static int apply_marker(eng *db, struct replica *rp, uint64_t seq, const wal_rec
         return eng_state_apply(db, m.u.state.name, m.u.state.name_len, m.u.state.id);
     case MK_RETENTION:
         return eng_retention_apply(db, m.u.retention.series, m.u.retention.limit_ms, m.u.retention.record_off);
+    case MK_LOSSY:
+        if (m.flags & MK_LOSSY_CREATE)
+            return lossy_apply_create_marker(db, &m.u.lossy);
+        if (m.flags & MK_LOSSY_RULE)
+            return lossy_apply_rule_marker(db, &m.u.lossy);
+        if (m.flags & MK_LOSSY_RULE_DROP)
+            return lossy_apply_rule_drop_marker(db, &m.u.lossy);
+        return lossy_apply_marker(db, &m.u.lossy);
     case MK_CLASS: {
         /* the purge (a merge, seconds) without rp->mu (R3b M2); then the record under it, unless a cut came */
         uint64_t gen = rp->cut_gen;

@@ -93,7 +93,7 @@ export TSDB_REQUIRE_TLS ?= 1
 # where the tests make their scratch directories (each run makes its own below it)
 SCRATCH ?= $(or $(TMPDIR),/tmp)
 # the fuzz harnesses (tests/fuzz/fuzz_<name>.c; see `make fuzz`)
-FUZZ_HARNESSES := codec codecx part manifest wal dict volumes tz import users classes marker wire props chunk ec repl replframe ecpart diverge bucketed disk tiers metasnap
+FUZZ_HARNESSES := codec codecx part manifest wal dict volumes tz import users classes marker wire props chunk ec repl replframe ecpart diverge bucketed disk tiers metasnap quant
 # objects a harness links besides the library (in $(B) or build-fuzz/)
 FUZZ_OBJS_users := users.o tsdb_crypto.o
 FUZZ_OBJS_props := props.o cfg.o
@@ -174,7 +174,7 @@ OBJ  := $(SRC:src/%.c=$(B)/%.o)
 # CPU levels (src/levels.h): with CPU_LEVELS="v3 v4 zen4 zen5" these files are compiled
 # once for $(ARCH) and once per level, and src/cpu.c picks one at startup.
 # Off by default: a -march=native build has nothing to pick.
-LV_SRC := codec codec_alp codec_typed codec_xor values
+LV_SRC := codec codec_alp codec_typed codec_xor quant values
 LV_FLAGS_v3 := -march=x86-64-v3
 # 256-bit vectors: the gain of v4 is AVX-512's instructions (int64 <-> double,
 # masks, 64-bit min/max), and Skylake-SP slows the core after 512-bit ones.
@@ -258,9 +258,9 @@ LIB  := $(B)/libtsdb.a
 CLIB := $(B)/libtsdbclient.a
 BINS := $(B)/tsdb $(B)/tsdb-bench $(B)/test_tsdb
 
-all: $(LIB) $(B)/libtsdbd_core.a $(B)/libtsdb.$(SOEXT) $(B)/tsdb $(B)/tsdb-bench $(B)/codec-bench $(B)/insert-bench $(B)/tsdbd $(CLIB) $(B)/libtsdbclient.$(SOEXT) $(B)/tsdbc-bench $(B)/outage-load $(B)/scale-bench $(B)/type-bench $(B)/twa-bench $(B)/fold-bench $(B)/threads-bench $(B)/wtail-bench $(B)/decode-bench $(B)/link-bench $(B)/tier-bench $(B)/dropcache $(EC_BENCH)
+all: $(LIB) $(B)/libtsdbd_core.a $(B)/libtsdb.$(SOEXT) $(B)/tsdb $(B)/tsdb-bench $(B)/codec-bench $(B)/insert-bench $(B)/tsdbd $(CLIB) $(B)/libtsdbclient.$(SOEXT) $(B)/tsdbc-bench $(B)/outage-load $(B)/scale-bench $(B)/type-bench $(B)/lossy-bench $(B)/twa-bench $(B)/fold-bench $(B)/threads-bench $(B)/wtail-bench $(B)/decode-bench $(B)/link-bench $(B)/tier-bench $(B)/dropcache $(EC_BENCH)
 
-$(B)/%.o: src/%.c src/internal.h src/busguard.h src/scrub.h src/stats_priv.h src/compat.h src/ext80.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h $(R7_HDR) | $(B)
+$(B)/%.o: src/%.c src/internal.h src/quant.h src/lossy.h src/busguard.h src/scrub.h src/stats_priv.h src/compat.h src/ext80.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h $(R7_HDR) | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 # simd.c includes its kernels twice each (SSE and AVX, AVX and AVX2)
 $(B)/simd.o: src/simd_avx.inc src/simd_sse.inc
@@ -272,19 +272,19 @@ MEMSET_FLAG := $(shell $(CC) -mmemset-strategy=vector_loop:512:noalign,libcall:-
                  >/dev/null 2>&1 && echo -mmemset-strategy=vector_loop:512:noalign,libcall:-1:noalign)
 $(B)/simd.o: override CFLAGS += $(MEMSET_FLAG)
 
-$(B)/%.base.o: src/%.c src/internal.h src/ext80.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h | $(B)
+$(B)/%.base.o: src/%.c src/internal.h src/quant.h src/lossy.h src/ext80.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h | $(B)
 	$(CC) $(CFLAGS) -DTSDB_LV=base -c -o $@ $<
 
-$(B)/%.v3.o: src/%.c src/internal.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h | $(B)
+$(B)/%.v3.o: src/%.c src/internal.h src/quant.h src/lossy.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h | $(B)
 	$(CC) $(CFLAGS) $(LV_FLAGS_v3) -DTSDB_LV=v3 -c -o $@ $<
 
-$(B)/%.v4.o: src/%.c src/internal.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h | $(B)
+$(B)/%.v4.o: src/%.c src/internal.h src/quant.h src/lossy.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h | $(B)
 	$(CC) $(CFLAGS) $(LV_FLAGS_v4) -DTSDB_LV=v4 -c -o $@ $<
 
-$(B)/%.zen4.o: src/%.c src/internal.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h | $(B)
+$(B)/%.zen4.o: src/%.c src/internal.h src/quant.h src/lossy.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h | $(B)
 	$(CC) $(CFLAGS) $(LV_FLAGS_zen4) -DTSDB_LV=zen4 -c -o $@ $<
 
-$(B)/%.zen5.o: src/%.c src/internal.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h | $(B)
+$(B)/%.zen5.o: src/%.c src/internal.h src/quant.h src/lossy.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h | $(B)
 	$(CC) $(CFLAGS) $(LV_FLAGS_zen5) -DTSDB_LV=zen5 -c -o $@ $<
 
 # the calendar helper is client-side code, in both libraries: the engine itself knows UTC only
@@ -375,7 +375,7 @@ $(B)/test_readonly: tests/test_readonly.c tests/harness.h tests/auth_harness.h s
 $(B)/test_users: tests/test_users.c server/users.c server/users.h $(B)/tsdb_crypto.o $(LIB)
 	$(CC) $(CFLAGS) -Iclient -Iserver -o $@ $< $(B)/tsdb_crypto.o $(LIB) $(LDLIBS)
 
-$(B)/tsdb-bench: tools/tsdb-bench.c tools/common.h tools/datasets.h tools/cbench.h $(LIB)
+$(B)/tsdb-bench: tools/tsdb-bench.c tools/common.h tools/datasets.h tools/cbench.h tools/quant_ref.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
 
 $(B)/test_tsdb: tests/test_tsdb.c tests/samekeys.h $(LIB)
@@ -523,7 +523,7 @@ BT_TARGETS := test-groups-1 test-groups-2 test-groups-3 test-groups-4 test-group
 UNITS_GROUPS := test-units-c test-units-d test-units-e test-units-f test-units-g test-units-h1 test-units-h2 test-units-h3 test-units-h4 test-units-h5 test-units-i
 UNITS_B_GROUPS := test-units-b2 test-units-b3 test-units-b4 test-units-b5 test-units-b6 test-units-b7 test-units-b8 test-units-b9
 # the binaries of `make test`, once: the groups below build the same set, so that a binary added here is built for every group
-TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_dlopen $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_fno $(B)/test_retclock $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_sectoreio $(B)/test_harness_hooks $(B)/log-writes-replay $(B)/test_log_writes_replay $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cbackup $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_busguard $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_delete $(B)/test_v012 $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/test_hooks $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/sim_place $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat
+TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_dlopen $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_fno $(B)/test_retclock $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_sectoreio $(B)/test_harness_hooks $(B)/log-writes-replay $(B)/test_log_writes_replay $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cbackup $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_busguard $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_quant $(B)/test_lossy $(B)/test_requantize $(B)/lossy-bench $(B)/test_delete $(B)/test_v012 $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/test_hooks $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/sim_place $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat
 $(UNITS_GROUPS) test-groups $(BT_TARGETS): $(TEST_BINS)
 test: $(TEST_BINS)
 	./$(B)/test_tsdb $(SCRATCH)
@@ -725,6 +725,10 @@ test-units-i:
 	for h in $(FUZZ_HARNESSES); do FUZZ_IMPORT_EXPECT_END=1 ./$(B)/fuzz-$$h -replay tests/fuzz/corpus/$$h || exit 1; done
 	tests/test_fuzz_replay.sh $(B) $(SCRATCH) # a replay of nothing, or of a missing corpus, fails
 	./$(B)/test_types $(SCRATCH)
+	./$(B)/test_quant
+	./$(B)/test_lossy $(SCRATCH)
+	./$(B)/test_requantize $(SCRATCH)
+	./$(B)/lossy-bench --self-test
 	./$(B)/test_delete $(SCRATCH)
 	TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_v012 $(SCRATCH)
 	./$(B)/test_levels $(SCRATCH)
@@ -1079,7 +1083,7 @@ DIST_VARS   = B=$(DIST_B) TSDBD=$(DIST_B)/tsdbd ARCH="$(DIST_ARCH) -include tool
               CPU_LEVELS="v3 v4 zen4 zen5" ZSTD_LIB=-l:libzstd.a URING_LIB=-l:liburing.a LINK_EXTRA=-static-libgcc \
               TSDB_TEST_HOOKS=0
 DIST_BINS   = tsdbd tsdb codec-bench type-bench twa-bench fold-bench tsdb-bench insert-bench tsdbc-bench scale-bench
-DIST_TESTS  = test_tsdb test_types test_levels test_rs test_group test_lttb test_twa test_spread test_limits test_follow test_volumes test_server test_stability test_ports
+DIST_TESTS  = test_tsdb test_types test_quant test_levels test_rs test_group test_lttb test_twa test_spread test_limits test_follow test_volumes test_server test_stability test_ports
 DIST_FILES  = $(addprefix $(DIST_B)/,$(DIST_BINS) $(DIST_TESTS) libcrashfs.so libtsdbclient.$(SOEXT))
 
 DIST_SIG    = $$($(CC) --version | head -n 1) | $(CC) | $(CFLAGS) | $(subst ",,$(DIST_VARS)) | $(RDMA_FLAGS) | $(TLS_FLAGS) | $(LV_FLAGS_v3) | $(LV_FLAGS_v4) | $(LV_FLAGS_zen4) | $(LV_FLAGS_zen5) \
@@ -1310,9 +1314,9 @@ integration-tests-dist: dist integ-rust integ-python integ-java
 	    $(ZSTD_LIB) -lpthread -lm
 	python3 tests/integration/run.py --bin-dir $(DIST_B) --itc $(DIST_B)/itc $(INTEG_ARGS)
 
-.PHONY: test-rdma check-rdma-syms check-cargo-locks arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-ci-why check-atomic-words test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-java-native dist-java-native test-mcp test-sql test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar test-pulsar-faults integration-mutants test-gate-lists test-gate-rules
+.PHONY: test-rdma check-rdma-syms check-cargo-locks quant-mutants quant-exhaustive lossy-mutants arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-ci-why check-atomic-words test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-java-native dist-java-native test-mcp test-sql test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar test-pulsar-faults integration-mutants test-gate-lists test-gate-rules
 
-$(B)/codec-bench: tools/codec-bench.c tools/common.h tools/datasets.h $(LIB)
+$(B)/codec-bench: tools/codec-bench.c tools/common.h tools/datasets.h tools/quant_ref.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
 
 # the latest table's flush and lookup benchmark (embedded; uses the test knobs of internal.h): not part of `all`
@@ -1941,7 +1945,10 @@ $(B)/tsdbc-bench: tools/tsdbc-bench.c client/tsdb_client.h tools/common.h tools/
 $(B)/outage-load: tools/outage-load.c client/tsdb_client.h $(CLIB)
 	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(if $(filter 1,$(NO_RDMA)),,-Wl,--push-state,--as-needed -ldl -Wl,--pop-state) $(LINK_EXTRA)
 
-$(B)/type-bench: tools/type-bench.c tools/common.h tools/datasets.h src/internal.h $(LIB)
+$(B)/type-bench: tools/type-bench.c tools/common.h tools/datasets.h tools/quant_ref.h src/internal.h $(LIB)
+	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+
+$(B)/lossy-bench: tools/lossy-bench.c tools/common.h tools/datasets.h tools/quant_ref.h src/internal.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
 $(B)/fold-bench: tools/fold-bench.c tools/common.h src/internal.h $(LIB)
@@ -2051,7 +2058,7 @@ $(B)/test_server: tests/test_server.c tests/harness.h tests/samekeys.h tests/ltt
 $(B)/test_follow: tests/test_follow.c $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
 
-$(B)/test_export: tests/test_export.c $(LIB)
+$(B)/test_export: tests/test_export.c tests/harness.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
 
 $(B)/test_volumes: tests/test_volumes.c $(LIB)
@@ -2092,6 +2099,26 @@ $(B)/test_tzfiles: tests/test_tzfiles.c client/tsdb_calendar.c include/tsdb_cale
 
 $(B)/test_types: tests/test_types.c src/internal.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+
+$(B)/test_quant: tests/test_quant.c src/internal.h src/quant.h tools/datasets.h $(LIB)
+	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+
+$(B)/test_lossy: tests/test_lossy.c src/internal.h src/lossy.h src/quant.h tools/datasets.h tools/dump.h $(B)/dump.o $(CLIB) $(LIB) $(CRASHFS_SO)
+	$(CC) $(CFLAGS) -Isrc -Itools -o $@ $< $(B)/dump.o $(CLIB) $(LIB) $(LDLIBS)
+
+$(B)/test_requantize: tests/test_requantize.c src/internal.h src/lossy.h src/quant.h $(LIB) $(CRASHFS_SO) $(B)/tsdb
+	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+
+quant-mutants: $(B)/test_quant
+	$(MUT) --name test_quant --list "qnonearest qtrunc qfma qmulmode qnull qnegzero qcarryinf qbigk" -- ./$(B)/test_quant --mutant @M@
+
+lossy-mutants: $(B)/test_lossy $(B)/test_replica $(B)/test_export $(B)/tsdb $(B)/tsdbd $(CRASHFS_SO)
+	$(MUT) --name test_lossy --list "createseriesfirst createorphankeep lossyfinerearly finernoguard wtailnoclass exporthistonce" -- ./$(B)/test_lossy --mutant @M@ @D@
+	$(MUT) --name test_lossy_replica --list "createtwomarkers finernofloor" -- env TSDB_LOSSY_MUTANT=@M@ TEST_REPLICA_PROMOTE_ONLY=1 ./$(B)/test_replica @D@
+	$(MUT) --name test_lossy_export --list "importmergeany importbatchmix importreplaceround" -- env TSDB_LOSSY_MUTANT=@M@ TSDB_CLI=$(B)/tsdb ./$(B)/test_export --lossy-only @D@
+
+quant-exhaustive: $(B)/test_quant
+	./$(B)/test_quant --exhaustive
 
 $(B)/test_delete: tests/test_delete.c src/internal.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
@@ -2385,7 +2412,7 @@ $(B)/outage_server: tests/outage_server.c tests/harness.h tests/outagefs_ctl.h t
 $(B)/test_health: tests/test_health.c tests/outagefs_ctl.h src/health_rules.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
 
-$(B)/jepsen: tests/jepsen/jepsen.c tests/jepsen/feedcheck.c tests/jepsen/outage_judge.h tests/harness.h src/internal.h src/feed.h src/health_rules.h src/tiers.h src/tier.h src/tierctl.h src/eccache.h $(CLIB) $(LIB)
+$(B)/jepsen: tests/jepsen/jepsen.c tests/jepsen/feedcheck.c tests/jepsen/outage_judge.h tests/jepsen/lossy_workload.h tests/harness.h src/internal.h src/feed.h src/health_rules.h src/tiers.h src/tier.h src/tierctl.h src/eccache.h $(CLIB) $(LIB)
 	$(CC) $(CFLAGS) -Iclient -o $@ tests/jepsen/jepsen.c tests/jepsen/feedcheck.c $(CLIB) $(LIB) $(LDLIBS)
 
 # Jepsen-style fault injection: crashes, simulated power loss, I/O errors and pauses while
@@ -2488,6 +2515,14 @@ jepsen-run: $(B)/jepsen $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)/liboutagefs
 	        TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --feed --nemesis power \
 	            --seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done && \
 	    TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --feed --nemesis eio \
+	        --seconds $(call jsec,20) --crashfs $(B)/libcrashfs.so && \
+	    echo "== tsdbd --io $$io, workload lossy" && \
+	    TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload lossy --nemesis kill \
+	        --seconds $(call jsec,20) && \
+	    for seed in $(JEPSEN_SEEDS); do \
+	        TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload lossy --nemesis power \
+	            --seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done && \
+	    TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload lossy --nemesis eio \
 	        --seconds $(call jsec,20) --crashfs $(B)/libcrashfs.so || exit 1; done
 
 # The harness has to notice what it is meant to: a server that crashes (SIGSEGV, not crashfs's exit 99) fails the
@@ -2728,13 +2763,14 @@ jepsen-selftest-5:
 	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -Eq 'lost: final holds|before cut\): stale'; then echo "jepsen-selftest: 100x-late --wal-sync-ms under power went unnoticed (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \
 	    out=$$(REAL_TSDBD=./$(B)/tsdbd JEPSEN_TSDBD=tests/jepsen/late-walsync-tsdbd.sh ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest \
 	        --workload kv --wal-sync-ms 10 --nemesis kill --seconds 15 --seed 1 2>&1); rc=$$?; \
-	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -Eq 'lost: final holds|before cut\): stale'; then echo "jepsen-selftest: 100x-late --wal-sync-ms under kill went unnoticed (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi;
+	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -Eq 'lost: final holds|before cut\): stale'; then echo "jepsen-selftest: 100x-late --wal-sync-ms under kill went unnoticed (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \
+	    JEPSEN_TSDBD=$(B)/tsdbd JEPSEN_BIN=$(B)/jepsen tests/jepsen/mutant-lossy.sh $(JEPSEN_DIR)-selftest single || { echo "jepsen-selftest: a lossy mutant went unnoticed"; exit 1; };
 
 # jepsen-cluster (tests/jepsen/jepsen_cluster.c, docs/design-cluster.md 13.2): 3-8 tsdbd with a proxy of the harness in
 # front of every peer port, nemeses kill, partition, pause, midcommit (crash points, server/crashpt.h) and power
 # (crashfs), workloads meta and kv-local, a checker. One run per nemesis and backend; JEPSEN_SECONDS is the length of
 # each (default 30), JEPSEN_SEED the seed, JEPSEN_NODES the size (default 5). Its directory is per tree, like jepsen's.
-$(B)/jepsen_cluster: tests/jepsen/jepsen_cluster.c tests/jepsen/cluster_users.h tests/jepsen/cluster_ec.h tests/jepsen/cluster_r9.h tests/jepsen/cluster_r13.h tests/jepsen/cluster_r10.h tests/jepsen/cluster_upgrade.h tests/jepsen/cluster_backup.h tests/jepsen/cluster_clockjump.h tests/jepsen/clockjump_ctl.h tests/harness.h tests/cvol_check.h server/cluster.h server/meta.h server/cupgrade.h server/cprepare.h \
+$(B)/jepsen_cluster: tests/jepsen/jepsen_cluster.c tests/jepsen/cluster_users.h tests/jepsen/cluster_ec.h tests/jepsen/cluster_r9.h tests/jepsen/cluster_r13.h tests/jepsen/cluster_r10.h tests/jepsen/cluster_upgrade.h tests/jepsen/cluster_backup.h tests/jepsen/cluster_clockjump.h tests/jepsen/cluster_lossy.h tests/jepsen/clockjump_ctl.h tests/harness.h tests/cvol_check.h server/cluster.h server/meta.h server/cupgrade.h server/cprepare.h \
     server/crashpt.h server/users.h src/bkstore.h src/chunk.h src/disk.h $(CLUSTER_OBJ) $(B)/cvol_check.o $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB)
 	$(CC) $(CFLAGS) -Iclient -Iserver -Isrc -Isrc/raft/compat -Itests -o $@ $< $(CLUSTER_OBJ) $(B)/cvol_check.o \
 	    $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB) $(LDLIBS)
@@ -2762,6 +2798,7 @@ JEPSEN_VIA_NEMESES ?= fwdstall
 JEPSEN_R4_WORKLOADS ?= meta,kv meta,classes
 JEPSEN_R12_WORKLOADS ?= meta,kv
 JEPSEN_R12_NEMESES ?=
+JEPSEN_LOSSY_NEMESES ?= kill partition
 jepsen-cluster: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)/liboutagefs.so
 	for io in $(IO); do for wl in $(JEPSEN_CLUSTER_WORKLOADS); do for nem in $(JEPSEN_NEMESES); do \
 	    echo "== tsdbd --io $$io, workloads $$wl, nemesis $$nem"; \
@@ -2789,6 +2826,13 @@ jepsen-cluster: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)
 	        --nemesis $$nem --workload $$wl --seconds $(call jsec,30) --seed $(JEPSEN_SEED) --crashfs $(B)/libcrashfs.so \
 	        || exit 1; \
 	    done; done; done
+	lossy="$(JEPSEN_LOSSY_NEMESES)"; case "$$lossy" in none) lossy=;; esac; \
+	for io in $(IO); do for nem in $$lossy; do \
+	    echo "== tsdbd --io $$io, workloads meta,lossy, nemesis $$nem"; \
+	    TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb TSDBD_IO=$$io ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR) --nodes $(JEPSEN_NODES) \
+	        --nemesis $$nem --workload meta,lossy --seconds $(call jsec,30) --seed $(JEPSEN_SEED) --crashfs $(B)/libcrashfs.so \
+	        || exit 1; \
+	    done; done
 	$(MAKE) --no-print-directory jepsen-cluster-ec
 	$(MAKE) --no-print-directory jepsen-cluster-r9
 	$(MAKE) --no-print-directory jepsen-cluster-r13
@@ -3084,6 +3128,7 @@ jepsen-cluster-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashf
 	out=$$(TSDB_REPLICA_READS=1 $$j --seconds 30 --nemesis none --workload kv-via 2>&1); rc=$$?; \
 	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'read-your-writes: key'; then \
 	        echo "jepsen-cluster-selftest: a read served from a replica's own copy (replica reads on, no mutant) went unnoticed by read-your-writes (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \
+	JEPSEN_CLUSTER_BIN=./$(B)/jepsen_cluster JEPSEN_TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb tests/jepsen/mutant-lossy.sh $(JEPSEN_CLUSTER_DIR)-selftest cluster || { echo "jepsen-cluster-selftest: replicaquant went unnoticed"; exit 1; }; \
 	out=$$($$j --mutant nokill2 --seconds 25 --nemesis kill2 --workload meta,kv 2>&1); rc=$$?; \
 	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'kill2 nemesis (round .*had no effect'; then \
 	        echo "jepsen-cluster-selftest: a kill2 that kills one server went unnoticed (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \

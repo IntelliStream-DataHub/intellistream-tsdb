@@ -20,7 +20,7 @@
 #include "tsdb.h"
 
 #include <errno.h>
-#include "watchdog.h"
+#include "harness.h"
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -2001,6 +2001,375 @@ static void test_nonempty_target(void)
     printf("non-empty targets refused: ok\n");
 }
 
+/* ---- Opt-in lossy export/import (X2-X6, REC_LOSSY, --exact) ---- */
+
+static bool same_lossy_history(tsdb *a, tsdb *b, const char *name)
+{
+    tsdb_sid ia = lookup(a, name), ib = lookup(b, name);
+    if (ia == UINT64_MAX || ib == UINT64_MAX)
+        return false;
+    tsdb_lossy ha[TSDB_LOSSY_HISTORY_MAX], hb[TSDB_LOSSY_HISTORY_MAX];
+    size_t na = 0, nb = 0;
+    OK(tsdb_series_lossy_history(a, ia, ha, TSDB_LOSSY_HISTORY_MAX, &na));
+    OK(tsdb_series_lossy_history(b, ib, hb, TSDB_LOSSY_HISTORY_MAX, &nb));
+    if (na != nb) {
+        fprintf(stderr, "  series %s: lossy history count %zu != %zu\n", name, na, nb);
+        return false;
+    }
+    for (size_t i = 0; i < na; i++) {
+        uint64_t ba = 0, bb = 0;
+        memcpy(&ba, &ha[i].band, 8);
+        memcpy(&bb, &hb[i].band, 8);
+        if (ha[i].mode != hb[i].mode || ha[i].exp != hb[i].exp || ha[i].from_ts != hb[i].from_ts || ba != bb) {
+            fprintf(stderr, "  series %s: lossy history[%zu] differs\n", name, i);
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint32_t crc32c_two(const uint8_t *a, size_t na, const uint8_t *b, size_t nb)
+{
+    uint32_t c = ~0u;
+    for (size_t i = 0; i < na; i++) {
+        c ^= a[i];
+        for (int k = 0; k < 8; k++)
+            c = c & 1 ? (c >> 1) ^ 0x82f63b78u : c >> 1;
+    }
+    for (size_t i = 0; i < nb; i++) {
+        c ^= b[i];
+        for (int k = 0; k < 8; k++)
+            c = c & 1 ? (c >> 1) ^ 0x82f63b78u : c >> 1;
+    }
+    return ~c;
+}
+
+/* Rewrites sequence numbers, record CRCs, and trailer record count after inserting/mutating a record. */
+static void reseal_stream(uint8_t *buf, size_t len)
+{
+    uint32_t hlen = le32(buf + 12);
+    st32(buf + 16 + hlen, crc32c(buf, 16 + hlen));
+    size_t at = 16 + hlen + 4;
+    uint32_t seq = 0;
+    while (at + 16 <= len) {
+        uint32_t pl = le32(buf + at + 4);
+        if (at + 16 + pl > len)
+            break;
+        if (buf[at] == 5 && pl == 24) { /* REC_TRAILER: update record count = seq */
+            uint64_t r = seq;
+            memcpy(buf + at + 16 + 16, &r, 8);
+        }
+        st32(buf + at + 8, seq);
+        st32(buf + at + 12, crc32c_two(buf + at, 12, buf + at + 16, pl));
+        at += 16 + pl;
+        seq++;
+    }
+}
+
+static void test_lossy(void)
+{
+    const char *src = path("lossy-src");
+    tsdb *s = open_db(src, false);
+    tsdb_sid id_s10, id_bnd, id_mant, id_empty, id_plain;
+    tsdb_lossy c_s10 = {TSDB_LOSSY_STEP10, 1, 0.0, TSDB_LOSSY_TS_ALL};
+    tsdb_lossy c_bnd = {TSDB_LOSSY_BOUND, 0, 0.05, TSDB_LOSSY_TS_ALL};
+    tsdb_lossy c_mant = {TSDB_LOSSY_MANTISSA, 12, 0.0, TSDB_LOSSY_TS_ALL};
+    tsdb_lossy c_s2 = {TSDB_LOSSY_STEP2, 3, 0.0, TSDB_LOSSY_TS_ALL};
+    OK(tsdb_series_create_lossy(s, "lossy.s10", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &c_s10, &id_s10));
+    OK(tsdb_series_create_lossy(s, "lossy.bnd", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &c_bnd, &id_bnd));
+    OK(tsdb_series_create_lossy(s, "lossy.mant", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &c_mant, &id_mant));
+    OK(tsdb_series_create_lossy(s, "lossy.empty", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &c_s2, &id_empty));
+    OK(tsdb_series_create_ex(s, "plain.f64", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &id_plain));
+    OK(tsdb_set_retention(s, id_s10, 0));
+
+    /* Write first range under STEP10(1), then switch coarser to STEP10(0) at T0+50000, then finer to NONE. */
+    int64_t ts1[10], ts2[10], ts3[5];
+    double d1[10], d2[10], d3[5];
+    float f1[10];
+    uint8_t valid1[2] = {0xff, 0x03};
+    valid1[0] &= ~(1u << 3); /* one null row */
+    for (int i = 0; i < 10; i++) {
+        ts1[i] = T0 + i * 1000;
+        d1[i] = 10.0 + i * 0.13;
+        f1[i] = 5.0f + (float)i * 0.017f;
+        ts2[i] = T0 + 60000 + i * 1000;
+        d2[i] = 20.0 + i * 0.37;
+    }
+    tsdb_values v1 = {TSDB_FLOAT64, d1, valid1};
+    OK(tsdb_insert_series_values(s, id_s10, ts1, &v1, 10));
+    tsdb_values vf = {TSDB_FLOAT32, f1, NULL};
+    OK(tsdb_insert_series_values(s, id_bnd, ts1, &vf, 10));
+    tsdb_values vm = {TSDB_FLOAT64, d1, NULL};
+    OK(tsdb_insert_series_values(s, id_mant, ts1, &vm, 10));
+    OK(tsdb_insert_series_values(s, id_plain, ts1, &vm, 10));
+
+    tsdb_lossy c_coarse = {TSDB_LOSSY_STEP10, 0, 0.0, T0 + 50000};
+    OK(tsdb_series_set_lossy(s, id_s10, &c_coarse, NULL));
+    tsdb_values v2 = {TSDB_FLOAT64, d2, NULL};
+    OK(tsdb_insert_series_values(s, id_s10, ts2, &v2, 10));
+
+    tsdb_lossy c_none = {TSDB_LOSSY_NONE, 0, 0.0, TSDB_LOSSY_TS_NOW};
+    int64_t eff_none = 0;
+    OK(tsdb_series_set_lossy(s, id_s10, &c_none, &eff_none));
+    for (int i = 0; i < 5; i++) {
+        ts3[i] = eff_none + 1000 + i * 1000;
+        d3[i] = 30.123456 + i * 0.00123;
+    }
+    tsdb_values v3 = {TSDB_FLOAT64, d3, NULL};
+    OK(tsdb_insert_series_values(s, id_s10, ts3, &v3, 5));
+    tsdb_close(s);
+
+    /* Export and verify REC_LOSSY records exist (4 optional kind=6 records; none for plain.f64). */
+    char *lf = path("lossy.dump");
+    CHECK(RUN(NULL, NULL, src, "export", "-o", lf) == 0);
+    CHECK(RUN(NULL, NULL, "import", "--check", lf) == 0);
+    size_t n = 0;
+    uint8_t *raw = (uint8_t *)slurp(lf, &n);
+    int n_lossy_rec = 0;
+    for (size_t at = 16 + le32(raw + 12) + 4; at + 16 <= n; at += 16 + le32(raw + at + 4)) {
+        if (raw[at] == 6) {
+            CHECK((raw[at + 1] & 1) != 0); /* REC_F_OPTIONAL must be set */
+            n_lossy_rec++;
+        }
+    }
+    CHECK(n_lossy_rec == 4);
+
+    /* X2: fresh import preserves full lossy history AND exact stored values bit-for-bit, including empty series. */
+    const char *dst = path("lossy-dst");
+    CHECK(RUN(NULL, NULL, dst, "import", lf) == 0);
+    s = open_db(src, true);
+    tsdb *d = open_db(dst, true);
+    const char *names[] = {"lossy.s10", "lossy.bnd", "lossy.mant", "lossy.empty", "plain.f64"};
+    for (size_t i = 0; i < 5; i++) {
+        CHECK(same_series(s, d, names[i], TSDB_TS_MIN, TSDB_TS_MAX));
+        CHECK(same_lossy_history(s, d, names[i]));
+    }
+    tsdb_close(d);
+
+    /* X3: inject an unknown optional record (kind=99, flags=1) right between REC_SERIES and REC_LOSSY. */
+    size_t first_lossy = 0;
+    for (size_t at = 16 + le32(raw + 12) + 4; at + 16 <= n; at += 16 + le32(raw + at + 4)) {
+        if (raw[at] == 6) {
+            first_lossy = at;
+            break;
+        }
+    }
+    CHECK(first_lossy > 0);
+    if (first_lossy > 0) {
+        uint8_t opt_rec[20] = {99, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'T', 'E', 'S', 'T'};
+        uint8_t *mod = malloc(n + sizeof opt_rec);
+        memcpy(mod, raw, first_lossy);
+        memcpy(mod + first_lossy, opt_rec, sizeof opt_rec);
+        memcpy(mod + first_lossy + sizeof opt_rec, raw + first_lossy, n - first_lossy);
+        reseal_stream(mod, n + sizeof opt_rec);
+        char *optf = path("lossy-opt.dump");
+        spit(optf, mod, n + sizeof opt_rec);
+        free(mod);
+        const char *dst_opt = path("lossy-dst-opt");
+        CHECK(RUN(NULL, NULL, dst_opt, "import", optf) == 0);
+        d = open_db(dst_opt, true);
+        for (size_t i = 0; i < 5; i++) {
+            CHECK(same_series(s, d, names[i], TSDB_TS_MIN, TSDB_TS_MAX));
+            CHECK(same_lossy_history(s, d, names[i]));
+        }
+        tsdb_close(d);
+    }
+
+    /* Malformed REC_LOSSY: duplicate REC_LOSSY for same series -> refused. */
+    if (first_lossy > 0) {
+        size_t lrec_len = 16 + le32(raw + first_lossy + 4);
+        uint8_t *dup = malloc(n + lrec_len);
+        memcpy(dup, raw, first_lossy + lrec_len);
+        memcpy(dup + first_lossy + lrec_len, raw + first_lossy, lrec_len);
+        memcpy(dup + first_lossy + 2 * lrec_len, raw + first_lossy + lrec_len, n - (first_lossy + lrec_len));
+        reseal_stream(dup, n + lrec_len);
+        char *dupf = path("lossy-dup.dump");
+        spit(dupf, dup, n + lrec_len);
+        free(dup);
+        CHECK(RUN(NULL, NULL, "import", "--check", dupf) != 0);
+        CHECK(err_has("lossy settings"));
+    }
+    free(raw);
+
+    /* X5: rerun --merge into identical target succeeds. */
+    CHECK(RUN(NULL, NULL, dst, "import", lf, "--merge") == 0);
+
+    /* X5: --merge into lossless target is refused BEFORE writing any row. */
+    const char *tgt_exact = path("lossy-tgt-exact");
+    tsdb *te = open_db(tgt_exact, false);
+    tsdb_sid te_id;
+    OK(tsdb_series_create(te, "lossy.s10", TSDB_FLOAT64, NULL, &te_id));
+    int64_t keep_ret = 10LL * 365 * 86400 * 1000;
+    OK(tsdb_set_retention(te, te_id, keep_ret));
+    int64_t keep_ts = T0 + 1000;
+    double keep_v = 77.777;
+    tsdb_values kv = {TSDB_FLOAT64, &keep_v, NULL};
+    OK(tsdb_insert_series_values(te, te_id, &keep_ts, &kv, 1));
+    tsdb_close(te);
+    char *s10f = path("lossy-s10.dump");
+    CHECK(RUN(NULL, NULL, src, "export", "--series", "lossy.s10", "-o", s10f) == 0);
+    CHECK(RUN(NULL, NULL, tgt_exact, "import", s10f, "--merge") != 0);
+    CHECK(err_has("step10:1") && err_has("none"));
+    /* X3 + X5: --replace into lossless target is refused BEFORE deleting existing row or changing retention! */
+    CHECK(RUN(NULL, NULL, tgt_exact, "import", s10f, "--replace") != 0);
+    CHECK(err_has("step10:1") && err_has("none"));
+    te = open_db(tgt_exact, true);
+    int64_t ret_got = 0;
+    OK(tsdb_get_retention(te, lookup(te, "lossy.s10"), &ret_got));
+    CHECK(ret_got == keep_ret);
+    col c_te = read_series(te, lookup(te, "lossy.s10"), TSDB_TS_MIN, TSDB_TS_MAX);
+    CHECK(c_te.n == 1 && c_te.ts[0] == keep_ts);
+    col_free(&c_te);
+    tsdb_close(te);
+
+    /* X5: --merge and --replace into coarser target (STEP10(0) everywhere) SUCCEED and store rows EXACT (not re-rounded!). */
+    const char *tgt_coarse = path("lossy-tgt-coarse");
+    tsdb *tc = open_db(tgt_coarse, false);
+    tsdb_sid tc_id;
+    tsdb_lossy tc_cfg = {TSDB_LOSSY_STEP10, 0, 0.0, TSDB_LOSSY_TS_ALL};
+    OK(tsdb_series_create_lossy(tc, "lossy.s10", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &tc_cfg, &tc_id));
+    tsdb_close(tc);
+    CHECK(RUN(NULL, NULL, tgt_coarse, "import", s10f, "--merge") == 0);
+    tc = open_db(tgt_coarse, true);
+    CHECK(same_series(s, tc, "lossy.s10", TSDB_TS_MIN, TSDB_TS_MAX)); /* tenths from STEP10(1) preserved! */
+    tsdb_close(tc);
+    CHECK(RUN(NULL, NULL, tgt_coarse, "import", s10f, "--replace") == 0);
+    tc = open_db(tgt_coarse, true);
+    CHECK(same_series(s, tc, "lossy.s10", TSDB_TS_MIN, TSDB_TS_MAX)); /* kills importreplaceround! */
+    tsdb_close(tc);
+
+    /* X5: seekable file checks actual row span vs --no-verify checks header range (and mentions saving to a file). */
+    char *s10_late = path("lossy-s10-late.dump");
+    const char *src_span = path("lossy-span-src");
+    tsdb *sp = open_db(src_span, false);
+    tsdb_sid sp_id;
+    OK(tsdb_series_create_lossy(sp, "span.s", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &c_s10, &sp_id));
+    int64_t eff_sp = 0;
+    OK(tsdb_series_set_lossy(sp, sp_id, &c_none, &eff_sp));
+    int64_t sp_ts = eff_sp + 5000;
+    double sp_v = 12.3456;
+    tsdb_values sp_vs = {TSDB_FLOAT64, &sp_v, NULL};
+    OK(tsdb_insert_series_values(sp, sp_id, &sp_ts, &sp_vs, 1));
+    tsdb_close(sp);
+    CHECK(RUN(NULL, NULL, src_span, "export", "-o", s10_late) == 0);
+    const char *tgt_span = path("lossy-span-tgt");
+    tsdb *tsp = open_db(tgt_span, false);
+    tsdb_sid tsp_id;
+    OK(tsdb_series_create(tsp, "span.s", TSDB_FLOAT64, NULL, &tsp_id));
+    tsdb_close(tsp);
+    /* Single-pass (--no-verify) checks header range [INT64_MIN, INT64_MAX) -> refuses & advises file. */
+    CHECK(RUN(NULL, NULL, tgt_span, "import", s10_late, "--merge", "--no-verify") != 0);
+    CHECK(err_has("save the stream to a file first"));
+    /* Two-pass (seekable file) checks actual row span [eff_sp+5000, eff_sp+5001) where stream is NONE -> SUCCEEDS! */
+    CHECK(RUN(NULL, NULL, tgt_span, "import", s10_late, "--merge") == 0);
+
+    /* X4 (--exact) & X6 (mixed exact and rounded rows in one batch). */
+    const char *src_mix = path("lossy-mix-src");
+    tsdb *sm = open_db(src_mix, false);
+    tsdb_sid sm_l, sm_p;
+    OK(tsdb_series_create_lossy(sm, "mix.lossy", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &c_s10, &sm_l));
+    OK(tsdb_series_create(sm, "mix.plain", TSDB_FLOAT64, NULL, &sm_p));
+    int64_t mts[3] = {T0 + 1000, T0 + 2000, T0 + 3000};
+    double mvl[3] = {1.3, 2.7, 3.4}; /* exact STEP10(1) tenths */
+    double mvp[3] = {4.321, 5.678, 6.432};
+    tsdb_values vm_l = {TSDB_FLOAT64, mvl, NULL}, vm_p = {TSDB_FLOAT64, mvp, NULL};
+    OK(tsdb_insert_series_values(sm, sm_l, mts, &vm_l, 3));
+    OK(tsdb_insert_series_values(sm, sm_p, mts, &vm_p, 3));
+    tsdb_close(sm);
+    char *mixf = path("lossy-mix.dump");
+    CHECK(RUN(NULL, NULL, src_mix, "export", "-o", mixf) == 0);
+
+    const char *tgt_mix = path("lossy-mix-tgt");
+    tsdb *tm = open_db(tgt_mix, false);
+    tsdb_sid tm_l, tm_p;
+    OK(tsdb_series_create_lossy(tm, "mix.lossy", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &tc_cfg, &tm_l));
+    OK(tsdb_series_create_lossy(tm, "mix.plain", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &tc_cfg, &tm_p));
+    tsdb_close(tm);
+    /* Without --exact: mix.lossy is written EXACT (tenths kept), mix.plain is ROUNDED by target STEP10(0). */
+    CHECK(RUN(NULL, NULL, tgt_mix, "import", mixf, "--merge") == 0);
+    tm = open_db(tgt_mix, true);
+    col cl = read_series(tm, lookup(tm, "mix.lossy"), TSDB_TS_MIN, TSDB_TS_MAX);
+    col cp = read_series(tm, lookup(tm, "mix.plain"), TSDB_TS_MIN, TSDB_TS_MAX);
+    CHECK(cl.n == 3 && cp.n == 3);
+    if (cl.n == 3 && cp.n == 3) {
+        double l0, p0;
+        memcpy(&l0, &cl.v[0], 8);
+        memcpy(&p0, &cp.v[0], 8);
+        CHECK(fabs(l0 - 1.3) < 1e-9);  /* stored exact (not rounded to 1.0) */
+        CHECK(fabs(p0 - 4.0) < 1e-9);  /* rounded by target STEP10(0) (kills importbatchmix!) */
+    }
+    col_free(&cl);
+    col_free(&cp);
+    tsdb_close(tm);
+    /* With --exact: mix.plain (no REC_LOSSY) is also stored EXACT (4.321 preserved bit-for-bit!). */
+    CHECK(RUN(NULL, NULL, tgt_mix, "import", mixf, "--merge", "--exact") == 0);
+    tm = open_db(tgt_mix, true);
+    cp = read_series(tm, lookup(tm, "mix.plain"), TSDB_TS_MIN, TSDB_TS_MAX);
+    CHECK(cp.n == 3);
+    if (cp.n == 3) {
+        double p0;
+        memcpy(&p0, &cp.v[0], 8);
+        CHECK(p0 == 4.321);
+    }
+    col_free(&cp);
+    tsdb_close(tm);
+
+    /* --server round-trip for lossy export/import (X2 + X5). */
+    char tsdbd[PATH_MAX];
+    snprintf(tsdbd, sizeof tsdbd, "%s", cli);
+    char *slash = strrchr(tsdbd, '/');
+    snprintf(slash ? slash + 1 : tsdbd, sizeof tsdbd - (size_t)(slash ? slash + 1 - tsdbd : 0), "tsdbd");
+    if (access(tsdbd, X_OK) == 0) {
+        const char *sdir = path("lossy-srv-db");
+        char pfile[PATH_MAX], follow[64];
+        th_portfile(pfile, sizeof pfile, sdir);
+        th_follow_me(follow, sizeof follow);
+        pid_t spid = fork();
+        if (spid == 0) {
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                dup2(dn, 0);
+                dup2(dn, 1);
+                dup2(dn, 2);
+                close(dn);
+            }
+            execl(tsdbd, tsdbd, "--dir", sdir, "--no-auth", "--port", "0", "--port-file", pfile, follow,
+                  (char *)NULL);
+            _exit(127);
+        }
+        CHECK(spid > 0);
+        if (spid > 0) {
+            int port = th_await(pfile, spid, 5000);
+            if (port <= 0)
+                fprintf(stderr, "%s", th_why);
+            CHECK(port > 0);
+            if (port > 0) {
+                char addr[64];
+                snprintf(addr, sizeof addr, "127.0.0.1:%d", port);
+                CHECK(RUN(NULL, NULL, "import", "--server", addr, lf) == 0);
+                /* Rerun --merge over --server passes X5. */
+                CHECK(RUN(NULL, NULL, "import", "--server", addr, lf, "--merge") == 0);
+            }
+            int hung = 0;
+            th_stop(spid, 5000, &hung);
+            CHECK(!hung);
+            unlink(pfile);
+            if (port > 0) {
+                tsdb *sd = open_db(sdir, true);
+                for (size_t i = 0; i < 5; i++) {
+                    CHECK(same_series(s, sd, names[i], TSDB_TS_MIN, TSDB_TS_MAX));
+                    CHECK(same_lossy_history(s, sd, names[i]));
+                }
+                tsdb_close(sd);
+            }
+        }
+    } else {
+        printf("  lossy --server round-trip: skipped (%s not built)\n", tsdbd);
+    }
+    tsdb_close(s);
+    printf("lossy export/import (X2-X6): ok\n");
+}
+
 /* A database of disk format 7 (dense 32-bit ids and a CATALOG) is refused by the CLI and by tsdbd: both exit 1
  * with a line that names the version found and the one they read, and tell how to carry the data over. */
 static void test_old_format(void)
@@ -2074,8 +2443,16 @@ int main(int argc, char **argv)
         sh("rm -rf '%s'", base);
         return rc;
     }
+    bool lossy_only = false;
+    const char *scratch_dir = "/tmp";
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--lossy-only") == 0)
+            lossy_only = true;
+        else
+            scratch_dir = argv[i];
+    }
     char tmpl[PATH_MAX];
-    snprintf(tmpl, sizeof tmpl, "%s/tsdb-export.XXXXXX", argc > 1 ? argv[1] : "/tmp");
+    snprintf(tmpl, sizeof tmpl, "%s/tsdb-export.XXXXXX", scratch_dir);
     if (!mkdtemp(tmpl)) {
         perror(tmpl);
         return 1;
@@ -2086,6 +2463,13 @@ int main(int argc, char **argv)
     if (access(cli, X_OK) != 0) {
         fprintf(stderr, "test_export: no tsdb binary at %s (set TSDB_CLI)\n", cli);
         return 1;
+    }
+    if (lossy_only) {
+        test_lossy();
+        if (!failures)
+            sh("rm -rf '%s'", base);
+        printf("%s (%d failures)\n", failures ? "FAIL" : "lossy export tests passed", failures);
+        return failures ? 1 : 0;
     }
     const char *g = getenv("TSDB_GOLDEN") ? getenv("TSDB_GOLDEN") : "tests/data/export-v1.tsdbdump";
     char golden[2 * PATH_MAX + 2], cwd[PATH_MAX];
@@ -2109,6 +2493,7 @@ int main(int argc, char **argv)
     test_intruder();
     test_symlink_target();
     test_nonempty_target();
+    test_lossy();
     test_golden(golden);
     test_old_format();
     test_concurrent();

@@ -556,4 +556,39 @@ class TsdbClientTest {
             assertEquals(3 * TsdbClient.MAX_IN_FLIGHT, own.queryPoints(id, Long.MIN_VALUE, Long.MAX_VALUE).size());
         }
     }
+
+    @Test
+    void optInLossyCompressionAndQueryBounds() throws Exception {
+        long exact = c.seriesCreate("java.lossy.default", ValueType.FLOAT64);
+        assertEquals(LossyMode.NONE, c.seriesLossy(exact).mode());
+
+        long s1 = c.createLossySeries("java.lossy.s1", ValueType.FLOAT64, null, 0, LossyConfig.step10(1));
+        long s2 = c.createLossySeries("java.lossy.s2", ValueType.FLOAT64, null, 0, LossyConfig.bound(0.02));
+        assertEquals(LossyMode.STEP10, c.seriesLossy(s1).mode());
+        c.insertSeriesValues(s1, new long[] {T0}, Column.ofDoubles(new double[] {12.3456}));
+        c.insertSeriesValuesExact(s1, new long[] {T0 + 1000}, Column.ofDoubles(new double[] {12.3456}));
+        List<Bucket> bk = c.queryAgg(s1, T0, T0 + 2000, 0);
+        assertEquals(2, bk.get(0).count());
+        QueryStats st = c.lastQueryStats();
+        assertTrue(st.isLossy() && st.lossyFlags() == LossyConfig.F_ABS
+                && Math.abs(st.maxAbsError() - 0.05) < 1e-12);
+        LossyBound bnd = c.seriesLossyBound(s1, T0, T0 + 2000);
+        assertTrue(bnd.isLossy() && Math.abs(bnd.maxAbsError() - 0.05) < 1e-12);
+        long[] effs = c.setLossyMulti(new long[] {s1, s2}, LossyConfig.step10(0).withFromTs(T0 + 5000));
+        assertArrayEquals(new long[] {T0 + 5000, T0 + 5000}, effs);
+        assertEquals(2, c.seriesLossyHistory(s1).size());
+
+        long rid = c.lossyRuleAdd(0, LossyRule.SEL_PREFIX, "java.rule/", LossyConfig.bound(0.05), 0);
+        assertTrue(rid >= 1);
+        long rs1 = c.seriesCreate("java.rule/s1", ValueType.FLOAT64, null);
+        assertEquals(LossyMode.BOUND, c.seriesLossy(rs1).mode());
+        List<LossyRule> rules = c.lossyRuleList(0);
+        assertEquals(1, rules.size());
+        assertEquals(rid, rules.get(0).id());
+        assertEquals("prefix:java.rule/", rules.get(0).selector());
+        c.lossyRuleDrop(0, rid);
+        assertTrue(c.lossyRuleList(0).isEmpty());
+        long rs2 = c.seriesCreate("java.rule/s2", ValueType.FLOAT64, null);
+        assertEquals(LossyMode.NONE, c.seriesLossy(rs2).mode());
+    }
 }

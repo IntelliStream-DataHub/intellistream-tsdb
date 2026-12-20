@@ -24,6 +24,7 @@ typedef struct eng eng;
 
 #include "compat.h" /* macOS shims; nothing on Linux */
 #include "marker.h" /* WAL marker payloads (format 9) */
+#include "lossy.h"  /* Per-volume opt-in lossy compression catalog (LOSSY) */
 
 #include "levels.h" /* before the declarations: renames them in a per-CPU-level compile */
 
@@ -45,8 +46,10 @@ typedef struct eng eng;
  * META may say requires=; 10: columnar WAL records (WAL_KIND_COL) and the F64_FOR flag in
  * BLK_F64_DECIMAL blocks (a 0.10.x binary cut the first as a torn tail: the number makes it refuse the database
  * instead). The files are otherwise those of 9; a part written by this release says FORMAT_VERSION in its header and
- * footer. Databases of older versions are refused: export with the release that wrote them and import here. */
-#define FORMAT_VERSION 11
+ * footer. Databases of older versions are refused: export with the release that wrote them and import here.
+ * 11: BLK_INT_FOR, BLK_BOOL_PACK, BLK_TS_FOR_BP, dividing scales, and 6-bit codec kind; 12: BLK_QUANT_STEP (kind 21,
+ * lossless arbitrary-step integer-grid / constant-slope-RLE float32/float64 block codec for Option B lossy). */
+#define FORMAT_VERSION 12
 #ifdef TSDB_TEST_BUMP_FORMAT_DISK
 #if !defined(TSDB_TEST_HOOKS) || defined(RELEASE) || defined(TSDB_RELEASE)
 #error "TSDB_TEST_BUMP_FORMAT_DISK must not be enabled in release builds"
@@ -227,9 +230,48 @@ static inline void slot_put(void *v, size_t w, size_t i, uint64_t x)
 typedef struct qstats {
     atomic_uint_fast64_t rows_decoded, rows_from_stats, memtable_rows, bytes_read, young_bytes_read;
     atomic_uint_fast64_t parts, granules, granules_from_stats;
+    atomic_uint_fast64_t lossy_abs_bits, lossy_rel_bits, lossy_flags;
     bool unshared; /* thread-private worker accumulator: avoids lock xadd on every granule */
 } qstats;
 extern __thread qstats *cur_qstats;
+extern __thread bool cur_qstats_probe; /* true during internal timestamp probes (A4d): never note lossy bounds */
+static inline void qstats_max_double(atomic_uint_fast64_t *slot, double v, bool unshared)
+{
+    if (!(v > 0.0))
+        return;
+    uint64_t want;
+    memcpy(&want, &v, 8);
+    uint64_t cur = atomic_load_explicit(slot, memory_order_relaxed);
+    if (unshared) {
+        double cd;
+        memcpy(&cd, &cur, 8);
+        if (v > cd)
+            atomic_store_explicit(slot, want, memory_order_relaxed);
+        return;
+    }
+    for (;;) {
+        double cd;
+        memcpy(&cd, &cur, 8);
+        if (!(v > cd))
+            return;
+        if (atomic_compare_exchange_weak_explicit(slot, &cur, want, memory_order_relaxed, memory_order_relaxed))
+            return;
+    }
+}
+static inline void qstats_note_lossy(qstats *q, double abs_e, double rel_e, uint32_t fl)
+{
+    if (!q || !fl)
+        return;
+    if (abs_e > 0.0)
+        qstats_max_double(&q->lossy_abs_bits, abs_e, q->unshared);
+    if (rel_e > 0.0)
+        qstats_max_double(&q->lossy_rel_bits, rel_e, q->unshared);
+    if (q->unshared)
+        atomic_store_explicit(&q->lossy_flags, atomic_load_explicit(&q->lossy_flags, memory_order_relaxed) | fl,
+                              memory_order_relaxed);
+    else
+        atomic_fetch_or_explicit(&q->lossy_flags, fl, memory_order_relaxed);
+}
 #define QS_ADD(field, v)                                                                     \
     do {                                                                                     \
         qstats *q_ = cur_qstats;                                                             \
@@ -263,6 +305,14 @@ static inline void qstats_fold(qstats *dst, const qstats *src)
         atomic_fetch_add_explicit(&dst->granules, v, memory_order_relaxed);
     if ((v = atomic_load_explicit(&src->granules_from_stats, memory_order_relaxed)))
         atomic_fetch_add_explicit(&dst->granules_from_stats, v, memory_order_relaxed);
+    if ((v = atomic_load_explicit(&src->lossy_flags, memory_order_relaxed))) {
+        double a = 0.0, r = 0.0;
+        uint64_t ab = atomic_load_explicit(&src->lossy_abs_bits, memory_order_relaxed);
+        uint64_t rb = atomic_load_explicit(&src->lossy_rel_bits, memory_order_relaxed);
+        memcpy(&a, &ab, 8);
+        memcpy(&r, &rb, 8);
+        qstats_note_lossy(dst, a, r, (uint32_t)v);
+    }
 }
 
 /* ---- hashing (xxhash64) ---- */
@@ -289,6 +339,7 @@ uint64_t xxh64(const void *data, size_t len, uint64_t seed);
 #define BLK_INT_FOR 18     /* int64: per-vector FOR (delta or direct), 0..64-bit packed, optional PFOR exceptions */
 #define BLK_BOOL_PACK 19   /* bool/state (uint32): per-vector direct bit-pack or RLE */
 #define BLK_TS_FOR_BP 20   /* int64 timestamps: per-vector bit-packed grid or delta residuals */
+#define BLK_QUANT_STEP 21  /* float32/float64: lossless arbitrary-step grid (delta-1 or constant-slope RLE) */
 /* A kind names the transform; the series' type gives the width where both exist (BLK_ALPRD, BLK_DELTA_BP,
  * BLK_DICT). The header byte holds the kind in its low 7 bits (format 6; 4 bits before). */
 #define BLK_KIND_MASK 0x7f
@@ -318,7 +369,10 @@ typedef struct codec_ctx {
     uint8_t *narrow; /* float64 values as float32 (BLK_F32_WIDE), both ways */
     size_t narrow_cap;
     int effort; /* CODEC_FAST or CODEC_MERGE, an input of AUTO like the values: the part writer sets it */
+    double lossy_hint_e; /* > 0 for QUANT_BOUND series: try lossless BLK_QUANT_STEP candidates derived from e */
 } codec_ctx;
+
+#include "quant.h"
 
 /* How hard AUTO looks. Inserts and memtable flushes write CODEC_FAST: the candidates that pay for themselves
  * at insert speed. Merges re-encode every row they write (granules of parts no merge has written yet included,
@@ -1353,6 +1407,9 @@ typedef struct series_dict {
      * non-zero refuses the create with nothing written and the id not taken */
     int (*before_append)(void *arg, uint32_t id, const char *name, size_t len, int type, uint8_t flags);
     void *before_arg;
+    /* Called under append_lock right before a plain create (pre_sync == NULL) publishes its id (S7: lossy rules). */
+    int (*on_plain_create)(void *arg, uint32_t id, const char *name, size_t len, int type);
+    void *on_plain_create_arg;
     bool keep_names;      /* series_close leaves the name strings: tsdb_series_name pointers outlive a retired engine */
     uint32_t keep_prefix; /* series_close leaves [0..keep_prefix): borrowed from or handed to another engine */
 } series_dict;
@@ -1369,6 +1426,13 @@ void series_close(series_dict *d);
 /* create: make a missing name, of `type` and `flags` (an existing name of another type/flags is TSDB_ERR_INVALID) */
 int series_get(series_dict *d, const char *name, bool create, int type, uint32_t *id);
 int series_get_ex(series_dict *d, const char *name, bool create, int type, uint8_t flags, uint32_t *id);
+/* Like series_get_ex, plus calls pre_sync(pre_ctx, next_id) under d->append_lock before appending a new SERIES
+ * record (skipping d->before_append when pre_sync != NULL so S5 emits a single MK_LOSSY create marker) and calls
+ * post_sync(pre_ctx, rc) after the SERIES record is synced/published (still under d->append_lock) whenever pre_sync
+ * returned 0. */
+int series_get_ex_hook(series_dict *d, const char *name, bool create, int type, uint8_t flags, uint32_t *id,
+                       bool *created, int (*pre_sync)(void *ctx, uint32_t id), void (*post_sync)(void *ctx, int rc),
+                       void *pre_ctx);
 const char *series_name(series_dict *d, uint32_t id);
 int series_type(series_dict *d, uint32_t id);  /* -1 for an unknown id */
 int series_flags(series_dict *d, uint32_t id); /* -1 for an unknown id, else uint8 flags */
@@ -1723,6 +1787,8 @@ extern void (*eng_test_drop_hook)(struct eng *db, int at); /* test hook: a leade
                                                             * its marker and the retire */
 int mem_insert(struct eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v, size_t w,
                size_t n, int type);
+int mem_insert_ex(struct eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v, size_t w,
+                  size_t n, int type, uint32_t write_flags);
 /* WAL records, version 2 (format 9; kind 2 from format 10, docs/design-cdc.md 2.1):
  *   [u32 len | kind << 28][u32 header check][u64 hash][u64 fno][i64 commit_ms][payload]
  * kind 0, rows: len = rows (below 2^28), payload rows of 20 bytes (u32 series, i64 ts, u64 slot); takes len numbers.
@@ -2390,6 +2456,21 @@ struct eng {
     bool ec_req;
     bool tier_req;
     bool ec_cluster;
+    union {
+        atomic_bool lossy_req; /* META said requires=lossy at open or after first LOSSY write */
+        uint64_t lossy_req_word_;
+    };
+    pthread_mutex_t meta_lock;  /* serializes META requires= edits */
+    pthread_mutex_t lossy_lock; /* LOSSY file appends and setting changes */
+    pthread_rwlock_t lossy_rw;  /* guards lossy.h histories (readers: write/part paths, writers: append/reload) */
+    pthread_cond_t lossy_cv;    /* wakes small writes retrying after a finer lossy change */
+    union {
+        atomic_bool has_lossy;  /* fast path: false when no series in volume has active lossy mode */
+        uint64_t has_lossy_word_;
+    };
+    atomic_uint_fast64_t lossy_gen;       /* even when quiescent, odd during a finer change (W5/W7) */
+    atomic_uint_fast64_t lossy_finer_seq; /* monotonic finer-change counter for query view isolation (W15) */
+    lossy_state lossy;
     int8_t meta_tier_cache; /* load_parts batch cache for meta_says_tier(): 0=off, 1=active/unread, 2=no, 3=yes */
     struct ppos *ppos;
     struct eccold *cold;
@@ -2495,7 +2576,8 @@ struct eng {
     atomic_uint_fast64_t lead_keep; /* with jr: eng_leader_keep's bound */
     atomic_uint_fast64_t lead_saved; /* with jr: the commit floor the driver saved (eng_leader_keep_floor) */
     atomic_uint_fast64_t lead_cap_bytes, lead_cap_ms; /* with jr: eng_leader_keep_cap (0: no cap) */
-    atomic_uint_fast64_t lead_snap_pin; /* with jr: snapshot WAL pin (P + 1; 0: none), immune to lead_cap_ms */
+    atomic_uint_fast64_t lead_snap_pin;  /* with jr: snapshot WAL pin (P + 1; 0: none), immune to lead_cap_ms */
+    atomic_uint_fast64_t lead_lossy_pin; /* with jr: C1 WAL pin while a leader MK_LOSSY syncs (fno; 0: none) */
     atomic_uint_fast64_t lead_now_ms, lead_seal_ms; /* with jr: eng_leader_clock (0: off) */
     int64_t lead_now_next;   /* the flusher's: when the next NOW marker is due (mono ms) */
     struct {
@@ -2820,10 +2902,12 @@ void db_release(part **parts, size_t n);
 
 /* merge.c */
 struct ecd_cut;
+struct requant_plan;
 void *merge_thread_main(void *arg);
 int merge_parts(struct eng *db, part **src, size_t k, part **out);
 int merge_parts_reencode(struct eng *db, part **src, size_t k, const struct ecd_cut *cuts, size_t ncuts,
                          bool keep_tombs, part **out);
+int merge_parts_requant(struct eng *db, part **src, size_t k, const struct requant_plan *rq, part **out);
 bool merge_commit_locked(struct eng *db, part **src, size_t k, part *out, int rc);
 
 /* insert.c: sorts (stably), keeps the last row per (series, ts), writes one
@@ -2834,10 +2918,16 @@ bool merge_commit_locked(struct eng *db, part **src, size_t k, part *out, int rc
 int insert_rows(struct eng *db, int type, const uint32_t *series, uint32_t const_series, const int64_t *ts,
                 const void *v, size_t n, uint64_t wal_seq, part_list *collect, bool refuse, int ucls,
                 const uint64_t *gen, struct lw_fence *fence);
+int insert_rows_ex(struct eng *db, int type, const uint32_t *series, uint32_t const_series, const int64_t *ts,
+                   const void *v, size_t n, uint64_t wal_seq, part_list *collect, bool refuse, int ucls,
+                   const uint64_t *gen, struct lw_fence *fence, bool do_quant);
 /* Replicated leader parallel bulk insert: runs sort/encode/write/ship/stage outside jr_serial, then acquires
  * lw_enter(jr_serial) only for memtable flush (if pending), MK_COMMIT append+quorum wait, and parts_commit. */
 int insert_rows_leader_parallel(struct eng *db, int type, const uint32_t *series, uint32_t const_series,
                                 const int64_t *ts, const void *v, size_t n, int ucls, uint64_t gen);
+int insert_rows_leader_parallel_ex(struct eng *db, int type, const uint32_t *series, uint32_t const_series,
+                                   const int64_t *ts, const void *v, size_t n, int ucls, uint64_t gen,
+                                   bool do_quant);
 int jr_stage_prepare(struct eng *db, struct part **ps, size_t n, struct jr_staged *out);
 void jr_stage_abort(struct eng *db, struct jr_staged *st);
 
@@ -2928,6 +3018,11 @@ int eng_reopen(eng *old, const char *dir, const tsdb_options *opts, struct sched
                void (*check)(const eng *neu, void *arg), void *arg);
 int eng_series(eng *db, const char *name, int type, uint32_t *id);
 int eng_series_ex(eng *db, const char *name, int type, uint8_t flags, uint32_t *id);
+int eng_series_ex_hook(eng *db, const char *name, int type, uint8_t flags, uint32_t *id, bool *created,
+                       int (*pre_sync)(void *ctx, uint32_t id), void (*post_sync)(void *ctx, int rc), void *pre_ctx);
+/* Replica apply variant for S5/S6 MK_LOSSY_CREATE: runs under series.append_lock without d->before_append. */
+int eng_series_apply_hook(eng *db, const char *name, size_t len, int type, uint8_t flags, uint32_t id,
+                          int (*pre_sync)(void *ctx, uint32_t id), void (*post_sync)(void *ctx, int rc), void *pre_ctx);
 int eng_series_lookup(eng *db, const char *name, uint32_t *id);
 uint32_t eng_series_count(eng *db);
 /* whether part p holds rows or tombstones of a series id >= n (the first such id in *s); db.c */
@@ -2991,11 +3086,15 @@ bool sess_tmp_name(const char *name);
 const char *eng_state_name(eng *db, uint32_t code);
 /* v: slots of `type`; every series must be of that type */
 int eng_insert(eng *db, int type, const uint32_t *series, const int64_t *ts, const void *v, size_t n);
+int eng_insert_ex(eng *db, int type, const uint32_t *series, const int64_t *ts, const void *v, size_t n,
+                  uint32_t write_flags);
 /* The calling thread's grow-only buffer `which` (0, 1, 2) of at least `bytes`, for a caller that rearranges a batch
  * before eng_insert (the volume split, narrowed ids): a fresh malloc per batch of 8M rows or more is an mmap whose
  * pages fault in again every time, on every thread at once. Contents are lost when it grows; NULL on failure. */
 void *eng_insert_scratch(int which, size_t bytes);
 int eng_insert_series(eng *db, int type, uint32_t series, const int64_t *ts, const void *v, size_t n);
+int eng_insert_series_ex(eng *db, int type, uint32_t series, const int64_t *ts, const void *v, size_t n,
+                         uint32_t write_flags);
 int eng_commit(eng *db);
 int eng_flush(eng *db);
 extern size_t desc_window_rows;
@@ -3012,6 +3111,7 @@ typedef struct snapshot {
     uint64_t *mprio; /* per run: its priority on equal timestamps */
     size_t nmem;
     int64_t start, end; /* the range gi/gj were found for */
+    uint64_t lossy_finer_seq; /* W15: ignore finer lossy entries installed after this snapshot */
     bool borrowed;      /* parts[0..np) are pinned by a qcut: do not part_ref / part_unref */
     bool parts_owned;   /* parts array itself is heap-allocated and freed on release */
     part *inline_parts[64];
@@ -3036,6 +3136,7 @@ typedef struct qcut {
     memtable *tails[MAX_TAILS];
     size_t ntails;
     uint64_t visible, tail_visible; /* rows with a higher lsn came after the cut */
+    uint64_t lossy_finer_seq;       /* W15: ignore finer lossy entries installed after this cut */
 } qcut;
 typedef struct qcuts {
     pthread_mutex_t lock;
@@ -3293,12 +3394,13 @@ struct cls_wtail *cls_wal_tail_new(const memtable *m); /* unsorted (sorted lazil
 void cls_wal_tail_locked(eng *db, struct cls_wtail *e, uint64_t seq, uint64_t fno_end, int64_t max_ts,
                          struct cls_wtail **dead);
 void cls_wal_tail_fold(eng *db, struct cls_wtail *dead); /* flush_lock held, no other engine lock */
+int64_t cls_wal_newest_locked(eng *db, uint32_t s);      /* db->lock held: newest ts for s in wtail */
 int64_t cls_test_wal_newest(eng *db, uint32_t s);      /* tests: the bound the WAL tail gives series s */
-/* Placements (large inserts, replaces, flushes) hold the class history frozen from their first class lookup until
+/* Placements (large inserts, replaces, flushes) hold the class/lossy history frozen from their first lookup until
  * their parts are listed; a switch waits a few ms for them, then tries later. Never nested, and never held while waiting for a flush or a
- * merge (a switch holds flush_lock and the merge thread switches). */
-void cls_freeze(eng *db);
-void cls_thaw(eng *db);
+ * merge (a switch holds flush_lock and the merge thread switches). Returns true if cls_rw rdlock was taken. */
+bool cls_freeze(eng *db);
+void cls_thaw(eng *db, bool held);
 /* At open: every part's rows lie in its partition's range, sorted, and in the class the history gives their
  * series there (TSDB_ERR_CORRUPT with a log line otherwise). */
 int cls_check_parts(eng *db);
@@ -3411,6 +3513,8 @@ int eng_retention_apply(eng *db, uint32_t series, int64_t limit_ms, uint64_t rec
 int eng_delete_range(eng *db, uint32_t series, int64_t start, int64_t end);
 int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t end, const int64_t *ts,
                       const void *v, size_t n);
+int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int64_t end, const int64_t *ts,
+                         const void *v, size_t n, uint32_t write_flags);
 /* merge.c: drops partitions every series of which has expired (sets *dropped) and selects a part to rewrite
  * without its expired rows (returns 1, sel[0] marked merging and referenced); caller holds db->lock */
 size_t ttl_select_locked(eng *db, part **sel, bool *dropped, bool *sync_wal, char drop_intent[64]);

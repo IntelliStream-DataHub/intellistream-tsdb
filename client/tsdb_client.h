@@ -286,6 +286,15 @@ int tsdbc_insert_values_async(tsdbc *c, const tsdb_sid *series, const int64_t *t
                               size_t n);
 int tsdbc_insert_series_values_async(tsdbc *c, tsdb_sid series, const int64_t *ts, const tsdb_values *values,
                                      size_t n);
+/* Write-flag variants (wflags: 0 or TSDB_WRITE_EXACT; TSDB_WRITE_EXACT requires protocol >= 17 and TSDB_RIGHT_RETENTION). */
+int tsdbc_insert_values_ex(tsdbc *c, const tsdb_sid *series, const int64_t *ts, const tsdb_values *values, size_t n,
+                           uint32_t wflags);
+int tsdbc_insert_series_values_ex(tsdbc *c, tsdb_sid series, const int64_t *ts, const tsdb_values *values, size_t n,
+                                  uint32_t wflags);
+int tsdbc_insert_values_async_ex(tsdbc *c, const tsdb_sid *series, const int64_t *ts, const tsdb_values *values,
+                                 size_t n, uint32_t wflags);
+int tsdbc_insert_series_values_async_ex(tsdbc *c, tsdb_sid series, const int64_t *ts, const tsdb_values *values,
+                                        size_t n, uint32_t wflags);
 int tsdbc_query_values(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, const tsdb_query_opts *opts,
                        tsdb_values_fn fn, void *ctx);
 /* The server's protocol version from HELLO (asked once per connection; 1 for a
@@ -311,6 +320,29 @@ int tsdbc_last_query_stats(tsdbc *c, tsdb_query_stats *st);
 int tsdbc_delete_range(tsdbc *c, tsdb_sid series, int64_t start, int64_t end);
 int tsdbc_replace_range(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
                         const tsdb_values *values, size_t n);
+int tsdbc_replace_range_ex(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
+                           const tsdb_values *values, size_t n, uint32_t wflags);
+
+/* Opt-in error-bounded lossy compression (protocol 17; older servers return TSDB_ERR_INVALID and send nothing).
+ * Every standard creation API stays 100% lossless (TSDB_LOSSY_NONE). */
+int tsdbc_series_create_lossy(tsdbc *c, const char *name, tsdb_type type, const char *path, uint32_t flags,
+                              const tsdb_lossy *lossy, tsdb_sid *id);
+int tsdbc_series_create_lossy_history(tsdbc *c, const char *name, tsdb_type type, const char *path, uint32_t flags,
+                                      const tsdb_lossy *hist, size_t nhist, tsdb_sid *id);
+int tsdbc_series_set_lossy(tsdbc *c, tsdb_sid id, const tsdb_lossy *lossy, int64_t *eff_from_ts);
+/* Pre-validates duplicate ids across the full list before sending (W14), chunks over TSDB_LOSSY_MULTI_MAX,
+ * and returns TSDB_ERR_PARTIAL if any failure occurs after an earlier chunk applied (`*done` reports applied count). */
+int tsdbc_series_set_lossy_multi(tsdbc *c, const tsdb_sid *ids, size_t n, const tsdb_lossy *lossy,
+                                 int64_t *eff_from_ts, size_t *done);
+int tsdbc_series_lossy(tsdbc *c, tsdb_sid id, tsdb_lossy *out);
+int tsdbc_series_lossy_history(tsdbc *c, tsdb_sid id, tsdb_lossy *out, size_t cap, size_t *count);
+int tsdbc_series_lossy_bound(tsdbc *c, tsdb_sid id, int64_t start, int64_t end, double *max_abs, double *max_rel,
+                             uint32_t *flags);
+/* Rule-based lossy defaults (protocol 17; older servers return TSDB_ERR_INVALID and send nothing). */
+int tsdbc_lossy_rule_add(tsdbc *c, uint32_t volume, uint32_t sel_kind, const char *pattern, const tsdb_lossy *cfg,
+                         uint32_t flags, uint64_t *rule_id);
+int tsdbc_lossy_rule_drop(tsdbc *c, uint32_t volume, uint64_t rule_id);
+int tsdbc_lossy_rule_list(tsdbc *c, uint32_t volume, tsdb_lossy_rule *out, size_t cap, size_t *count);
 int tsdbc_set_retention(tsdbc *c, tsdb_sid series, int64_t limit_ms);
 /* Sets a persistent default retention for existing and future series across existing volumes
  * (in a cluster, fans out to all existing volumes; partial on error and idempotent to retry;

@@ -141,7 +141,7 @@ make fuzz-frames FUZZ_SECONDS=600   # mutate tsdbd request frames under ASan+UBS
                           # once fixed, goes to tests/fuzz/frames/, which make test replays
 make fuzz FUZZ_SECONDS=600 [FUZZ="codecx import"]   # the on-disk harnesses (tests/fuzz/fuzz_<name>.c: codec, codecx = codec
                           # with an output buffer of exactly n values, part, manifest, wal, dict, volumes, tz, import = the
-                          # export stream, users = USERS, classes = CLASSES, marker = WAL marker payloads, chunk = a chunk file, ec = the decode path of objects and the codec, ecpart = a settled part's .ec file and its object record, metasnap = a metadata snapshot) under ASan+UBSan in build-fuzz/; make test
+                          # export stream, users = USERS, classes = CLASSES, marker = WAL marker payloads, chunk = a chunk file, ec = the decode path of objects and the codec, ecpart = a settled part's .ec file and its object record, metasnap = a metadata snapshot, quant = quantizers and BLK_QUANT_STEP) under ASan+UBSan in build-fuzz/; make test
                           # replays tests/fuzz/corpus/<name>/ (codecx uses codec's). A crash-* input, once fixed, goes there.
                           # At a CPU level: make fuzz FUZZ_ARCH=-march=x86-64-v4 (or -v3; its own dir build-fuzz-v4, and a changed level in a FUZZ_B you name
                           # empties it; make fuzz-v4-check replays part and codecx at v4 under ASan with use-after-return on; the
@@ -161,6 +161,8 @@ make meta-soak            # the metadata simulator (tests/test_meta.c) over META
 make place-soak           # the placement/timer/balancer simulator (tests/sim_place.c over real server/place.c, pout.c,
                           # balance.c) over PLACE_SEEDS=10000 seeds plus mutants (`tests/sim_place.sh mttdl` prints the MTTDL table)
 make place-mutants        # planted bugs in server/place.c, pout.c and balance.c via tests/sim_place.sh (standard + --classes)
+make quant-mutants        # planted bugs in src/quant.c via tests/test_quant
+make lossy-mutants        # planted bugs in src/lossy.c, src/series.c, src/memtable.c and tools/dump.c via test_lossy, test_replica and test_export
 make check-version        # VERSION, tsdb.h, tsdbd/tsdb --version and the client manifests agree (make test runs it)
 make test-clients         # Rust, Python and Java clients (network and embedded) against build/tsdbd, and test-licenses
                           # (needs cargo, python3, mvn); make test-spdx: the licence line of every file (part of make test)
@@ -1099,7 +1101,7 @@ cgroup, so `nice` does not keep your work out of its way.
   (`--tier`) and `storage.tier.cache` in R15.
 - `src/compat_triple.h`, `server/statever.h`, `server/cupgrade.[ch]`, `server/cprepare.[ch]`, `tools/check-compat.sh`
   (`tests/data/compat.txt`, `tests/test_statever.c`, `tests/test_check_compat.sh`; P1): folded compat triple
-  `(FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION)` (`10 14 12`, `tsdbd --compat`), `HELLO` v12 + `F_HELLO_REJECT`,
+  `(FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION)` (`12 14 13`, `tsdbd --compat`), `HELLO` v12 + `F_HELLO_REJECT`,
   `HBS_BUILD` (section `13`), `CLUSTER_VERSION` (`META_LEVEL` via `upgrade finish`), `tsdb_cluster_builds_mixed_seconds`,
   resumable `node prepare` Raft-leader duty (margin and voter-majority check, re-checked for READY with `prepared_unsafe` in `UPGRADE_STATUS` byte 3, hold, leadership/Raft hand-off, `balance.c` exclusion; mutants `preparenoquorum`, `make prepare-mutants`), `META_OP_COMPAT` (`upgrade finish` records the triple every member runs after an in-place window: the recorded triple changes by nothing else, and the op clears any prepare; `tests/upgrade/inplace.sh`, peer and level+peer builds; `make upgrade-window-mutants`: `finishnounheard finishnocompat`),
   read-only per-server state-file version preflight (`STATEVER_WINDOW_MSG`), and `tests/data/meta-snap-v14.bin`.
@@ -1347,14 +1349,46 @@ cgroup, so `nice` does not keep your work out of its way.
   only once the commit floor the driver saved covers its end (`lrq`, `leader_replay_floor`): the same directory
   reopened as a replica at that floor replays it (`test_replica` LR and PL, mutants `replayleadnofloor replayopennone
   replayopennofloor`).
+- **Opt-in error-bounded lossy compression** (`src/quant.[ch]`, `src/lossy.[ch]`, `docs/design-lossy.md`,
+  `docs/lossy-compression.md`). Every standard series creation API/CLI/client method defaults to 100% lossless
+  (`TSDB_LOSSY_NONE`) and never creates `LOSSY` or writes `requires=lossy` into `META`; when `has_lossy` is false,
+  write and encode paths pay only a relaxed atomic load. Float32/float64 series may opt into `TSDB_LOSSY_STEP10`
+  (`step = 10^-exp`), `TSDB_LOSSY_STEP2` (`step = 2^-exp`), `TSDB_LOSSY_MANTISSA` (keep `exp` stored mantissa bits,
+  rel error `2^-(exp+1)`), or Option B `TSDB_LOSSY_BOUND` (arbitrary `±band` using adaptive `arb-q` + integer-slope
+  PLA, encoded losslessly via `BLK_QUANT_STEP`, block kind 21, `FORMAT_VERSION` 12). Values are rounded/smoothed once
+  on write before the WAL (never on flush/merge; `TSDB_WRITE_EXACT` bypasses rounding for repair/exact import).
+  Per-volume append-only `LOSSY` (32-byte checksummed records) stores per-series monotonic timestamp histories; `META`
+  records `requires=lossy` before `LOSSY` is created (M1) and `META` -> `LOSSY` -> `SERIES` ordering ensures a crash
+  never leaves a lossy series marked lossless (orphan create remnants are cut on writer reopen). Replication uses a
+  single atomic `MK_LOSSY` marker (S5 `MK_LOSSY_CREATE` carries series metadata + full history with zero `MK_SERIES`
+  ahead of it; W12 refuses finer changes with `TSDB_ERR_UNAVAILABLE` while leader replay floor `< wtail_from`; W11
+  maintains `wtail` entries whenever `cls_on || has_lossy`; W15 caps query bounds and follower reloads against finer
+  entries installed after a view). Lock hierarchy (never inverted):
+  `create_lock` > `VOLUMES` OFD WRLCK > `flush_lock` > `cls_rw` > `series.append_lock` > `lossy_lock` > `meta_lock` >
+  `lossy_rw` (`lossy_rw` is a pure leaf lock). `TSDB_ABI_VERSION` 9 adds `max_abs_error`, `max_rel_error`, and
+  `lossy_flags` to `tsdb_query_stats` (folded via atomic max/OR, A1); Protocol 17 adds ops 55–63 (series lossy ops
+  55–60 plus rule-based lossy defaults `LOSSY_RULE_ADD|DROP|LIST` ops 61–63, stored in `LOSSY` as
+  `LOSSY_REC_RULE`/`LOSSY_REC_RULE_DROP`, replicated via `MK_LOSSY_RULE`/`MK_LOSSY_RULE_DROP`, exposed via
+  `tsdb_lossy_rule_*`, `tsdbc_lossy_rule_*`, CLI `lossy rule add|drop|list`, and Rust/Python/Java bindings),
+  `TSDB_WRITE_EXACT` (requiring write + `TSDB_RIGHT_RETENTION`), and 112-byte `LAST_STATS`; `PL_CL_VERSION` 14 widens
+  `FWDR_TAIL` to 120 bytes; export/import emits optional `REC_LOSSY` (kind 6, X2–X6) while keeping stream version 1.
+  Offline crash-safe historical requantization is provided by `tsdb_requantize()` and `tsdb DIR requantize
+  [SERIES | --all] [--spec SPEC] [--dry-run] [--force]` (exclusive writer lock, D19 >10% guard unless `--force`,
+  never double-rounds, preserves rules in causal order, skips settled `.ec` parts).
+  Tests: `tests/test_quant.c` (`make quant-mutants`), `tests/test_lossy.c` (incl. `crashfs` `META -> LOSSY -> SERIES`
+  sweep and rule persistence/requantize interaction), `tests/test_requantize.c` (incl. `crashfs` sweeps and CLI e2e),
+  `make lossy-mutants`, `tests/jepsen/lossy_workload.h` (`jepsen --workload lossy`), `tests/jepsen/cluster_lossy.h`
+  (`jepsen_cluster --workload meta,lossy`), `tests/jepsen/mutant-lossy.sh` (`quantafterwal`, `gennocheck`,
+  `replicaquant`), `tests/test_export.c`, `tests/test_bkexport.c`, `tests/test_replica.c`, `tests/test_server.c`,
+  `tests/test_auth_ops.c`, and C/Rust/Python/Java client suites.
 - **Snapshots** (R4; `src/snapshot.c`, `server/rsnap.c`, `server/snapinst_run.c`; design-cluster.md 8.1). A leader's
   snapshot is its **crash image at the cut P** (its commit point): what a restart of the leader at P would find, taken
   without stopping writes. The cut reads memory only, under `flush_lock` then `publish_lock`, and lets go of both before it
   touches a file; the files are hard links (a part a merge renamed meanwhile by its `retired_` name; neither: the make
-  retries, never CORRUPT), then **the lock barrier**: SERIES, STATES, RETENTION and CLASSES are copied last, each after
-  taking its own lock (`append_lock`, `ret_lock`, `class_lock`) alone and reading the file's length, so every record
-  whose marker is at or below P is in the copy (its writer held that lock from marker to record) and later ones are
-  applied again harmlessly; never nest those locks or take one under an engine lock (no new lock-order edge). A new file
+  retries, never CORRUPT), then **the lock barrier**: STATES, RETENTION and CLASSES are copied each after taking its own
+  lock alone, while SERIES and LOSSY are sized together under `series.append_lock` then `lossy_lock` (C2, matching
+  create lock order; retries via `SNAP_RETRY` / `BK_RETRY` if `lossy_gen` advanced during the cut per W15), so every
+  record whose marker is at or below P is in the copy and later ones are applied again harmlessly. A new file
   that records something a marker names must be copied under that rule or be one of the files the cut lists.
   **The install never lowers a promise and never invents one:** the new directory's fence is the old one's raised to P's
   epoch, never lowered; its `led` is never raised; an unsure REPL stays unsure (with the open generation's belt carried);
@@ -2018,7 +2052,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `include/tsdb.h`, the binaries and the manifests of the clients and the connector. A release is cut by
   `docs/release.md`; what 0.9.x and 1.0 promise is `docs/compatibility.md`; the notes are `CHANGELOG.md`.
   `make dist` names the tarball `tsdb-VERSION-x86_64-linux.tar.gz`.
-- The on-disk format is version 11 (`FORMAT_VERSION`; earlier versions including 8, 9, and 10 are refused at open
+- The on-disk format is version 12 (`FORMAT_VERSION`; earlier versions including 8, 9, 10, and 11 are refused at open
   with a message naming both versions, export with the release that wrote the database and import here;
   `EXPORT_ONLY_FORMAT_VERSION` = 9 names 0.10.x; `test_damage` `test_format_version` tests format refusal, refusal of
   legacy 24-byte format-8 part headers naming 0.12.x / `optimize` / export-import, and `TSDB_V010_CLI`
@@ -2105,7 +2139,7 @@ cgroup, so `nice` does not keep your work out of its way.
   same operations, and their tests compare them with tsdbd's answers.
 
 - **CPU levels.** `make dist` compiles for x86-64-v2 and compiles codec.c,
-  codec_alp.c, codec_typed.c, codec_xor.c and values.c again for v3 and v4;
+  codec_alp.c, codec_typed.c, codec_xor.c, quant.c and values.c again for v3 and v4;
   `cpu.c` picks one set at startup. A function exported by those files needs
   an entry in `src/levels.h` (the linker complains otherwise); a new hot path
   elsewhere stays at v2 in the tarball unless it moves into one of them. Every
@@ -2211,14 +2245,15 @@ tsdb-bench, tsdbd (started with `--port 0 --port-file`) with tsdbc-bench, insert
 | tool | measures |
 |---|---|
 | `tools/bench-tsdb.sh` | all of the below except dbcmp and hydraulic, repeated, with a summary; see above |
-| `tools/bench-cluster.sh` | cluster benchmarks per mode (`replicas=3`, `ec=4+2`, `8+2`, `8+4`, `16+4`, `--reps`, `--quick`): load, settle throughput & fence length, logical digest cost per GiB, peer-link network bytes/row, warm/cold/1-down/m-down query suite, 1-node rebuild against foreground p50/p99, durable cluster inserts; summarized by `tools/bench-summary.py` |
+| `tools/bench-cluster.sh` | cluster benchmarks per mode (`replicas=3`, `ec=4+2`, `8+2`, `8+4`, `16+4`, `--reps`, `--quick`, `--lossy`): load, settle throughput & fence length, logical digest cost per GiB, peer-link network bytes/row, warm/cold/1-down/m-down query suite, 1-node rebuild against foreground p50/p99, durable cluster inserts; summarized by `tools/bench-summary.py` |
 | `build/dropcache` | drops OS page cache over files/directory trees without root (`posix_fadvise(POSIX_FADV_DONTNEED)`) and verifies remaining residency with `mincore()` (D31) |
 | `tools/auth-bench.sh` | what login and grants cost: main before, main without auth and the auth build (`--no-auth`, a superuser, 8 prefix, 5,000 name and 64 glob grants), each built from `git archive`; queries, QUERY_MULTI, inserts and logins on 1 and 32 connections, repeated and interleaved (`--quick`, `--reps N`, `--lock FILE`); `tools/auth-bench-client.c` has the insert and login workloads |
-| `build/codec-bench` | float32 value codecs per sensor type: bits per value, speed; `--file F` for raw float32 values from a file |
-| `build/type-bench` | the float64, int64, bool and state codecs; `--file F float32\|float64` for raw values from a file |
+| `build/codec-bench` | float32 value codecs per sensor type: bits per value, speed; `--file F` for raw float32 values from a file; `--quantize STEP` / `--mantissa M` for L0 lossy measurements |
+| `build/type-bench` | the float64, int64, bool and state codecs; `--file F float32\|float64` for raw values from a file; `--quantize STEP` / `--mantissa M` for L0 lossy measurements |
+| `build/lossy-bench` | Track L0 lossy compression experiments (`--self-test` in `make test`, `--datasets`, `--hydraulic DIR`, `--dividing-probe`, `--summary-entries`, `--wal`); [`bench/lossy`](bench/lossy) runs the full L0 comparison suite |
 | `build/decode-bench` | bit unpacking per width (loops, the AVX2 kernel, PDEP) and the int_bp and float64 decimal codecs, for comparing CPUs; [`bench/cpu-compare`](bench/cpu-compare) has the Hyper-Threading and threshold sweeps |
 | [`bench/hydraulic`](bench/hydraulic) | the codecs on real sensor data (UCI hydraulic test rig, 17 sensors): `get.sh`, `convert.py`, `run.sh` |
-| `build/tsdb-bench` | load, compression and queries on 100 M rows; `--type float64` or `int64` stores another value type; `--export` writes the rows for ClickHouse |
+| `build/tsdb-bench` | load, compression and queries on 100 M rows; `--type float64` or `int64` stores another value type; `--lossy` / `--quantize STEP` / `--mantissa M` for L0 lossy runs; `--export` writes the rows for ClickHouse |
 | `build/insert-bench` | durable inserts on a real disk, 1 row to 1 billion rows per call |
 | `build/tsdbc-bench` | the server: loading, queries, 10,000 connections; `via --via ADDR --volume NAME`: the cost of the forwarding hop (direct to the leader against through another member, repeated; `test_cluster viabench`) |
 | `build/scale-bench` | 100 billion rows: load, then a query suite, with the same queries as SQL for ClickHouse |

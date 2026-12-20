@@ -623,14 +623,17 @@ static bool snap_name_ok(const char *name)
 }
 
 struct dictlen {
-    uint64_t series, states, ret, cls;
+    uint64_t series, states, ret, cls, lossy;
 };
 
-/* The lock barrier: each lock alone, the length its writers append at, released (snapshot.c's header) */
+/* The lock barrier: each lock alone, except series.append_lock > lossy_lock (C2) so SERIES and LOSSY are consistent. */
 static void dict_lengths(eng *db, struct dictlen *dl)
 {
     pthread_mutex_lock(&db->series.append_lock);
+    pthread_mutex_lock(&db->lossy_lock);
     dl->series = db->series.file_off;
+    dl->lossy = db->lossy.size;
+    pthread_mutex_unlock(&db->lossy_lock);
     pthread_mutex_unlock(&db->series.append_lock);
     pthread_mutex_lock(&db->states.append_lock);
     dl->states = db->states.file_off;
@@ -650,6 +653,7 @@ static void dict_lengths_now(eng *db, struct dictlen *dl)
     dl->states = __atomic_load_n(&db->states.file_off, __ATOMIC_RELAXED);
     dl->ret = __atomic_load_n(&db->ret_off, __ATOMIC_RELAXED);
     dl->cls = __atomic_load_n(&db->cls_off, __ATOMIC_RELAXED);
+    dl->lossy = __atomic_load_n(&db->lossy.size, __ATOMIC_RELAXED);
 }
 
 static int copy_dicts(mk_ctx *c, const struct dictlen *dl)
@@ -657,7 +661,11 @@ static int copy_dicts(mk_ctx *c, const struct dictlen *dl)
     const struct {
         const char *name;
         uint64_t len;
-    } d[] = {{"SERIES", dl->series}, {"STATES", dl->states}, {"RETENTION", dl->ret}, {"CLASSES", dl->cls}};
+    } d[] = {{"SERIES", dl->series},
+             {"STATES", dl->states},
+             {"RETENTION", dl->ret},
+             {"CLASSES", dl->cls},
+             {"LOSSY", dl->lossy}};
     for (size_t i = 0; i < sizeof d / sizeof d[0]; i++) {
         if (d[i].len == 0)
             continue; /* nothing written (the file may not exist) */
@@ -766,8 +774,10 @@ int snap_make(eng *db, const char *name, struct snap_info *out)
 
     /* ---- the cut (snapshot.c's header): memory only ---- */
     uint64_t p, done, mem_seq = UINT64_MAX;
+    uint64_t lgen = 0;
     pthread_mutex_lock(&db->flush_lock);
     pthread_mutex_lock(&db->publish_lock);
+    lgen = lossy_gen_now(db); /* W15/C2: even under flush_lock; finer changes bump it */
     p = atomic_load_explicit(&db->lead_commit, memory_order_acquire);
     if (ecunsettle_mut() != ECUNSETTLE_MUT_SNAPNOHOLD && eng_unsettle_hold_pos(db) != 0) {
         /* R10 (r10-unsettle): load lead_commit FIRST, then check unsettle_hold_pos while holding publish_lock.
@@ -816,6 +826,12 @@ int snap_make(eng *db, const char *name, struct snap_info *out)
     /* ---- the dictionaries, through the lock barrier ---- */
     if (snap_mutant != SNAP_MUT_DICTSHORT)
         dict_lengths(db, &dl);
+    /* W15/C2: if a finer lossy change ran between the cut and the dict barrier, retry so the snapshot
+     * never pairs older parts/WAL rows with a newer finer LOSSY entry. */
+    if (lossy_gen_now(db) != lgen) {
+        rc = SNAP_RETRY;
+        goto out;
+    }
     if ((rc = copy_dicts(&c, &dl)) != 0)
         goto out;
     if (snap_mutant == SNAP_MUT_AFTERP) { /* planted: the list as it is now, past the cut */

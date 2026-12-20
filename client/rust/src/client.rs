@@ -29,14 +29,16 @@ use crate::keepalive::{self, KeepAlive};
 use crate::pack;
 use crate::protocol::extend_i64s;
 use crate::protocol::{
-    BUCKET_ROW, Cursor, FrameBuf, HELLO_AUTH, IDEMP, IDEMP_HEADER, MANY_SERIES, MAX_FRAME, MULTI_PREFIX, Op, PACKED,
-    PROTOCOL_MIN, PROTOCOL_VERSION, REPLACE_HEADER, REPLY_HEADER, SCRAM_SHA256, SCRAM_SHA256_PLUS, SERIES_LIST_MAX,
-    SPREAD, SPREAD_ROW, TWA_HEADER, TWA_ROW, USER_SUPERUSER, VALID, VALUES_CHUNK_HEADER,
+    BUCKET_ROW, Cursor, EXACT, FrameBuf, HELLO_AUTH, IDEMP, IDEMP_HEADER, LOSSY_HISTORY_MAX, LOSSY_MULTI_MAX,
+    LOSSY_WIRE_REC, MANY_SERIES, MAX_FRAME, MULTI_PREFIX, Op, PACKED, PROTOCOL_MIN, PROTOCOL_VERSION, REPLACE_HEADER,
+    REPLY_HEADER, SCRAM_SHA256, SCRAM_SHA256_PLUS, SERIES_LIST_MAX, SPREAD, SPREAD_ROW, TWA_HEADER, TWA_ROW,
+    USER_SUPERUSER, VALID, VALUES_CHUNK_HEADER,
 };
 use crate::tls::{self, ReconnectOptions, TlsOptions, Transport};
 use crate::types::{
-    Bucket, Group, Order, Points, QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS, SeriesInfo, SeriesListPage,
-    SpreadBucket, Stats, TwaBucket, TwaOpts,
+    Bucket, Group, LOSSY_RULE_ALL_VOLUMES, LOSSY_RULE_EXISTING, LOSSY_RULE_PAT_MAX, LossyBound, LossyConfig,
+    LossyMode, LossyRule, LossySelector, Order, Points, QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS,
+    SeriesInfo, SeriesListPage, SpreadBucket, Stats, TwaBucket, TwaOpts, WRITE_EXACT,
 };
 use crate::value::{Bitmap, Column, ColumnRef, Native, Value, ValueType};
 
@@ -1297,9 +1299,21 @@ impl Client {
         ts: &[i64],
         values: impl Into<ColumnRef<'a>>,
     ) -> Result<()> {
+        self.insert_series_values_ex(series, ts, values, 0)
+    }
+
+    /// Inserts typed values into one series with explicit write flags (`0` or [`WRITE_EXACT`]).
+    /// `WRITE_EXACT` requires protocol >= 17 and the `retention` right in addition to `insert`.
+    pub fn insert_series_values_ex<'a>(
+        &mut self,
+        series: SeriesId,
+        ts: &[i64],
+        values: impl Into<ColumnRef<'a>>,
+        write_flags: u32,
+    ) -> Result<()> {
         let col = values.into();
         self.run(|c| {
-            c.insert_values_frames(None, series, ts, col)?;
+            c.insert_values_frames(None, series, ts, col, write_flags)?;
             c.wait_inner()
         })
     }
@@ -1316,9 +1330,20 @@ impl Client {
         ts: &[i64],
         values: impl Into<ColumnRef<'a>>,
     ) -> Result<()> {
+        self.insert_values_ex(series, ts, values, 0)
+    }
+
+    /// Inserts typed values into many series with explicit write flags (`0` or [`WRITE_EXACT`]).
+    pub fn insert_values_ex<'a>(
+        &mut self,
+        series: &[SeriesId],
+        ts: &[i64],
+        values: impl Into<ColumnRef<'a>>,
+        write_flags: u32,
+    ) -> Result<()> {
         let col = values.into();
         self.run(|c| {
-            c.insert_values_frames(Some(series), 0, ts, col)?;
+            c.insert_values_frames(Some(series), 0, ts, col, write_flags)?;
             c.wait_inner()
         })
     }
@@ -1337,7 +1362,7 @@ impl Client {
         values: impl Into<ColumnRef<'a>>,
     ) -> Result<()> {
         let col = values.into();
-        self.run(|c| c.insert_values_frames(None, series, ts, col))
+        self.run(|c| c.insert_values_frames(None, series, ts, col, 0))
     }
 
     /// Sends typed values of many series without waiting; see
@@ -1353,7 +1378,7 @@ impl Client {
         values: impl Into<ColumnRef<'a>>,
     ) -> Result<()> {
         let col = values.into();
-        self.run(|c| c.insert_values_frames(Some(series), 0, ts, col))
+        self.run(|c| c.insert_values_frames(Some(series), 0, ts, col, 0))
     }
 
     /// Waits for the answers to all inserts sent without waiting.
@@ -1394,7 +1419,7 @@ impl Client {
     ) -> Result<()> {
         // Protocol 16: route all float32 inserts through INSERT_VALUES with TSDB_IDEMP so every
         // write carries (session, seq, attempt) and is safe against duplicate-by-default retries.
-        self.insert_values_frames(series, one, ts, ColumnRef::from(values))
+        self.insert_values_frames(series, one, ts, ColumnRef::from(values), 0)
     }
 
     /// INSERT_VALUES frames: header, idemp header, timestamps, values, the validity bitmap
@@ -1405,7 +1430,19 @@ impl Client {
         one: SeriesId,
         ts: &[i64],
         col: ColumnRef<'_>,
+        write_flags: u32,
     ) -> Result<()> {
+        if write_flags & !WRITE_EXACT != 0 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let exact_flag = if write_flags & WRITE_EXACT != 0 {
+            if self.server_version.unwrap_or(0) < 17 {
+                return Err(Error::Server(Status::Invalid));
+            }
+            EXACT
+        } else {
+            0
+        };
         check_lengths(series, one, ts, col.len())?;
         if let Some(v) = col.valid
             && v.len() != col.len()
@@ -1418,7 +1455,7 @@ impl Client {
         }
         let n = ts.len();
         let packed = n > 0 && self.packing();
-        let flags = IDEMP | if col.valid.is_some() { VALID } else { 0 } | if packed { PACKED } else { 0 };
+        let flags = IDEMP | exact_flag | if col.valid.is_some() { VALID } else { 0 } | if packed { PACKED } else { 0 };
         let mut off = 0;
         loop {
             // INSERT_VALUE_ROWS is a multiple of 8, so each frame's bitmap starts on a byte
@@ -2431,13 +2468,44 @@ impl Client {
         ts: &[i64],
         values: impl Into<ColumnRef<'a>>,
     ) -> Result<()> {
+        self.replace_range_ex(series, range, ts, values, 0)
+    }
+
+    /// Replaces `[start, end)` with explicit write flags (`0` or [`WRITE_EXACT`]).
+    pub fn replace_range_ex<'a>(
+        &mut self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        ts: &[i64],
+        values: impl Into<ColumnRef<'a>>,
+        write_flags: u32,
+    ) -> Result<()> {
         let (start, end) = self::bounds(&range);
         let col = values.into();
-        self.run(|c| c.replace_req(series, start, end, ts, col))
+        self.run(|c| c.replace_req(series, start, end, ts, col, write_flags))
     }
 
     /// REPLACE_RANGE.
-    fn replace_req(&mut self, series: SeriesId, start: i64, end: i64, ts: &[i64], col: ColumnRef<'_>) -> Result<()> {
+    fn replace_req(
+        &mut self,
+        series: SeriesId,
+        start: i64,
+        end: i64,
+        ts: &[i64],
+        col: ColumnRef<'_>,
+        write_flags: u32,
+    ) -> Result<()> {
+        if write_flags & !WRITE_EXACT != 0 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let exact_flag = if write_flags & WRITE_EXACT != 0 {
+            if self.server_version.unwrap_or(0) < 17 {
+                return Err(Error::Server(Status::Invalid));
+            }
+            EXACT
+        } else {
+            0
+        };
         let n = ts.len();
         check_lengths(None, series, ts, col.len())?;
         if let Some(v) = col.valid
@@ -2454,7 +2522,7 @@ impl Client {
         self.request(Op::ReplaceRange, |f| {
             f.u32(n as u32)
                 .u8(ty.code())
-                .u8(IDEMP | if col.valid.is_some() { VALID } else { 0 })
+                .u8(IDEMP | exact_flag | if col.valid.is_some() { VALID } else { 0 })
                 .u16(0)
                 .u64(series)
                 .i64(start)
@@ -2467,6 +2535,338 @@ impl Client {
             if let Some(v) = col.valid {
                 f.bytes(&v.as_bytes()[..valid]);
             }
+        })
+    }
+
+    // ---------------------------------------------------------------- lossy (protocol 17)
+
+    fn require_v17(&mut self) -> Result<()> {
+        if self.server_version.unwrap_or(0) < 17 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        Ok(())
+    }
+
+    fn write_lossy_rec(f: &mut FrameBuf, cfg: &LossyConfig) -> Result<()> {
+        if cfg.exp < i8::MIN as i32 || cfg.exp > i8::MAX as i32 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let band = if cfg.mode == LossyMode::Bound { cfg.band } else { 0.0 };
+        if cfg.mode == LossyMode::Bound && (!band.is_finite() || band <= 0.0) {
+            return Err(Error::Server(Status::Invalid));
+        }
+        f.u8(cfg.mode as u8)
+            .u8(cfg.exp as i8 as u8)
+            .u16(0)
+            .u32(0)
+            .i64(cfg.from_ts)
+            .u64(band.to_bits());
+        Ok(())
+    }
+
+    fn read_lossy_rec(r: &mut Cursor<'_>) -> Result<LossyConfig> {
+        let mode_b = r.u8()?;
+        let exp = r.u8()? as i8 as i32;
+        let _r0 = r.u16()?;
+        let _r1 = r.u32()?;
+        let from_ts = r.i64()?;
+        let band = r.f64()?;
+        let mode = LossyMode::from_code(mode_b)
+            .ok_or_else(|| Error::Protocol(format!("unknown lossy mode {mode_b}")))?;
+        if mode == LossyMode::Bound && (!band.is_finite() || band <= 0.0) {
+            return Err(Error::Protocol("invalid lossy bound band".into()));
+        }
+        Ok(LossyConfig { mode, exp, band, from_ts })
+    }
+
+    /// Creates a series with opt-in error-bounded lossy compression (`SERIES_CREATE_LOSSY`, protocol 17).
+    /// Standard series creation methods remain 100% lossless (`LossyMode::None`).
+    pub fn create_lossy_series(
+        &mut self,
+        name: &str,
+        value_type: ValueType,
+        path: Option<&str>,
+        flags: u32,
+        lossy: &LossyConfig,
+    ) -> Result<SeriesId> {
+        self.create_lossy_series_history(name, value_type, path, flags, std::slice::from_ref(lossy))
+    }
+
+    /// Creates a series atomically with a full timestamp-ordered lossy history (`1..=64` entries).
+    pub fn create_lossy_series_history(
+        &mut self,
+        name: &str,
+        value_type: ValueType,
+        path: Option<&str>,
+        flags: u32,
+        hist: &[LossyConfig],
+    ) -> Result<SeriesId> {
+        if name.is_empty()
+            || name.len() > u16::MAX as usize
+            || path.is_some_and(|p| p.len() > u16::MAX as usize)
+            || flags > u8::MAX as u32
+            || hist.is_empty()
+            || hist.len() > LOSSY_HISTORY_MAX
+        {
+            return Err(Error::Server(Status::Invalid));
+        }
+        self.require_v17()?;
+        let mut check = FrameBuf::default();
+        for h in hist {
+            Self::write_lossy_rec(&mut check, h)?;
+        }
+        let path_bytes = path.unwrap_or("").as_bytes();
+        self.run(|c| {
+            c.request(Op::SeriesCreateLossy, |f| {
+                f.u8(value_type.code())
+                    .u8(flags as u8)
+                    .u16(name.len() as u16)
+                    .bytes(name.as_bytes())
+                    .u16(path_bytes.len() as u16)
+                    .bytes(path_bytes)
+                    .u32(hist.len() as u32)
+                    .u32(0);
+                for h in hist {
+                    let _ = Self::write_lossy_rec(f, h);
+                }
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let id = r.u64()?;
+            end(&r)?;
+            Ok(id)
+        })
+    }
+
+    /// Changes an existing float series' lossy setting (`SERIES_LOSSY_SET`, protocol 17).
+    /// Returns the durable effective `from_ts`.
+    pub fn set_lossy(&mut self, series: SeriesId, lossy: &LossyConfig) -> Result<i64> {
+        self.require_v17()?;
+        // Pre-validate before sending.
+        let mut check = FrameBuf::default();
+        Self::write_lossy_rec(&mut check, lossy)?;
+        self.run(|c| {
+            c.request(Op::SeriesLossySet, |f| {
+                f.u64(series);
+                let _ = Self::write_lossy_rec(f, lossy);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let eff = r.i64()?;
+            end(&r)?;
+            Ok(eff)
+        })
+    }
+
+    /// Sends one `SERIES_LOSSY_SET_MULTI` frame (`<= LOSSY_MULTI_MAX`, already duplicate-checked).
+    pub(crate) fn set_lossy_multi_frame(&mut self, series: &[SeriesId], lossy: &LossyConfig) -> Result<Vec<i64>> {
+        self.require_v17()?;
+        if series.is_empty() || series.len() > LOSSY_MULTI_MAX {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let mut rec = FrameBuf::default();
+        Self::write_lossy_rec(&mut rec, lossy)?;
+        let band = if lossy.mode == LossyMode::Bound { lossy.band } else { 0.0 };
+        self.run(|c| {
+            c.request(Op::SeriesLossySetMulti, |f| {
+                f.u32(series.len() as u32)
+                    .u8(lossy.mode as u8)
+                    .u8(lossy.exp as i8 as u8)
+                    .u16(0)
+                    .i64(lossy.from_ts)
+                    .u64(band.to_bits())
+                    .sids(series);
+            })?;
+            if c.body.len() != series.len() * 8 {
+                return Err(Error::Protocol(format!(
+                    "SERIES_LOSSY_SET_MULTI reply of {} bytes for {} series",
+                    c.body.len(),
+                    series.len()
+                )));
+            }
+            let mut r = Cursor::new(&c.body);
+            let mut out = Vec::with_capacity(series.len());
+            for _ in 0..series.len() {
+                out.push(r.i64()?);
+            }
+            end(&r)?;
+            Ok(out)
+        })
+    }
+
+    /// Changes the lossy setting of `series` in list order (`SERIES_LOSSY_SET_MULTI`, protocol 17, W14).
+    /// Rejects duplicate IDs across the full list before sending; splits lists over [`LOSSY_MULTI_MAX`]
+    /// into per-frame requests, returning `Status::Partial` if a later frame fails cleanly after an earlier
+    /// frame succeeded.
+    pub fn set_lossy_multi(&mut self, series: &[SeriesId], lossy: &LossyConfig) -> Result<Vec<i64>> {
+        self.require_v17()?;
+        let mut check = FrameBuf::default();
+        Self::write_lossy_rec(&mut check, lossy)?;
+        if series.is_empty() {
+            return Ok(Vec::new());
+        }
+        if series.len() > 1 {
+            let mut sorted = series.to_vec();
+            sorted.sort_unstable();
+            if sorted.windows(2).any(|w| w[0] == w[1]) {
+                return Err(Error::Server(Status::Invalid));
+            }
+        }
+        let mut out = Vec::with_capacity(series.len());
+        for chunk in series.chunks(LOSSY_MULTI_MAX) {
+            match self.set_lossy_multi_frame(chunk, lossy) {
+                Ok(mut v) => out.append(&mut v),
+                Err(e) => {
+                    if !out.is_empty() && !matches!(e, Error::Io(_) | Error::Protocol(_)) {
+                        return Err(Error::Server(Status::Partial));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads a series' active (newest) lossy configuration (`SERIES_LOSSY_GET`, protocol 17).
+    pub fn series_lossy(&mut self, series: SeriesId) -> Result<LossyConfig> {
+        self.require_v17()?;
+        self.run_read(|c| {
+            c.request(Op::SeriesLossyGet, |f| {
+                f.u64(series);
+            })?;
+            if c.body.len() != LOSSY_WIRE_REC {
+                return Err(Error::Protocol(format!("SERIES_LOSSY_GET reply of {} bytes", c.body.len())));
+            }
+            let mut r = Cursor::new(&c.body);
+            let cfg = Self::read_lossy_rec(&mut r)?;
+            end(&r)?;
+            Ok(cfg)
+        })
+    }
+
+    /// Reads a series' full timestamp-ordered lossy setting history (`SERIES_LOSSY_HISTORY`, protocol 17).
+    pub fn series_lossy_history(&mut self, series: SeriesId) -> Result<Vec<LossyConfig>> {
+        self.require_v17()?;
+        self.run_read(|c| {
+            c.request(Op::SeriesLossyHistory, |f| {
+                f.u64(series);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let cnt = r.u32()? as usize;
+            let _pad = r.u32()?;
+            if cnt > LOSSY_HISTORY_MAX || c.body.len() != 8 + cnt * LOSSY_WIRE_REC {
+                return Err(Error::Protocol(format!(
+                    "SERIES_LOSSY_HISTORY count {cnt} for {} bytes",
+                    c.body.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(cnt);
+            for _ in 0..cnt {
+                out.push(Self::read_lossy_rec(&mut r)?);
+            }
+            end(&r)?;
+            Ok(out)
+        })
+    }
+
+    /// Reads the conservative error bound for `series` over `range` (`SERIES_LOSSY_BOUND`, protocol 17).
+    pub fn series_lossy_bound(&mut self, series: SeriesId, range: impl RangeBounds<i64>) -> Result<LossyBound> {
+        self.require_v17()?;
+        let (start, end_ts) = self::bounds(&range);
+        self.run_read(|c| {
+            c.request(Op::SeriesLossyBound, |f| {
+                f.u64(series).i64(start).i64(end_ts);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let max_abs_error = r.f64()?;
+            let max_rel_error = r.f64()?;
+            let flags = r.u32()?;
+            let _pad = r.u32()?;
+            end(&r)?;
+            Ok(LossyBound { max_abs_error, max_rel_error, flags })
+        })
+    }
+
+    /// Adds a rule-based lossy default (`LOSSY_RULE_ADD`, protocol 17).
+    /// Pass `volume = LOSSY_RULE_ALL_VOLUMES` for all volumes (`0` targets the root volume).
+    pub fn lossy_rule_add(
+        &mut self,
+        volume: u32,
+        selector: &LossySelector,
+        cfg: &LossyConfig,
+        flags: u32,
+    ) -> Result<u64> {
+        self.require_v17()?;
+        if (flags & !LOSSY_RULE_EXISTING) != 0 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let pat = selector.pattern().as_bytes();
+        if pat.len() >= LOSSY_RULE_PAT_MAX || pat.contains(&0) {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let kind = selector.kind();
+        let cfg = *cfg;
+        self.run(|c| {
+            c.request(Op::LossyRuleAdd, |f| {
+                f.u32(volume).u32(kind).u32(flags).u16(pat.len() as u16).u16(0);
+                let _ = Self::write_lossy_rec(f, &cfg);
+                f.raw().extend_from_slice(pat);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let rid = r.u64()?;
+            end(&r)?;
+            Ok(rid)
+        })
+    }
+
+    /// Drops an active lossy rule by id on `volume` (`LOSSY_RULE_DROP`, protocol 17).
+    pub fn lossy_rule_drop(&mut self, volume: u32, rule_id: u64) -> Result<()> {
+        self.require_v17()?;
+        if rule_id == 0 || volume >= LOSSY_RULE_ALL_VOLUMES {
+            return Err(Error::Server(Status::Invalid));
+        }
+        self.run(|c| {
+            c.request(Op::LossyRuleDrop, |f| {
+                f.u32(volume).u32(0).u64(rule_id);
+            })
+        })
+    }
+
+    /// Lists active lossy rules on `volume` (or `LOSSY_RULE_ALL_VOLUMES`) (`LOSSY_RULE_LIST`, protocol 17).
+    pub fn lossy_rule_list(&mut self, volume: u32) -> Result<Vec<LossyRule>> {
+        self.require_v17()?;
+        self.run_read(|c| {
+            c.request(Op::LossyRuleList, |f| {
+                f.u32(volume).u32(0);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let cnt = r.u32()? as usize;
+            let z = r.u32()?;
+            if z != 0 {
+                return Err(Error::Protocol("LOSSY_RULE_LIST reserved field nonzero".into()));
+            }
+            let mut out = Vec::with_capacity(cnt.min(4096));
+            for _ in 0..cnt {
+                let id = r.u64()?;
+                let vol = r.u32()?;
+                let flags = r.u32()?;
+                let sel_kind = r.u32()?;
+                let first_id = r.u32()?;
+                let config = Self::read_lossy_rec(&mut r)?;
+                let pat_len = r.u16()? as usize;
+                let z16 = r.u16()?;
+                let z32 = r.u32()?;
+                if z16 != 0 || z32 != 0 || pat_len >= LOSSY_RULE_PAT_MAX {
+                    return Err(Error::Protocol("LOSSY_RULE_LIST bad rule header".into()));
+                }
+                let padded = (pat_len + 7) & !7;
+                let raw = r.take(padded)?;
+                let pat = String::from_utf8(raw[..pat_len].to_vec())
+                    .map_err(|_| Error::Protocol("LOSSY_RULE_LIST non-UTF8 pattern".into()))?;
+                let selector = LossySelector::from_parts(sel_kind, pat)
+                    .ok_or_else(|| Error::Protocol("LOSSY_RULE_LIST bad selector kind".into()))?;
+                out.push(LossyRule { id, volume: vol, flags, selector, first_id, config });
+            }
+            end(&r)?;
+            Ok(out)
         })
     }
 
@@ -2655,7 +3055,7 @@ impl Client {
         self.run(|c| {
             c.request(Op::LastStats, |_| {})?;
             let mut r = Cursor::new(&c.body);
-            let st = QueryStats {
+            let mut st = QueryStats {
                 elapsed_s: r.f64()?,
                 rows: r.u64()?,
                 rows_decoded: r.u64()?,
@@ -2667,7 +3067,17 @@ impl Client {
                 granules: r.u64()?,
                 granules_from_stats: r.u64()?,
                 result_rows: r.u64()?,
+                max_abs_error: 0.0,
+                max_rel_error: 0.0,
+                lossy_flags: 0,
             };
+            // P7: protocol 17 servers return 112 bytes; protocol 16 servers return 88 bytes.
+            if c.body.len() == 112 {
+                st.max_abs_error = r.f64()?;
+                st.max_rel_error = r.f64()?;
+                st.lossy_flags = r.u32()?;
+                let _pad = r.u32()?;
+            }
             end(&r)?;
             Ok(st)
         })

@@ -276,3 +276,35 @@ def test_last_query_stats(client):
 
     t, _ = client.query_raw(a, order="desc", limit=7, numpy=False)
     assert len(t) == client.last_query_stats().result_rows == 7
+
+
+def test_opt_in_lossy_compression_and_query_bounds(client):
+    exact = client.series_create("py.lossy.default", "float64")
+    assert client.series_lossy(exact).mode == "none"
+
+    cfg = tsdb_client.LossyConfig.step10(1)  # ±0.05
+    s1 = client.create_lossy_series("py.lossy.s1", "float64", cfg)
+    s2 = client.create_lossy_series("py.lossy.s2", "float64", tsdb_client.LossyConfig.bound(0.02))
+    assert client.series_lossy(s1).mode == "step10"
+    client.insert_series_values(s1, [T0], [12.3456])
+    client.insert_series_exact(s1, [T0 + 1000], [12.3456])
+    b = client.query_agg(s1, T0, T0 + 2000, 0)
+    assert len(b) == 1 and b[0].count == 2
+    st = client.last_query_stats()
+    assert st.is_lossy and st.lossy_flags == tsdb_client.LOSSY_F_ABS and abs(st.max_abs_error - 0.05) < 1e-12
+    bnd = client.series_lossy_bound(s1, T0, T0 + 2000)
+    assert bnd.is_lossy and abs(bnd.max_abs_error - 0.05) < 1e-12
+    effs = client.set_lossy_multi([s1, s2], tsdb_client.LossyConfig.step10(0, from_ts=T0 + 5000))
+    assert effs == [T0 + 5000, T0 + 5000]
+    assert len(client.series_lossy_history(s1)) == 2
+
+    rid = client.lossy_rule_add("prefix:py.rule/", tsdb_client.LossyConfig.bound(0.05), volume=0)
+    assert rid >= 1
+    rs1 = client.series_create("py.rule/s1", "float64")
+    assert client.series_lossy(rs1).mode == "bound"
+    rules = client.lossy_rule_list(0)
+    assert len(rules) == 1 and rules[0].id == rid and rules[0].selector == "prefix:py.rule/"
+    client.lossy_rule_drop(rid, volume=0)
+    assert client.lossy_rule_list(0) == []
+    rs2 = client.series_create("py.rule/s2", "float64")
+    assert client.series_lossy(rs2).mode == "none"

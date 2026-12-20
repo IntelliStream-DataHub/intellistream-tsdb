@@ -1782,6 +1782,7 @@ static size_t inner_bound(int kind, size_t n)
     case BLK_INT_FOR: return int_for_bound(n);
     case BLK_BOOL_PACK: return bool_pack_bound(n);
     case BLK_TS_FOR_BP: return ts_for_bp_bound(n);
+    case BLK_QUANT_STEP: return quant_step_bound(n);
     default: return 0;
     }
 }
@@ -1793,6 +1794,7 @@ size_t block_bound(size_t n)
     inner = MAX(inner, MAX(MAX(f64_decimal_bound(n), xor64_bound(n)), MAX(8 * n, int_bp_bound(n))));
     inner = MAX(inner, MAX(alprd64_bound(n), MAX(delta_bp32_bound(n), delta_bp64_bound(n))));
     inner = MAX(inner, MAX(dict_bound(n), MAX(int_for_bound(n), MAX(bool_pack_bound(n), ts_for_bp_bound(n)))));
+    inner = MAX(inner, quant_step_bound(n));
     return 5 + ZSTD_compressBound(inner);
 }
 
@@ -2034,15 +2036,21 @@ static __attribute__((noinline)) size_t block_encode_f32_nearest(codec_ctx *c, i
     bool merge = c->effort == CODEC_MERGE, fixed_only = value_codec == VALUES_FIXED_ONLY;
     int64_t *q = merge && codec_work_reserve(c, DICT_WORK(n)) == 0 ? (int64_t *)(void *)c->work : NULL;
     size_t nexc = 0, inner = dbp_encode(v, n, c->scratch, q, &nexc, fixed_only);
-    if (inner && inner * 8 <= 16 * n) /* compact fixed point: only a dictionary comes close */
-        return merge ? fixed_or_dict(c, level, BLK_DECIMAL_BP, inner, q, nexc, v, n, 4, out)
-                     : block_wrap(c, level, BLK_DECIMAL_BP, inner, out);
-    if (fixed_only)
+    size_t best_len = 0;
+    if (inner && inner * 8 <= 16 * n) { /* compact fixed point: only a dictionary comes close */
+        best_len = merge ? fixed_or_dict(c, level, BLK_DECIMAL_BP, inner, q, nexc, v, n, 4, out)
+                         : block_wrap(c, level, BLK_DECIMAL_BP, inner, out);
+    } else if (fixed_only) {
         return 0;
-    /* every float32 is "decimal" at ~8 digits; then it is just one more candidate */
-    static const int kinds[] = {BLK_DECIMAL_BP, BLK_CHIMP, BLK_DELTA32, BLK_BYTESPLIT, BLK_ALPRD, BLK_DELTA_BP};
-    return auto_pick(c, level, kinds, sizeof kinds / sizeof *kinds, encode_f32_kind, v, n, 4, BLK_DECIMAL_BP, inner,
-                     merge ? dict_block(c, level, v, n, 4, out) : 0, F32_ALL_BITS, F32_SURPRISE, out);
+    } else {
+        /* every float32 is "decimal" at ~8 digits; then it is just one more candidate */
+        static const int kinds[] = {BLK_DECIMAL_BP, BLK_CHIMP, BLK_DELTA32, BLK_BYTESPLIT, BLK_ALPRD, BLK_DELTA_BP};
+        best_len = auto_pick(c, level, kinds, sizeof kinds / sizeof *kinds, encode_f32_kind, v, n, 4, BLK_DECIMAL_BP,
+                             inner, merge ? dict_block(c, level, v, n, 4, out) : 0, F32_ALL_BITS, F32_SURPRISE, out);
+    }
+    if (UNLIKELY(c->lossy_hint_e > 0.0 && value_codec == TSDB_VALUES_AUTO && n >= 2 && best_len > 0))
+        best_len = quant_step_try_f32(c, level, v, n, c->lossy_hint_e, best_len, out);
+    return best_len;
 }
 
 /* run with round-to-nearest, the caller's mode put back (fpmode.h) */
@@ -2133,6 +2141,7 @@ static __attribute__((noinline)) int block_decode_f32_nearest(codec_ctx *c, cons
     case BLK_DECIMAL_BP: return decimal_bp_decode(p, plen, n, out);
     case BLK_DELTA_BP: return delta_bp32_decode(p, plen, n, (uint32_t *)out);
     case BLK_DICT: return dict_decode(p, plen, n, 4, out);
+    case BLK_QUANT_STEP: return quant_step_decode_f32(p, plen, n, out);
     default: return TSDB_ERR_CORRUPT;
     }
 }

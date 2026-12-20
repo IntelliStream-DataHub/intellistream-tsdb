@@ -38,6 +38,8 @@ static const size_t layout[] = {
     O(tsdb_query_stats, rows_from_stats), O(tsdb_query_stats, memtable_rows), O(tsdb_query_stats, bytes),
     O(tsdb_query_stats, bytes_read), O(tsdb_query_stats, parts), O(tsdb_query_stats, granules),
     O(tsdb_query_stats, granules_from_stats), O(tsdb_query_stats, result_rows),
+    O(tsdb_query_stats, max_abs_error), O(tsdb_query_stats, max_rel_error),
+    O(tsdb_query_stats, lossy_flags), O(tsdb_query_stats, lossy_pad_),
     S(tsdb_stats), O(tsdb_stats, parts), O(tsdb_stats, partitions), O(tsdb_stats, rows), O(tsdb_stats, bytes),
     O(tsdb_stats, merges), O(tsdb_stats, merged_rows), O(tsdb_stats, passthrough_granules),
     O(tsdb_stats, memtable_rows), O(tsdb_stats, broken_parts), O(tsdb_stats, follow_errors),
@@ -81,7 +83,8 @@ static const size_t layout[] = {
     S(tsdb_latest_stats), O(tsdb_latest_stats, table), O(tsdb_latest_stats, searched), O(tsdb_latest_stats, floor_reads),
     O(tsdb_latest_stats, fills_stored), O(tsdb_latest_stats, fills_refused), O(tsdb_latest_stats, unknown),
     O(tsdb_latest_stats, table_bytes), O(tsdb_latest_stats, capped), O(tsdb_latest_stats, enabled),
-    S(tsdb_type), S(tsdb_order), S(tsdb_unit), S(tsdb_twa_method),
+    S(tsdb_lossy), O(tsdb_lossy, mode), O(tsdb_lossy, exp), O(tsdb_lossy, band), O(tsdb_lossy, from_ts),
+    S(tsdb_type), S(tsdb_order), S(tsdb_unit), S(tsdb_twa_method), S(tsdb_lossy_mode),
 };
 
 const size_t *tsdb_sys_layout(size_t *n)

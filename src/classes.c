@@ -1227,6 +1227,11 @@ static int64_t wal_newest_locked(eng *db, uint32_t s, uint64_t floor)
     return newest;
 }
 
+int64_t cls_wal_newest_locked(eng *db, uint32_t s)
+{
+    return wal_newest_locked(db, s, atomic_load(&db->lead_floor));
+}
+
 int64_t cls_test_wal_newest(eng *db, uint32_t s)
 {
     pthread_mutex_lock(&db->flush_lock); /* a fold or switch sorts listed entries under flush_lock alone */
@@ -1237,15 +1242,18 @@ int64_t cls_test_wal_newest(eng *db, uint32_t s)
     return t;
 }
 
-void cls_freeze(eng *db)
+bool cls_freeze(eng *db)
 {
-    if (db->cls_on)
+    if (db->cls_on || atomic_load_explicit(&db->has_lossy, memory_order_acquire)) {
         pthread_rwlock_rdlock(&db->cls_rw);
+        return true;
+    }
+    return false;
 }
 
-void cls_thaw(eng *db)
+void cls_thaw(eng *db, bool held)
 {
-    if (db->cls_on)
+    if (held)
         pthread_rwlock_unlock(&db->cls_rw);
 }
 

@@ -365,3 +365,47 @@ fn last_query_stats() {
     let g = c.query_group(a, .., Some(&Group::new(Unit::Hour)), QueryOpts::asc()).unwrap();
     assert_eq!(c.last_query_stats().unwrap().result_rows, g.len() as u64);
 }
+
+#[test]
+fn opt_in_lossy_compression_and_query_bounds() {
+    let srv = Server::start();
+    let mut c = srv.client();
+    let exact = c.series_create("lossy.default", tsdb_client::ValueType::Float64, None).unwrap();
+    assert_eq!(c.series_lossy(exact).unwrap().mode, tsdb_client::LossyMode::None);
+
+    let cfg = tsdb_client::LossyConfig::step10(1); // ±0.05
+    let s1 = c.create_lossy_series("lossy.s1", tsdb_client::ValueType::Float64, None, 0, &cfg).unwrap();
+    let s2 = c.create_lossy_series("lossy.s2", tsdb_client::ValueType::Float64, None, 0, &tsdb_client::LossyConfig::bound(0.02)).unwrap();
+    assert_eq!(c.series_lossy(s1).unwrap().mode, tsdb_client::LossyMode::Step10);
+    c.insert_series_values(s1, &[T0], &[12.3456f64]).unwrap();
+    c.insert_series_values_ex(s1, &[T0 + 1000], &[12.3456f64], tsdb_client::WRITE_EXACT).unwrap();
+    let b = c.query_agg(s1, T0..T0 + 2000, 0).unwrap();
+    assert_eq!(b[0].count, 2);
+    let st = c.last_query_stats().unwrap();
+    assert!(st.is_lossy() && st.lossy_flags == tsdb_client::LOSSY_F_ABS && (st.max_abs_error - 0.05).abs() < 1e-12);
+
+    let bnd = c.series_lossy_bound(s1, T0..T0 + 2000).unwrap();
+    assert!(bnd.is_lossy() && (bnd.max_abs_error - 0.05).abs() < 1e-12);
+
+    // W14 duplicate check + multi-set
+    let coarser = tsdb_client::LossyConfig::step10(0).from_ts(T0 + 5000);
+    assert_eq!(c.set_lossy_multi(&[s1, s1], &coarser).unwrap_err().status(), Some(tsdb_client::Status::Invalid));
+    let effs = c.set_lossy_multi(&[s1, s2], &coarser).unwrap();
+    assert_eq!(effs, vec![T0 + 5000, T0 + 5000]);
+    assert_eq!(c.series_lossy_history(s1).unwrap().len(), 2);
+
+    // Milestone 2b: rule-based lossy defaults
+    let sel = tsdb_client::LossySelector::Prefix("rs.rule/".into());
+    let rid = c.lossy_rule_add(0, &sel, &tsdb_client::LossyConfig::bound(0.05), 0).unwrap();
+    assert!(rid >= 1);
+    let rs1 = c.series_create("rs.rule/s1", tsdb_client::ValueType::Float64, None).unwrap();
+    assert_eq!(c.series_lossy(rs1).unwrap().mode, tsdb_client::LossyMode::Bound);
+    let rules = c.lossy_rule_list(0).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id, rid);
+    assert_eq!(rules[0].selector, sel);
+    c.lossy_rule_drop(0, rid).unwrap();
+    assert!(c.lossy_rule_list(0).unwrap().is_empty());
+    let rs2 = c.series_create("rs.rule/s2", tsdb_client::ValueType::Float64, None).unwrap();
+    assert_eq!(c.series_lossy(rs2).unwrap().mode, tsdb_client::LossyMode::None);
+}

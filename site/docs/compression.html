@@ -428,6 +428,216 @@ client.set_compression(-1)</code></pre></div>
 client.setCompression(-1);</code></pre></div>
 </div>
 
+<h2 id="lossy">Opt-in error-bounded lossy compression</h2>
+<p><strong>tsdb is 100% lossless by default.</strong> Every series created through standard APIs, clients, or
+<code>tsdb create</code> stores exact IEEE-754 bits and adds no lossy metadata.</p>
+<p>If you have noisy <code>float32</code> or <code>float64</code> sensor readings where tiny least-significant
+fluctuations do not matter — for example, a temperature sensor accurate to ±0.1 °C whose raw floats carry eight
+digits of electrical noise — you can turn on <strong>error-bounded lossy compression</strong> for that specific
+series. You choose the maximum error you can accept, and tsdb guarantees that every stored value stays
+within that bound. Rounding happens once on write (before the WAL), so merges, backups, replication, and queries
+never round a value twice.</p>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Setting</th><th scope="col">Worst-case error per reading</th><th scope="col">When to use it</th></tr></thead>
+<tbody>
+<tr><td><code>none</code> (default)</td><td><code>0</code> (exact lossless)</td><td>Counters, billing, audit data, or whenever exact bits matter</td></tr>
+<tr><td><code>bound:e</code></td><td><code>±e</code> (absolute, <code>e &gt; 0</code>)</td><td><strong>Smallest files on noisy sensors.</strong> Fits smooth lines inside the <code>±e</code> corridor instead of jumping back and forth across a fixed grid</td></tr>
+<tr><td><code>step10:d</code></td><td><code>±0.5 × 10<sup>−d</sup></code> (absolute)</td><td>Fixed decimal precision, e.g. <code>step10:2</code> rounds to <code>0.01</code> (error ≤ ±0.005)</td></tr>
+<tr><td><code>step2:d</code></td><td><code>±0.5 × 2<sup>−d</sup></code> (absolute)</td><td>Exact power-of-two binary steps</td></tr>
+<tr><td><code>mantissa:m</code></td><td><code>±2<sup>−(m+1)</sup> × max(|v|, min_normal)</code> (relative)</td><td>Readings that span many orders of magnitude (e.g. millivolts to kilovolts)</td></tr>
+</tbody></table></div>
+<p><strong>Watch out for <code>sum</code>:</strong> individual values, <code>min</code>, <code>max</code>, and
+<code>mean</code> stay inside your chosen bound <code>±e</code> (for absolute modes), and <code>count</code> is
+exact because no rows are dropped. A <code>sum</code> over <code>N</code> readings can drift by up to
+<code>±N × e</code> if errors lean in the same direction, so keep cumulative totals in an exact
+<code>counter</code> or lossless <code>float64</code> series. Every query returns the worst-case error bound
+in its statistics, and the CLI prints a notice whenever a lossy range was read.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/site-examples.md#Opt-in lossy compression"># Standard series are always 100% lossless
+tsdb /data/sensors create pump1.raw --type float64
+
+# Opt in to ±0.05 error-bounded compression on a noisy float sensor
+tsdb /data/sensors create pump1.temp --type float32 --lossy bound:0.05
+
+# Inspect the setting and its history, or switch back to exact lossless from now on
+tsdb /data/sensors lossy pump1.temp
+tsdb /data/sensors lossy pump1.temp none
+
+# Queries automatically show the error bound on stderr when lossy ranges are read
+tsdb /data/sensors query pump1.temp now-1h now avg 5m</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/site-examples.md#Opt-in lossy compression">/* C (libtsdbclient): create a series with a ±0.05 bound (default create stays 100% lossless) */
+tsdb_lossy cfg = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+tsdb_sid temp = 0;
+tsdbc_series_create_lossy(c, "pump1.temp", TSDB_FLOAT32, NULL, 0, &amp;cfg, &amp;temp);
+
+/* Check the guaranteed error bound over a time range */
+double max_abs = 0, max_rel = 0;
+uint32_t flags = 0;
+tsdbc_series_lossy_bound(c, temp, t0, t1, &amp;max_abs, &amp;max_rel, &amp;flags); /* max_abs &lt;= 0.05 */
+
+/* Switch back to exact lossless for future timestamps */
+tsdb_lossy exact = {.mode = TSDB_LOSSY_NONE, .from_ts = TSDB_LOSSY_TS_NOW};
+int64_t eff_ts = 0;
+tsdbc_series_set_lossy(c, temp, &amp;exact, &amp;eff_ts);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/site-examples.md#Opt-in lossy compression">// Rust (intellistream-tsdb-client): opt-in ±0.05 bound (series_create stays 100% lossless)
+let cfg = LossyConfig::bound(0.05);
+let temp = client.create_lossy_series("pump1.temp", ValueType::Float32, None, 0, &amp;cfg)?;
+
+// Inspect the guaranteed error bound for a time window
+let bound = client.series_lossy_bound(temp, t0..t1)?; // bound.max_abs_error &lt;= 0.05
+
+// Switch back to exact lossless for future readings
+let effective_from = client.set_lossy(temp, &amp;LossyConfig::lossless())?;</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/site-examples.md#Opt-in lossy compression"># Python (intellistream-tsdb-client): opt-in ±0.05 bound (series_create stays 100% lossless)
+from tsdb_client import LossyConfig
+
+temp = client.create_lossy_series("pump1.temp", "float32", LossyConfig.bound(0.05))
+
+# Inspect the guaranteed error bound for a time window
+bound = client.series_lossy_bound(temp, t0, t1)  # bound.max_abs_error &lt;= 0.05
+
+# Switch back to exact lossless for future readings
+effective_from = client.set_lossy(temp, LossyConfig.lossless())</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/site-examples.md#Opt-in lossy compression">// Java (tsdb-client): opt-in ±0.05 bound (seriesCreate stays 100% lossless)
+long temp = client.createLossySeries("pump1.temp", ValueType.FLOAT32, null, 0, LossyConfig.bound(0.05));
+
+// Inspect the guaranteed error bound for a time window
+LossyBound bound = client.seriesLossyBound(temp, t0, t1); // bound.maxAbsError() &lt;= 0.05
+
+// Switch back to exact lossless for future readings
+long effectiveFrom = client.setLossy(temp, LossyConfig.lossless());</code></pre></div>
+</div>
+<p>You can change a series' setting at any time — including switching back to <code>none</code> (exact lossless)
+for future data. tsdb records the full timestamped history so queries always know the exact error bound of every
+time range, and <code>tsdb export</code> / <code>tsdb import</code> carry that history across backups. See
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/lossy-compression.md">docs/lossy-compression.md</a>
+for the complete reference.</p>
+
+<h3 id="lossy-rules">Automatic rules for groups of series</h3>
+<p>If you have hundreds of sensors under the same name pattern (for example, <code>sensors/temp/*</code>), you do not
+need to pass <code>--lossy</code> every time you create a series. Add a <strong>lossy rule</strong> once and tsdb applies
+it automatically to matching new float series — while every series that does <strong>not</strong> match a rule stays
+<strong>100% lossless</strong>.</p>
+<ul>
+<li><strong>Selectors:</strong> <code>all</code>, <code>prefix:sensors/temp/</code>, <code>name:exact.series</code>, or
+<code>glob:sensors/*/raw_temp</code>. When several rules match, the newest active rule wins. Explicit lossy settings
+passed when creating a series (including explicit <code>none</code>) always override rules.</li>
+<li><strong>Future-only by default:</strong> add <code>--existing</code> (or <code>TSDB_LOSSY_RULE_EXISTING</code> /
+<code>existing=True</code> / <code>LossyRule.FLAG_EXISTING</code>) to also apply the rule to existing matching float
+series. Dropping a rule stops it from matching future series without rewriting history that is already recorded.</li>
+<li><strong>Volumes and permissions:</strong> <code>add</code> and <code>list</code> default to all volumes
+(<code>--volume all</code> / <code>LOSSY_RULE_ALL_VOLUMES</code>); <code>drop</code> targets one volume
+(<code>--volume 0</code> by default) using the rule id from that volume. Over the network (Protocol 17), rules require
+the <code>retention</code> right on the matching selector (<code>all</code> for <code>all</code> rules).</li>
+</ul>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/site-examples.md#Rule-based lossy defaults"># Apply a ±0.05 bound to all future series under sensors/temp/ automatically
+# (every other series stays 100% lossless; default --volume all)
+tsdb /data/sensors lossy rule add prefix:sensors/temp/ bound:0.05
+
+# Use glob: for wildcards, name: for one series, or all; add --existing to update existing series too
+# (runs against a running server with --server HOST:PORT --login USER)
+tsdb /data/sensors lossy rule add 'glob:sensors/*/raw_temp' bound:0.05 --volume 0 --existing
+
+# List active rules (opens read-only locally) and drop a rule by id on volume 0
+tsdb /data/sensors lossy rule list
+tsdb /data/sensors lossy rule drop 1 --volume 0</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/site-examples.md#Rule-based lossy defaults">/* C (libtsdbclient): automatically apply ±0.05 to future sensors/temp/ series on volume 0
+ * (use TSDB_LOSSY_RULE_ALL_VOLUMES to apply to every volume; add TSDB_LOSSY_RULE_EXISTING
+ * to update already-existing matching float series too). Unmatched series stay 100% lossless. */
+tsdb_lossy cfg = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+uint64_t rule_id = 0;
+tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "sensors/temp/", &amp;cfg, 0, &amp;rule_id);
+
+/* List active rules on volume 0 (or TSDB_LOSSY_RULE_ALL_VOLUMES for all volumes) */
+size_t count = 0;
+tsdbc_lossy_rule_list(c, 0, NULL, 0, &amp;count);
+tsdb_lossy_rule *rules = count ? malloc(count * sizeof *rules) : NULL;
+if (rules) {
+    size_t got = count;
+    tsdbc_lossy_rule_list(c, 0, rules, count, &amp;got);
+    free(rules);
+}
+
+/* Drop the rule so future series no longer match it */
+tsdbc_lossy_rule_drop(c, 0, rule_id);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/site-examples.md#Rule-based lossy defaults">// Rust (intellistream-tsdb-client): automatically apply ±0.05 to future sensors/temp/* series
+// (pass LOSSY_RULE_ALL_VOLUMES for every volume; pass LOSSY_RULE_EXISTING to include existing series)
+let sel = LossySelector::Prefix("sensors/temp/".into());
+let cfg = LossyConfig::bound(0.05);
+let rule_id = client.lossy_rule_add(0, &amp;sel, &amp;cfg, 0)?;
+
+// List active rules (or LOSSY_RULE_ALL_VOLUMES for all volumes) and drop by id
+let rules = client.lossy_rule_list(0)?;
+for r in &amp;rules {
+    println!("rule {} vol={} {:?} {:?}", r.id, r.volume, r.selector, r.config);
+}
+client.lossy_rule_drop(0, rule_id)?;</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/site-examples.md#Rule-based lossy defaults"># Python (intellistream-tsdb-client): automatically apply ±0.05 to future sensors/temp/* series
+# (omit volume= to target all volumes; pass existing=True to update existing matching series too)
+from tsdb_client import LossyConfig
+
+rule_id = client.lossy_rule_add("prefix:sensors/temp/", LossyConfig.bound(0.05), volume=0)
+
+# List active rules and drop a rule by id
+for rule in client.lossy_rule_list(volume=0):
+    print(rule.id, rule.volume, rule.selector, rule.config.mode, rule.existing)
+client.lossy_rule_drop(rule_id, volume=0)</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/site-examples.md#Rule-based lossy defaults">// Java (tsdb-client): automatically apply ±0.05 to future sensors/temp/* series on volume 0
+// (pass LossyRule.ALL_VOLUMES for every volume; pass LossyRule.FLAG_EXISTING to include existing series)
+long ruleId = client.lossyRuleAdd(
+        0, LossyRule.SEL_PREFIX, "sensors/temp/", LossyConfig.bound(0.05), 0);
+
+// List active rules and drop a rule by id
+for (LossyRule r : client.lossyRuleList(0)) {
+    System.out.printf("rule %d vol=%d %s existing=%s%n",
+            r.id(), r.volume(), r.selector(), r.existing());
+}
+client.lossyRuleDrop(0, ruleId);</code></pre></div>
+</div>
+
+<h3 id="requantize">Shrinking old data offline (<code>requantize</code>)</h3>
+<p>Already have months of lossless data on disk that you want to shrink? Stop <code>tsdbd</code> and run
+<code>tsdb DIR requantize</code> (or call <code>tsdb_requantize()</code> from C). It works strictly offline under an
+exclusive writer lock and leaves lossless series (<code>none</code>) completely untouched unless you explicitly pass
+<code>--spec</code>.</p>
+<ul>
+<li><strong>Always run <code>--dry-run</code> first:</strong> it previews how many bytes you will save per series and
+checks the safety guard — if a step or bound is larger than <strong>10% of the series' observed value range</strong>,
+<code>requantize</code> refuses to run across all volumes before changing anything unless you add
+<code>--force</code>.</li>
+<li><strong>Crash-safe and never double-rounds:</strong> each part is rewritten through atomic manifest publish and
+<code>fsync</code>, so a power cut leaves either the old exact part or the new requantized part whole. Already-lossy
+rows are never rounded a second time (a conflicting <code>--spec</code> is refused even with <code>--force</code>).
+Settled <code>.ec</code> parts are skipped cleanly. Reopen live read-only followers after an offline run.</li>
+</ul>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/site-examples.md#Offline requantization"># Stop tsdbd first — requantize runs offline with an exclusive writer lock.
+# 1. Always preview first with --dry-run (checks bytes saved and the &gt;10% range safety guard)
+tsdb /data/sensors requantize --all --dry-run
+
+# 2. Shrink all float series that already have an active lossy setting (lossless series are untouched)
+tsdb /data/sensors requantize --all
+
+# Or shrink one specific series using an explicit setting (add --force to override the &gt;10% guard)
+tsdb /data/sensors requantize pump1.temp --spec bound:0.05 --dry-run
+tsdb /data/sensors requantize pump1.temp --spec bound:0.05</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/site-examples.md#Offline requantization">/* C (embedded libtsdb): stop tsdbd first, then preview with TSDB_REQUANT_DRY_RUN */
+tsdb_requant_stats st = {0};
+int rc = tsdb_requantize("/data/sensors", NULL, NULL,
+                         TSDB_REQUANT_ALL | TSDB_REQUANT_DRY_RUN, NULL, NULL, &amp;st);
+if (rc == 0) {
+    printf("would rewrite %" PRIu64 " series (%" PRIu64 " -&gt; %" PRIu64 " bytes)\n",
+           st.series_rewritten, st.bytes_before, st.bytes_after);
+}
+
+/* Apply offline using each series' active lossy setting (lossless series stay untouched) */
+rc = tsdb_requantize("/data/sensors", NULL, NULL, TSDB_REQUANT_ALL, NULL, NULL, &amp;st);</code></pre></div>
+</div>
+
 <h2 id="papers">The papers</h2>
 <ul>
 <li><strong>ALP.</strong> Azim Afroozeh, Leonardo X. Kuffó and Peter Boncz,

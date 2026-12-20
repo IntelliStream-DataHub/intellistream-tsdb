@@ -32,7 +32,7 @@ fn structs_match_the_c_header() {
         tsdb_twa_opts { method, max_gap_ms, order, limit, no_stats }
         tsdb_twa_bucket { start, twa, area, covered_ms, count }
         tsdb_query_stats { elapsed_s, rows, rows_decoded, rows_from_stats, memtable_rows, bytes, bytes_read, parts,
-            granules, granules_from_stats, result_rows }
+            granules, granules_from_stats, result_rows, max_abs_error, max_rel_error, lossy_flags, lossy_pad_ }
         tsdb_stats { parts, partitions, rows, bytes, merges, merged_rows, passthrough_granules, memtable_rows,
             broken_parts, follow_errors }
         tsdb_part_info { name, partition, min_ts, max_ts, rows, bytes, granules, level, created_s, written_s, cls,
@@ -54,11 +54,13 @@ fn structs_match_the_c_header() {
         tsdb_hot { id, estimate, error }
         tsdb_latest_stats { table, searched, floor_reads, fills_stored, fills_refused, unknown, table_bytes, capped,
             enabled }
+        tsdb_lossy { mode, exp, band, from_ts }
     };
     rust.push(("tsdb_type", "sizeof", size_of::<tsdb_type>()));
     rust.push(("tsdb_order", "sizeof", size_of::<tsdb_order>()));
     rust.push(("tsdb_unit", "sizeof", size_of::<tsdb_unit>()));
     rust.push(("tsdb_twa_method", "sizeof", size_of::<tsdb_twa_method>()));
+    rust.push(("tsdb_lossy_mode", "sizeof", size_of::<tsdb_lossy_mode>()));
     let c = unsafe {
         let mut n = 0;
         let p = layout::tsdb_sys_layout(&mut n);

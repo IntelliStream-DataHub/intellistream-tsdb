@@ -65,14 +65,14 @@ step|tsan-test-net|-|ulimit -n 65536; make tsan TEST_TARGET=test-net TEST_GROUPS
 step|jepsen-selftest|-|make jepsen-selftest
 step|jepsen-run-uring|-|make jepsen-run IO=uring JEPSEN_SECONDS=120 JEPSEN_SEEDS='1 2 3' JEPSEN_TIER_SEEDS='11 12' JEPSEN_OUTAGE_SEEDS='21 22 23 24 25 26'
 step|jepsen-run-epoll|-|make jepsen-run IO=epoll JEPSEN_SECONDS=120 JEPSEN_SEEDS='1 2 3' JEPSEN_TIER_SEEDS='11 12' JEPSEN_OUTAGE_SEEDS='21 22 23 24 25 26'
-step|mutants-1|-|rc=0; for t in  adopt-mutants chunkpeer-mutants diskfill-mutants heal-mutants pace-mutants redund-mutants return-mutants settle-policy-mutants tierscrub-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
-step|mutants-2|-|rc=0; for t in  arena-mutants chunkscrub-mutants disk-mutants lease-mutants placeclass-mutants reencode-mutants rewind-mutants sfill-mutants tiers-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
-step|mutants-3|-|rc=0; for t in  auth-mutants clock-mutants diskout-mutants lmove-mutants place-mutants repair-mutants rset-mutants sim-place-class-mutants transfer-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
-step|mutants-4|-|rc=0; for t in  backup-mutants cluster-mutants disks-mutants margin-mutants place-plan-mutants repld-mutants salvage-backup-mutants sim-repl-mutants unsettle-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
-step|mutants-5|-|rc=0; for t in  balance-mutants copy-mutants ecgc-mutants meta-mutants pout-mutants report-mutants salvage-mutants stagepool-mutants upgrade-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
-step|mutants-6|-|rc=0; for t in  bkcut-mutants cvolfs-mutants ecunsettle-mutants move-mutants prepare-mutants restoreec-mutants scrub-mutants statever-mutants upgrade-window-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
-step|mutants-7|-|rc=0; for t in  bkexport-mutants degsettle-mutants fwd-mutants netimp-mutants progress-mutants restore-mutants se-fleet-mutants tierctl-mutants whole-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
-step|mutants-8|-|rc=0; for t in  bkstore-mutants diskfault-mutants hb-mutants ops-mutants reconcile-mutants retain-mutants settings-mutants tiersalv-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-1|-|rc=0; for t in  adopt-mutants chunkpeer-mutants diskfill-mutants heal-mutants ops-mutants quant-mutants restore-mutants se-fleet-mutants tierctl-mutants whole-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-2|-|rc=0; for t in  arena-mutants chunkscrub-mutants disk-mutants lease-mutants pace-mutants reconcile-mutants retain-mutants settings-mutants tiersalv-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-3|-|rc=0; for t in  auth-mutants clock-mutants diskout-mutants lmove-mutants placeclass-mutants redund-mutants return-mutants settle-policy-mutants tierscrub-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-4|-|rc=0; for t in  backup-mutants cluster-mutants disks-mutants lossy-mutants place-mutants reencode-mutants rewind-mutants sfill-mutants tiers-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-5|-|rc=0; for t in  balance-mutants copy-mutants ecgc-mutants margin-mutants place-plan-mutants repair-mutants rset-mutants sim-place-class-mutants transfer-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-6|-|rc=0; for t in  bkcut-mutants cvolfs-mutants ecunsettle-mutants meta-mutants pout-mutants repld-mutants salvage-backup-mutants sim-repl-mutants unsettle-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-7|-|rc=0; for t in  bkexport-mutants degsettle-mutants fwd-mutants move-mutants prepare-mutants report-mutants salvage-mutants stagepool-mutants upgrade-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-8|-|rc=0; for t in  bkstore-mutants diskfault-mutants hb-mutants netimp-mutants progress-mutants restoreec-mutants scrub-mutants statever-mutants upgrade-window-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
 step|selftests-harness|-|make soak-selftest soakops-selftest alert-selftest runbook-selftest oracle-soak jepsen-release-set-selftest jepsen-clockjump-selftest test-seeds-selftest
 step|selftests-upgrade|-|make upgrade-window-selftest upgrade-roll-selftest
 step|selftests-integration|-|make integration-selftest
@@ -146,6 +146,14 @@ jepsen-run|for seed in $(JEPSEN_SEEDS); do
 jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --feed --nemesis power
 jepsen-run|--seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done &&
 jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --feed --nemesis eio
+jepsen-run|--seconds $(call jsec,20) --crashfs $(B)/libcrashfs.so &&
+jepsen-run|echo "== tsdbd --io $$io, workload lossy" &&
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload lossy --nemesis kill
+jepsen-run|--seconds $(call jsec,20) &&
+jepsen-run|for seed in $(JEPSEN_SEEDS); do
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload lossy --nemesis power
+jepsen-run|--seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done &&
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload lossy --nemesis eio
 jepsen-run|--seconds $(call jsec,20) --crashfs $(B)/libcrashfs.so || exit 1; done
 cell|uring/base/meta,kv-local/kill|uring|5|30|-|--nemesis kill --workload meta,kv-local @CRASHFS@
 cell|uring/base/meta,kv-local/partition|uring|5|30|-|--nemesis partition --workload meta,kv-local @CRASHFS@
@@ -189,6 +197,8 @@ cell|uring/r4/meta,classes/longdown|uring|5|30|-|--nemesis longdown --workload m
 cell|uring/r4/meta,classes/rebuild|uring|5|30|-|--nemesis rebuild --workload meta,classes @CRASHFS@ @OUTAGEFS@
 cell|uring/r4/meta,classes/churn|uring|5|30|-|--nemesis churn --workload meta,classes @CRASHFS@ @OUTAGEFS@
 cell|uring/r12/meta,kv/rotyoung|uring|5|30|-|--nemesis rotyoung --workload meta,kv @CRASHFS@
+cell|uring/lossy/meta,lossy/kill|uring|5|30|-|--nemesis kill --workload meta,lossy @CRASHFS@
+cell|uring/lossy/meta,lossy/partition|uring|5|30|-|--nemesis partition --workload meta,lossy @CRASHFS@
 cell|uring/ec/meta,kv/kill|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis kill --workload meta,kv @CRASHFS@
 cell|uring/ec/meta,kv/partition|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis partition --workload meta,kv @CRASHFS@
 cell|uring/ec/meta,kv/partial|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis partial --workload meta,kv @CRASHFS@
@@ -274,6 +284,8 @@ cell|epoll/r4/meta,classes/longdown|epoll|5|30|-|--nemesis longdown --workload m
 cell|epoll/r4/meta,classes/rebuild|epoll|5|30|-|--nemesis rebuild --workload meta,classes @CRASHFS@ @OUTAGEFS@
 cell|epoll/r4/meta,classes/churn|epoll|5|30|-|--nemesis churn --workload meta,classes @CRASHFS@ @OUTAGEFS@
 cell|epoll/r12/meta,kv/rotyoung|epoll|5|30|-|--nemesis rotyoung --workload meta,kv @CRASHFS@
+cell|epoll/lossy/meta,lossy/kill|epoll|5|30|-|--nemesis kill --workload meta,lossy @CRASHFS@
+cell|epoll/lossy/meta,lossy/partition|epoll|5|30|-|--nemesis partition --workload meta,lossy @CRASHFS@
 cell|epoll/ec/meta,kv/kill|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis kill --workload meta,kv @CRASHFS@
 cell|epoll/ec/meta,kv/partition|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis partition --workload meta,kv @CRASHFS@
 cell|epoll/ec/meta,kv/partial|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis partial --workload meta,kv @CRASHFS@

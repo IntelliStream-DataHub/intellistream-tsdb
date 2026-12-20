@@ -1,0 +1,211 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+# Opt-in Error-Bounded Lossy Compression
+
+tsdb is **100% lossless by default**. Every series created through standard APIs, clients, or `tsdb create` stores
+exact bit-for-bit IEEE-754 values (`TSDB_LOSSY_NONE`) and creates no lossy metadata.
+
+For `float32` and `float64` sensor or telemetry series where exact least-significant noise bits are not meaningful,
+you can opt in per series to error-bounded lossy compression with a strict, documented worst-case error guarantee on
+every stored value.
+
+## Modes and Error Guarantees
+
+Values are quantized or smoothed **once on write** (before the WAL). Flushes, merges, snapshots, replication, and
+queries operate on the stored values and never re-round them. Special values (`NaN`, `±Inf`, `NULL`) are
+preserved unchanged; `-0.0` is normalized to `+0.0`.
+
+| CLI spec | Mode | Worst-case error per value | Valid range | Best for |
+|---|---|---|---|---|
+| `none` | `TSDB_LOSSY_NONE` | `0` (exact lossless) | Default | Counters, exact measurements, financial/audit data |
+| `step10:d` | `TSDB_LOSSY_STEP10` | `±0.5 × 10^-d` (absolute) | `f32: -6..10`, `f64: -6..15` | Fixed decimal precision (e.g. `step10:2` = `0.01` step, `±0.005`) |
+| `step2:d` | `TSDB_LOSSY_STEP2` | `±0.5 × 2^-d` (absolute) | `f32: -10..24`, `f64: -10..30` | Binary fixed-point steps (exact IEEE-754 powers of two) |
+| `mantissa:m` | `TSDB_LOSSY_MANTISSA` | `±2^-(m+1) × max(\|v\|, min_normal)` (relative) | `f32: 1..22`, `f64: 1..51` | Signals spanning many orders of magnitude |
+| `bound:e` | `TSDB_LOSSY_BOUND` | `±e` (absolute, `e > 0`) | `f32: 1e-30..1e35`, `f64: 1e-290..1e300` | **Highest compression** on smooth/noisy sensors (adaptive `arb-q` + integer-slope PLA, encoded via `BLK_QUANT_STEP`) |
+
+> **Sign convention for `step10` and `step2`**: positive `d` means finer fractional steps (`step10:1` -> step `0.1`,
+> `±0.05`; `step10:2` -> step `0.01`, `±0.005`); `d = 0` means integer rounding (`step = 1.0`, `±0.5`); negative `d`
+> means coarser multiples (`step10:-1` -> step `10.0`, `±5.0`).
+
+### Why `bound:e` Compresses Much Better Than Grid Rounding
+
+Grid rounding (`step10` / `step2`) rounds each sample independently to the nearest grid line, so a noisy signal hovering
+near a midpoint still oscillates between two grid levels. `bound:e` guarantees the same strict per-sample error bound
+`|stored - raw| <= e` while fitting piecewise constant/linear segments within the `±e` corridor (and storing step
+indices losslessly in `BLK_QUANT_STEP`). In measurements (`docs/design-lossy.md`), `bound:e` compresses smooth signals
+to roughly `0.04–1.0` bits/value (versus `1.5–5.6` bits/value on noisy chunks) while staying strictly inside `±e`.
+
+## Aggregation Caveats (`±e`)
+
+Every query returns conservative error bounds in `tsdb_query_stats` (`max_abs_error`, `max_rel_error`, `lossy_flags`)
+and the CLI prints a notice whenever any lossy range was read (e.g. `values within ±0.05 (lossy)`).
+
+Keep these statistical properties in mind:
+
+- **Individual values, `min`, `max`, percentiles**: each stays within the per-value bound `±e` (absolute modes) or
+  `±2^-(m+1) × max(|v|, min_normal)` (`mantissa:m`).
+- **`mean`, `twa`**: within `±e` for absolute modes (`step10`, `step2`, `bound`). For `mantissa:m`, per-sample error is
+  `e_i = 2^-(m+1) × max(|v_i|, min_normal)`, so the error in `mean`/`twa` is bounded by the (time-weighted) mean of `e_i`
+  — which can be much larger than `2^-(m+1) × |mean|` when large positive and negative values cancel out.
+- **`sum` over `N` samples**: worst-case error scales linearly as **`±N × e`** for absolute modes (or `sum(e_i)` for
+  `mantissa:m`). For example, summing 100,000 samples
+  of a steady `20.04` signal rounded to `step10:1` (`20.0`, bias `-0.04` per sample) produces a cumulative error of
+  `-4,000`. Do **not** enable lossy compression on series whose values are integrated by `sum` unless `N × e` is
+  acceptable — or use a `counter` / exact `float64` series for cumulative totals.
+- **`count`**: unaffected (tsdb's phase-Q lossy modes keep every timestamp and never drop rows).
+
+## CLI Usage
+
+Works both locally (`tsdb <dir> ...`) and against a running server (`tsdb ... --server HOST:PORT`):
+
+```sh
+# Create a lossless series (default — no --lossy flag)
+tsdb /var/lib/tsdb create sensor.raw --type float64
+
+# Create an opt-in lossy series with ±0.05 bound (Option B)
+tsdb /var/lib/tsdb create sensor.temp --type float32 --lossy bound:0.05
+
+# Create over --server (Protocol 17)
+tsdb create sensor.pressure --type float64 --lossy step10:2 --server 127.0.0.1:4242
+
+# Inspect current lossy setting and full history
+tsdb /var/lib/tsdb lossy sensor.temp
+
+# Change setting coarser (immediate, effective from timestamp or now)
+tsdb /var/lib/tsdb lossy sensor.temp step10:0 --from 1700000000000
+
+# Change setting finer or back to exact lossless (automatically placed past newest row and now)
+tsdb /var/lib/tsdb lossy sensor.temp none
+
+# Queries automatically print approximate-answer bounds on stderr
+tsdb /var/lib/tsdb query sensor.temp now-1h now raw
+# ... values within ±0.05 (lossy)
+```
+
+## Client APIs
+
+All four language bindings expose opt-in lossy creation, setting changes, history/bound inspection, exact-write flags
+(`TSDB_WRITE_EXACT`), and query error bounds on `QueryStats`:
+
+- **C (`include/tsdb.h`, `client/tsdb_client.h`)**: `tsdb_series_create_lossy`, `tsdb_series_create_lossy_history`,
+  `tsdb_series_set_lossy`, `tsdb_series_set_lossy_multi`, `tsdb_series_lossy`, `tsdb_series_lossy_history`,
+  `tsdb_series_lossy_bound`, `tsdb_lossy_rule_add`, `tsdb_lossy_rule_drop`, `tsdb_lossy_rule_list`,
+  `tsdb_requantize` (offline embedded library), `tsdb_insert_values_ex(..., TSDB_WRITE_EXACT)`,
+  `tsdb_replace_range_ex(..., TSDB_WRITE_EXACT)` (and `tsdbc_*` equivalents over Protocol 17, except `tsdb_requantize`).
+- **Rust (`tsdb_client`, `tsdb-embedded`)**: `LossyMode`, `LossyConfig`, `LossyBound`, `LossySelector`, `LossyRule`,
+  `LOSSY_RULE_EXISTING`, `LOSSY_RULE_ALL_VOLUMES`, `WRITE_EXACT`, `create_lossy_series`,
+  `create_lossy_series_history`, `set_lossy`, `set_lossy_multi`, `series_lossy`, `series_lossy_history`,
+  `series_lossy_bound`, `lossy_rule_add`, `lossy_rule_drop`, `lossy_rule_list`,
+  `insert_series_values_ex(..., WRITE_EXACT)`, `insert_values_ex(..., WRITE_EXACT)`,
+  `replace_range_ex(..., WRITE_EXACT)`.
+- **Python (`tsdb_client`, `tsdb_embedded`)**: `LossyMode`, `LossyConfig`, `LossyBound`, `LossyRule`,
+  `LOSSY_RULE_EXISTING`, `LOSSY_RULE_ALL_VOLUMES`, `create_lossy_series`, `create_lossy_series_history`, `set_lossy`,
+  `set_lossy_multi`, `series_lossy`, `series_lossy_history`, `series_lossy_bound`, `lossy_rule_add`,
+  `lossy_rule_drop`, `lossy_rule_list`, `insert_series_exact`, `replace_range_exact`.
+- **Java (`ai.intellistream.tsdb`)**: `LossyMode`, `LossyConfig`, `LossyBound`, `LossyRule`
+  (`SEL_ALL`, `SEL_PREFIX`, `SEL_NAME`, `SEL_GLOB`, `FLAG_EXISTING`, `ALL_VOLUMES`), `LossyConfig.WRITE_EXACT`,
+  `createLossySeries`, `createLossySeriesHistory`, `setLossy`, `setLossyMulti`, `seriesLossy`,
+  `seriesLossyHistory`, `seriesLossyBound`, `lossyRuleAdd`, `lossyRuleDrop`, `lossyRuleList`,
+  `insertSeriesValuesExact` / `insertSeriesValuesEx(..., LossyConfig.WRITE_EXACT)`,
+  `replaceRangeExact` / `replaceRangeEx(..., LossyConfig.WRITE_EXACT)`.
+
+## Rule-Based Lossy Defaults
+
+When you have many sensors under a common naming pattern (for example, `sensors/temp/*`), you can add a durable
+**lossy rule** instead of passing `--lossy` on every create call. **When no rule matches, plain series creation
+remains 100% lossless (`TSDB_LOSSY_NONE`).**
+
+- **Selectors** reuse tsdb's standard matching syntax: `all`, `prefix:sensors/temp/`, `name:exact.series`, and
+  `glob:sensors/*/temp`. The **newest matching active rule** wins.
+- **Explicit settings always win**: calling `create_lossy` or `create_lossy_history` (including explicitly passing
+  `none` / `TSDB_LOSSY_NONE`) overrides any matching rule.
+- **Future-only vs existing + future**: by default, a rule applies only to series created after it. Pass
+  `--existing` (or `TSDB_LOSSY_RULE_EXISTING` / `existing=True` / `LossyRule.FLAG_EXISTING`) to also append a new
+  lossy entry to existing matching float series (incompatible series types are skipped, and the finer-change guard
+  still applies so past rounded data is never under-reported).
+- **Volumes**: `rule add` and `rule list` default to `--volume all` (`TSDB_LOSSY_RULE_ALL_VOLUMES`); `rule drop`
+  targets a single volume (`--volume 0` by default) using the rule id assigned on that volume.
+- **Reserved word**: `rule` is a reserved subcommand under `tsdb lossy` (`tsdb lossy rule add|list|drop`).
+- **Permissions and durability**: adding, dropping, or listing rules over Protocol 17 (ops 61–63:
+  `LOSSY_RULE_ADD`, `LOSSY_RULE_DROP`, `LOSSY_RULE_LIST`) requires `TSDB_RIGHT_RETENTION` on the matching selector
+  (`all` for `all` rules). Local `tsdb DIR lossy rule list` opens read-only. Rules are stored durably in `LOSSY`
+  (`LOSSY_REC_RULE` / `LOSSY_REC_RULE_DROP`, guarded by `requires=lossy`) and replicated via `MK_LOSSY`
+  (`MK_LOSSY_RULE` / `MK_LOSSY_RULE_DROP`). Dropping a rule stops it from matching future series while preserving the
+  documented history of series that already received it.
+
+```sh
+# Apply ±0.05 to all future sensors/temp/* series (other series stay 100% lossless)
+tsdb /var/lib/tsdb lossy rule add prefix:sensors/temp/ bound:0.05
+
+# Apply to existing and future matching series on volume 0 (default --from is "now" with --existing)
+tsdb /var/lib/tsdb lossy rule add 'glob:sensors/*/raw_temp' bound:0.05 --volume 0 --existing
+
+# List active rules (read-only locally) and drop rule 1 on volume 0
+tsdb /var/lib/tsdb lossy rule list
+tsdb /var/lib/tsdb lossy rule drop 1 --volume 0
+
+# Against a running server (Protocol 17)
+tsdb lossy rule add prefix:sensors/temp/ bound:0.05 --server 127.0.0.1:7070 --login admin
+tsdb lossy rule list --server 127.0.0.1:7070 --login admin
+```
+
+## Offline Historical Requantization
+
+Existing on-disk data written losslessly can be shrunk later with the offline, crash-safe `tsdb requantize` tool
+(embedded C API: `tsdb_requantize` in `include/tsdb.h`).
+
+```sh
+# Stop tsdbd first — requantize acquires the exclusive writer lock.
+# 1. Preview savings and check the D19 >10% safety guard first
+tsdb /var/lib/tsdb requantize --all --dry-run
+
+# 2. Requantize all float series that already have an active lossy setting
+tsdb /var/lib/tsdb requantize --all
+
+# Or target a single series with an explicit setting (use --force to override the >10% guard)
+tsdb /var/lib/tsdb requantize sensor.temp --spec bound:0.05 --dry-run
+tsdb /var/lib/tsdb requantize sensor.temp --spec bound:0.05
+```
+
+Important safety guarantees:
+
+- **Offline only**: refuses to run while a live writer holds `LOCK` (`TSDB_ERR_LOCKED`), checks that `META` exists,
+  replays any pending WAL segments into parts first, and quiesces tier settle workers.
+- **Lossless series untouched by default**: series with `TSDB_LOSSY_NONE` (or switched back to `none`) are skipped
+  unless you explicitly pass `--spec SPEC`.
+- **Never double-rounds**: already-lossy rows are never re-quantized. Passing a `--spec` that conflicts with a
+  series' existing lossy history is refused even with `--force`.
+- **D19 >10% range guard**: if the requested step or bound exceeds 10% of a series' observed value range (including
+  constant series whose value would change), `--dry-run` reports it and real runs refuse across all volumes before
+  modifying anything unless `--force` is passed.
+- **Crash-safe atomic swap**: writes replacement parts using the standard part writer, publishes atomically through
+  `manifest_publish` + `fsync`, and updates `LOSSY` via atomic `LOSSY.tmp` rename (preserving lossy rules in causal
+  order). A power cut at any point leaves either the old exact part or the new requantized part whole.
+- **EC and followers**: settled `.ec`, settling, and damaged partitions are skipped cleanly with a reported count.
+  Reopen any live read-only followers after an offline `requantize` (atomic `LOSSY` replacement may keep the same
+  file size).
+
+## Changing Settings and Repairing Past Ranges
+
+- **Making a series coarser** (e.g. `none` → `step10:1` → `step10:0`): takes effect immediately from the requested
+  timestamp (`--from TS` or `now`) without blocking writes.
+- **Making a series finer** (e.g. `step10:0` → `step10:2` or `none`): the engine automatically moves the effective
+  timestamp `from_ts` past both the newest stored timestamp of the series and current time so no previously rounded
+  row is ever under-reported as more accurate than it is.
+- **Repairing a past range**: to replace previously rounded rows with raw source data, first set the series to `none`
+  (or a finer bound) from now, then rewrite the historical range using `TSDB_WRITE_EXACT` (or `tsdb import --exact`).
+  Over the network, `TSDB_WRITE_EXACT` requires both write permission and retention/lossy-admin permission
+  (`TSDB_RIGHT_RETENTION`).
+
+## Export and Import
+
+`tsdb export` (and `tsdb cluster backup export`) emits an optional `LOSSY` record (record kind 6, stream version 1)
+immediately after each lossy series' `SERIES` record carrying its full timestamp-ordered history:
+
+- **New series**: `tsdb import` creates the series atomically with its full history and writes rows with
+  `TSDB_WRITE_EXACT` for a byte-faithful round-trip.
+- **Existing series (`--merge` / `--replace`)**: accepted only when the target series' lossy history documents a bound
+  at least as large as the stream's for every imported timestamp (checked before any row is written or deleted).
+- **Repair import (`--exact`)**: imports a stream without a `LOSSY` record using `TSDB_WRITE_EXACT` so raw source rows
+  are not re-rounded by a lossy target series.
+- **Backward compatibility**: because `LOSSY` is an optional record in stream version 1, older `tsdb` binaries skip it
+  cleanly and import the rounded values into an unmarked series.

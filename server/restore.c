@@ -1124,7 +1124,10 @@ static int rewrite_staged_meta(int dfd, uint32_t volume, const struct snap_ident
         return TSDB_ERR_INVALID;
     }
     o += (size_t)w;
-    if (keep_feed || want_ec || want_tier) {
+    unsigned in_feats = 0;
+    meta_requires_parse(in, &in_feats, NULL, 0);
+    bool keep_lossy = (in_feats & META_REQ_LOSSY) != 0 || faccessat(dfd, "LOSSY", F_OK, 0) == 0;
+    if (keep_feed || want_ec || want_tier || keep_lossy) {
         char req[128] = "";
         if (keep_feed)
             strcat(req, "feed");
@@ -1137,6 +1140,11 @@ static int rewrite_staged_meta(int dfd, uint32_t volume, const struct snap_ident
             if (req[0])
                 strcat(req, ",");
             strcat(req, "ec");
+        }
+        if (keep_lossy) {
+            if (req[0])
+                strcat(req, ",");
+            strcat(req, "lossy");
         }
         w = snprintf(out + o, sizeof out - o, "requires=%s\n", req);
         if (w < 0 || (size_t)w >= sizeof out - o)
@@ -1207,7 +1215,7 @@ static int write_restored_snapman(int dfd, uint32_t volume, const uint8_t vuuid[
         else if (!strcmp(nm, "RSTATE"))
             kind = SNAP_RSTATE;
         else if (!strcmp(nm, "SERIES") || !strcmp(nm, "STATES") || !strcmp(nm, "RETENTION") ||
-                 !strcmp(nm, "CLASSES") || !strcmp(nm, "FEED") || !strcmp(nm, "FEEDSLOTS"))
+                 !strcmp(nm, "CLASSES") || !strcmp(nm, "LOSSY") || !strcmp(nm, "FEED") || !strcmp(nm, "FEEDSLOTS"))
             kind = SNAP_DICT;
         else
             continue;
@@ -1672,8 +1680,8 @@ int restore_install_vol(const char *root, uint32_t volume, const char *backup_di
                     continue;
                 }
                 if (!strcmp(nm, "META") || !strcmp(nm, "SERIES") || !strcmp(nm, "STATES") ||
-                    !strcmp(nm, "RETENTION") || !strcmp(nm, "CLASSES") || !strcmp(nm, "FEED") ||
-                    !strcmp(nm, "FEEDSLOTS"))
+                    !strcmp(nm, "RETENTION") || !strcmp(nm, "CLASSES") || !strcmp(nm, "LOSSY") ||
+                    !strcmp(nm, "FEED") || !strcmp(nm, "FEEDSLOTS"))
                     continue;
                 /* Remove FNO, REPL, RSTATE (rewritten below), MANIFEST, LOCK, ROOT_ID, wal_*, fwal_*, PPOS, GCMK, tmp */
                 if (!strcmp(nm, FNO_FILE)) {

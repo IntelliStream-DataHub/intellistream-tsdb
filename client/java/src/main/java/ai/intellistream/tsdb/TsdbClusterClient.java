@@ -1153,6 +1153,126 @@ public final class TsdbClusterClient implements AutoCloseable {
         return exec(() -> addrForVolume(vol), true, c -> c.retention(seriesId));
     }
 
+    /** Creates a series with opt-in error-bounded lossy compression, routed to {@code path}'s leader. */
+    public long createLossySeries(String name, ValueType type, String path, int flags, LossyConfig lossy)
+            throws TsdbException {
+        return exec(() -> addrForPath(path), false, c -> c.createLossySeries(name, type, path, flags, lossy));
+    }
+
+    /** Creates a series atomically with a full lossy history, routed to {@code path}'s leader. */
+    public long createLossySeriesHistory(String name, ValueType type, String path, int flags, List<LossyConfig> history)
+            throws TsdbException {
+        return exec(() -> addrForPath(path), false, c -> c.createLossySeriesHistory(name, type, path, flags, history));
+    }
+
+    /** Changes an existing float series' lossy setting, routed to its volume leader. */
+    public long setLossy(long seriesId, LossyConfig lossy) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), false, c -> c.setLossy(seriesId, lossy));
+    }
+
+    /** Changes the lossy setting of {@code seriesIds} across cluster volumes (W14: one frame per volume per exec). */
+    public long[] setLossyMulti(long[] seriesIds, LossyConfig lossy) throws TsdbException {
+        if (seriesIds == null || lossy == null)
+            throw new TsdbException(Status.ERR_INVALID, "invalid setLossyMulti arguments", null);
+        if (seriesIds.length == 0)
+            return new long[0];
+        if (seriesIds.length > 1) {
+            long[] sorted = java.util.Arrays.copyOf(seriesIds, seriesIds.length);
+            java.util.Arrays.sort(sorted);
+            for (int i = 1; i < sorted.length; i++) {
+                if (sorted[i] == sorted[i - 1])
+                    throw new TsdbException(Status.ERR_INVALID, "duplicate series id in setLossyMulti", null);
+            }
+        }
+        java.util.LinkedHashMap<Integer, java.util.ArrayList<Integer>> byVol = new java.util.LinkedHashMap<>();
+        for (int i = 0; i < seriesIds.length; i++)
+            byVol.computeIfAbsent(volumeOf(seriesIds[i]), k -> new java.util.ArrayList<>()).add(i);
+        long[] outEff = new long[seriesIds.length];
+        boolean anyApplied = false;
+        for (var e : byVol.entrySet()) {
+            int vol = e.getKey();
+            java.util.ArrayList<Integer> idxs = e.getValue();
+            for (int off = 0; off < idxs.size(); off += Protocol.LOSSY_MULTI_MAX) {
+                int chunk = Math.min(Protocol.LOSSY_MULTI_MAX, idxs.size() - off);
+                long[] sub = new long[chunk];
+                for (int i = 0; i < chunk; i++)
+                    sub[i] = seriesIds[idxs.get(off + i)];
+                try {
+                    long[] effs = exec(() -> addrForVolume(vol), false, c -> c.setLossyMultiFrame(sub, 0, chunk, lossy));
+                    for (int i = 0; i < chunk; i++)
+                        outEff[idxs.get(off + i)] = effs[i];
+                    anyApplied = true;
+                } catch (TsdbException ex) {
+                    if (anyApplied && ex.status() != Status.ERR_IO && ex.status() != Status.ERR_CORRUPT)
+                        throw new TsdbException(Status.ERR_PARTIAL, "setLossyMulti partially applied", ex);
+                    throw ex;
+                }
+            }
+        }
+        return outEff;
+    }
+
+    /** Reads the active lossy setting of {@code seriesId}, routed to its volume leader. */
+    public LossyConfig seriesLossy(long seriesId) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.seriesLossy(seriesId));
+    }
+
+    /** Reads the full lossy history of {@code seriesId}, routed to its volume leader. */
+    public List<LossyConfig> seriesLossyHistory(long seriesId) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.seriesLossyHistory(seriesId));
+    }
+
+    /** Reads the conservative error bound of {@code seriesId} over {@code [start, end)}, routed to its volume leader. */
+    public LossyBound seriesLossyBound(long seriesId, long start, long end) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.seriesLossyBound(seriesId, start, end));
+    }
+
+    /** Adds a rule-based lossy default on {@code volume} (or {@link LossyRule#ALL_VOLUMES}). */
+    public long lossyRuleAdd(int volume, int selKind, String pattern, LossyConfig cfg, int flags)
+            throws TsdbException {
+        if (volume != LossyRule.ALL_VOLUMES)
+            return exec(() -> addrForVolume(volume), false, c -> c.lossyRuleAdd(volume, selKind, pattern, cfg, flags));
+        return exec(this::pickAnyAddr, false, c -> c.lossyRuleAdd(volume, selKind, pattern, cfg, flags));
+    }
+
+    /** Drops an active lossy rule by id on {@code volume}. */
+    public void lossyRuleDrop(int volume, long ruleId) throws TsdbException {
+        exec(() -> addrForVolume(volume), false, c -> {
+            c.lossyRuleDrop(volume, ruleId);
+            return null;
+        });
+    }
+
+    /** Lists active lossy rules on {@code volume} (or {@link LossyRule#ALL_VOLUMES}). */
+    public List<LossyRule> lossyRuleList(int volume) throws TsdbException {
+        if (volume != LossyRule.ALL_VOLUMES)
+            return exec(() -> addrForVolume(volume), true, c -> c.lossyRuleList(volume));
+        return exec(this::pickAnyAddr, true, c -> c.lossyRuleList(volume));
+    }
+
+    /** Inserts typed values into {@code seriesId} bypassing lossy rounding ({@link LossyConfig#WRITE_EXACT}). */
+    public void insertSeriesValuesExact(long seriesId, long[] timestamps, Column values) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        exec(() -> addrForVolume(vol), false, c -> {
+            c.insertSeriesValuesExact(seriesId, timestamps, values);
+            return null;
+        });
+    }
+
+    /** Replaces {@code [start, end)} in {@code seriesId} bypassing lossy rounding ({@link LossyConfig#WRITE_EXACT}). */
+    public void replaceRangeExact(long seriesId, long start, long end, long[] timestamps, Column values)
+            throws TsdbException {
+        int vol = volumeOf(seriesId);
+        exec(() -> addrForVolume(vol), false, c -> {
+            c.replaceRangeExact(seriesId, start, end, timestamps, values);
+            return null;
+        });
+    }
+
     // ------------------------------------------------------------ Routing & pooling internals
 
     @FunctionalInterface

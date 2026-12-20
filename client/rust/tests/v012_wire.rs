@@ -110,7 +110,7 @@ fn series_create_flags_and_list_wire_format() {
     // 0: HELLO (20 bytes)
     assert_eq!(frames[0].op, 1);
     assert_eq!(frames[0].payload.len(), 20);
-    assert_eq!(&frames[0].payload[..4], &16u32.to_le_bytes());
+    assert_eq!(&frames[0].payload[..4], &tsdb_client::PROTOCOL_VERSION.to_le_bytes());
     assert_ne!(&frames[0].payload[4..20], &[0u8; 16]);
 
     // 1: SERIES_CREATE dup.metric: type=1(f64), flags=0, len=10, "dup.metric", plen=0
@@ -363,4 +363,43 @@ fn series_list_rejects_corrupt_replies() {
         drop(c);
         h.join().unwrap();
     }
+}
+
+#[test]
+fn lossy_set_multi_splits_frames_and_maps_later_failure_to_partial() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls2 = calls.clone();
+    let (addr, seen, h) = spawn_fake(move |op, payload, _n| {
+        if op == 56 {
+            let cnt = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+            let k = calls2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if k == 0 {
+                return (0, vec![0u8; cnt * 8]);
+            }
+            return (-6, Vec::new()); // TSDB_ERR_NOTFOUND on 2nd frame -> must surface Status::Partial (W14)
+        }
+        (0, Vec::new())
+    });
+    let mut c = Client::connect(&addr).unwrap();
+    let cfg = tsdb_client::LossyConfig::step10(1);
+
+    // Duplicate spanning >65536 frame boundary must be refused BEFORE sending any frame.
+    let mut dup_ids: Vec<u64> = (0..65_537u64).map(|i| (1u64 << 32) | i).collect();
+    dup_ids[65_536] = dup_ids[0];
+    assert_eq!(c.set_lossy_multi(&dup_ids, &cfg).unwrap_err().status(), Some(tsdb_client::Status::Invalid));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 65537 distinct ids: frame 1 (65536) succeeds, frame 2 (1) fails NOTFOUND -> client returns PARTIAL.
+    let ids: Vec<u64> = (0..65_537u64).map(|i| (1u64 << 32) | i).collect();
+    assert_eq!(c.set_lossy_multi(&ids, &cfg).unwrap_err().status(), Some(tsdb_client::Status::Partial));
+    drop(c);
+    h.join().unwrap();
+    let op56: Vec<usize> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| f.op == 56)
+        .map(|f| u32::from_le_bytes(f.payload[..4].try_into().unwrap()) as usize)
+        .collect();
+    assert_eq!(op56, vec![65_536, 1]);
 }

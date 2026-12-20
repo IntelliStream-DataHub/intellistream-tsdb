@@ -59,7 +59,7 @@ emu() {
     local cpu=$1 t=$2 before=$fail try
     for try in 1 2; do
         local args=()
-        case $t in test_*) args=("$(mktemp -d "$scratch/$t.XXXXXX")") ;; esac
+        case $t in test_quant) args=(--quick) ;; test_*) args=("$(mktemp -d "$scratch/$t.XXXXXX")") ;; esac
         TSDB_RS_QUICK=1 run in_time "$qemu" -cpu "$cpu" "$b/$t" "${args[@]}"
         case $rc in 124 | 137) ;; *) return ;; esac
         if [ "$try" = 1 ]; then
@@ -71,9 +71,9 @@ emu() {
     done
 }
 export TSDBD=$b/tsdbd
-for t in test_levels test_rs test_tsdb test_types codec-bench type-bench; do
+for t in test_levels test_rs test_tsdb test_types test_quant codec-bench type-bench; do
     args=()
-    case $t in test_*) args=("$scratch") ;; esac
+    case $t in test_quant) args=(--quick) ;; test_*) args=("$scratch") ;; esac
     TSDB_CPU=v2 run "$b/$t" "${args[@]}"
 done
 if [ -z "$qemu" ] || ! [ -x "$qemu" ]; then
@@ -81,7 +81,7 @@ if [ -z "$qemu" ] || ! [ -x "$qemu" ]; then
 else
     for cpu in Westmere SandyBridge; do
         $qemu -cpu help | grep -qw $cpu || { echo "sandybridge: $qemu has no $cpu model"; exit 1; }
-        for t in test_levels test_rs test_tsdb test_types codec-bench type-bench; do
+        for t in test_levels test_rs test_tsdb test_types test_quant codec-bench type-bench; do
             emu $cpu $t
         done
     done

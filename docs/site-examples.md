@@ -445,3 +445,199 @@ vm.nr_hugepages = 224
 EOF
 sudo sysctl --system
 ```
+
+## Opt-in lossy compression
+
+```sh
+# Standard series are always 100% lossless
+tsdb /data/sensors create pump1.raw --type float64
+
+# Opt in to ±0.05 error-bounded compression on a noisy float sensor
+tsdb /data/sensors create pump1.temp --type float32 --lossy bound:0.05
+
+# Inspect the setting and its history, or switch back to exact lossless from now on
+tsdb /data/sensors lossy pump1.temp
+tsdb /data/sensors lossy pump1.temp none
+
+# Queries automatically show the error bound on stderr when lossy ranges are read
+tsdb /data/sensors query pump1.temp now-1h now avg 5m
+```
+
+```c
+/* C (libtsdbclient): create a series with a ±0.05 bound (default create stays 100% lossless) */
+tsdb_lossy cfg = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+tsdb_sid temp = 0;
+tsdbc_series_create_lossy(c, "pump1.temp", TSDB_FLOAT32, NULL, 0, &cfg, &temp);
+
+/* Check the guaranteed error bound over a time range */
+double max_abs = 0, max_rel = 0;
+uint32_t flags = 0;
+tsdbc_series_lossy_bound(c, temp, t0, t1, &max_abs, &max_rel, &flags); /* max_abs <= 0.05 */
+
+/* Switch back to exact lossless for future timestamps */
+tsdb_lossy exact = {.mode = TSDB_LOSSY_NONE, .from_ts = TSDB_LOSSY_TS_NOW};
+int64_t eff_ts = 0;
+tsdbc_series_set_lossy(c, temp, &exact, &eff_ts);
+```
+
+```rust
+// Rust (intellistream-tsdb-client): opt-in ±0.05 bound (series_create stays 100% lossless)
+let cfg = LossyConfig::bound(0.05);
+let temp = client.create_lossy_series("pump1.temp", ValueType::Float32, None, 0, &cfg)?;
+
+// Inspect the guaranteed error bound for a time window
+let bound = client.series_lossy_bound(temp, t0..t1)?; // bound.max_abs_error <= 0.05
+
+// Switch back to exact lossless for future readings
+let effective_from = client.set_lossy(temp, &LossyConfig::lossless())?;
+```
+
+```python
+# Python (intellistream-tsdb-client): opt-in ±0.05 bound (series_create stays 100% lossless)
+from tsdb_client import LossyConfig
+
+temp = client.create_lossy_series("pump1.temp", "float32", LossyConfig.bound(0.05))
+
+# Inspect the guaranteed error bound for a time window
+bound = client.series_lossy_bound(temp, t0, t1)  # bound.max_abs_error <= 0.05
+
+# Switch back to exact lossless for future readings
+effective_from = client.set_lossy(temp, LossyConfig.lossless())
+```
+
+```java
+// Java (tsdb-client): opt-in ±0.05 bound (seriesCreate stays 100% lossless)
+long temp = client.createLossySeries("pump1.temp", ValueType.FLOAT32, null, 0, LossyConfig.bound(0.05));
+
+// Inspect the guaranteed error bound for a time window
+LossyBound bound = client.seriesLossyBound(temp, t0, t1); // bound.maxAbsError() <= 0.05
+
+// Switch back to exact lossless for future readings
+long effectiveFrom = client.setLossy(temp, LossyConfig.lossless());
+```
+
+## CLI lossy compression
+
+```sh
+# Local database: create with ±0.05 bound, inspect, or switch to lossless
+tsdb /data/sensors create pump1.temp --type float32 --lossy bound:0.05
+tsdb /data/sensors lossy pump1.temp
+tsdb /data/sensors lossy pump1.temp none
+
+# Against a running server (Protocol 17)
+tsdb create pump1.pressure --type float64 --lossy step10:2 --server 127.0.0.1:7070 --login admin
+tsdb lossy pump1.pressure --server 127.0.0.1:7070 --login admin
+
+# Repair a past range locally from an exact export without re-rounding it
+# (--replace deletes the exported range first and sets retention from the stream)
+tsdb /data/sensors import raw-backup.tsdbdump --replace --exact
+```
+
+## Rule-based lossy defaults
+
+```sh
+# Apply a ±0.05 bound to all future series under sensors/temp/ automatically
+# (every other series stays 100% lossless; default --volume all)
+tsdb /data/sensors lossy rule add prefix:sensors/temp/ bound:0.05
+
+# Use glob: for wildcards, name: for one series, or all; add --existing to update existing series too
+# (runs against a running server with --server HOST:PORT --login USER)
+tsdb /data/sensors lossy rule add 'glob:sensors/*/raw_temp' bound:0.05 --volume 0 --existing
+
+# List active rules (opens read-only locally) and drop a rule by id on volume 0
+tsdb /data/sensors lossy rule list
+tsdb /data/sensors lossy rule drop 1 --volume 0
+```
+
+```c
+/* C (libtsdbclient): automatically apply ±0.05 to future sensors/temp/ series on volume 0
+ * (use TSDB_LOSSY_RULE_ALL_VOLUMES to apply to every volume; add TSDB_LOSSY_RULE_EXISTING
+ * to update already-existing matching float series too). Unmatched series stay 100% lossless. */
+tsdb_lossy cfg = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+uint64_t rule_id = 0;
+tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "sensors/temp/", &cfg, 0, &rule_id);
+
+/* List active rules on volume 0 (or TSDB_LOSSY_RULE_ALL_VOLUMES for all volumes) */
+size_t count = 0;
+tsdbc_lossy_rule_list(c, 0, NULL, 0, &count);
+tsdb_lossy_rule *rules = count ? malloc(count * sizeof *rules) : NULL;
+if (rules) {
+    size_t got = count;
+    tsdbc_lossy_rule_list(c, 0, rules, count, &got);
+    free(rules);
+}
+
+/* Drop the rule so future series no longer match it */
+tsdbc_lossy_rule_drop(c, 0, rule_id);
+```
+
+```rust
+// Rust (intellistream-tsdb-client): automatically apply ±0.05 to future sensors/temp/* series
+// (pass LOSSY_RULE_ALL_VOLUMES for every volume; pass LOSSY_RULE_EXISTING to include existing series)
+let sel = LossySelector::Prefix("sensors/temp/".into());
+let cfg = LossyConfig::bound(0.05);
+let rule_id = client.lossy_rule_add(0, &sel, &cfg, 0)?;
+
+// List active rules (or LOSSY_RULE_ALL_VOLUMES for all volumes) and drop by id
+let rules = client.lossy_rule_list(0)?;
+for r in &rules {
+    println!("rule {} vol={} {:?} {:?}", r.id, r.volume, r.selector, r.config);
+}
+client.lossy_rule_drop(0, rule_id)?;
+```
+
+```python
+# Python (intellistream-tsdb-client): automatically apply ±0.05 to future sensors/temp/* series
+# (omit volume= to target all volumes; pass existing=True to update existing matching series too)
+from tsdb_client import LossyConfig
+
+rule_id = client.lossy_rule_add("prefix:sensors/temp/", LossyConfig.bound(0.05), volume=0)
+
+# List active rules and drop a rule by id
+for rule in client.lossy_rule_list(volume=0):
+    print(rule.id, rule.volume, rule.selector, rule.config.mode, rule.existing)
+client.lossy_rule_drop(rule_id, volume=0)
+```
+
+```java
+// Java (tsdb-client): automatically apply ±0.05 to future sensors/temp/* series on volume 0
+// (pass LossyRule.ALL_VOLUMES for every volume; pass LossyRule.FLAG_EXISTING to include existing series)
+long ruleId = client.lossyRuleAdd(
+        0, LossyRule.SEL_PREFIX, "sensors/temp/", LossyConfig.bound(0.05), 0);
+
+// List active rules and drop a rule by id
+for (LossyRule r : client.lossyRuleList(0)) {
+    System.out.printf("rule %d vol=%d %s existing=%s%n",
+            r.id(), r.volume(), r.selector(), r.existing());
+}
+client.lossyRuleDrop(0, ruleId);
+```
+
+## Offline requantization
+
+```sh
+# Stop tsdbd first — requantize runs offline with an exclusive writer lock.
+# 1. Always preview first with --dry-run (checks bytes saved and the >10% range safety guard)
+tsdb /data/sensors requantize --all --dry-run
+
+# 2. Shrink all float series that already have an active lossy setting (lossless series are untouched)
+tsdb /data/sensors requantize --all
+
+# Or shrink one specific series using an explicit setting (add --force to override the >10% guard)
+tsdb /data/sensors requantize pump1.temp --spec bound:0.05 --dry-run
+tsdb /data/sensors requantize pump1.temp --spec bound:0.05
+```
+
+```c
+/* C (embedded libtsdb): stop tsdbd first, then preview with TSDB_REQUANT_DRY_RUN */
+tsdb_requant_stats st = {0};
+int rc = tsdb_requantize("/data/sensors", NULL, NULL,
+                         TSDB_REQUANT_ALL | TSDB_REQUANT_DRY_RUN, NULL, NULL, &st);
+if (rc == 0) {
+    printf("would rewrite %" PRIu64 " series (%" PRIu64 " -> %" PRIu64 " bytes)\n",
+           st.series_rewritten, st.bytes_before, st.bytes_after);
+}
+
+/* Apply offline using each series' active lossy setting (lossless series stay untouched) */
+rc = tsdb_requantize("/data/sensors", NULL, NULL, TSDB_REQUANT_ALL, NULL, NULL, &st);
+```

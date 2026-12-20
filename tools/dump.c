@@ -30,6 +30,7 @@
 #include <fnmatch.h>
 #include <ftw.h>
 #include <limits.h>
+#include <math.h>
 #include <sys/stat.h>
 #ifndef TSDB_FUZZ_H
 #include <termios.h>
@@ -65,13 +66,168 @@
 #define DUMP_NAME_MAX 65536       /* bytes of a series, path or state name */
 #define DUMP_STATES_SPLIT (1u << 20) /* this exporter starts a new STATES record beyond this many bytes */
 
-enum { REC_SERIES = 1, REC_STATES = 2, REC_CHUNK = 3, REC_END = 4, REC_TRAILER = 5 };
+enum { REC_SERIES = 1, REC_STATES = 2, REC_CHUNK = 3, REC_END = 4, REC_TRAILER = 5, REC_LOSSY = 6 };
 enum { REC_F_OPTIONAL = 1 };
 enum { CHUNK_F_NULLS = 1 };
 enum { COMP_NONE = 0, COMP_ZSTD = 1 };
 
 static const char *const type_name[] = {"float32", "float64", "int64", "bool", "state", "counter"};
 static const unsigned type_width[] = {4, 8, 8, 1, 4, 8};
+
+#ifdef TSDB_TEST_HOOKS
+void (*dump_test_after_lossy_rec)(tsdb *db, tsdb_sid id);
+static bool dump_lossy_mutant(const char *name)
+{
+    const char *m = getenv("TSDB_LOSSY_MUTANT");
+    return m && strcmp(m, name) == 0;
+}
+#else
+static inline bool dump_lossy_mutant(const char *name)
+{
+    (void)name;
+    return false;
+}
+#endif
+
+static bool dump_lossy_entry_valid(tsdb_type type, const tsdb_lossy *c)
+{
+    if (!c || c->from_ts == INT64_MAX)
+        return false;
+    uint64_t bb = 0;
+    memcpy(&bb, &c->band, 8);
+    if (c->mode == TSDB_LOSSY_NONE)
+        return c->exp == 0 && bb == 0;
+    if (type != TSDB_FLOAT32 && type != TSDB_FLOAT64)
+        return false;
+    switch (c->mode) {
+    case TSDB_LOSSY_STEP10:
+        if (bb != 0)
+            return false;
+        return type == TSDB_FLOAT32 ? (c->exp >= -6 && c->exp <= 10) : (c->exp >= -6 && c->exp <= 15);
+    case TSDB_LOSSY_STEP2:
+        if (bb != 0)
+            return false;
+        return type == TSDB_FLOAT32 ? (c->exp >= -10 && c->exp <= 24) : (c->exp >= -10 && c->exp <= 30);
+    case TSDB_LOSSY_MANTISSA:
+        if (bb != 0)
+            return false;
+        return type == TSDB_FLOAT32 ? (c->exp >= 1 && c->exp <= 22) : (c->exp >= 1 && c->exp <= 51);
+    case TSDB_LOSSY_BOUND: {
+        if (c->exp != 0 || !isfinite(c->band) || !(c->band > 0.0))
+            return false;
+        double min_e = type == TSDB_FLOAT32 ? 1e-30 : 1e-290;
+        double max_e = type == TSDB_FLOAT32 ? 1e35 : 1e300;
+        return c->band >= min_e && c->band <= max_e;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool dump_lossy_equal(const tsdb_lossy *a, const tsdb_lossy *b)
+{
+    if (a->mode != b->mode || a->exp != b->exp || a->from_ts != b->from_ts)
+        return false;
+    uint64_t ba = 0, bb = 0;
+    memcpy(&ba, &a->band, 8);
+    memcpy(&bb, &b->band, 8);
+    return ba == bb;
+}
+
+static double dump_lossy_abs_err(const tsdb_lossy *c)
+{
+    if (!c)
+        return 0.0;
+    if (c->mode == TSDB_LOSSY_STEP10)
+        return 0.5 * pow(10.0, -(double)c->exp);
+    if (c->mode == TSDB_LOSSY_STEP2)
+        return 0.5 * ldexp(1.0, -c->exp);
+    if (c->mode == TSDB_LOSSY_BOUND)
+        return c->band;
+    return 0.0;
+}
+
+/* Returns true iff target entry `tc` covers stream entry `sc` (target's documented bound >= stream's error). */
+static bool dump_lossy_covers(const tsdb_lossy *sc, const tsdb_lossy *tc)
+{
+    if (!sc || sc->mode == TSDB_LOSSY_NONE)
+        return true;
+    if (!tc || tc->mode == TSDB_LOSSY_NONE)
+        return false;
+    bool s_rel = sc->mode == TSDB_LOSSY_MANTISSA;
+    bool t_rel = tc->mode == TSDB_LOSSY_MANTISSA;
+    if (s_rel != t_rel)
+        return false;
+    if (s_rel)
+        return tc->exp <= sc->exp;
+    if (sc->mode == tc->mode) {
+        if (sc->mode == TSDB_LOSSY_BOUND)
+            return tc->band >= sc->band;
+        return tc->exp <= sc->exp; /* STEP10 / STEP2: smaller exp => larger step => coarser bound */
+    }
+    return dump_lossy_abs_err(tc) >= dump_lossy_abs_err(sc);
+}
+
+static const char *dump_lossy_fmt(const tsdb_lossy *c, char *buf, size_t len)
+{
+    if (!c || c->mode == TSDB_LOSSY_NONE)
+        snprintf(buf, len, "none");
+    else if (c->mode == TSDB_LOSSY_STEP10)
+        snprintf(buf, len, "step10:%d", c->exp);
+    else if (c->mode == TSDB_LOSSY_STEP2)
+        snprintf(buf, len, "step2:%d", c->exp);
+    else if (c->mode == TSDB_LOSSY_MANTISSA)
+        snprintf(buf, len, "mantissa:%d", c->exp);
+    else if (c->mode == TSDB_LOSSY_BOUND)
+        snprintf(buf, len, "bound:%.17g", c->band);
+    else
+        snprintf(buf, len, "mode=%d", (int)c->mode);
+    return buf;
+}
+
+static tsdb_lossy dump_lossy_at(const tsdb_lossy *h, size_t n, int64_t ts)
+{
+    tsdb_lossy none = {TSDB_LOSSY_NONE, 0, 0.0, INT64_MIN};
+    size_t i = 0;
+    while (i < n && h[i].from_ts <= ts)
+        i++;
+    return i > 0 ? h[i - 1] : none;
+}
+
+/* X5: checks that `th[0..tn)` covers `sh[0..sn)` over every timestamp in `[lo, hi)`.
+ * On mismatch, fills `bad_lo`, `bad_hi`, `bad_sc`, `bad_tc` with the first uncovered sub-interval and returns false. */
+static bool dump_lossy_history_covers(const tsdb_lossy *sh, size_t sn, const tsdb_lossy *th, size_t tn, int64_t lo,
+                                      int64_t hi, int64_t *bad_lo, int64_t *bad_hi, tsdb_lossy *bad_sc,
+                                      tsdb_lossy *bad_tc)
+{
+    if (lo >= hi)
+        return true;
+    int64_t cur = lo;
+    while (cur < hi) {
+        int64_t next = hi;
+        for (size_t i = 0; i < sn; i++)
+            if (sh[i].from_ts > cur && sh[i].from_ts < next)
+                next = sh[i].from_ts;
+        for (size_t i = 0; i < tn; i++)
+            if (th[i].from_ts > cur && th[i].from_ts < next)
+                next = th[i].from_ts;
+        tsdb_lossy sc = dump_lossy_at(sh, sn, cur);
+        tsdb_lossy tc = dump_lossy_at(th, tn, cur);
+        if (!dump_lossy_covers(&sc, &tc)) {
+            if (bad_lo)
+                *bad_lo = cur;
+            if (bad_hi)
+                *bad_hi = next;
+            if (bad_sc)
+                *bad_sc = sc;
+            if (bad_tc)
+                *bad_tc = tc;
+            return false;
+        }
+        cur = next;
+    }
+    return true;
+}
 
 /* ------------------------------------------------------------------ CRC-32C (Castagnoli), as in iSCSI and ext4 */
 
@@ -333,13 +489,13 @@ static void ex_write(exporter *x, const void *p, size_t n)
     x->bytes += n;
 }
 
-static void ex_record(exporter *x, uint8_t kind, const buf *payload)
+static void ex_record_flags(exporter *x, uint8_t kind, uint8_t flags, const buf *payload)
 {
     if (payload->n > DUMP_PAYLOAD_MAX) { /* a reader refuses it: a bug here, never a stream that cannot be read */
         fprintf(stderr, "tsdb: export: record of %zu bytes exceeds the format's limit\n", payload->n);
         abort();
     }
-    uint8_t h[16] = {kind, 0, 0, 0};
+    uint8_t h[16] = {kind, flags, 0, 0};
     for (int i = 0; i < 4; i++) {
         h[4 + i] = (uint8_t)(payload->n >> (8 * i));
         h[8 + i] = (uint8_t)(x->seq >> (8 * i));
@@ -351,6 +507,8 @@ static void ex_record(exporter *x, uint8_t kind, const buf *payload)
     ex_write(x, payload->p, payload->n);
     x->seq++;
 }
+
+static void ex_record(exporter *x, uint8_t kind, const buf *payload) { ex_record_flags(x, kind, 0, payload); }
 
 static void ex_states_flush(exporter *x, uint32_t count)
 {
@@ -543,6 +701,35 @@ static int ex_series(void *ctx, tsdb_sid id)
     put_u64(p, (uint64_t)keep);
     put_u8(p, (uint8_t)sflags);
     ex_record(x, REC_SERIES, p);
+    /* Optional REC_LOSSY right after REC_SERIES (before STATES and CHUNK), stream version stays 1. */
+    tsdb_lossy hist[TSDB_LOSSY_HISTORY_MAX];
+    size_t nhist = 0;
+    if (x->type == TSDB_FLOAT32 || x->type == TSDB_FLOAT64) {
+        if ((rc = tsdb_series_lossy_history(db, id, hist, TSDB_LOSSY_HISTORY_MAX, &nhist)) != 0)
+            return x->rc = rc;
+        if (nhist > TSDB_LOSSY_HISTORY_MAX)
+            return x->rc = TSDB_ERR_CORRUPT;
+        if (nhist > 0) {
+            p->n = 0;
+            put_u16(p, (uint16_t)nhist);
+            put_u16(p, 0);
+            for (size_t i = 0; i < nhist; i++) {
+                uint64_t bb = 0;
+                memcpy(&bb, &hist[i].band, 8);
+                put_u64(p, (uint64_t)hist[i].from_ts);
+                put_u8(p, (uint8_t)hist[i].mode);
+                put_u8(p, (uint8_t)(int8_t)hist[i].exp);
+                put_u16(p, 0);
+                put_u32(p, 0);
+                put_u64(p, bb);
+            }
+            ex_record_flags(x, REC_LOSSY, REC_F_OPTIONAL, p);
+        }
+#ifdef TSDB_TEST_HOOKS
+        if (dump_test_after_lossy_rec)
+            dump_test_after_lossy_rec(db, id);
+#endif
+    }
     x->series = id;
     x->n = 0;
     x->nulls = false;
@@ -555,6 +742,22 @@ static int ex_series(void *ctx, tsdb_sid id)
         rc = ex_chunk(x);
     if (rc)
         return x->rc = rc;
+    /* Re-read lossy history after reading the series' rows: fail if it grew mid-export (mutant exporthistonce). */
+    if ((x->type == TSDB_FLOAT32 || x->type == TSDB_FLOAT64) && !dump_lossy_mutant("exporthistonce")) {
+        tsdb_lossy hist2[TSDB_LOSSY_HISTORY_MAX];
+        size_t nhist2 = 0;
+        if ((rc = tsdb_series_lossy_history(db, id, hist2, TSDB_LOSSY_HISTORY_MAX, &nhist2)) != 0)
+            return x->rc = rc;
+        bool changed = nhist2 != nhist;
+        for (size_t i = 0; !changed && i < nhist; i++)
+            changed = !dump_lossy_equal(&hist[i], &hist2[i]);
+        if (changed) {
+            char e[256];
+            fprintf(stderr, "tsdb: export: series %s: lossy history changed during export (was %zu, now %zu)\n",
+                    esc(name, e, sizeof e), nhist, nhist2);
+            return x->rc = TSDB_ERR_UNAVAILABLE;
+        }
+    }
     p->n = 0;
     put_u64(p, x->s_rows);
     put_u64(p, x->s_nulls);
@@ -875,6 +1078,10 @@ typedef struct vnote {
     size_t nseen;
 } vnote;
 
+typedef struct series_span {
+    int64_t lo, hi; /* [first_ts, last_ts + 1) when lo < hi; 0..0 when the series has no rows */
+} series_span;
+
 typedef struct importer {
     tsdb *db;
 #ifndef TSDB_FUZZ_H
@@ -897,7 +1104,7 @@ typedef struct importer {
     bool apply;  /* false: the verifying pass, which writes nothing */
     bool report; /* this pass warns about rows past retention (the first pass only) */
     int existing;
-    bool create_volumes, no_retention;
+    bool create_volumes, no_retention, exact;
     vmap *maps, *roots;
     int nmaps, nroots;
     char **vols_ok; /* target volume paths checked already */
@@ -918,6 +1125,11 @@ typedef struct importer {
     buf rec, raw;
     /* the series being read */
     bool in_series;
+    bool series_ready;   /* X3: deferred create/volume-add/retention/X5 check completed for this series */
+    bool series_exists;  /* looked up at REC_SERIES */
+    bool has_lossy;      /* REC_LOSSY seen for this series */
+    tsdb_lossy lossy[TSDB_LOSSY_HISTORY_MAX];
+    size_t lossy_n;
     char *name, *path;
     char vpath[PATH_MAX]; /* its volume in the target */
     tsdb_type type;
@@ -932,15 +1144,20 @@ typedef struct importer {
     uint32_t codes_gen;
     name_slot *names;
     size_t names_cap, names_n;
-    int64_t last_ts;
+    int64_t first_ts, last_ts;
     bool any_rows;
     int64_t min_written, max_written;
     bool written;
     uint64_t s_rows, s_nulls, s_expired;
     uint32_t s_chunks;
-    /* the batch: rows of whole series of one type, then from cur0 those of the series being read */
+    /* per-series row spans recorded during Pass 1 (verify pass) for X5 checks in Pass 2 */
+    series_span *spans;
+    size_t spans_n, spans_cap;
+    bool have_spans;
+    /* the batch: rows of whole series of one type and write mode (exact vs rounded), then from cur0 current series */
     size_t n, cur0;
     tsdb_type btype;
+    bool bexact;
     tsdb_sid *sid;
     int64_t *ts;
     uint8_t *val;
@@ -1167,7 +1384,7 @@ static bool vname_ours(const char *s, const char *prefix, const char *suffix)
 static bool vname_engine(const char *s)
 {
     static const char *const fixed[] = {"LOCK", "MANIFEST", "META", "META.tmp", "ROOT_ID", "SERIES", "STATES",
-                                        "RETENTION", "FNO", "FNO.tmp", "CLOCK", "CLOCK.tmp"};
+                                        "RETENTION", "CLASSES", "LOSSY", "FNO", "FNO.tmp", "CLOCK", "CLOCK.tmp"};
     for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++)
         if (strcmp(s, fixed[i]) == 0)
             return true;
@@ -1645,9 +1862,23 @@ static int cli_state(importer *im, tsdb_sid id, const char *name, uint32_t *code
     return CLI_RETRY(im, tsdbc_state(im->cli, id, name, code));
 }
 
-static int cli_insert_values(importer *im, const tsdb_sid *sids, const int64_t *ts, const tsdb_values *v, size_t n)
+static int cli_insert_values_ex(importer *im, const tsdb_sid *sids, const int64_t *ts, const tsdb_values *v, size_t n,
+                                uint32_t wflags)
 {
+    if (wflags)
+        return CLI_RETRY(im, tsdbc_insert_values_ex(im->cli, sids, ts, v, n, wflags));
     return CLI_RETRY(im, tsdbc_insert_values(im->cli, sids, ts, v, n));
+}
+
+static int cli_series_create_lossy_history(importer *im, const char *name, tsdb_type type, const char *path,
+                                           uint32_t flags, const tsdb_lossy *hist, size_t nhist, tsdb_sid *id)
+{
+    return CLI_RETRY(im, tsdbc_series_create_lossy_history(im->cli, name, type, path, flags, hist, nhist, id));
+}
+
+static int cli_series_lossy_history(importer *im, tsdb_sid id, tsdb_lossy *out, size_t cap, size_t *count)
+{
+    return CLI_RETRY(im, tsdbc_series_lossy_history(im->cli, id, out, cap, count));
 }
 
 static int net_probe_topology(importer *im)
@@ -1694,6 +1925,7 @@ static int im_write(importer *im, size_t n)
 {
     if (!n)
         return 0;
+    uint32_t wflags = im->bexact ? TSDB_WRITE_EXACT : 0;
 #ifndef TSDB_FUZZ_H
     if (im->server) {
 #ifdef TSDB_TEST_HOOKS
@@ -1706,7 +1938,7 @@ static int im_write(importer *im, size_t n)
         for (size_t off = 0; off < n; off += NET_BATCH_ROWS) {
             size_t m = n - off < NET_BATCH_ROWS ? n - off : NET_BATCH_ROWS;
             tsdb_values v = {im->btype, im->val + off * w, im->nulls ? im->valid + off / 8 : NULL};
-            int rc = cli_insert_values(im, im->sid + off, im->ts + off, &v, m);
+            int rc = cli_insert_values_ex(im, im->sid + off, im->ts + off, &v, m, wflags);
             if (rc) {
                 im->write_failed = true;
                 return IFAIL(im, "writing rows: %s", tsdbc_strerror(rc));
@@ -1718,7 +1950,7 @@ static int im_write(importer *im, size_t n)
     }
 #endif
     tsdb_values v = {im->btype, im->val, im->nulls ? im->valid : NULL};
-    int rc = tsdb_insert_values(im->db, im->sid, im->ts, &v, n);
+    int rc = tsdb_insert_values_ex(im->db, im->sid, im->ts, &v, n, wflags);
     if (rc) {
         im->write_failed = true;
         return IFAIL(im, "writing rows: %s", tsdb_strerror(rc));
@@ -1760,9 +1992,190 @@ static int im_insert(importer *im)
     return 0;
 }
 
+static inline bool im_has_target(const importer *im)
+{
+#ifndef TSDB_FUZZ_H
+    return im->db != NULL || im->server != NULL;
+#else
+    return im->db != NULL;
+#endif
+}
+
+/* X5: verifies that the existing target series' lossy history covers every timestamp in [lo, hi). */
+static int im_check_x5(importer *im, int64_t lo, int64_t hi, bool from_header)
+{
+    if (dump_lossy_mutant("importmergeany") || lo >= hi)
+        return 0;
+    char e[256];
+    const char *name = esc(im->name, e, sizeof e);
+    tsdb_lossy th[TSDB_LOSSY_HISTORY_MAX];
+    size_t tn = 0;
+    int rc = 0;
+#ifndef TSDB_FUZZ_H
+    if (im->server) {
+        rc = cli_series_lossy_history(im, im->id, th, TSDB_LOSSY_HISTORY_MAX, &tn);
+        if (rc)
+            return IFAIL(im, "series %s: reading target lossy history: %s", name, tsdbc_strerror(rc));
+    } else
+#endif
+    if (im->db) {
+        rc = tsdb_series_lossy_history(im->db, im->id, th, TSDB_LOSSY_HISTORY_MAX, &tn);
+        if (rc)
+            return IFAIL(im, "series %s: reading target lossy history: %s", name, tsdb_strerror(rc));
+    }
+    if (tn > TSDB_LOSSY_HISTORY_MAX)
+        return IFAIL(im, "series %s: target lossy history exceeds limit (%zu)", name, tn);
+    int64_t bad_lo = 0, bad_hi = 0;
+    tsdb_lossy bad_sc = {0}, bad_tc = {0};
+    if (!dump_lossy_history_covers(im->lossy, im->lossy_n, th, tn, lo, hi, &bad_lo, &bad_hi, &bad_sc, &bad_tc)) {
+        char sbuf[64], tbuf[64];
+        return IFAIL(im,
+                     "series %s: stream has lossy setting %s but target has %s on [%" PRId64 ", %" PRId64 ")%s",
+                     name, dump_lossy_fmt(&bad_sc, sbuf, sizeof sbuf), dump_lossy_fmt(&bad_tc, tbuf, sizeof tbuf),
+                     bad_lo, bad_hi,
+                     from_header ? "; save the stream to a file first to check only the timestamps present" : "");
+    }
+    return 0;
+}
+
+/* X2/X3/X5/X6: runs on the first known record after REC_SERIES (and optional REC_LOSSY): checks protocol version
+ * and X5 coverage, flushes any incompatible previous batch, then creates/updates the series and sets btype/bexact. */
+static int im_series_prepare(importer *im)
+{
+    if (im->series_ready)
+        return 0;
+    char e1[256], e2[256];
+    const char *name = esc(im->name, e1, sizeof e1);
+#ifndef TSDB_FUZZ_H
+    if (im->server && !im->skip && (im->has_lossy || im->exact)) {
+        uint32_t ver = im->cli ? tsdbc_server_version(im->cli) : 0;
+        if (ver > 0 && ver < 17)
+            return IFAIL(im, "series %s: server speaks protocol %u; importing %s requires protocol 17", name, ver,
+                         im->has_lossy ? "a lossy series" : "--exact");
+    }
+#endif
+    /* X5: in apply pass, check target lossy history BEFORE modifying retention, deleting, or writing any row. */
+    if (im->apply && im->has_lossy && im->series_exists && !im->skip && im_has_target(im)) {
+        int64_t lo = im->from, hi = im->to;
+        bool from_header = true;
+        if (im->have_spans && im->t_series < im->spans_n) {
+            lo = im->spans[im->t_series].lo;
+            hi = im->spans[im->t_series].hi;
+            from_header = false;
+        }
+        if (im_check_x5(im, lo, hi, from_header))
+            return -1;
+    }
+    if (im->apply && !im->skip) {
+        bool want_exact = im->has_lossy || im->exact;
+        /* X6: flush the batch of previous whole series before changing btype, bexact, or starting a --replace. */
+        bool mix_ok = dump_lossy_mutant("importbatchmix");
+        if (im->n && (im->btype != im->type || (!mix_ok && im->bexact != want_exact) || im->replacing)) {
+            if (im_insert(im))
+                return -1;
+        }
+        int rc = 0;
+#ifndef TSDB_FUZZ_H
+        if (im->server) {
+            if (!im->series_exists) {
+                const char *path = im->vpath;
+                if (im->has_lossy)
+                    rc = cli_series_create_lossy_history(im, im->name, im->type, path[0] ? path : NULL, im->sflags,
+                                                         im->lossy, im->lossy_n, &im->id);
+                else
+                    rc = cli_series_create(im, im->name, im->type, path[0] ? path : NULL, im->sflags, &im->id);
+                if (rc != 0) {
+                    tsdb_sid id;
+                    if (rc == TSDB_ERR_INVALID && cli_series_lookup(im, im->name, &id) == 0) {
+                        tsdb_type t;
+                        if (cli_series_type(im, id, &t) == 0 && t != im->type)
+                            return IFAIL(im, "series %s exists as %s; the stream has it as %s", name, type_name[t],
+                                         type_name[im->type]);
+                    }
+                    if (rc == TSDB_ERR_NOTFOUND && path[0])
+                        return IFAIL(im, "creating series %s in volume %s: %s", name, esc(path, e2, sizeof e2),
+                                     tsdbc_strerror(rc));
+                    return IFAIL(im, "creating series %s: %s", name, tsdbc_strerror(rc));
+                }
+                im->created = true;
+                im->t_created++;
+                if (im->keep && (rc = cli_set_retention(im, im->id, im->keep)) != 0)
+                    return IFAIL(im, "series %s: setting its retention: %s", name, tsdbc_strerror(rc));
+            }
+            /* a batch sent to a cluster must name only one volume (server/tsdbd.c route_ids) */
+            if (im->n && TSDB_SID_VOLUME(im->sid[0]) != TSDB_SID_VOLUME(im->id)) {
+                if (im_insert(im))
+                    return -1;
+            }
+        } else
+#endif
+        if (im->db) {
+            if (!im->series_exists) {
+                const char *path = im->vpath;
+                uint32_t vol;
+                if (path[0] && !is_volume(im->db, path) && (rc = tsdb_volume_add(im->db, path, &vol)) != 0)
+                    return IFAIL(im, "series %s: adding volume %s: %s", name, esc(path, e2, sizeof e2),
+                                 tsdb_strerror(rc));
+                if (im->has_lossy)
+                    rc = tsdb_series_create_lossy_history(im->db, im->name, im->type, path[0] ? path : NULL, im->sflags,
+                                                          im->lossy, im->lossy_n, &im->id);
+                else
+                    rc = tsdb_series_create_ex(im->db, im->name, im->type, path[0] ? path : NULL, im->sflags, &im->id);
+                if (rc != 0)
+                    return IFAIL(im, "creating series %s: %s", name, tsdb_strerror(rc));
+                im->created = true;
+                im->t_created++;
+                if (im->keep && (rc = tsdb_set_retention(im->db, im->id, im->keep)) != 0)
+                    return IFAIL(im, "series %s: setting its retention: %s", name, tsdb_strerror(rc));
+            } else if (im->replacing) {
+                if (!im->no_retention && (rc = tsdb_set_retention(im->db, im->id, im->retention)) != 0)
+                    return IFAIL(im, "series %s: setting its retention: %s", name, tsdb_strerror(rc));
+            }
+        }
+        im->btype = im->type;
+        im->bexact = want_exact;
+        im->cur0 = im->n;
+    }
+    im->series_ready = true;
+    return 0;
+}
+
+static int im_lossy(importer *im, cur *c)
+{
+    if (!im->in_series || im->series_ready || im->has_lossy)
+        return IFAIL(im, "record %u (lossy settings) is out of place: the stream is damaged", im->seq);
+    if (im->type != TSDB_FLOAT32 && im->type != TSDB_FLOAT64)
+        return IFAIL(im, "record %u (lossy settings) on non-float series: the stream is damaged", im->seq);
+    uint16_t count = take_u16(c);
+    uint16_t res0 = take_u16(c);
+    if (c->bad || res0 != 0 || count == 0 || count > TSDB_LOSSY_HISTORY_MAX)
+        return IFAIL(im, "record %u (lossy settings) is damaged", im->seq);
+    for (uint16_t i = 0; i < count; i++) {
+        int64_t from_ts = (int64_t)take_u64(c);
+        uint8_t mode = take_u8(c);
+        int8_t exp = (int8_t)take_u8(c);
+        uint16_t r1 = take_u16(c);
+        uint32_t r2 = take_u32(c);
+        uint64_t bb = take_u64(c);
+        double band = 0.0;
+        memcpy(&band, &bb, 8);
+        if (c->bad || r1 != 0 || r2 != 0)
+            return IFAIL(im, "record %u (lossy settings) is damaged", im->seq);
+        tsdb_lossy e = {.mode = (tsdb_lossy_mode)mode, .exp = exp, .band = band, .from_ts = from_ts};
+        if (!dump_lossy_entry_valid(im->type, &e) || (i > 0 && from_ts <= im->lossy[i - 1].from_ts))
+            return IFAIL(im, "record %u (lossy settings) is damaged", im->seq);
+        im->lossy[i] = e;
+    }
+    if (c->bad || c->p != c->end)
+        return IFAIL(im, "record %u (lossy settings) is damaged", im->seq);
+    im->lossy_n = count;
+    im->has_lossy = true;
+    return 0;
+}
+
 static int im_series(importer *im, cur *c)
 {
-    char e1[256], e2[256];
+    char e1[256];
     uint32_t nl = take_u32(c);
     take_str(c, nl, &im->name);
     uint32_t pl = c->bad ? 0 : take_u32(c);
@@ -1784,13 +2197,16 @@ static int im_series(importer *im, cur *c)
         return IFAIL(im, "out of memory");
     if (seen)
         return IFAIL(im, "the stream holds series %s twice: it is damaged", name);
-    /* a batch holds one value type */
-    if (im->n && im->btype != (tsdb_type)type && im_insert(im))
-        return -1;
-    im->type = im->btype = (tsdb_type)type;
+    /* X3: nothing of the target or batch changes at REC_SERIES; lookup and read-only checks only. */
+    im->type = (tsdb_type)type;
     im->cur0 = im->n;
     im->in_series = true;
+    im->series_ready = false;
+    im->series_exists = false;
+    im->has_lossy = false;
+    im->lossy_n = 0;
     im->skip = im->created = im->written = im->any_rows = im->replacing = im->deleted = false;
+    im->first_ts = im->last_ts = 0;
     im->s_rows = im->s_nulls = im->s_expired = 0;
     im->s_chunks = 0;
     im->keep = im->no_retention ? 0 : im->retention;
@@ -1812,6 +2228,7 @@ static int im_series(importer *im, cur *c)
                 return IFAIL(im, "series %s exists; pass --merge (also to resume an interrupted import) or "
                                  "--skip-existing (leaves it as it is, also when an interrupted import left it "
                                  "empty)", name);
+            im->series_exists = true;
             im->id = id;
             im->skip = im->existing == EXIST_SKIP;
             if (im->skip) {
@@ -1819,42 +2236,11 @@ static int im_series(importer *im, cur *c)
             } else { /* EXIST_MERGE */
                 int64_t keep = 0;
                 im->keep = cli_get_retention(im, id, &keep) == 0 ? keep : 0;
-                /* a batch sent to a cluster must name only one volume (server/tsdbd.c route_ids) */
-                if (im->apply && im->n && TSDB_SID_VOLUME(im->sid[0]) != TSDB_SID_VOLUME(im->id)) {
-                    if (im_insert(im))
-                        return -1;
-                    im->cur0 = im->n;
-                }
             }
             return 0;
         }
         if (rc != TSDB_ERR_NOTFOUND)
             return IFAIL(im, "series %s: %s", name, tsdbc_strerror(rc));
-        if (!im->apply)
-            return 0;
-        const char *path = im->vpath;
-        if ((rc = cli_series_create(im, im->name, im->type, path[0] ? path : NULL, im->sflags, &im->id)) != 0) {
-            if (rc == TSDB_ERR_INVALID && cli_series_lookup(im, im->name, &id) == 0) {
-                tsdb_type t;
-                if (cli_series_type(im, id, &t) == 0 && t != im->type)
-                    return IFAIL(im, "series %s exists as %s; the stream has it as %s", name, type_name[t],
-                                 type_name[im->type]);
-            }
-            if (rc == TSDB_ERR_NOTFOUND && path[0])
-                return IFAIL(im, "creating series %s in volume %s: %s", name, esc(path, e2, sizeof e2),
-                             tsdbc_strerror(rc));
-            return IFAIL(im, "creating series %s: %s", name, tsdbc_strerror(rc));
-        }
-        im->created = true;
-        im->t_created++;
-        if (im->keep && (rc = cli_set_retention(im, im->id, im->keep)) != 0)
-            return IFAIL(im, "series %s: setting its retention: %s", name, tsdbc_strerror(rc));
-        /* a batch sent to a cluster must name only one volume (server/tsdbd.c route_ids) */
-        if (im->n && TSDB_SID_VOLUME(im->sid[0]) != TSDB_SID_VOLUME(im->id)) {
-            if (im_insert(im))
-                return -1;
-            im->cur0 = im->n;
-        }
         return 0;
     }
 #endif
@@ -1872,6 +2258,7 @@ static int im_series(importer *im, cur *c)
                          type_name[im->type]);
         if (im->existing == EXIST_ERROR)
             return IFAIL(im, "series %s exists; pass --skip-existing, --merge or --replace", name);
+        im->series_exists = true;
         im->id = id;
         im->skip = im->existing == EXIST_SKIP;
         if (im->skip) {
@@ -1881,31 +2268,12 @@ static int im_series(importer *im, cur *c)
             im->keep = tsdb_get_retention(im->db, id, &keep) == 0 ? keep : 0;
         } else {
             im->replacing = true;
-            /* the series' rows start a batch of their own, so that they can replace the range in one call */
-            if (im->apply && im->n && im_insert(im))
-                return -1;
-            if (im->apply && !im->no_retention && (rc = tsdb_set_retention(im->db, id, im->retention)) != 0)
-                return IFAIL(im, "series %s: setting its retention: %s", name, tsdb_strerror(rc));
         }
         return 0;
     }
     if (rc != TSDB_ERR_NOTFOUND)
         return IFAIL(im, "series %s: %s", name, tsdb_strerror(rc));
-    if (im_volume(im, name))
-        return -1;
-    if (!im->apply)
-        return 0;
-    const char *path = im->vpath;
-    uint32_t vol;
-    if (path[0] && !is_volume(im->db, path) && (rc = tsdb_volume_add(im->db, path, &vol)) != 0)
-        return IFAIL(im, "series %s: adding volume %s: %s", name, esc(path, e2, sizeof e2), tsdb_strerror(rc));
-    if ((rc = tsdb_series_create_ex(im->db, im->name, im->type, path[0] ? path : NULL, im->sflags, &im->id)) != 0)
-        return IFAIL(im, "creating series %s: %s", name, tsdb_strerror(rc));
-    im->created = true;
-    im->t_created++;
-    if (im->keep && (rc = tsdb_set_retention(im->db, im->id, im->keep)) != 0)
-        return IFAIL(im, "series %s: setting its retention: %s", name, tsdb_strerror(rc));
-    return 0;
+    return im_volume(im, name);
 }
 
 static int im_states(importer *im, cur *c)
@@ -1913,6 +2281,8 @@ static int im_states(importer *im, cur *c)
     char e[256];
     if (!im->in_series || im->type != TSDB_STATE)
         return IFAIL(im, "record %u (state names) is out of place: the stream is damaged", im->seq);
+    if (!im->series_ready && im_series_prepare(im))
+        return -1;
     uint32_t count = take_u32(c);
     char *name = NULL;
     for (uint32_t i = 0; i < count && !c->bad; i++) {
@@ -1960,6 +2330,8 @@ static int im_chunk(importer *im, cur *c)
 {
     if (!im->in_series)
         return IFAIL(im, "record %u (rows) is outside a series: the stream is damaged", im->seq);
+    if (!im->series_ready && im_series_prepare(im))
+        return -1;
     uint32_t rows = take_u32(c), raw_len = take_u32(c);
     uint8_t comp = take_u8(c);
     unsigned w = type_width[im->type];
@@ -2002,6 +2374,8 @@ static int im_chunk(importer *im, cur *c)
                            : (im->any_rows && (strict_ts ? t <= im->last_ts : t < im->last_ts));
         if (bad_order || t < im->from || t >= im->to || t == TSDB_TS_MAX)
             return IFAIL(im, "record %u (rows): times out of order or out of range: the stream is damaged", im->seq);
+        if (i == 0 && !im->any_rows)
+            im->first_ts = t;
         if (write)
             ts[i] = t;
         prev_t = t;
@@ -2097,17 +2471,37 @@ static int im_end(importer *im, cur *c)
     char e[256];
     if (!im->in_series)
         return IFAIL(im, "record %u (end of series) is out of place: the stream is damaged", im->seq);
+    if (!im->series_ready && im_series_prepare(im))
+        return -1;
     uint64_t rows = take_u64(c), nulls = take_u64(c);
     uint32_t chunks = take_u32(c);
     if (c->bad || c->p != c->end || rows != im->s_rows || nulls != im->s_nulls || chunks != im->s_chunks)
         return IFAIL(im, "series %s: the stream says %" PRIu64 " rows, %" PRIu64 " nulls in %u chunks, but holds %"
                          PRIu64 ", %" PRIu64 " in %u: it is damaged", esc(im->name, e, sizeof e), rows, nulls,
                      chunks, im->s_rows, im->s_nulls, im->s_chunks);
+    if (!im->apply) {
+        if (im->spans_n == im->spans_cap) {
+            size_t nc = im->spans_cap ? im->spans_cap * 2 : 64;
+            series_span *ns = realloc(im->spans, nc * sizeof *ns);
+            if (!ns)
+                return IFAIL(im, "out of memory");
+            im->spans = ns;
+            im->spans_cap = nc;
+        }
+        int64_t slo = im->any_rows ? im->first_ts : 0;
+        int64_t shi = im->any_rows ? im->last_ts + 1 : 0;
+        im->spans[im->spans_n++] = (series_span){slo, shi};
+        if (im->has_lossy && im->series_exists && !im->skip && im_has_target(im)) {
+            if (im_check_x5(im, slo, shi, false))
+                return -1;
+        }
+    }
     if (im->apply && im->replacing && !im->deleted) { /* the whole series in one batch: replaced atomically */
         tsdb_values v = {im->type, im->val + im->cur0 * type_width[im->type], NULL};
         if (im->nulls) /* cur0 is 0 here: the batch was written before the series began */
             v.valid = im->valid;
-        int rc = tsdb_replace_range(im->db, im->id, im->from, im->to, im->ts + im->cur0, &v, im->n - im->cur0);
+        uint32_t wf = (im->bexact && !dump_lossy_mutant("importreplaceround")) ? TSDB_WRITE_EXACT : 0;
+        int rc = tsdb_replace_range_ex(im->db, im->id, im->from, im->to, im->ts + im->cur0, &v, im->n - im->cur0, wf);
         if (rc)
             return IFAIL(im, "series %s: replacing its values: %s", esc(im->name, e, sizeof e), tsdb_strerror(rc));
         im->t_written_rows += im->n - im->cur0;
@@ -2145,8 +2539,15 @@ static int im_pass(importer *im, bool magic_read)
         return -1;
     im->seq = 0;
     im->in_series = false;
+    im->series_ready = false;
+    im->series_exists = false;
+    im->has_lossy = false;
+    im->lossy_n = 0;
     im->n = im->cur0 = 0;
+    im->bexact = false;
     im->nulls = false;
+    if (!im->apply)
+        im->spans_n = 0;
     im->names_n = 0;
     if (im->names)
         memset(im->names, 0, im->names_cap * sizeof *im->names);
@@ -2181,6 +2582,9 @@ static int im_pass(importer *im, bool magic_read)
             if (im->in_series)
                 return IFAIL(im, "series %s has no end record: the stream is damaged", esc(im->name, e, sizeof e));
             rc = im_series(im, &c);
+            break;
+        case REC_LOSSY:
+            rc = im_lossy(im, &c);
             break;
         case REC_STATES:
             rc = im_states(im, &c);
@@ -2220,11 +2624,11 @@ static int im_pass(importer *im, bool magic_read)
 static void import_usage(void)
 {
     fprintf(stderr, "usage: tsdb <dir> import [FILE|-] [--skip-existing|--merge|--replace] [--volume OLD=NEW]... "
-                    "[--volume-root OLD=NEW]... [--create-volumes] [--no-retention] [--no-verify] "
+                    "[--volume-root OLD=NEW]... [--create-volumes] [--no-retention] [--no-verify] [--exact] "
                     "[--batch-rows N]\n"
                     "       tsdb import --server HOST:PORT[,HOST:PORT...] [--login USER --password-file F] [FILE|-]\n"
                     "                   [--volume OLD=NAME]... [--skip-existing|--merge] [--no-retention] "
-                    "[--no-verify] [--batch-rows N]\n"
+                    "[--no-verify] [--exact] [--batch-rows N]\n"
                     "       tsdb [<dir>] import --check [FILE|-]\n");
     exit(2);
 }
@@ -2442,8 +2846,8 @@ static bool vnote_seen(const vnote *vn, const char *name)
     return vn->nseen && bsearch(&h, vn->seen, vn->nseen, sizeof h, u64_cmp);
 }
 
-#define VOL_TSDB_FILES "LOCK, MANIFEST, META, ROOT_ID, SERIES, STATES, RETENTION, p*.part, wal_*.log, tmp_*, txn_*, " \
-                       "retired_*"
+#define VOL_TSDB_FILES "LOCK, MANIFEST, META, ROOT_ID, SERIES, STATES, RETENTION, CLASSES, LOSSY, p*.part, " \
+                       "wal_*.log, tmp_*, txn_*, retired_*"
 
 /* The import failed: undoes what it did to volume `vn`, removing only what it provably wrote: a regular file, on the
  * directory's file system, with a name the engine writes in a volume (vname_engine), that was not there before. Any
@@ -2705,6 +3109,8 @@ static int import_run(const char *dir, int argc, char **argv, FILE **csv, import
             im->create_volumes = true;
         else if (strcmp(a, "--no-retention") == 0)
             im->no_retention = true;
+        else if (strcmp(a, "--exact") == 0)
+            im->exact = true;
         else if (strcmp(a, "--no-verify") == 0)
             verify = false;
         else if (strcmp(a, "--server") == 0 && v)
@@ -3020,6 +3426,7 @@ static int import_run(const char *dir, int argc, char **argv, FILE **csv, import
         rc = im_pass(im, true);
         verified = !rc;
         if (!rc && !check) {
+            im->have_spans = true;
             if (fseek(in, 0, SEEK_SET) != 0) {
                 fprintf(stderr, "tsdb: import: %s: %s\n", in_name, strerror(errno));
                 if (db)
@@ -3178,6 +3585,7 @@ int dump_import_main(const char *dir, int argc, char **argv, FILE **csv)
     free(im.valid);
     free(im.codes);
     free(im.names);
+    free(im.spans);
     free(im.rec.p);
     free(im.raw.p);
     free(im.name);

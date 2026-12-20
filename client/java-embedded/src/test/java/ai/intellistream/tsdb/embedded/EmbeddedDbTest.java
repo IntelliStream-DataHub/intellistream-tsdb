@@ -1002,4 +1002,39 @@ class EmbeddedDbTest {
         assertTrue(parts.get(0).level() >= 1, "a merged part has a level: " + parts.get(0));
         assertEquals(3, parts.get(0).rows());
     }
+
+    @Test
+    void optInLossyCompressionAndQueryBounds() throws TsdbException {
+        long exact = db.seriesCreate("jemb.lossy.default", ValueType.FLOAT64);
+        assertEquals(ai.intellistream.tsdb.LossyMode.NONE, db.seriesLossy(exact).mode());
+
+        long s = db.createLossySeries("jemb.lossy.s1", ValueType.FLOAT64, null, 0,
+                ai.intellistream.tsdb.LossyConfig.step10(1));
+        db.insertSeriesValues(s, new long[] {T0}, Column.ofDoubles(new double[] {12.3456}));
+        db.insertSeriesValuesExact(s, new long[] {T0 + 1000}, Column.ofDoubles(new double[] {12.3456}));
+        List<Bucket> bk = db.queryAgg(s, T0, T0 + 2000, 0);
+        assertEquals(2, bk.get(0).count());
+        QueryStats st = db.lastQueryStats();
+        assertTrue(st.isLossy() && st.lossyFlags() == ai.intellistream.tsdb.LossyConfig.F_ABS
+                && Math.abs(st.maxAbsError() - 0.05) < 1e-12);
+        ai.intellistream.tsdb.LossyBound bnd = db.seriesLossyBound(s, T0, T0 + 2000);
+        assertTrue(bnd.isLossy() && Math.abs(bnd.maxAbsError() - 0.05) < 1e-12);
+        long eff = db.setLossy(s, ai.intellistream.tsdb.LossyConfig.step10(0).withFromTs(T0 + 5000));
+        assertEquals(T0 + 5000, eff);
+        assertEquals(2, db.seriesLossyHistory(s).size());
+
+        long rid = db.lossyRuleAdd(0, ai.intellistream.tsdb.LossyRule.SEL_PREFIX, "jemb.rule/",
+                ai.intellistream.tsdb.LossyConfig.bound(0.05), 0);
+        assertTrue(rid >= 1);
+        long rs1 = db.seriesCreate("jemb.rule/s1", ValueType.FLOAT64, null);
+        assertEquals(ai.intellistream.tsdb.LossyMode.BOUND, db.seriesLossy(rs1).mode());
+        List<ai.intellistream.tsdb.LossyRule> rules = db.lossyRuleList(0);
+        assertEquals(1, rules.size());
+        assertEquals(rid, rules.get(0).id());
+        assertEquals("prefix:jemb.rule/", rules.get(0).selector());
+        db.lossyRuleDrop(0, rid);
+        assertTrue(db.lossyRuleList(0).isEmpty());
+        long rs2 = db.seriesCreate("jemb.rule/s2", ValueType.FLOAT64, null);
+        assertEquals(ai.intellistream.tsdb.LossyMode.NONE, db.seriesLossy(rs2).mode());
+    }
 }

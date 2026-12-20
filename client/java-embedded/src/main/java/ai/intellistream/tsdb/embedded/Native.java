@@ -138,7 +138,11 @@ final class Native {
             JAVA_LONG.withName("parts"),
             JAVA_LONG.withName("granules"),
             JAVA_LONG.withName("granules_from_stats"),
-            JAVA_LONG.withName("result_rows")).withName("tsdb_query_stats");
+            JAVA_LONG.withName("result_rows"),
+            JAVA_DOUBLE.withName("max_abs_error"),
+            JAVA_DOUBLE.withName("max_rel_error"),
+            JAVA_INT.withName("lossy_flags"),
+            JAVA_INT.withName("lossy_pad_")).withName("tsdb_query_stats");
 
     static final StructLayout STATS = MemoryLayout.structLayout(
             JAVA_LONG.withName("parts"),
@@ -280,6 +284,12 @@ final class Native {
             JAVA_LONG.withName("id"), JAVA_LONG.withName("estimate"), JAVA_LONG.withName("error"))
             .withName("tsdb_hot");
 
+    /** tsdb_lossy: mode (int), exp (int), band (double), from_ts (long). */
+    static final StructLayout LOSSY = MemoryLayout.structLayout(
+            JAVA_INT.withName("mode"), JAVA_INT.withName("exp"),
+            JAVA_DOUBLE.withName("band"), JAVA_LONG.withName("from_ts"))
+            .withName("tsdb_lossy");
+
     /* tsdb_multi_kind and the trim flags */
     static final int MULTI_VALUES = 1, MULTI_BUCKETS = 2, MULTI_SPREAD = 3, MULTI_TWA = 4, MULTI_LTTB = 5;
     static final int MULTI_TRIM_LO = 1, MULTI_TRIM_HI = 2;
@@ -299,7 +309,7 @@ final class Native {
      * incompatible change of a struct's layout or a function's signature, which the size check misses
      * (tsdb_series_result kept its size when its series id became 64 bits and its fields moved).
      */
-    static final int ABI_VERSION = 8;
+    static final int ABI_VERSION = 9;
 
     /** Where the library was loaded from, for {@link EmbeddedDb#librarySource()}. */
     static final String SOURCE;
@@ -555,6 +565,29 @@ final class Native {
     static final MethodHandle SET_RETENTION_MULTI = fn("tsdb_set_retention_multi", i(PTR, PTR, SIZE_T, JAVA_LONG));
     static final MethodHandle GET_RETENTION = fn("tsdb_get_retention", i(PTR, JAVA_LONG, PTR));
     static final MethodHandle GET_RETENTION_DEFAULT = fn("tsdb_get_retention_default", i(PTR, PTR));
+
+    static final MethodHandle SERIES_CREATE_LOSSY = fn("tsdb_series_create_lossy",
+            i(PTR, PTR, JAVA_INT, PTR, JAVA_INT, PTR, PTR));
+    static final MethodHandle SERIES_CREATE_LOSSY_HISTORY = fn("tsdb_series_create_lossy_history",
+            i(PTR, PTR, JAVA_INT, PTR, JAVA_INT, PTR, SIZE_T, PTR));
+    static final MethodHandle SERIES_SET_LOSSY = fn("tsdb_series_set_lossy", i(PTR, JAVA_LONG, PTR, PTR));
+    static final MethodHandle SERIES_SET_LOSSY_MULTI = fn("tsdb_series_set_lossy_multi",
+            i(PTR, PTR, SIZE_T, PTR, PTR, PTR));
+    static final MethodHandle SERIES_LOSSY = fn("tsdb_series_lossy", i(PTR, JAVA_LONG, PTR));
+    static final MethodHandle SERIES_LOSSY_HISTORY = fn("tsdb_series_lossy_history",
+            i(PTR, JAVA_LONG, PTR, SIZE_T, PTR));
+    static final MethodHandle SERIES_LOSSY_BOUND = fn("tsdb_series_lossy_bound",
+            i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR, PTR, PTR));
+    static final MethodHandle LOSSY_RULE_ADD = fn("tsdb_lossy_rule_add",
+            i(PTR, JAVA_INT, JAVA_INT, PTR, PTR, JAVA_INT, PTR));
+    static final MethodHandle LOSSY_RULE_DROP = fn("tsdb_lossy_rule_drop",
+            i(PTR, JAVA_INT, JAVA_LONG));
+    static final MethodHandle LOSSY_RULE_LIST = fn("tsdb_lossy_rule_list",
+            i(PTR, JAVA_INT, PTR, SIZE_T, PTR));
+    static final MethodHandle INSERT_SERIES_VALUES_EX = fn("tsdb_insert_series_values_ex",
+            i(PTR, JAVA_LONG, PTR, PTR, SIZE_T, JAVA_INT));
+    static final MethodHandle REPLACE_RANGE_EX = fn("tsdb_replace_range_ex",
+            i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR, PTR, SIZE_T, JAVA_INT));
 
     // ------------------------------------------------------------------------------------------------ callbacks
 

@@ -43,16 +43,26 @@ static const spec specs[] = {
     {TSDB_OP_SERIES, K_SERIES, N_ANY, BY_NAME, 0},
     {TSDB_OP_SERIES, K_SERIES, N_CREATE, BY_NAME, 1},
     {TSDB_OP_SERIES_CREATE, K_SERIES, N_CREATE, BY_NAME, 0},
+    {TSDB_OP_SERIES_CREATE_LOSSY, K_SERIES, N_CREATE | N_RET, BY_NAME, 0},
     {TSDB_OP_SERIES_NAME, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_SERIES_TYPE, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_SERIES_FLAGS, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_SERIES_LIST, K_LOGIN, 0, BY_NONE, 0},
+    {TSDB_OP_SERIES_LOSSY_GET, K_SERIES, N_R, BY_ID, 0},
+    {TSDB_OP_SERIES_LOSSY_HISTORY, K_SERIES, N_R, BY_ID, 0},
+    {TSDB_OP_SERIES_LOSSY_BOUND, K_SERIES, N_R, BY_ID, 0},
+    {TSDB_OP_LOSSY_RULE_ADD, K_RET_ALL, N_RET, BY_NONE, 0},
+    {TSDB_OP_LOSSY_RULE_DROP, K_RET_ALL, N_RET, BY_NONE, 0},
+    {TSDB_OP_LOSSY_RULE_LIST, K_LOGIN, 0, BY_NONE, 0},
+    {TSDB_OP_SERIES_LOSSY_SET, K_SERIES, N_RET, BY_ID, 0},
+    {TSDB_OP_SERIES_LOSSY_SET_MULTI, K_SERIES, N_RET, BY_ID, 0},
     {TSDB_OP_GET_RETENTION, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_STATE, K_SERIES, N_I, BY_ID, 1},
     {TSDB_OP_STATE, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_STATE_NAME, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_INSERT, K_SERIES, N_I, BY_ID, 0},
     {TSDB_OP_INSERT_VALUES, K_SERIES, N_I, BY_ID, 0},
+    {TSDB_OP_INSERT_VALUES, K_SERIES, N_I | N_RET, BY_ID, 1}, /* TSDB_EXACT requires R_INSERT | R_RETENTION (P8) */
     {TSDB_OP_QUERY_RAW, K_SERIES, N_R, BY_ID, 0},
     {TSDB_OP_QUERY_VALUES, K_SERIES, N_R, BY_ID, 0},
     {TSDB_OP_QUERY_LTTB, K_SERIES, N_R, BY_ID, 0},
@@ -68,6 +78,7 @@ static const spec specs[] = {
     {TSDB_OP_SET_RETENTION_ALL, K_RET_ALL, N_RET, BY_NONE, 0},
     {TSDB_OP_SET_RETENTION_MULTI, K_SERIES, N_RET, BY_ID, 0},
     {TSDB_OP_REPLACE_RANGE, K_SERIES, N_I | N_D, BY_ID, 0},
+    {TSDB_OP_REPLACE_RANGE, K_SERIES, N_I | N_D | N_RET, BY_ID, 1}, /* TSDB_EXACT requires R_RETENTION too (P8) */
     {TSDB_OP_COMMIT, K_COMMIT, 0, BY_NONE, 0},
     {TSDB_OP_FLUSH, K_SUPER, 0, BY_NONE, 0},
     {TSDB_OP_OPTIMIZE, K_SUPER, 0, BY_NONE, 0},
@@ -127,13 +138,37 @@ static size_t build(const spec *s, tsdb_sid id, const char *name, uint8_t *b)
     case TSDB_OP_SERIES: b[0] = s->variant; put16(b + 1, (uint16_t)nl); memcpy(b + 3, name, nl); return 3 + nl;
     case TSDB_OP_SERIES_CREATE: b[0] = TSDB_FLOAT32; b[1] = 0; put16(b + 2, (uint16_t)nl); memcpy(b + 4, name, nl);
         return 6 + nl;
+    case TSDB_OP_SERIES_CREATE_LOSSY: {
+        b[0] = TSDB_FLOAT32; b[1] = 0; put16(b + 2, (uint16_t)nl); memcpy(b + 4, name, nl);
+        size_t o = 6 + nl;
+        put32(b + o, 1); /* nhist = 1, mode = NONE (matches existing lossless series) */
+        put64(b + o + 16, (uint64_t)TSDB_LOSSY_TS_ALL);
+        return o + 8 + TSDB_LOSSY_WIRE_REC;
+    }
     case TSDB_OP_SERIES_NAME: case TSDB_OP_SERIES_TYPE: case TSDB_OP_SERIES_FLAGS: case TSDB_OP_GET_RETENTION:
+    case TSDB_OP_SERIES_LOSSY_GET: case TSDB_OP_SERIES_LOSSY_HISTORY:
         put64(b, id); return 8;
+    case TSDB_OP_SERIES_LOSSY_BOUND:
+        put64(b, id); put64(b + 8, t0); put64(b + 16, t1); return 24;
+    case TSDB_OP_SERIES_LOSSY_SET:
+        put64(b, id); put64(b + 16, (uint64_t)TSDB_LOSSY_TS_NOW); return 8 + TSDB_LOSSY_WIRE_REC;
+    case TSDB_OP_SERIES_LOSSY_SET_MULTI:
+        put32(b, 1); put64(b + 8, (uint64_t)TSDB_LOSSY_TS_NOW); put64(b + 24, id); return 32;
+    case TSDB_OP_LOSSY_RULE_ADD:
+        /* u32 vol=0, u32 sel=ALL, u32 flags=0, u16 pat_len=0, u16 0, 24B lossy (NONE, ALL) */
+        put64(b + 24, (uint64_t)TSDB_LOSSY_TS_ALL); return 16 + TSDB_LOSSY_WIRE_REC;
+    case TSDB_OP_LOSSY_RULE_DROP:
+        /* u32 vol=0, u32 0, u64 rule_id=99999 (non-mutating: returns NOTFOUND to both root and retall) */
+        put64(b + 8, 99999); return 16;
+    case TSDB_OP_LOSSY_RULE_LIST:
+        /* u32 vol=0, u32 0 */
+        return 8;
     case TSDB_OP_SERIES_LIST: put32(b, 16); return 16; /* u32 limit, u16 plen, u16 lflags, u64 cursor */
     case TSDB_OP_STATE: put64(b, id); b[8] = s->variant; put16(b + 9, 2); memcpy(b + 11, "on", 2); return 13;
     case TSDB_OP_STATE_NAME: put64(b, id); put32(b + 8, 1); return 12; /* "on", the first code STATE made */
     case TSDB_OP_INSERT: case TSDB_OP_INSERT_VALUES: /* both: u32 n, (u32 0 | u8 type, u8 flags, u16 0), u64 id */
-        put32(b, 1); put64(b + 8, id); put64(b + 16, t0); memcpy(b + 24, &one, 4); return 28;
+        put32(b, 1); if (s->op == TSDB_OP_INSERT_VALUES && s->variant) b[5] = TSDB_EXACT;
+        put64(b + 8, id); put64(b + 16, t0); memcpy(b + 24, &one, 4); return 28;
     case TSDB_OP_QUERY_RAW: case TSDB_OP_QUERY_VALUES: case TSDB_OP_DELETE_RANGE:
         put64(b, id); put64(b + 8, t0); put64(b + 16, t1); return 24;
     case TSDB_OP_QUERY_LTTB: put64(b, id); put64(b + 8, t0); put64(b + 16, t1); put64(b + 24, 3); return 32;
@@ -145,7 +180,8 @@ static size_t build(const spec *s, tsdb_sid id, const char *name, uint8_t *b)
     case TSDB_OP_SET_RETENTION: put64(b, id); return 16; /* limit 0: keep everything */
     case TSDB_OP_SET_RETENTION_ALL: put32(b + 8, TSDB_VOL_ANY); return 16; /* limit 0, all volumes */
     case TSDB_OP_SET_RETENTION_MULTI: put32(b, 1); put64(b + 16, id); return 24; /* 1 series, limit 0 */
-    case TSDB_OP_REPLACE_RANGE: put32(b, 1); put64(b + 8, id); put64(b + 16, t0); put64(b + 24, t1);
+    case TSDB_OP_REPLACE_RANGE: put32(b, 1); if (s->variant) b[5] = TSDB_EXACT;
+        put64(b + 8, id); put64(b + 16, t0); put64(b + 24, t1);
         put64(b + 32, t0); memcpy(b + 40, &one, 4); return 44;
     case TSDB_OP_QUERY_MULTI: /* QUERY_VALUES over one series: header, the id, the template */
         b[0] = TSDB_OP_QUERY_VALUES; put32(b + 4, 1); put32(b + 16, 24); put64(b + 24, id);
@@ -316,7 +352,9 @@ static void every_op(void)
             case K_SUPER: want = t->super ? 0 : TSDB_ERR_DENIED; break;
             case K_STATS: want = t->stats ? 0 : TSDB_ERR_DENIED; break;
             case K_COMMIT: want = t->commit ? 0 : TSDB_ERR_DENIED; break;
-            case K_RET_ALL: want = t->ret_all ? 0 : TSDB_ERR_DENIED; break;
+            case K_RET_ALL:
+                want = t->ret_all ? (s->op == TSDB_OP_LOSSY_RULE_DROP ? TSDB_ERR_NOTFOUND : 0) : TSDB_ERR_DENIED;
+                break;
             case K_ADMIN: /* aimed at root: only a superuser could; listing answers everyone */
                 if (t->super && s->op != TSDB_OP_USER_LIST)
                     continue;
@@ -661,6 +699,71 @@ int main(int argc, char **argv)
     escalation();
     glob_map();
     retention_rbac_and_bulk();
+    {
+        /* Scoped selector RBAC for LOSSY_RULE_ADD/DROP/LIST (D8). */
+        uint8_t b[256];
+        /* acme/admin (index 1) holds R_ADMIN (covers R_RETENTION) on prefix:acme/ only. */
+        int afd = users_t[1].fd;
+        int nfd = users_t[5].fd; /* acme/ret holds R_RETENTION on name:acme/x only */
+        int rfd = users_t[0].fd;
+        /* 1. acme/admin denied on ALL rule; acme/ret denied on prefix:acme/. */
+        memset(b, 0, sizeof b);
+        put64(b + 24, (uint64_t)TSDB_LOSSY_TS_ALL);
+        OK(ask(afd, TSDB_OP_LOSSY_RULE_ADD, b, 16 + TSDB_LOSSY_WIRE_REC) == TSDB_ERR_DENIED ? 0 : 1);
+        memset(b, 0, sizeof b);
+        put32(b + 4, TSDB_SEL_PREFIX);
+        put16(b + 12, 5);
+        b[16] = TSDB_LOSSY_STEP10;
+        b[17] = 1;
+        put64(b + 24, (uint64_t)TSDB_LOSSY_TS_ALL);
+        memcpy(b + 40, "acme/", 5);
+        OK(ask(nfd, TSDB_OP_LOSSY_RULE_ADD, b, 45) == TSDB_ERR_DENIED ? 0 : 1);
+        /* 2. acme/admin denied on prefix:globex/. */
+        memset(b, 0, sizeof b);
+        put32(b + 4, TSDB_SEL_PREFIX);
+        put16(b + 12, 7);
+        put64(b + 24, (uint64_t)TSDB_LOSSY_TS_ALL);
+        memcpy(b + 40, "globex/", 7);
+        OK(ask(afd, TSDB_OP_LOSSY_RULE_ADD, b, 47) == TSDB_ERR_DENIED ? 0 : 1);
+        /* 3. acme/admin allowed on prefix:acme/ (step10:1). */
+        memset(b, 0, sizeof b);
+        put32(b + 4, TSDB_SEL_PREFIX);
+        put16(b + 12, 5);
+        b[16] = TSDB_LOSSY_STEP10;
+        b[17] = 1;
+        put64(b + 24, (uint64_t)TSDB_LOSSY_TS_ALL);
+        memcpy(b + 40, "acme/", 5);
+        raw_send(afd, 200, TSDB_OP_LOSSY_RULE_ADD, b, 45);
+        uint32_t rid_out = 0;
+        uint8_t rb[64];
+        size_t rn = 0;
+        OK(raw_frame(afd, &rid_out, rb, sizeof rb, &rn, NULL, NULL) == 0 && rn == 8 ? 0 : 1);
+        uint64_t acme_rid = 0;
+        memcpy(&acme_rid, rb, 8);
+        OK(acme_rid >= 1 ? 0 : 1);
+        /* 4. root adds a rule on prefix:globex/ -> acme/admin cannot drop it. */
+        memset(b, 0, sizeof b);
+        put32(b + 4, TSDB_SEL_PREFIX);
+        put16(b + 12, 7);
+        b[16] = TSDB_LOSSY_STEP10;
+        b[17] = 1;
+        put64(b + 24, (uint64_t)TSDB_LOSSY_TS_ALL);
+        memcpy(b + 40, "globex/", 7);
+        raw_send(rfd, 201, TSDB_OP_LOSSY_RULE_ADD, b, 47);
+        OK(raw_frame(rfd, &rid_out, rb, sizeof rb, &rn, NULL, NULL) == 0 && rn == 8 ? 0 : 1);
+        uint64_t globex_rid = 0;
+        memcpy(&globex_rid, rb, 8);
+        memset(b, 0, sizeof b);
+        put64(b + 8, globex_rid);
+        OK(ask(afd, TSDB_OP_LOSSY_RULE_DROP, b, 16) == TSDB_ERR_DENIED ? 0 : 1);
+        /* 5. acme/admin can drop its own prefix:acme/ rule; root drops globex rule. */
+        memset(b, 0, sizeof b);
+        put64(b + 8, acme_rid);
+        OK(ask(afd, TSDB_OP_LOSSY_RULE_DROP, b, 16) == 0 ? 0 : 1);
+        memset(b, 0, sizeof b);
+        put64(b + 8, globex_rid);
+        OK(ask(rfd, TSDB_OP_LOSSY_RULE_DROP, b, 16) == 0 ? 0 : 1);
+    }
     for (size_t i = 0; i < NUSERS; i++)
         close(users_t[i].fd);
     stop(srv);

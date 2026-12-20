@@ -270,6 +270,176 @@ int tsdb_series_create_ex(tsdb *db, const char *name, tsdb_type type, const char
 int tsdb_series_type(tsdb *db, tsdb_sid id, tsdb_type *type);
 int tsdb_series_flags(tsdb *db, tsdb_sid id, uint32_t *flags);
 
+/* ---- opt-in error-bounded lossy compression ----
+ * Every series created through tsdb_series / tsdb_series_at / tsdb_series_create /
+ * tsdb_series_create_ex is lossless by default (TSDB_LOSSY_NONE). Lossy compression is
+ * strictly opt-in per series via tsdb_series_create_lossy or tsdb_series_set_lossy.
+ * Float32 and float64 series only; int64, bool, state and counter reject non-NONE modes
+ * with TSDB_ERR_INVALID. Values are rounded/smoothed once on write before the WAL; queries
+ * and merges never re-round. */
+typedef enum tsdb_lossy_mode {
+    TSDB_LOSSY_NONE = 0,     /* default: exact lossless storage */
+    TSDB_LOSSY_STEP10 = 1,   /* step = 10^-exp (f32: -6..10, f64: -6..15); max error = step/2 */
+    TSDB_LOSSY_STEP2 = 2,    /* step = 2^-exp  (f32: -10..24, f64: -10..30); max error = step/2 */
+    TSDB_LOSSY_MANTISSA = 3, /* keep exp stored mantissa bits (f32: 1..22, f64: 1..51); rel error = 2^-(exp+1) */
+    TSDB_LOSSY_BOUND = 4,    /* arbitrary error bound +-band > 0 (adaptive arb-q + int-PLA, BLK_QUANT_STEP) */
+} tsdb_lossy_mode;
+
+typedef struct tsdb_lossy {
+    tsdb_lossy_mode mode;
+    int32_t exp;     /* STEP10 / STEP2 / MANTISSA exponent; 0 for NONE and BOUND */
+    double band;     /* BOUND: absolute error bound e > 0; 0.0 for all other modes */
+    int64_t from_ts; /* effective from this timestamp (inclusive); INT64_MIN = all timestamps / now */
+} tsdb_lossy;
+
+#define TSDB_LOSSY_HISTORY_MAX 64
+#define TSDB_LOSSY_TS_NOW INT64_MIN /* for tsdb_series_set_lossy: effective from now (or past newest row if finer) */
+#define TSDB_LOSSY_TS_ALL INT64_MIN /* for tsdb_series_create_lossy: effective for all timestamps */
+
+enum {
+    TSDB_LOSSY_F_ABS = 1u << 0, /* range includes an absolute-error lossy mode (STEP10, STEP2, BOUND) */
+    TSDB_LOSSY_F_REL = 1u << 1, /* range includes a relative-error lossy mode (MANTISSA) */
+};
+
+enum {
+    TSDB_WRITE_EXACT = 1u << 0, /* bypass lossy rounding on write (for repair / exact import) */
+};
+
+#define TSDB_LOSSY_MULTI_MAX 65536u /* max series ids in one tsdb_series_set_lossy_multi call */
+
+/* Get or create a series with an opt-in lossy setting. If `lossy` is NULL or has
+ * mode == TSDB_LOSSY_NONE, creates a lossless series identical to tsdb_series_create_ex.
+ * If the series already exists, returns its id when type, flags and lossy setting match,
+ * or TSDB_ERR_INVALID otherwise. */
+int tsdb_series_create_lossy(tsdb *db, const char *name, tsdb_type type, const char *path, uint32_t flags,
+                             const tsdb_lossy *lossy, tsdb_sid *id);
+/* Get or create a series with a full timestamp-ordered lossy history (1..TSDB_LOSSY_HISTORY_MAX entries,
+ * strictly increasing from_ts). Used by import and replication to create a series with its full history
+ * atomically in one step. If the series already exists, accepts idempotent retry only when type, flags,
+ * and every history entry match; otherwise returns TSDB_ERR_INVALID. */
+int tsdb_series_create_lossy_history(tsdb *db, const char *name, tsdb_type type, const char *path, uint32_t flags,
+                                     const tsdb_lossy *hist, size_t n, tsdb_sid *id);
+/* Change an existing float series' lossy setting from `lossy->from_ts` (TSDB_LOSSY_TS_NOW:
+ * current time). When making a series finer (including back to TSDB_LOSSY_NONE), the effective
+ * timestamp is moved past every row the series holds and never below now so no previously
+ * rounded row is ever reported under a tighter bound. `*effective_from_ts` (optional) receives
+ * the durable effective timestamp. */
+int tsdb_series_set_lossy(tsdb *db, tsdb_sid id, const tsdb_lossy *lossy, int64_t *effective_from_ts);
+/* Change the lossy setting of `n` (1..TSDB_LOSSY_MULTI_MAX) distinct float series in list order.
+ * Rejects duplicate ids before recording anything. On partial progress across volumes/batches,
+ * returns TSDB_ERR_PARTIAL with `*done` (optional) set to the count applied; `effective_from_ts`
+ * (optional, length `n`) receives each applied series' durable effective timestamp. */
+int tsdb_series_set_lossy_multi(tsdb *db, const tsdb_sid *ids, size_t n, const tsdb_lossy *lossy,
+                                int64_t *effective_from_ts, size_t *done);
+/* Current (newest) lossy setting of `id` (mode == TSDB_LOSSY_NONE for lossless series). */
+int tsdb_series_lossy(tsdb *db, tsdb_sid id, tsdb_lossy *out);
+/* Full timestamp-ordered lossy setting history of `id` (at most `cap` written; `*count` is total). */
+int tsdb_series_lossy_history(tsdb *db, tsdb_sid id, tsdb_lossy *out, size_t cap, size_t *count);
+/* Conservative upper error bound for `id` over [start, end) from its lossy history. */
+int tsdb_series_lossy_bound(tsdb *db, tsdb_sid id, int64_t start, int64_t end, double *max_abs_error,
+                            double *max_rel_error, uint32_t *flags);
+
+/* Offline historical requantization (tsdb_requantize flags). */
+enum {
+    TSDB_REQUANT_DRY_RUN = 1u << 0, /* estimate bytes & check D19 >10% range guard without modifying LOSSY/data */
+    TSDB_REQUANT_FORCE = 1u << 1,   /* allow step/bound > 10% of observed value range (D19) */
+    TSDB_REQUANT_ALL = 1u << 2,     /* target all float series with active lossy setting (or all floats with spec) */
+};
+
+typedef struct tsdb_requant_stats {
+    uint64_t series_considered; /* float series matching target selection */
+    uint64_t series_rewritten;  /* series with at least one lossless row requantized (or planned on dry-run) */
+    uint64_t series_skipped;    /* lossless (no spec), non-float, or already-lossy-from-all series skipped */
+    uint64_t series_guard_fail; /* series refused by D19 (>10% observed value range without TSDB_REQUANT_FORCE) */
+    uint64_t parts_rewritten;   /* on-disk non-EC parts rewritten (or planned on dry-run) */
+    uint64_t ec_parts_skipped;  /* settled .ec / settling parts skipped cleanly without touching EC metadata */
+    uint64_t rows_rewritten;    /* total rows processed into rewritten parts */
+    uint64_t bytes_before;      /* bytes before requantize (granule bytes on dry-run; part bytes on apply) */
+    uint64_t bytes_after;       /* bytes after requantize (estimated granule bytes on dry-run; part bytes on apply) */
+} tsdb_requant_stats;
+
+typedef struct tsdb_requant_series_report {
+    const char *name;
+    tsdb_type type;
+    tsdb_lossy setting;
+    uint64_t rows;
+    uint64_t bytes_before;
+    uint64_t bytes_after;
+    double val_min;
+    double val_max;
+    double max_abs_error;
+    double max_rel_error;
+    double step_or_bound; /* step for STEP10/STEP2, band for BOUND, 0 for MANTISSA */
+    double range_pct;     /* 100 * step_or_bound / (val_max - val_min), 0 if range == 0 or MANTISSA */
+    int guard_exceeded;   /* non-zero if D19 >10% range guard triggered */
+    int skipped;          /* non-zero if untouched (lossless, non-float, already-lossy, or no eligible rows) */
+} tsdb_requant_series_report;
+
+typedef void (*tsdb_requant_cb)(void *ctx, const tsdb_requant_series_report *rep);
+
+/* Offline, crash-safe requantization of historical lossless rows in `dir`.
+ * Opens `dir` with the exclusive writer lock (returns TSDB_ERR_LOCKED if a live writer owns it;
+ * writer open replays any pending WAL segments into parts) and quiesces any tier settle workers.
+ * Never touches lossless series (TSDB_LOSSY_NONE) unless `spec != NULL`.
+ * Never re-quantizes rows already covered by a lossy history entry (only the lossless prefix
+ * before the series' first lossy entry is quantized once, preventing double rounding and BOUND
+ * drift). Refuses a conflicting `spec` on an already-lossy series even with TSDB_REQUANT_FORCE.
+ * Enforces the D19 guard across all volumes before modifying any volume: refuses a step/bound
+ * exceeding 10% of a series' observed value range with TSDB_ERR_INVALID unless TSDB_REQUANT_FORCE
+ * is set. On TSDB_REQUANT_DRY_RUN, META, LOSSY, and series data are not modified.
+ * On a real run that updates a series (both `spec != NULL` and active-setting `FROM_NOW` runs),
+ * LOSSY history is durably updated from TSDB_LOSSY_TS_ALL before any part is rewritten so every
+ * stored row remains accurately documented by LOSSY. Live read-only followers must be reopened
+ * after an offline requantize because LOSSY may be atomically replaced at the same file size.
+ * Specify either `series_name` OR TSDB_REQUANT_ALL (not both, not neither).
+ * `cb` (optional) receives a per-series report; `out` (optional) receives totals. */
+int tsdb_requantize(const char *dir, const char *series_name, const tsdb_lossy *spec, uint32_t flags,
+                    tsdb_requant_cb cb, void *ctx, tsdb_requant_stats *out);
+
+/* ---- rule-based lossy defaults (docs/design-lossy.md §5.4–§5.5, D16) ----
+ * Rules match series names using tsdb selector kinds: all, prefix, name, glob.
+ * When no rule matches, plain series creation remains 100% lossless (TSDB_LOSSY_NONE).
+ * Explicit settings passed to tsdb_series_create_lossy* override matching rules.
+ * Rules are stored durably in LOSSY (requires=lossy) and replicated via MK_LOSSY. */
+enum {
+    TSDB_LOSSY_SEL_ALL = 0,
+    TSDB_LOSSY_SEL_PREFIX = 1,
+    TSDB_LOSSY_SEL_NAME = 2,
+    TSDB_LOSSY_SEL_GLOB = 3,
+};
+
+enum {
+    TSDB_LOSSY_RULE_EXISTING = 1u << 0, /* apply to existing matching series as well as future ones */
+};
+
+#define TSDB_LOSSY_RULE_PAT_MAX 1024
+#define TSDB_LOSSY_RULE_ALL_VOLUMES 0xffffu /* matches TSDB_VOL_ANY; 0 names the root volume */
+
+typedef struct tsdb_lossy_rule {
+    uint64_t id;                           /* monotonic per-volume rule id (>= 1) */
+    uint32_t volume;                       /* volume index (0 = root) */
+    uint32_t flags;                        /* 0 = future-only, TSDB_LOSSY_RULE_EXISTING = existing + future */
+    uint32_t sel_kind;                     /* TSDB_LOSSY_SEL_ALL .. TSDB_LOSSY_SEL_GLOB */
+    uint32_t first_id;                     /* first local series id created after the rule */
+    tsdb_lossy cfg;                        /* lossy setting (mode, exp, band, from_ts) */
+    char pattern[TSDB_LOSSY_RULE_PAT_MAX]; /* NUL-terminated selector pattern ("" for ALL) */
+} tsdb_lossy_rule;
+
+/* Add a lossy rule on `volume` (or TSDB_LOSSY_RULE_ALL_VOLUMES for every volume).
+ * Volume 0 names the root volume on a single-server database (TSDB_ERR_NOTFOUND on a cluster).
+ * `flags`: 0 (future-only) or TSDB_LOSSY_RULE_EXISTING (existing + future; enforces P3/P4:
+ * skips incompatible series types and refuses finer changes or non-increasing from_ts).
+ * When `volume` is a single volume and `rule_id` is non-NULL, stores the assigned rule id.
+ * Across multiple volumes, returns 0 if all succeeded, first error if none did, or TSDB_ERR_PARTIAL. */
+int tsdb_lossy_rule_add(tsdb *db, uint32_t volume, uint32_t sel_kind, const char *pattern,
+                        const tsdb_lossy *cfg, uint32_t flags, uint64_t *rule_id);
+/* Drop an active rule by `rule_id` on `volume` so future series no longer match it.
+ * Existing series that already received the rule's entry keep their documented history. */
+int tsdb_lossy_rule_drop(tsdb *db, uint32_t volume, uint64_t rule_id);
+/* List active lossy rules on `volume` (or TSDB_LOSSY_RULE_ALL_VOLUMES for every volume).
+ * Writes up to `cap` entries to `out` and sets `*count` to the total active rule count. */
+int tsdb_lossy_rule_list(tsdb *db, uint32_t volume, tsdb_lossy_rule *out, size_t cap, size_t *count);
+
 /* Fast persistent counter helpers (for TSDB_COUNTER series; TSDB_ERR_INVALID for other types).
  * Same-millisecond increments coalesce by summing deltas (clamped to [INT64_MIN + 1, INT64_MAX]).
  * tsdb_counter_total returns the exact clamped sum of deltas in [start, end) (0 if empty). */
@@ -424,6 +594,11 @@ int tsdb_insert_series(tsdb *db, tsdb_sid series, const int64_t *ts, const float
  * calls above are these with a float32 column and no nulls. */
 int tsdb_insert_values(tsdb *db, const tsdb_sid *series, const int64_t *ts, const tsdb_values *values, size_t n);
 int tsdb_insert_series_values(tsdb *db, tsdb_sid series, const int64_t *ts, const tsdb_values *values, size_t n);
+/* Write variants accepting write_flags (0 or TSDB_WRITE_EXACT to bypass lossy rounding). */
+int tsdb_insert_values_ex(tsdb *db, const tsdb_sid *series, const int64_t *ts, const tsdb_values *values, size_t n,
+                          uint32_t write_flags);
+int tsdb_insert_series_values_ex(tsdb *db, tsdb_sid series, const int64_t *ts, const tsdb_values *values, size_t n,
+                                 uint32_t write_flags);
 
 /* ---- deleting ----
  * tsdb_delete_range deletes every value of one series with start <= ts < end.
@@ -445,6 +620,8 @@ int tsdb_insert_series_values(tsdb *db, tsdb_sid series, const int64_t *ts, cons
 int tsdb_delete_range(tsdb *db, tsdb_sid series, int64_t start, int64_t end);
 int tsdb_replace_range(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
                        const tsdb_values *values, size_t n);
+int tsdb_replace_range_ex(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
+                          const tsdb_values *values, size_t n, uint32_t write_flags);
 
 /* ---- retention ----
  * A series' values older than now - limit_ms disappear; 0 (the default)
@@ -919,6 +1096,10 @@ typedef struct tsdb_query_stats {
     uint64_t granules;            /* their granules in the range */
     uint64_t granules_from_stats; /* granules answered from their index entry */
     uint64_t result_rows;         /* rows, or buckets, returned */
+    double max_abs_error;         /* conservative upper bound on absolute error (step/2 or band; 0 if exact) */
+    double max_rel_error;         /* conservative upper bound on relative error (2^-(m+1); 0 if exact) */
+    uint32_t lossy_flags;         /* TSDB_LOSSY_F_* bits covering any lossy mode read (0 = exact) */
+    uint32_t lossy_pad_;
 } tsdb_query_stats;
 void tsdb_last_query_stats(tsdb_query_stats *out);
 
@@ -1188,6 +1369,9 @@ size_t tsdb_struct_size(int kind);
  * number they were written for when they load the library and refuse another.
  *
  * History:
+ *   9: opt-in lossy compression query error bounds (tsdb_query_stats grows by 24 bytes:
+ *      max_abs_error, max_rel_error, lossy_flags + pad), tsdb_series_create_lossy_history,
+ *      tsdb_series_set_lossy_multi
  *   8: v0.12.0: duplicate-by-default timestamps, TSDB_SERIES_UNIQUE_TS, TSDB_COUNTER,
  *      tsdb_series_create_ex, tsdb_series_flags, tsdb_counter_add/_batch/_total
  *   7: tsdb_latest, tsdb_latest_stats and tsdb_get_latest_stats (design-latest.md; the bindings call them)
@@ -1197,7 +1381,7 @@ size_t tsdb_struct_size(int kind);
  *   4: statistics (tsdb_options.stats and stats_sweep_mb_s; design-stats.md steps 1-2)
  *   3: tsdb_options.insert_zstd_level (the struct grows by 8)
  *   2: tsdb_options.pin_index (in what was padding) */
-#define TSDB_ABI_VERSION 8
+#define TSDB_ABI_VERSION 9
 int tsdb_abi_version(void);
 
 /* ---- storage domains and their health (docs/ha.md 15.2) ----

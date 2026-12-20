@@ -6,7 +6,7 @@
  *   jepsen --dir DIR [--nemesis kill|power|pause|eio|misdirect|rot|outage|settle-steps|store-eio|store-stuck|
  *                               store-lost|salvage|fill|single-copy|none] [--seconds 20]
  *          [--clients 8] [--seed N] [--crashfs build/libcrashfs.so] [--outagefs build/liboutagefs.so]
- *          [--workload kv|classes] [--verify-checksums] [--auth] [--feed] [--tier N] [--reencode]
+ *          [--workload kv|classes|lossy] [--verify-checksums] [--auth] [--feed] [--tier N] [--reencode]
  *
  * Tier (--tier N; R7/R15, docs/design-cluster-data.md 10.2, §15.9): the database lives in DIR/db with N store
  * directories in DIR/tier/s0..s(N-1) configured via `tsdb DIR/db tier add` (`TIERS`), with timing overrides in
@@ -282,6 +282,7 @@ static double seconds = 20;
 static uint64_t seed = 1;
 static tsdb_sid ids[MAX_SERIES];
 static bool classes;                /* --workload classes */
+static bool lossy_wl;               /* --workload lossy */
 static bool auth;                   /* --auth: the servers require a login, the clients log in as KV_USER */
 static bool feed;                   /* --feed: the change feed is on (retained WAL segments), checked offline */
 static int feed_checks;             /* directories checked offline */
@@ -7382,6 +7383,8 @@ static int make_volumes(void)
     return rc != 0;
 }
 
+#include "lossy_workload.h"
+
 static int create_series(int from, int to)
 {
     if (from >= to)
@@ -7390,6 +7393,15 @@ static int create_series(int from, int to)
         sleep(1);
     setup_pause();
     tsdbc *c = connect_setup();
+    if (lossy_wl) {
+        if (lwl_setup(c, from, to) != 0) {
+            fprintf(stderr, "jepsen: cannot create lossy series\n");
+            tsdbc_close(c);
+            return 1;
+        }
+        tsdbc_close(c);
+        return 0;
+    }
     for (int s = from; s < to; s++) {
         char name[32];
         snprintf(name, sizeof name, "jepsen.%d", s);
@@ -7800,9 +7812,10 @@ int main(int argc, char **argv)
         case 's': seed = strtoull(optarg, NULL, 10); break;
         case 'f': crashfs = optarg; break;
         case 'w':
-            if (strcmp(optarg, "kv") && strcmp(optarg, "classes"))
+            if (strcmp(optarg, "kv") && strcmp(optarg, "classes") && strcmp(optarg, "lossy"))
                 return 2;
             classes = !strcmp(optarg, "classes");
+            lossy_wl = !strcmp(optarg, "lossy");
             break;
         case 'V': verify = true; break;
         case 'A': auth = true; break;
@@ -7865,16 +7878,17 @@ int main(int argc, char **argv)
                 (tier_nem && outagefs_lib != NULL);
     bool bad_tier_n = tier_n < 0 || tier_n > 16 ||
                       (tier_n && ((t_single_copy ? tier_n != 1 : tier_n < 3) || outage || md || rot || verify)) ||
-                      (tier_nem && (tier_legacy || classes)) || (tier_reencode && (!tier_n || tier_nem));
+                      (tier_nem && (tier_legacy || classes || lossy_wl)) || (tier_reencode && (!tier_n || tier_nem));
     if (!dir || (shim && !outage && !tier_nem && !crashfs) || (need_outagefs && !outagefs_lib) ||
-        (outage && (classes || auth)) || ((md || rot) && classes) || bad_tier_n || (settle_steps && !tier_n) ||
-        wal_sync_ms < 0 ||
+        (lossy_wl && (nclients < 2 || auth)) ||
+        (outage && (classes || lossy_wl || auth)) || ((md || rot) && (classes || lossy_wl)) || bad_tier_n ||
+        (settle_steps && !tier_n) || wal_sync_ms < 0 ||
         (wal_sync_ms > 0 &&
-         (classes || (strcmp(nemesis, "power") && strcmp(nemesis, "kill") && strcmp(nemesis, "none"))))) {
+         (classes || lossy_wl || (strcmp(nemesis, "power") && strcmp(nemesis, "kill") && strcmp(nemesis, "none"))))) {
         fprintf(stderr, "usage: jepsen --dir DIR [--nemesis kill|power|pause|eio|misdirect|rot|outage|settle-steps|\n"
                         "                                   store-eio|store-stuck|store-lost|salvage|fill|single-copy|none]\n"
                         "              [--seconds S] [--clients N] [--seed N] [--crashfs build/libcrashfs.so]\n"
-                        "              [--workload kv|classes] [--verify-checksums]   (misdirect and rot: workload kv)\n"
+                        "              [--workload kv|classes|lossy] [--verify-checksums]   (misdirect and rot: workload kv)\n"
                         "              [--wal-sync-ms MS]   (periodic WAL sync: workload kv under power, kill or none)\n"
                         "              [--auth] [--feed] [--tier N] [--reencode]   (N stores, >= 3 or 1 for single-copy; not with outage,\n"
                         "              misdirect, rot or --verify-checksums; settle-steps and --reencode need --tier)\n"
@@ -7968,7 +7982,7 @@ int main(int argc, char **argv)
         return 2;
     if (outage && make_volumes())
         return 2;
-    if (feed && (outage || md || rot || classes)) {
+    if (feed && (outage || md || rot || classes || lossy_wl)) {
         fprintf(stderr, "jepsen: --feed goes with the kv workload under kill, power, pause and eio\n");
         return 2;
     }
@@ -7994,7 +8008,7 @@ int main(int argc, char **argv)
     }
 
     pthread_t th[256], nem, fr;
-    if (!strcmp(nemesis, "power") && !tier_n) { /* a follower refuses a volume with a tier (D7) */
+    if (!strcmp(nemesis, "power") && !tier_n && !lossy_wl) { /* a follower refuses a volume with a tier (D7) */
         snprintf(flogpath, sizeof flogpath, "%s.follower.log", dir);
         freads = calloc(MAX_FREADS, sizeof *freads);
         atexit(kill_follower);
@@ -8004,7 +8018,7 @@ int main(int argc, char **argv)
     run_start = now_ns();
     JP_PHASE("running (clients and the nemesis)");
     for (int i = 0; i < nclients; i++)
-        pthread_create(&th[i], NULL, client, (void *)(intptr_t)i);
+        pthread_create(&th[i], NULL, lossy_wl ? lwl_client : client, (void *)(intptr_t)i);
     nem_clock = true;
     nem_t0_ns = now_ns();
     if (pthread_create(&watch_th, NULL, watcher, NULL) == 0)
@@ -8102,20 +8116,27 @@ int main(int argc, char **argv)
         (void)system(cmd);
         return 2;
     }
-    uint32_t *final = calloc(koff[nseries], sizeof *final), *again = calloc(koff[nseries], sizeof *again);
+    uint32_t *final = NULL, *again = NULL;
+    lwl_series_snap lsnap1[LWL_NSERIES], lsnap2[LWL_NSERIES];
+    memset(lsnap1, 0, sizeof lsnap1);
+    memset(lsnap2, 0, sizeof lsnap2);
+    if (!lossy_wl) {
+        final = calloc(koff[nseries], sizeof *final);
+        again = calloc(koff[nseries], sizeof *again);
+    }
     if (!damaged) /* misdirect, rot: a database refused while the clients ran has no final state */
         start_server(false);
-    if (!damaged && final_state(final) != 0)
+    if (!damaged && (lossy_wl ? lwl_take_snap(lsnap1) : final_state(final)) != 0)
         damaged = true;
     if (!damaged) {
         stop_server(SIGTERM);
         start_server(false);
     }
-    if (!damaged && final_state(again) != 0)
+    if (!damaged && (lossy_wl ? lwl_take_snap(lsnap2) : final_state(again)) != 0)
         damaged = true;
     if (md || rot)
         scan_cuts();
-    int fv = fport ? check_follower(again) : 0;
+    int fv = (!lossy_wl && fport) ? check_follower(again) : 0;
     stop_server(SIGTERM);
     if (feed && !damaged) {
         feed_check("after the final clean stop", false);
@@ -8134,7 +8155,7 @@ int main(int argc, char **argv)
     }
     for (uint32_t i = 0; i < nr && i < max_ops; i++)
         rok += reads[i].st == ST_OK;
-    if (!(md || rot)) {
+    if (!(md || rot) && !lossy_wl) {
         printf("jepsen %s: %.0f s, %d clients, %d restarts; writes %u ok / %u indeterminate / %u failed, reads %u ok; "
                "%u deletes and %u replaces ok\n",
                nemesis, seconds, nclients, restarts, ok, info, fail, rok, dels, reps);
@@ -8152,7 +8173,7 @@ int main(int argc, char **argv)
      * floors are far below what an honest run makes (least in about 1,000 gate runs: 1,622 writes and 162 deletes and replaces in 20 s, with
      * 16 busy loops on 4 CPUs on ext4; 24,600 and 2,500 on tmpfs; 8 and 0 only with 40 busy loops besides): 100 writes are five times
      * what a server that drops every 20th needs to lose one. */
-    if (!(md || rot) && seconds >= 10) {
+    if (!(md || rot) && !lossy_wl && seconds >= 10) {
         if (ok < KV_MIN_WRITES) {
             INCONCLUSIVE("kv-coverage", "the clients made %u acknowledged writes in %.0f s (at least %d expected): the run tested almost nothing\n",
                          ok, seconds, KV_MIN_WRITES);
@@ -8167,12 +8188,24 @@ int main(int argc, char **argv)
     if (crashfs && !md)
         printf("servers under the shim: %d faulty, %d clean (fallback after a failed start), %d died while starting\n",
                lives_faulty, lives_clean, lives_died_starting);
-    if (!damaged && memcmp(final, again, koff[nseries] * sizeof *final) != 0)
-        VIOLATION("the state changed across a clean restart\n");
-    if (stray_rows)
-        VIOLATION("%d rows at timestamps no write used in the final reads\n", stray_rows);
-    int v = check(damaged ? NULL : final); /* counts the follower's violations too */
-    if (latest_on) {
+    int v = 0;
+    if (lossy_wl) {
+        if (damaged) {
+            VIOLATION("lossy: database damaged or unreadable at final check\n");
+            v++;
+        } else {
+            v += lwl_check(lsnap1, lsnap2);
+        }
+        lwl_free_snap(lsnap1);
+        lwl_free_snap(lsnap2);
+    } else {
+        if (!damaged && memcmp(final, again, koff[nseries] * sizeof *final) != 0)
+            VIOLATION("the state changed across a clean restart\n");
+        if (stray_rows)
+            VIOLATION("%d rows at timestamps no write used in the final reads\n", stray_rows);
+        v = check(damaged ? NULL : final); /* counts the follower's violations too */
+    }
+    if (latest_on && !lossy_wl) {
         printf("latest: %u null writes ok, %d answers checked, %d final answers checked, %d answers wrong\n", nulls_ok,
                latest_ok_answers, latest_final_checked, latest_violations + latest_final_problems);
         if (seconds >= 10 && latest_ok_answers == 0) {

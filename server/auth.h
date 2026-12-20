@@ -153,6 +153,8 @@ bool auth_conn_super(const auth_conn *a);
 uint16_t auth_tenant(const auth_conn *a);
 bool auth_tenants_full(const auth_conn *a);
 bool auth_tenant_visible(const auth_conn *a, const char *prefix, size_t len);
+/* Checks whether `a` holds `need` covering selector `(sel_kind, pat[0..len))` (D8: lossy rules). */
+bool auth_selector_right(const auth_conn *a, uint32_t sel_kind, const char *pat, size_t len, uint8_t need);
 /* A forwarded request's owner (S2-2, fwdreq.h): the pseudo-connection runs as user uid of this server's users, logged
  * in, its rights checked here as for a direct request (every check after the login is the same). 0, or TSDB_ERR_DENIED
  * when this server has no such user (the caller has already made sure its users are not behind the entry node's). */

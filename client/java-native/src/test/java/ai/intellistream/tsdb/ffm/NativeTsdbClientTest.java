@@ -320,6 +320,19 @@ class NativeTsdbClientTest {
             assertEquals(86_400_000L * 90, nat.retention(future));
             nat.setRetentionAll(0);
             assertEquals(0, nat.retention(future));
+
+            // Opt-in lossy compression & query error bounds
+            long lossy = nat.createLossySeries("nat.lossy.s1", ValueType.FLOAT64, null, 0,
+                    ai.intellistream.tsdb.LossyConfig.step10(1));
+            assertEquals(ai.intellistream.tsdb.LossyMode.STEP10, nat.seriesLossy(lossy).mode());
+            nat.insertSeriesValues(lossy, new long[] {T0}, Column.ofDoubles(new double[] {12.3456}));
+            List<Bucket> lbk = nat.queryAgg(lossy, T0, T0 + 1000, 0);
+            assertEquals(1, lbk.get(0).count());
+            QueryStats lqs = nat.lastQueryStats();
+            assertTrue(lqs.isLossy() && lqs.lossyFlags() == ai.intellistream.tsdb.LossyConfig.F_ABS
+                    && Math.abs(lqs.maxAbsError() - 0.05) < 1e-12);
+            assertEquals(1, nat.seriesLossyHistory(lossy).size());
+            assertTrue(nat.seriesLossyBound(lossy, T0, T0 + 1000).isLossy());
         }
     }
 

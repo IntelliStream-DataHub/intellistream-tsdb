@@ -475,3 +475,32 @@ def test_result_classes_are_the_embedded_modules_own(tmp_path):
         b = db.query_agg(s, None, None, 1000)
     assert type(b) is tsdb_embedded.Buckets and type(b).__module__ == "tsdb_embedded"
     assert tsdb_embedded.Buckets is not tsdb_client.Buckets
+
+
+def test_opt_in_lossy_compression_and_query_bounds(tmp_path):
+    with Db(tmp_path / "db", fsync=False, merge_threads=0) as db:
+        exact = db.series_create("pye.lossy.default", "float64")
+        assert db.series_lossy(exact).mode == "none"
+        s = db.create_lossy_series("pye.lossy.s1", "float64", tsdb_embedded.LossyConfig.step10(1))
+        db.insert_series_values(s, [T0], [12.3456])
+        db.insert_series_exact(s, [T0 + 1000], [12.3456])
+        b = db.query_agg(s, T0, T0 + 2000, 0)
+        assert len(b) == 1 and b[0].count == 2
+        st = db.last_query_stats()
+        assert st.is_lossy and st.lossy_flags == tsdb_embedded.LOSSY_F_ABS and abs(st.max_abs_error - 0.05) < 1e-12
+        bnd = db.series_lossy_bound(s, T0, T0 + 2000)
+        assert bnd.is_lossy and abs(bnd.max_abs_error - 0.05) < 1e-12
+        eff = db.set_lossy(s, tsdb_embedded.LossyConfig.step10(0, from_ts=T0 + 5000))
+        assert eff == T0 + 5000
+        assert len(db.series_lossy_history(s)) == 2
+
+        rid = db.lossy_rule_add("prefix:pye.rule/", tsdb_embedded.LossyConfig.bound(0.05), volume=0)
+        assert rid >= 1
+        rs1 = db.series_create("pye.rule/s1", "float64")
+        assert db.series_lossy(rs1).mode == "bound"
+        rules = db.lossy_rule_list(0)
+        assert len(rules) == 1 and rules[0].id == rid and rules[0].selector == "prefix:pye.rule/"
+        db.lossy_rule_drop(rid, volume=0)
+        assert db.lossy_rule_list(0) == []
+        rs2 = db.series_create("pye.rule/s2", "float64")
+        assert db.series_lossy(rs2).mode == "none"

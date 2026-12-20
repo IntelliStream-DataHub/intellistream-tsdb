@@ -284,14 +284,42 @@
  *               Requires TSDB_RIGHT_RETENTION on `all`. Sets persistent default retention for existing + future series.
  *   SET_RETENTION_MULTI (52) u32 count (1..TSDB_RETENTION_MULTI_MAX), u32 0, i64 limit_ms, count x u64 series_id -> (nothing)
  *               Requires TSDB_RIGHT_RETENTION on every listed series.
+ *
+ * Version 17 (opt-in per-series error-bounded lossy compression; TSDB_PROTOCOL_MIN stays 16):
+ *   A lossy wire record (TSDB_LOSSY_WIRE_REC = 24 bytes):
+ *     u8 mode (0=NONE, 1=STEP10, 2=STEP2, 3=MANTISSA, 4=BOUND), i8 exp, u16 0, u32 0, i64 from_ts, f64 band (0 unless BOUND).
+ *   LAST_STATS (19) on connections whose HELLO negotiated >= 17 replies TSDB_STATS_REPLY_V17 (112 bytes):
+ *     the 88-byte v16 body followed by f64 max_abs_error, f64 max_rel_error, u32 lossy_flags (TSDB_LOSSY_F_*), u32 0.
+ *     Connections on protocol 16 still receive TSDB_STATS_REPLY (88 bytes). QUERY_LATEST also populates LAST_STATS.
+ *   INSERT_VALUES (14) and REPLACE_RANGE (26) accept flag TSDB_EXACT (8) on protocol >= 17 to bypass lossy rounding
+ *     (TSDB_WRITE_EXACT). Requires TSDB_RIGHT_RETENTION in addition to the op's write rights on every series written.
+ *   SERIES_LOSSY_SET (55)       u64 series_id, 24B lossy record -> i64 effective_from_ts. Requires TSDB_RIGHT_RETENTION.
+ *   SERIES_LOSSY_SET_MULTI (56) u32 count (1..TSDB_LOSSY_MULTI_MAX), u8 mode, i8 exp, u16 0, i64 from_ts, f64 band,
+ *                               count x u64 series_id -> count x i64 effective_from_ts (or TSDB_ERR_PARTIAL with
+ *                               protocol-13 partial bitmap where bits [done..count) are set). Requires TSDB_RIGHT_RETENTION.
+ *   SERIES_LOSSY_GET (57)       u64 series_id -> 24B active lossy record. Requires TSDB_RIGHT_READ.
+ *   SERIES_LOSSY_HISTORY (58)   u64 series_id -> u32 count, u32 0, count x 24B lossy records. Requires TSDB_RIGHT_READ.
+ *   SERIES_CREATE_LOSSY (59)    u8 type, u8 flags, u16 name_len, name, u16 path_len, path, u32 nhist (1..TSDB_LOSSY_HISTORY_MAX),
+ *                               u32 0, nhist x 24B lossy records -> u64 series_id. Requires TSDB_RIGHT_CREATE | TSDB_RIGHT_RETENTION.
+ *   SERIES_LOSSY_BOUND (60)     u64 series_id, i64 start, i64 end -> f64 max_abs_error, f64 max_rel_error, u32 flags, u32 0.
+ *                               Requires TSDB_RIGHT_READ.
+ *   LOSSY_RULE_ADD (61)         u32 volume (0=root, TSDB_VOL_ANY=all), u32 sel_kind, u32 flags, u16 pat_len, u16 0,
+ *                               24B lossy record, pat[pat_len] -> u64 rule_id (0 when TSDB_VOL_ANY).
+ *                               Requires TSDB_RIGHT_RETENTION on the selector (`all` for ALL rules).
+ *   LOSSY_RULE_DROP (62)        u32 volume, u32 0, u64 rule_id -> (nothing).
+ *                               Requires TSDB_RIGHT_RETENTION on the rule's selector.
+ *   LOSSY_RULE_LIST (63)        u32 volume (0=root, TSDB_VOL_ANY=all), u32 0 -> u32 count, u32 0, count x rule wire record:
+ *                               (u64 id, u32 volume, u32 flags, u32 sel_kind, u32 first_id, 24B lossy record,
+ *                                u16 pat_len, u16 0, u32 0, pat[pat_len] zero-padded to 8 bytes).
+ *                               Requires login; returns rules covered by caller's READ or RETENTION rights.
  */
 #ifndef TSDB_PROTOCOL_H
 #define TSDB_PROTOCOL_H
 
 #include <stdint.h>
 
-#define TSDB_PROTOCOL_VERSION 16
-#define TSDB_PROTOCOL_MIN 16 /* v0.12.0 breaking protocol (SERIES_CREATE flags, TSDB_COUNTER, TSDB_IDEMP) */
+#define TSDB_PROTOCOL_VERSION 17
+#define TSDB_PROTOCOL_MIN 16 /* v0.12.0 breaking protocol (SERIES_CREATE flags, TSDB_COUNTER, TSDB_IDEMP); v17 adds lossy */
 #define TSDB_DEFAULT_PORT 7070
 #define TSDB_MAX_FRAME (256u << 20)
 #define TSDB_FRAME_HEADER 9 /* length + id + op */
@@ -347,7 +375,16 @@
     X(SET_RETENTION_ALL, 51, set_retention_all)            \
     X(SET_RETENTION_MULTI, 52, set_retention_multi)        \
     X(SERIES_FLAGS, 53, series_flags)                      \
-    X(SERIES_LIST, 54, series_list)
+    X(SERIES_LIST, 54, series_list)                        \
+    X(SERIES_LOSSY_SET, 55, series_lossy_set)              \
+    X(SERIES_LOSSY_SET_MULTI, 56, series_lossy_set_multi)  \
+    X(SERIES_LOSSY_GET, 57, series_lossy_get)              \
+    X(SERIES_LOSSY_HISTORY, 58, series_lossy_history)      \
+    X(SERIES_CREATE_LOSSY, 59, series_create_lossy)        \
+    X(SERIES_LOSSY_BOUND, 60, series_lossy_bound)          \
+    X(LOSSY_RULE_ADD, 61, lossy_rule_add)                  \
+    X(LOSSY_RULE_DROP, 62, lossy_rule_drop)                \
+    X(LOSSY_RULE_LIST, 63, lossy_rule_list)
 
 #define TSDB_OP_ENUM_(name, num, metric) TSDB_OP_##name = num,
 enum { TSDB_OP_REPLY = 0, TSDB_OPS(TSDB_OP_ENUM_) };
@@ -415,10 +452,16 @@ enum { TSDB_ROLE_NONE = 0, TSDB_ROLE_OWNER = 1, TSDB_ROLE_STANDBY = 2, TSDB_ROLE
 #define TSDB_IDEMP_HEADER 16   /* v16: u64 seq, u32 attempt, u32 0 (after VALUES/REPLACE header when TSDB_IDEMP set) */
 #define TSDB_SESSION_LEN 16    /* v16: client session id carried in HELLO */
 #define TSDB_SERIES_LIST_MAX 65536u /* v16: max entries per SERIES_LIST reply */
-#define TSDB_STATS_REPLY 88 /* bytes in a LAST_STATS reply after the status */
+#define TSDB_STATS_REPLY 88     /* bytes in a protocol-16 LAST_STATS reply after the status */
+#define TSDB_STATS_REPLY_V17 112 /* bytes in a protocol-17 LAST_STATS reply (+24B lossy error bounds) */
+#define TSDB_LOSSY_WIRE_REC 24  /* u8 mode, i8 exp, u16 0, u32 0, i64 from_ts, f64 band */
+#define TSDB_LOSSY_RULE_WIRE_HDR 56 /* u64 id, u32 vol, u32 flags, u32 sel_kind, u32 first_id, 24B lossy, u16 pat_len, u16 0, u32 0 */
+#define TSDB_LOSSY_RULE_EXISTING_WIRE 1u
+#define TSDB_LOSSY_RULE_PAT_MAX_WIRE 1024u
 #define TSDB_VALID 1  /* flags: a validity bitmap follows the values */
 #define TSDB_PACKED 2 /* flags: the arrays are packed and zstd compressed (version 3) */
 #define TSDB_IDEMP 4  /* flags: TSDB_IDEMP_HEADER (seq, attempt, 0) precedes payload (version 16) */
+#define TSDB_EXACT 8  /* flags: bypass lossy rounding on write (TSDB_WRITE_EXACT, version 17) */
 
 #define TSDB_LATEST_HEADER 16            /* QUERY_LATEST bytes before the arrays (version 14) */
 #define TSDB_LATEST_MAX_IDS 1048576u     /* ids in one QUERY_LATEST (1 << 20) */

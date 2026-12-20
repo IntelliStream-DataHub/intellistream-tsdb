@@ -74,7 +74,14 @@ int feed_scan_retained(int dirfd, uint64_t *segments, uint64_t *bytes);
  * "feed" (the change feed, this file), "cluster" (a cluster volume's directory: opened only by its tsdbd, never alone
  * or as a local volume; design-cluster.md §11.1) and "replica" (the replica's own files beside the engine's: RSTATE,
  * stage_*, REPL and what a deposed leader keeps, which an older binary would ignore; src/replica.h). */
-enum { META_REQ_FEED = 1, META_REQ_CLUSTER = 2, META_REQ_REPLICA = 4, META_REQ_TIER = 8, META_REQ_EC = 16 };
+enum {
+    META_REQ_FEED = 1,
+    META_REQ_CLUSTER = 2,
+    META_REQ_REPLICA = 4,
+    META_REQ_TIER = 8,
+    META_REQ_EC = 16,
+    META_REQ_LOSSY = 32,
+};
 /* "ec" (R8, E17): an erasure-coded cluster volume (requires=cluster,tier,ec; written only by the attach of a cluster
  * volume with redundancy EC): its WAL may hold the markers GC and DIGEST (marker.h), which the open of a volume without
  * the word refuses, and its .ec records carry ppos and stripe_version (ecpart.c record_valid). */
@@ -87,6 +94,8 @@ int meta_tier_require(int dirfd, bool sync, const char *vuuid_line);
 /* META with the words `add` (META_REQ_*) in its requires= line, every other word kept: the same rewrite as above
  * (r8f's attach writes cluster,tier,ec through it; tests make such volumes). */
 int meta_require(int dirfd, bool sync, unsigned add);
+/* Same on a running engine: serializes under db->meta_lock and syncs dir via eng_sync_dir (fail-stop safe). */
+int meta_require_eng(struct eng *db, unsigned add);
 void meta_requires_parse(const char *meta_text, unsigned *feats, char *unknown, size_t cap);
 /* The cluster path's leave to open a directory whose META says requires=cluster: per thread, set around the open
  * (tsdbd's cluster volumes, and checkers that open a replica directory in-process, read-only). Without it such an

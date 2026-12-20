@@ -362,9 +362,18 @@ static void usage(void)
             "                                     long it held (step; --linear: interpolated), not\n"
             "                                     across gaps over --max-gap; columns twa, area\n"
             "                                     (value x ms), covered_ms, count\n"
-            "  create <series> [path] [--type T] [--unique-ts]  create a series of type T (float32, float64,\n"
-            "                                     int64, bool, state, counter), in volume <path> if given\n"
-            "                                     (an existing volume: see volume add)\n"
+            "  create <series> [path] [--type T] [--unique-ts] [--lossy SPEC]\n"
+            "                                     create a series of type T (float32, float64, int64, bool,\n"
+            "                                     state, counter), lossless by default; --lossy opts in\n"
+            "                                     (step10:E, step2:E, mantissa:M, bound:E, none); also --server\n"
+            "  lossy <series> [SPEC [--from TS]]  show or set a series' opt-in lossy compression; also --server\n"
+            "  lossy rule add <sel> <SPEC> [--volume N|all] [--existing] [--from TS|all|now]\n"
+            "                                     add rule (default --volume all; also --server)\n"
+            "  lossy rule drop <id> [--volume N]  drop a lossy rule by id (default --volume 0; also --server)\n"
+            "  lossy rule list [--volume N|all]   list active lossy rules (default --volume all; also --server)\n"
+            "  requantize [SERIES | --all] [--spec SPEC] [--dry-run] [--force]\n"
+            "                                     offline rewrite of on-disk parts using active lossy setting\n"
+            "                                     (or --spec); --dry-run estimates bytes & checks >10%% guard\n"
             "  series                             list series (type, volume, partition class)\n"
             "  volume add <path>                  add a volume: a directory for series of their own\n"
             "                                     (e.g. one per disk or NFS mount); also while tsdbd runs\n"
@@ -677,16 +686,46 @@ static int cmd_import(tsdb *db, const char *fixed_series, FILE *in)
 
 /* ------------------------------------------------------------------- query */
 
+typedef struct raw_state_row {
+    int64_t ts;
+    uint32_t code;
+    uint8_t is_null;
+} raw_state_row;
+
 typedef struct raw_out {
     FILE *f;
     size_t n;
     tsdb *db;
+    tsdbc *c;
     tsdb_sid series;
+    raw_state_row *srows; /* buffered remote TSDB_STATE rows: resolved only after query stream completes */
+    size_t srows_n, srows_cap;
 } raw_out;
 
 static int print_raw(void *ctx, const int64_t *ts, const tsdb_values *col, size_t n)
 {
     raw_out *o = ctx;
+    if (o->c && col->type == TSDB_STATE) {
+        /* Never issue tsdbc_state_name() inside a streaming read_values callback on the same tsdbc connection:
+         * buffer the rows and resolve distinct state codes once the query reply finishes. */
+        if (o->srows_n + n > o->srows_cap) {
+            size_t cap = o->srows_cap ? o->srows_cap : 1024;
+            while (cap < o->srows_n + n)
+                cap *= 2;
+            raw_state_row *nr = realloc(o->srows, cap * sizeof *nr);
+            if (!nr)
+                return TSDB_ERR_NOMEM;
+            o->srows = nr;
+            o->srows_cap = cap;
+        }
+        const uint32_t *codes = (const uint32_t *)col->values;
+        for (size_t i = 0; i < n; i++) {
+            uint8_t is_null = col->valid && !((col->valid[i >> 3] >> (i & 7)) & 1);
+            o->srows[o->srows_n++] = (raw_state_row){ts[i], is_null ? 0u : codes[i], is_null};
+        }
+        o->n += n;
+        return 0;
+    }
     char tb[40];
     for (size_t i = 0; i < n; i++) {
         format_time(ts[i], tb, sizeof tb);
@@ -712,6 +751,67 @@ static int print_raw(void *ctx, const int64_t *ts, const tsdb_values *col, size_
     return 0;
 }
 
+static void flush_remote_states(raw_out *o)
+{
+    if (!o->srows_n) {
+        free(o->srows);
+        o->srows = NULL;
+        return;
+    }
+    struct {
+        uint32_t code;
+        char *name;
+    } *cache = NULL;
+    size_t nc = 0, cap = 0;
+    char *sbuf = malloc(65536);
+    if (!sbuf)
+        die("query", TSDB_ERR_NOMEM);
+    char tb[40];
+    for (size_t i = 0; i < o->srows_n; i++) {
+        format_time(o->srows[i].ts, tb, sizeof tb);
+        if (o->srows[i].is_null) {
+            fprintf(o->f, "%s\t\\N\n", tb);
+            continue;
+        }
+        uint32_t code = o->srows[i].code;
+        const char *name = NULL;
+        for (size_t j = 0; j < nc; j++) {
+            if (cache[j].code == code) {
+                name = cache[j].name;
+                break;
+            }
+        }
+        if (!name) {
+            int rc = tsdbc_state_name(o->c, o->series, code, sbuf, 65536);
+            if (rc != 0 && rc != TSDB_ERR_NOTFOUND)
+                die("state_name", rc);
+            if (nc == cap) {
+                size_t ncap = cap ? cap * 2 : 32;
+                void *p = realloc(cache, ncap * sizeof *cache);
+                if (!p)
+                    die("query", TSDB_ERR_NOMEM);
+                cache = p;
+                cap = ncap;
+            }
+            cache[nc].code = code;
+            cache[nc].name = strdup(rc == 0 ? sbuf : "?");
+            if (!cache[nc].name)
+                die("query", TSDB_ERR_NOMEM);
+            name = cache[nc++].name;
+        }
+        fprintf(o->f, "%s\t", tb);
+        put_name(o->f, name);
+        fputc('\n', o->f);
+    }
+    for (size_t j = 0; j < nc; j++)
+        free(cache[j].name);
+    free(cache);
+    free(sbuf);
+    free(o->srows);
+    o->srows = NULL;
+    o->srows_n = o->srows_cap = 0;
+}
+
 /* 1234567 -> "1.23 million", ClickHouse style */
 static void readable(double x, const char *unit, char *buf, size_t len)
 {
@@ -735,11 +835,31 @@ static void readable_bytes(double b, char *buf, size_t len)
     snprintf(buf, len, "%.2f %s", b, u[k]);
 }
 
-/* What the query did, as ClickHouse's client reports it, plus where the rows came from. */
-static void print_stats(const char *what)
+static void print_lossy_notice(const tsdb_query_stats *st)
 {
-    tsdb_query_stats st;
-    tsdb_last_query_stats(&st);
+    if (!st || !st->lossy_flags)
+        return;
+    bool has_abs = (st->lossy_flags & TSDB_LOSSY_F_ABS) != 0 && st->max_abs_error > 0.0;
+    bool has_rel = (st->lossy_flags & TSDB_LOSSY_F_REL) != 0 && st->max_rel_error > 0.0;
+    if (has_abs && has_rel)
+        fprintf(stderr, "values within ±%.12g and ±%.6g%% (lossy)\n", st->max_abs_error, st->max_rel_error * 100.0);
+    else if (has_abs)
+        fprintf(stderr, "values within ±%.12g (lossy)\n", st->max_abs_error);
+    else if (has_rel)
+        fprintf(stderr, "values within ±%.6g%% (lossy)\n", st->max_rel_error * 100.0);
+}
+
+/* What the query did, as ClickHouse's client reports it, plus where the rows came from. */
+static void print_stats_impl(tsdbc *c, const char *what)
+{
+    tsdb_query_stats st = {0};
+    if (c) {
+        int rc = tsdbc_last_query_stats(c, &st);
+        if (rc != 0)
+            die("last_query_stats", rc);
+    } else {
+        tsdb_last_query_stats(&st);
+    }
     double t = st.elapsed_s > 0 ? st.elapsed_s : 1e-9;
     char rows[48], bytes[32], rate[48], brate[32], read[32];
     readable((double)st.rows, " rows", rows, sizeof rows);
@@ -753,6 +873,7 @@ static void print_stats(const char *what)
             " rows decoded from %s, %" PRIu64 " in memory\n",
             st.result_rows, what, st.elapsed_s < 0.01 ? 6 : 3, st.elapsed_s, rows, bytes, rate, brate, st.parts, st.granules,
             st.granules_from_stats, st.rows_decoded, read, st.memtable_rows);
+    print_lossy_notice(&st);
 }
 
 /* "15m", "6h", "1d", "1w", "1mo", "1q", "1y" -> a group; plain numbers and
@@ -780,15 +901,17 @@ static bool parse_group(const char *s, tsdb_group *g, int64_t *interval_ms)
     return parse_interval(s, interval_ms) && *interval_ms > 0;
 }
 
-static int query_twa(tsdb *db, tsdb_sid id, int64_t start, int64_t end, const tsdb_group *g, int64_t interval,
+static int query_twa(tsdb *db, tsdbc *c, tsdb_sid id, int64_t start, int64_t end, const tsdb_group *g, int64_t interval,
                      tsdb_twa_opts *tw, const tsdb_query_opts *q)
 {
     tw->order = q->order;
     tw->limit = q->limit;
     tsdb_twa_bucket *b;
     size_t nb;
-    int rc = g ? tsdb_query_twa_group_local(db, id, start, end, g, tw, &b, &nb)
-               : tsdb_query_twa(db, id, start, end, interval, tw, &b, &nb);
+    int rc = c ? (g ? tsdbc_query_twa_group(c, id, start, end, g, tw, &b, &nb)
+                    : tsdbc_query_twa(c, id, start, end, interval, tw, &b, &nb))
+               : (g ? tsdb_query_twa_group_local(db, id, start, end, g, tw, &b, &nb)
+                    : tsdb_query_twa(db, id, start, end, interval, tw, &b, &nb));
     if (rc)
         die("query", rc);
     printf("time\ttwa\tarea\tcovered_ms\tcount\n");
@@ -802,11 +925,11 @@ static int query_twa(tsdb *db, tsdb_sid id, int64_t start, int64_t end, const ts
         printf("%s\t%s\t%.17g\t%" PRId64 "\t%" PRIu64 "\n", tb, twa, b[i].area, b[i].covered_ms, b[i].count);
     }
     free(b);
-    print_stats("buckets");
+    print_stats_impl(c, "buckets");
     return 0;
 }
 
-static int cmd_query(tsdb *db, int argc, char **argv)
+static int cmd_query_impl(tsdb *db, tsdbc *c, int argc, char **argv)
 {
     /* positional arguments, then --tz, --desc, --limit anywhere after them */
     const char *pos[5] = {0};
@@ -845,7 +968,7 @@ static int cmd_query(tsdb *db, int argc, char **argv)
     if (npos < 3)
         usage();
     tsdb_sid id;
-    int rc = tsdb_series_lookup(db, pos[0], &id);
+    int rc = c ? tsdbc_series(c, pos[0], 0, &id) : tsdb_series_lookup(db, pos[0], &id);
     if (rc == TSDB_ERR_NOTFOUND)
         return 0; /* unknown series: empty result */
     if (rc)
@@ -866,10 +989,15 @@ static int cmd_query(tsdb *db, int argc, char **argv)
         grouped = g.unit != 0;
     }
     if (strcmp(mode, "raw") == 0) {
-        raw_out o = {stdout, 0, db, id};
-        if ((rc = tsdb_query_values(db, id, start, end, &q, print_raw, &o)) != 0)
+        raw_out o = {.f = stdout, .db = db, .c = c, .series = id};
+        rc = c ? tsdbc_query_values(c, id, start, end, &q, print_raw, &o)
+               : tsdb_query_values(db, id, start, end, &q, print_raw, &o);
+        if (rc != 0) {
+            free(o.srows);
             die("query", rc);
-        print_stats("rows");
+        }
+        flush_remote_states(&o);
+        print_stats_impl(c, "rows");
         return 0;
     }
     if (strcmp(mode, "lttb") == 0) { /* the points that keep the shape, printed like raw */
@@ -880,14 +1008,19 @@ static int cmd_query(tsdb *db, int argc, char **argv)
             fprintf(stderr, "tsdb: lttb needs a number of points, at least 3\n");
             return 1;
         }
-        raw_out o = {stdout, 0, db, id};
-        if ((rc = tsdb_query_lttb_ex(db, id, start, end, (size_t)n, &q, print_raw, &o)) != 0)
+        raw_out o = {.f = stdout, .db = db, .c = c, .series = id};
+        rc = c ? tsdbc_query_lttb_ex(c, id, start, end, (size_t)n, &q, print_raw, &o)
+               : tsdb_query_lttb_ex(db, id, start, end, (size_t)n, &q, print_raw, &o);
+        if (rc != 0) {
+            free(o.srows);
             die("query", rc);
-        print_stats("rows");
+        }
+        flush_remote_states(&o);
+        print_stats_impl(c, "rows");
         return 0;
     }
     if (strcmp(mode, "twa") == 0)
-        return query_twa(db, id, start, end, grouped ? &g : NULL, interval, &tw, &q);
+        return query_twa(db, c, id, start, end, grouped ? &g : NULL, interval, &tw, &q);
     /* the spread costs a second pass over the rows: asked for only by the modes that print it */
     static const char *const spread_modes[] = {"all", "range", "stddev", "stddev_pop", "stddev_samp",
                                                "var", "var_pop", "var_samp"};
@@ -902,17 +1035,29 @@ static int cmd_query(tsdb *db, int argc, char **argv)
     tsdb_bucket *pb = NULL;
     size_t nb = 0;
     if (spread) {
-        if (grouped)
-            rc = tsdb_query_spread_group_local(db, id, start, end, &g, &q, &b, &nb);
-        else
-            rc = tsdb_query_spread(db, id, start, end, interval, &q, &b, &nb);
+        if (c) {
+            rc = grouped ? tsdbc_query_spread_group(c, id, start, end, &g, &q, &b, &nb)
+                         : tsdbc_query_spread(c, id, start, end, interval, &q, &b, &nb);
+        } else {
+            rc = grouped ? tsdb_query_spread_group_local(db, id, start, end, &g, &q, &b, &nb)
+                         : tsdb_query_spread(db, id, start, end, interval, &q, &b, &nb);
+        }
     } else {
-        if (grouped)
-            rc = tsdb_query_group_local(db, id, start, end, &g, &q, &pb, &nb);
-        else if (interval)
-            rc = tsdb_query_agg_ex(db, id, start, end, interval, &q, &pb, &nb);
-        else
-            rc = tsdb_query_group_ex(db, id, start, end, NULL, &q, &pb, &nb);
+        if (c) {
+            if (grouped)
+                rc = tsdbc_query_group(c, id, start, end, &g, &q, &pb, &nb);
+            else if (interval)
+                rc = tsdbc_query_agg_ex(c, id, start, end, interval, &q, &pb, &nb);
+            else
+                rc = tsdbc_query_group(c, id, start, end, NULL, &q, &pb, &nb);
+        } else {
+            if (grouped)
+                rc = tsdb_query_group_local(db, id, start, end, &g, &q, &pb, &nb);
+            else if (interval)
+                rc = tsdb_query_agg_ex(db, id, start, end, interval, &q, &pb, &nb);
+            else
+                rc = tsdb_query_group_ex(db, id, start, end, NULL, &q, &pb, &nb);
+        }
         /* one loop below prints both */
         if (rc == 0 && (b = calloc(nb ? nb : 1, sizeof *b)) == NULL)
             rc = TSDB_ERR_NOMEM;
@@ -923,7 +1068,9 @@ static int cmd_query(tsdb *db, int argc, char **argv)
     if (rc)
         die("query", rc);
     tsdb_type type = TSDB_FLOAT32;
-    tsdb_series_type(db, id, &type);
+    rc = c ? tsdbc_series_type(c, id, &type) : tsdb_series_type(db, id, &type);
+    if (rc)
+        die(pos[0], rc);
     bool all = strcmp(mode, "all") == 0, ints = type == TSDB_INT64 || type == TSDB_BOOL || type == TSDB_COUNTER;
     if (all)
         printf("time\tcount\tsum\tmin\tmax\tavg\trange\tstddev_pop\tstddev_samp\n");
@@ -978,10 +1125,12 @@ static int cmd_query(tsdb *db, int argc, char **argv)
         else
             usage();
     }
-    print_stats("buckets");
+    print_stats_impl(c, "buckets");
     free(b);
     return 0;
 }
+
+static int cmd_query(tsdb *db, int argc, char **argv) { return cmd_query_impl(db, NULL, argc, argv); }
 
 /* -------------------------------------------------------------- inspection */
 
@@ -1007,6 +1156,68 @@ static void human(double bytes, char *buf, size_t len)
         i++;
     }
     snprintf(buf, len, "%.2f %s", bytes, u[i]);
+}
+
+static bool parse_lossy_spec(const char *s, tsdb_lossy *out)
+{
+    memset(out, 0, sizeof *out);
+    out->from_ts = TSDB_LOSSY_TS_ALL;
+    if (strcmp(s, "none") == 0 || strcmp(s, "off") == 0) {
+        out->mode = TSDB_LOSSY_NONE;
+        return true;
+    }
+    char *ep = NULL;
+    if (strncmp(s, "step10:", 7) == 0) {
+        long v = strtol(s + 7, &ep, 10);
+        if (!ep || *ep != '\0' || s[7] == '\0' || v < -100 || v > 100)
+            return false;
+        out->mode = TSDB_LOSSY_STEP10;
+        out->exp = (int32_t)v;
+        return true;
+    }
+    if (strncmp(s, "step2:", 6) == 0) {
+        long v = strtol(s + 6, &ep, 10);
+        if (!ep || *ep != '\0' || s[6] == '\0' || v < -100 || v > 100)
+            return false;
+        out->mode = TSDB_LOSSY_STEP2;
+        out->exp = (int32_t)v;
+        return true;
+    }
+    if (strncmp(s, "mantissa:", 9) == 0) {
+        long v = strtol(s + 9, &ep, 10);
+        if (!ep || *ep != '\0' || s[9] == '\0' || v < 1 || v > 64)
+            return false;
+        out->mode = TSDB_LOSSY_MANTISSA;
+        out->exp = (int32_t)v;
+        return true;
+    }
+    if (strncmp(s, "bound:", 6) == 0) {
+        double v = strtod(s + 6, &ep);
+        if (!ep || *ep != '\0' || s[6] == '\0' || !isfinite(v) || !(v > 0.0))
+            return false;
+        out->mode = TSDB_LOSSY_BOUND;
+        out->band = v;
+        return true;
+    }
+    return false;
+}
+
+static void format_lossy_spec(const tsdb_lossy *l, char *buf, size_t cap)
+{
+    switch (l->mode) {
+    case TSDB_LOSSY_NONE: snprintf(buf, cap, "none (lossless)"); break;
+    case TSDB_LOSSY_STEP10:
+        snprintf(buf, cap, "step10:%d (abs <= %.6g)", l->exp, 0.5 * pow(10.0, -(double)l->exp));
+        break;
+    case TSDB_LOSSY_STEP2:
+        snprintf(buf, cap, "step2:%d (abs <= %.6g)", l->exp, 0.5 * ldexp(1.0, -l->exp));
+        break;
+    case TSDB_LOSSY_MANTISSA:
+        snprintf(buf, cap, "mantissa:%d (rel <= %.6g)", l->exp, ldexp(1.0, -(l->exp + 1)));
+        break;
+    case TSDB_LOSSY_BOUND: snprintf(buf, cap, "bound:%.6g (abs <= %.6g)", l->band, l->band); break;
+    default: snprintf(buf, cap, "unknown(%d)", (int)l->mode); break;
+    }
 }
 
 /* One line of `tsdb DIR series`; the ids come from tsdb_series_foreach, which does not assume they are dense. */
@@ -1635,8 +1846,8 @@ static int stats_online(const char *server, const char *login, const char *pwfil
     return 0;
 }
 
-/* `tsdb DIR latest NAME... [--with-nulls] [--end TIME]`: tsdb_latest for the named series, one TSV line each. */
-static int cmd_latest(tsdb *db, int argc, char **argv)
+/* `tsdb DIR latest NAME... [--with-nulls] [--end TIME]` (or `--server HOST:PORT`): tsdb_latest, one TSV line each. */
+static int cmd_latest_impl(tsdb *db, tsdbc *c, int argc, char **argv)
 {
     tsdb_latest_opts lo = {.end = TSDB_TS_MAX};
     const char **names = malloc((size_t)(argc > 0 ? argc : 1) * sizeof *names);
@@ -1663,11 +1874,11 @@ static int cmd_latest(tsdb *db, int argc, char **argv)
     if (!ids || !out)
         die("latest", TSDB_ERR_NOMEM);
     for (int i = 0; i < n; i++) {
-        int rc = tsdb_series_lookup(db, names[i], &ids[i]);
+        int rc = c ? tsdbc_series(c, names[i], 0, &ids[i]) : tsdb_series_lookup(db, names[i], &ids[i]);
         if (rc)
             die(names[i], rc);
     }
-    int rc = tsdb_latest(db, ids, (size_t)n, &lo, out);
+    int rc = c ? tsdbc_latest(c, ids, (size_t)n, &lo, out) : tsdb_latest(db, ids, (size_t)n, &lo, out);
     if (rc)
         die("latest", rc);
     for (int i = 0; i < n; i++) {
@@ -1693,11 +1904,35 @@ static int cmd_latest(tsdb *db, int argc, char **argv)
         case TSDB_COUNTER: printf("%" PRId64 "\n", r->v.i64); break;
         case TSDB_BOOL: printf("%s\n", r->v.b ? "true" : "false"); break;
         default: {
-            const char *sn = tsdb_state_name(db, ids[i], r->v.state);
+            const char *sn = NULL;
+            char *sbuf = NULL;
+            if (c) {
+                sbuf = malloc(65536);
+                if (!sbuf)
+                    die("latest", TSDB_ERR_NOMEM);
+                int src = tsdbc_state_name(c, ids[i], r->v.state, sbuf, 65536);
+                if (src != 0 && src != TSDB_ERR_NOTFOUND)
+                    die(names[i], src);
+                if (src == 0)
+                    sn = sbuf;
+            } else {
+                sn = tsdb_state_name(db, ids[i], r->v.state);
+            }
             put_name(stdout, sn ? sn : "?");
             putchar('\n');
+            free(sbuf);
         }
         }
+    }
+    tsdb_query_stats lst = {0};
+    if (c) {
+        int lrc = tsdbc_last_query_stats(c, &lst);
+        if (lrc != 0)
+            die("last_query_stats", lrc);
+        print_lossy_notice(&lst);
+    } else {
+        tsdb_last_query_stats(&lst);
+        print_lossy_notice(&lst);
     }
     free(names);
     free(ids);
@@ -1705,8 +1940,299 @@ static int cmd_latest(tsdb *db, int argc, char **argv)
     return 0;
 }
 
+static int cmd_latest(tsdb *db, int argc, char **argv) { return cmd_latest_impl(db, NULL, argc, argv); }
+
+static int create_online(const char *server, const char *login, const char *pwfile, int n, char **a)
+{
+    const char *name = NULL, *path = NULL;
+    int type = TSDB_FLOAT32;
+    uint32_t sflags = 0;
+    bool has_lossy = false;
+    tsdb_lossy lcfg = {0};
+    for (int i = 0; i < n; i++) {
+        if (strcmp(a[i], "--type") == 0 && i + 1 < n) {
+            if ((type = parse_type(a[++i])) < 0)
+                usage();
+        } else if (strcmp(a[i], "--unique-ts") == 0) {
+            sflags |= TSDB_SERIES_UNIQUE_TS;
+        } else if (strcmp(a[i], "--lossy") == 0 && i + 1 < n) {
+            if (!parse_lossy_spec(a[++i], &lcfg))
+                usage();
+            has_lossy = true;
+        } else if (!name) {
+            name = a[i];
+        } else if (!path) {
+            path = a[i];
+        } else {
+            usage();
+        }
+    }
+    if (!name)
+        usage();
+    tsdbc *c;
+    int rc = cli_connect(server, login, pwfile, &c);
+    if (rc)
+        exit(rc);
+    tsdb_sid id;
+    rc = has_lossy ? tsdbc_series_create_lossy(c, name, (tsdb_type)type, path, sflags, &lcfg, &id)
+                   : tsdbc_series_create_ex(c, name, (tsdb_type)type, path, sflags, &id);
+    if (rc != 0)
+        die(name, rc);
+    printf("%" PRIu64 "\t", id);
+    put_name(stdout, name);
+    printf("\t%s\t", type_names[type]);
+    put_name(stdout, path ? path : "");
+    if (has_lossy && lcfg.mode != TSDB_LOSSY_NONE) {
+        char lb[96];
+        format_lossy_spec(&lcfg, lb, sizeof lb);
+        printf("\t%s", lb);
+    }
+    putchar('\n');
+    tsdbc_close(c);
+    return 0;
+}
+
+static bool parse_lossy_selector(const char *s, uint32_t *kind, const char **pat)
+{
+    if (strcmp(s, "all") == 0) {
+        *kind = TSDB_LOSSY_SEL_ALL;
+        *pat = "";
+        return true;
+    }
+    if (strncmp(s, "prefix:", 7) == 0) {
+        *kind = TSDB_LOSSY_SEL_PREFIX;
+        *pat = s + 7;
+        return true;
+    }
+    if (strncmp(s, "name:", 5) == 0 && s[5]) {
+        *kind = TSDB_LOSSY_SEL_NAME;
+        *pat = s + 5;
+        return true;
+    }
+    if (strncmp(s, "glob:", 5) == 0 && s[5]) {
+        *kind = TSDB_LOSSY_SEL_GLOB;
+        *pat = s + 5;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_lossy_volume(const char *s, uint32_t *vol)
+{
+    if (!s || !(s[0] >= '0' && s[0] <= '9')) {
+        if (s && strcmp(s, "all") == 0) {
+            *vol = TSDB_LOSSY_RULE_ALL_VOLUMES;
+            return true;
+        }
+        return false;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno || !end || end == s || *end != '\0' || v >= TSDB_LOSSY_RULE_ALL_VOLUMES)
+        return false;
+    *vol = (uint32_t)v;
+    return true;
+}
+
+static void print_lossy_rule(const tsdb_lossy_rule *r)
+{
+    static const char *const skn[] = {"all", "prefix", "name", "glob"};
+    const char *kn = r->sel_kind <= 3 ? skn[r->sel_kind] : "?";
+    char lb[96], tb[40];
+    format_lossy_spec(&r->cfg, lb, sizeof lb);
+    if (r->cfg.from_ts == INT64_MIN)
+        snprintf(tb, sizeof tb, "all");
+    else
+        format_time(r->cfg.from_ts, tb, sizeof tb);
+    printf("%" PRIu64 "\tvol=%u\t", r->id, r->volume);
+    if (r->sel_kind == TSDB_LOSSY_SEL_ALL)
+        printf("all");
+    else
+        printf("%s:%s", kn, r->pattern);
+    printf("\t%s\t%s\tfrom %s\tfirst_id=%u\n", lb,
+           (r->flags & TSDB_LOSSY_RULE_EXISTING) ? "existing+future" : "future", tb, r->first_id);
+}
+
+static int lossy_rule_exec(tsdb *db, tsdbc *c, int n, char **a)
+{
+    if (n < 1)
+        usage();
+    const char *verb = a[0];
+    int rc = 0;
+    if (strcmp(verb, "add") == 0) {
+        if (n < 3)
+            usage();
+        uint32_t sk = 0, vol = TSDB_LOSSY_RULE_ALL_VOLUMES, flags = 0;
+        const char *pat = "";
+        tsdb_lossy lcfg = {0};
+        if (!parse_lossy_selector(a[1], &sk, &pat) || !parse_lossy_spec(a[2], &lcfg))
+            usage();
+        bool has_from = false;
+        for (int i = 3; i < n; i++) {
+            if (strcmp(a[i], "--volume") == 0 && i + 1 < n) {
+                if (!parse_lossy_volume(a[++i], &vol))
+                    usage();
+            } else if (strcmp(a[i], "--existing") == 0) {
+                flags |= TSDB_LOSSY_RULE_EXISTING;
+            } else if (strcmp(a[i], "--from") == 0 && i + 1 < n) {
+                const char *fv = a[++i];
+                if (strcmp(fv, "all") == 0)
+                    lcfg.from_ts = TSDB_LOSSY_TS_ALL;
+                else if (strcmp(fv, "now") == 0)
+                    lcfg.from_ts = TSDB_LOSSY_TS_NOW;
+                else if (!parse_time(fv, &lcfg.from_ts))
+                    usage();
+                has_from = true;
+            } else {
+                usage();
+            }
+        }
+        if (!has_from)
+            lcfg.from_ts = (flags & TSDB_LOSSY_RULE_EXISTING) ? TSDB_LOSSY_TS_NOW : TSDB_LOSSY_TS_ALL;
+        uint64_t rid = 0;
+        rc = c ? tsdbc_lossy_rule_add(c, vol, sk, pat, &lcfg, flags, &rid)
+               : tsdb_lossy_rule_add(db, vol, sk, pat, &lcfg, flags, &rid);
+        if (rc != 0)
+            die("lossy rule add", rc);
+        char lb[96];
+        format_lossy_spec(&lcfg, lb, sizeof lb);
+        if (vol == TSDB_LOSSY_RULE_ALL_VOLUMES)
+            printf("ok\tvol=all\t%s\t%s\t%s\n", a[1], lb,
+                   (flags & TSDB_LOSSY_RULE_EXISTING) ? "existing+future" : "future");
+        else
+            printf("%" PRIu64 "\tvol=%u\t%s\t%s\t%s\n", rid, vol, a[1], lb,
+                   (flags & TSDB_LOSSY_RULE_EXISTING) ? "existing+future" : "future");
+        return 0;
+    }
+    if (strcmp(verb, "drop") == 0) {
+        if (n < 2 || !(a[1][0] >= '0' && a[1][0] <= '9'))
+            usage();
+        char *end = NULL;
+        errno = 0;
+        unsigned long long rid = strtoull(a[1], &end, 10);
+        if (errno || !end || end == a[1] || *end != '\0' || rid == 0)
+            usage();
+        uint32_t vol = 0;
+        for (int i = 2; i < n; i++) {
+            if (strcmp(a[i], "--volume") == 0 && i + 1 < n) {
+                if (!parse_lossy_volume(a[++i], &vol) || vol == TSDB_LOSSY_RULE_ALL_VOLUMES)
+                    usage();
+            } else {
+                usage();
+            }
+        }
+        rc = c ? tsdbc_lossy_rule_drop(c, vol, (uint64_t)rid) : tsdb_lossy_rule_drop(db, vol, (uint64_t)rid);
+        if (rc != 0)
+            die("lossy rule drop", rc);
+        printf("dropped\t%llu\tvol=%u\n", rid, vol);
+        return 0;
+    }
+    if (strcmp(verb, "list") == 0) {
+        uint32_t vol = TSDB_LOSSY_RULE_ALL_VOLUMES;
+        for (int i = 1; i < n; i++) {
+            if (strcmp(a[i], "--volume") == 0 && i + 1 < n) {
+                if (!parse_lossy_volume(a[++i], &vol))
+                    usage();
+            } else {
+                usage();
+            }
+        }
+        size_t cnt = 0;
+        rc = c ? tsdbc_lossy_rule_list(c, vol, NULL, 0, &cnt) : tsdb_lossy_rule_list(db, vol, NULL, 0, &cnt);
+        if (rc != 0)
+            die("lossy rule list", rc);
+        if (cnt == 0)
+            return 0;
+        tsdb_lossy_rule *rules = malloc(cnt * sizeof *rules);
+        if (!rules)
+            die("lossy rule list", TSDB_ERR_NOMEM);
+        size_t got = cnt;
+        rc = c ? tsdbc_lossy_rule_list(c, vol, rules, cnt, &got) : tsdb_lossy_rule_list(db, vol, rules, cnt, &got);
+        if (rc != 0) {
+            free(rules);
+            die("lossy rule list", rc);
+        }
+        for (size_t i = 0; i < got && i < cnt; i++)
+            print_lossy_rule(&rules[i]);
+        free(rules);
+        return 0;
+    }
+    usage();
+    return 2;
+}
+
+static int lossy_online(const char *server, const char *login, const char *pwfile, int n, char **a)
+{
+    if (n < 1)
+        usage();
+    if (strcmp(a[0], "rule") == 0) {
+        tsdbc *c;
+        int rc = cli_connect(server, login, pwfile, &c);
+        if (rc)
+            exit(rc);
+        rc = lossy_rule_exec(NULL, c, n - 1, a + 1);
+        tsdbc_close(c);
+        return rc;
+    }
+    bool is_set = n >= 2;
+    tsdb_lossy lcfg = {0};
+    if (is_set) {
+        if (!parse_lossy_spec(a[1], &lcfg))
+            usage();
+        lcfg.from_ts = TSDB_LOSSY_TS_NOW;
+        for (int i = 2; i < n; i++) {
+            if (strcmp(a[i], "--from") == 0 && i + 1 < n) {
+                if (!parse_time(a[++i], &lcfg.from_ts))
+                    usage();
+            } else {
+                usage();
+            }
+        }
+    }
+    tsdbc *c;
+    int rc = cli_connect(server, login, pwfile, &c);
+    if (rc)
+        exit(rc);
+    tsdb_sid id;
+    if ((rc = tsdbc_series(c, a[0], 0, &id)) != 0)
+        die(a[0], rc);
+    if (is_set) {
+        int64_t eff = 0;
+        if ((rc = tsdbc_series_set_lossy(c, id, &lcfg, &eff)) != 0)
+            die(a[0], rc);
+        char lb[96], tb[40];
+        format_lossy_spec(&lcfg, lb, sizeof lb);
+        format_time(eff, tb, sizeof tb);
+        printf("%s\t%s\tfrom %s\n", a[0], lb, tb);
+    } else {
+        tsdb_lossy cur;
+        if ((rc = tsdbc_series_lossy(c, id, &cur)) != 0)
+            die(a[0], rc);
+        char lb[96];
+        format_lossy_spec(&cur, lb, sizeof lb);
+        printf("%s\t%s\n", a[0], lb);
+        tsdb_lossy hist[TSDB_LOSSY_HISTORY_MAX];
+        size_t cnt = 0;
+        if ((rc = tsdbc_series_lossy_history(c, id, hist, TSDB_LOSSY_HISTORY_MAX, &cnt)) != 0)
+            die(a[0], rc);
+        for (size_t i = 0; i < cnt; i++) {
+            char hb[96], tb[40];
+            format_lossy_spec(&hist[i], hb, sizeof hb);
+            if (hist[i].from_ts == INT64_MIN)
+                snprintf(tb, sizeof tb, "all");
+            else
+                format_time(hist[i].from_ts, tb, sizeof tb);
+            printf("  [%zu]\tfrom %s\t%s\n", i, tb, hb);
+        }
+    }
+    tsdbc_close(c);
+    return 0;
+}
+
 /* Configuration file (docs/config.md): the settings of the commands that talk to a server, so that a login and a
- * cluster secret need not be typed each time. Only `tsdb user ... --server`, `tsdb stats ... --server` and `tsdb cluster` read it; the commands
+ * cluster secret need not be typed each time. `tsdb user ... --server`, `tsdb stats ... --server`, `tsdb cluster`,
+ * and explicit `--server` invocations of `import`, `create`, `lossy`, `query`, and `latest` read it; the commands
  * on a directory take nothing from it. `tsdb --config FILE` names it, `--no-config` reads none, otherwise
  * $XDG_CONFIG_HOME/tsdb/tsdb.properties, ~/.config/tsdb/tsdb.properties or /etc/tsdb/tsdb.properties, the first that
  * exists. The command line wins: an option that is on it is not taken from the file. */
@@ -2141,7 +2667,8 @@ static int tier_check_root_meta(int rootfd, const char *dir)
                 const char *c = memchr(p, ',', (size_t)(end - p));
                 size_t tl = c ? (size_t)(c - p) : (size_t)(end - p);
                 bool ok_tok = (tl == 0) || (tl == 4 && memcmp(p, "feed", 4) == 0) ||
-                              (tl == 4 && memcmp(p, "tier", 4) == 0) || (tl == 2 && memcmp(p, "ec", 2) == 0);
+                              (tl == 4 && memcmp(p, "tier", 4) == 0) || (tl == 2 && memcmp(p, "ec", 2) == 0) ||
+                              (tl == 5 && memcmp(p, "lossy", 5) == 0);
                 if (!ok_tok)
                     bad_req = true;
                 p = c ? c + 1 : end;
@@ -3283,6 +3810,84 @@ static int cmd_tier_status(const char *dir, int argc, char **argv)
 #endif
 }
 
+static void requant_print_cb(void *ctx, const tsdb_requant_series_report *rep)
+{
+    (void)ctx;
+    if (rep->skipped && rep->rows == 0)
+        return;
+    char lb[96];
+    format_lossy_spec(&rep->setting, lb, sizeof lb);
+    double pct = rep->bytes_before ? (100.0 * (double)rep->bytes_after / (double)rep->bytes_before) : 100.0;
+    put_name(stdout, rep->name ? rep->name : "?");
+    printf("\t%s\t%s\trows=%" PRIu64 "\t%" PRIu64 " -> %" PRIu64 " (%.1f%%)", type_names[rep->type], lb, rep->rows,
+           rep->bytes_before, rep->bytes_after, pct);
+    if (rep->step_or_bound > 0.0 && rep->rows > 0)
+        printf("\trange=[%.6g,%.6g]\tstep/range=%.2f%%", rep->val_min, rep->val_max, rep->range_pct);
+    if (rep->guard_exceeded)
+        printf("\t[GUARD: >10%% of observed range]");
+    putchar('\n');
+}
+
+static int cmd_requantize(const char *dir, int n, char **a)
+{
+    const char *series_name = NULL;
+    bool all = false, dry_run = false, force = false, has_spec = false;
+    tsdb_lossy spec = {0};
+    for (int i = 0; i < n; i++) {
+        if (strcmp(a[i], "--all") == 0) {
+            all = true;
+        } else if (strcmp(a[i], "--dry-run") == 0) {
+            dry_run = true;
+        } else if (strcmp(a[i], "--force") == 0) {
+            force = true;
+        } else if (strcmp(a[i], "--spec") == 0 && i + 1 < n) {
+            if (!parse_lossy_spec(a[++i], &spec) || spec.mode == TSDB_LOSSY_NONE) {
+                fprintf(stderr, "tsdb: requantize: invalid --spec (expected step10:E, step2:E, mantissa:M, bound:E)\n");
+                return 1;
+            }
+            spec.from_ts = TSDB_LOSSY_TS_ALL;
+            has_spec = true;
+        } else if (a[i][0] == '-') {
+            usage();
+        } else if (!series_name) {
+            series_name = a[i];
+        } else {
+            usage();
+        }
+    }
+    if ((series_name != NULL) == all) {
+        fprintf(stderr, "tsdb: requantize: specify either a SERIES name or --all\n");
+        return 1;
+    }
+    uint32_t flags = 0;
+    if (all)
+        flags |= TSDB_REQUANT_ALL;
+    if (dry_run)
+        flags |= TSDB_REQUANT_DRY_RUN;
+    if (force)
+        flags |= TSDB_REQUANT_FORCE;
+
+    tsdb_requant_stats st = {0};
+    int rc = tsdb_requantize(dir, series_name, has_spec ? &spec : NULL, flags, requant_print_cb, NULL, &st);
+    if (rc == 0 || st.series_guard_fail > 0) {
+        printf("requantize%s: %" PRIu64 " series rewritten (%" PRIu64 " skipped), %" PRIu64 " parts rewritten"
+               " (%" PRIu64 " ec skipped), %" PRIu64 " rows, %" PRIu64 " -> %" PRIu64 " bytes\n",
+               dry_run ? " (dry-run)" : "", st.series_rewritten, st.series_skipped, st.parts_rewritten,
+               st.ec_parts_skipped, st.rows_rewritten, st.bytes_before, st.bytes_after);
+    }
+    if (rc != 0) {
+        if (st.series_guard_fail > 0 && !force)
+            fprintf(stderr,
+                    "tsdb: requantize: refused because %" PRIu64
+                    " series had step/bound > 10%% of observed value range (pass --force to override)\n",
+                    st.series_guard_fail);
+        else
+            fprintf(stderr, "tsdb: requantize: %s\n", tsdb_strerror(rc));
+        return 1;
+    }
+    return 0;
+}
+
 static int cmd_tier(const char *dir, int argc, char **argv)
 {
     if (argc < 1)
@@ -3464,6 +4069,86 @@ int main(int argc, char **argv)
             return st < 0 ? 1 : st;
         }
     }
+    if (strcmp(argv[1], "create") == 0 || strcmp(argv[1], "lossy") == 0 || strcmp(argv[1], "query") == 0 ||
+        strcmp(argv[1], "latest") == 0) {
+        int online = 0, has_pwfile = 0;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--server") == 0 || strncmp(argv[i], "--server=", 9) == 0)
+                online = 1;
+            if (strcmp(argv[i], "--password-file") == 0 || strncmp(argv[i], "--password-file=", 16) == 0)
+                has_pwfile = 1;
+        }
+        if (online) {
+            if (!cfg_tried)
+                have_cfg = cli_cfg_load(&cfg, NULL, no_config), cfg_tried = 1;
+            if (have_cfg) {
+                int cli_argc = argc;
+                argv = cli_with_cfg(&cfg, &argc, argv, "client.");
+                if (has_pwfile) {
+                    int w = cli_argc;
+                    for (int i = cli_argc; i < argc; i++) {
+                        if (strcmp(argv[i], "--login-password-file") == 0 && i + 1 < argc) {
+                            i++;
+                            continue;
+                        }
+                        if (strncmp(argv[i], "--login-password-file=", 22) == 0)
+                            continue;
+                        argv[w++] = argv[i];
+                    }
+                    argv[argc = w] = NULL;
+                }
+            }
+            const char *server = NULL, *login = NULL, *pwfile = NULL;
+            char **rest = malloc((size_t)argc * sizeof *rest);
+            int nr = 0;
+            if (!rest)
+                die(argv[1], TSDB_ERR_NOMEM);
+            for (int i = 2; i < argc; i++) {
+                if (strcmp(argv[i], "--server") == 0 && i + 1 < argc)
+                    server = argv[++i];
+                else if (strncmp(argv[i], "--server=", 9) == 0 && argv[i][9])
+                    server = argv[i] + 9;
+                else if (strcmp(argv[i], "--login") == 0 && i + 1 < argc)
+                    login = argv[++i];
+                else if (strncmp(argv[i], "--login=", 8) == 0 && argv[i][8])
+                    login = argv[i] + 8;
+                else if ((strcmp(argv[i], "--login-password-file") == 0 || strcmp(argv[i], "--password-file") == 0) &&
+                         i + 1 < argc)
+                    pwfile = argv[++i];
+                else if (strncmp(argv[i], "--login-password-file=", 22) == 0 && argv[i][22])
+                    pwfile = argv[i] + 22;
+                else if (strncmp(argv[i], "--password-file=", 16) == 0 && argv[i][16])
+                    pwfile = argv[i] + 16;
+                else if (strncmp(argv[i], "--password", 10) == 0 && strcmp(argv[i], "--password-file") != 0 &&
+                         strncmp(argv[i], "--password-file=", 16) != 0) {
+                    fprintf(stderr, "tsdb: a password is never taken from the command line (ps shows it to every "
+                                    "user):\n      use --login-password-file FILE, TSDB_LOGIN_PASSWORD or the "
+                                    "prompt\n");
+                    free(rest);
+                    return 2;
+                } else
+                    rest[nr++] = argv[i];
+            }
+            if (!server || (pwfile && !login))
+                usage();
+            int rc;
+            if (strcmp(argv[1], "create") == 0) {
+                rc = create_online(server, login, pwfile, nr, rest);
+            } else if (strcmp(argv[1], "lossy") == 0) {
+                rc = lossy_online(server, login, pwfile, nr, rest);
+            } else {
+                tsdbc *c;
+                rc = cli_connect(server, login, pwfile, &c);
+                if (rc)
+                    exit(rc);
+                rc = strcmp(argv[1], "query") == 0 ? cmd_query_impl(NULL, c, nr, rest)
+                                                   : cmd_latest_impl(NULL, c, nr, rest);
+                tsdbc_close(c);
+            }
+            free(rest);
+            return rc;
+        }
+    }
     const char *dir = argv[1], *cmd = argv[2];
     drop_root(dir); /* before anything in dir is opened, by every command */
     if (strcmp(cmd, "volume") == 0 && argc >= 4 && strcmp(argv[3], "diverged") == 0) {
@@ -3502,6 +4187,8 @@ int main(int argc, char **argv)
     }
     if (strcmp(cmd, "volume") == 0 && (argc != 4 || strcmp(argv[3], "list") != 0))
         usage();
+    if (strcmp(cmd, "requantize") == 0)
+        return cmd_requantize(dir, argc - 3, argv + 3);
     if (strcmp(cmd, "tier") == 0)
         return cmd_tier(dir, argc - 3, argv + 3);
     if (strcmp(cmd, "user") == 0)
@@ -3521,6 +4208,8 @@ int main(int argc, char **argv)
     bool writes = strcmp(cmd, "insert") == 0 || strcmp(cmd, "import") == 0 || strcmp(cmd, "optimize") == 0 ||
                   strcmp(cmd, "drop-before") == 0 || strcmp(cmd, "create") == 0 || strcmp(cmd, "delete") == 0 ||
                   (strcmp(cmd, "retention") == 0 && argc > 4) ||
+                  (strcmp(cmd, "lossy") == 0 && argc > 4 &&
+                   !(argc >= 5 && strcmp(argv[3], "rule") == 0 && strcmp(argv[4], "list") == 0)) ||
                   (strcmp(cmd, "feed") == 0 && argc > 3 && strcmp(argv[3], "info") != 0);
     tsdb_options o;
     tsdb_options_init(&o);
@@ -3557,12 +4246,18 @@ int main(int argc, char **argv)
         const char *name = NULL, *path = NULL;
         int type = TSDB_FLOAT32;
         uint32_t sflags = 0;
+        bool has_lossy = false;
+        tsdb_lossy lcfg = {0};
         for (int i = 3; i < argc; i++) {
             if (strcmp(argv[i], "--type") == 0 && i + 1 < argc) {
                 if ((type = parse_type(argv[++i])) < 0)
                     usage();
             } else if (strcmp(argv[i], "--unique-ts") == 0) {
                 sflags |= TSDB_SERIES_UNIQUE_TS;
+            } else if (strcmp(argv[i], "--lossy") == 0 && i + 1 < argc) {
+                if (!parse_lossy_spec(argv[++i], &lcfg))
+                    usage();
+                has_lossy = true;
             } else if (!name) {
                 name = argv[i];
             } else if (!path) {
@@ -3574,13 +4269,72 @@ int main(int argc, char **argv)
         if (!name)
             usage();
         tsdb_sid id;
-        if ((rc = tsdb_series_create_ex(db, name, (tsdb_type)type, path, sflags, &id)) != 0)
+        rc = has_lossy ? tsdb_series_create_lossy(db, name, (tsdb_type)type, path, sflags, &lcfg, &id)
+                       : tsdb_series_create_ex(db, name, (tsdb_type)type, path, sflags, &id);
+        if (rc != 0)
             die(name, rc);
         printf("%" PRIu64 "\t", id);
         put_name(stdout, name);
         printf("\t%s\t", type_names[type]);
         put_name(stdout, tsdb_series_path(db, id));
+        if (has_lossy && lcfg.mode != TSDB_LOSSY_NONE) {
+            char lb[96];
+            format_lossy_spec(&lcfg, lb, sizeof lb);
+            printf("\t%s", lb);
+        }
         putchar('\n');
+    } else if (strcmp(cmd, "lossy") == 0) {
+        if (argc < 4)
+            usage();
+        if (strcmp(argv[3], "rule") == 0) {
+            rc = lossy_rule_exec(db, NULL, argc - 4, argv + 4);
+            tsdb_close(db);
+            return rc;
+        }
+        tsdb_sid id;
+        if ((rc = tsdb_series_lookup(db, argv[3], &id)) != 0)
+            die(argv[3], rc);
+        if (argc >= 5) {
+            tsdb_lossy lcfg;
+            if (!parse_lossy_spec(argv[4], &lcfg))
+                usage();
+            lcfg.from_ts = TSDB_LOSSY_TS_NOW;
+            for (int i = 5; i < argc; i++) {
+                if (strcmp(argv[i], "--from") == 0 && i + 1 < argc) {
+                    if (!parse_time(argv[++i], &lcfg.from_ts))
+                        usage();
+                } else {
+                    usage();
+                }
+            }
+            int64_t eff = 0;
+            if ((rc = tsdb_series_set_lossy(db, id, &lcfg, &eff)) != 0)
+                die(argv[3], rc);
+            char lb[96], tb[40];
+            format_lossy_spec(&lcfg, lb, sizeof lb);
+            format_time(eff, tb, sizeof tb);
+            printf("%s\t%s\tfrom %s\n", argv[3], lb, tb);
+        } else {
+            tsdb_lossy cur;
+            if ((rc = tsdb_series_lossy(db, id, &cur)) != 0)
+                die(argv[3], rc);
+            char lb[96];
+            format_lossy_spec(&cur, lb, sizeof lb);
+            printf("%s\t%s\n", argv[3], lb);
+            tsdb_lossy hist[TSDB_LOSSY_HISTORY_MAX];
+            size_t cnt = 0;
+            if ((rc = tsdb_series_lossy_history(db, id, hist, TSDB_LOSSY_HISTORY_MAX, &cnt)) != 0)
+                die(argv[3], rc);
+            for (size_t i = 0; i < cnt; i++) {
+                char hb[96], tb[40];
+                format_lossy_spec(&hist[i], hb, sizeof hb);
+                if (hist[i].from_ts == INT64_MIN)
+                    snprintf(tb, sizeof tb, "all");
+                else
+                    format_time(hist[i].from_ts, tb, sizeof tb);
+                printf("  [%zu]\tfrom %s\t%s\n", i, tb, hb);
+            }
+        }
     } else if (strcmp(cmd, "series") == 0) {
         rc = tsdb_series_foreach(db, print_series, db);
         if (rc)

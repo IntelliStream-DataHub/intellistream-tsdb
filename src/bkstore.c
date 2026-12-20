@@ -1665,7 +1665,7 @@ static bool bks_kind_name_ok(uint8_t kind, const char *name)
         return wal_file_name(name);
     case BK_FILE_DICT:
         return !strcmp(name, "SERIES") || !strcmp(name, "STATES") || !strcmp(name, "RETENTION") ||
-               !strcmp(name, "CLASSES");
+               !strcmp(name, "CLASSES") || !strcmp(name, "LOSSY");
     case BK_FILE_FNO:
         return !strcmp(name, FNO_FILE);
     case BK_FILE_MANIFEST:
