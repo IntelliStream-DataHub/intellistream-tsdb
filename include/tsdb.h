@@ -396,6 +396,50 @@ typedef void (*tsdb_requant_cb)(void *ctx, const tsdb_requant_series_report *rep
 int tsdb_requantize(const char *dir, const char *series_name, const tsdb_lossy *spec, uint32_t flags,
                     tsdb_requant_cb cb, void *ctx, tsdb_requant_stats *out);
 
+/* ---- rule-based lossy defaults (docs/design-lossy.md §5.4–§5.5, D16) ----
+ * Rules match series names using tsdb selector kinds: all, prefix, name, glob.
+ * When no rule matches, plain series creation remains 100% lossless (TSDB_LOSSY_NONE).
+ * Explicit settings passed to tsdb_series_create_lossy* override matching rules.
+ * Rules are stored durably in LOSSY (requires=lossy) and replicated via MK_LOSSY. */
+enum {
+    TSDB_LOSSY_SEL_ALL = 0,
+    TSDB_LOSSY_SEL_PREFIX = 1,
+    TSDB_LOSSY_SEL_NAME = 2,
+    TSDB_LOSSY_SEL_GLOB = 3,
+};
+
+enum {
+    TSDB_LOSSY_RULE_EXISTING = 1u << 0, /* apply to existing matching series as well as future ones */
+};
+
+#define TSDB_LOSSY_RULE_PAT_MAX 1024
+#define TSDB_LOSSY_RULE_ALL_VOLUMES 0xffffu /* matches TSDB_VOL_ANY; 0 names the root volume */
+
+typedef struct tsdb_lossy_rule {
+    uint64_t id;                           /* monotonic per-volume rule id (>= 1) */
+    uint32_t volume;                       /* volume index (0 = root) */
+    uint32_t flags;                        /* 0 = future-only, TSDB_LOSSY_RULE_EXISTING = existing + future */
+    uint32_t sel_kind;                     /* TSDB_LOSSY_SEL_ALL .. TSDB_LOSSY_SEL_GLOB */
+    uint32_t first_id;                     /* first local series id created after the rule */
+    tsdb_lossy cfg;                        /* lossy setting (mode, exp, band, from_ts) */
+    char pattern[TSDB_LOSSY_RULE_PAT_MAX]; /* NUL-terminated selector pattern ("" for ALL) */
+} tsdb_lossy_rule;
+
+/* Add a lossy rule on `volume` (or TSDB_LOSSY_RULE_ALL_VOLUMES for every volume).
+ * Volume 0 names the root volume on a single-server database (TSDB_ERR_NOTFOUND on a cluster).
+ * `flags`: 0 (future-only) or TSDB_LOSSY_RULE_EXISTING (existing + future; enforces P3/P4:
+ * skips incompatible series types and refuses finer changes or non-increasing from_ts).
+ * When `volume` is a single volume and `rule_id` is non-NULL, stores the assigned rule id.
+ * Across multiple volumes, returns 0 if all succeeded, first error if none did, or TSDB_ERR_PARTIAL. */
+int tsdb_lossy_rule_add(tsdb *db, uint32_t volume, uint32_t sel_kind, const char *pattern,
+                        const tsdb_lossy *cfg, uint32_t flags, uint64_t *rule_id);
+/* Drop an active rule by `rule_id` on `volume` so future series no longer match it.
+ * Existing series that already received the rule's entry keep their documented history. */
+int tsdb_lossy_rule_drop(tsdb *db, uint32_t volume, uint64_t rule_id);
+/* List active lossy rules on `volume` (or TSDB_LOSSY_RULE_ALL_VOLUMES for every volume).
+ * Writes up to `cap` entries to `out` and sets `*count` to the total active rule count. */
+int tsdb_lossy_rule_list(tsdb *db, uint32_t volume, tsdb_lossy_rule *out, size_t cap, size_t *count);
+
 /* Fast persistent counter helpers (for TSDB_COUNTER series; TSDB_ERR_INVALID for other types).
  * Same-millisecond increments coalesce by summing deltas (clamped to [INT64_MIN + 1, INT64_MAX]).
  * tsdb_counter_total returns the exact clamped sum of deltas in [start, end) (0 if empty). */

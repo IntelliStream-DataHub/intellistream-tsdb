@@ -1516,8 +1516,42 @@ static int crashfs_lossy_child(const char *dir)
     exit(0); /* run crashfs at-exit destructor */
 }
 
+static int crashfs_rules_child(const char *dir)
+{
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.fsync = 1;
+    o.merge_threads = 0;
+    tsdb *db = NULL;
+    if (tsdb_open(dir, &o, &db) != 0)
+        return 2;
+    uint64_t r1 = 0, r2 = 0;
+    tsdb_lossy c1 = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL};
+    tsdb_lossy c2 = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_NOW};
+    if (tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "cf.fut.", &c1, 0, &r1) != 0) {
+        tsdb_close(db);
+        return 3;
+    }
+    if (tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "cf.base", &c2, TSDB_LOSSY_RULE_EXISTING, &r2) != 0) {
+        tsdb_close(db);
+        return 4;
+    }
+    tsdb_sid s_fut = 0;
+    if (tsdb_series_create(db, "cf.fut.s1", TSDB_FLOAT64, NULL, &s_fut) != 0) {
+        tsdb_close(db);
+        return 5;
+    }
+    if (tsdb_lossy_rule_drop(db, 0, r1) != 0) {
+        tsdb_close(db);
+        return 6;
+    }
+    if (tsdb_close(db) != 0)
+        return 7;
+    exit(0);
+}
+
 #ifndef __APPLE__
-static int run_crashfs_child(const char *dir, int warmup, int seed, const char *mut_name)
+static int run_crashfs_child_flag(const char *dir, int warmup, int seed, const char *mut_name, const char *flag)
 {
     pid_t pid = fork();
     if (pid == 0) {
@@ -1541,9 +1575,9 @@ static int run_crashfs_child(const char *dir, int warmup, int seed, const char *
             close(dn);
         }
         if (mut_name && *mut_name)
-            execl(SELF_EXE, "test_lossy", "--mutant", mut_name, "--child", dir, (char *)NULL);
+            execl(SELF_EXE, "test_lossy", "--mutant", mut_name, flag, dir, (char *)NULL);
         else
-            execl(SELF_EXE, "test_lossy", "--child", dir, (char *)NULL);
+            execl(SELF_EXE, "test_lossy", flag, dir, (char *)NULL);
         _exit(127);
     }
     int st = -1;
@@ -1552,6 +1586,98 @@ static int run_crashfs_child(const char *dir, int warmup, int seed, const char *
     if (WIFEXITED(st))
         return WEXITSTATUS(st);
     return 100 + WTERMSIG(st);
+}
+
+static int run_crashfs_child(const char *dir, int warmup, int seed, const char *mut_name)
+{
+    return run_crashfs_child_flag(dir, warmup, seed, mut_name, "--child");
+}
+
+static void test_crashfs_rules_sweep(const char *root)
+{
+    if (!CRASHFS_SHIM[0] || access(CRASHFS_SHIM, R_OK) != 0) {
+        printf("  crashfs rules add/existing/create/drop sweep: skipped (%s not built)\n", CRASHFS_SHIM);
+        return;
+    }
+    char cdir[1024];
+    snprintf(cdir, sizeof cdir, "%s/t_crashfs_rules", root);
+    int seen_0 = 0, seen_r1 = 0, seen_r2 = 0, seen_s1 = 0, seen_drop = 0, consec_ok = 0, steps = 0;
+    for (int w = 0; w < 140; w++) {
+        rm_rf(cdir);
+        tsdb_options o;
+        tsdb_options_init(&o);
+        o.fsync = 1;
+        o.merge_threads = 0;
+        tsdb *base = NULL;
+        CHECK(tsdb_open(cdir, &o, &base) == 0);
+        tsdb_sid bs = 0;
+        CHECK(tsdb_series_create(base, "cf.base", TSDB_FLOAT64, NULL, &bs) == 0);
+        CHECK(tsdb_close(base) == 0);
+
+        int ex = run_crashfs_child_flag(cdir, w, 200 + w, NULL, "--child-rules");
+        CHECK(ex == 0 || ex == 99);
+        steps++;
+
+        tsdb *rec = NULL;
+        int orc = tsdb_open(cdir, &o, &rec);
+        CHECK(orc == 0);
+        if (orc == 0) {
+            tsdb_lossy_rule rl[8];
+            size_t nr = 0;
+            CHECK(tsdb_lossy_rule_list(rec, 0, rl, 8, &nr) == 0);
+            bool has_r1 = false, has_r2 = false;
+            for (size_t i = 0; i < nr; i++) {
+                if (rl[i].id == 1)
+                    has_r1 = true;
+                if (rl[i].id == 2)
+                    has_r2 = true;
+            }
+            tsdb_sid b_id = 0, f_id = 0;
+            CHECK(tsdb_series_lookup(rec, "cf.base", &b_id) == 0);
+            tsdb_lossy bl = {0};
+            CHECK(tsdb_series_lossy(rec, b_id, &bl) == 0);
+            /* If r2 (EXISTING) is present, cf.base MUST carry BOUND(0.05); if absent, cf.base MUST be NONE. */
+            if (has_r2)
+                CHECK(bl.mode == TSDB_LOSSY_BOUND && fabs(bl.band - 0.05) < 1e-12);
+            else
+                CHECK(bl.mode == TSDB_LOSSY_NONE);
+            int frc = tsdb_series_lookup(rec, "cf.fut.s1", &f_id);
+            if (frc == 0) {
+                /* cf.fut.s1 was created after r1 and before r1's drop, so it MUST carry STEP10(1). */
+                tsdb_lossy fl = {0};
+                CHECK(tsdb_series_lossy(rec, f_id, &fl) == 0);
+                CHECK(fl.mode == TSDB_LOSSY_STEP10 && fl.exp == 1);
+                if (!has_r1)
+                    seen_drop++;
+                else
+                    seen_s1++;
+            } else if (has_r2) {
+                seen_r2++;
+            } else if (has_r1) {
+                seen_r1++;
+            } else {
+                seen_0++;
+            }
+            /* After r1 is dropped, a new cf.fut.after series MUST be lossless. */
+            if (frc == 0 && !has_r1) {
+                tsdb_sid aft = 0;
+                tsdb_lossy al = {0};
+                CHECK(tsdb_series_create(rec, "cf.fut.after", TSDB_FLOAT64, NULL, &aft) == 0);
+                CHECK(tsdb_series_lossy(rec, aft, &al) == 0 && al.mode == TSDB_LOSSY_NONE);
+            }
+            CHECK(tsdb_close(rec) == 0);
+        }
+        if (ex == 0) {
+            if (++consec_ok >= 4)
+                break;
+        } else {
+            consec_ok = 0;
+        }
+    }
+    CHECK(seen_drop > 0);
+    rm_rf(cdir);
+    printf("  crashfs rules add/existing/create/drop sweep (%d steps: none=%d r1=%d r2=%d s1=%d drop=%d): ok\n", steps,
+           seen_0, seen_r1, seen_r2, seen_s1, seen_drop);
 }
 
 static void test_crashfs_create_sweep(const char *root, const char *mut_name)
@@ -1641,16 +1767,491 @@ static void test_crashfs_create_sweep(const char *root, const char *mut_name)
 }
 #endif
 
+static void test_lossy_rules(const char *root)
+{
+    char d[1024], v1[1088];
+    snprintf(d, sizeof d, "%s/t_rules", root);
+    snprintf(v1, sizeof v1, "%s/t_rules_v1", root);
+    rm_rf(d);
+    rm_rf(v1);
+
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.fsync = 1;
+    o.merge_threads = 0;
+
+    tsdb *db = NULL;
+    CHECK(tsdb_open(d, &o, &db) == 0);
+    uint32_t v1_idx = 0;
+    CHECK(tsdb_volume_add(db, v1, &v1_idx) == 0 && v1_idx == 1);
+
+    /* 1. Default remains 100% lossless when no rule exists. */
+    tsdb_sid pre_plain = 0, pre_temp = 0, pre_int = 0;
+    CHECK(tsdb_series_create(db, "other/pre", TSDB_FLOAT64, NULL, &pre_plain) == 0);
+    CHECK(tsdb_series_create(db, "temp/pre", TSDB_FLOAT64, NULL, &pre_temp) == 0);
+    CHECK(tsdb_series_create(db, "temp/cnt", TSDB_INT64, NULL, &pre_int) == 0);
+    tsdb_lossy cur = {0};
+    CHECK(tsdb_series_lossy(db, pre_plain, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+    CHECK(tsdb_series_lossy(db, pre_temp, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+
+    /* 2. Validation: invalid selector, trailing backslash, non-zero pat for ALL, bad mode, bad flags. */
+    tsdb_lossy step1 = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL};
+    tsdb_lossy step2 = {.mode = TSDB_LOSSY_STEP10, .exp = 2, .from_ts = TSDB_LOSSY_TS_ALL};
+    tsdb_lossy f64only = {.mode = TSDB_LOSSY_STEP10, .exp = 12, .from_ts = TSDB_LOSSY_TS_ALL};
+    tsdb_lossy bound05 = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+    uint64_t rid = 0;
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_ALL, "bad", &step1, 0, &rid) == TSDB_ERR_INVALID);
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_NAME, "", &step1, 0, &rid) == TSDB_ERR_INVALID);
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_GLOB, "abc\\", &step1, 0, &rid) == TSDB_ERR_INVALID);
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "x/", &step1, 0x99u, &rid) == TSDB_ERR_INVALID);
+
+    /* 3. P2: volume 0 targets root ONLY (not volume 1). */
+    uint64_t r_all = 0;
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_ALL, NULL, &step1, 0, &r_all) == 0 && r_all == 1);
+    tsdb_sid v0_s = 0, v1_s = 0;
+    CHECK(tsdb_series_create(db, "any/v0", TSDB_FLOAT64, NULL, &v0_s) == 0);
+    CHECK(tsdb_series_create(db, "any/v1", TSDB_FLOAT64, v1, &v1_s) == 0);
+    CHECK(tsdb_series_lossy(db, v0_s, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 1);
+    CHECK(tsdb_series_lossy(db, v1_s, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+    /* pre-existing series untouched by future-only rule */
+    CHECK(tsdb_series_lossy(db, pre_plain, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+
+    /* 4. Newest matching rule wins: prefix overrides all, glob overrides prefix, name overrides all. */
+    uint64_t r_pref = 0, r_glob = 0, r_name = 0;
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "temp/", &step2, 0, &r_pref) == 0);
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_GLOB, "temp/room?/sensor*", &bound05, 0, &r_glob) == 0);
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_NAME, "temp/exact", &f64only, 0, &r_name) == 0);
+
+    tsdb_sid s_pref = 0, s_glob = 0, s_name = 0, s_f32_skip = 0, s_explicit = 0, s_int_skip = 0;
+    CHECK(tsdb_series_create(db, "temp/other", TSDB_FLOAT64, NULL, &s_pref) == 0);
+    CHECK(tsdb_series_create(db, "temp/room1/sensorA", TSDB_FLOAT64, NULL, &s_glob) == 0);
+    CHECK(tsdb_series_create(db, "temp/exact", TSDB_FLOAT64, NULL, &s_name) == 0);
+    CHECK(tsdb_series_create(db, "temp/cnt2", TSDB_INT64, NULL, &s_int_skip) == 0);
+    /* Explicit create_lossy overrides matching rules. */
+    tsdb_lossy exp_cfg = {.mode = TSDB_LOSSY_MANTISSA, .exp = 10, .from_ts = TSDB_LOSSY_TS_ALL};
+    CHECK(tsdb_series_create_lossy(db, "temp/explicit", TSDB_FLOAT64, NULL, 0, &exp_cfg, &s_explicit) == 0);
+
+    CHECK(tsdb_series_lossy(db, s_pref, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 2);
+    CHECK(tsdb_series_lossy(db, s_glob, &cur) == 0 && cur.mode == TSDB_LOSSY_BOUND && fabs(cur.band - 0.05) < 1e-12);
+    CHECK(tsdb_series_lossy(db, s_name, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 12);
+    CHECK(tsdb_series_lossy(db, s_int_skip, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+    CHECK(tsdb_series_lossy(db, s_explicit, &cur) == 0 && cur.mode == TSDB_LOSSY_MANTISSA && cur.exp == 10);
+
+    /* P3: float32 skips f64-only rule (10^-12) and falls through to matching prefix rule (10^-2). */
+    uint64_t r_f64g = 0;
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_NAME, "temp/f32skip", &f64only, 0, &r_f64g) == 0);
+    CHECK(tsdb_series_create(db, "temp/f32skip", TSDB_FLOAT32, NULL, &s_f32_skip) == 0);
+    CHECK(tsdb_series_lossy(db, s_f32_skip, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 2);
+
+    /* 5. P4: existing+future rule over prefix:temp/ MUST be refused because temp/explicit uses MANTISSA(10)
+     *    (switching relative <-> absolute is finer!). */
+    tsdb_lossy step1_t = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = 1000};
+    uint64_t r_exist = 0;
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "temp/", &step1_t, TSDB_LOSSY_RULE_EXISTING, &r_exist) ==
+          TSDB_ERR_INVALID);
+    /* Existing+future rule matching temp/pre (lossless -> step10:1) and temp/cnt (int64, skipped by P3). */
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_NAME, "temp/pre", &step1_t, TSDB_LOSSY_RULE_EXISTING, &r_exist) ==
+          0);
+    CHECK(tsdb_series_lossy(db, pre_temp, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 1 &&
+          cur.from_ts == 1000);
+    CHECK(tsdb_series_lossy(db, pre_int, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+    /* P4: finer existing+future rule MUST be refused! */
+    tsdb_lossy finer_t = {.mode = TSDB_LOSSY_STEP10, .exp = 3, .from_ts = 2000};
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_NAME, "temp/pre", &finer_t, TSDB_LOSSY_RULE_EXISTING, &rid) ==
+          TSDB_ERR_INVALID);
+    /* P4: non-increasing from_ts existing+future rule MUST be refused! */
+    tsdb_lossy coarser_old = {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = 500};
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_NAME, "temp/pre", &coarser_old, TSDB_LOSSY_RULE_EXISTING, &rid) ==
+          TSDB_ERR_INVALID);
+
+    /* 6. List rules + verify write quantization works automatically on rule-created series. */
+    size_t nrules = 0;
+    CHECK(tsdb_lossy_rule_list(db, 0, NULL, 0, &nrules) == 0 && nrules == 6);
+    tsdb_lossy_rule rlist[8];
+    size_t got = 0;
+    CHECK(tsdb_lossy_rule_list(db, 0, rlist, 8, &got) == 0 && got == 6);
+
+    int64_t ts_w[4] = {1000, 2000, 3000, 4000};
+    double vs_w[4] = {1.234, 2.345, 3.456, 4.567};
+    tsdb_values cv = {.type = TSDB_FLOAT64, .values = vs_w};
+    CHECK(tsdb_insert_series_values(db, s_pref, ts_w, &cv, 4) == 0);
+    raw_cap cap_w = {0};
+    CHECK(tsdb_query_values(db, s_pref, 0, 5000, NULL, raw_cb_vals, &cap_w) == 0 && cap_w.n == 4);
+    tsdb_query_stats qst = {0};
+    tsdb_last_query_stats(&qst);
+    CHECK(qst.lossy_flags == TSDB_LOSSY_F_ABS && qst.max_abs_error > 0.0);
+    for (size_t i = 0; i < cap_w.n; i++)
+        CHECK(fabs(cap_w.v[i] - vs_w[i]) <= 0.05 + 1e-12);
+    raw_cap_free(&cap_w);
+
+    /* 7. Drop r_glob and r_pref: series created before drop keep rule; series created after do NOT. */
+    CHECK(tsdb_lossy_rule_drop(db, 0, r_all) == 0);
+    CHECK(tsdb_lossy_rule_drop(db, 0, r_pref) == 0);
+    CHECK(tsdb_lossy_rule_drop(db, 0, r_glob) == 0);
+    CHECK(tsdb_lossy_rule_drop(db, 0, r_exist) == 0);
+    CHECK(tsdb_lossy_rule_drop(db, 0, r_all) == TSDB_ERR_NOTFOUND);
+
+    tsdb_sid s_after_drop = 0;
+    CHECK(tsdb_series_create(db, "temp/room2/sensorB", TSDB_FLOAT64, NULL, &s_after_drop) == 0);
+    CHECK(tsdb_series_lossy(db, s_after_drop, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+
+    /* 8. ALL_VOLUMES fan-out adds rule to both vol 0 and vol 1. */
+    CHECK(tsdb_lossy_rule_add(db, TSDB_LOSSY_RULE_ALL_VOLUMES, TSDB_LOSSY_SEL_PREFIX, "fleet/", &step1, 0, NULL) == 0);
+    tsdb_sid fv0 = 0, fv1 = 0;
+    CHECK(tsdb_series_create(db, "fleet/a", TSDB_FLOAT64, NULL, &fv0) == 0);
+    CHECK(tsdb_series_create(db, "fleet/b", TSDB_FLOAT64, v1, &fv1) == 0);
+    CHECK(tsdb_series_lossy(db, fv0, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 1);
+    CHECK(tsdb_series_lossy(db, fv1, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 1);
+
+    /* 9. Reopen & verify exact derivation across rule-add, rule-drop, explicit create, and existing+future. */
+    CHECK(tsdb_close(db) == 0);
+    db = NULL;
+    CHECK(tsdb_open(d, &o, &db) == 0);
+    CHECK(tsdb_series_lossy(db, pre_plain, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+    CHECK(tsdb_series_lossy(db, pre_temp, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 1);
+    CHECK(tsdb_series_lossy(db, v0_s, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 1);
+    CHECK(tsdb_series_lossy(db, v1_s, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+    CHECK(tsdb_series_lossy(db, s_pref, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 2);
+    CHECK(tsdb_series_lossy(db, s_glob, &cur) == 0 && cur.mode == TSDB_LOSSY_BOUND && fabs(cur.band - 0.05) < 1e-12);
+    CHECK(tsdb_series_lossy(db, s_name, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 12);
+    CHECK(tsdb_series_lossy(db, s_explicit, &cur) == 0 && cur.mode == TSDB_LOSSY_MANTISSA && cur.exp == 10);
+    CHECK(tsdb_series_lossy(db, s_f32_skip, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 2);
+    CHECK(tsdb_series_lossy(db, s_after_drop, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+    CHECK(tsdb_series_lossy(db, fv0, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 1);
+    CHECK(tsdb_series_lossy(db, fv1, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 1);
+
+    /* 10. Follower / read-only open picks up a plain series created under an active rule (F3). */
+    tsdb_options fro = o;
+    fro.read_only = 1;
+    fro.follow = 1;
+    fro.refresh_ms = 50;
+    tsdb *ro = NULL;
+    CHECK(tsdb_open(d, &fro, &ro) == 0);
+    tsdb_sid fv2 = 0;
+    CHECK(tsdb_series_create(db, "fleet/live", TSDB_FLOAT64, NULL, &fv2) == 0);
+    CHECK(tsdb_refresh(ro) == 0);
+    tsdb_sid fv2_ro = 0;
+    CHECK(tsdb_series_lookup(ro, "fleet/live", &fv2_ro) == 0);
+    CHECK(tsdb_series_lossy(ro, fv2_ro, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 1);
+    CHECK(tsdb_close(ro) == 0);
+
+    /* 11. Marker encode/decode round-trip for MK_LOSSY_RULE and MK_LOSSY_RULE_DROP. */
+    {
+        mk m = {0};
+        m.type = MK_LOSSY;
+        m.flags = MK_LOSSY_RULE;
+        m.span = 1;
+        m.u.lossy = (mk_lossy){
+            .series = 7,
+            .mode = QUANT_BOUND,
+            .exp = 0,
+            .from_ts = TSDB_LOSSY_TS_ALL,
+            .band = 0.25,
+            .record_off = 64,
+            .name = "sensors/temp/*",
+            .name_len = 14,
+            .rule_id = 3,
+            .sel_kind = TSDB_LOSSY_SEL_GLOB,
+            .rule_flags = TSDB_LOSSY_RULE_EXISTING,
+        };
+        uint8_t *enc = NULL;
+        size_t elen = 0;
+        CHECK(mk_encode(&m, &enc, &elen) == 0);
+        mk dec = {0};
+        CHECK(mk_decode(enc, elen, &dec) == 0);
+        CHECK(dec.type == MK_LOSSY && dec.flags == MK_LOSSY_RULE);
+        CHECK(dec.u.lossy.series == 7 && dec.u.lossy.rule_id == 3 && dec.u.lossy.sel_kind == TSDB_LOSSY_SEL_GLOB);
+        CHECK(dec.u.lossy.rule_flags == TSDB_LOSSY_RULE_EXISTING && fabs(dec.u.lossy.band - 0.25) < 1e-12);
+        CHECK(dec.u.lossy.name_len == 14 && memcmp(dec.u.lossy.name, "sensors/temp/*", 14) == 0);
+        free(enc);
+
+        mk md = {0};
+        md.type = MK_LOSSY;
+        md.flags = MK_LOSSY_RULE_DROP;
+        md.span = 1;
+        md.u.lossy = (mk_lossy){.series = 9, .rule_id = 3, .record_off = 128};
+        CHECK(mk_encode(&md, &enc, &elen) == 0);
+        CHECK(mk_decode(enc, elen, &dec) == 0);
+        CHECK(dec.type == MK_LOSSY && dec.flags == MK_LOSSY_RULE_DROP);
+        CHECK(dec.u.lossy.series == 9 && dec.u.lossy.rule_id == 3 && dec.u.lossy.record_off == 128);
+        free(enc);
+    }
+
+    CHECK(tsdb_close(db) == 0);
+    rm_rf(d);
+    rm_rf(v1);
+    printf("  lossy rules (selectors, P2-P4, drop end_id, reopen, follower F3, markers): ok\n");
+}
+
+static void test_lossy_rules_regressions(const char *root)
+{
+    char d[640];
+    snprintf(d, sizeof d, "%s/rules_reg", root);
+    rm_rf(d);
+    mkdir(d, 0755);
+
+    tsdb_options o = {0};
+    tsdb *db = NULL;
+    CHECK(tsdb_open(d, &o, &db) == 0);
+
+    tsdb_lossy none_cfg = {.mode = TSDB_LOSSY_NONE, .exp = 0, .from_ts = TSDB_LOSSY_TS_ALL};
+    tsdb_lossy step1 = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL};
+    tsdb_lossy step0 = {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = TSDB_LOSSY_TS_ALL};
+    tsdb_lossy cur;
+
+    /* 0. Explicit NONE create with NO matching rule creates no LOSSY file. */
+    tsdb_sid plain_none = 0;
+    CHECK(tsdb_series_create_lossy(db, "plain/none", TSDB_FLOAT64, NULL, 0, &none_cfg, &plain_none) == 0);
+    char lp[768];
+    snprintf(lp, sizeof lp, "%s/LOSSY", d);
+    struct stat lst;
+    CHECK(stat(lp, &lst) != 0 && errno == ENOENT);
+
+    /* 1. MUST-FIX 2: add rule at TS_ALL, drop it, create matching series, set_lossy at TS_ALL, reopen. */
+    uint64_t r_drop = 0;
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "a/", &step1, 0, &r_drop) == 0);
+    CHECK(tsdb_lossy_rule_drop(db, 0, r_drop) == 0);
+    tsdb_sid ax = 0;
+    CHECK(tsdb_series_create(db, "a/x", TSDB_FLOAT64, NULL, &ax) == 0);
+    CHECK(tsdb_series_lossy(db, ax, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+    CHECK(tsdb_series_set_lossy(db, ax, &step1, NULL) == 0);
+    CHECK(tsdb_close(db) == 0);
+    db = NULL;
+    CHECK(tsdb_open(d, &o, &db) == 0);
+    CHECK(tsdb_series_lossy(db, ax, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 1);
+
+    /* 2. MUST-FIX 5: explicit create_lossy(NONE) and create_lossy_history([NONE]) override a matching rule + reopen. */
+    uint64_t r_ovr = 0;
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "ovr/", &step1, 0, &r_ovr) == 0);
+    tsdb_sid o1 = 0, o2 = 0, o3 = 0;
+    CHECK(tsdb_series_create_lossy(db, "ovr/single", TSDB_FLOAT64, NULL, 0, &none_cfg, &o1) == 0);
+    CHECK(tsdb_series_create_lossy_history(db, "ovr/hist", TSDB_FLOAT64, NULL, 0, &none_cfg, 1, &o2) == 0);
+    CHECK(tsdb_series_create(db, "ovr/plain", TSDB_FLOAT64, NULL, &o3) == 0);
+    CHECK(tsdb_series_lossy(db, o1, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+    CHECK(tsdb_series_lossy(db, o2, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+    CHECK(tsdb_series_lossy(db, o3, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 1);
+    CHECK(tsdb_close(db) == 0);
+    db = NULL;
+    CHECK(tsdb_open(d, &o, &db) == 0);
+    CHECK(tsdb_series_lossy(db, o1, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+    CHECK(tsdb_series_lossy(db, o2, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+    CHECK(tsdb_series_lossy(db, o3, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 1);
+    /* Retry idempotency: explicit NONE on o1 succeeds; explicit NONE on lossy o3 fails. */
+    tsdb_sid o1r = 0, o3r = 0;
+    CHECK(tsdb_series_create_lossy(db, "ovr/single", TSDB_FLOAT64, NULL, 0, &none_cfg, &o1r) == 0 && o1r == o1);
+    CHECK(tsdb_series_create_lossy(db, "ovr/plain", TSDB_FLOAT64, NULL, 0, &none_cfg, &o3r) == TSDB_ERR_INVALID);
+    CHECK(tsdb_lossy_rule_drop(db, 0, r_ovr) == 0);
+
+    /* 3. MUST-FIX 3: follower nonfiner sees finer series record, then new rule (+ EXISTING rule), then full refresh. */
+    tsdb_sid dser = 0;
+    CHECK(tsdb_series_create_lossy(db, "def/s", TSDB_FLOAT64, NULL, 0, &step1, &dser) == 0);
+    tsdb_options fro = o;
+    fro.read_only = 1;
+    fro.follow = 1;
+    fro.refresh_ms = 60000;
+    tsdb *ro = NULL;
+    CHECK(tsdb_open(d, &fro, &ro) == 0);
+    eng *roe = tsdb_test_engine(ro, 0);
+    CHECK(roe != NULL);
+
+    tsdb_lossy finer_none = {.mode = TSDB_LOSSY_NONE, .exp = 0, .from_ts = TSDB_LOSSY_TS_NOW};
+    int64_t eff1 = 0;
+    CHECK(tsdb_series_set_lossy(db, dser, &finer_none, &eff1) == 0);
+    tsdb_lossy ex_step0 = {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = eff1 + 1000};
+    uint64_t r_after_def = 0, r_ex_def = 0;
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "after/", &step1, 0, &r_after_def) == 0);
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_NAME, "def/s", &ex_step0, TSDB_LOSSY_RULE_EXISTING, &r_ex_def) ==
+          0);
+    /* Non-finer reload defers finer_none AND skips EXISTING apply on dser; installs r_after_def & r_ex_def. */
+    CHECK(eng_series_reload(roe) == 0);
+    CHECK(lossy_has_deferred(roe));
+    CHECK(lossy_series_deferred(roe, (uint32_t)dser));
+    /* Full refresh must NOT fail with "duplicate rule id" and must apply [step1@ALL, none@eff1, step0@eff1+1000]. */
+    CHECK(eng_refresh(roe) == 0);
+    tsdb_sid dser_ro = 0;
+    CHECK(tsdb_series_lookup(ro, "def/s", &dser_ro) == 0);
+    tsdb_lossy h[8];
+    size_t hn = 0;
+    CHECK(tsdb_series_lossy_history(ro, dser_ro, h, 8, &hn) == 0 && hn == 3);
+    CHECK(h[0].mode == TSDB_LOSSY_STEP10 && h[0].exp == 1);
+    CHECK(h[1].mode == TSDB_LOSSY_NONE && h[1].from_ts == eff1);
+    CHECK(h[2].mode == TSDB_LOSSY_STEP10 && h[2].exp == 0 && h[2].from_ts == eff1 + 1000);
+    CHECK(tsdb_close(ro) == 0);
+
+    /* 4. MUST-FIX 4: new plain series + explicit set_lossy(NONE) arrive in same refresh under earlier rule. */
+    ro = NULL;
+    CHECK(tsdb_open(d, &fro, &ro) == 0);
+    roe = tsdb_test_engine(ro, 0);
+    tsdb_sid ns = 0;
+    CHECK(tsdb_series_create(db, "after/combo", TSDB_FLOAT64, NULL, &ns) == 0);
+    CHECK(tsdb_series_lossy(db, ns, &cur) == 0 && cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 1);
+    tsdb_lossy finer_2 = {.mode = TSDB_LOSSY_NONE, .exp = 0, .from_ts = TSDB_LOSSY_TS_NOW};
+    int64_t eff2 = 0;
+    CHECK(tsdb_series_set_lossy(db, ns, &finer_2, &eff2) == 0);
+    CHECK(eng_series_reload(roe) == 0);
+    CHECK(lossy_has_deferred(roe));
+    CHECK(lossy_series_deferred(roe, (uint32_t)ns));
+    CHECK(eng_refresh(roe) == 0);
+    tsdb_sid ns_ro = 0;
+    CHECK(tsdb_series_lookup(ro, "after/combo", &ns_ro) == 0);
+    hn = 0;
+    CHECK(tsdb_series_lossy_history(ro, ns_ro, h, 8, &hn) == 0 && hn == 2);
+    CHECK(h[0].mode == TSDB_LOSSY_STEP10 && h[0].exp == 1);
+    CHECK(h[1].mode == TSDB_LOSSY_NONE && h[1].from_ts == eff2);
+    double max_abs = 0.0, max_rel = 0.0;
+    uint32_t bflags = 0;
+    CHECK(tsdb_series_lossy_bound(ro, ns_ro, 0, 1000, &max_abs, &max_rel, &bflags) == 0);
+    CHECK(max_abs > 0.04 && max_abs < 0.06);
+    CHECK(tsdb_close(ro) == 0);
+
+    /* 5. Torn-tail recovery on truncated rule-add and rule-drop appends. */
+    CHECK(tsdb_close(db) == 0);
+    db = NULL;
+    CHECK(stat(lp, &lst) == 0);
+    off_t good_sz = lst.st_size;
+    int fd = open(lp, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    uint8_t torn[20];
+    memset(torn, 0xAB, sizeof torn);
+    CHECK(write(fd, torn, sizeof torn) == (ssize_t)sizeof torn);
+    close(fd);
+    CHECK(tsdb_open(d, &o, &db) == 0);
+    CHECK(stat(lp, &lst) == 0 && lst.st_size == good_sz);
+    CHECK(tsdb_series_lossy(db, ns, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE && cur.from_ts == eff2);
+    CHECK(tsdb_series_lossy(db, o1, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE);
+    CHECK(tsdb_close(db) == 0);
+
+    /* Also verify truncated 48-byte rule header (with LOSSY_REC_RULE flag set) is cut as torn tail. */
+    db = NULL;
+    fd = open(lp, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    uint8_t torn_rule[LOSSY_REC_SIZE];
+    memset(torn_rule, 0, sizeof torn_rule);
+    uint16_t rfl = LOSSY_REC_RULE;
+    memcpy(torn_rule + 18, &rfl, 2);
+    CHECK(write(fd, torn_rule, sizeof torn_rule) == (ssize_t)sizeof torn_rule);
+    close(fd);
+    CHECK(tsdb_open(d, &o, &db) == 0);
+    CHECK(stat(lp, &lst) == 0 && lst.st_size == good_sz);
+    CHECK(tsdb_close(db) == 0);
+
+    /* Verify mid-file corrupted rule record before a valid record returns TSDB_ERR_CORRUPT (never cut). */
+    db = NULL;
+    CHECK(tsdb_open(d, &o, &db) == 0);
+    uint64_t r_tail = 0, r_tail2 = 0;
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "tail/", &step0, 0, &r_tail) == 0);
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "tail2/", &step0, 0, &r_tail2) == 0);
+    CHECK(tsdb_close(db) == 0);
+    db = NULL;
+    fd = open(lp, O_RDWR);
+    CHECK(fd >= 0);
+    uint8_t byte = 0;
+    CHECK(pread(fd, &byte, 1, good_sz) == 1);
+    byte ^= 0xFF;
+    CHECK(pwrite(fd, &byte, 1, good_sz) == 1);
+    close(fd);
+    CHECK(tsdb_open(d, &o, &db) == TSDB_ERR_CORRUPT);
+    rm_rf(d);
+
+    /* 6. Round 2 MUST-FIX 1: mode-NONE rule with future from_ts on a fresh volume (has_lossy == false) must still
+     * apply to live plain creates so live history matches reopened history (no TSDB_ERR_CORRUPT). */
+    snprintf(d, sizeof d, "%s/rules_none_fut", root);
+    rm_rf(d);
+    mkdir(d, 0755);
+    db = NULL;
+    CHECK(tsdb_open(d, &o, &db) == 0);
+    int64_t fut = 4102444800000LL; /* 2100-01-01 */
+    tsdb_lossy none_fut = {.mode = TSDB_LOSSY_NONE, .exp = 0, .from_ts = fut};
+    uint64_t r_nf = 0;
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_ALL, NULL, &none_fut, 0, &r_nf) == 0);
+    tsdb_sid nf_s = 0;
+    CHECK(tsdb_series_create(db, "nf/x", TSDB_FLOAT64, NULL, &nf_s) == 0);
+    CHECK(tsdb_series_lossy(db, nf_s, &cur) == 0 && cur.mode == TSDB_LOSSY_NONE && cur.from_ts == fut);
+    tsdb_lossy before_fut = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = fut - 1000};
+    CHECK(tsdb_series_set_lossy(db, nf_s, &before_fut, NULL) == TSDB_ERR_INVALID);
+    tsdb_lossy after_fut = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = fut + 1000};
+    CHECK(tsdb_series_set_lossy(db, nf_s, &after_fut, NULL) == 0);
+    CHECK(tsdb_close(db) == 0);
+    db = NULL;
+    CHECK(tsdb_open(d, &o, &db) == 0);
+    CHECK(tsdb_series_lossy_history(db, nf_s, h, 8, &hn) == 0 && hn == 2);
+    CHECK(h[0].mode == TSDB_LOSSY_NONE && h[0].from_ts == fut);
+    CHECK(h[1].mode == TSDB_LOSSY_STEP10 && h[1].exp == 1 && h[1].from_ts == fut + 1000);
+    CHECK(tsdb_close(db) == 0);
+    rm_rf(d);
+
+    /* 7. Round 3 MUST-FIX: two-series EXISTING catch-up (s1 deferred before rule B, s2 gets rule B in nonfiner pass
+     * then coarser C then finer D) must NOT re-apply rule B to s2 during full refresh. */
+    snprintf(d, sizeof d, "%s/rules_ex_two", root);
+    rm_rf(d);
+    mkdir(d, 0755);
+    db = NULL;
+    CHECK(tsdb_open(d, &o, &db) == 0);
+    tsdb_lossy step3 = {.mode = TSDB_LOSSY_STEP10, .exp = 3, .from_ts = TSDB_LOSSY_TS_ALL};
+    tsdb_sid s1 = 0, s2 = 0;
+    CHECK(tsdb_series_create_lossy(db, "ex2/s1", TSDB_FLOAT64, NULL, 0, &step1, &s1) == 0);
+    CHECK(tsdb_series_create_lossy(db, "ex2/s2", TSDB_FLOAT64, NULL, 0, &step3, &s2) == 0);
+    ro = NULL;
+    CHECK(tsdb_open(d, &fro, &ro) == 0);
+    roe = tsdb_test_engine(ro, 0);
+    CHECK(roe != NULL);
+
+    /* Record A: s1 -> NONE (finer). */
+    tsdb_lossy r3_none = {.mode = TSDB_LOSSY_NONE, .exp = 0, .from_ts = TSDB_LOSSY_TS_NOW};
+    int64_t t1 = 0;
+    CHECK(tsdb_series_set_lossy(db, s1, &r3_none, &t1) == 0);
+    /* Record B: EXISTING rule step10:1 from t2 matching both ex2/s1 and ex2/s2. */
+    int64_t t2 = t1 + 1000;
+    tsdb_lossy r3_rule = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = t2};
+    uint64_t r_ex2 = 0;
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "ex2/", &r3_rule, TSDB_LOSSY_RULE_EXISTING, &r_ex2) == 0);
+    /* Record C: s2 -> step10:0 at t3 > t2 (coarser). */
+    int64_t t3 = t2 + 1000;
+    tsdb_lossy r3_c = {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = t3};
+    CHECK(tsdb_series_set_lossy(db, s2, &r3_c, NULL) == 0);
+    /* Record D: s2 -> step10:2 (finer). */
+    tsdb_lossy r3_d = {.mode = TSDB_LOSSY_STEP10, .exp = 2, .from_ts = TSDB_LOSSY_TS_NOW};
+    int64_t t4 = 0;
+    CHECK(tsdb_series_set_lossy(db, s2, &r3_d, &t4) == 0);
+
+    CHECK(eng_series_reload(roe) == 0);
+    CHECK(lossy_has_deferred(roe));
+    CHECK(lossy_series_deferred(roe, (uint32_t)s1));
+    CHECK(lossy_series_deferred(roe, (uint32_t)s2));
+    CHECK(eng_refresh(roe) == 0);
+    CHECK(!lossy_has_deferred(roe));
+    tsdb_sid s1_ro = 0, s2_ro = 0;
+    CHECK(tsdb_series_lookup(ro, "ex2/s1", &s1_ro) == 0);
+    CHECK(tsdb_series_lookup(ro, "ex2/s2", &s2_ro) == 0);
+    CHECK(tsdb_series_lossy_history(ro, s1_ro, h, 8, &hn) == 0 && hn == 3);
+    CHECK(h[0].mode == TSDB_LOSSY_STEP10 && h[0].exp == 1);
+    CHECK(h[1].mode == TSDB_LOSSY_NONE && h[1].from_ts == t1);
+    CHECK(h[2].mode == TSDB_LOSSY_STEP10 && h[2].exp == 1 && h[2].from_ts == t2);
+    CHECK(tsdb_series_lossy_history(ro, s2_ro, h, 8, &hn) == 0 && hn == 4);
+    CHECK(h[0].mode == TSDB_LOSSY_STEP10 && h[0].exp == 3);
+    CHECK(h[1].mode == TSDB_LOSSY_STEP10 && h[1].exp == 1 && h[1].from_ts == t2);
+    CHECK(h[2].mode == TSDB_LOSSY_STEP10 && h[2].exp == 0 && h[2].from_ts == t3);
+    CHECK(h[3].mode == TSDB_LOSSY_STEP10 && h[3].exp == 2 && h[3].from_ts == t4);
+    CHECK(tsdb_close(ro) == 0);
+    CHECK(tsdb_close(db) == 0);
+
+    rm_rf(d);
+    printf("  lossy rules regressions (MUST-FIX 2-5, NONE rule, 2-series EXISTING, torn tail, mid-file corrupt): ok\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *scratch = "/tmp";
     const char *mut_name = NULL;
     const char *child_dir = NULL;
+    const char *child_rules_dir = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--mutant") == 0 && i + 1 < argc)
             mut_name = argv[++i];
         else if (strcmp(argv[i], "--child") == 0 && i + 1 < argc)
             child_dir = argv[++i];
+        else if (strcmp(argv[i], "--child-rules") == 0 && i + 1 < argc)
+            child_rules_dir = argv[++i];
         else
             scratch = argv[i];
     }
@@ -1670,6 +2271,8 @@ int main(int argc, char **argv)
     }
     if (child_dir)
         return crashfs_lossy_child(child_dir);
+    if (child_rules_dir)
+        return crashfs_rules_child(child_rules_dir);
 
     if (!realpath(argv[0], SELF_EXE))
         snprintf(SELF_EXE, sizeof SELF_EXE, "%s", argv[0]);
@@ -1692,9 +2295,15 @@ int main(int argc, char **argv)
     test_tier_meta_race(root);
 #endif
     test_l4a_bounds_history_multi_and_s5(root);
+    test_lossy_rules(root);
+    test_lossy_rules_regressions(root);
     test_wtail_no_class(root);
     test_exporthistonce(root);
     test_crashfs_create_sweep(root, mut_name);
+#ifndef __APPLE__
+    if (!mut_name)
+        test_crashfs_rules_sweep(root);
+#endif
     rm_rf(root);
     if (failures) {
         fprintf(stderr, "test_lossy: %d failure(s)\n", failures);

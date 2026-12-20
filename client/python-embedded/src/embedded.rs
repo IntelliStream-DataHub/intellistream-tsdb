@@ -28,7 +28,8 @@ use tsdb_client_python_common::arrays::{
 };
 
 use tsdb_client_python_common::{
-    Buckets, LossyBound, LossyConfig, QueryStats, Stats, TwaBuckets, buckets, closed, column_to_py, f32_column, group,
+    Buckets, LossyBound, LossyConfig, LossyRule, QueryStats, Stats, TwaBuckets, buckets, closed, column_to_py,
+    f32_column, group, parse_lossy_selector,
     latest, multi, numpy_module, opts, points_to_py, py_column, range, rows_to_py, series_column, stats, to_pyerr,
     ts_column, ts_to_py, twa_opts, value_type, values_column,
 };
@@ -985,6 +986,35 @@ impl Db {
     fn series_lossy_bound(&self, py: Python<'_>, series: u64, start: i64, end: i64) -> PyResult<LossyBound> {
         self.with(py, |d| d.series_lossy_bound(series, start..end))
             .map(LossyBound::from)
+    }
+
+    /// Adds a rule-based lossy default (`all`, `prefix:...`, `name:...`, `glob:...`).
+    #[pyo3(signature = (selector, config, *, volume=tc::LOSSY_RULE_ALL_VOLUMES, existing=false))]
+    fn lossy_rule_add(
+        &self,
+        py: Python<'_>,
+        selector: &str,
+        config: &LossyConfig,
+        volume: u32,
+        existing: bool,
+    ) -> PyResult<u64> {
+        let sel = parse_lossy_selector(selector)?;
+        let cfg = config.inner;
+        let flags = if existing { tc::LOSSY_RULE_EXISTING } else { 0 };
+        self.with(py, |d| d.lossy_rule_add(volume, &sel, &cfg, flags))
+    }
+
+    /// Drops an active lossy rule by id on `volume`.
+    #[pyo3(signature = (rule_id, *, volume=0))]
+    fn lossy_rule_drop(&self, py: Python<'_>, rule_id: u64, volume: u32) -> PyResult<()> {
+        self.with(py, |d| d.lossy_rule_drop(volume, rule_id))
+    }
+
+    /// Lists active lossy rules on `volume` (default: all volumes).
+    #[pyo3(signature = (volume=tc::LOSSY_RULE_ALL_VOLUMES))]
+    fn lossy_rule_list(&self, py: Python<'_>, volume: u32) -> PyResult<Vec<LossyRule>> {
+        self.with(py, |d| d.lossy_rule_list(volume))
+            .map(|v| v.into_iter().map(LossyRule::from).collect())
     }
 
     /// Inserts typed values into one series bypassing lossy rounding (TSDB_WRITE_EXACT).

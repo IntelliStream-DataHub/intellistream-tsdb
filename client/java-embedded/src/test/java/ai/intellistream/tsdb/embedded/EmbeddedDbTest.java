@@ -1022,5 +1022,19 @@ class EmbeddedDbTest {
         long eff = db.setLossy(s, ai.intellistream.tsdb.LossyConfig.step10(0).withFromTs(T0 + 5000));
         assertEquals(T0 + 5000, eff);
         assertEquals(2, db.seriesLossyHistory(s).size());
+
+        long rid = db.lossyRuleAdd(0, ai.intellistream.tsdb.LossyRule.SEL_PREFIX, "jemb.rule/",
+                ai.intellistream.tsdb.LossyConfig.bound(0.05), 0);
+        assertTrue(rid >= 1);
+        long rs1 = db.seriesCreate("jemb.rule/s1", ValueType.FLOAT64, null);
+        assertEquals(ai.intellistream.tsdb.LossyMode.BOUND, db.seriesLossy(rs1).mode());
+        List<ai.intellistream.tsdb.LossyRule> rules = db.lossyRuleList(0);
+        assertEquals(1, rules.size());
+        assertEquals(rid, rules.get(0).id());
+        assertEquals("prefix:jemb.rule/", rules.get(0).selector());
+        db.lossyRuleDrop(0, rid);
+        assertTrue(db.lossyRuleList(0).isEmpty());
+        long rs2 = db.seriesCreate("jemb.rule/s2", ValueType.FLOAT64, null);
+        assertEquals(ai.intellistream.tsdb.LossyMode.NONE, db.seriesLossy(rs2).mode());
     }
 }

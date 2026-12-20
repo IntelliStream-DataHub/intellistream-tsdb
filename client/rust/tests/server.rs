@@ -393,4 +393,19 @@ fn opt_in_lossy_compression_and_query_bounds() {
     let effs = c.set_lossy_multi(&[s1, s2], &coarser).unwrap();
     assert_eq!(effs, vec![T0 + 5000, T0 + 5000]);
     assert_eq!(c.series_lossy_history(s1).unwrap().len(), 2);
+
+    // Milestone 2b: rule-based lossy defaults
+    let sel = tsdb_client::LossySelector::Prefix("rs.rule/".into());
+    let rid = c.lossy_rule_add(0, &sel, &tsdb_client::LossyConfig::bound(0.05), 0).unwrap();
+    assert!(rid >= 1);
+    let rs1 = c.series_create("rs.rule/s1", tsdb_client::ValueType::Float64, None).unwrap();
+    assert_eq!(c.series_lossy(rs1).unwrap().mode, tsdb_client::LossyMode::Bound);
+    let rules = c.lossy_rule_list(0).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id, rid);
+    assert_eq!(rules[0].selector, sel);
+    c.lossy_rule_drop(0, rid).unwrap();
+    assert!(c.lossy_rule_list(0).unwrap().is_empty());
+    let rs2 = c.series_create("rs.rule/s2", tsdb_client::ValueType::Float64, None).unwrap();
+    assert_eq!(c.series_lossy(rs2).unwrap().mode, tsdb_client::LossyMode::None);
 }

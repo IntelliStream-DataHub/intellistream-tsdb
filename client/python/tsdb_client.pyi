@@ -33,6 +33,10 @@ PROTOCOL_VERSION: int
 """The protocol version this client speaks."""
 SERIES_UNIQUE_TS: int
 """Series creation flag: enforce unique timestamps (last-write-wins)."""
+LOSSY_RULE_EXISTING: int
+"""Rule flag: also apply the rule to existing matching series."""
+LOSSY_RULE_ALL_VOLUMES: int
+"""Rule volume sentinel: add or list rules across all volumes."""
 LOSSY_F_ABS: int
 """Lossy error-bound flag: range includes an absolute-error lossy mode."""
 LOSSY_F_REL: int
@@ -828,6 +832,31 @@ class LossyConfig:
     @property
     def from_ts(self) -> int:
         """Inclusive effective timestamp (LOSSY_TS_ALL / LOSSY_TS_NOW for sentinel)."""
+
+@final
+class LossyRule:
+    """Active rule-based lossy default."""
+    @property
+    def id(self) -> int:
+        """Monotonic per-volume rule id (`>= 1`)."""
+    @property
+    def volume(self) -> int:
+        """Volume index (`0` = root)."""
+    @property
+    def flags(self) -> int:
+        """Rule flags (`0` = future-only, `LOSSY_RULE_EXISTING` = existing + future)."""
+    @property
+    def existing(self) -> bool:
+        """True if the rule also applies to existing matching series."""
+    @property
+    def selector(self) -> str:
+        """Selector string (`all`, `prefix:...`, `name:...`, or `glob:...`)."""
+    @property
+    def first_id(self) -> int:
+        """First local series id created after the rule was recorded."""
+    @property
+    def config(self) -> LossyConfig:
+        """Lossy configuration applied by the rule."""
 
 @final
 class LossyBound:
@@ -1721,6 +1750,19 @@ class Client:
         """Returns the full timestamp-ordered lossy setting history of a series (protocol 17)."""
     def series_lossy_bound(self, series: int, start: int, end: int) -> LossyBound:
         """Returns the conservative upper error bound for `series` over `[start, end)` (protocol 17)."""
+    def lossy_rule_add(
+        self,
+        selector: str,
+        config: LossyConfig,
+        *,
+        volume: int = ...,
+        existing: bool = False,
+    ) -> int:
+        """Adds a rule-based lossy default (protocol 17)."""
+    def lossy_rule_drop(self, rule_id: int, *, volume: int = 0) -> None:
+        """Drops an active lossy rule by id on `volume` (protocol 17)."""
+    def lossy_rule_list(self, volume: int = ...) -> list[LossyRule]:
+        """Lists active lossy rules on `volume` (default: all volumes) (protocol 17)."""
     def insert_series_exact(
         self,
         series: int,
@@ -2565,6 +2607,19 @@ class ClusterClient:
         """Gets the full lossy setting history of `series` (protocol 17)."""
     def series_lossy_bound(self, series: int, start: int, end: int) -> LossyBound:
         """Gets the conservative error bound for `series` over `[start, end)` (protocol 17)."""
+    def lossy_rule_add(
+        self,
+        selector: str,
+        config: LossyConfig,
+        *,
+        volume: int = ...,
+        existing: bool = False,
+    ) -> int:
+        """Adds a rule-based lossy default (protocol 17)."""
+    def lossy_rule_drop(self, rule_id: int, *, volume: int = 0) -> None:
+        """Drops an active lossy rule by id on `volume` (protocol 17)."""
+    def lossy_rule_list(self, volume: int = ...) -> list[LossyRule]:
+        """Lists active lossy rules on `volume` (default: all volumes) (protocol 17)."""
     def insert_series_exact(
         self,
         series: int,

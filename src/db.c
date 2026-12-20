@@ -1446,6 +1446,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     }
     db->series.before_append = jr_dict_series; /* a leader's marker first (jr_markers); nothing without one */
     db->series.before_arg = db;
+    db->series.on_plain_create = lossy_on_plain_create;
+    db->series.on_plain_create_arg = db;
     db->states.before_append = jr_dict_state;
     db->states.before_arg = db;
     uint32_t adopted_series = 0, adopted_states = 0;

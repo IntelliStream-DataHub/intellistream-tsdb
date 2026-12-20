@@ -8,6 +8,7 @@ import ai.intellistream.tsdb.Group;
 import ai.intellistream.tsdb.Latest;
 import ai.intellistream.tsdb.LatestOptions;
 import ai.intellistream.tsdb.LossyBound;
+import ai.intellistream.tsdb.LossyRule;
 import ai.intellistream.tsdb.LossyConfig;
 import ai.intellistream.tsdb.LossyMode;
 import ai.intellistream.tsdb.MultiOptions;
@@ -3405,6 +3406,88 @@ public final class EmbeddedDb implements AutoCloseable {
             }
             check(rc, "seriesLossyBound");
             return new LossyBound(ma.get(JAVA_DOUBLE, 0), mr.get(JAVA_DOUBLE, 0), fl.get(JAVA_INT, 0));
+        } finally {
+            exit();
+        }
+    }
+
+    /** Adds a rule-based lossy default ({@code tsdb_lossy_rule_add}). */
+    public long lossyRuleAdd(int volume, int selKind, String pattern, LossyConfig cfg, int flags)
+            throws TsdbException {
+        Objects.requireNonNull(cfg, "cfg");
+        MemorySegment d = enter();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment cpat = (pattern == null || pattern.isEmpty()) ? MemorySegment.NULL : a.allocateFrom(pattern);
+            MemorySegment lc = a.allocate(Native.LOSSY);
+            writeLossy(lc, 0, cfg);
+            MemorySegment rid = a.allocate(JAVA_LONG);
+            int rc;
+            try {
+                rc = (int) Native.LOSSY_RULE_ADD.invokeExact(d, volume, selKind, cpat, lc, flags, rid);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "lossyRuleAdd");
+            return rid.get(JAVA_LONG, 0);
+        } finally {
+            exit();
+        }
+    }
+
+    /** Drops an active lossy rule by id on {@code volume} ({@code tsdb_lossy_rule_drop}). */
+    public void lossyRuleDrop(int volume, long ruleId) throws TsdbException {
+        MemorySegment d = enter();
+        try {
+            int rc;
+            try {
+                rc = (int) Native.LOSSY_RULE_DROP.invokeExact(d, volume, ruleId);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "lossyRuleDrop");
+        } finally {
+            exit();
+        }
+    }
+
+    private static final long LOSSY_RULE_STRIDE = 8 + 4 + 4 + 4 + 4 + 24 + LossyRule.PAT_MAX;
+
+    /** Lists active lossy rules on {@code volume} (or {@link LossyRule#ALL_VOLUMES}) ({@code tsdb_lossy_rule_list}). */
+    public List<LossyRule> lossyRuleList(int volume) throws TsdbException {
+        MemorySegment d = enter();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment cnt = a.allocate(JAVA_LONG);
+            int rc;
+            try {
+                rc = (int) Native.LOSSY_RULE_LIST.invokeExact(d, volume, MemorySegment.NULL, 0L, cnt);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "lossyRuleList");
+            int n = (int) cnt.get(JAVA_LONG, 0);
+            if (n == 0)
+                return List.of();
+            MemorySegment arr = a.allocate((long) n * LOSSY_RULE_STRIDE, 8);
+            try {
+                rc = (int) Native.LOSSY_RULE_LIST.invokeExact(d, volume, arr, (long) n, cnt);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "lossyRuleList");
+            int got = Math.min(n, (int) cnt.get(JAVA_LONG, 0));
+            List<LossyRule> out = new ArrayList<>(got);
+            for (int i = 0; i < got; i++) {
+                long base = (long) i * LOSSY_RULE_STRIDE;
+                long id = arr.get(JAVA_LONG, base);
+                int vol = arr.get(JAVA_INT, base + 8);
+                int flags = arr.get(JAVA_INT, base + 12);
+                int selKind = arr.get(JAVA_INT, base + 16);
+                int firstId = arr.get(JAVA_INT, base + 20);
+                LossyConfig cfg = readLossy(arr, base + 24);
+                String pat = arr.asSlice(base + 48, LossyRule.PAT_MAX).getString(0, java.nio.charset.StandardCharsets.UTF_8);
+                out.add(new LossyRule(id, vol, flags, selKind, firstId, cfg, pat));
+            }
+            return out;
         } finally {
             exit();
         }

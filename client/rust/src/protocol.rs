@@ -176,6 +176,9 @@ pub(crate) enum Op {
     SeriesLossyHistory = 58,
     SeriesCreateLossy = 59,
     SeriesLossyBound = 60,
+    LossyRuleAdd = 61,
+    LossyRuleDrop = 62,
+    LossyRuleList = 63,
 }
 
 /// Builds one request frame in a reusable buffer.

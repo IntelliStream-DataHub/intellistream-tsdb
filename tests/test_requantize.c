@@ -1093,6 +1093,192 @@ static void test_cli_end_to_end(const char *root)
     printf("  CLI `tsdb DIR requantize` end-to-end: ok\n");
 }
 
+/* Verify offline tsdb_requantize preserves LOSSY_REC_RULE and LOSSY_REC_RULE_DROP records in
+ * causal S3 order across reopen (active future rules, dropped rules, single & stacked EXISTING
+ * rules, future+EXISTING combinations, and EXISTING mode-NONE --spec conflict refusal). */
+static void test_rules_preserved_across_requantize(const char *root)
+{
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s/rules_requant", root);
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.merge_threads = 0;
+    tsdb *db = NULL;
+    CHECK_EQ_I(tsdb_open(dir, &o, &db), 0);
+
+    const size_t N = 200;
+    int64_t *ts = malloc(N * sizeof *ts);
+    double *v = malloc(N * sizeof *v);
+    int64_t *rts = malloc(N * sizeof *rts);
+    double *rv = malloc(N * sizeof *rv);
+    CHECK(ts && v && rts && rv);
+    for (size_t i = 0; i < N; i++) {
+        ts[i] = 1000000 + (int64_t)i * 1000;
+        v[i] = 10.0 + (double)i * 0.5 + 0.0137;
+    }
+
+    /* 1. Series created BEFORE any rule (will receive stacked EXISTING rules). */
+    tsdb_sid s_ex = 0, s_none = 0;
+    CHECK_EQ_I(tsdb_series_create(db, "exist.a", TSDB_FLOAT64, NULL, &s_ex), 0);
+    CHECK_EQ_I(tsdb_series_create(db, "none.a", TSDB_FLOAT64, NULL, &s_none), 0);
+    CHECK_EQ_I(ins_f64(db, s_ex, ts, v, N), 0);
+    CHECK_EQ_I(ins_f64(db, s_none, ts, v, N), 0);
+
+    /* 2. Add a future-only rule (temp.*) with explicit from_ts > TSDB_LOSSY_TS_ALL, and a rule we'll drop. */
+    uint64_t r_temp = 0, r_drop = 0, r_ex1 = 0, r_ex2 = 0, r_none = 0;
+    tsdb_lossy cfg_temp = {.mode = TSDB_LOSSY_STEP10, .exp = 2, .from_ts = 1050000};
+    tsdb_lossy cfg_drop = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL};
+    CHECK_EQ_I(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "temp.", &cfg_temp, 0, &r_temp), 0);
+    CHECK_EQ_I(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "drop.", &cfg_drop, 0, &r_drop), 0);
+    CHECK_EQ_I(tsdb_lossy_rule_drop(db, 0, r_drop), 0);
+
+    /* 3. Create series after rules: temp.s matches active future rule r_temp; drop.s does NOT match dropped r_drop. */
+    tsdb_sid s_temp = 0, s_drop = 0;
+    CHECK_EQ_I(tsdb_series_create(db, "temp.s", TSDB_FLOAT64, NULL, &s_temp), 0);
+    CHECK_EQ_I(tsdb_series_create(db, "drop.s", TSDB_FLOAT64, NULL, &s_drop), 0);
+    CHECK_EQ_I(ins_f64(db, s_temp, ts, v, N), 0);
+    CHECK_EQ_I(ins_f64(db, s_drop, ts, v, N), 0);
+
+    /* 4. Add stacked EXISTING rules on exist.* (T1 STEP10(2) -> T2 STEP10(1)), a coarser EXISTING rule on temp.*,
+     *    and an EXISTING mode-NONE rule on none.* (which must refuse --spec to avoid reopen understatement). */
+    tsdb_lossy cfg_ex1 = {.mode = TSDB_LOSSY_STEP10, .exp = 2, .from_ts = 1100000};
+    tsdb_lossy cfg_ex2 = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = 1150000};
+    tsdb_lossy cfg_none = {.mode = TSDB_LOSSY_NONE, .from_ts = 1100000};
+    CHECK_EQ_I(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "exist.", &cfg_ex1, TSDB_LOSSY_RULE_EXISTING, &r_ex1),
+               0);
+    CHECK_EQ_I(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "exist.", &cfg_ex2, TSDB_LOSSY_RULE_EXISTING, &r_ex2),
+               0);
+    uint64_t r_temp_ex = 0;
+    CHECK_EQ_I(
+        tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "temp.", &cfg_ex2, TSDB_LOSSY_RULE_EXISTING, &r_temp_ex), 0);
+    CHECK_EQ_I(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "none.", &cfg_none, TSDB_LOSSY_RULE_EXISTING, &r_none),
+               0);
+
+    CHECK_EQ_I(tsdb_flush(db), 0);
+    CHECK_EQ_I(tsdb_close(db), 0);
+
+    /* 5. Refuses --spec on none.a (EXISTING mode-NONE rule conflict). */
+    tsdb_lossy spec1 = {.mode = TSDB_LOSSY_STEP10, .exp = 1};
+    CHECK_EQ_I(tsdb_requantize(dir, "none.a", &spec1, 0, NULL, NULL, NULL), TSDB_ERR_INVALID);
+
+    /* 6. Run offline requantize --all: must rewrite lossless prefixes of exist.a and temp.s, skip drop.s & none.a,
+     *    and preserve all active rules + drops cleanly. */
+    tsdb_requant_stats st = {0};
+    CHECK_EQ_I(tsdb_requantize(dir, NULL, NULL, TSDB_REQUANT_ALL, NULL, NULL, &st), 0);
+    CHECK(st.series_rewritten >= 2);
+
+    /* 7. Reopen DB writable: must succeed without CORRUPT, list all 5 active rules (not r_drop), match new series
+     *    against active rules, and preserve exact histories & bounded values. */
+    CHECK_EQ_I(tsdb_open(dir, &o, &db), 0);
+
+    tsdb_lossy_rule rules[16];
+    size_t nr = 0;
+    CHECK_EQ_I(tsdb_lossy_rule_list(db, 0, rules, 16, &nr), 0);
+    CHECK_EQ_I(nr, 5);
+    for (size_t i = 0; i < nr; i++)
+        CHECK(rules[i].id != r_drop);
+
+    /* Verify histories on reopen match:
+     *   exist.a: [ (ALL, STEP10(1)), (1100000, STEP10(2)), (1150000, STEP10(1)) ]
+     *   temp.s:  [ (ALL, STEP10(1)), (1050000, STEP10(2)), (1150000, STEP10(1)) ]
+     *   drop.s:  lossless (0 entries) */
+    tsdb_lossy hist[8];
+    size_t nh = 0;
+    CHECK_EQ_I(tsdb_series_lossy_history(db, s_ex, hist, 8, &nh), 0);
+    CHECK_EQ_I(nh, 3);
+    CHECK(hist[0].from_ts == TSDB_LOSSY_TS_ALL && hist[0].mode == TSDB_LOSSY_STEP10 && hist[0].exp == 1);
+    CHECK(hist[1].from_ts == 1100000 && hist[1].mode == TSDB_LOSSY_STEP10 && hist[1].exp == 2);
+    CHECK(hist[2].from_ts == 1150000 && hist[2].mode == TSDB_LOSSY_STEP10 && hist[2].exp == 1);
+
+    CHECK_EQ_I(tsdb_series_lossy_history(db, s_temp, hist, 8, &nh), 0);
+    CHECK_EQ_I(nh, 3);
+    CHECK(hist[0].from_ts == TSDB_LOSSY_TS_ALL && hist[0].mode == TSDB_LOSSY_STEP10 && hist[0].exp == 1);
+    CHECK(hist[1].from_ts == 1050000 && hist[1].mode == TSDB_LOSSY_STEP10 && hist[1].exp == 2);
+    CHECK(hist[2].from_ts == 1150000 && hist[2].mode == TSDB_LOSSY_STEP10 && hist[2].exp == 1);
+
+    CHECK_EQ_I(tsdb_series_lossy_history(db, s_drop, hist, 8, &nh), 0);
+    CHECK_EQ_I(nh, 0);
+
+    /* Newly created series after reopen must still inherit active rules and ignore dropped r_drop. */
+    tsdb_sid s_new_temp = 0, s_new_drop = 0;
+    CHECK_EQ_I(tsdb_series_create(db, "temp.after", TSDB_FLOAT64, NULL, &s_new_temp), 0);
+    CHECK_EQ_I(tsdb_series_create(db, "drop.after", TSDB_FLOAT64, NULL, &s_new_drop), 0);
+    tsdb_lossy cur = {0};
+    CHECK_EQ_I(tsdb_series_lossy(db, s_new_temp, &cur), 0);
+    CHECK(cur.mode == TSDB_LOSSY_STEP10 && cur.exp == 1); /* newest matching rule r_temp_ex wins */
+    CHECK_EQ_I(tsdb_series_lossy(db, s_new_drop, &cur), 0);
+    CHECK(cur.mode == TSDB_LOSSY_NONE);
+
+    /* Verify rows of exist.a are within ±0.05 on [0, 1100000) and drop.s is bit-identical lossless. */
+    size_t rn = 0;
+    tsdb_query_stats qst = {0};
+    CHECK_EQ_I(read_all_rows_f64(db, s_ex, 0, INT64_MAX, rts, rv, N, &rn, &qst), 0);
+    CHECK_EQ_I(rn, N);
+    for (size_t i = 0; i < N; i++)
+        CHECK(fabs(rv[i] - v[i]) <= 0.0501);
+    CHECK_EQ_I(read_all_rows_f64(db, s_drop, 0, INT64_MAX, rts, rv, N, &rn, &qst), 0);
+    CHECK_EQ_I(rn, N);
+    CHECK(memcmp(rv, v, N * sizeof(double)) == 0);
+
+    CHECK_EQ_I(tsdb_close(db), 0);
+
+    /* 8. Regression for mixed history with EXISTING mode-NONE rule (explicit T0, INT64_MIN+1, and TS_NOW)
+     *    followed by a later lossy setting: must refuse (with --spec, without --spec, and with differing
+     *    active setting) rather than corrupting LOSSY or understating stored error on reopen. */
+    for (int variant = 0; variant < 3; variant++) {
+        char mdir[1024];
+        snprintf(mdir, sizeof mdir, "%s/rules_mixed_none_%d", root, variant);
+        CHECK_EQ_I(tsdb_open(mdir, &o, &db), 0);
+        tsdb_sid sm = 0, sm2 = 0;
+        CHECK_EQ_I(tsdb_series_create(db, "mix.s", TSDB_FLOAT64, NULL, &sm), 0);
+        CHECK_EQ_I(tsdb_series_create(db, "mix.s2", TSDB_FLOAT64, NULL, &sm2), 0);
+        CHECK_EQ_I(ins_f64(db, sm, ts, v, N), 0);
+        CHECK_EQ_I(ins_f64(db, sm2, ts, v, N), 0);
+
+        uint64_t rn_id = 0;
+        int64_t r_ft = variant == 0 ? 1050000 : (variant == 1 ? (INT64_MIN + 1) : TSDB_LOSSY_TS_NOW);
+        tsdb_lossy rnone = {.mode = TSDB_LOSSY_NONE, .from_ts = r_ft};
+        CHECK_EQ_I(
+            tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "mix.", &rnone, TSDB_LOSSY_RULE_EXISTING, &rn_id), 0);
+        /* Coarser explicit setting after the NONE rule. */
+        tsdb_lossy l1 = {.mode = TSDB_LOSSY_STEP10, .exp = 2, .from_ts = variant == 2 ? TSDB_LOSSY_TS_NOW : 1100000};
+        CHECK_EQ_I(tsdb_series_set_lossy(db, sm, &l1, NULL), 0);
+        CHECK_EQ_I(tsdb_series_set_lossy(db, sm2, &l1, NULL), 0);
+        tsdb_lossy cur2 = {0};
+        CHECK_EQ_I(tsdb_series_lossy(db, sm2, &cur2), 0);
+        tsdb_lossy l2 = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = cur2.from_ts + 50000};
+        CHECK_EQ_I(tsdb_series_set_lossy(db, sm2, &l2, NULL), 0);
+        CHECK_EQ_I(tsdb_flush(db), 0);
+        CHECK_EQ_I(tsdb_close(db), 0);
+
+        /* Default (no --spec), matching --spec, differing active setting, and --all must all refuse cleanly. */
+        CHECK_EQ_I(tsdb_requantize(mdir, "mix.s", NULL, 0, NULL, NULL, NULL), TSDB_ERR_INVALID);
+        tsdb_lossy sp2 = {.mode = TSDB_LOSSY_STEP10, .exp = 2};
+        CHECK_EQ_I(tsdb_requantize(mdir, "mix.s", &sp2, 0, NULL, NULL, NULL), TSDB_ERR_INVALID);
+        CHECK_EQ_I(tsdb_requantize(mdir, "mix.s2", NULL, 0, NULL, NULL, NULL), TSDB_ERR_INVALID);
+        CHECK_EQ_I(tsdb_requantize(mdir, NULL, NULL, TSDB_REQUANT_ALL, NULL, NULL, NULL), TSDB_ERR_INVALID);
+
+        /* Reopen must succeed cleanly with original histories & exact raw data intact. */
+        CHECK_EQ_I(tsdb_open(mdir, &o, &db), 0);
+        CHECK_EQ_I(tsdb_series_lossy_history(db, sm, hist, 8, &nh), 0);
+        CHECK_EQ_I(nh, 2);
+        CHECK(hist[0].mode == TSDB_LOSSY_NONE);
+        if (variant != 2)
+            CHECK(hist[0].from_ts == r_ft);
+        CHECK(hist[1].mode == TSDB_LOSSY_STEP10 && hist[1].exp == 2 && hist[1].from_ts > hist[0].from_ts);
+        CHECK_EQ_I(read_all_rows_f64(db, sm, 0, INT64_MAX, rts, rv, N, &rn, &qst), 0);
+        CHECK_EQ_I(rn, N);
+        CHECK(memcmp(rv, v, N * sizeof(double)) == 0);
+        CHECK_EQ_I(tsdb_close(db), 0);
+    }
+
+    free(ts);
+    free(v);
+    free(rts);
+    free(rv);
+    printf("  rules preserved across requantize & reopen: ok\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && (strcmp(argv[1], "--child0") == 0 || strcmp(argv[1], "--child1") == 0))
@@ -1126,6 +1312,7 @@ int main(int argc, char **argv)
     test_crashfs_sweep_one(root, 0);
     test_crashfs_sweep_one(root, 1);
     test_cli_end_to_end(root);
+    test_rules_preserved_across_requantize(root);
 
     rm_rf(root);
     if (g_fails) {

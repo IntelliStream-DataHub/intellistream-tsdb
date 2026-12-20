@@ -1231,6 +1231,29 @@ public final class TsdbClusterClient implements AutoCloseable {
         return exec(() -> addrForVolume(vol), true, c -> c.seriesLossyBound(seriesId, start, end));
     }
 
+    /** Adds a rule-based lossy default on {@code volume} (or {@link LossyRule#ALL_VOLUMES}). */
+    public long lossyRuleAdd(int volume, int selKind, String pattern, LossyConfig cfg, int flags)
+            throws TsdbException {
+        if (volume != LossyRule.ALL_VOLUMES)
+            return exec(() -> addrForVolume(volume), false, c -> c.lossyRuleAdd(volume, selKind, pattern, cfg, flags));
+        return exec(this::pickAnyAddr, false, c -> c.lossyRuleAdd(volume, selKind, pattern, cfg, flags));
+    }
+
+    /** Drops an active lossy rule by id on {@code volume}. */
+    public void lossyRuleDrop(int volume, long ruleId) throws TsdbException {
+        exec(() -> addrForVolume(volume), false, c -> {
+            c.lossyRuleDrop(volume, ruleId);
+            return null;
+        });
+    }
+
+    /** Lists active lossy rules on {@code volume} (or {@link LossyRule#ALL_VOLUMES}). */
+    public List<LossyRule> lossyRuleList(int volume) throws TsdbException {
+        if (volume != LossyRule.ALL_VOLUMES)
+            return exec(() -> addrForVolume(volume), true, c -> c.lossyRuleList(volume));
+        return exec(this::pickAnyAddr, true, c -> c.lossyRuleList(volume));
+    }
+
     /** Inserts typed values into {@code seriesId} bypassing lossy rounding ({@link LossyConfig#WRITE_EXACT}). */
     public void insertSeriesValuesExact(long seriesId, long[] timestamps, Column values) throws TsdbException {
         int vol = volumeOf(seriesId);

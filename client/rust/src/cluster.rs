@@ -22,7 +22,10 @@ use crate::error::{Error, Result, Status};
 use crate::ha::{self, DEFAULT_RETRY_BUDGET, ErrorInfo, MOVED_HANDOFF, Topology};
 use crate::latest::{Latest, LatestOpts};
 use crate::tls::ReconnectOptions;
-use crate::types::{Bucket, Group, LOSSY_MULTI_MAX, LossyBound, LossyConfig, Points, QueryOpts, Rows, TwaBucket, TwaOpts};
+use crate::types::{
+    Bucket, Group, LOSSY_MULTI_MAX, LOSSY_RULE_ALL_VOLUMES, LossyBound, LossyConfig, LossyRule, LossySelector,
+    Points, QueryOpts, Rows, TwaBucket, TwaOpts,
+};
 use crate::value::{Bitmap, ColumnRef, Value, ValueType, ValuesRef};
 
 /// Role code for a volume's leader in `TOPOLOGY` (`TSDB_ROLE_OWNER`).
@@ -840,6 +843,39 @@ impl ClusterClient {
         let (start, end) = crate::client::bounds(&range);
         let vol = volume_of(series);
         self.exec(|| self.shared.addr_for_volume(vol), true, |c| c.series_lossy_bound(series, start..end))
+    }
+
+    /// Adds a rule-based lossy default on `volume` (or `LOSSY_RULE_ALL_VOLUMES`).
+    pub fn lossy_rule_add(
+        &self,
+        volume: u32,
+        selector: &LossySelector,
+        cfg: &LossyConfig,
+        flags: u32,
+    ) -> Result<u64> {
+        if volume < LOSSY_RULE_ALL_VOLUMES {
+            self.exec(
+                || self.shared.addr_for_volume(volume as u16),
+                false,
+                |c| c.lossy_rule_add(volume, selector, cfg, flags),
+            )
+        } else {
+            self.exec(|| self.shared.pick_any_addr(), false, |c| c.lossy_rule_add(volume, selector, cfg, flags))
+        }
+    }
+
+    /// Drops an active lossy rule by id on `volume`.
+    pub fn lossy_rule_drop(&self, volume: u32, rule_id: u64) -> Result<()> {
+        self.exec(|| self.shared.addr_for_volume(volume as u16), false, |c| c.lossy_rule_drop(volume, rule_id))
+    }
+
+    /// Lists active lossy rules on `volume` (or `LOSSY_RULE_ALL_VOLUMES`).
+    pub fn lossy_rule_list(&self, volume: u32) -> Result<Vec<LossyRule>> {
+        if volume < LOSSY_RULE_ALL_VOLUMES {
+            self.exec(|| self.shared.addr_for_volume(volume as u16), true, |c| c.lossy_rule_list(volume))
+        } else {
+            self.exec(|| self.shared.pick_any_addr(), true, |c| c.lossy_rule_list(volume))
+        }
     }
 
     /// Inserts typed values into one series with explicit write flags (`0` or [`crate::WRITE_EXACT`]).

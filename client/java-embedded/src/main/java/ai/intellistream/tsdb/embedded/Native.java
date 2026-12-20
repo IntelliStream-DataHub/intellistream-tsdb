@@ -578,6 +578,12 @@ final class Native {
             i(PTR, JAVA_LONG, PTR, SIZE_T, PTR));
     static final MethodHandle SERIES_LOSSY_BOUND = fn("tsdb_series_lossy_bound",
             i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR, PTR, PTR));
+    static final MethodHandle LOSSY_RULE_ADD = fn("tsdb_lossy_rule_add",
+            i(PTR, JAVA_INT, JAVA_INT, PTR, PTR, JAVA_INT, PTR));
+    static final MethodHandle LOSSY_RULE_DROP = fn("tsdb_lossy_rule_drop",
+            i(PTR, JAVA_INT, JAVA_LONG));
+    static final MethodHandle LOSSY_RULE_LIST = fn("tsdb_lossy_rule_list",
+            i(PTR, JAVA_INT, PTR, SIZE_T, PTR));
     static final MethodHandle INSERT_SERIES_VALUES_EX = fn("tsdb_insert_series_values_ex",
             i(PTR, JAVA_LONG, PTR, PTR, SIZE_T, JAVA_INT));
     static final MethodHandle REPLACE_RANGE_EX = fn("tsdb_replace_range_ex",

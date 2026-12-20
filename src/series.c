@@ -644,6 +644,18 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
             pre_table = NULL;
         }
     }
+    if (rc == 0 && prep_ok && !pre_sync && d->on_plain_create) {
+        if (d->on_plain_create(d->on_plain_create_arg, atomic_load_explicit(&d->count, memory_order_relaxed), name, len,
+                               type) != 0) {
+            prep_ok = false;
+            free(pre_copy);
+            series_tab_free(pre_tab);
+            series_slot_free(pre_table, pre_tcap);
+            pre_copy = NULL;
+            pre_tab = NULL;
+            pre_table = NULL;
+        }
+    }
     pthread_mutex_lock(&d->lock);
     if (rc == 0) {
         d->last_off = off;

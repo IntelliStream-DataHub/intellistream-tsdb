@@ -879,6 +879,31 @@ pub const TSDB_LOSSY_TS_ALL: i64 = i64::MIN;
 pub const TSDB_LOSSY_F_ABS: u32 = 1 << 0;
 pub const TSDB_LOSSY_F_REL: u32 = 1 << 1;
 pub const TSDB_WRITE_EXACT: u32 = 1 << 0;
+pub const TSDB_LOSSY_SEL_ALL: u32 = 0;
+pub const TSDB_LOSSY_SEL_PREFIX: u32 = 1;
+pub const TSDB_LOSSY_SEL_NAME: u32 = 2;
+pub const TSDB_LOSSY_SEL_GLOB: u32 = 3;
+pub const TSDB_LOSSY_RULE_EXISTING: u32 = 1 << 0;
+pub const TSDB_LOSSY_RULE_PAT_MAX: usize = 1024;
+pub const TSDB_LOSSY_RULE_ALL_VOLUMES: u32 = 0xffff;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct tsdb_lossy_rule {
+    pub id: u64,
+    pub volume: u32,
+    pub flags: u32,
+    pub sel_kind: u32,
+    pub first_id: u32,
+    pub cfg: tsdb_lossy,
+    pub pattern: [c_char; TSDB_LOSSY_RULE_PAT_MAX],
+}
+
+impl Default for tsdb_lossy_rule {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
 
 unsafe extern "C" {
     pub fn tsdb_series_create_lossy(
@@ -930,6 +955,23 @@ unsafe extern "C" {
         max_abs_error: *mut f64,
         max_rel_error: *mut f64,
         flags: *mut u32,
+    ) -> c_int;
+    pub fn tsdb_lossy_rule_add(
+        db: *mut tsdb,
+        volume: u32,
+        sel_kind: u32,
+        pattern: *const c_char,
+        cfg: *const tsdb_lossy,
+        flags: u32,
+        rule_id: *mut u64,
+    ) -> c_int;
+    pub fn tsdb_lossy_rule_drop(db: *mut tsdb, volume: u32, rule_id: u64) -> c_int;
+    pub fn tsdb_lossy_rule_list(
+        db: *mut tsdb,
+        volume: u32,
+        out: *mut tsdb_lossy_rule,
+        cap: usize,
+        count: *mut usize,
     ) -> c_int;
     pub fn tsdb_insert_values_ex(
         db: *mut tsdb,

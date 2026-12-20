@@ -32,7 +32,10 @@ use tsdb_client::__private::{
     Bitmap, Bucket, Column, ColumnRef, Error, Group, Order, Points, QueryOpts, QueryStats, Result, Rows, SpreadBucket,
     Stats, Status, TwaBucket, TwaMethod, TwaOpts, Value, ValueType, Values, ValuesRef, bounds,
 };
-use tsdb_client::{LOSSY_HISTORY_MAX, LOSSY_MULTI_MAX, LossyBound, LossyConfig, LossyMode, SeriesId};
+use tsdb_client::{
+    LOSSY_HISTORY_MAX, LOSSY_MULTI_MAX, LOSSY_RULE_PAT_MAX, LossyBound, LossyConfig, LossyMode, LossyRule,
+    LossySelector, SeriesId,
+};
 
 pub use tsdb_client::{
     LOSSY_F_ABS as TSDB_LOSSY_F_ABS, LOSSY_F_REL as TSDB_LOSSY_F_REL, LOSSY_TS_ALL as TSDB_LOSSY_TS_ALL,
@@ -947,6 +950,68 @@ impl Db {
         let mut fl = 0u32;
         check(unsafe { sys::tsdb_series_lossy_bound(self.p(), series, start, end, &mut ma, &mut mr, &mut fl) })?;
         Ok(LossyBound { max_abs_error: ma, max_rel_error: mr, flags: fl })
+    }
+
+    /// Adds a rule-based lossy default (`tsdb_lossy_rule_add`).
+    /// Pass `volume = tsdb_client::LOSSY_RULE_ALL_VOLUMES` for all volumes (`0` targets the root volume).
+    pub fn lossy_rule_add(
+        &self,
+        volume: u32,
+        selector: &LossySelector,
+        cfg: &LossyConfig,
+        flags: u32,
+    ) -> Result<u64> {
+        let pat = selector.pattern();
+        if pat.len() >= LOSSY_RULE_PAT_MAX {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let cpat = CString::new(pat).map_err(|_| Error::Server(Status::Invalid))?;
+        let raw_cfg = Self::lossy_to_sys(cfg);
+        let mut rid = 0u64;
+        check(unsafe {
+            sys::tsdb_lossy_rule_add(
+                self.p(),
+                volume,
+                selector.kind(),
+                if pat.is_empty() { ptr::null() } else { cpat.as_ptr() },
+                &raw_cfg,
+                flags,
+                &mut rid,
+            )
+        })?;
+        Ok(rid)
+    }
+
+    /// Drops an active lossy rule by id on `volume` (`tsdb_lossy_rule_drop`).
+    pub fn lossy_rule_drop(&self, volume: u32, rule_id: u64) -> Result<()> {
+        check(unsafe { sys::tsdb_lossy_rule_drop(self.p(), volume, rule_id) })
+    }
+
+    /// Lists active lossy rules on `volume` (or `LOSSY_RULE_ALL_VOLUMES`) (`tsdb_lossy_rule_list`).
+    pub fn lossy_rule_list(&self, volume: u32) -> Result<Vec<LossyRule>> {
+        let mut cnt = 0usize;
+        check(unsafe { sys::tsdb_lossy_rule_list(self.p(), volume, ptr::null_mut(), 0, &mut cnt) })?;
+        if cnt == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![sys::tsdb_lossy_rule::default(); cnt];
+        let mut got = cnt;
+        check(unsafe { sys::tsdb_lossy_rule_list(self.p(), volume, buf.as_mut_ptr(), buf.len(), &mut got) })?;
+        let n = got.min(buf.len());
+        let mut out = Vec::with_capacity(n);
+        for r in &buf[..n] {
+            let pat = unsafe { CStr::from_ptr(r.pattern.as_ptr()) }.to_string_lossy().into_owned();
+            let selector = LossySelector::from_parts(r.sel_kind, pat).ok_or(Error::Server(Status::Corrupt))?;
+            out.push(LossyRule {
+                id: r.id,
+                volume: r.volume,
+                flags: r.flags,
+                selector,
+                first_id: r.first_id,
+                config: Self::lossy_from_sys(&r.cfg),
+            });
+        }
+        Ok(out)
     }
 
     /// Inserts typed values into one series with explicit write flags (`0` or [`TSDB_WRITE_EXACT`]).

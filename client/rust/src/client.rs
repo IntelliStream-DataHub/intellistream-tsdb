@@ -36,7 +36,8 @@ use crate::protocol::{
 };
 use crate::tls::{self, ReconnectOptions, TlsOptions, Transport};
 use crate::types::{
-    Bucket, Group, LossyBound, LossyConfig, LossyMode, Order, Points, QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS,
+    Bucket, Group, LOSSY_RULE_ALL_VOLUMES, LOSSY_RULE_EXISTING, LOSSY_RULE_PAT_MAX, LossyBound, LossyConfig,
+    LossyMode, LossyRule, LossySelector, Order, Points, QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS,
     SeriesInfo, SeriesListPage, SpreadBucket, Stats, TwaBucket, TwaOpts, WRITE_EXACT,
 };
 use crate::value::{Bitmap, Column, ColumnRef, Native, Value, ValueType};
@@ -2781,6 +2782,91 @@ impl Client {
             let _pad = r.u32()?;
             end(&r)?;
             Ok(LossyBound { max_abs_error, max_rel_error, flags })
+        })
+    }
+
+    /// Adds a rule-based lossy default (`LOSSY_RULE_ADD`, protocol 17).
+    /// Pass `volume = LOSSY_RULE_ALL_VOLUMES` for all volumes (`0` targets the root volume).
+    pub fn lossy_rule_add(
+        &mut self,
+        volume: u32,
+        selector: &LossySelector,
+        cfg: &LossyConfig,
+        flags: u32,
+    ) -> Result<u64> {
+        self.require_v17()?;
+        if (flags & !LOSSY_RULE_EXISTING) != 0 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let pat = selector.pattern().as_bytes();
+        if pat.len() >= LOSSY_RULE_PAT_MAX || pat.contains(&0) {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let kind = selector.kind();
+        let cfg = *cfg;
+        self.run(|c| {
+            c.request(Op::LossyRuleAdd, |f| {
+                f.u32(volume).u32(kind).u32(flags).u16(pat.len() as u16).u16(0);
+                let _ = Self::write_lossy_rec(f, &cfg);
+                f.raw().extend_from_slice(pat);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let rid = r.u64()?;
+            end(&r)?;
+            Ok(rid)
+        })
+    }
+
+    /// Drops an active lossy rule by id on `volume` (`LOSSY_RULE_DROP`, protocol 17).
+    pub fn lossy_rule_drop(&mut self, volume: u32, rule_id: u64) -> Result<()> {
+        self.require_v17()?;
+        if rule_id == 0 || volume >= LOSSY_RULE_ALL_VOLUMES {
+            return Err(Error::Server(Status::Invalid));
+        }
+        self.run(|c| {
+            c.request(Op::LossyRuleDrop, |f| {
+                f.u32(volume).u32(0).u64(rule_id);
+            })
+        })
+    }
+
+    /// Lists active lossy rules on `volume` (or `LOSSY_RULE_ALL_VOLUMES`) (`LOSSY_RULE_LIST`, protocol 17).
+    pub fn lossy_rule_list(&mut self, volume: u32) -> Result<Vec<LossyRule>> {
+        self.require_v17()?;
+        self.run_read(|c| {
+            c.request(Op::LossyRuleList, |f| {
+                f.u32(volume).u32(0);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let cnt = r.u32()? as usize;
+            let z = r.u32()?;
+            if z != 0 {
+                return Err(Error::Protocol("LOSSY_RULE_LIST reserved field nonzero".into()));
+            }
+            let mut out = Vec::with_capacity(cnt.min(4096));
+            for _ in 0..cnt {
+                let id = r.u64()?;
+                let vol = r.u32()?;
+                let flags = r.u32()?;
+                let sel_kind = r.u32()?;
+                let first_id = r.u32()?;
+                let config = Self::read_lossy_rec(&mut r)?;
+                let pat_len = r.u16()? as usize;
+                let z16 = r.u16()?;
+                let z32 = r.u32()?;
+                if z16 != 0 || z32 != 0 || pat_len >= LOSSY_RULE_PAT_MAX {
+                    return Err(Error::Protocol("LOSSY_RULE_LIST bad rule header".into()));
+                }
+                let padded = (pat_len + 7) & !7;
+                let raw = r.take(padded)?;
+                let pat = String::from_utf8(raw[..pat_len].to_vec())
+                    .map_err(|_| Error::Protocol("LOSSY_RULE_LIST non-UTF8 pattern".into()))?;
+                let selector = LossySelector::from_parts(sel_kind, pat)
+                    .ok_or_else(|| Error::Protocol("LOSSY_RULE_LIST bad selector kind".into()))?;
+                out.push(LossyRule { id, volume: vol, flags, selector, first_id, config });
+            }
+            end(&r)?;
+            Ok(out)
         })
     }
 

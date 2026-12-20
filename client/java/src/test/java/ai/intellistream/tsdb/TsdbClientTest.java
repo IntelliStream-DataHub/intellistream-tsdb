@@ -577,5 +577,18 @@ class TsdbClientTest {
         long[] effs = c.setLossyMulti(new long[] {s1, s2}, LossyConfig.step10(0).withFromTs(T0 + 5000));
         assertArrayEquals(new long[] {T0 + 5000, T0 + 5000}, effs);
         assertEquals(2, c.seriesLossyHistory(s1).size());
+
+        long rid = c.lossyRuleAdd(0, LossyRule.SEL_PREFIX, "java.rule/", LossyConfig.bound(0.05), 0);
+        assertTrue(rid >= 1);
+        long rs1 = c.seriesCreate("java.rule/s1", ValueType.FLOAT64, null);
+        assertEquals(LossyMode.BOUND, c.seriesLossy(rs1).mode());
+        List<LossyRule> rules = c.lossyRuleList(0);
+        assertEquals(1, rules.size());
+        assertEquals(rid, rules.get(0).id());
+        assertEquals("prefix:java.rule/", rules.get(0).selector());
+        c.lossyRuleDrop(0, rid);
+        assertTrue(c.lossyRuleList(0).isEmpty());
+        long rs2 = c.seriesCreate("java.rule/s2", ValueType.FLOAT64, null);
+        assertEquals(LossyMode.NONE, c.seriesLossy(rs2).mode());
     }
 }

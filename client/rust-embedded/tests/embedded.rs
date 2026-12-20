@@ -965,5 +965,21 @@ fn opt_in_lossy_compression_and_query_bounds() {
     let eff = db.set_lossy(s, &tsdb_client::LossyConfig::step10(0).from_ts(T0 + 5000)).unwrap();
     assert_eq!(eff, T0 + 5000);
     assert_eq!(db.series_lossy_history(s).unwrap().len(), 2);
+
+    // Milestone 2b: rule-based lossy defaults
+    let sel = tsdb_client::LossySelector::Prefix("rule.temp/".into());
+    let rcfg = tsdb_client::LossyConfig::bound(0.05);
+    let rid = db.lossy_rule_add(0, &sel, &rcfg, 0).unwrap();
+    assert!(rid >= 1);
+    let rs1 = db.series_create("rule.temp/s1", ValueType::Float64, None).unwrap();
+    assert_eq!(db.series_lossy(rs1).unwrap().mode, tsdb_client::LossyMode::Bound);
+    let rules = db.lossy_rule_list(0).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id, rid);
+    assert_eq!(rules[0].selector, sel);
+    db.lossy_rule_drop(0, rid).unwrap();
+    assert!(db.lossy_rule_list(0).unwrap().is_empty());
+    let rs2 = db.series_create("rule.temp/s2", ValueType::Float64, None).unwrap();
+    assert_eq!(db.series_lossy(rs2).unwrap().mode, tsdb_client::LossyMode::None);
     done(db);
 }

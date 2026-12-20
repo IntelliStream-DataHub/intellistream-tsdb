@@ -297,3 +297,14 @@ def test_opt_in_lossy_compression_and_query_bounds(client):
     effs = client.set_lossy_multi([s1, s2], tsdb_client.LossyConfig.step10(0, from_ts=T0 + 5000))
     assert effs == [T0 + 5000, T0 + 5000]
     assert len(client.series_lossy_history(s1)) == 2
+
+    rid = client.lossy_rule_add("prefix:py.rule/", tsdb_client.LossyConfig.bound(0.05), volume=0)
+    assert rid >= 1
+    rs1 = client.series_create("py.rule/s1", "float64")
+    assert client.series_lossy(rs1).mode == "bound"
+    rules = client.lossy_rule_list(0)
+    assert len(rules) == 1 and rules[0].id == rid and rules[0].selector == "prefix:py.rule/"
+    client.lossy_rule_drop(rid, volume=0)
+    assert client.lossy_rule_list(0) == []
+    rs2 = client.series_create("py.rule/s2", "float64")
+    assert client.series_lossy(rs2).mode == "none"

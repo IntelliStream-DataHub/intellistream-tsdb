@@ -761,3 +761,79 @@ impl LossyBound {
         self.flags != 0
     }
 }
+
+/// Apply a lossy rule to existing matching series as well as future ones.
+pub const LOSSY_RULE_EXISTING: u32 = 1 << 0;
+/// Target all volumes when adding or listing lossy rules (`0` names the root volume).
+pub const LOSSY_RULE_ALL_VOLUMES: u32 = 0xffff;
+/// Maximum selector pattern length (excluding NUL) for lossy rules.
+pub const LOSSY_RULE_PAT_MAX: usize = 1024;
+/// Selector kind matching every series (`TSDB_LOSSY_SEL_ALL`).
+pub const LOSSY_SEL_ALL: u32 = 0;
+/// Selector kind matching a name prefix (`TSDB_LOSSY_SEL_PREFIX`).
+pub const LOSSY_SEL_PREFIX: u32 = 1;
+/// Selector kind matching an exact series name (`TSDB_LOSSY_SEL_NAME`).
+pub const LOSSY_SEL_NAME: u32 = 2;
+/// Selector kind matching a glob pattern (`TSDB_LOSSY_SEL_GLOB`).
+pub const LOSSY_SEL_GLOB: u32 = 3;
+
+/// Name selector for a lossy default rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LossySelector {
+    /// Matches every float series.
+    All,
+    /// Matches float series whose name starts with the prefix.
+    Prefix(String),
+    /// Matches the single float series with this exact name.
+    Name(String),
+    /// Matches float series whose name matches the glob pattern.
+    Glob(String),
+}
+
+impl LossySelector {
+    /// Wire/C selector kind integer (`0..=3`).
+    pub fn kind(&self) -> u32 {
+        match self {
+            Self::All => LOSSY_SEL_ALL,
+            Self::Prefix(_) => LOSSY_SEL_PREFIX,
+            Self::Name(_) => LOSSY_SEL_NAME,
+            Self::Glob(_) => LOSSY_SEL_GLOB,
+        }
+    }
+
+    /// Pattern string (`""` for [`LossySelector::All`]).
+    pub fn pattern(&self) -> &str {
+        match self {
+            Self::All => "",
+            Self::Prefix(p) | Self::Name(p) | Self::Glob(p) => p.as_str(),
+        }
+    }
+
+    /// Build from `(kind, pattern)` integers/strings.
+    pub fn from_parts(kind: u32, pattern: String) -> Option<Self> {
+        match kind {
+            LOSSY_SEL_ALL => Some(Self::All),
+            LOSSY_SEL_PREFIX => Some(Self::Prefix(pattern)),
+            LOSSY_SEL_NAME => Some(Self::Name(pattern)),
+            LOSSY_SEL_GLOB => Some(Self::Glob(pattern)),
+            _ => None,
+        }
+    }
+}
+
+/// Active rule-based lossy default (`tsdb_lossy_rule`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LossyRule {
+    /// Monotonic per-volume rule id (`>= 1`).
+    pub id: u64,
+    /// Volume index (`0` = root).
+    pub volume: u32,
+    /// Rule flags (`0` = future-only, [`LOSSY_RULE_EXISTING`] = existing + future).
+    pub flags: u32,
+    /// Series name selector.
+    pub selector: LossySelector,
+    /// First local series id created after the rule was recorded.
+    pub first_id: u32,
+    /// Lossy configuration applied by the rule.
+    pub config: LossyConfig,
+}

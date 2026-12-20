@@ -1014,6 +1014,106 @@ impl LossyBound {
     }
 }
 
+/// Parse a rule selector string: `"all"`, `"prefix:P"`, `"name:N"`, or `"glob:G"`.
+pub fn parse_lossy_selector(s: &str) -> PyResult<tc::LossySelector> {
+    if s == "all" {
+        Ok(tc::LossySelector::All)
+    } else if let Some(rest) = s.strip_prefix("prefix:") {
+        Ok(tc::LossySelector::Prefix(rest.to_owned()))
+    } else if let Some(rest) = s.strip_prefix("name:") {
+        if rest.is_empty() {
+            Err(PyValueError::new_err("name selector must not be empty"))
+        } else {
+            Ok(tc::LossySelector::Name(rest.to_owned()))
+        }
+    } else if let Some(rest) = s.strip_prefix("glob:") {
+        if rest.is_empty() {
+            Err(PyValueError::new_err("glob selector must not be empty"))
+        } else {
+            Ok(tc::LossySelector::Glob(rest.to_owned()))
+        }
+    } else {
+        Err(PyValueError::new_err(format!(
+            "invalid lossy rule selector '{s}' (expected all, prefix:..., name:..., or glob:...)"
+        )))
+    }
+}
+
+/// Active rule-based lossy default.
+#[cfg_attr(not(feature = "embedded"), pyclass(frozen, module = "tsdb_client"))]
+#[cfg_attr(feature = "embedded", pyclass(frozen, module = "tsdb_embedded"))]
+pub struct LossyRule {
+    inner: tc::LossyRule,
+}
+
+impl From<tc::LossyRule> for LossyRule {
+    fn from(inner: tc::LossyRule) -> Self {
+        Self { inner }
+    }
+}
+
+#[pymethods]
+impl LossyRule {
+    /// Monotonic per-volume rule id (`>= 1`).
+    #[getter]
+    fn id(&self) -> u64 {
+        self.inner.id
+    }
+
+    /// Volume index (`0` = root).
+    #[getter]
+    fn volume(&self) -> u32 {
+        self.inner.volume
+    }
+
+    /// Rule flags (`0` = future-only, `LOSSY_RULE_EXISTING` = existing + future).
+    #[getter]
+    fn flags(&self) -> u32 {
+        self.inner.flags
+    }
+
+    /// True if the rule also applies to existing matching series.
+    #[getter]
+    fn existing(&self) -> bool {
+        (self.inner.flags & tc::LOSSY_RULE_EXISTING) != 0
+    }
+
+    /// Selector string (`all`, `prefix:...`, `name:...`, or `glob:...`).
+    #[getter]
+    fn selector(&self) -> String {
+        match &self.inner.selector {
+            tc::LossySelector::All => "all".to_owned(),
+            tc::LossySelector::Prefix(p) => format!("prefix:{p}"),
+            tc::LossySelector::Name(p) => format!("name:{p}"),
+            tc::LossySelector::Glob(p) => format!("glob:{p}"),
+        }
+    }
+
+    /// First local series id created after the rule was recorded.
+    #[getter]
+    fn first_id(&self) -> u32 {
+        self.inner.first_id
+    }
+
+    /// Lossy configuration applied by the rule.
+    #[getter]
+    fn config(&self) -> LossyConfig {
+        LossyConfig::from(self.inner.config)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LossyRule(id={}, volume={}, selector={:?}, existing={}, first_id={}, config={:?})",
+            self.inner.id,
+            self.inner.volume,
+            self.selector(),
+            self.existing(),
+            self.inner.first_id,
+            self.inner.config
+        )
+    }
+}
+
 impl From<tc::LossyBound> for LossyBound {
     fn from(inner: tc::LossyBound) -> Self {
         Self { inner }
@@ -1156,10 +1256,13 @@ pub fn add_result_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<QueryStats>()?;
     m.add_class::<LossyConfig>()?;
     m.add_class::<LossyBound>()?;
+    m.add_class::<LossyRule>()?;
     m.add("LOSSY_F_ABS", tc::LOSSY_F_ABS)?;
     m.add("LOSSY_F_REL", tc::LOSSY_F_REL)?;
     m.add("LOSSY_TS_NOW", tc::LOSSY_TS_NOW)?;
     m.add("LOSSY_TS_ALL", tc::LOSSY_TS_ALL)?;
+    m.add("LOSSY_RULE_EXISTING", tc::LOSSY_RULE_EXISTING)?;
+    m.add("LOSSY_RULE_ALL_VOLUMES", tc::LOSSY_RULE_ALL_VOLUMES)?;
     m.add("WRITE_EXACT", tc::WRITE_EXACT)?;
     Ok(())
 }

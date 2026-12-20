@@ -19,10 +19,32 @@
 #include <stdint.h>
 
 struct eng;
+struct lossy_glob_prog;
 
 #define LOSSY_FILE "LOSSY"
 #define LOSSY_REC_SIZE 32
+#define LOSSY_RULE_HDR_SIZE 48
 #define LOSSY_REC_CREATE 1u
+#define LOSSY_REC_RULE 2u
+#define LOSSY_REC_RULE_DROP 4u
+#define LOSSY_REC_RULE_EXISTING 8u
+#define LOSSY_GLOB_MAX 256u
+
+typedef struct lossy_rule_entry {
+    uint64_t id;
+    uint32_t first_id;
+    uint32_t end_id;   /* UINT32_MAX while active; set to drop's next local series id when dropped */
+    uint32_t sel_kind; /* TSDB_LOSSY_SEL_* */
+    uint32_t flags;    /* 0 or TSDB_LOSSY_RULE_EXISTING */
+    int64_t from_ts;
+    quant_cfg cfg;
+    uint16_t pat_len;
+    char *pattern;                  /* NUL-terminated normalized pattern (NULL or "" for ALL) */
+    struct lossy_glob_prog *glob_prog; /* precompiled glob program when sel_kind == TSDB_LOSSY_SEL_GLOB */
+    uint64_t next_off;              /* byte offset past the rule-add record in LOSSY */
+    uint64_t drop_off;              /* byte offset past the rule-drop record in LOSSY (0 if active) */
+    bool existing_deferred;         /* true if nonfiner reload skipped EXISTING apply on deferred series */
+} lossy_rule_entry;
 
 typedef struct lossy_entry {
     int64_t from_ts;
@@ -35,11 +57,17 @@ typedef struct lossy_hist {
     lossy_entry *e;
     uint64_t next_off; /* byte offset past the last applied LOSSY record for this series (follower reload) */
     bool deferred;     /* follower non-finer reload deferred a finer (or later) record for this series */
+    bool has_explicit; /* true once an explicit LOSSY record (CREATE/SET) or EXISTING-rule append was applied */
 } lossy_hist;
 
 typedef struct lossy_state {
     lossy_hist *h;          /* indexed by local series id [0..cap) */
     size_t cap;
+    lossy_rule_entry *rules;
+    size_t nrules, rcap;
+    _Atomic bool has_rules; /* true once any rule (including mode NONE) is loaded or added */
+    uint64_t next_rule_id;  /* monotonic next rule id (>= 1) */
+    uint32_t applied_nseries; /* series count last matched against active rules (follower reload F3) */
     int fd;                 /* LOSSY append fd (-1 until first record) */
     uint64_t size;          /* lowest durable byte offset of LOSSY not yet fully applied */
     uint64_t nonfiner_size; /* byte offset up to which lossy_reload_nonfiner has scanned */
@@ -108,9 +136,28 @@ bool lossy_small_check_locked(struct eng *db, uint64_t gen_before, const uint32_
 /* Part-writer hint: returns > 0 error bound `e` if `sid` uses QUANT_BOUND over [tmin, tmax], else 0.0. */
 double lossy_bound_hint(struct eng *db, uint32_t sid, int64_t tmin, int64_t tmax);
 
+/* Selector normalization & linear-time glob matching (matches server/users.c semantics). */
+int lossy_sel_normalize(uint32_t kind, const char *in, size_t len, uint32_t *out_kind, char *out, size_t *out_len);
+bool lossy_sel_matches(uint32_t kind, const char *pat, size_t pat_len, const char *name, size_t name_len);
+
+/* Rule-based lossy defaults (S4, S7, P2-P5, D16). */
+int eng_lossy_rule_validate(uint32_t sel_kind, const char *pattern, const tsdb_lossy *cfg, uint32_t flags,
+                            uint32_t *norm_kind, char *norm_pat, size_t *norm_len, quant_cfg *qcfg);
+int eng_lossy_rule_add(struct eng *db, uint32_t volume, uint32_t sel_kind, const char *pattern, const tsdb_lossy *cfg,
+                       uint32_t flags, uint64_t *rule_id);
+int eng_lossy_rule_drop(struct eng *db, uint64_t rule_id);
+int eng_lossy_rule_list(struct eng *db, uint32_t volume, tsdb_lossy_rule *out, size_t cap, size_t *count);
+int eng_lossy_rule_find(struct eng *db, uint64_t rule_id, uint32_t *sel_kind, char *pat, size_t pat_cap,
+                        size_t *pat_len);
+/* Hook installed on db->series.on_plain_create (attaches newest matching rule before publishing series id, S7).
+ * Returns 0 on success or an error code (e.g. TSDB_ERR_NOMEM) to abort publishing the series id. */
+int lossy_on_plain_create(void *arg, uint32_t sid, const char *name, size_t len, int type);
+
 /* Replica apply helpers for MK_LOSSY (C1, S5/S6). */
 int lossy_apply_marker(struct eng *db, const struct mk_lossy *ml);
 int lossy_apply_create_marker(struct eng *db, const struct mk_lossy *ml);
+int lossy_apply_rule_marker(struct eng *db, const struct mk_lossy *ml);
+int lossy_apply_rule_drop_marker(struct eng *db, const struct mk_lossy *ml);
 
 /* Offline historical requantization helpers (Milestone 2c, docs/design-lossy.md D11). */
 typedef struct requant_lossy_upd {

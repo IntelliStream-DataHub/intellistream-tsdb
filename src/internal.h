@@ -1407,6 +1407,9 @@ typedef struct series_dict {
      * non-zero refuses the create with nothing written and the id not taken */
     int (*before_append)(void *arg, uint32_t id, const char *name, size_t len, int type, uint8_t flags);
     void *before_arg;
+    /* Called under append_lock right before a plain create (pre_sync == NULL) publishes its id (S7: lossy rules). */
+    int (*on_plain_create)(void *arg, uint32_t id, const char *name, size_t len, int type);
+    void *on_plain_create_arg;
     bool keep_names;      /* series_close leaves the name strings: tsdb_series_name pointers outlive a retired engine */
     uint32_t keep_prefix; /* series_close leaves [0..keep_prefix): borrowed from or handed to another engine */
 } series_dict;

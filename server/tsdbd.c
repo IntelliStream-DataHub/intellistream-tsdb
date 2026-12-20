@@ -1625,6 +1625,9 @@ static const char *req_op_name(uint8_t op)
     case TSDB_OP_SERIES_LOSSY_GET: return "LOSSY_GET";
     case TSDB_OP_SERIES_LOSSY_HISTORY: return "LOSSY_HISTORY";
     case TSDB_OP_SERIES_LOSSY_BOUND: return "LOSSY_BOUND";
+    case TSDB_OP_LOSSY_RULE_ADD: return "LOSSY_RULE_ADD";
+    case TSDB_OP_LOSSY_RULE_DROP: return "LOSSY_RULE_DROP";
+    case TSDB_OP_LOSSY_RULE_LIST: return "LOSSY_RULE_LIST";
     }
     switch (tn_group(op)) {
     case TN_REQ_INSERT: return "INSERT";
@@ -1667,6 +1670,7 @@ static int tn_group(uint8_t op)
     case TSDB_OP_DELETE_RANGE: case TSDB_OP_REPLACE_RANGE: case TSDB_OP_SET_RETENTION:
     case TSDB_OP_SET_RETENTION_ALL: case TSDB_OP_SET_RETENTION_MULTI:
     case TSDB_OP_SERIES_LOSSY_SET: case TSDB_OP_SERIES_LOSSY_SET_MULTI:
+    case TSDB_OP_LOSSY_RULE_ADD: case TSDB_OP_LOSSY_RULE_DROP:
         return TN_REQ_DELETE;
     case TSDB_OP_USER_CREATE: case TSDB_OP_USER_DROP: case TSDB_OP_USER_ALTER: case TSDB_OP_USER_PASSWORD:
     case TSDB_OP_GRANT: case TSDB_OP_REVOKE: case TSDB_OP_USER_LIST: case TSDB_OP_FLUSH: case TSDB_OP_OPTIMIZE:
@@ -3247,6 +3251,16 @@ static uint16_t req_volume(uint8_t op, const uint8_t *p, size_t len)
             return (uint16_t)v;
         return TSDB_VOL_ANY;
     }
+    /* P2: LOSSY_RULE_* keep volume 0 as volume 0 (never map 0 to TSDB_VOL_ANY). */
+    if ((op == TSDB_OP_LOSSY_RULE_ADD && len >= 16 + TSDB_LOSSY_WIRE_REC) ||
+        (op == TSDB_OP_LOSSY_RULE_DROP && len == 16) ||
+        (op == TSDB_OP_LOSSY_RULE_LIST && len == 8)) {
+        uint32_t v;
+        memcpy(&v, p, 4);
+        if (v < TSDB_VOL_ANY)
+            return (uint16_t)v;
+        return TSDB_VOL_ANY;
+    }
     const auth_op *e = &auth_ops[op];
     size_t at = e->where == W_ID0 ? 0 : e->where == W_ID8 ? 8 : (size_t)-1;
     tsdb_sid id;
@@ -3483,6 +3497,8 @@ static bool req_writes(uint8_t op, const uint8_t *p, size_t len)
 }
 static int fwd_entry(req *r, uint32_t v);
 static int fwd_sync_status(conn *c, req *r, uint32_t v, uint8_t op, const uint8_t *payload, size_t len);
+static int fwd_sync_reply(conn *c, req *r, uint32_t v, uint8_t op, const uint8_t *payload, size_t len, uint8_t **out,
+                          size_t *out_len);
 static atomic_int fwd_inflight; /* forwards this entry node is running (STATUS fwd.inflight) */
 static __thread const struct cluster_copy *rt_cp;
 static __thread unsigned long rt_builds;
@@ -5274,6 +5290,370 @@ static void handle_op(req *r)
         }
         break;
     }
+    case TSDB_OP_LOSSY_RULE_ADD: {
+        /* u32 vol, u32 sel_kind, u32 flags, u16 pat_len, u16 0, 24B lossy, pat[pat_len] -> u64 rule_id */
+        if (len < 16 + TSDB_LOSSY_WIRE_REC) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        uint32_t vol = 0, sk = 0, fl = 0;
+        uint16_t pl = 0, z16 = 0;
+        memcpy(&vol, p, 4);
+        memcpy(&sk, p + 4, 4);
+        memcpy(&fl, p + 8, 4);
+        memcpy(&pl, p + 12, 2);
+        memcpy(&z16, p + 14, 2);
+        if (vol > TSDB_VOL_ANY || sk > TSDB_SEL_GLOB || (fl & ~TSDB_LOSSY_RULE_EXISTING_WIRE) != 0 || z16 != 0 ||
+            pl >= TSDB_LOSSY_RULE_PAT_MAX_WIRE || len != 16 + TSDB_LOSSY_WIRE_REC + (size_t)pl) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        const uint8_t *lp = p + 16;
+        uint16_t ez16 = 0;
+        uint32_t ez32 = 0;
+        memcpy(&ez16, lp + 2, 2);
+        memcpy(&ez32, lp + 4, 4);
+        if (ez16 != 0 || ez32 != 0 || lp[0] > TSDB_LOSSY_BOUND) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        tsdb_lossy cfg = {.mode = (tsdb_lossy_mode)lp[0], .exp = (int8_t)lp[1]};
+        memcpy(&cfg.from_ts, lp + 8, 8);
+        memcpy(&cfg.band, lp + 16, 8);
+        char pat[TSDB_LOSSY_RULE_PAT_MAX];
+        if (pl > 0) {
+            memcpy(pat, p + 16 + TSDB_LOSSY_WIRE_REC, pl);
+            if (memchr(pat, 0, pl) != NULL) {
+                rc = TSDB_ERR_INVALID;
+                break;
+            }
+        }
+        pat[pl] = '\0';
+        if (vol != TSDB_VOL_ANY || !cvol_active()) {
+            uint64_t rid = 0;
+            rc = tsdb_lossy_rule_add(db, vol, sk, pl ? pat : NULL, &cfg, fl, &rid);
+            if (rc == 0) {
+                reply(c, r->id, 0, &rid, 8, NULL, 0, NULL, 0);
+                return;
+            }
+            break;
+        }
+        if (fwd_owner) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        const struct cluster_copy *cp = route_copy();
+        if (!cp) {
+            rc = TSDB_ERR_UNAVAILABLE;
+            break;
+        }
+        size_t ok = 0;
+        int first_err = 0;
+        bool any_indet = false;
+        for (uint32_t i = 0; i < cp->nvolumes; i++) {
+            uint32_t v = cp->volumes[i].number;
+            if (v == 0 || v >= TSDB_VOL_ANY)
+                continue;
+            uint32_t owner = 0;
+            int vrc = 0;
+            if (!route_away(v, false, &owner)) {
+                if (cvol_why(v) >= 0 || repld_isr_short(v))
+                    vrc = TSDB_ERR_UNAVAILABLE;
+                else
+                    vrc = tsdb_lossy_rule_add(db, v, sk, pl ? pat : NULL, &cfg, fl, NULL);
+            } else {
+                uint8_t *sub = malloc(len);
+                if (!sub) {
+                    vrc = TSDB_ERR_NOMEM;
+                } else {
+                    memcpy(sub, p, len);
+                    memcpy(sub, &v, 4);
+                    vrc = fwd_sync_status(c, r, v, TSDB_OP_LOSSY_RULE_ADD, sub, len);
+                    free(sub);
+                }
+            }
+            if (vrc == 0) {
+                ok++;
+            } else {
+                if (vrc == TSDB_ERR_INDETERMINATE)
+                    any_indet = true;
+                if (first_err == 0) {
+                    first_err = vrc;
+                    if (vrc == TSDB_ERR_UNAVAILABLE)
+                        unav_vol = (uint16_t)v;
+                }
+            }
+        }
+        if (first_err == 0) {
+            uint64_t zero = 0;
+            reply(c, r->id, 0, &zero, 8, NULL, 0, NULL, 0);
+            return;
+        }
+        rc = any_indet ? TSDB_ERR_INDETERMINATE : (ok > 0 ? TSDB_ERR_PARTIAL : first_err);
+        break;
+    }
+    case TSDB_OP_LOSSY_RULE_DROP: {
+        /* u32 vol, u32 0, u64 rule_id -> (nothing) */
+        if (len != 16) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        uint32_t vol = 0, z32 = 0;
+        uint64_t rid = 0;
+        memcpy(&vol, p, 4);
+        memcpy(&z32, p + 4, 4);
+        memcpy(&rid, p + 8, 8);
+        if (vol >= TSDB_VOL_ANY || z32 != 0 || rid == 0) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        if (!auth_all(&c->auth, R_RETENTION)) {
+            size_t cnt = 0;
+            int lrc = tsdb_lossy_rule_list(db, vol, NULL, 0, &cnt);
+            if (lrc != 0) {
+                rc = lrc == TSDB_ERR_NOTFOUND ? TSDB_ERR_DENIED : lrc;
+                break;
+            }
+            bool allowed = false;
+            if (cnt > 0) {
+                tsdb_lossy_rule *rules = malloc(cnt * sizeof *rules);
+                if (!rules) {
+                    rc = TSDB_ERR_NOMEM;
+                    break;
+                }
+                size_t got = cnt;
+                if (tsdb_lossy_rule_list(db, vol, rules, cnt, &got) == 0) {
+                    for (size_t i = 0; i < got && i < cnt; i++) {
+                        if (rules[i].id == rid) {
+                            allowed = auth_selector_right(&c->auth, rules[i].sel_kind, rules[i].pattern,
+                                                          strlen(rules[i].pattern), R_RETENTION);
+                            break;
+                        }
+                    }
+                }
+                free(rules);
+            }
+            if (!allowed) {
+                rc = TSDB_ERR_DENIED;
+                break;
+            }
+        }
+        rc = tsdb_lossy_rule_drop(db, vol, rid);
+        break;
+    }
+    case TSDB_OP_LOSSY_RULE_LIST: {
+        /* u32 vol, u32 0 -> u32 count, u32 0, count x rule wire record */
+        if (len != 8) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        uint32_t vol = 0, z32 = 0;
+        memcpy(&vol, p, 4);
+        memcpy(&z32, p + 4, 4);
+        if (vol > TSDB_VOL_ANY || z32 != 0) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        if (vol != TSDB_VOL_ANY || !cvol_active()) {
+            size_t cnt = 0;
+            rc = tsdb_lossy_rule_list(db, vol, NULL, 0, &cnt);
+            if (rc != 0)
+                break;
+            tsdb_lossy_rule *rules = cnt ? malloc(cnt * sizeof *rules) : NULL;
+            if (cnt && !rules) {
+                rc = TSDB_ERR_NOMEM;
+                break;
+            }
+            size_t got = cnt;
+            if (cnt)
+                rc = tsdb_lossy_rule_list(db, vol, rules, cnt, &got);
+            if (rc != 0) {
+                free(rules);
+                break;
+            }
+            if (got > cnt)
+                got = cnt;
+            size_t cap = 8;
+            uint32_t kept = 0;
+            for (size_t i = 0; i < got; i++) {
+                size_t pl = strlen(rules[i].pattern);
+                if (!auth_selector_right(&c->auth, rules[i].sel_kind, rules[i].pattern, pl, R_READ) &&
+                    !auth_selector_right(&c->auth, rules[i].sel_kind, rules[i].pattern, pl, R_RETENTION))
+                    continue;
+                cap += TSDB_LOSSY_RULE_WIRE_HDR + ((pl + 7u) & ~(size_t)7u);
+                kept++;
+            }
+            uint8_t *buf = calloc(1, cap);
+            if (!buf) {
+                free(rules);
+                rc = TSDB_ERR_NOMEM;
+                break;
+            }
+            memcpy(buf, &kept, 4);
+            size_t pos = 8;
+            for (size_t i = 0; i < got; i++) {
+                size_t pl = strlen(rules[i].pattern);
+                if (!auth_selector_right(&c->auth, rules[i].sel_kind, rules[i].pattern, pl, R_READ) &&
+                    !auth_selector_right(&c->auth, rules[i].sel_kind, rules[i].pattern, pl, R_RETENTION))
+                    continue;
+                uint8_t *o = buf + pos;
+                memcpy(o, &rules[i].id, 8);
+                memcpy(o + 8, &rules[i].volume, 4);
+                memcpy(o + 12, &rules[i].flags, 4);
+                memcpy(o + 16, &rules[i].sel_kind, 4);
+                memcpy(o + 20, &rules[i].first_id, 4);
+                o[24] = (uint8_t)rules[i].cfg.mode;
+                o[25] = (uint8_t)(int8_t)rules[i].cfg.exp;
+                memcpy(o + 32, &rules[i].cfg.from_ts, 8);
+                double b = rules[i].cfg.mode == TSDB_LOSSY_BOUND ? rules[i].cfg.band : 0.0;
+                memcpy(o + 40, &b, 8);
+                uint16_t pl16 = (uint16_t)pl;
+                memcpy(o + 48, &pl16, 2);
+                if (pl > 0)
+                    memcpy(o + TSDB_LOSSY_RULE_WIRE_HDR, rules[i].pattern, pl);
+                pos += TSDB_LOSSY_RULE_WIRE_HDR + ((pl + 7u) & ~(size_t)7u);
+            }
+            free(rules);
+            reply(c, r->id, 0, buf, pos, NULL, 0, NULL, 0);
+            free(buf);
+            return;
+        }
+        if (fwd_owner) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        const struct cluster_copy *cp = route_copy();
+        if (!cp) {
+            rc = TSDB_ERR_UNAVAILABLE;
+            break;
+        }
+        uint8_t *all = malloc(8);
+        size_t all_len = 8, all_cap = 8;
+        uint32_t total_rules = 0;
+        if (!all) {
+            rc = TSDB_ERR_NOMEM;
+            break;
+        }
+        memset(all, 0, 8);
+        for (uint32_t i = 0; i < cp->nvolumes && rc == 0; i++) {
+            uint32_t v = cp->volumes[i].number;
+            if (v == 0 || v >= TSDB_VOL_ANY)
+                continue;
+            uint32_t owner = 0;
+            if (!route_away(v, true, &owner)) {
+                size_t cnt = 0;
+                int vrc = tsdb_lossy_rule_list(db, v, NULL, 0, &cnt);
+                if (vrc != 0) {
+                    rc = vrc;
+                    if (vrc == TSDB_ERR_UNAVAILABLE)
+                        unav_vol = (uint16_t)v;
+                    break;
+                }
+                tsdb_lossy_rule *rules = cnt ? malloc(cnt * sizeof *rules) : NULL;
+                if (cnt && !rules) {
+                    rc = TSDB_ERR_NOMEM;
+                    break;
+                }
+                size_t got = cnt;
+                if (cnt)
+                    vrc = tsdb_lossy_rule_list(db, v, rules, cnt, &got);
+                if (vrc != 0) {
+                    free(rules);
+                    rc = vrc;
+                    if (vrc == TSDB_ERR_UNAVAILABLE)
+                        unav_vol = (uint16_t)v;
+                    break;
+                }
+                for (size_t j = 0; j < got && j < cnt; j++) {
+                    size_t pl = strlen(rules[j].pattern);
+                    if (!auth_selector_right(&c->auth, rules[j].sel_kind, rules[j].pattern, pl, R_READ) &&
+                        !auth_selector_right(&c->auth, rules[j].sel_kind, rules[j].pattern, pl, R_RETENTION))
+                        continue;
+                    size_t rsz = TSDB_LOSSY_RULE_WIRE_HDR + ((pl + 7u) & ~(size_t)7u);
+                    if (all_len + rsz > all_cap) {
+                        size_t nc = (all_cap * 2 > all_len + rsz) ? all_cap * 2 : all_len + rsz;
+                        uint8_t *na = realloc(all, nc);
+                        if (!na) {
+                            rc = TSDB_ERR_NOMEM;
+                            break;
+                        }
+                        all = na;
+                        all_cap = nc;
+                    }
+                    uint8_t *o = all + all_len;
+                    memset(o, 0, rsz);
+                    memcpy(o, &rules[j].id, 8);
+                    memcpy(o + 8, &rules[j].volume, 4);
+                    memcpy(o + 12, &rules[j].flags, 4);
+                    memcpy(o + 16, &rules[j].sel_kind, 4);
+                    memcpy(o + 20, &rules[j].first_id, 4);
+                    o[24] = (uint8_t)rules[j].cfg.mode;
+                    o[25] = (uint8_t)(int8_t)rules[j].cfg.exp;
+                    memcpy(o + 32, &rules[j].cfg.from_ts, 8);
+                    double b = rules[j].cfg.mode == TSDB_LOSSY_BOUND ? rules[j].cfg.band : 0.0;
+                    memcpy(o + 40, &b, 8);
+                    uint16_t pl16 = (uint16_t)pl;
+                    memcpy(o + 48, &pl16, 2);
+                    if (pl > 0)
+                        memcpy(o + TSDB_LOSSY_RULE_WIRE_HDR, rules[j].pattern, pl);
+                    all_len += rsz;
+                    total_rules++;
+                }
+                free(rules);
+            } else {
+                uint8_t sub[8];
+                uint32_t z = 0;
+                memcpy(sub, &v, 4);
+                memcpy(sub + 4, &z, 4);
+                uint8_t *rbuf = NULL;
+                size_t rlen = 0;
+                int vrc = fwd_sync_reply(c, r, v, TSDB_OP_LOSSY_RULE_LIST, sub, sizeof sub, &rbuf, &rlen);
+                if (vrc != 0) {
+                    free(rbuf);
+                    rc = vrc;
+                    if (vrc == TSDB_ERR_UNAVAILABLE)
+                        unav_vol = (uint16_t)v;
+                    break;
+                }
+                if (rlen >= TSDB_FRAME_HEADER + 4 + 8) {
+                    const uint8_t *rp = rbuf + TSDB_FRAME_HEADER + 4;
+                    size_t rbody_len = rlen - (TSDB_FRAME_HEADER + 4);
+                    uint32_t rc_n = 0;
+                    memcpy(&rc_n, rp, 4);
+                    size_t body = rbody_len - 8;
+                    if (body > 0) {
+                        if (all_len + body > all_cap) {
+                            size_t nc = (all_cap * 2 > all_len + body) ? all_cap * 2 : all_len + body;
+                            uint8_t *na = realloc(all, nc);
+                            if (!na) {
+                                free(rbuf);
+                                rc = TSDB_ERR_NOMEM;
+                                break;
+                            }
+                            all = na;
+                            all_cap = nc;
+                        }
+                        memcpy(all + all_len, rp + 8, body);
+                        all_len += body;
+                    }
+                    total_rules += rc_n;
+                } else {
+                    free(rbuf);
+                    rc = TSDB_ERR_IO;
+                    break;
+                }
+                free(rbuf);
+            }
+        }
+        if (rc == 0) {
+            memcpy(all, &total_rules, 4);
+            reply(c, r->id, 0, all, all_len, NULL, 0, NULL, 0);
+            free(all);
+            return;
+        }
+        free(all);
+        break;
+    }
     case TSDB_OP_GET_RETENTION: {
         tsdb_sid s;
         int64_t limit;
@@ -6616,6 +6996,110 @@ static int fwd_sync_status(conn *c, req *r, uint32_t v, uint8_t op, const uint8_
     case FWDR_GONE:
         return TSDB_ERR_STOPPED;
     default:
+        return TSDB_ERR_INDETERMINATE;
+    }
+}
+
+/* Relay callback that captures forwarded reply body bytes (P6: LOSSY_RULE_LIST fan-out). */
+struct fwd_cap_ctx {
+    conn *c;
+    struct fwd *f;
+    uint8_t *buf;
+    size_t len, cap;
+    bool oom;
+};
+
+static bool fe_cap_relay(void *arg, const uint8_t *p, size_t n)
+{
+    struct fwd_cap_ctx *x = arg;
+    if (n == 0)
+        return true;
+    if (x->oom)
+        return false;
+    if (x->len + n > x->cap) {
+        size_t nc = x->cap ? x->cap * 2 : 256;
+        while (nc < x->len + n)
+            nc *= 2;
+        uint8_t *nb = realloc(x->buf, nc);
+        if (!nb) {
+            x->oom = true;
+            return false;
+        }
+        x->buf = nb;
+        x->cap = nc;
+    }
+    memcpy(x->buf + x->len, p, n);
+    x->len += n;
+    return true;
+}
+
+static int fwd_sync_reply(conn *c, req *r, uint32_t v, uint8_t op, const uint8_t *payload, size_t len, uint8_t **out,
+                          size_t *out_len)
+{
+    *out = NULL;
+    *out_len = 0;
+    struct fwd *f = fwd_cluster();
+    const struct cluster_copy *cp = route_copy();
+    uint32_t node = 0;
+    uint64_t epoch = 0;
+    if (fwd_off || !f || !fwd_tab || cluster_copy_vol_owner(cp, v, &node, &epoch, NULL, 0) != 1 ||
+        epoch >= META_EPOCH_LIMIT || auth_is_ext(&c->auth))
+        return TSDB_ERR_UNAVAILABLE;
+    size_t n = FWDR_ENV + FWDR_INNER + len;
+    if (n > FWD_MSG_MAX)
+        return TSDB_ERR_INVALID;
+    uint8_t env[FWDR_ENV + FWDR_INNER];
+    uint32_t uid = auth_uid(&c->auth);
+    struct fwdr_env e = {.epoch = (uint32_t)epoch, .hops = 1,
+                         .flags = (uint16_t)((uid ? FWDR_F_USER : 0) | (c->has_session ? FWDR_F_SESSION : 0)),
+                         .origin = cp->self, .uid = uid, .proto = atomic_load(&c->proto),
+                         .vol = (uint16_t)v, .users_applied = auth_users_applied(), .id = r->id, .op = op};
+    if (c->has_session)
+        memcpy(e.session, c->session, TSDB_SESSION_LEN);
+    fwdr_env_encode(env, &e);
+    bool rd = !(auth_ops[op].need & R_MUTATE);
+    uint32_t c0 = fwd_credit0(f);
+    struct fwdr_req q = {.peer = node, .kind = rd ? PL_KIND_FWDQ : PL_KIND_FWD, .msg = env, .n = sizeof env,
+                         .payload = payload, .payload_len = len, .credit_batch = c0 >= 2 ? c0 / 2 : 1,
+                         .frame_id = atomic_fetch_add(&fwd_seq, 1) + 1,
+                         .arrival_ns = r->t_arr,
+                         .max_age_ms = fwd_max_age_ms, .wait_ms = fwd_wait_ms, .reply_ms = fwd_reply_ms};
+    struct fwd_cap_ctx x = {.c = c, .f = f};
+    struct fwdr_ops o = {.arg = &x, .now_ns = fe_now, .sleep_ms = fe_sleep, .waits = fe_waits,
+                         .stall = test_fwd_stall ? fe_stall : NULL, .client_gone = fe_gone, .send = fe_send,
+                         .sendv = fe_sendv, .cancel = fe_cancel, .credit = fe_credit, .relay = fe_cap_relay};
+    struct fwdr_tail tl;
+    uint64_t hop = 0;
+    atomic_fetch_add(&fwd_inflight, 1);
+    int res = fwdr_run(&o, fwd_tab, &q, &tl, &hop);
+    atomic_fetch_sub(&fwd_inflight, 1);
+    if (x.oom) {
+        free(x.buf);
+        return TSDB_ERR_NOMEM;
+    }
+    switch (res) {
+    case FWDR_DONE:
+        fwd_peer_note(node, n, hop);
+        if (tl.flags & FWDR_T_CLOSE) {
+            free(x.buf);
+            return TSDB_ERR_INDETERMINATE;
+        }
+        if (FWDR_T_STATUS_OF(tl.flags) != 0) {
+            free(x.buf);
+            return FWDR_T_STATUS_OF(tl.flags);
+        }
+        *out = x.buf;
+        *out_len = x.len;
+        return 0;
+    case FWDR_OLD:
+    case FWDR_UNREACH:
+        free(x.buf);
+        return TSDB_ERR_UNAVAILABLE;
+    case FWDR_GONE:
+        free(x.buf);
+        return TSDB_ERR_STOPPED;
+    default:
+        free(x.buf);
         return TSDB_ERR_INDETERMINATE;
     }
 }

@@ -5223,6 +5223,34 @@ static void test_lossy_proto17(const char *base)
                       NULL};
         CHECK(run_cli_count(cli_bin, av, true, "(lossy)", &nmatch) == 0 && nmatch >= 1);
     }
+    /* Milestone 2b: lossy rules via C client (ops 61-63) and CLI --server */
+    {
+        tsdb_lossy rcfg = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+        uint64_t rid = 0;
+        OK(tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "srv.rule/", &rcfg, 0, &rid));
+        CHECK(rid >= 1);
+        tsdb_sid rs1 = 0, rs2 = 0;
+        OK(tsdbc_series_create(c, "srv.rule/s1", TSDB_FLOAT64, NULL, &rs1));
+        tsdb_lossy rcur = {0};
+        OK(tsdbc_series_lossy(c, rs1, &rcur));
+        CHECK(rcur.mode == TSDB_LOSSY_BOUND && fabs(rcur.band - 0.05) < 1e-12);
+        tsdb_lossy_rule rlist[8];
+        size_t rn = 0;
+        OK(tsdbc_lossy_rule_list(c, 0, rlist, 8, &rn));
+        CHECK(rn == 1 && rlist[0].id == rid && strcmp(rlist[0].pattern, "srv.rule/") == 0);
+        OK(tsdbc_lossy_rule_drop(c, 0, rid));
+        OK(tsdbc_lossy_rule_list(c, 0, rlist, 8, &rn));
+        CHECK(rn == 0);
+        OK(tsdbc_series_create(c, "srv.rule/s2", TSDB_FLOAT64, NULL, &rs2));
+        OK(tsdbc_series_lossy(c, rs2, &rcur));
+        CHECK(rcur.mode == TSDB_LOSSY_NONE);
+        /* CLI --server lossy rule add / list */
+        char *av_add[] = {cli_bin, "--no-config", "lossy", "rule", "add", "prefix:cli.rule/", "step10:2",
+                          "--volume", "0", "--server", srv_addr, NULL};
+        CHECK(run_cli_count(cli_bin, av_add, false, "prefix:cli.rule/", &nmatch) == 0 && nmatch >= 1);
+        char *av_list[] = {cli_bin, "--no-config", "lossy", "rule", "list", "--server", srv_addr, NULL};
+        CHECK(run_cli_count(cli_bin, av_list, false, "prefix:cli.rule/", &nmatch) == 0 && nmatch >= 1);
+    }
 
     /* MUST-FIX 1 regression: remote `tsdb query ... raw --server` on a TSDB_STATE series with a long state name
      * (>15 bytes) must not call tsdbc_state_name() inside the streaming callback (small AND >16384 rows). */

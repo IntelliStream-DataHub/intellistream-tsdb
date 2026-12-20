@@ -367,6 +367,10 @@ static void usage(void)
             "                                     state, counter), lossless by default; --lossy opts in\n"
             "                                     (step10:E, step2:E, mantissa:M, bound:E, none); also --server\n"
             "  lossy <series> [SPEC [--from TS]]  show or set a series' opt-in lossy compression; also --server\n"
+            "  lossy rule add <sel> <SPEC> [--volume N|all] [--existing] [--from TS|all|now]\n"
+            "                                     add rule (default --volume all; also --server)\n"
+            "  lossy rule drop <id> [--volume N]  drop a lossy rule by id (default --volume 0; also --server)\n"
+            "  lossy rule list [--volume N|all]   list active lossy rules (default --volume all; also --server)\n"
             "  requantize [SERIES | --all] [--spec SPEC] [--dry-run] [--force]\n"
             "                                     offline rewrite of on-disk parts using active lossy setting\n"
             "                                     (or --spec); --dry-run estimates bytes & checks >10%% guard\n"
@@ -1988,10 +1992,189 @@ static int create_online(const char *server, const char *login, const char *pwfi
     return 0;
 }
 
+static bool parse_lossy_selector(const char *s, uint32_t *kind, const char **pat)
+{
+    if (strcmp(s, "all") == 0) {
+        *kind = TSDB_LOSSY_SEL_ALL;
+        *pat = "";
+        return true;
+    }
+    if (strncmp(s, "prefix:", 7) == 0) {
+        *kind = TSDB_LOSSY_SEL_PREFIX;
+        *pat = s + 7;
+        return true;
+    }
+    if (strncmp(s, "name:", 5) == 0 && s[5]) {
+        *kind = TSDB_LOSSY_SEL_NAME;
+        *pat = s + 5;
+        return true;
+    }
+    if (strncmp(s, "glob:", 5) == 0 && s[5]) {
+        *kind = TSDB_LOSSY_SEL_GLOB;
+        *pat = s + 5;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_lossy_volume(const char *s, uint32_t *vol)
+{
+    if (!s || !(s[0] >= '0' && s[0] <= '9')) {
+        if (s && strcmp(s, "all") == 0) {
+            *vol = TSDB_LOSSY_RULE_ALL_VOLUMES;
+            return true;
+        }
+        return false;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno || !end || end == s || *end != '\0' || v >= TSDB_LOSSY_RULE_ALL_VOLUMES)
+        return false;
+    *vol = (uint32_t)v;
+    return true;
+}
+
+static void print_lossy_rule(const tsdb_lossy_rule *r)
+{
+    static const char *const skn[] = {"all", "prefix", "name", "glob"};
+    const char *kn = r->sel_kind <= 3 ? skn[r->sel_kind] : "?";
+    char lb[96], tb[40];
+    format_lossy_spec(&r->cfg, lb, sizeof lb);
+    if (r->cfg.from_ts == INT64_MIN)
+        snprintf(tb, sizeof tb, "all");
+    else
+        format_time(r->cfg.from_ts, tb, sizeof tb);
+    printf("%" PRIu64 "\tvol=%u\t", r->id, r->volume);
+    if (r->sel_kind == TSDB_LOSSY_SEL_ALL)
+        printf("all");
+    else
+        printf("%s:%s", kn, r->pattern);
+    printf("\t%s\t%s\tfrom %s\tfirst_id=%u\n", lb,
+           (r->flags & TSDB_LOSSY_RULE_EXISTING) ? "existing+future" : "future", tb, r->first_id);
+}
+
+static int lossy_rule_exec(tsdb *db, tsdbc *c, int n, char **a)
+{
+    if (n < 1)
+        usage();
+    const char *verb = a[0];
+    int rc = 0;
+    if (strcmp(verb, "add") == 0) {
+        if (n < 3)
+            usage();
+        uint32_t sk = 0, vol = TSDB_LOSSY_RULE_ALL_VOLUMES, flags = 0;
+        const char *pat = "";
+        tsdb_lossy lcfg = {0};
+        if (!parse_lossy_selector(a[1], &sk, &pat) || !parse_lossy_spec(a[2], &lcfg))
+            usage();
+        bool has_from = false;
+        for (int i = 3; i < n; i++) {
+            if (strcmp(a[i], "--volume") == 0 && i + 1 < n) {
+                if (!parse_lossy_volume(a[++i], &vol))
+                    usage();
+            } else if (strcmp(a[i], "--existing") == 0) {
+                flags |= TSDB_LOSSY_RULE_EXISTING;
+            } else if (strcmp(a[i], "--from") == 0 && i + 1 < n) {
+                const char *fv = a[++i];
+                if (strcmp(fv, "all") == 0)
+                    lcfg.from_ts = TSDB_LOSSY_TS_ALL;
+                else if (strcmp(fv, "now") == 0)
+                    lcfg.from_ts = TSDB_LOSSY_TS_NOW;
+                else if (!parse_time(fv, &lcfg.from_ts))
+                    usage();
+                has_from = true;
+            } else {
+                usage();
+            }
+        }
+        if (!has_from)
+            lcfg.from_ts = (flags & TSDB_LOSSY_RULE_EXISTING) ? TSDB_LOSSY_TS_NOW : TSDB_LOSSY_TS_ALL;
+        uint64_t rid = 0;
+        rc = c ? tsdbc_lossy_rule_add(c, vol, sk, pat, &lcfg, flags, &rid)
+               : tsdb_lossy_rule_add(db, vol, sk, pat, &lcfg, flags, &rid);
+        if (rc != 0)
+            die("lossy rule add", rc);
+        char lb[96];
+        format_lossy_spec(&lcfg, lb, sizeof lb);
+        if (vol == TSDB_LOSSY_RULE_ALL_VOLUMES)
+            printf("ok\tvol=all\t%s\t%s\t%s\n", a[1], lb,
+                   (flags & TSDB_LOSSY_RULE_EXISTING) ? "existing+future" : "future");
+        else
+            printf("%" PRIu64 "\tvol=%u\t%s\t%s\t%s\n", rid, vol, a[1], lb,
+                   (flags & TSDB_LOSSY_RULE_EXISTING) ? "existing+future" : "future");
+        return 0;
+    }
+    if (strcmp(verb, "drop") == 0) {
+        if (n < 2 || !(a[1][0] >= '0' && a[1][0] <= '9'))
+            usage();
+        char *end = NULL;
+        errno = 0;
+        unsigned long long rid = strtoull(a[1], &end, 10);
+        if (errno || !end || end == a[1] || *end != '\0' || rid == 0)
+            usage();
+        uint32_t vol = 0;
+        for (int i = 2; i < n; i++) {
+            if (strcmp(a[i], "--volume") == 0 && i + 1 < n) {
+                if (!parse_lossy_volume(a[++i], &vol) || vol == TSDB_LOSSY_RULE_ALL_VOLUMES)
+                    usage();
+            } else {
+                usage();
+            }
+        }
+        rc = c ? tsdbc_lossy_rule_drop(c, vol, (uint64_t)rid) : tsdb_lossy_rule_drop(db, vol, (uint64_t)rid);
+        if (rc != 0)
+            die("lossy rule drop", rc);
+        printf("dropped\t%llu\tvol=%u\n", rid, vol);
+        return 0;
+    }
+    if (strcmp(verb, "list") == 0) {
+        uint32_t vol = TSDB_LOSSY_RULE_ALL_VOLUMES;
+        for (int i = 1; i < n; i++) {
+            if (strcmp(a[i], "--volume") == 0 && i + 1 < n) {
+                if (!parse_lossy_volume(a[++i], &vol))
+                    usage();
+            } else {
+                usage();
+            }
+        }
+        size_t cnt = 0;
+        rc = c ? tsdbc_lossy_rule_list(c, vol, NULL, 0, &cnt) : tsdb_lossy_rule_list(db, vol, NULL, 0, &cnt);
+        if (rc != 0)
+            die("lossy rule list", rc);
+        if (cnt == 0)
+            return 0;
+        tsdb_lossy_rule *rules = malloc(cnt * sizeof *rules);
+        if (!rules)
+            die("lossy rule list", TSDB_ERR_NOMEM);
+        size_t got = cnt;
+        rc = c ? tsdbc_lossy_rule_list(c, vol, rules, cnt, &got) : tsdb_lossy_rule_list(db, vol, rules, cnt, &got);
+        if (rc != 0) {
+            free(rules);
+            die("lossy rule list", rc);
+        }
+        for (size_t i = 0; i < got && i < cnt; i++)
+            print_lossy_rule(&rules[i]);
+        free(rules);
+        return 0;
+    }
+    usage();
+    return 2;
+}
+
 static int lossy_online(const char *server, const char *login, const char *pwfile, int n, char **a)
 {
     if (n < 1)
         usage();
+    if (strcmp(a[0], "rule") == 0) {
+        tsdbc *c;
+        int rc = cli_connect(server, login, pwfile, &c);
+        if (rc)
+            exit(rc);
+        rc = lossy_rule_exec(NULL, c, n - 1, a + 1);
+        tsdbc_close(c);
+        return rc;
+    }
     bool is_set = n >= 2;
     tsdb_lossy lcfg = {0};
     if (is_set) {
@@ -4024,7 +4207,9 @@ int main(int argc, char **argv)
     }
     bool writes = strcmp(cmd, "insert") == 0 || strcmp(cmd, "import") == 0 || strcmp(cmd, "optimize") == 0 ||
                   strcmp(cmd, "drop-before") == 0 || strcmp(cmd, "create") == 0 || strcmp(cmd, "delete") == 0 ||
-                  (strcmp(cmd, "retention") == 0 && argc > 4) || (strcmp(cmd, "lossy") == 0 && argc > 4) ||
+                  (strcmp(cmd, "retention") == 0 && argc > 4) ||
+                  (strcmp(cmd, "lossy") == 0 && argc > 4 &&
+                   !(argc >= 5 && strcmp(argv[3], "rule") == 0 && strcmp(argv[4], "list") == 0)) ||
                   (strcmp(cmd, "feed") == 0 && argc > 3 && strcmp(argv[3], "info") != 0);
     tsdb_options o;
     tsdb_options_init(&o);
@@ -4101,6 +4286,11 @@ int main(int argc, char **argv)
     } else if (strcmp(cmd, "lossy") == 0) {
         if (argc < 4)
             usage();
+        if (strcmp(argv[3], "rule") == 0) {
+            rc = lossy_rule_exec(db, NULL, argc - 4, argv + 4);
+            tsdb_close(db);
+            return rc;
+        }
         tsdb_sid id;
         if ((rc = tsdb_series_lookup(db, argv[3], &id)) != 0)
             die(argv[3], rc);

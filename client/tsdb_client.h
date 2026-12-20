@@ -338,6 +338,11 @@ int tsdbc_series_lossy(tsdbc *c, tsdb_sid id, tsdb_lossy *out);
 int tsdbc_series_lossy_history(tsdbc *c, tsdb_sid id, tsdb_lossy *out, size_t cap, size_t *count);
 int tsdbc_series_lossy_bound(tsdbc *c, tsdb_sid id, int64_t start, int64_t end, double *max_abs, double *max_rel,
                              uint32_t *flags);
+/* Rule-based lossy defaults (protocol 17; older servers return TSDB_ERR_INVALID and send nothing). */
+int tsdbc_lossy_rule_add(tsdbc *c, uint32_t volume, uint32_t sel_kind, const char *pattern, const tsdb_lossy *cfg,
+                         uint32_t flags, uint64_t *rule_id);
+int tsdbc_lossy_rule_drop(tsdbc *c, uint32_t volume, uint64_t rule_id);
+int tsdbc_lossy_rule_list(tsdbc *c, uint32_t volume, tsdb_lossy_rule *out, size_t cap, size_t *count);
 int tsdbc_set_retention(tsdbc *c, tsdb_sid series, int64_t limit_ms);
 /* Sets a persistent default retention for existing and future series across existing volumes
  * (in a cluster, fans out to all existing volumes; partial on error and idempotent to retry;

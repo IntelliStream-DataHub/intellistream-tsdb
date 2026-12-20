@@ -117,29 +117,39 @@ typedef struct mk_session {
 } mk_session;
 
 /* mk.flags for MK_LOSSY:
- *   0:                single setting record for an existing series (32-byte body)
- *   MK_LOSSY_CREATE:  S5 atomic series creation carrying MK_SERIES's fields + full history
- *                     of 1..TSDB_LOSSY_HISTORY_MAX entries (24 bytes each, no separate MK_SERIES) */
+ *   0:                  single setting record for an existing series (32-byte body)
+ *   MK_LOSSY_CREATE:    S5 atomic series creation carrying MK_SERIES's fields + full history
+ *                       of 1..TSDB_LOSSY_HISTORY_MAX entries (24 bytes each, no separate MK_SERIES)
+ *   MK_LOSSY_RULE:      rule-add record (first_id, sel_kind, rule_flags, rule_id, cfg, pattern)
+ *   MK_LOSSY_RULE_DROP: rule-drop record (end_id, rule_id, record_off) */
 #define MK_LOSSY_CREATE 1u
+#define MK_LOSSY_RULE 2u
+#define MK_LOSSY_RULE_DROP 4u
 #define MK_LOSSY_HIST_ENTRY 24u
 #define MK_LOSSY_HIST_MAX 1024u
+#define MK_LOSSY_RULE_PAT_MAX 1024u
 
-/* LOSSY: either a single series lossy record (m->flags == 0) or an S5 atomic create (m->flags == MK_LOSSY_CREATE). */
+/* LOSSY: single series record (flags==0), S5 atomic create (MK_LOSSY_CREATE), rule add (MK_LOSSY_RULE),
+ * or rule drop (MK_LOSSY_RULE_DROP). */
 typedef struct mk_lossy {
-    uint32_t series;     /* local id */
-    uint8_t mode;        /* flags==0: QUANT_NONE .. QUANT_BOUND */
-    int8_t exp;          /* flags==0 */
+    uint32_t series;     /* local id (flags==0/CREATE), first_id (RULE), or end_id (RULE_DROP) */
+    uint8_t mode;        /* flags==0/RULE: QUANT_NONE .. QUANT_BOUND */
+    int8_t exp;          /* flags==0/RULE */
     uint16_t rec_flags;  /* flags==0: bit 0 = create flag */
-    int64_t from_ts;     /* flags==0 */
-    double band;         /* flags==0: QUANT_BOUND error bound e > 0; 0.0 for all other modes */
+    int64_t from_ts;     /* flags==0/RULE */
+    double band;         /* flags==0/RULE: QUANT_BOUND error bound e > 0; 0.0 for all other modes */
     uint64_t record_off; /* offset in LOSSY of the record (or first record of a create run) */
     /* MK_LOSSY_CREATE fields (valid when m->flags & MK_LOSSY_CREATE): */
     uint32_t vtype;      /* TSDB_FLOAT32 or TSDB_FLOAT64 */
     uint8_t sflags;      /* TSDB_SERIES_* */
-    const char *name;    /* not NUL terminated; 1 .. MK_SNAME_MAX bytes, no NUL */
+    const char *name;    /* not NUL terminated; CREATE: series name; RULE: pattern (may be empty for ALL) */
     uint32_t name_len;
     uint32_t nhist;      /* 1 .. MK_LOSSY_HIST_MAX */
     const uint8_t *hist; /* nhist x MK_LOSSY_HIST_ENTRY bytes (mk_lossy_hist_put / mk_lossy_hist_get) */
+    /* MK_LOSSY_RULE / MK_LOSSY_RULE_DROP fields: */
+    uint64_t rule_id;    /* monotonic per-volume rule id (>= 1) */
+    uint16_t sel_kind;   /* RULE: TSDB_SEL_ALL .. TSDB_SEL_GLOB */
+    uint16_t rule_flags; /* RULE: 0 or TSDB_LOSSY_RULE_EXISTING */
 } mk_lossy;
 
 typedef struct mk_drop {

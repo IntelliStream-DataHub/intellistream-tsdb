@@ -493,3 +493,14 @@ def test_opt_in_lossy_compression_and_query_bounds(tmp_path):
         eff = db.set_lossy(s, tsdb_embedded.LossyConfig.step10(0, from_ts=T0 + 5000))
         assert eff == T0 + 5000
         assert len(db.series_lossy_history(s)) == 2
+
+        rid = db.lossy_rule_add("prefix:pye.rule/", tsdb_embedded.LossyConfig.bound(0.05), volume=0)
+        assert rid >= 1
+        rs1 = db.series_create("pye.rule/s1", "float64")
+        assert db.series_lossy(rs1).mode == "bound"
+        rules = db.lossy_rule_list(0)
+        assert len(rules) == 1 and rules[0].id == rid and rules[0].selector == "prefix:pye.rule/"
+        db.lossy_rule_drop(rid, volume=0)
+        assert db.lossy_rule_list(0) == []
+        rs2 = db.series_create("pye.rule/s2", "float64")
+        assert db.series_lossy(rs2).mode == "none"

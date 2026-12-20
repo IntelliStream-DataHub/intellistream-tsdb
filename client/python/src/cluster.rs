@@ -15,7 +15,8 @@ use ::tsdb_client as tc;
 use tc::{ColumnRef, ValueType};
 
 use crate::{
-    Buckets, LossyBound, LossyConfig, TwaBuckets, buckets, closed, column_to_py, connect_options_full, group,
+    Buckets, LossyBound, LossyConfig, LossyRule, TwaBuckets, buckets, closed, column_to_py, connect_options_full,
+    group, parse_lossy_selector,
     numpy_module, opts, parse_duration_ms, parse_timestamp_ms, points_to_py, range, retry_budget, rows_to_py, seconds,
     series_column, to_pyerr, topology_dict, ts_column, ts_to_py, twa_opts, validate_window_args, value_type,
     values_column,
@@ -711,6 +712,35 @@ impl ClusterClient {
     fn series_lossy_bound(&self, py: Python<'_>, series: u64, start: i64, end: i64) -> PyResult<LossyBound> {
         self.with(py, |c| c.series_lossy_bound(series, start..end))
             .map(LossyBound::from)
+    }
+
+    /// Adds a rule-based lossy default (protocol 17).
+    #[pyo3(signature = (selector, config, *, volume=tc::LOSSY_RULE_ALL_VOLUMES, existing=false))]
+    fn lossy_rule_add(
+        &self,
+        py: Python<'_>,
+        selector: &str,
+        config: &LossyConfig,
+        volume: u32,
+        existing: bool,
+    ) -> PyResult<u64> {
+        let sel = parse_lossy_selector(selector)?;
+        let cfg = config.inner;
+        let flags = if existing { tc::LOSSY_RULE_EXISTING } else { 0 };
+        self.with(py, |c| c.lossy_rule_add(volume, &sel, &cfg, flags))
+    }
+
+    /// Drops an active lossy rule by id on `volume` (protocol 17).
+    #[pyo3(signature = (rule_id, *, volume=0))]
+    fn lossy_rule_drop(&self, py: Python<'_>, rule_id: u64, volume: u32) -> PyResult<()> {
+        self.with(py, |c| c.lossy_rule_drop(volume, rule_id))
+    }
+
+    /// Lists active lossy rules on `volume` (default: all volumes) (protocol 17).
+    #[pyo3(signature = (volume=tc::LOSSY_RULE_ALL_VOLUMES))]
+    fn lossy_rule_list(&self, py: Python<'_>, volume: u32) -> PyResult<Vec<LossyRule>> {
+        self.with(py, |c| c.lossy_rule_list(volume))
+            .map(|v| v.into_iter().map(LossyRule::from).collect())
     }
 
     /// Inserts typed values into one series bypassing lossy rounding (TSDB_WRITE_EXACT, protocol 17).

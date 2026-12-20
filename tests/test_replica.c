@@ -9946,6 +9946,102 @@ static void case_lossy_s5_w12(void)
     CHECK_EQ(eng_series_lossy_get(x.rep, rsid, &rcur), 0);
     CHECK(rcur.mode == TSDB_LOSSY_NONE && rcur.from_ts == f_ft);
 
+    /* 1. Add future-only prefix rule on leader -> replicates via MK_LOSSY_RULE. */
+    tsdb_lossy rcfg = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL};
+    uint64_t rid = 0;
+    CHECK_EQ(eng_lossy_rule_add(x.ld, 1, TSDB_LOSSY_SEL_PREFIX, "rep.rule/", &rcfg, 0, &rid), 0);
+    CHECK(rid >= 1);
+    xp_step(&x, "lossy rule add");
+    size_t rcnt_l = 0;
+    CHECK_EQ(eng_lossy_rule_list(x.rep, 1, NULL, 0, &rcnt_l), 0);
+    CHECK_EQ(rcnt_l, 1u);
+
+    /* 2. Plain series created on leader under rule -> replica MK_SERIES applies the same rule! */
+    uint32_t psid = 0, rpsid = 0;
+    CHECK_EQ(eng_series_ex(x.ld, "rep.rule/s1", TSDB_FLOAT64, 0, &psid), 0);
+    xp_step(&x, "lossy rule plain create");
+    CHECK_EQ(eng_series_lookup(x.rep, "rep.rule/s1", &rpsid), 0);
+    CHECK_EQ(eng_series_lossy_get(x.rep, rpsid, &rcur), 0);
+    CHECK(rcur.mode == TSDB_LOSSY_STEP10 && rcur.exp == 1);
+
+    /* 3. Drop rule on leader -> replicates via MK_LOSSY_RULE_DROP; later series is lossless on both. */
+    CHECK_EQ(eng_lossy_rule_drop(x.ld, rid), 0);
+    xp_step(&x, "lossy rule drop");
+    CHECK_EQ(eng_lossy_rule_list(x.rep, 1, NULL, 0, &rcnt_l), 0);
+    CHECK_EQ(rcnt_l, 0u);
+    uint32_t psid2 = 0, rpsid2 = 0;
+    CHECK_EQ(eng_series_ex(x.ld, "rep.rule/s2", TSDB_FLOAT64, 0, &psid2), 0);
+    xp_step(&x, "lossy rule post-drop create");
+    CHECK_EQ(eng_series_lookup(x.rep, "rep.rule/s2", &rpsid2), 0);
+    CHECK_EQ(eng_series_lossy_get(x.rep, rpsid2, &rcur), 0);
+    CHECK(rcur.mode == TSDB_LOSSY_NONE);
+    /* s1 created before the drop still keeps its rule-derived setting on replica. */
+    CHECK_EQ(eng_series_lossy_get(x.rep, rpsid, &rcur), 0);
+    CHECK(rcur.mode == TSDB_LOSSY_STEP10 && rcur.exp == 1);
+
+    /* 3b. Non-32-aligned rule record (56 bytes: 48 + pad8("rule/")) followed by lossy create, set, and explicit NONE
+     * create (verifies 8-byte alignment in lossy_apply_create_marker / lossy_apply_marker and MUST-FIX 5 replication). */
+    uint64_t rid56 = 0;
+    CHECK_EQ(eng_lossy_rule_add(x.ld, 1, TSDB_LOSSY_SEL_PREFIX, "rule/", &rcfg, 0, &rid56), 0);
+    xp_step(&x, "lossy rule 56B add");
+    uint32_t c56 = 0, rc56 = 0, n56 = 0, rn56 = 0;
+    tsdb_lossy c56_cfg = {.mode = TSDB_LOSSY_STEP10, .exp = 2, .from_ts = TSDB_LOSSY_TS_ALL};
+    CHECK_EQ(eng_series_create_lossy(x.ld, "rule/explicit", TSDB_FLOAT64, 0, &c56_cfg, &c56), 0);
+    xp_step(&x, "lossy create after 56B rule");
+    CHECK_EQ(eng_series_lookup(x.rep, "rule/explicit", &rc56), 0);
+    CHECK_EQ(eng_series_lossy_get(x.rep, rc56, &rcur), 0);
+    CHECK(rcur.mode == TSDB_LOSSY_STEP10 && rcur.exp == 2);
+    tsdb_lossy c56_set = {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = 1000};
+    CHECK_EQ(eng_series_set_lossy(x.ld, c56, &c56_set, NULL), 0);
+    xp_step(&x, "lossy set after 56B rule");
+    CHECK_EQ(eng_series_lossy_get(x.rep, rc56, &rcur), 0);
+    CHECK(rcur.mode == TSDB_LOSSY_STEP10 && rcur.exp == 0);
+    tsdb_lossy none_cfg = {.mode = TSDB_LOSSY_NONE, .exp = 0, .from_ts = TSDB_LOSSY_TS_ALL};
+    CHECK_EQ(eng_series_create_lossy(x.ld, "rule/none", TSDB_FLOAT64, 0, &none_cfg, &n56), 0);
+    xp_step(&x, "lossy explicit NONE create under rule");
+    CHECK_EQ(eng_series_lookup(x.rep, "rule/none", &rn56), 0);
+    CHECK_EQ(eng_series_lossy_get(x.rep, rn56, &rcur), 0);
+    CHECK(rcur.mode == TSDB_LOSSY_NONE);
+    CHECK_EQ(eng_lossy_rule_drop(x.ld, rid56), 0);
+    xp_step(&x, "lossy rule 56B drop");
+
+    /* 3c. Replicated TSDB_LOSSY_RULE_EXISTING rule: applies to matching older series, skips non-matching,
+     * and agrees between leader, live replica, and reopened replica. */
+    uint32_t ex_m = 0, ex_nm = 0, rex_m = 0, rex_nm = 0;
+    CHECK_EQ(eng_series_ex(x.ld, "exrule/hit", TSDB_FLOAT64, 0, &ex_m), 0);
+    CHECK_EQ(eng_series_ex(x.ld, "other/miss", TSDB_FLOAT64, 0, &ex_nm), 0);
+    xp_step(&x, "lossy existing rule pre-series");
+    tsdb_lossy ex_cfg = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = 5000};
+    uint64_t rid_ex = 0;
+    CHECK_EQ(eng_lossy_rule_add(x.ld, 1, TSDB_LOSSY_SEL_PREFIX, "exrule/", &ex_cfg, TSDB_LOSSY_RULE_EXISTING, &rid_ex),
+             0);
+    xp_step(&x, "lossy existing rule add");
+    CHECK_EQ(eng_series_lookup(x.rep, "exrule/hit", &rex_m), 0);
+    CHECK_EQ(eng_series_lookup(x.rep, "other/miss", &rex_nm), 0);
+    tsdb_lossy lcur_m = {0}, rcur_m = {0}, rcur_nm = {0};
+    CHECK_EQ(eng_series_lossy_get(x.ld, ex_m, &lcur_m), 0);
+    CHECK_EQ(eng_series_lossy_get(x.rep, rex_m, &rcur_m), 0);
+    CHECK_EQ(eng_series_lossy_get(x.rep, rex_nm, &rcur_nm), 0);
+    CHECK(lcur_m.mode == TSDB_LOSSY_STEP10 && lcur_m.exp == 1 && lcur_m.from_ts == 5000);
+    CHECK(rcur_m.mode == lcur_m.mode && rcur_m.exp == lcur_m.exp && rcur_m.from_ts == lcur_m.from_ts);
+    CHECK(rcur_nm.mode == TSDB_LOSSY_NONE);
+    /* Reopen replica read-only to confirm LOSSY replay reproduces identical EXISTING histories. */
+    {
+        char rd[PATH_MAX];
+        rdir(rd, sizeof rd, &x);
+        tsdb_options ro_o;
+        tsdb_options_init(&ro_o);
+        ro_o.read_only = 1;
+        eng *re = NULL;
+        CHECK_EQ(eng_open(rd, &ro_o, &re), 0);
+        tsdb_lossy re_m = {0}, re_nm = {0};
+        CHECK_EQ(eng_series_lossy_get(re, rex_m, &re_m), 0);
+        CHECK_EQ(eng_series_lossy_get(re, rex_nm, &re_nm), 0);
+        CHECK(re_m.mode == TSDB_LOSSY_STEP10 && re_m.exp == 1 && re_m.from_ts == 5000);
+        CHECK(re_nm.mode == TSDB_LOSSY_NONE);
+        eng_close(re);
+    }
+
     /* 4. Real C1 WAL pin: drive lossy_pin_begin/end through a coarser eng_series_set_lossy on a leader deposed
      * mid-commit (TSDB_ERR_INDETERMINATE); verify pin stays sticky and prevents segment unlinking until close. */
     xp_rows(&x, 0, 50, 5, 100);

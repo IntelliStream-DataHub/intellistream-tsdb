@@ -3947,6 +3947,96 @@ public final class TsdbClient implements AutoCloseable {
         });
     }
 
+    /** Adds a rule-based lossy default ({@code LOSSY_RULE_ADD}, protocol 17). */
+    public long lossyRuleAdd(int volume, int selKind, String pattern, LossyConfig cfg, int flags)
+            throws TsdbException {
+        Objects.requireNonNull(cfg, "cfg");
+        validateLossy(cfg);
+        requireV17("lossyRuleAdd");
+        byte[] pat = (pattern == null ? "" : pattern).getBytes(StandardCharsets.UTF_8);
+        if (selKind < LossyRule.SEL_ALL || selKind > LossyRule.SEL_GLOB
+                || (flags & ~LossyRule.FLAG_EXISTING) != 0 || pat.length >= LossyRule.PAT_MAX) {
+            throw new TsdbException(Status.ERR_INVALID);
+        }
+        request();
+        begin(Protocol.OP_LOSSY_RULE_ADD, 16 + Protocol.LOSSY_WIRE_REC + pat.length);
+        out.putInt(volume).putInt(selKind).putInt(flags).putShort((short) pat.length).putShort((short) 0);
+        putLossyRec(cfg);
+        if (pat.length > 0)
+            out.put(pat);
+        send();
+        int st = frame();
+        if (st == 0 && bodyLen != 8)
+            throw lost(Status.ERR_CORRUPT, "LOSSY_RULE_ADD reply");
+        long rid = st == 0 ? in.getLong() : 0;
+        endReply();
+        check(st);
+        return rid;
+    }
+
+    /** Drops an active lossy rule by id on {@code volume} ({@code LOSSY_RULE_DROP}, protocol 17). */
+    public void lossyRuleDrop(int volume, long ruleId) throws TsdbException {
+        requireV17("lossyRuleDrop");
+        if (ruleId == 0 || volume < 0 || volume >= LossyRule.ALL_VOLUMES)
+            throw new TsdbException(Status.ERR_INVALID);
+        request();
+        begin(Protocol.OP_LOSSY_RULE_DROP, 16);
+        out.putInt(volume).putInt(0).putLong(ruleId);
+        send();
+        int st = frame();
+        endReply();
+        check(st);
+    }
+
+    /** Lists active lossy rules on {@code volume} (or {@link LossyRule#ALL_VOLUMES}) ({@code LOSSY_RULE_LIST}). */
+    public List<LossyRule> lossyRuleList(int volume) throws TsdbException {
+        requireV17("lossyRuleList");
+        return readWithReconnect(() -> {
+            request();
+            begin(Protocol.OP_LOSSY_RULE_LIST, 8);
+            out.putInt(volume).putInt(0);
+            send();
+            int st = frame();
+            List<LossyRule> list = new ArrayList<>();
+            if (st == 0) {
+                if (bodyLen < 8)
+                    throw lost(Status.ERR_CORRUPT, "LOSSY_RULE_LIST reply");
+                int cnt = in.getInt();
+                int z = in.getInt();
+                if (z != 0 || cnt < 0)
+                    throw lost(Status.ERR_CORRUPT, "LOSSY_RULE_LIST reply header");
+                long rem = bodyLen - 8L;
+                for (int i = 0; i < cnt; i++) {
+                    if (rem < 56)
+                        throw lost(Status.ERR_CORRUPT, "LOSSY_RULE_LIST rule header");
+                    long id = in.getLong();
+                    int vol = in.getInt();
+                    int flags = in.getInt();
+                    int selKind = in.getInt();
+                    int firstId = in.getInt();
+                    LossyConfig cfg = readLossyRec();
+                    int pl = Short.toUnsignedInt(in.getShort());
+                    int z16 = Short.toUnsignedInt(in.getShort());
+                    int z32 = in.getInt();
+                    int padded = (pl + 7) & ~7;
+                    if (z16 != 0 || z32 != 0 || pl >= LossyRule.PAT_MAX || rem < 56L + padded)
+                        throw lost(Status.ERR_CORRUPT, "LOSSY_RULE_LIST rule entry");
+                    byte[] pb = new byte[padded];
+                    if (padded > 0)
+                        in.get(pb);
+                    rem -= 56L + padded;
+                    String pat = pl > 0 ? new String(pb, 0, pl, StandardCharsets.UTF_8) : "";
+                    list.add(new LossyRule(id, vol, flags, selKind, firstId, cfg, pat));
+                }
+                if (rem != 0)
+                    throw lost(Status.ERR_CORRUPT, "LOSSY_RULE_LIST trailing bytes");
+            }
+            endReply();
+            check(st);
+            return list;
+        });
+    }
+
     /**
      * Sets how long a series keeps its rows, in ms: rows older than the server's clock minus
      * {@code limitMs} disappear from queries at once and from disk as merges get to them; 0 keeps them forever.
