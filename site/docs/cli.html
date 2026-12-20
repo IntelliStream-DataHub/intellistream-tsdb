@@ -48,6 +48,8 @@ may log in to tsdbd.</p>
 <tr><td><code>query SERIES START END twa [group]</code></td><td>time-weighted average; <code>--linear</code> for straight lines between readings, <code>--max-gap INTERVAL</code> for the longest silence that still counts</td></tr>
 <tr><td><code>create SERIES [PATH] [--type T] [--unique-ts] [--lossy SPEC]</code></td><td>creates a series of type <code>float32</code>, <code>float64</code>, <code>int64</code>, <code>bool</code>, <code>state</code>, or <code>counter</code> in volume PATH if given (100% lossless by default); pass <code>--unique-ts</code> for last-write-wins unique timestamps, or <code>--lossy bound:E|step10:D|step2:D|mantissa:M</code> to opt in to error-bounded lossy compression on float series</td></tr>
 <tr><td><code>lossy SERIES [SPEC [--from TS]]</code></td><td>shows a series' active lossy setting and history, or changes it (locally or with <code>--server HOST:PORT</code>); see <a href="compression.html#lossy">Compression &rarr; Lossy</a></td></tr>
+<tr><td><code>lossy rule add|drop|list ...</code></td><td>adds, drops, or lists automatic <a href="compression.html#lossy-rules">lossy default rules</a> by selector (<code>all</code>, <code>prefix:...</code>, <code>name:...</code>, <code>glob:...</code>); default <code>--volume all</code> for add/list (<code>list</code> opens read-only locally), <code>--volume 0</code> for drop; also supports <code>--server HOST:PORT</code></td></tr>
+<tr><td><code>requantize [SERIES | --all] [--spec SPEC] [--dry-run] [--force]</code></td><td>offline, crash-safe tool to shrink existing lossless float data; refuses a live writer lock and checks the &gt;10% range safety guard unless <code>--force</code> is given; see <a href="compression.html#requantize">Compression &rarr; Offline requantize</a></td></tr>
 <tr><td><code>series</code></td><td>lists the series with their type and volume</td></tr>
 <tr><td><code>volume add PATH</code>, <code>volume list</code></td><td>adds or lists <a href="operations.html#volumes">volumes</a></td></tr>
 <tr><td><code>latest SERIES...</code></td><td>the newest value of each listed series in one call</td></tr>
@@ -87,6 +89,39 @@ tsdb lossy pump1.pressure --server 127.0.0.1:7070 --login admin
 # Repair a past range locally from an exact export without re-rounding it
 # (--replace deletes the exported range first and sets retention from the stream)
 tsdb /data/sensors import raw-backup.tsdbdump --replace --exact</code></pre>
+
+<h3 id="lossy-rules">Rule-based lossy defaults</h3>
+<p>Automatically apply a lossy setting to matching future float series (for example, everything under
+<code>sensors/temp/</code>) while keeping every other series 100% lossless. Note that <code>rule</code> is a reserved
+subcommand name under <code>tsdb lossy</code>. Pass <code>--existing</code> to also update existing matching float
+series, and <code>--from TS|all|now</code> to choose the effective timestamp (defaults to <code>now</code> with
+<code>--existing</code>, or <code>all</code> for future-only rules):</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Rule-based lossy defaults"># Apply a ±0.05 bound to all future series under sensors/temp/ automatically
+# (every other series stays 100% lossless; default --volume all)
+tsdb /data/sensors lossy rule add prefix:sensors/temp/ bound:0.05
+
+# Use glob: for wildcards, name: for one series, or all; add --existing to update existing series too
+# (runs against a running server with --server HOST:PORT --login USER)
+tsdb /data/sensors lossy rule add 'glob:sensors/*/raw_temp' bound:0.05 --volume 0 --existing
+
+# List active rules (opens read-only locally) and drop a rule by id on volume 0
+tsdb /data/sensors lossy rule list
+tsdb /data/sensors lossy rule drop 1 --volume 0</code></pre>
+
+<h3 id="requantize">Offline requantization</h3>
+<p>Stop <code>tsdbd</code> first, always preview with <code>--dry-run</code> (which checks estimated bytes saved and
+the 10% observed value range safety guard), then apply. Lossless series stay untouched unless you pass
+<code>--spec</code>; settled <code>.ec</code> parts are skipped cleanly. Reopen live read-only followers afterward:</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Offline requantization"># Stop tsdbd first — requantize runs offline with an exclusive writer lock.
+# 1. Always preview first with --dry-run (checks bytes saved and the &gt;10% range safety guard)
+tsdb /data/sensors requantize --all --dry-run
+
+# 2. Shrink all float series that already have an active lossy setting (lossless series are untouched)
+tsdb /data/sensors requantize --all
+
+# Or shrink one specific series using an explicit setting (add --force to override the &gt;10% guard)
+tsdb /data/sensors requantize pump1.temp --spec bound:0.05 --dry-run
+tsdb /data/sensors requantize pump1.temp --spec bound:0.05</code></pre>
 
 <h2 id="users">Users</h2>
 <p>tsdbd lets in only clients that log in, and it does not start until the database has a superuser, a user who may

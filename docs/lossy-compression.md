@@ -88,19 +88,101 @@ All four language bindings expose opt-in lossy creation, setting changes, histor
 
 - **C (`include/tsdb.h`, `client/tsdb_client.h`)**: `tsdb_series_create_lossy`, `tsdb_series_create_lossy_history`,
   `tsdb_series_set_lossy`, `tsdb_series_set_lossy_multi`, `tsdb_series_lossy`, `tsdb_series_lossy_history`,
-  `tsdb_series_lossy_bound`, `tsdb_insert_values_ex(..., TSDB_WRITE_EXACT)`, `tsdb_replace_range_ex(..., TSDB_WRITE_EXACT)`
-  (and `tsdbc_*` equivalents over Protocol 17).
-- **Rust (`tsdb_client`, `tsdb-embedded`)**: `LossyMode`, `LossyConfig`, `LossyBound`, `WRITE_EXACT`,
-  `create_lossy_series`, `create_lossy_series_history`, `set_lossy`, `set_lossy_multi`, `series_lossy`,
-  `series_lossy_history`, `series_lossy_bound`, `insert_series_values_ex(..., WRITE_EXACT)`,
-  `insert_values_ex(..., WRITE_EXACT)`, `replace_range_ex(..., WRITE_EXACT)`.
-- **Python (`tsdb_client`, `tsdb_embedded`)**: `LossyMode`, `LossyConfig`, `LossyBound`, `create_lossy_series`,
+  `tsdb_series_lossy_bound`, `tsdb_lossy_rule_add`, `tsdb_lossy_rule_drop`, `tsdb_lossy_rule_list`,
+  `tsdb_requantize` (offline embedded library), `tsdb_insert_values_ex(..., TSDB_WRITE_EXACT)`,
+  `tsdb_replace_range_ex(..., TSDB_WRITE_EXACT)` (and `tsdbc_*` equivalents over Protocol 17, except `tsdb_requantize`).
+- **Rust (`tsdb_client`, `tsdb-embedded`)**: `LossyMode`, `LossyConfig`, `LossyBound`, `LossySelector`, `LossyRule`,
+  `LOSSY_RULE_EXISTING`, `LOSSY_RULE_ALL_VOLUMES`, `WRITE_EXACT`, `create_lossy_series`,
   `create_lossy_series_history`, `set_lossy`, `set_lossy_multi`, `series_lossy`, `series_lossy_history`,
-  `series_lossy_bound`, `insert_series_exact`, `replace_range_exact`.
-- **Java (`ai.intellistream.tsdb`)**: `LossyMode`, `LossyConfig`, `LossyBound`, `LossyConfig.WRITE_EXACT`,
+  `series_lossy_bound`, `lossy_rule_add`, `lossy_rule_drop`, `lossy_rule_list`,
+  `insert_series_values_ex(..., WRITE_EXACT)`, `insert_values_ex(..., WRITE_EXACT)`,
+  `replace_range_ex(..., WRITE_EXACT)`.
+- **Python (`tsdb_client`, `tsdb_embedded`)**: `LossyMode`, `LossyConfig`, `LossyBound`, `LossyRule`,
+  `LOSSY_RULE_EXISTING`, `LOSSY_RULE_ALL_VOLUMES`, `create_lossy_series`, `create_lossy_series_history`, `set_lossy`,
+  `set_lossy_multi`, `series_lossy`, `series_lossy_history`, `series_lossy_bound`, `lossy_rule_add`,
+  `lossy_rule_drop`, `lossy_rule_list`, `insert_series_exact`, `replace_range_exact`.
+- **Java (`ai.intellistream.tsdb`)**: `LossyMode`, `LossyConfig`, `LossyBound`, `LossyRule`
+  (`SEL_ALL`, `SEL_PREFIX`, `SEL_NAME`, `SEL_GLOB`, `FLAG_EXISTING`, `ALL_VOLUMES`), `LossyConfig.WRITE_EXACT`,
   `createLossySeries`, `createLossySeriesHistory`, `setLossy`, `setLossyMulti`, `seriesLossy`,
-  `seriesLossyHistory`, `seriesLossyBound`, `insertSeriesValuesExact` / `insertSeriesValuesEx(..., LossyConfig.WRITE_EXACT)`,
+  `seriesLossyHistory`, `seriesLossyBound`, `lossyRuleAdd`, `lossyRuleDrop`, `lossyRuleList`,
+  `insertSeriesValuesExact` / `insertSeriesValuesEx(..., LossyConfig.WRITE_EXACT)`,
   `replaceRangeExact` / `replaceRangeEx(..., LossyConfig.WRITE_EXACT)`.
+
+## Rule-Based Lossy Defaults
+
+When you have many sensors under a common naming pattern (for example, `sensors/temp/*`), you can add a durable
+**lossy rule** instead of passing `--lossy` on every create call. **When no rule matches, plain series creation
+remains 100% lossless (`TSDB_LOSSY_NONE`).**
+
+- **Selectors** reuse tsdb's standard matching syntax: `all`, `prefix:sensors/temp/`, `name:exact.series`, and
+  `glob:sensors/*/temp`. The **newest matching active rule** wins.
+- **Explicit settings always win**: calling `create_lossy` or `create_lossy_history` (including explicitly passing
+  `none` / `TSDB_LOSSY_NONE`) overrides any matching rule.
+- **Future-only vs existing + future**: by default, a rule applies only to series created after it. Pass
+  `--existing` (or `TSDB_LOSSY_RULE_EXISTING` / `existing=True` / `LossyRule.FLAG_EXISTING`) to also append a new
+  lossy entry to existing matching float series (incompatible series types are skipped, and the finer-change guard
+  still applies so past rounded data is never under-reported).
+- **Volumes**: `rule add` and `rule list` default to `--volume all` (`TSDB_LOSSY_RULE_ALL_VOLUMES`); `rule drop`
+  targets a single volume (`--volume 0` by default) using the rule id assigned on that volume.
+- **Reserved word**: `rule` is a reserved subcommand under `tsdb lossy` (`tsdb lossy rule add|list|drop`).
+- **Permissions and durability**: adding, dropping, or listing rules over Protocol 17 (ops 61–63:
+  `LOSSY_RULE_ADD`, `LOSSY_RULE_DROP`, `LOSSY_RULE_LIST`) requires `TSDB_RIGHT_RETENTION` on the matching selector
+  (`all` for `all` rules). Local `tsdb DIR lossy rule list` opens read-only. Rules are stored durably in `LOSSY`
+  (`LOSSY_REC_RULE` / `LOSSY_REC_RULE_DROP`, guarded by `requires=lossy`) and replicated via `MK_LOSSY`
+  (`MK_LOSSY_RULE` / `MK_LOSSY_RULE_DROP`). Dropping a rule stops it from matching future series while preserving the
+  documented history of series that already received it.
+
+```sh
+# Apply ±0.05 to all future sensors/temp/* series (other series stay 100% lossless)
+tsdb /var/lib/tsdb lossy rule add prefix:sensors/temp/ bound:0.05
+
+# Apply to existing and future matching series on volume 0 (default --from is "now" with --existing)
+tsdb /var/lib/tsdb lossy rule add 'glob:sensors/*/raw_temp' bound:0.05 --volume 0 --existing
+
+# List active rules (read-only locally) and drop rule 1 on volume 0
+tsdb /var/lib/tsdb lossy rule list
+tsdb /var/lib/tsdb lossy rule drop 1 --volume 0
+
+# Against a running server (Protocol 17)
+tsdb lossy rule add prefix:sensors/temp/ bound:0.05 --server 127.0.0.1:7070 --login admin
+tsdb lossy rule list --server 127.0.0.1:7070 --login admin
+```
+
+## Offline Historical Requantization
+
+Existing on-disk data written losslessly can be shrunk later with the offline, crash-safe `tsdb requantize` tool
+(embedded C API: `tsdb_requantize` in `include/tsdb.h`).
+
+```sh
+# Stop tsdbd first — requantize acquires the exclusive writer lock.
+# 1. Preview savings and check the D19 >10% safety guard first
+tsdb /var/lib/tsdb requantize --all --dry-run
+
+# 2. Requantize all float series that already have an active lossy setting
+tsdb /var/lib/tsdb requantize --all
+
+# Or target a single series with an explicit setting (use --force to override the >10% guard)
+tsdb /var/lib/tsdb requantize sensor.temp --spec bound:0.05 --dry-run
+tsdb /var/lib/tsdb requantize sensor.temp --spec bound:0.05
+```
+
+Important safety guarantees:
+
+- **Offline only**: refuses to run while a live writer holds `LOCK` (`TSDB_ERR_LOCKED`), checks that `META` exists,
+  replays any pending WAL segments into parts first, and quiesces tier settle workers.
+- **Lossless series untouched by default**: series with `TSDB_LOSSY_NONE` (or switched back to `none`) are skipped
+  unless you explicitly pass `--spec SPEC`.
+- **Never double-rounds**: already-lossy rows are never re-quantized. Passing a `--spec` that conflicts with a
+  series' existing lossy history is refused even with `--force`.
+- **D19 >10% range guard**: if the requested step or bound exceeds 10% of a series' observed value range (including
+  constant series whose value would change), `--dry-run` reports it and real runs refuse across all volumes before
+  modifying anything unless `--force` is passed.
+- **Crash-safe atomic swap**: writes replacement parts using the standard part writer, publishes atomically through
+  `manifest_publish` + `fsync`, and updates `LOSSY` via atomic `LOSSY.tmp` rename (preserving lossy rules in causal
+  order). A power cut at any point leaves either the old exact part or the new requantized part whole.
+- **EC and followers**: settled `.ec`, settling, and damaged partitions are skipped cleanly with a reported count.
+  Reopen any live read-only followers after an offline `requantize` (atomic `LOSSY` replacement may keep the same
+  file size).
 
 ## Changing Settings and Repairing Past Ranges
 

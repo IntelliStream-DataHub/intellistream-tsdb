@@ -1441,6 +1441,82 @@ long effectiveFrom = client.setLossy(temp, LossyConfig.lossless());</code></pre>
 </div>
 </div>
 
+<h3 id="lossy-rules">Rule-based lossy defaults</h3>
+<p>To apply a lossy setting automatically to groups of future float series (for example, <code>prefix:sensors/temp/</code>)
+while keeping all other series 100% lossless, add a durable lossy rule. Passing the existing-series flag
+(<code>TSDB_LOSSY_RULE_EXISTING</code> / <code>LOSSY_RULE_EXISTING</code> / <code>existing=True</code> /
+<code>LossyRule.FLAG_EXISTING</code>) updates already-existing matching float series too. Pass volume
+<code>0</code> to capture a single-volume rule id you can later drop, or <code>ALL_VOLUMES</code> to target every
+volume. See <a href="compression.html#lossy-rules">Compression &rarr; Automatic rules</a> for details.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="docs/site-examples.md#Rule-based lossy defaults">/* C (libtsdbclient): automatically apply ±0.05 to future sensors/temp/ series on volume 0
+ * (use TSDB_LOSSY_RULE_ALL_VOLUMES to apply to every volume; add TSDB_LOSSY_RULE_EXISTING
+ * to update already-existing matching float series too). Unmatched series stay 100% lossless. */
+tsdb_lossy cfg = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+uint64_t rule_id = 0;
+tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "sensors/temp/", &amp;cfg, 0, &amp;rule_id);
+
+/* List active rules on volume 0 (or TSDB_LOSSY_RULE_ALL_VOLUMES for all volumes) */
+size_t count = 0;
+tsdbc_lossy_rule_list(c, 0, NULL, 0, &amp;count);
+tsdb_lossy_rule *rules = count ? malloc(count * sizeof *rules) : NULL;
+if (rules) {
+    size_t got = count;
+    tsdbc_lossy_rule_list(c, 0, rules, count, &amp;got);
+    free(rules);
+}
+
+/* Drop the rule so future series no longer match it */
+tsdbc_lossy_rule_drop(c, 0, rule_id);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="docs/site-examples.md#Rule-based lossy defaults">// Rust (intellistream-tsdb-client): automatically apply ±0.05 to future sensors/temp/* series
+// (pass LOSSY_RULE_ALL_VOLUMES for every volume; pass LOSSY_RULE_EXISTING to include existing series)
+let sel = LossySelector::Prefix("sensors/temp/".into());
+let cfg = LossyConfig::bound(0.05);
+let rule_id = client.lossy_rule_add(0, &amp;sel, &amp;cfg, 0)?;
+
+// List active rules (or LOSSY_RULE_ALL_VOLUMES for all volumes) and drop by id
+let rules = client.lossy_rule_list(0)?;
+for r in &amp;rules {
+    println!("rule {} vol={} {:?} {:?}", r.id, r.volume, r.selector, r.config);
+}
+client.lossy_rule_drop(0, rule_id)?;</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="docs/site-examples.md#Rule-based lossy defaults"># Python (intellistream-tsdb-client): automatically apply ±0.05 to future sensors/temp/* series
+# (omit volume= to target all volumes; pass existing=True to update existing matching series too)
+from tsdb_client import LossyConfig
+
+rule_id = client.lossy_rule_add("prefix:sensors/temp/", LossyConfig.bound(0.05), volume=0)
+
+# List active rules and drop a rule by id
+for rule in client.lossy_rule_list(volume=0):
+    print(rule.id, rule.volume, rule.selector, rule.config.mode, rule.existing)
+client.lossy_rule_drop(rule_id, volume=0)</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="docs/site-examples.md#Rule-based lossy defaults">// Java (tsdb-client): automatically apply ±0.05 to future sensors/temp/* series on volume 0
+// (pass LossyRule.ALL_VOLUMES for every volume; pass LossyRule.FLAG_EXISTING to include existing series)
+long ruleId = client.lossyRuleAdd(
+        0, LossyRule.SEL_PREFIX, "sensors/temp/", LossyConfig.bound(0.05), 0);
+
+// List active rules and drop a rule by id
+for (LossyRule r : client.lossyRuleList(0)) {
+    System.out.printf("rule %d vol=%d %s existing=%s%n",
+            r.id(), r.volume(), r.selector(), r.existing());
+}
+client.lossyRuleDrop(0, ruleId);</code></pre>
+</div>
+</div>
+
 <h2 id="more">More</h2>
 <ul>
 <li>Each client's README has the whole API: <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/rust/README.md">Rust</a>,

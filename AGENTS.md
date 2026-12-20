@@ -1366,12 +1366,21 @@ cgroup, so `nice` does not keep your work out of its way.
   entries installed after a view). Lock hierarchy (never inverted):
   `create_lock` > `VOLUMES` OFD WRLCK > `flush_lock` > `cls_rw` > `series.append_lock` > `lossy_lock` > `meta_lock` >
   `lossy_rw` (`lossy_rw` is a pure leaf lock). `TSDB_ABI_VERSION` 9 adds `max_abs_error`, `max_rel_error`, and
-  `lossy_flags` to `tsdb_query_stats` (folded via atomic max/OR, A1); Protocol 17 adds ops 55–60, `TSDB_WRITE_EXACT`
-  (requiring write + `TSDB_RIGHT_RETENTION`), and 112-byte `LAST_STATS`; `PL_CL_VERSION` 14 widens `FWDR_TAIL` to 120
-  bytes; export/import emits optional `REC_LOSSY` (kind 6, X2–X6) while keeping stream version 1.
+  `lossy_flags` to `tsdb_query_stats` (folded via atomic max/OR, A1); Protocol 17 adds ops 55–63 (series lossy ops
+  55–60 plus rule-based lossy defaults `LOSSY_RULE_ADD|DROP|LIST` ops 61–63, stored in `LOSSY` as
+  `LOSSY_REC_RULE`/`LOSSY_REC_RULE_DROP`, replicated via `MK_LOSSY_RULE`/`MK_LOSSY_RULE_DROP`, exposed via
+  `tsdb_lossy_rule_*`, `tsdbc_lossy_rule_*`, CLI `lossy rule add|drop|list`, and Rust/Python/Java bindings),
+  `TSDB_WRITE_EXACT` (requiring write + `TSDB_RIGHT_RETENTION`), and 112-byte `LAST_STATS`; `PL_CL_VERSION` 14 widens
+  `FWDR_TAIL` to 120 bytes; export/import emits optional `REC_LOSSY` (kind 6, X2–X6) while keeping stream version 1.
+  Offline crash-safe historical requantization is provided by `tsdb_requantize()` and `tsdb DIR requantize
+  [SERIES | --all] [--spec SPEC] [--dry-run] [--force]` (exclusive writer lock, D19 >10% guard unless `--force`,
+  never double-rounds, preserves rules in causal order, skips settled `.ec` parts).
   Tests: `tests/test_quant.c` (`make quant-mutants`), `tests/test_lossy.c` (incl. `crashfs` `META -> LOSSY -> SERIES`
-  sweep), `make lossy-mutants`, `tests/test_export.c`, `tests/test_bkexport.c`, `tests/test_replica.c`,
-  `tests/test_server.c`, and C/Rust/Python/Java client suites.
+  sweep and rule persistence/requantize interaction), `tests/test_requantize.c` (incl. `crashfs` sweeps and CLI e2e),
+  `make lossy-mutants`, `tests/jepsen/lossy_workload.h` (`jepsen --workload lossy`), `tests/jepsen/cluster_lossy.h`
+  (`jepsen_cluster --workload meta,lossy`), `tests/jepsen/mutant-lossy.sh` (`quantafterwal`, `gennocheck`,
+  `replicaquant`), `tests/test_export.c`, `tests/test_bkexport.c`, `tests/test_replica.c`, `tests/test_server.c`,
+  `tests/test_auth_ops.c`, and C/Rust/Python/Java client suites.
 - **Snapshots** (R4; `src/snapshot.c`, `server/rsnap.c`, `server/snapinst_run.c`; design-cluster.md 8.1). A leader's
   snapshot is its **crash image at the cut P** (its commit point): what a restart of the leader at P would find, taken
   without stopping writes. The cut reads memory only, under `flush_lock` then `publish_lock`, and lets go of both before it

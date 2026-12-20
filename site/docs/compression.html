@@ -514,6 +514,130 @@ time range, and <code>tsdb export</code> / <code>tsdb import</code> carry that h
 <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/lossy-compression.md">docs/lossy-compression.md</a>
 for the complete reference.</p>
 
+<h3 id="lossy-rules">Automatic rules for groups of series</h3>
+<p>If you have hundreds of sensors under the same name pattern (for example, <code>sensors/temp/*</code>), you do not
+need to pass <code>--lossy</code> every time you create a series. Add a <strong>lossy rule</strong> once and tsdb applies
+it automatically to matching new float series — while every series that does <strong>not</strong> match a rule stays
+<strong>100% lossless</strong>.</p>
+<ul>
+<li><strong>Selectors:</strong> <code>all</code>, <code>prefix:sensors/temp/</code>, <code>name:exact.series</code>, or
+<code>glob:sensors/*/raw_temp</code>. When several rules match, the newest active rule wins. Explicit lossy settings
+passed when creating a series (including explicit <code>none</code>) always override rules.</li>
+<li><strong>Future-only by default:</strong> add <code>--existing</code> (or <code>TSDB_LOSSY_RULE_EXISTING</code> /
+<code>existing=True</code> / <code>LossyRule.FLAG_EXISTING</code>) to also apply the rule to existing matching float
+series. Dropping a rule stops it from matching future series without rewriting history that is already recorded.</li>
+<li><strong>Volumes and permissions:</strong> <code>add</code> and <code>list</code> default to all volumes
+(<code>--volume all</code> / <code>LOSSY_RULE_ALL_VOLUMES</code>); <code>drop</code> targets one volume
+(<code>--volume 0</code> by default) using the rule id from that volume. Over the network (Protocol 17), rules require
+the <code>retention</code> right on the matching selector (<code>all</code> for <code>all</code> rules).</li>
+</ul>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/site-examples.md#Rule-based lossy defaults"># Apply a ±0.05 bound to all future series under sensors/temp/ automatically
+# (every other series stays 100% lossless; default --volume all)
+tsdb /data/sensors lossy rule add prefix:sensors/temp/ bound:0.05
+
+# Use glob: for wildcards, name: for one series, or all; add --existing to update existing series too
+# (runs against a running server with --server HOST:PORT --login USER)
+tsdb /data/sensors lossy rule add 'glob:sensors/*/raw_temp' bound:0.05 --volume 0 --existing
+
+# List active rules (opens read-only locally) and drop a rule by id on volume 0
+tsdb /data/sensors lossy rule list
+tsdb /data/sensors lossy rule drop 1 --volume 0</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/site-examples.md#Rule-based lossy defaults">/* C (libtsdbclient): automatically apply ±0.05 to future sensors/temp/ series on volume 0
+ * (use TSDB_LOSSY_RULE_ALL_VOLUMES to apply to every volume; add TSDB_LOSSY_RULE_EXISTING
+ * to update already-existing matching float series too). Unmatched series stay 100% lossless. */
+tsdb_lossy cfg = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+uint64_t rule_id = 0;
+tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "sensors/temp/", &amp;cfg, 0, &amp;rule_id);
+
+/* List active rules on volume 0 (or TSDB_LOSSY_RULE_ALL_VOLUMES for all volumes) */
+size_t count = 0;
+tsdbc_lossy_rule_list(c, 0, NULL, 0, &amp;count);
+tsdb_lossy_rule *rules = count ? malloc(count * sizeof *rules) : NULL;
+if (rules) {
+    size_t got = count;
+    tsdbc_lossy_rule_list(c, 0, rules, count, &amp;got);
+    free(rules);
+}
+
+/* Drop the rule so future series no longer match it */
+tsdbc_lossy_rule_drop(c, 0, rule_id);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/site-examples.md#Rule-based lossy defaults">// Rust (intellistream-tsdb-client): automatically apply ±0.05 to future sensors/temp/* series
+// (pass LOSSY_RULE_ALL_VOLUMES for every volume; pass LOSSY_RULE_EXISTING to include existing series)
+let sel = LossySelector::Prefix("sensors/temp/".into());
+let cfg = LossyConfig::bound(0.05);
+let rule_id = client.lossy_rule_add(0, &amp;sel, &amp;cfg, 0)?;
+
+// List active rules (or LOSSY_RULE_ALL_VOLUMES for all volumes) and drop by id
+let rules = client.lossy_rule_list(0)?;
+for r in &amp;rules {
+    println!("rule {} vol={} {:?} {:?}", r.id, r.volume, r.selector, r.config);
+}
+client.lossy_rule_drop(0, rule_id)?;</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/site-examples.md#Rule-based lossy defaults"># Python (intellistream-tsdb-client): automatically apply ±0.05 to future sensors/temp/* series
+# (omit volume= to target all volumes; pass existing=True to update existing matching series too)
+from tsdb_client import LossyConfig
+
+rule_id = client.lossy_rule_add("prefix:sensors/temp/", LossyConfig.bound(0.05), volume=0)
+
+# List active rules and drop a rule by id
+for rule in client.lossy_rule_list(volume=0):
+    print(rule.id, rule.volume, rule.selector, rule.config.mode, rule.existing)
+client.lossy_rule_drop(rule_id, volume=0)</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/site-examples.md#Rule-based lossy defaults">// Java (tsdb-client): automatically apply ±0.05 to future sensors/temp/* series on volume 0
+// (pass LossyRule.ALL_VOLUMES for every volume; pass LossyRule.FLAG_EXISTING to include existing series)
+long ruleId = client.lossyRuleAdd(
+        0, LossyRule.SEL_PREFIX, "sensors/temp/", LossyConfig.bound(0.05), 0);
+
+// List active rules and drop a rule by id
+for (LossyRule r : client.lossyRuleList(0)) {
+    System.out.printf("rule %d vol=%d %s existing=%s%n",
+            r.id(), r.volume(), r.selector(), r.existing());
+}
+client.lossyRuleDrop(0, ruleId);</code></pre></div>
+</div>
+
+<h3 id="requantize">Shrinking old data offline (<code>requantize</code>)</h3>
+<p>Already have months of lossless data on disk that you want to shrink? Stop <code>tsdbd</code> and run
+<code>tsdb DIR requantize</code> (or call <code>tsdb_requantize()</code> from C). It works strictly offline under an
+exclusive writer lock and leaves lossless series (<code>none</code>) completely untouched unless you explicitly pass
+<code>--spec</code>.</p>
+<ul>
+<li><strong>Always run <code>--dry-run</code> first:</strong> it previews how many bytes you will save per series and
+checks the safety guard — if a step or bound is larger than <strong>10% of the series' observed value range</strong>,
+<code>requantize</code> refuses to run across all volumes before changing anything unless you add
+<code>--force</code>.</li>
+<li><strong>Crash-safe and never double-rounds:</strong> each part is rewritten through atomic manifest publish and
+<code>fsync</code>, so a power cut leaves either the old exact part or the new requantized part whole. Already-lossy
+rows are never rounded a second time (a conflicting <code>--spec</code> is refused even with <code>--force</code>).
+Settled <code>.ec</code> parts are skipped cleanly. Reopen live read-only followers after an offline run.</li>
+</ul>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/site-examples.md#Offline requantization"># Stop tsdbd first — requantize runs offline with an exclusive writer lock.
+# 1. Always preview first with --dry-run (checks bytes saved and the &gt;10% range safety guard)
+tsdb /data/sensors requantize --all --dry-run
+
+# 2. Shrink all float series that already have an active lossy setting (lossless series are untouched)
+tsdb /data/sensors requantize --all
+
+# Or shrink one specific series using an explicit setting (add --force to override the &gt;10% guard)
+tsdb /data/sensors requantize pump1.temp --spec bound:0.05 --dry-run
+tsdb /data/sensors requantize pump1.temp --spec bound:0.05</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/site-examples.md#Offline requantization">/* C (embedded libtsdb): stop tsdbd first, then preview with TSDB_REQUANT_DRY_RUN */
+tsdb_requant_stats st = {0};
+int rc = tsdb_requantize("/data/sensors", NULL, NULL,
+                         TSDB_REQUANT_ALL | TSDB_REQUANT_DRY_RUN, NULL, NULL, &amp;st);
+if (rc == 0) {
+    printf("would rewrite %" PRIu64 " series (%" PRIu64 " -&gt; %" PRIu64 " bytes)\n",
+           st.series_rewritten, st.bytes_before, st.bytes_after);
+}
+
+/* Apply offline using each series' active lossy setting (lossless series stay untouched) */
+rc = tsdb_requantize("/data/sensors", NULL, NULL, TSDB_REQUANT_ALL, NULL, NULL, &amp;st);</code></pre></div>
+</div>
+
 <h2 id="papers">The papers</h2>
 <ul>
 <li><strong>ALP.</strong> Azim Afroozeh, Leonardo X. Kuffó and Peter Boncz,
