@@ -41,6 +41,16 @@ LOSSY_F_DEADBAND: int
 """Lossy error-bound flag: answer span includes a declared deadband filter."""
 LOSSY_F_SWINGDOOR: int
 """Lossy error-bound flag: answer span includes a declared swinging door filter."""
+LOSSY_F_SUMMARY: int
+"""Lossy error-bound flag: answer read canonical or physical GT_SUMMARY data."""
+LOSSY_F_SUMMARY_APPROX: int
+"""Lossy error-bound flag: approximate counted a summary interval whole."""
+SUMMARY_MIN_HORIZON_MS: int
+"""Minimum age-based summary horizon in ms (3 days)."""
+SUMMARY_MIN_INTERVAL_MS: int
+"""Minimum summary bucket interval in ms (1 minute)."""
+SUMMARY_MAX_INTERVAL_MS: int
+"""Maximum summary bucket interval in ms (1 day UTC)."""
 LOSSY_TS_NOW: int
 """Sentinel timestamp for set_lossy meaning effective from now (or past newest row if finer)."""
 LOSSY_TS_ALL: int
@@ -520,7 +530,14 @@ class QueryStats:
         """Upper bound on relative error across any relative-error (mantissa) lossy rows in the answer (0.0 if none)."""
     @property
     def lossy_flags(self) -> int:
-        """Bitmask of LOSSY_F_ABS, LOSSY_F_REL, LOSSY_F_DEADBAND and LOSSY_F_SWINGDOOR (0 when every row in the answer is exact)."""
+        """Bitmask of LOSSY_F_ABS, LOSSY_F_REL, LOSSY_F_DEADBAND, LOSSY_F_SWINGDOOR,
+        LOSSY_F_SUMMARY and LOSSY_F_SUMMARY_APPROX (0 when every row in the answer is exact)."""
+    @property
+    def rows_from_summary(self) -> int:
+        """Rows represented by summary granules (canonical or physical GT_SUMMARY)."""
+    @property
+    def granules_from_summary(self) -> int:
+        """Summary granules read (canonical or physical GT_SUMMARY)."""
     @property
     def is_lossy(self) -> bool:
         """True if any lossy series contributed approximate values to the query answer."""
@@ -624,6 +641,48 @@ class LossyRule:
     @property
     def config(self) -> LossyConfig:
         """Lossy configuration applied by the rule."""
+
+@final
+class SummaryPolicy:
+    """Per-series age-based summary policy (`tsdb_summary_policy`)."""
+    def __new__(cls, summarize_after_ms: int = 0, interval_ms: int = 0) -> SummaryPolicy: ...
+    @staticmethod
+    def disabled() -> SummaryPolicy:
+        """Returns a disabled (lossless) summary policy."""
+    @property
+    def summarize_after_ms(self) -> int:
+        """Age threshold in ms (`0` = disabled)."""
+    @property
+    def interval_ms(self) -> int:
+        """Summary bucket interval in ms (`0` when disabled)."""
+    @property
+    def is_enabled(self) -> bool:
+        """True if summarization is enabled."""
+
+@final
+class SummaryRule:
+    """Active rule-based age summary policy (`tsdb_summary_rule`)."""
+    @property
+    def id(self) -> int:
+        """Monotonic per-volume summary rule id (`>= 1`)."""
+    @property
+    def volume(self) -> int:
+        """Volume index (`0` = root)."""
+    @property
+    def flags(self) -> int:
+        """Rule flags (`0` = future-only, `LOSSY_RULE_EXISTING` = existing + future)."""
+    @property
+    def existing(self) -> bool:
+        """True if the rule also applies to existing matching series."""
+    @property
+    def selector(self) -> str:
+        """Selector string (`all`, `prefix:...`, `name:...`, or `glob:...`)."""
+    @property
+    def first_id(self) -> int:
+        """First local series id created after the rule was recorded (`0` over the network)."""
+    @property
+    def policy(self) -> SummaryPolicy:
+        """Summary policy applied by the rule."""
 
 @final
 class LossyBound:
@@ -887,6 +946,7 @@ class Db:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> Buckets:
         """Aggregates a series: one bucket per interval_ms, or one for the whole
         range when interval_ms is 0, as Buckets (a sequence of Bucket with
@@ -904,6 +964,7 @@ class Db:
         timezone: _TimeZone | None = None,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> Buckets:
         """Aggregates a series by calendar units, as Client.query_group() does.
 
@@ -922,6 +983,7 @@ class Db:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> Buckets:
         """Aggregates a series into buckets between ascending bounds (ms)."""
     def query_spread(
@@ -933,6 +995,7 @@ class Db:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> Buckets:
         """Count, sum, min and max like query_agg(), and the spread of the values
         in each bucket: range (max - min), population and sample variance and
@@ -962,6 +1025,7 @@ class Db:
         timezone: _TimeZone | None = None,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> Buckets:
         """The spread by calendar periods: query_group() with the columns of
         query_spread(). Takes the arguments of query_group().
@@ -975,6 +1039,7 @@ class Db:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> Buckets:
         """The spread in buckets that start at the given times: query_bounds()
         with the columns of query_spread(). Takes the arguments of query_bounds().
@@ -990,6 +1055,7 @@ class Db:
         max_gap_ms: int = 0,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> TwaBuckets:
         """Time-weighted averages: each reading weighted by how long it held.
 
@@ -1029,6 +1095,7 @@ class Db:
         max_gap_ms: int = 0,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> TwaBuckets:
         """Time-weighted averages by calendar periods (days in a time zone, ...).
         Takes the arguments of query_group() and method and max_gap_ms of query_twa().
@@ -1044,6 +1111,7 @@ class Db:
         max_gap_ms: int = 0,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> TwaBuckets:
         """Time-weighted averages in buckets that start at the given times.
         Takes the arguments of query_bounds() and method and max_gap_ms of query_twa().
@@ -1153,6 +1221,23 @@ class Db:
         """Drops an active lossy rule by id on `volume`."""
     def lossy_rule_list(self, volume: int = ...) -> list[LossyRule]:
         """Lists active lossy rules on `volume` (default: all volumes)."""
+    def series_set_summary(self, series: int, policy: SummaryPolicy) -> None:
+        """Sets or disables the age-based summary policy of `series`."""
+    def series_summary(self, series: int) -> SummaryPolicy:
+        """Returns the active age-based summary policy of `series`."""
+    def summary_rule_add(
+        self,
+        selector: str,
+        policy: SummaryPolicy,
+        *,
+        volume: int = ...,
+        existing: bool = False,
+    ) -> int:
+        """Adds a rule-based age summary policy (`all`, `prefix:...`, `name:...`, or `glob:...`)."""
+    def summary_rule_drop(self, rule_id: int, *, volume: int = 0) -> None:
+        """Drops an active summary rule by id on `volume`."""
+    def summary_rule_list(self, volume: int = ...) -> list[SummaryRule]:
+        """Lists active summary rules on `volume` (default: all volumes)."""
     def insert_series_exact(
         self,
         series: int,
@@ -1353,6 +1438,7 @@ class Db:
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
+        approximate: bool = False,
     ) -> Many:
         """As Client.query_buckets_multi(), in this process."""
     def query_spread_multi(
@@ -1371,6 +1457,7 @@ class Db:
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
+        approximate: bool = False,
     ) -> Many:
         """As Client.query_spread_multi(), in this process."""
     def query_twa_multi(
@@ -1391,6 +1478,7 @@ class Db:
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
+        approximate: bool = False,
     ) -> Many:
         """As Client.query_twa_multi(), in this process."""
     def query_lttb_multi(

@@ -368,7 +368,7 @@ impl Pool {
 
     /// As Client.query_buckets_multi() (on one of the connections).
     #[pyo3(signature = (series, start = None, end = None, interval_ms = None, *, unit = None, count = 1,
-                        timezone = None, bounds = None, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise"))]
+                        timezone = None, bounds = None, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_buckets_multi(
         &self,
@@ -386,14 +386,16 @@ impl Pool {
         threads: u16,
         max_rows: u64,
         errors: &str,
+        approximate: bool,
     ) -> PyResult<Py<multi::Many>> {
-        let q = multi::Req::new(multi::Kind::Buckets, series, start, end, order, limit, threads, max_rows, errors)?;
+        let q = multi::Req::new(multi::Kind::Buckets, series, start, end, order, limit, threads, max_rows, errors)?
+            .approximate(approximate);
         self.multi(py, q.buckets(interval_ms, unit, count, timezone, bounds)?)
     }
 
     /// As Client.query_spread_multi() (on one of the connections).
     #[pyo3(signature = (series, start = None, end = None, interval_ms = None, *, unit = None, count = 1,
-                        timezone = None, bounds = None, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise"))]
+                        timezone = None, bounds = None, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_spread_multi(
         &self,
@@ -411,14 +413,16 @@ impl Pool {
         threads: u16,
         max_rows: u64,
         errors: &str,
+        approximate: bool,
     ) -> PyResult<Py<multi::Many>> {
-        let q = multi::Req::new(multi::Kind::Spread, series, start, end, order, limit, threads, max_rows, errors)?;
+        let q = multi::Req::new(multi::Kind::Spread, series, start, end, order, limit, threads, max_rows, errors)?
+            .approximate(approximate);
         self.multi(py, q.buckets(interval_ms, unit, count, timezone, bounds)?)
     }
 
     /// As Client.query_twa_multi() (on one of the connections).
     #[pyo3(signature = (series, start = None, end = None, interval_ms = None, *, unit = None, count = 1,
-                        timezone = None, bounds = None, method = "step", max_gap_ms = 0, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise"))]
+                        timezone = None, bounds = None, method = "step", max_gap_ms = 0, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_twa_multi(
         &self,
@@ -438,8 +442,10 @@ impl Pool {
         threads: u16,
         max_rows: u64,
         errors: &str,
+        approximate: bool,
     ) -> PyResult<Py<multi::Many>> {
-        let q = multi::Req::new(multi::Kind::Twa, series, start, end, order, limit, threads, max_rows, errors)?;
+        let q = multi::Req::new(multi::Kind::Twa, series, start, end, order, limit, threads, max_rows, errors)?
+            .approximate(approximate);
         self.multi(py, q.buckets(interval_ms, unit, count, timezone, bounds)?.twa(method, max_gap_ms)?)
     }
 }

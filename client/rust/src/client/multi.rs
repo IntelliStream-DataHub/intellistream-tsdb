@@ -14,8 +14,8 @@
 
 use super::*;
 use crate::protocol::{
-    MULTI_END, MULTI_HEADER, MULTI_MAX_SERIES, MULTI_PER_END, MULTI_PER_INTERVAL, MULTI_PER_START, MULTI_TRIM_HI,
-    MULTI_TRIM_LO,
+    MULTI_APPROX, MULTI_END, MULTI_HEADER, MULTI_MAX_SERIES, MULTI_PER_END, MULTI_PER_INTERVAL, MULTI_PER_START,
+    MULTI_TRIM_HI, MULTI_TRIM_LO,
 };
 use crate::types::{Buckets, MultiOpts};
 
@@ -359,7 +359,7 @@ impl Client {
         let n = series.len();
         let (mut lo, mut hi) = (vec![i64::MAX; n], vec![i64::MIN; n]);
         let probe = |c: &mut Client, order: Order, edge: &mut Vec<i64>| {
-            let vq = MultiQ::new(Kind::Values, &(q.start..q.end), QueryOpts { order, limit: Some(1) });
+            let vq = MultiQ::new(Kind::Values, &(q.start..q.end), QueryOpts { order, limit: Some(1), approximate: false });
             let pm = MultiOpts { max_rows: 0, ..m };
             c.multi_send_all(&vq, series, pm, &[], 0, &mut |ix, it| {
                 if let Item::Chunk(ch) = it
@@ -442,10 +442,24 @@ impl Client {
             Buckets::Intervals(iv) if bounds.is_empty() && q.kind != Kind::Values && q.kind != Kind::Lttb => Some(iv),
             _ => None,
         };
+        let approx = match q.kind {
+            Kind::Twa => q.twa.approximate,
+            Kind::Buckets | Kind::Spread => q.opts.approximate,
+            Kind::Values | Kind::Lttb => {
+                if q.opts.approximate {
+                    return Err(Error::Server(Status::Invalid));
+                }
+                false
+            }
+        };
+        if approx && self.server_version() < 17 {
+            return Err(Error::Server(Status::Invalid));
+        }
         let flags = if m.starts.is_some() { MULTI_PER_START } else { 0 }
             | if m.ends.is_some() { MULTI_PER_END } else { 0 }
             | if per_interval.is_some() { MULTI_PER_INTERVAL } else { 0 }
-            | if bounds.is_empty() { 0 } else { trim & (MULTI_TRIM_LO | MULTI_TRIM_HI) };
+            | if bounds.is_empty() { 0 } else { trim & (MULTI_TRIM_LO | MULTI_TRIM_HI) }
+            | if approx { MULTI_APPROX } else { 0 };
         let values = op == Op::QueryValues || op == Op::QueryLttb;
         let row = if op == Op::QueryTwa {
             TWA_ROW

@@ -81,6 +81,12 @@ int main(void)
     F(tsdb_latest_result, v);
     S(tsdb_latest_opts);
     F(tsdb_latest_opts, end); F(tsdb_latest_opts, ends); F(tsdb_latest_opts, with_nulls); F(tsdb_latest_opts, threads);
+    S(tsdb_summary_policy);
+    F(tsdb_summary_policy, summarize_after_ms); F(tsdb_summary_policy, interval_ms);
+    S(tsdb_summary_rule);
+    F(tsdb_summary_rule, id); F(tsdb_summary_rule, volume); F(tsdb_summary_rule, flags);
+    F(tsdb_summary_rule, sel_kind); F(tsdb_summary_rule, first_id); F(tsdb_summary_rule, policy);
+    F(tsdb_summary_rule, pattern);
     /* enum and value-type widths the binding assumes */
     printf("enum %zu\n", sizeof(tsdb_type));
     /* the codes it passes: "type.FLOAT64 1" is ValueType.FLOAT64.code(), "unit.DAY 4" Unit.DAY.code(), "order.DESC 1",
@@ -106,5 +112,6 @@ int main(void)
     E("multi", TWA, TSDB_MULTI_TWA); E("multi", LTTB, TSDB_MULTI_LTTB);
     E("multi", TRIM_LO, TSDB_MULTI_TRIM_LO); E("multi", TRIM_HI, TSDB_MULTI_TRIM_HI);
     E("abi", VERSION, TSDB_ABI_VERSION);
+    E("qopt", APPROXIMATE, TSDB_QOPT_APPROXIMATE);
     return 0;
 }

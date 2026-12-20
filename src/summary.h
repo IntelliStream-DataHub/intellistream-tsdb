@@ -166,4 +166,24 @@ size_t summary_lttb_points(int type, const granule *g, int64_t q_start, int64_t 
 void summary_expand_bounds(int64_t cutoff, int64_t sum_horizon, int64_t sum_iv, int64_t q_start, int64_t q_end,
                            int64_t *eff_cutoff, int64_t *snap_lo, int64_t *snap_hi);
 
+/* Streams live non-summary rows of `sn` in [raw_lo, raw_hi) in canonical (ts, dup-order) order (src/query.c). */
+int sum_stream_non_summary_raw(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type,
+                               int64_t raw_lo, int64_t raw_hi, slot_fn fn, void *ctx);
+
+/* ---- Export / import helpers (docs/export-format.md REC_SUMMARY, internal to tsdb/dump/fuzz) ---- */
+
+typedef int (*summary_export_cb)(void *ctx, const tsdb_summary_policy *pol, int64_t locked_iv,
+                                 const summary_list *sums);
+
+int eng_summary_export_series(eng *db, uint32_t sid, int64_t from, int64_t to, bool *has_summary_out,
+                              summary_export_cb sums_cb, slot_fn raw_fn, void *raw_ctx);
+
+int eng_summary_import_granules(eng *db, uint32_t sid, int64_t locked_iv, const granule *gs, size_t n);
+
+int summary_db_locked_iv(tsdb *t, tsdb_sid id, int64_t *out);
+int summary_db_validate_policy(tsdb *t, tsdb_sid id, const tsdb_summary_policy *pol, int64_t locked_iv);
+int summary_db_export(tsdb *t, tsdb_sid id, int64_t from, int64_t to, bool *has_summary_out,
+                      summary_export_cb sums_cb, slot_fn raw_fn, void *raw_ctx);
+int summary_db_import(tsdb *t, tsdb_sid id, int64_t locked_iv, const granule *gs, size_t n);
+
 #endif

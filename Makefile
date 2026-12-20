@@ -319,7 +319,7 @@ $(B)/props.o: tools/props.c tools/props.h | $(B)
 $(B)/cfg.o: tools/cfg.c tools/cfg.h tools/props.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(B)/dump.o: tools/dump.c tools/dump.h tools/common.h include/tsdb.h src/compat.h | $(B)
+$(B)/dump.o: tools/dump.c tools/dump.h tools/common.h include/tsdb.h src/compat.h src/summary.h src/lossy.h src/internal.h | $(B)
 	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -c -o $@ $<
 $(B)/bkexport.o: tools/bkexport.c tools/bkexport.h tools/dump.h tools/common.h src/bkstore.h src/bkcut.h src/internal.h server/meta.h include/tsdb.h | $(B)
 	$(CC) $(CFLAGS) -Iinclude -Isrc -Iserver -Itools -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -c -o $@ $<
@@ -601,6 +601,7 @@ endif
 	./$(B)/test_twa $(SCRATCH)
 	./$(B)/test_spread $(SCRATCH)
 	B=$(B) tests/test_cli_spread.sh
+	B=$(B) tests/test_cli_summary.sh
 	B=$(B) tests/test_cli_input.sh
 	B=$(B) tests/test_bench_export.sh
 	B=$(B) tests/test_bench_qps.sh

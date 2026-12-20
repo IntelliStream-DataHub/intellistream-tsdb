@@ -1494,8 +1494,13 @@ static int buckets_req(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, in
 {
     *out = NULL;
     *nout = 0;
-    if (opts && opts->flags != 0)
+    if (opts && (opts->flags & ~TSDB_QOPT_APPROXIMATE) != 0)
         return TSDB_ERR_INVALID;
+    if (opts && (opts->flags & TSDB_QOPT_APPROXIMATE)) {
+        if (server_version(c) < 17)
+            return TSDB_ERR_INVALID;
+        fields |= TSDB_QFIELDS_APPROX;
+    }
     const char *zone = group && group->timezone ? group->timezone : "";
     size_t zl = strlen(zone);
     if (zl > 65535)
@@ -1525,8 +1530,13 @@ static int bounds_req(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, con
 {
     *out = NULL;
     *nout = 0;
-    if ((opts && opts->flags != 0) || !bounds || n == 0 || n > (TSDB_MAX_FRAME - 64) / 8)
+    if ((opts && (opts->flags & ~TSDB_QOPT_APPROXIMATE) != 0) || !bounds || n == 0 || n > (TSDB_MAX_FRAME - 64) / 8)
         return TSDB_ERR_INVALID;
+    if (opts && (opts->flags & TSDB_QOPT_APPROXIMATE)) {
+        if (server_version(c) < 17)
+            return TSDB_ERR_INVALID;
+        fields |= TSDB_QFIELDS_APPROX;
+    }
     uint8_t q[37];
     uint32_t n32 = (uint32_t)n;
     uint64_t lim = opts ? opts->limit : 0;
@@ -1583,7 +1593,7 @@ static int group_req(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, cons
         return buckets_req(c, series, start, end, 0, group, opts, fields, out, nout);
     *out = NULL;
     *nout = 0;
-    if (opts && opts->flags != 0)
+    if (opts && (opts->flags & ~TSDB_QOPT_APPROXIMATE) != 0)
         return TSDB_ERR_INVALID;
     /* local periods become UTC bounds here; an open range is cut to the rows there are */
     int64_t lo = INT64_MAX, hi = INT64_MIN;
@@ -1650,7 +1660,10 @@ static int twa_req(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, int64_
     tsdb_twa_opts def = {0};
     if (!opts)
         opts = &def;
-    if (opts->flags != 0)
+    if ((opts->flags & ~TSDB_QOPT_APPROXIMATE) != 0)
+        return TSDB_ERR_INVALID;
+    bool approx = (opts->flags & TSDB_QOPT_APPROXIMATE) != 0;
+    if (approx && server_version(c) < 17)
         return TSDB_ERR_INVALID;
     uint8_t q[TSDB_TWA_HEADER] = {0};
     uint64_t lim = opts->limit;
@@ -1661,6 +1674,7 @@ static int twa_req(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, int64_
     q[24] = (uint8_t)opts->method;
     q[25] = opts->order == TSDB_DESC;
     q[26] = unit;
+    q[27] = approx ? TSDB_TWA_F_APPROX : 0;
     memcpy(q + 28, &opts->max_gap_ms, 8);
     memcpy(q + 36, &lim, 8);
     memcpy(q + 44, &interval, 8);
@@ -1717,7 +1731,7 @@ int tsdbc_query_twa_group(tsdbc *c, tsdb_sid series, int64_t start, int64_t end,
 {
     *out = NULL;
     *nout = 0;
-    if (opts && opts->flags != 0)
+    if (opts && (opts->flags & ~TSDB_QOPT_APPROXIMATE) != 0)
         return TSDB_ERR_INVALID;
     if (!group || group->unit < TSDB_SECOND || group->unit > TSDB_YEAR)
         return group ? TSDB_ERR_INVALID : twa_req(c, series, start, end, 0, 0, 0, NULL, 0, opts, out, nout);
@@ -3324,6 +3338,153 @@ int tsdbc_lossy_rule_list(tsdbc *c, uint32_t volume, tsdb_lossy_rule *out, size_
     return 0;
 }
 
+int tsdbc_series_set_summary(tsdbc *c, tsdb_sid id, const tsdb_summary_policy *policy)
+{
+    if (!c || !policy)
+        return TSDB_ERR_INVALID;
+    int rc = tsdbc_wait(c);
+    if (rc)
+        return rc;
+    if (server_version(c) < 17)
+        return TSDB_ERR_INVALID;
+    uint8_t req[24];
+    memcpy(req, &id, 8);
+    memcpy(req + 8, &policy->summarize_after_ms, 8);
+    memcpy(req + 16, &policy->interval_ms, 8);
+    const uint8_t *b;
+    size_t n;
+    return call(c, TSDB_OP_SERIES_SUMMARY_SET, req, sizeof req, NULL, 0, &b, &n);
+}
+
+int tsdbc_series_summary(tsdbc *c, tsdb_sid id, tsdb_summary_policy *out)
+{
+    if (!c || !out)
+        return TSDB_ERR_INVALID;
+    out->summarize_after_ms = 0;
+    out->interval_ms = 0;
+    int rc = tsdbc_wait(c);
+    if (rc)
+        return rc;
+    if (server_version(c) < 17)
+        return TSDB_ERR_INVALID;
+    const uint8_t *b;
+    size_t n;
+    rc = call(c, TSDB_OP_SERIES_SUMMARY_GET, &id, 8, NULL, 0, &b, &n);
+    if (rc)
+        return rc;
+    if (n != 16)
+        return TSDB_ERR_CORRUPT;
+    memcpy(&out->summarize_after_ms, b, 8);
+    memcpy(&out->interval_ms, b + 8, 8);
+    return 0;
+}
+
+int tsdbc_summary_rule_add(tsdbc *c, uint32_t volume, uint32_t sel_kind, const char *pattern,
+                           const tsdb_summary_policy *policy, uint32_t flags, uint64_t *rule_id)
+{
+    if (rule_id)
+        *rule_id = 0;
+    if (!c || !policy || sel_kind > TSDB_LOSSY_SEL_GLOB || (flags & ~TSDB_LOSSY_RULE_EXISTING) != 0)
+        return TSDB_ERR_INVALID;
+    size_t pl = pattern ? strlen(pattern) : 0;
+    if (pl >= TSDB_LOSSY_RULE_PAT_MAX)
+        return TSDB_ERR_INVALID;
+    int rc = tsdbc_wait(c);
+    if (rc)
+        return rc;
+    if (server_version(c) < 17)
+        return TSDB_ERR_INVALID;
+    uint8_t req[TSDB_SUMMARY_RULE_ADD_HDR + TSDB_LOSSY_RULE_PAT_MAX];
+    uint32_t pl32 = (uint32_t)pl;
+    memcpy(req, &volume, 4);
+    memcpy(req + 4, &sel_kind, 4);
+    memcpy(req + 8, &flags, 4);
+    memcpy(req + 12, &pl32, 4);
+    memcpy(req + 16, &policy->summarize_after_ms, 8);
+    memcpy(req + 24, &policy->interval_ms, 8);
+    if (pl > 0)
+        memcpy(req + TSDB_SUMMARY_RULE_ADD_HDR, pattern, pl);
+    const uint8_t *b;
+    size_t n;
+    rc = call(c, TSDB_OP_SUMMARY_RULE_ADD, req, TSDB_SUMMARY_RULE_ADD_HDR + pl, NULL, 0, &b, &n);
+    if (rc)
+        return rc;
+    if (n < 4)
+        return TSDB_ERR_CORRUPT;
+    uint32_t cnt = 0;
+    memcpy(&cnt, b, 4);
+    if (n != 4 + (size_t)cnt * TSDB_SUMMARY_RULE_REPLY_ENT)
+        return TSDB_ERR_CORRUPT;
+    if (rule_id && volume != TSDB_LOSSY_RULE_ALL_VOLUMES && cnt == 1)
+        memcpy(rule_id, b + 8, 8);
+    return 0;
+}
+
+int tsdbc_summary_rule_drop(tsdbc *c, uint32_t volume, uint64_t rule_id)
+{
+    if (!c || rule_id == 0 || volume >= TSDB_VOL_ANY)
+        return TSDB_ERR_INVALID;
+    int rc = tsdbc_wait(c);
+    if (rc)
+        return rc;
+    if (server_version(c) < 17)
+        return TSDB_ERR_INVALID;
+    uint8_t req[12];
+    memcpy(req, &volume, 4);
+    memcpy(req + 4, &rule_id, 8);
+    const uint8_t *b;
+    size_t n;
+    return call(c, TSDB_OP_SUMMARY_RULE_DROP, req, sizeof req, NULL, 0, &b, &n);
+}
+
+int tsdbc_summary_rule_list(tsdbc *c, uint32_t volume, tsdb_summary_rule *out, size_t cap, size_t *count)
+{
+    if (!c || !count)
+        return TSDB_ERR_INVALID;
+    *count = 0;
+    int rc = tsdbc_wait(c);
+    if (rc)
+        return rc;
+    if (server_version(c) < 17)
+        return TSDB_ERR_INVALID;
+    const uint8_t *b;
+    size_t n;
+    rc = call(c, TSDB_OP_SUMMARY_RULE_LIST, &volume, 4, NULL, 0, &b, &n);
+    if (rc)
+        return rc;
+    if (n < 4)
+        return TSDB_ERR_CORRUPT;
+    uint32_t cnt = 0;
+    memcpy(&cnt, b, 4);
+    size_t pos = 4;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (pos + TSDB_SUMMARY_RULE_WIRE_HDR > n)
+            return TSDB_ERR_CORRUPT;
+        const uint8_t *r = b + pos;
+        uint32_t pl = 0;
+        memcpy(&pl, r + 20, 4);
+        if (pl >= TSDB_LOSSY_RULE_PAT_MAX || pos + TSDB_SUMMARY_RULE_WIRE_HDR + pl > n)
+            return TSDB_ERR_CORRUPT;
+        if (out && i < cap) {
+            tsdb_summary_rule *d = &out[i];
+            memset(d, 0, sizeof *d);
+            memcpy(&d->id, r, 8);
+            memcpy(&d->volume, r + 8, 4);
+            memcpy(&d->sel_kind, r + 12, 4);
+            memcpy(&d->flags, r + 16, 4);
+            memcpy(&d->policy.summarize_after_ms, r + 24, 8);
+            memcpy(&d->policy.interval_ms, r + 32, 8);
+            if (pl > 0)
+                memcpy(d->pattern, r + TSDB_SUMMARY_RULE_WIRE_HDR, pl);
+        }
+        pos += TSDB_SUMMARY_RULE_WIRE_HDR + pl;
+    }
+    if (pos != n)
+        return TSDB_ERR_CORRUPT;
+    *count = cnt;
+    return 0;
+}
+
 int tsdbc_filter_declare(tsdbc *c, tsdb_sid series, const tsdb_filter_cfg *cfg, int64_t *eff_from_ts)
 {
     if (!c)
@@ -3662,16 +3823,30 @@ static int multi_template(const tsdb_multi_query *q, const int64_t *bounds, size
     size_t len;
     *fields = spread ? TSDB_SPREAD : 0;
     switch (q->kind) {
-    case TSDB_MULTI_VALUES: *op = TSDB_OP_QUERY_VALUES, len = 33; break;
-    case TSDB_MULTI_LTTB: *op = TSDB_OP_QUERY_LTTB, len = 41; break;
+    case TSDB_MULTI_VALUES:
+        if (q->opts.flags != 0)
+            return TSDB_ERR_INVALID;
+        *op = TSDB_OP_QUERY_VALUES, len = 33;
+        break;
+    case TSDB_MULTI_LTTB:
+        if (q->opts.flags != 0)
+            return TSDB_ERR_INVALID;
+        *op = TSDB_OP_QUERY_LTTB, len = 41;
+        break;
     case TSDB_MULTI_BUCKETS:
     case TSDB_MULTI_SPREAD:
+        if ((q->opts.flags & ~TSDB_QOPT_APPROXIMATE) != 0)
+            return TSDB_ERR_INVALID;
         if (nb)
             *op = TSDB_OP_QUERY_BOUNDS, len = 37 + nb * 8 + spread;
         else
             *op = TSDB_OP_QUERY_BUCKETS, len = 48 + spread;
         break;
-    case TSDB_MULTI_TWA: *op = TSDB_OP_QUERY_TWA, len = TSDB_TWA_HEADER + nb * 8; break;
+    case TSDB_MULTI_TWA:
+        if ((q->twa.flags & ~TSDB_QOPT_APPROXIMATE) != 0)
+            return TSDB_ERR_INVALID;
+        *op = TSDB_OP_QUERY_TWA, len = TSDB_TWA_HEADER + nb * 8;
+        break;
     default: return TSDB_ERR_INVALID;
     }
     uint8_t *t = calloc(len, 1);
@@ -3746,10 +3921,17 @@ static int multi_send_all(mrun *m, const tsdb_multi_query *q, const tsdb_sid *se
         return rc;
     bool interval_mode = !nb && !(q->group && q->group->unit) &&
                          (q->kind == TSDB_MULTI_BUCKETS || q->kind == TSDB_MULTI_SPREAD || q->kind == TSDB_MULTI_TWA);
+    bool approx = q->kind == TSDB_MULTI_TWA ? (q->twa.flags & TSDB_QOPT_APPROXIMATE) != 0
+                                            : (q->opts.flags & TSDB_QOPT_APPROXIMATE) != 0;
+    if (approx && server_version(m->c) < 17) {
+        free(t);
+        return TSDB_ERR_INVALID;
+    }
     uint8_t flags = (q->starts ? TSDB_MULTI_PER_START : 0) | (q->ends ? TSDB_MULTI_PER_END : 0) |
                     (q->intervals && interval_mode ? TSDB_MULTI_PER_INTERVAL : 0) |
                     (nb && (trim & TSDB_MULTI_TRIM_LO) ? TSDB_MULTI_WIRE_TRIM_LO : 0) |
-                    (nb && (trim & TSDB_MULTI_TRIM_HI) ? TSDB_MULTI_WIRE_TRIM_HI : 0);
+                    (nb && (trim & TSDB_MULTI_TRIM_HI) ? TSDB_MULTI_WIRE_TRIM_HI : 0) |
+                    (approx ? TSDB_MULTI_WIRE_APPROX : 0);
     int threads = m->mo ? m->mo->threads : 0;
     uint16_t th = threads <= 0 ? 0 : threads > 65535 ? 65535 : (uint16_t)threads;
     for (size_t at = 0; at < n && rc == 0; at += TSDB_MULTI_MAX_SERIES) {
@@ -3927,7 +4109,8 @@ int tsdbc_query_multi(tsdbc *c, const tsdb_multi_query *q, const tsdb_sid *serie
     if (rc)
         return rc;
     if (!q || !fn || (n && !series) || (q->nbounds && !q->bounds) ||
-        (q->trim & ~(TSDB_MULTI_TRIM_LO | TSDB_MULTI_TRIM_HI)) || q->opts.flags != 0 || q->twa.flags != 0)
+        (q->trim & ~(TSDB_MULTI_TRIM_LO | TSDB_MULTI_TRIM_HI)) ||
+        (q->opts.flags & ~TSDB_QOPT_APPROXIMATE) != 0 || (q->twa.flags & ~TSDB_QOPT_APPROXIMATE) != 0)
         return TSDB_ERR_INVALID;
     if (n == 0)
         return 0;

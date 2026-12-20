@@ -34,14 +34,17 @@ use tsdb_client::__private::{
 };
 use tsdb_client::{
     LOSSY_HISTORY_MAX, LOSSY_MULTI_MAX, LOSSY_RULE_PAT_MAX, LossyBound, LossyConfig, LossyMode, LossyRule,
-    LossySelector, SeriesId,
+    LossySelector, SeriesId, SummaryPolicy, SummaryRule,
 };
 
 pub use tsdb_client::{
     LOSSY_F_ABS as TSDB_LOSSY_F_ABS, LOSSY_F_DEADBAND as TSDB_LOSSY_F_DEADBAND, LOSSY_F_REL as TSDB_LOSSY_F_REL,
+    LOSSY_F_SUMMARY as TSDB_LOSSY_F_SUMMARY, LOSSY_F_SUMMARY_APPROX as TSDB_LOSSY_F_SUMMARY_APPROX,
     LOSSY_F_SWINGDOOR as TSDB_LOSSY_F_SWINGDOOR, LOSSY_TS_ALL as TSDB_LOSSY_TS_ALL,
     LOSSY_TS_NOW as TSDB_LOSSY_TS_NOW, LossyBound as EmbeddedLossyBound, LossyConfig as EmbeddedLossyConfig,
-    LossyMode as EmbeddedLossyMode, WRITE_EXACT as TSDB_WRITE_EXACT,
+    LossyMode as EmbeddedLossyMode, SUMMARY_MAX_INTERVAL_MS as TSDB_SUMMARY_MAX_INTERVAL_MS,
+    SUMMARY_MIN_HORIZON_MS as TSDB_SUMMARY_MIN_HORIZON_MS, SUMMARY_MIN_INTERVAL_MS as TSDB_SUMMARY_MIN_INTERVAL_MS,
+    SummaryPolicy as EmbeddedSummaryPolicy, SummaryRule as EmbeddedSummaryRule, WRITE_EXACT as TSDB_WRITE_EXACT,
 };
 
 mod batch;
@@ -481,7 +484,11 @@ fn c_opts(o: QueryOpts) -> Option<sys::tsdb_query_opts> {
         Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
         None => 0,
     };
-    Some(sys::tsdb_query_opts { order: (o.order == Order::Desc) as c_int, limit, flags: 0 })
+    Some(sys::tsdb_query_opts {
+        order: (o.order == Order::Desc) as c_int,
+        limit,
+        flags: if o.approximate { sys::TSDB_QOPT_APPROXIMATE } else { 0 },
+    })
 }
 
 fn bucket(b: &sys::tsdb_bucket) -> Bucket {
@@ -534,7 +541,7 @@ fn c_twa_opts(o: TwaOpts) -> Option<sys::tsdb_twa_opts> {
         order: q.order,
         limit: q.limit,
         no_stats: 0,
-        flags: 0,
+        flags: if o.approximate { sys::TSDB_QOPT_APPROXIMATE } else { 0 },
     })
 }
 
@@ -1019,6 +1026,93 @@ impl Db {
                 selector,
                 first_id: r.first_id,
                 config: Self::lossy_from_sys(&r.cfg),
+            });
+        }
+        Ok(out)
+    }
+
+    // --------------------------------------------------------- age summaries
+
+    /// Sets or disables (`summarize_after_ms == 0 && interval_ms == 0`) the age-based summary policy
+    /// of `series` (`tsdb_series_set_summary`).
+    pub fn series_set_summary(&self, series: SeriesId, policy: &SummaryPolicy) -> Result<()> {
+        let raw = sys::tsdb_summary_policy {
+            summarize_after_ms: policy.summarize_after_ms,
+            interval_ms: policy.interval_ms,
+        };
+        check(unsafe { sys::tsdb_series_set_summary(self.p(), series, &raw) })
+    }
+
+    /// Reads the active age-based summary policy of `series` (`tsdb_series_summary`).
+    pub fn series_summary(&self, series: SeriesId) -> Result<SummaryPolicy> {
+        let mut raw = sys::tsdb_summary_policy::default();
+        check(unsafe { sys::tsdb_series_summary(self.p(), series, &mut raw) })?;
+        Ok(SummaryPolicy { summarize_after_ms: raw.summarize_after_ms, interval_ms: raw.interval_ms })
+    }
+
+    /// Adds a rule-based age summary policy (`tsdb_summary_rule_add`).
+    /// Pass `volume = tsdb_client::LOSSY_RULE_ALL_VOLUMES` for all volumes (`0` targets the root volume).
+    pub fn summary_rule_add(
+        &self,
+        volume: u32,
+        selector: &LossySelector,
+        policy: &SummaryPolicy,
+        flags: u32,
+    ) -> Result<u64> {
+        let pat = selector.pattern();
+        if pat.len() >= LOSSY_RULE_PAT_MAX {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let cpat = CString::new(pat).map_err(|_| Error::Server(Status::Invalid))?;
+        let raw = sys::tsdb_summary_policy {
+            summarize_after_ms: policy.summarize_after_ms,
+            interval_ms: policy.interval_ms,
+        };
+        let mut rid = 0u64;
+        check(unsafe {
+            sys::tsdb_summary_rule_add(
+                self.p(),
+                volume,
+                selector.kind(),
+                if pat.is_empty() { ptr::null() } else { cpat.as_ptr() },
+                &raw,
+                flags,
+                &mut rid,
+            )
+        })?;
+        Ok(rid)
+    }
+
+    /// Drops an active summary rule by id on `volume` (`tsdb_summary_rule_drop`).
+    pub fn summary_rule_drop(&self, volume: u32, rule_id: u64) -> Result<()> {
+        check(unsafe { sys::tsdb_summary_rule_drop(self.p(), volume, rule_id) })
+    }
+
+    /// Lists active summary rules on `volume` (or `LOSSY_RULE_ALL_VOLUMES`) (`tsdb_summary_rule_list`).
+    pub fn summary_rule_list(&self, volume: u32) -> Result<Vec<SummaryRule>> {
+        let mut cnt = 0usize;
+        check(unsafe { sys::tsdb_summary_rule_list(self.p(), volume, ptr::null_mut(), 0, &mut cnt) })?;
+        if cnt == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![sys::tsdb_summary_rule::default(); cnt];
+        let mut got = cnt;
+        check(unsafe { sys::tsdb_summary_rule_list(self.p(), volume, buf.as_mut_ptr(), buf.len(), &mut got) })?;
+        let n = got.min(buf.len());
+        let mut out = Vec::with_capacity(n);
+        for r in &buf[..n] {
+            let pat = unsafe { CStr::from_ptr(r.pattern.as_ptr()) }.to_string_lossy().into_owned();
+            let selector = LossySelector::from_parts(r.sel_kind, pat).ok_or(Error::Server(Status::Corrupt))?;
+            out.push(SummaryRule {
+                id: r.id,
+                volume: r.volume,
+                flags: r.flags,
+                selector,
+                first_id: r.first_id,
+                policy: SummaryPolicy {
+                    summarize_after_ms: r.policy.summarize_after_ms,
+                    interval_ms: r.policy.interval_ms,
+                },
             });
         }
         Ok(out)
@@ -1743,6 +1837,8 @@ impl Db {
             max_abs_error: s.max_abs_error,
             max_rel_error: s.max_rel_error,
             lossy_flags: s.lossy_flags,
+            rows_from_summary: s.rows_from_summary,
+            granules_from_summary: s.granules_from_summary,
         }
     }
 

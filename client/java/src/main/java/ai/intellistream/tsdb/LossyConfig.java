@@ -19,6 +19,8 @@ public record LossyConfig(LossyMode mode, int exp, double band, long fromTs, lon
     public static final int F_REL = 1 << 1;
     public static final int F_DEADBAND = 1 << 2;
     public static final int F_SWINGDOOR = 1 << 3;
+    public static final int F_SUMMARY = 1 << 4;
+    public static final int F_SUMMARY_APPROX = 1 << 5;
     public static final int WRITE_EXACT = 1 << 0;
 
     public LossyConfig(LossyMode mode, int exp, double band, long fromTs) {

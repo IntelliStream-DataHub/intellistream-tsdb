@@ -86,6 +86,10 @@ static const size_t layout[] = {
     O(tsdb_latest_stats, table_bytes), O(tsdb_latest_stats, capped), O(tsdb_latest_stats, enabled),
     S(tsdb_lossy), O(tsdb_lossy, mode), O(tsdb_lossy, exp), O(tsdb_lossy, band), O(tsdb_lossy, from_ts),
     O(tsdb_lossy, max_gap_ms),
+    S(tsdb_summary_policy), O(tsdb_summary_policy, summarize_after_ms), O(tsdb_summary_policy, interval_ms),
+    S(tsdb_summary_rule), O(tsdb_summary_rule, id), O(tsdb_summary_rule, volume), O(tsdb_summary_rule, flags),
+    O(tsdb_summary_rule, sel_kind), O(tsdb_summary_rule, first_id), O(tsdb_summary_rule, policy),
+    O(tsdb_summary_rule, pattern),
     S(tsdb_type), S(tsdb_order), S(tsdb_unit), S(tsdb_twa_method), S(tsdb_lossy_mode),
 };
 

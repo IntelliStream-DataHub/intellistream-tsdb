@@ -890,6 +890,12 @@ pub const TSDB_LOSSY_F_ABS: u32 = 1 << 0;
 pub const TSDB_LOSSY_F_REL: u32 = 1 << 1;
 pub const TSDB_LOSSY_F_DEADBAND: u32 = 1 << 2;
 pub const TSDB_LOSSY_F_SWINGDOOR: u32 = 1 << 3;
+pub const TSDB_LOSSY_F_SUMMARY: u32 = 1 << 4;
+pub const TSDB_LOSSY_F_SUMMARY_APPROX: u32 = 1 << 5;
+pub const TSDB_SUMMARY_MIN_HORIZON_MS: i64 = 3 * 86_400_000;
+pub const TSDB_SUMMARY_MIN_INTERVAL_MS: i64 = 60_000;
+pub const TSDB_SUMMARY_MAX_INTERVAL_MS: i64 = 86_400_000;
+pub const TSDB_QOPT_APPROXIMATE: u32 = 1 << 0;
 pub const TSDB_WRITE_EXACT: u32 = 1 << 0;
 pub const TSDB_LOSSY_SEL_ALL: u32 = 0;
 pub const TSDB_LOSSY_SEL_PREFIX: u32 = 1;
@@ -912,6 +918,31 @@ pub struct tsdb_lossy_rule {
 }
 
 impl Default for tsdb_lossy_rule {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct tsdb_summary_policy {
+    pub summarize_after_ms: i64,
+    pub interval_ms: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct tsdb_summary_rule {
+    pub id: u64,
+    pub volume: u32,
+    pub flags: u32,
+    pub sel_kind: u32,
+    pub first_id: u32,
+    pub policy: tsdb_summary_policy,
+    pub pattern: [c_char; TSDB_LOSSY_RULE_PAT_MAX],
+}
+
+impl Default for tsdb_summary_rule {
     fn default() -> Self {
         unsafe { core::mem::zeroed() }
     }
@@ -982,6 +1013,25 @@ unsafe extern "C" {
         db: *mut tsdb,
         volume: u32,
         out: *mut tsdb_lossy_rule,
+        cap: usize,
+        count: *mut usize,
+    ) -> c_int;
+    pub fn tsdb_series_set_summary(db: *mut tsdb, id: tsdb_sid, policy: *const tsdb_summary_policy) -> c_int;
+    pub fn tsdb_series_summary(db: *mut tsdb, id: tsdb_sid, out: *mut tsdb_summary_policy) -> c_int;
+    pub fn tsdb_summary_rule_add(
+        db: *mut tsdb,
+        volume: u32,
+        sel_kind: u32,
+        pattern: *const c_char,
+        policy: *const tsdb_summary_policy,
+        flags: u32,
+        rule_id: *mut u64,
+    ) -> c_int;
+    pub fn tsdb_summary_rule_drop(db: *mut tsdb, volume: u32, rule_id: u64) -> c_int;
+    pub fn tsdb_summary_rule_list(
+        db: *mut tsdb,
+        volume: u32,
+        out: *mut tsdb_summary_rule,
         cap: usize,
         count: *mut usize,
     ) -> c_int;

@@ -495,6 +495,7 @@ struct cluster_copy {
     uint64_t backup_id;       /* P3: active backup id (0: none) */
     uint64_t last_backup_id;  /* P3: last completed backup id (0: none) */
     uint64_t last_backup_ms;  /* P3: completed_ms of last completed backup (0: none) */
+    uint32_t triple[3];       /* P1/U1: recorded compat triple {disk, meta, peer} */
     const struct cluster_copy_member *members; /* ascending by id */
     const struct cluster_copy_vol *volumes;    /* ascending by number */
 };

@@ -344,6 +344,13 @@ int tsdbc_lossy_rule_add(tsdbc *c, uint32_t volume, uint32_t sel_kind, const cha
                          uint32_t flags, uint64_t *rule_id);
 int tsdbc_lossy_rule_drop(tsdbc *c, uint32_t volume, uint64_t rule_id);
 int tsdbc_lossy_rule_list(tsdbc *c, uint32_t volume, tsdb_lossy_rule *out, size_t cap, size_t *count);
+/* Age-based summary policies and rules (protocol 17; older servers return TSDB_ERR_INVALID and send nothing). */
+int tsdbc_series_set_summary(tsdbc *c, tsdb_sid id, const tsdb_summary_policy *policy);
+int tsdbc_series_summary(tsdbc *c, tsdb_sid id, tsdb_summary_policy *out);
+int tsdbc_summary_rule_add(tsdbc *c, uint32_t volume, uint32_t sel_kind, const char *pattern,
+                           const tsdb_summary_policy *policy, uint32_t flags, uint64_t *rule_id);
+int tsdbc_summary_rule_drop(tsdbc *c, uint32_t volume, uint64_t rule_id);
+int tsdbc_summary_rule_list(tsdbc *c, uint32_t volume, tsdb_summary_rule *out, size_t cap, size_t *count);
 /* Client-side deadband / swinging-door filter helpers (protocol 17+).
  * Note: declaring a filter on the server requires TSDB_RIGHT_RETENTION (plus create/write as needed). */
 /* Declares a DEADBAND or SWINGDOOR filter on an existing series from TSDB_LOSSY_TS_NOW. */

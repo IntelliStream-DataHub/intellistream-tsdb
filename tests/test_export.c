@@ -2443,6 +2443,383 @@ static void test_lossy(void)
     }
 }
 
+static void test_summary_export(void)
+{
+    const char *src = path("sum-src");
+    const char *dump = path("sum.dump");
+    const char *dst = path("sum-dst");
+    const char *plain = path("sum-plain");
+    const char *mismatch = path("sum-mismatch");
+    const char *match = path("sum-match");
+    const char *bad = path("sum-bad.dump");
+    int64_t iv = 300000LL; /* 5 minutes */
+    int64_t iv_other = 600000LL; /* 10 minutes */
+    int64_t t_old = 1704067200000LL; /* 2024-01-01T00:00:00Z (well below 3d horizon) */
+    int64_t now_ms = (int64_t)time(NULL) * 1000LL;
+    int64_t t_raw = now_ms - 600000LL; /* 10 min ago (above 3d horizon) */
+    tsdb_summary_policy pol = {TSDB_SUMMARY_MIN_HORIZON_MS, iv};
+
+    /* 1. Build source with float64 + int64 summarized series (both old summarized rows & raw rows above horizon). */
+    tsdb *db = open_db(src, false);
+    tsdb_sid sf = 0, si = 0;
+    CHECK(tsdb_series_create(db, "sum.f64", TSDB_FLOAT64, NULL, &sf) == 0);
+    CHECK(tsdb_series_create(db, "sum.i64", TSDB_INT64, NULL, &si) == 0);
+    int64_t tsf[12], tsi[12];
+    double vf[12];
+    int64_t vi[12];
+    for (int i = 0; i < 10; i++) {
+        tsf[i] = t_old + (int64_t)i * 60000LL;
+        vf[i] = 10.0 + (double)i * 0.5;
+        tsi[i] = t_old + (int64_t)i * 60000LL;
+        vi[i] = 100 + i * 7;
+    }
+    for (int i = 0; i < 2; i++) {
+        tsf[10 + i] = t_raw + (int64_t)i * 1000LL;
+        vf[10 + i] = 50.0 + (double)i;
+        tsi[10 + i] = t_raw + (int64_t)i * 1000LL;
+        vi[10 + i] = 900 + i;
+    }
+    tsdb_values dv = {TSDB_FLOAT64, vf, NULL};
+    tsdb_values qv = {TSDB_INT64, vi, NULL};
+    CHECK(tsdb_insert_series_values(db, sf, tsf, &dv, 12) == 0);
+    CHECK(tsdb_insert_series_values(db, si, tsi, &qv, 12) == 0);
+    CHECK(tsdb_series_set_summary(db, sf, &pol) == 0);
+    CHECK(tsdb_series_set_summary(db, si, &pol) == 0);
+    tsdb_close(db);
+
+    /* Export */
+    CHECK(RUN(NULL, NULL, src, "export", "-o", dump) == 0);
+
+    /* 2. Verify REC_SUMMARY (kind=7) is present with flags == 0 (NON-OPTIONAL!). */
+    size_t dsz = 0;
+    char *dbuf = slurp(dump, &dsz);
+    CHECK(dbuf != NULL && dsz > 20);
+    size_t sum_recs = 0;
+    if (dbuf && dsz > 20) {
+        uint32_t hlen = 0;
+        memcpy(&hlen, dbuf + 12, 4);
+        size_t pos = 16 + (size_t)hlen + 4;
+        while (pos + 16 <= dsz) {
+            uint8_t kind = dbuf[pos], flags = dbuf[pos + 1];
+            uint32_t plen = 0;
+            memcpy(&plen, dbuf + pos + 4, 4);
+            if (kind == 7) {
+                sum_recs++;
+                CHECK(flags == 0); /* NEVER REC_F_OPTIONAL! */
+            }
+            pos += 16 + (size_t)plen;
+        }
+    }
+    CHECK(sum_recs >= 4); /* 2 series x (policy + granule batch) */
+
+    /* 3. Simulate older reader: rewrite kind 7 -> 99 (non-optional) with valid CRC; importer must refuse! */
+    if (dbuf && dsz > 20) {
+        char *mod = malloc(dsz);
+        memcpy(mod, dbuf, dsz);
+        uint32_t hlen = 0;
+        memcpy(&hlen, mod + 12, 4);
+        size_t pos = 16 + (size_t)hlen + 4;
+        while (pos + 16 <= dsz) {
+            uint32_t plen = 0;
+            memcpy(&plen, mod + pos + 4, 4);
+            if (mod[pos] == 7) {
+                mod[pos] = 99;
+                uint8_t *tmp = malloc(12 + (size_t)plen);
+                memcpy(tmp, mod + pos, 12);
+                if (plen)
+                    memcpy(tmp + 12, mod + pos + 16, plen);
+                uint32_t c = crc32c(tmp, 12 + (size_t)plen);
+                free(tmp);
+                memcpy(mod + pos + 12, &c, 4);
+                break;
+            }
+            pos += 16 + (size_t)plen;
+        }
+        spit(bad, mod, dsz);
+        free(mod);
+        CHECK(RUN(NULL, NULL, path("sum-older"), "import", bad) == 1);
+        CHECK(err_has("does not know"));
+    }
+
+    /* 4. Mutate REC_SUMMARY header flags to REC_F_OPTIONAL (1): must be refused! */
+    if (dbuf && dsz > 20) {
+        char *mod = malloc(dsz);
+        memcpy(mod, dbuf, dsz);
+        uint32_t hlen = 0;
+        memcpy(&hlen, mod + 12, 4);
+        size_t pos = 16 + (size_t)hlen + 4;
+        while (pos + 16 <= dsz) {
+            uint32_t plen = 0;
+            memcpy(&plen, mod + pos + 4, 4);
+            if (mod[pos] == 7) {
+                mod[pos + 1] = 1;
+                uint8_t *tmp = malloc(12 + (size_t)plen);
+                memcpy(tmp, mod + pos, 12);
+                if (plen)
+                    memcpy(tmp + 12, mod + pos + 16, plen);
+                uint32_t c = crc32c(tmp, 12 + (size_t)plen);
+                free(tmp);
+                memcpy(mod + pos + 12, &c, 4);
+                break;
+            }
+            pos += 16 + (size_t)plen;
+        }
+        spit(bad, mod, dsz);
+        free(mod);
+        CHECK(RUN(NULL, NULL, path("sum-optbad"), "import", bad) == 1);
+        CHECK(err_has("must not be marked optional"));
+    }
+    free(dbuf);
+
+    /* 5. Fresh import round-trip: policies, summarized intervals, and raw rows above horizon all match! */
+    CHECK(RUN(NULL, NULL, dst, "import", dump) == 0);
+    tsdb *d2 = open_db(dst, true);
+    tsdb_sid df = 0, di = 0;
+    CHECK(tsdb_series_lookup(d2, "sum.f64", &df) == 0);
+    CHECK(tsdb_series_lookup(d2, "sum.i64", &di) == 0);
+    tsdb_summary_policy pf = {0, 0}, pi = {0, 0};
+    CHECK(tsdb_series_summary(d2, df, &pf) == 0 && pf.interval_ms == iv);
+    CHECK(tsdb_series_summary(d2, di, &pi) == 0 && pi.interval_ms == iv);
+    tsdb_bucket *bf = NULL, *bi = NULL;
+    size_t nf = 0, ni = 0;
+    CHECK(tsdb_query_agg_ex(d2, df, t_old, t_old + 2 * iv, iv, NULL, &bf, &nf) == 0);
+    CHECK(nf == 2 && bf[0].count == 5 && bf[1].count == 5);
+    CHECK(tsdb_query_agg_ex(d2, di, t_old, t_old + 2 * iv, iv, NULL, &bi, &ni) == 0);
+    CHECK(ni == 2 && bi[0].count == 5 && bi[0].isum == 100 + 107 + 114 + 121 + 128);
+    free(bf);
+    free(bi);
+    /* Raw rows above horizon survived intact */
+    CHECK(tsdb_query_agg_ex(d2, df, t_raw, t_raw + 60000LL, 0, NULL, &bf, &nf) == 0);
+    CHECK(nf == 1 && bf[0].count == 2 && bf[0].sum == 101.0);
+    free(bf);
+    tsdb_close(d2);
+
+    /* 6. --merge into a plain series (no summary policy): refused, target untouched! */
+    db = open_db(plain, false);
+    CHECK(tsdb_series_create(db, "sum.f64", TSDB_FLOAT64, NULL, &sf) == 0);
+    CHECK(tsdb_series_create(db, "sum.i64", TSDB_INT64, NULL, &si) == 0);
+    int64_t sent_ts = t_raw - 120000LL;
+    double sent_v = 777.5;
+    tsdb_values sent_dv = {TSDB_FLOAT64, &sent_v, NULL};
+    CHECK(tsdb_insert_series_values(db, sf, &sent_ts, &sent_dv, 1) == 0);
+    tsdb_close(db);
+    CHECK(RUN(NULL, NULL, plain, "import", "--merge", dump) == 1);
+    CHECK(err_has("without matching summary policy"));
+    d2 = open_db(plain, true);
+    CHECK(tsdb_series_lookup(d2, "sum.f64", &df) == 0);
+    pf = (tsdb_summary_policy){-1, -1};
+    CHECK(tsdb_series_summary(d2, df, &pf) == 0 && pf.summarize_after_ms == 0 && pf.interval_ms == 0);
+    CHECK(tsdb_query_agg_ex(d2, df, t_old, now_ms, 0, NULL, &bf, &nf) == 0);
+    CHECK(nf == 1 && bf[0].count == 1 && bf[0].sum == sent_v);
+    free(bf);
+    tsdb_close(d2);
+
+    /* 7. --merge into mismatched summary interval: refused, target untouched! */
+    db = open_db(mismatch, false);
+    CHECK(tsdb_series_create(db, "sum.f64", TSDB_FLOAT64, NULL, &sf) == 0);
+    CHECK(tsdb_series_create(db, "sum.i64", TSDB_INT64, NULL, &si) == 0);
+    tsdb_summary_policy pm = {TSDB_SUMMARY_MIN_HORIZON_MS, iv_other};
+    CHECK(tsdb_insert_series_values(db, sf, &sent_ts, &sent_dv, 1) == 0);
+    CHECK(tsdb_series_set_summary(db, sf, &pm) == 0);
+    CHECK(tsdb_series_set_summary(db, si, &pm) == 0);
+    tsdb_close(db);
+    CHECK(RUN(NULL, NULL, mismatch, "import", "--merge", dump) == 1);
+    CHECK(err_has("without matching summary policy"));
+    d2 = open_db(mismatch, true);
+    CHECK(tsdb_series_lookup(d2, "sum.f64", &df) == 0);
+    pf = (tsdb_summary_policy){0, 0};
+    CHECK(tsdb_series_summary(d2, df, &pf) == 0 && pf.summarize_after_ms == pm.summarize_after_ms &&
+          pf.interval_ms == pm.interval_ms);
+    CHECK(tsdb_query_agg_ex(d2, df, t_old, now_ms, 0, NULL, &bf, &nf) == 0);
+    CHECK(nf == 1 && bf[0].count == 1 && bf[0].sum == sent_v);
+    free(bf);
+    tsdb_close(d2);
+
+    /* 8. --replace into matching summary series: succeeds! */
+    db = open_db(match, false);
+    CHECK(tsdb_series_create(db, "sum.f64", TSDB_FLOAT64, NULL, &sf) == 0);
+    CHECK(tsdb_series_create(db, "sum.i64", TSDB_INT64, NULL, &si) == 0);
+    CHECK(tsdb_series_set_summary(db, sf, &pol) == 0);
+    CHECK(tsdb_series_set_summary(db, si, &pol) == 0);
+    tsdb_close(db);
+    CHECK(RUN(NULL, NULL, match, "import", "--replace", dump) == 0);
+    d2 = open_db(match, true);
+    CHECK(tsdb_series_lookup(d2, "sum.f64", &df) == 0);
+    CHECK(tsdb_query_agg_ex(d2, df, t_old, t_old + 2 * iv, iv, NULL, &bf, &nf) == 0);
+    CHECK(nf == 2 && bf[0].count == 5 && bf[1].count == 5);
+    free(bf);
+    tsdb_close(d2);
+
+    /* 9. MUST-FIX 1: horizon moved past raw tail since export. Export with 7d horizon and raw tail at now-4d,
+     * then patch the REC_SUMMARY policy record to 3d (simulating 4 days elapsing before import). */
+    const char *hz_src = path("sum-hz-src");
+    const char *hz_dump = path("sum-hz.dump");
+    const char *hz_dump2 = path("sum-hz-moved.dump");
+    const char *hz_dst = path("sum-hz-dst");
+    int64_t t_tail = ((now_ms - 4 * 86400000LL) / iv) * iv;
+    tsdb_summary_policy pol7 = {7 * 86400000LL, iv};
+    db = open_db(hz_src, false);
+    CHECK(tsdb_series_create(db, "hz.f64", TSDB_FLOAT64, NULL, &sf) == 0);
+    int64_t thz[5];
+    double vhz[5];
+    for (int i = 0; i < 5; i++) {
+        thz[i] = t_tail + (int64_t)i * 60000LL;
+        vhz[i] = 20.0 + (double)i;
+    }
+    tsdb_values hdv = {TSDB_FLOAT64, vhz, NULL};
+    CHECK(tsdb_insert_series_values(db, sf, thz, &hdv, 5) == 0);
+    CHECK(tsdb_series_set_summary(db, sf, &pol7) == 0);
+    tsdb_close(db);
+    CHECK(RUN(NULL, NULL, hz_src, "export", "-o", hz_dump) == 0);
+    size_t hsz = 0;
+    char *hbuf = slurp(hz_dump, &hsz);
+    CHECK(hbuf != NULL && hsz > 20);
+    bool patched = false;
+    if (hbuf && hsz > 20) {
+        uint32_t hlen = 0;
+        memcpy(&hlen, hbuf + 12, 4);
+        size_t pos = 16 + (size_t)hlen + 4;
+        while (pos + 16 <= hsz) {
+            uint8_t kind = (uint8_t)hbuf[pos];
+            uint32_t plen = 0;
+            memcpy(&plen, hbuf + pos + 4, 4);
+            if (kind == 7 && plen == 28 && (uint8_t)hbuf[pos + 16] == 0) {
+                int64_t new_after = TSDB_SUMMARY_MIN_HORIZON_MS;
+                memcpy(hbuf + pos + 20, &new_after, 8);
+                uint8_t *tmp = malloc(12 + (size_t)plen);
+                memcpy(tmp, hbuf + pos, 12);
+                memcpy(tmp + 12, hbuf + pos + 16, plen);
+                uint32_t c = crc32c(tmp, 12 + (size_t)plen);
+                free(tmp);
+                memcpy(hbuf + pos + 12, &c, 4);
+                patched = true;
+                break;
+            }
+            pos += 16 + (size_t)plen;
+        }
+        spit(hz_dump2, hbuf, hsz);
+    }
+    free(hbuf);
+    CHECK(patched);
+    CHECK(RUN(NULL, NULL, hz_dst, "import", hz_dump2) == 0);
+    d2 = open_db(hz_dst, true);
+    CHECK(tsdb_series_lookup(d2, "hz.f64", &df) == 0);
+    pf = (tsdb_summary_policy){0, 0};
+    CHECK(tsdb_series_summary(d2, df, &pf) == 0 && pf.summarize_after_ms == TSDB_SUMMARY_MIN_HORIZON_MS &&
+          pf.interval_ms == iv);
+    CHECK(tsdb_query_agg_ex(d2, df, t_tail, t_tail + iv, iv, NULL, &bf, &nf) == 0);
+    CHECK(nf == 1 && bf[0].count == 5 && bf[0].sum == 110.0);
+    free(bf);
+    tsdb_close(d2);
+
+    /* 10. MUST-FIX 2(a): unaligned --from / --to cutting strictly inside a summarized interval must be refused. */
+    char from_s[32], to_s[32];
+    snprintf(from_s, sizeof from_s, "%" PRId64, (int64_t)(t_old + 60000LL));
+    snprintf(to_s, sizeof to_s, "%" PRId64, (int64_t)(t_old + 120000LL));
+    CHECK(RUN(NULL, NULL, src, "export", "--from", from_s, "-o", path("sum-unaligned-from.dump")) == 1);
+    CHECK(err_has("cuts inside summarized interval"));
+    CHECK(RUN(NULL, NULL, src, "export", "--to", to_s, "-o", path("sum-unaligned-to.dump")) == 1);
+    CHECK(err_has("cuts inside summarized interval"));
+
+    /* 11. MUST-FIX 2(b): disabled policy (locked_iv > 0) with physical GT_SUMMARY granules + raw rows in an empty
+     * interval between them round-trips cleanly. */
+    const char *gap_seed_db = path("sum-gap-seed");
+    const char *gap_seed_dump = path("sum-gap-seed.dump");
+    const char *gap_src = path("sum-gap-src");
+    const char *gap_dump = path("sum-gap.dump");
+    const char *gap_dst = path("sum-gap-dst");
+    int64_t t_mid = ((now_ms - 5 * 86400000LL) / iv) * iv;
+    int64_t tg[10];
+    double vg[10];
+    for (int i = 0; i < 5; i++) {
+        tg[i] = t_mid + (int64_t)i * 60000LL;
+        vg[i] = 1.0 + (double)i;
+        tg[5 + i] = t_mid + 2 * iv + (int64_t)i * 60000LL;
+        vg[5 + i] = 11.0 + (double)i;
+    }
+    tsdb_values gdv = {TSDB_FLOAT64, vg, NULL};
+    db = open_db(gap_seed_db, false);
+    CHECK(tsdb_series_create(db, "gap.f64", TSDB_FLOAT64, NULL, &sf) == 0);
+    CHECK(tsdb_insert_series_values(db, sf, tg, &gdv, 10) == 0);
+    CHECK(tsdb_series_set_summary(db, sf, &pol) == 0);
+    tsdb_close(db);
+    CHECK(RUN(NULL, NULL, gap_seed_db, "export", "-o", gap_seed_dump) == 0);
+    /* Importing gap_seed_dump materializes real physical GT_SUMMARY granules at t_mid and t_mid+2*iv. */
+    CHECK(RUN(NULL, NULL, gap_src, "import", gap_seed_dump) == 0);
+    db = open_db(gap_src, false);
+    CHECK(tsdb_series_lookup(db, "gap.f64", &sf) == 0);
+    tsdb_summary_policy pol_off = {0, 0};
+    CHECK(tsdb_series_set_summary(db, sf, &pol_off) == 0);
+    int64_t tm_raw[2] = {t_mid + iv + 10000LL, t_mid + iv + 20000LL};
+    double vm_raw[2] = {42.0, 43.0};
+    tsdb_values mdv = {TSDB_FLOAT64, vm_raw, NULL};
+    CHECK(tsdb_insert_series_values(db, sf, tm_raw, &mdv, 2) == 0);
+    tsdb_close(db);
+    CHECK(RUN(NULL, NULL, gap_src, "export", "-o", gap_dump) == 0);
+    CHECK(RUN(NULL, NULL, gap_dst, "import", gap_dump) == 0);
+    d2 = open_db(gap_dst, true);
+    CHECK(tsdb_series_lookup(d2, "gap.f64", &df) == 0);
+    pf = (tsdb_summary_policy){-1, -1};
+    CHECK(tsdb_series_summary(d2, df, &pf) == 0 && pf.summarize_after_ms == 0 && pf.interval_ms == 0);
+    CHECK(tsdb_query_agg_ex(d2, df, t_mid, t_mid + 3 * iv, iv, NULL, &bf, &nf) == 0);
+    CHECK(nf == 3 && bf[0].count == 5 && bf[1].count == 2 && bf[1].sum == 85.0 && bf[2].count == 5);
+    free(bf);
+    tsdb_close(d2);
+
+    /* 12. MUST-FIX 2(c): raised summarize_after (physical GT_SUMMARY granules above new horizon + raw rows in empty
+     * interval between them) round-trips cleanly. */
+    const char *rs_src = path("sum-raise-src");
+    const char *rs_dump = path("sum-raise.dump");
+    const char *rs_dst = path("sum-raise-dst");
+    CHECK(RUN(NULL, NULL, rs_src, "import", gap_seed_dump) == 0);
+    tsdb_summary_policy pol30 = {30 * 86400000LL, iv};
+    db = open_db(rs_src, false);
+    CHECK(tsdb_series_lookup(db, "gap.f64", &sf) == 0);
+    CHECK(tsdb_series_set_summary(db, sf, &pol30) == 0);
+    CHECK(tsdb_insert_series_values(db, sf, tm_raw, &mdv, 2) == 0);
+    tsdb_close(db);
+    CHECK(RUN(NULL, NULL, rs_src, "export", "-o", rs_dump) == 0);
+    CHECK(RUN(NULL, NULL, rs_dst, "import", rs_dump) == 0);
+    d2 = open_db(rs_dst, true);
+    CHECK(tsdb_series_lookup(d2, "gap.f64", &df) == 0);
+    pf = (tsdb_summary_policy){0, 0};
+    CHECK(tsdb_series_summary(d2, df, &pf) == 0 && pf.summarize_after_ms == pol30.summarize_after_ms &&
+          pf.interval_ms == iv);
+    CHECK(tsdb_query_agg_ex(d2, df, t_mid, t_mid + 3 * iv, iv, NULL, &bf, &nf) == 0);
+    CHECK(nf == 3 && bf[0].count == 5 && bf[1].count == 2 && bf[1].sum == 85.0 && bf[2].count == 5);
+    free(bf);
+    tsdb_close(d2);
+
+    /* 13. MUST-FIX 3: --merge refuses double-counting (same dump merged twice; populated matching target with
+     * overlapping raw rows) and leaves the target completely unmodified. */
+    CHECK(RUN(NULL, NULL, dst, "import", "--merge", dump) == 1);
+    d2 = open_db(dst, true);
+    CHECK(tsdb_series_lookup(d2, "sum.f64", &df) == 0);
+    CHECK(tsdb_query_agg_ex(d2, df, t_old, t_old + 2 * iv, iv, NULL, &bf, &nf) == 0);
+    CHECK(nf == 2 && bf[0].count == 5 && bf[1].count == 5);
+    free(bf);
+    tsdb_close(d2);
+
+    const char *ov_dst = path("sum-ov-dst");
+    db = open_db(ov_dst, false);
+    CHECK(tsdb_series_create(db, "gap.f64", TSDB_FLOAT64, NULL, &sf) == 0);
+    CHECK(tsdb_series_set_summary(db, sf, &pol30) == 0);
+    int64_t ov_ts = t_mid + 120000LL;
+    double ov_v = 999.0;
+    tsdb_values ov_dv = {TSDB_FLOAT64, &ov_v, NULL};
+    CHECK(tsdb_insert_series_values(db, sf, &ov_ts, &ov_dv, 1) == 0);
+    tsdb_close(db);
+    CHECK(RUN(NULL, NULL, ov_dst, "import", "--merge", gap_seed_dump) == 1);
+    d2 = open_db(ov_dst, true);
+    CHECK(tsdb_series_lookup(d2, "gap.f64", &df) == 0);
+    CHECK(tsdb_query_agg_ex(d2, df, t_mid, t_mid + 3 * iv, iv, NULL, &bf, &nf) == 0);
+    CHECK(nf == 1 && bf[0].count == 1 && bf[0].sum == 999.0);
+    free(bf);
+    tsdb_close(d2);
+
+    printf("summary export/import (REC_SUMMARY): ok\n");
+}
+
 /* A database of disk format 7 (dense 32-bit ids and a CATALOG) is refused by the CLI and by tsdbd: both exit 1
  * with a line that names the version found and the one they read, and tell how to carry the data over. */
 static void test_old_format(void)
@@ -2567,6 +2944,7 @@ int main(int argc, char **argv)
     test_symlink_target();
     test_nonempty_target();
     test_lossy();
+    test_summary_export();
     test_golden(golden);
     test_old_format();
     test_concurrent();

@@ -56,6 +56,8 @@ fn structs_match_the_c_header() {
         tsdb_latest_stats { table, searched, floor_reads, fills_stored, fills_refused, unknown, table_bytes, capped,
             enabled }
         tsdb_lossy { mode, exp, band, from_ts, max_gap_ms }
+        tsdb_summary_policy { summarize_after_ms, interval_ms }
+        tsdb_summary_rule { id, volume, flags, sel_kind, first_id, policy, pattern }
     };
     rust.push(("tsdb_type", "sizeof", size_of::<tsdb_type>()));
     rust.push(("tsdb_order", "sizeof", size_of::<tsdb_order>()));

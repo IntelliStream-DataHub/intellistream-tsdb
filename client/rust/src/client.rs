@@ -31,15 +31,15 @@ use crate::pack;
 use crate::protocol::extend_i64s;
 use crate::protocol::{
     BUCKET_ROW, Cursor, EXACT, FrameBuf, HELLO_AUTH, IDEMP, IDEMP_HEADER, LOSSY_HISTORY_MAX, LOSSY_MULTI_MAX,
-    LOSSY_WIRE_REC, MANY_SERIES, MAX_FRAME, MULTI_PREFIX, Op, PACKED, PROTOCOL_MIN, PROTOCOL_VERSION, REPLACE_HEADER,
-    REPLY_HEADER, SCRAM_SHA256, SCRAM_SHA256_PLUS, SERIES_LIST_MAX, SPREAD, SPREAD_ROW, TWA_HEADER, TWA_ROW,
-    USER_SUPERUSER, VALID, VALUES_CHUNK_HEADER,
+    LOSSY_WIRE_REC, MANY_SERIES, MAX_FRAME, MULTI_PREFIX, Op, PACKED, PROTOCOL_MIN, PROTOCOL_VERSION, QFIELDS_APPROX,
+    REPLACE_HEADER, REPLY_HEADER, SCRAM_SHA256, SCRAM_SHA256_PLUS, SERIES_LIST_MAX, SPREAD, SPREAD_ROW, TWA_F_APPROX,
+    TWA_HEADER, TWA_ROW, USER_SUPERUSER, VALID, VALUES_CHUNK_HEADER,
 };
 use crate::tls::{self, ReconnectOptions, TlsOptions, Transport};
 use crate::types::{
     Bucket, Group, LOSSY_RULE_ALL_VOLUMES, LOSSY_RULE_EXISTING, LOSSY_RULE_PAT_MAX, LOSSY_TS_NOW, LossyBound,
     LossyConfig, LossyMode, LossyRule, LossySelector, Order, Points, QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS,
-    SeriesInfo, SeriesListPage, SpreadBucket, Stats, TwaBucket, TwaOpts, WRITE_EXACT,
+    SeriesInfo, SeriesListPage, SpreadBucket, Stats, SummaryPolicy, SummaryRule, TwaBucket, TwaOpts, WRITE_EXACT,
 };
 use crate::value::{Bitmap, Column, ColumnRef, Native, Value, ValueType};
 
@@ -2060,7 +2060,7 @@ impl Client {
     /// The timestamp of the first (`Asc`) or last (`Desc`) row of `series` in `[start, end)`.
     fn edge_ts(&mut self, series: SeriesId, start: i64, end: i64, order: Order) -> Result<Option<i64>> {
         let mut ts = None;
-        self.values_stream(series, start, end, QueryOpts { order, limit: Some(1) }, |chunk| {
+        self.values_stream(series, start, end, QueryOpts { order, limit: Some(1), approximate: false }, |chunk| {
             if chunk.n > 0 {
                 ts = Some(i64::from_le_bytes(chunk.ts[..8].try_into().expect("8 bytes")));
                 return Ok(ControlFlow::Break(()));
@@ -2120,9 +2120,15 @@ impl Client {
         end: i64,
         b: &[i64],
         opts: QueryOpts,
-        fields: u8,
+        mut fields: u8,
     ) -> Result<bool> {
         check_bounds(b)?;
+        if opts.approximate {
+            if self.server_version() < 17 {
+                return Err(Error::Server(Status::Invalid));
+            }
+            fields |= QFIELDS_APPROX;
+        }
         let Some(limit) = opts.wire_limit() else {
             self.wait_inner()?;
             return Ok(false);
@@ -2171,8 +2177,14 @@ impl Client {
         interval: i64,
         group: Option<&Group>,
         opts: QueryOpts,
-        fields: u8,
+        mut fields: u8,
     ) -> Result<bool> {
+        if opts.approximate {
+            if self.server_version() < 17 {
+                return Err(Error::Server(Status::Invalid));
+            }
+            fields |= QFIELDS_APPROX;
+        }
         let tz = wire_str("time zone", group.and_then(|g| g.timezone.as_deref()).unwrap_or(""), true)?;
         let Some(limit) = opts.wire_limit() else {
             self.wait_inner()?;
@@ -2391,6 +2403,9 @@ impl Client {
         if b.len() > (MAX_FRAME - 64 - TWA_HEADER) / 8 {
             return Err(Error::InvalidArgument(format!("{} bucket bounds", b.len())));
         }
+        if opts.approximate && self.server_version() < 17 {
+            return Err(Error::Server(Status::Invalid));
+        }
         self.wait_inner()?;
         let Some(limit) = opts.query_opts().wire_limit() else {
             return Ok(Vec::new());
@@ -2402,7 +2417,7 @@ impl Client {
                 .u8(opts.method as u8)
                 .u8((opts.order == Order::Desc) as u8)
                 .u8(unit)
-                .u8(0)
+                .u8(if opts.approximate { TWA_F_APPROX } else { 0 })
                 .i64(opts.max_gap_ms)
                 .u64(limit)
                 .i64(interval)
@@ -2943,6 +2958,135 @@ impl Client {
         })
     }
 
+    // --------------------------------------------------------- age summaries (protocol 17)
+
+    /// Sets or disables (`summarize_after_ms == 0 && interval_ms == 0`) the age-based summary policy
+    /// of `series` (`SERIES_SUMMARY_SET`, protocol 17).
+    pub fn series_set_summary(&mut self, series: SeriesId, policy: &SummaryPolicy) -> Result<()> {
+        self.require_v17()?;
+        let policy = *policy;
+        self.run(|c| {
+            c.request(Op::SeriesSummarySet, |f| {
+                f.u64(series).i64(policy.summarize_after_ms).i64(policy.interval_ms);
+            })?;
+            end(&Cursor::new(&c.body))
+        })
+    }
+
+    /// Returns the active age-based summary policy of `series` (`SERIES_SUMMARY_GET`, protocol 17).
+    pub fn series_summary(&mut self, series: SeriesId) -> Result<SummaryPolicy> {
+        self.require_v17()?;
+        self.run_read(|c| {
+            c.request(Op::SeriesSummaryGet, |f| {
+                f.u64(series);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let summarize_after_ms = r.i64()?;
+            let interval_ms = r.i64()?;
+            end(&r)?;
+            Ok(SummaryPolicy { summarize_after_ms, interval_ms })
+        })
+    }
+
+    /// Adds a rule-based age summary policy (`SUMMARY_RULE_ADD`, protocol 17).
+    /// Pass `volume = LOSSY_RULE_ALL_VOLUMES` for all volumes (`0` targets the root volume).
+    /// Returns the created rule id when adding to a single volume, or `0` for `LOSSY_RULE_ALL_VOLUMES`.
+    pub fn summary_rule_add(
+        &mut self,
+        volume: u32,
+        selector: &LossySelector,
+        policy: &SummaryPolicy,
+        flags: u32,
+    ) -> Result<u64> {
+        self.require_v17()?;
+        if (flags & !LOSSY_RULE_EXISTING) != 0 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let pat = selector.pattern().as_bytes();
+        if pat.len() >= LOSSY_RULE_PAT_MAX || pat.contains(&0) {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let kind = selector.kind();
+        let policy = *policy;
+        self.run(|c| {
+            c.request(Op::SummaryRuleAdd, |f| {
+                f.u32(volume)
+                    .u32(kind)
+                    .u32(flags)
+                    .u32(pat.len() as u32)
+                    .i64(policy.summarize_after_ms)
+                    .i64(policy.interval_ms)
+                    .bytes(pat);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let cnt = r.u32()? as usize;
+            let mut rid = 0u64;
+            for i in 0..cnt {
+                let _vol = r.u32()?;
+                let id = r.u64()?;
+                if i == 0 && volume != LOSSY_RULE_ALL_VOLUMES && cnt == 1 {
+                    rid = id;
+                }
+            }
+            end(&r)?;
+            Ok(rid)
+        })
+    }
+
+    /// Drops an active summary rule by id on `volume` (`SUMMARY_RULE_DROP`, protocol 17).
+    pub fn summary_rule_drop(&mut self, volume: u32, rule_id: u64) -> Result<()> {
+        self.require_v17()?;
+        if rule_id == 0 || volume >= LOSSY_RULE_ALL_VOLUMES {
+            return Err(Error::Server(Status::Invalid));
+        }
+        self.run(|c| {
+            c.request(Op::SummaryRuleDrop, |f| {
+                f.u32(volume).u64(rule_id);
+            })?;
+            end(&Cursor::new(&c.body))
+        })
+    }
+
+    /// Lists active summary rules on `volume` (or `LOSSY_RULE_ALL_VOLUMES`) (`SUMMARY_RULE_LIST`, protocol 17).
+    pub fn summary_rule_list(&mut self, volume: u32) -> Result<Vec<SummaryRule>> {
+        self.require_v17()?;
+        self.run_read(|c| {
+            c.request(Op::SummaryRuleList, |f| {
+                f.u32(volume);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let cnt = r.u32()? as usize;
+            let mut out = Vec::with_capacity(cnt.min(4096));
+            for _ in 0..cnt {
+                let id = r.u64()?;
+                let vol = r.u32()?;
+                let sel_kind = r.u32()?;
+                let flags = r.u32()?;
+                let pat_len = r.u32()? as usize;
+                let summarize_after_ms = r.i64()?;
+                let interval_ms = r.i64()?;
+                if pat_len >= LOSSY_RULE_PAT_MAX {
+                    return Err(Error::Protocol("SUMMARY_RULE_LIST bad pattern length".into()));
+                }
+                let raw = r.take(pat_len)?;
+                let pat = String::from_utf8(raw.to_vec())
+                    .map_err(|_| Error::Protocol("SUMMARY_RULE_LIST non-UTF8 pattern".into()))?;
+                let selector = LossySelector::from_parts(sel_kind, pat)
+                    .ok_or_else(|| Error::Protocol("SUMMARY_RULE_LIST bad selector kind".into()))?;
+                out.push(SummaryRule {
+                    id,
+                    volume: vol,
+                    flags,
+                    selector,
+                    first_id: 0,
+                    policy: SummaryPolicy { summarize_after_ms, interval_ms },
+                });
+            }
+            end(&r)?;
+            Ok(out)
+        })
+    }
+
     /// Sets how long a series keeps its rows, in ms: rows older than the
     /// server's clock minus `limit_ms` disappear from queries at once and from disk as merges get
     /// to them. 0 keeps them forever. Set it right after creating a series to never show older rows.
@@ -3143,6 +3287,8 @@ impl Client {
                 max_abs_error: 0.0,
                 max_rel_error: 0.0,
                 lossy_flags: 0,
+                rows_from_summary: 0,
+                granules_from_summary: 0,
             };
             // P7: protocol 17 servers return 128 bytes; protocol 16 servers return 88 bytes.
             if c.body.len() == 128 {
@@ -3150,8 +3296,8 @@ impl Client {
                 st.max_rel_error = r.f64()?;
                 st.lossy_flags = r.u32()?;
                 let _pad = r.u32()?;
-                let _rows_from_summary = r.u64()?;
-                let _granules_from_summary = r.u64()?;
+                st.rows_from_summary = r.u64()?;
+                st.granules_from_summary = r.u64()?;
             }
             end(&r)?;
             Ok(st)

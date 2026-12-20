@@ -1113,3 +1113,317 @@ size_t summary_lttb_points(int type, const granule *g, int64_t q_start, int64_t 
     }
     return n;
 }
+
+/* ---- Export / import helpers (docs/export-format.md REC_SUMMARY) ---- */
+
+typedef struct import_ov_ctx {
+    const sum_iv_span *spans;
+    size_t nspans;
+    bool hit;
+} import_ov_ctx;
+
+static bool sum_spans_overlap(const sum_iv_span *spans, size_t nspans, int64_t qlo, int64_t qhi)
+{
+    size_t lo = 0, hi = nspans;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (spans[mid].hi <= qlo)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < nspans && spans[lo].lo < qhi;
+}
+
+static int import_ov_cb(void *ctx, const int64_t *ts, const void *v, size_t n)
+{
+    (void)v;
+    import_ov_ctx *c = ctx;
+    for (size_t i = 0; i < n; i++) {
+        if (sum_spans_hit(c->spans, c->nspans, ts[i])) {
+            c->hit = true;
+            return TSDB_ERR_INVALID;
+        }
+    }
+    return 0;
+}
+
+int eng_summary_export_series(eng *db, uint32_t sid, int64_t from, int64_t to, bool *has_summary_out,
+                              summary_export_cb sums_cb, slot_fn raw_fn, void *raw_ctx)
+{
+    if (!db || !has_summary_out)
+        return TSDB_ERR_INVALID;
+    *has_summary_out = false;
+    int type = eng_series_type(db, sid);
+    if (type < 0)
+        return TSDB_ERR_NOTFOUND;
+    tsdb_summary_policy pol = {0, 0};
+    int rc = eng_series_summary_get(db, sid, &pol);
+    if (rc != 0)
+        return rc;
+    int64_t locked_iv = summary_locked_iv_ms(db, sid);
+    bool has_pol = (pol.summarize_after_ms > 0 && pol.interval_ms > 0);
+    if (!atomic_load_explicit(&db->has_summary, memory_order_acquire))
+        return 0;
+    /* SHOULD-FIX: skip snapshot when series has neither a summary policy nor any physical GT_SUMMARY granule. */
+    int64_t phys_max = INT64_MIN;
+    pthread_rwlock_rdlock(&db->lossy_rw);
+    if (sid < db->lossy.sum_cap)
+        phys_max = db->lossy.sum[sid].phys_sum_max_ts;
+    pthread_rwlock_unlock(&db->lossy_rw);
+    if (!has_pol && locked_iv == 0 && phys_max == INT64_MIN)
+        return 0;
+    if (type != TSDB_FLOAT32 && type != TSDB_FLOAT64 && type != TSDB_INT64 && type != TSDB_COUNTER) {
+        if (has_pol)
+            return TSDB_ERR_INVALID;
+        return 0;
+    }
+    int64_t now = eng_now_ms(db);
+    int64_t sum_iv = 0;
+    int64_t sum_horizon = summary_horizon_ms(db, sid, now, &sum_iv);
+    int64_t raw_cutoff = eng_cutoff_at(db, sid, now);
+    int64_t eff_cutoff = raw_cutoff, snap_lo = from, snap_hi = to;
+    summary_expand_bounds(raw_cutoff, sum_horizon, sum_iv, from, to, &eff_cutoff, &snap_lo, &snap_hi);
+    if (sum_iv > 0 && eff_cutoff > snap_lo)
+        snap_lo = eff_cutoff;
+    else if (sum_iv <= 0 && raw_cutoff > snap_lo)
+        snap_lo = raw_cutoff;
+    summary_list sums = {0};
+    if (snap_lo >= snap_hi) {
+        if (!has_pol && locked_iv == 0)
+            return 0;
+        *has_summary_out = true;
+        if (sums_cb)
+            rc = sums_cb(raw_ctx, &pol, locked_iv, &sums);
+        return rc;
+    }
+    snapshot sn;
+    if ((rc = snapshot_take(db, sid, type_width(type), snap_lo, snap_hi, &sn)) != 0)
+        return rc;
+    bool may_phys = summary_snap_may_have_physical(&sn);
+    if (!has_pol && locked_iv == 0 && !may_phys) {
+        snapshot_release(&sn);
+        return 0;
+    }
+    if ((has_pol && sum_iv > 0 && sum_horizon > INT64_MIN && snap_lo < sum_horizon) || may_phys) {
+        rc = summary_list_build(db, NULL, sid, type, &sn, raw_cutoff, sum_horizon, sum_iv, from, to, true, &sums);
+        if (rc != 0) {
+            snapshot_release(&sn);
+            return rc;
+        }
+        /* MUST-FIX 2(a): refuse unaligned --from/--to cutting inside a summarized interval with data so every
+         * exported stream passes its own importer's [from, to) granule bounds check. */
+        for (size_t i = 0; i < sums.n; i++) {
+            if (sums.e[i].g.ts_min < from || sums.e[i].g.ts_max >= to) {
+                fprintf(stderr,
+                        "tsdb: export range [%" PRId64 ", %" PRId64 ") cuts inside summarized interval [%" PRId64
+                        ", %" PRId64 "]; align --from/--to to interval_ms=%" PRId64 "\n",
+                        from, to, sums.e[i].g.ts_min, sums.e[i].g.ts_max,
+                        sum_iv > 0 ? sum_iv : locked_iv);
+                summary_list_free(&sums);
+                snapshot_release(&sn);
+                return TSDB_ERR_INVALID;
+            }
+        }
+    }
+    if (!has_pol && locked_iv == 0 && sums.n == 0) {
+        summary_list_free(&sums);
+        snapshot_release(&sn);
+        return 0;
+    }
+    *has_summary_out = true;
+    if (sums_cb)
+        rc = sums_cb(raw_ctx, &pol, locked_iv, &sums);
+    summary_list_free(&sums);
+    if (raw_fn && rc == 0) {
+        int64_t raw_lo = from > raw_cutoff ? from : raw_cutoff;
+        if (sum_iv > 0 && sum_horizon > raw_lo)
+            raw_lo = sum_horizon;
+        if (raw_lo < to)
+            rc = sum_stream_non_summary_raw(db, NULL, &sn, sid, type, raw_lo, to, raw_fn, raw_ctx);
+    }
+    snapshot_release(&sn);
+    return rc;
+}
+
+int eng_summary_import_granules(eng *db, uint32_t sid, int64_t locked_iv, const granule *gs, size_t n)
+{
+    if (!db)
+        return TSDB_ERR_INVALID;
+    if (db->opt.read_only)
+        return TSDB_ERR_READONLY;
+    if (n == 0)
+        return 0;
+    if (!gs || eng_jr(db) || db->rp || db->leader_open)
+        return TSDB_ERR_INVALID;
+    int type = eng_series_type(db, sid);
+    if (type < 0)
+        return TSDB_ERR_NOTFOUND;
+    if (!lossy_summary_type_ok(type))
+        return TSDB_ERR_INVALID;
+    tsdb_summary_policy cur_pol = {0, 0};
+    int rc = eng_series_summary_get(db, sid, &cur_pol);
+    if (rc != 0)
+        return rc;
+    int64_t cur_liv = summary_locked_iv_ms(db, sid);
+    int64_t eff_iv = cur_pol.interval_ms > 0 ? cur_pol.interval_ms : (cur_liv > 0 ? cur_liv : locked_iv);
+    if (eff_iv <= 0 || db->partition_ms % eff_iv != 0)
+        return TSDB_ERR_INVALID;
+
+    sum_iv_span *spans = malloc(n * sizeof *spans);
+    if (!spans)
+        return TSDB_ERR_NOMEM;
+    for (size_t i = 0; i < n; i++) {
+        if (!granule_summary_valid(&gs[i]) || gs[i].ts_max >= INT64_MAX) {
+            free(spans);
+            return TSDB_ERR_INVALID;
+        }
+        if (i > 0 && gs[i].ts_min <= gs[i - 1].ts_max) {
+            free(spans);
+            return TSDB_ERR_INVALID;
+        }
+        if (eff_iv > 0 && summary_iv_start(gs[i].ts_min, eff_iv) != summary_iv_start(gs[i].ts_max, eff_iv)) {
+            free(spans);
+            return TSDB_ERR_INVALID;
+        }
+        int64_t lo = eff_iv > 0 ? summary_iv_start(gs[i].ts_min, eff_iv) : gs[i].ts_min;
+        int64_t hi = eff_iv > 0 ? summary_iv_end(gs[i].ts_max, eff_iv) : sat_add(gs[i].ts_max, 1);
+        if (i > 0 && lo < spans[i - 1].hi) {
+            free(spans);
+            return TSDB_ERR_INVALID;
+        }
+        spans[i] = (sum_iv_span){lo, hi};
+    }
+
+    /* SHOULD-FIX 3: hold cls_freeze across overlap check, partition_of(), part creation, and listing. */
+    bool cls_held = cls_freeze(db);
+
+    for (size_t i = 0; i < n; i++) {
+        int64_t pk0 = partition_of(db, sid, gs[i].ts_min);
+        int64_t pk1 = partition_of(db, sid, gs[i].ts_max);
+        if (pk0 != pk1) {
+            cls_thaw(db, cls_held);
+            free(spans);
+            return TSDB_ERR_INVALID;
+        }
+    }
+
+    /* MUST-FIX 3: refuse if any existing physical GT_SUMMARY granule OR live raw row overlaps any imported
+     * summary interval (prevents double-counting on --merge). */
+    int64_t min_lo = spans[0].lo, max_hi = spans[n - 1].hi;
+    snapshot sn;
+    rc = snapshot_take(db, sid, type_width(type), min_lo, max_hi, &sn);
+    if (rc != 0) {
+        cls_thaw(db, cls_held);
+        free(spans);
+        return rc;
+    }
+    bool overlap = false;
+    for (size_t i = 0; i < sn.np && !overlap && rc == 0; i++) {
+        const part *p = sn.parts[i];
+        if (!gix_may_have_summary(p))
+            continue;
+        for (uint32_t k = sn.gi[i]; k < sn.gj[i]; k++) {
+            if (!gx_is_summary(p, k))
+                continue;
+            int64_t tmin, tmax;
+            gx_ts(p, k, &tmin, &tmax);
+            int64_t glo = eff_iv > 0 ? summary_iv_start(tmin, eff_iv) : tmin;
+            int64_t ghi = eff_iv > 0 ? summary_iv_end(tmax, eff_iv) : sat_add(tmax, 1);
+            if (sum_spans_overlap(spans, n, glo, ghi)) {
+                overlap = true;
+                break;
+            }
+        }
+    }
+    if (!overlap && rc == 0) {
+        import_ov_ctx octx = {.spans = spans, .nspans = n, .hit = false};
+        int rrc = sum_stream_non_summary_raw(db, NULL, &sn, sid, type, min_lo, max_hi, import_ov_cb, &octx);
+        if (octx.hit)
+            overlap = true;
+        else if (rrc != 0)
+            rc = rrc;
+    }
+    snapshot_release(&sn);
+    if (overlap) {
+        cls_thaw(db, cls_held);
+        free(spans);
+        return TSDB_ERR_INVALID;
+    }
+    if (rc != 0) {
+        cls_thaw(db, cls_held);
+        free(spans);
+        return rc;
+    }
+    free(spans);
+
+    /* Ensure locked_interval_ms is durably recorded in LOSSY atomically (single {0, eff_iv} record). */
+    if (cur_pol.interval_ms == 0 && eff_iv > 0) {
+        if ((rc = eng_series_summary_lock_iv(db, sid, eff_iv)) != 0) {
+            cls_thaw(db, cls_held);
+            return rc;
+        }
+    }
+    atomic_store_explicit(&db->has_summary, true, memory_order_release);
+
+    size_t cap = 0, np = 0;
+    part **ps = NULL;
+    size_t i = 0;
+    while (i < n && rc == 0) {
+        int64_t pk = partition_of(db, sid, gs[i].ts_min);
+        size_t j = i;
+        while (j < n && partition_of(db, sid, gs[j].ts_min) == pk)
+            j++;
+        part_writer w;
+        if ((rc = pw_begin(&w, db, pk, 0)) != 0)
+            break;
+        w.zstd_level = db->opt.zstd_level;
+        for (size_t k = i; k < j && rc == 0; k++) {
+            granule g = gs[k];
+            g.series = sid;
+            rc = pw_add_summary(&w, &g);
+        }
+        part *p = NULL;
+        if (rc == 0)
+            rc = pw_finish_pending(&w, 0, 0, 0, &p);
+        else
+            pw_abort(&w);
+        if (rc != 0)
+            break;
+        if (np == cap) {
+            size_t nc = cap ? cap * 2 : 8;
+            part **nps = realloc(ps, nc * sizeof *nps);
+            if (!nps) {
+                parts_discard(db, &p, 1);
+                rc = TSDB_ERR_NOMEM;
+                break;
+            }
+            ps = nps;
+            cap = nc;
+        }
+        ps[np++] = p;
+        i = j;
+    }
+    if (rc == 0 && np > 0) {
+        pthread_mutex_lock(&db->publish_lock);
+        db_pub_begin(db, ps, np);
+        rc = parts_commit(db, ps, np);
+        if (rc == 0) {
+            db_add_parts(db, ps, np);
+        } else {
+            db_pub_end(db);
+        }
+        pthread_mutex_unlock(&db->publish_lock);
+        cls_thaw(db, cls_held);
+        if (rc == 0)
+            manifest_publish(db);
+        else
+            parts_discard(db, ps, np);
+    } else {
+        cls_thaw(db, cls_held);
+        if (np > 0)
+            parts_discard(db, ps, np);
+    }
+    free(ps);
+    return rc;
+}

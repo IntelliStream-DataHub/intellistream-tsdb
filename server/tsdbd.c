@@ -1628,6 +1628,11 @@ static const char *req_op_name(uint8_t op)
     case TSDB_OP_LOSSY_RULE_ADD: return "LOSSY_RULE_ADD";
     case TSDB_OP_LOSSY_RULE_DROP: return "LOSSY_RULE_DROP";
     case TSDB_OP_LOSSY_RULE_LIST: return "LOSSY_RULE_LIST";
+    case TSDB_OP_SERIES_SUMMARY_SET: return "SERIES_SUMMARY_SET";
+    case TSDB_OP_SERIES_SUMMARY_GET: return "SERIES_SUMMARY_GET";
+    case TSDB_OP_SUMMARY_RULE_ADD: return "SUMMARY_RULE_ADD";
+    case TSDB_OP_SUMMARY_RULE_DROP: return "SUMMARY_RULE_DROP";
+    case TSDB_OP_SUMMARY_RULE_LIST: return "SUMMARY_RULE_LIST";
     }
     switch (tn_group(op)) {
     case TN_REQ_INSERT: return "INSERT";
@@ -1671,6 +1676,7 @@ static int tn_group(uint8_t op)
     case TSDB_OP_SET_RETENTION_ALL: case TSDB_OP_SET_RETENTION_MULTI:
     case TSDB_OP_SERIES_LOSSY_SET: case TSDB_OP_SERIES_LOSSY_SET_MULTI:
     case TSDB_OP_LOSSY_RULE_ADD: case TSDB_OP_LOSSY_RULE_DROP:
+    case TSDB_OP_SERIES_SUMMARY_SET: case TSDB_OP_SUMMARY_RULE_ADD: case TSDB_OP_SUMMARY_RULE_DROP:
         return TN_REQ_DELETE;
     case TSDB_OP_USER_CREATE: case TSDB_OP_USER_DROP: case TSDB_OP_USER_ALTER: case TSDB_OP_USER_PASSWORD:
     case TSDB_OP_GRANT: case TSDB_OP_REVOKE: case TSDB_OP_USER_LIST: case TSDB_OP_FLUSH: case TSDB_OP_OPTIMIZE:
@@ -2319,14 +2325,14 @@ static int parse_values(const uint8_t *p, size_t len, bool lttb, qreq *r)
     return lttb && r->threshold > SIZE_MAX ? TSDB_ERR_INVALID : 0;
 }
 
-/* QUERY_BUCKETS: interval or UTC calendar groups, optional fields (version 8) after the zone */
+/* QUERY_BUCKETS: interval or UTC calendar groups, optional fields (version 8/17) after the zone */
 static int parse_buckets(const uint8_t *p, size_t len, qreq *r)
 {
     *r = (qreq){0};
     uint16_t zl;
     uint64_t lim;
     if (len < 48 || (memcpy(&zl, p + 46, 2), len != 48u + zl && len != 49u + zl) || memchr(p + 48, 0, zl) ||
-        (len == 49u + zl && ((r->fields = p[48 + zl]) & ~TSDB_SPREAD)))
+        (len == 49u + zl && ((r->fields = p[48 + zl]) & ~(TSDB_SPREAD | TSDB_QFIELDS_APPROX))))
         return TSDB_ERR_INVALID;
     memcpy(&r->series, p, 8);
     memcpy(&r->start, p + 8, 8);
@@ -2336,7 +2342,8 @@ static int parse_buckets(const uint8_t *p, size_t len, qreq *r)
     memcpy(&r->count, p + 33, 4);
     memcpy(&lim, p + 38, 8);
     r->q = (tsdb_query_opts){p[37] ? TSDB_DESC : TSDB_ASC,
-                             frame_limit(lim, r->fields & TSDB_SPREAD ? TSDB_SPREAD_ROW : TSDB_BUCKET_ROW)};
+                             frame_limit(lim, r->fields & TSDB_SPREAD ? TSDB_SPREAD_ROW : TSDB_BUCKET_ROW),
+                             (r->fields & TSDB_QFIELDS_APPROX) ? TSDB_QOPT_APPROXIMATE : 0u};
     if (zl && !(r->zone = strndup((const char *)p + 48, zl)))
         return TSDB_ERR_NOMEM;
     return 0;
@@ -2349,14 +2356,15 @@ static int parse_bounds(const uint8_t *p, size_t len, qreq *r)
     uint32_t n;
     uint64_t lim;
     if (len < 37 || (memcpy(&n, p + 33, 4), len != 37 + (size_t)n * 8 && len != 38 + (size_t)n * 8) || n == 0 ||
-        (len == 38 + (size_t)n * 8 && ((r->fields = p[37 + (size_t)n * 8]) & ~TSDB_SPREAD)))
+        (len == 38 + (size_t)n * 8 && ((r->fields = p[37 + (size_t)n * 8]) & ~(TSDB_SPREAD | TSDB_QFIELDS_APPROX))))
         return TSDB_ERR_INVALID;
     memcpy(&r->series, p, 8);
     memcpy(&r->start, p + 8, 8);
     memcpy(&r->end, p + 16, 8);
     memcpy(&lim, p + 25, 8);
     r->q = (tsdb_query_opts){p[24] ? TSDB_DESC : TSDB_ASC,
-                             frame_limit(lim, r->fields & TSDB_SPREAD ? TSDB_SPREAD_ROW : TSDB_BUCKET_ROW)};
+                             frame_limit(lim, r->fields & TSDB_SPREAD ? TSDB_SPREAD_ROW : TSDB_BUCKET_ROW),
+                             (r->fields & TSDB_QFIELDS_APPROX) ? TSDB_QOPT_APPROXIMATE : 0u};
     return copy_bounds(r, p + 37, n);
 }
 
@@ -2367,7 +2375,8 @@ static int parse_twa(const uint8_t *p, size_t len, qreq *r)
     uint32_t n;
     int64_t gap;
     uint64_t lim;
-    if (len < TSDB_TWA_HEADER || (memcpy(&n, p + 56, 4), len != TSDB_TWA_HEADER + (size_t)n * 8) || p[27])
+    if (len < TSDB_TWA_HEADER || (memcpy(&n, p + 56, 4), len != TSDB_TWA_HEADER + (size_t)n * 8) ||
+        (p[27] & ~TSDB_TWA_F_APPROX))
         return TSDB_ERR_INVALID;
     memcpy(&r->series, p, 8);
     memcpy(&r->start, p + 8, 8);
@@ -2377,7 +2386,8 @@ static int parse_twa(const uint8_t *p, size_t len, qreq *r)
     memcpy(&r->interval, p + 44, 8);
     memcpy(&r->count, p + 52, 4);
     r->twa = (tsdb_twa_opts){.method = (tsdb_twa_method)p[24], .max_gap_ms = gap,
-                             .order = p[25] ? TSDB_DESC : TSDB_ASC, .limit = (size_t)lim};
+                             .order = p[25] ? TSDB_DESC : TSDB_ASC, .limit = (size_t)lim,
+                             .flags = (p[27] & TSDB_TWA_F_APPROX) ? TSDB_QOPT_APPROXIMATE : 0u};
     r->unit = p[26];
     if ((n && (r->unit || r->interval)) || (r->unit && r->interval))
         return TSDB_ERR_INVALID;
@@ -2523,7 +2533,7 @@ static int multi_parse(const uint8_t *p, size_t len, tsdb_multi_query *q, qreq *
     memcpy(max_rows, p + 8, 8);
     memcpy(&tlen, p + 16, 4);
     memcpy(&zero, p + 20, 4);
-    if (zero || n == 0 || n > TSDB_MULTI_MAX_SERIES || (flags & ~31u))
+    if (zero || n == 0 || n > TSDB_MULTI_MAX_SERIES || (flags & ~63u))
         return TSDB_ERR_INVALID;
     size_t at = TSDB_MULTI_HEADER;
     const int64_t *arr[3] = {NULL, NULL, NULL};
@@ -2540,6 +2550,7 @@ static int multi_parse(const uint8_t *p, size_t len, tsdb_multi_query *q, qreq *
     *np = n;
     const uint8_t *t = p + at;
     bool per_iv = flags & TSDB_MULTI_PER_INTERVAL;
+    bool approx = (flags & TSDB_MULTI_WIRE_APPROX) != 0;
     unsigned trim = (flags & TSDB_MULTI_WIRE_TRIM_LO ? TSDB_MULTI_TRIM_LO : 0) |
                     (flags & TSDB_MULTI_WIRE_TRIM_HI ? TSDB_MULTI_TRIM_HI : 0);
     int rc;
@@ -2548,7 +2559,7 @@ static int multi_parse(const uint8_t *p, size_t len, tsdb_multi_query *q, qreq *
     case TSDB_OP_QUERY_VALUES:
     case TSDB_OP_QUERY_LTTB:
         rc = parse_values(t, tlen, *op == TSDB_OP_QUERY_LTTB, qr);
-        if (rc == 0 && (per_iv || trim))
+        if (rc == 0 && (per_iv || trim || approx))
             rc = TSDB_ERR_INVALID;
         q->kind = *op == TSDB_OP_QUERY_LTTB ? TSDB_MULTI_LTTB : TSDB_MULTI_VALUES;
         q->opts = qr->q;
@@ -2561,6 +2572,8 @@ static int multi_parse(const uint8_t *p, size_t len, tsdb_multi_query *q, qreq *
             rc = TSDB_ERR_INVALID;
         q->kind = qr->fields & TSDB_SPREAD ? TSDB_MULTI_SPREAD : TSDB_MULTI_BUCKETS;
         q->opts = qr->q;
+        if (approx)
+            q->opts.flags |= TSDB_QOPT_APPROXIMATE;
         q->interval_ms = qr->interval;
         break;
     case TSDB_OP_QUERY_BOUNDS:
@@ -2569,6 +2582,8 @@ static int multi_parse(const uint8_t *p, size_t len, tsdb_multi_query *q, qreq *
             rc = TSDB_ERR_INVALID;
         q->kind = qr->fields & TSDB_SPREAD ? TSDB_MULTI_SPREAD : TSDB_MULTI_BUCKETS;
         q->opts = qr->q;
+        if (approx)
+            q->opts.flags |= TSDB_QOPT_APPROXIMATE;
         break;
     case TSDB_OP_QUERY_TWA:
         rc = parse_twa(t, tlen, qr);
@@ -2576,6 +2591,8 @@ static int multi_parse(const uint8_t *p, size_t len, tsdb_multi_query *q, qreq *
             rc = TSDB_ERR_INVALID;
         q->kind = TSDB_MULTI_TWA;
         q->twa = qr->twa;
+        if (approx)
+            q->twa.flags |= TSDB_QOPT_APPROXIMATE;
         q->interval_ms = qr->interval;
         break;
     default: return TSDB_ERR_INVALID;
@@ -2608,6 +2625,8 @@ static void handle_multi(conn *c, req *r)
     uint16_t threads = 0;
     uint64_t max_rows = 0;
     int rc = multi_parse(r->payload, r->len, &q, &qr, &series, &n, &m.op, &threads, &max_rows);
+    if (rc == 0 && r->len >= 2 && (r->payload[1] & TSDB_MULTI_WIRE_APPROX) && atomic_load(&c->proto) < 17)
+        rc = TSDB_ERR_INVALID;
     if (rc == 0 && !c->fwdo && req_observer_active()) /* on the member the client asked, as the request itself is */
         tn_count(auth_tenant(&c->auth), TN_MULTI_SUBQUERIES, n);
     if (rc == 0) /* before the rights: an id of a volume led elsewhere is not resolved here */
@@ -3252,10 +3271,13 @@ static uint16_t req_volume(uint8_t op, const uint8_t *p, size_t len)
             return (uint16_t)v;
         return TSDB_VOL_ANY;
     }
-    /* P2: LOSSY_RULE_* keep volume 0 as volume 0 (never map 0 to TSDB_VOL_ANY). */
+    /* P2: LOSSY_RULE_* and SUMMARY_RULE_* keep volume 0 as volume 0 (never map 0 to TSDB_VOL_ANY). */
     if ((op == TSDB_OP_LOSSY_RULE_ADD && len >= 16 + TSDB_LOSSY_WIRE_REC) ||
         (op == TSDB_OP_LOSSY_RULE_DROP && len == 16) ||
-        (op == TSDB_OP_LOSSY_RULE_LIST && len == 8)) {
+        (op == TSDB_OP_LOSSY_RULE_LIST && len == 8) ||
+        (op == TSDB_OP_SUMMARY_RULE_ADD && len >= TSDB_SUMMARY_RULE_ADD_HDR) ||
+        (op == TSDB_OP_SUMMARY_RULE_DROP && len == 12) ||
+        (op == TSDB_OP_SUMMARY_RULE_LIST && len == 4)) {
         uint32_t v;
         memcpy(&v, p, 4);
         if (v < TSDB_VOL_ANY)
@@ -3327,6 +3349,29 @@ static int cvol_refuse_ids_ex(const tsdb_sid *ids, size_t n, bool check_full, bo
 }
 
 static int cvol_refuse_ids(const tsdb_sid *ids, size_t n) { return cvol_refuse_ids_ex(ids, n, true, false); }
+
+/* U1 upgrade gate: summary policy/rule mutations require the cluster triple to be at or past this build's
+ * TSDB_COMPAT_DISK / TSDB_COMPAT_PEER. Rate-limits stderr logging to 1/s to avoid spamming under client retries. */
+static int u1_require_summary_upgrade(const char *what)
+{
+    if (!cvol_active())
+        return 0;
+    const struct cluster_copy *cp = cluster_copy_get();
+    if (!cp)
+        return TSDB_ERR_UNAVAILABLE;
+    bool upg_ok = cp->triple[0] >= TSDB_COMPAT_DISK && cp->triple[2] >= TSDB_COMPAT_PEER;
+    cluster_copy_put(cp);
+    if (!upg_ok) {
+        static _Atomic time_t last_log = 0;
+        time_t now = time(NULL);
+        time_t prev = atomic_load_explicit(&last_log, memory_order_relaxed);
+        if (now != prev && atomic_compare_exchange_strong_explicit(&last_log, &prev, now, memory_order_relaxed,
+                                                                   memory_order_relaxed))
+            fprintf(stderr, "tsdbd: %s refused: finish the upgrade first: tsdb cluster upgrade finish\n", what);
+        return TSDB_ERR_INVALID;
+    }
+    return 0;
+}
 
 /* Planted mutant fullafteradmit: refuses a multi-series write AFTER the engine already appended and committed it. */
 static int cvol_full_after_admit_ids(const tsdb_sid *ids, size_t n)
@@ -4492,7 +4537,7 @@ static void handle_op(req *r)
         }
         tsdb_sid s;
         int64_t start, end;
-        tsdb_query_opts q = {TSDB_ASC, 0};
+        tsdb_query_opts q = {TSDB_ASC, 0, 0};
         memcpy(&s, p, 8);
         memcpy(&start, p + 8, 8);
         memcpy(&end, p + 16, 8);
@@ -4811,16 +4856,20 @@ static void handle_op(req *r)
         tsdb_bucket *b = NULL;
         size_t nb = 0;
         if ((rc = parse_buckets(p, len, &qr)) == 0) {
-            tsdb_group g = {(tsdb_unit)qr.unit, qr.count, qr.zone};
-            if (qr.fields & TSDB_SPREAD) { /* the spread costs a second pass: only when asked for */
-                tsdb_spread_bucket *sb = NULL;
-                rc = qr.unit == 0 ? tsdb_query_spread(db, qr.series, qr.start, qr.end, qr.interval, &qr.q, &sb, &nb)
-                                  : tsdb_query_spread_group(db, qr.series, qr.start, qr.end, &g, &qr.q, &sb, &nb);
-                b = (tsdb_bucket *)sb;
-            } else if (qr.unit == 0) {
-                rc = tsdb_query_agg_ex(db, qr.series, qr.start, qr.end, qr.interval, &qr.q, &b, &nb);
+            if ((qr.fields & TSDB_QFIELDS_APPROX) && atomic_load(&c->proto) < 17) {
+                rc = TSDB_ERR_INVALID;
             } else {
-                rc = tsdb_query_group_ex(db, qr.series, qr.start, qr.end, &g, &qr.q, &b, &nb);
+                tsdb_group g = {(tsdb_unit)qr.unit, qr.count, qr.zone};
+                if (qr.fields & TSDB_SPREAD) { /* the spread costs a second pass: only when asked for */
+                    tsdb_spread_bucket *sb = NULL;
+                    rc = qr.unit == 0 ? tsdb_query_spread(db, qr.series, qr.start, qr.end, qr.interval, &qr.q, &sb, &nb)
+                                      : tsdb_query_spread_group(db, qr.series, qr.start, qr.end, &g, &qr.q, &sb, &nb);
+                    b = (tsdb_bucket *)sb;
+                } else if (qr.unit == 0) {
+                    rc = tsdb_query_agg_ex(db, qr.series, qr.start, qr.end, qr.interval, &qr.q, &b, &nb);
+                } else {
+                    rc = tsdb_query_group_ex(db, qr.series, qr.start, qr.end, &g, &qr.q, &b, &nb);
+                }
             }
         }
         if (rc == 0)
@@ -4861,7 +4910,9 @@ static void handle_op(req *r)
         tsdb_bucket *b = NULL;
         size_t nb = 0;
         if ((rc = parse_bounds(p, len, &qr)) == 0) {
-            if (qr.fields & TSDB_SPREAD) {
+            if ((qr.fields & TSDB_QFIELDS_APPROX) && atomic_load(&c->proto) < 17) {
+                rc = TSDB_ERR_INVALID;
+            } else if (qr.fields & TSDB_SPREAD) {
                 tsdb_spread_bucket *sb = NULL;
                 rc = tsdb_query_spread_bounds(db, qr.series, qr.start, qr.end, qr.bounds, qr.nbounds, &qr.q, &sb,
                                               &nb);
@@ -4879,6 +4930,10 @@ static void handle_op(req *r)
         break;
     }
     case TSDB_OP_QUERY_TWA:
+        if (len >= TSDB_TWA_HEADER && (p[27] & TSDB_TWA_F_APPROX) && atomic_load(&c->proto) < 17) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
         if ((rc = handle_twa(c, r->id, p, len)) == 0)
             return;
         break;
@@ -5359,7 +5414,7 @@ static void handle_op(req *r)
             rc = TSDB_ERR_INVALID;
             break;
         }
-        const struct cluster_copy *cp = route_copy();
+        const struct cluster_copy *cp = cluster_copy_get();
         if (!cp) {
             rc = TSDB_ERR_UNAVAILABLE;
             break;
@@ -5401,6 +5456,7 @@ static void handle_op(req *r)
                 }
             }
         }
+        cluster_copy_put(cp);
         if (first_err == 0) {
             uint64_t zero = 0;
             reply(c, r->id, 0, &zero, 8, NULL, 0, NULL, 0);
@@ -5545,7 +5601,7 @@ static void handle_op(req *r)
             rc = TSDB_ERR_INVALID;
             break;
         }
-        const struct cluster_copy *cp = route_copy();
+        const struct cluster_copy *cp = cluster_copy_get();
         if (!cp) {
             rc = TSDB_ERR_UNAVAILABLE;
             break;
@@ -5554,6 +5610,7 @@ static void handle_op(req *r)
         size_t all_len = 8, all_cap = 8;
         uint32_t total_rules = 0;
         if (!all) {
+            cluster_copy_put(cp);
             rc = TSDB_ERR_NOMEM;
             break;
         }
@@ -5674,6 +5731,371 @@ static void handle_op(req *r)
                 free(rbuf);
             }
         }
+        cluster_copy_put(cp);
+        if (rc == 0) {
+            memcpy(all, &total_rules, 4);
+            reply(c, r->id, 0, all, all_len, NULL, 0, NULL, 0);
+            free(all);
+            return;
+        }
+        free(all);
+        break;
+    }
+    case TSDB_OP_SERIES_SUMMARY_SET: {
+        /* u64 sid, i64 summarize_after_ms, i64 interval_ms (24B) -> (nothing) */
+        if (atomic_load(&c->proto) < 17 || len != 24) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        if ((rc = u1_require_summary_upgrade("summary setting")) != 0)
+            break;
+        tsdb_sid s;
+        tsdb_summary_policy pol;
+        memcpy(&s, p, 8);
+        memcpy(&pol.summarize_after_ms, p + 8, 8);
+        memcpy(&pol.interval_ms, p + 16, 8);
+        rc = tsdb_series_set_summary(db, s, &pol);
+        break;
+    }
+    case TSDB_OP_SERIES_SUMMARY_GET: {
+        /* u64 sid (8B) -> i64 summarize_after_ms, i64 interval_ms (16B) */
+        if (atomic_load(&c->proto) < 17 || len != 8) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        tsdb_sid s;
+        memcpy(&s, p, 8);
+        tsdb_summary_policy pol = {0, 0};
+        if ((rc = tsdb_series_summary(db, s, &pol)) == 0) {
+            uint8_t out[16];
+            memcpy(out, &pol.summarize_after_ms, 8);
+            memcpy(out + 8, &pol.interval_ms, 8);
+            reply(c, r->id, 0, out, sizeof out, NULL, 0, NULL, 0);
+            return;
+        }
+        break;
+    }
+    case TSDB_OP_SUMMARY_RULE_ADD: {
+        /* u32 vol, u32 sel_kind, u32 flags, u32 pat_len, i64 after, i64 iv, pat[pat_len]
+         * -> u32 count, count x {u32 vol, u64 rule_id} */
+        if (atomic_load(&c->proto) < 17 || len < TSDB_SUMMARY_RULE_ADD_HDR) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        uint32_t vol = 0, sk = 0, fl = 0, pl = 0;
+        tsdb_summary_policy pol = {0, 0};
+        memcpy(&vol, p, 4);
+        memcpy(&sk, p + 4, 4);
+        memcpy(&fl, p + 8, 4);
+        memcpy(&pl, p + 12, 4);
+        memcpy(&pol.summarize_after_ms, p + 16, 8);
+        memcpy(&pol.interval_ms, p + 24, 8);
+        if (vol > TSDB_VOL_ANY || sk > TSDB_SEL_GLOB || (fl & ~TSDB_LOSSY_RULE_EXISTING_WIRE) != 0 ||
+            pl >= TSDB_LOSSY_RULE_PAT_MAX_WIRE || len != TSDB_SUMMARY_RULE_ADD_HDR + (size_t)pl) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        char pat[TSDB_LOSSY_RULE_PAT_MAX];
+        if (pl > 0) {
+            memcpy(pat, p + TSDB_SUMMARY_RULE_ADD_HDR, pl);
+            if (memchr(pat, 0, pl) != NULL) {
+                rc = TSDB_ERR_INVALID;
+                break;
+            }
+        }
+        pat[pl] = '\0';
+        if ((rc = u1_require_summary_upgrade("summary rule")) != 0)
+            break;
+        if (vol != TSDB_VOL_ANY || !cvol_active()) {
+            uint64_t rid = 0;
+            rc = tsdb_summary_rule_add(db, vol, sk, pl ? pat : NULL, &pol, fl, &rid);
+            if (rc == 0) {
+                uint8_t out[4 + TSDB_SUMMARY_RULE_REPLY_ENT];
+                uint32_t cnt = 1;
+                memcpy(out, &cnt, 4);
+                memcpy(out + 4, &vol, 4);
+                memcpy(out + 8, &rid, 8);
+                reply(c, r->id, 0, out, sizeof out, NULL, 0, NULL, 0);
+                return;
+            }
+            break;
+        }
+        if (fwd_owner) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        const struct cluster_copy *cp = cluster_copy_get();
+        if (!cp) {
+            rc = TSDB_ERR_UNAVAILABLE;
+            break;
+        }
+        uint8_t *out = malloc(4 + (size_t)cp->nvolumes * TSDB_SUMMARY_RULE_REPLY_ENT);
+        if (!out) {
+            cluster_copy_put(cp);
+            rc = TSDB_ERR_NOMEM;
+            break;
+        }
+        uint32_t ok = 0;
+        int first_err = 0;
+        bool any_indet = false;
+        for (uint32_t i = 0; i < cp->nvolumes; i++) {
+            uint32_t v = cp->volumes[i].number;
+            if (v == 0 || v >= TSDB_VOL_ANY)
+                continue;
+            uint32_t owner = 0;
+            uint64_t rid = 0;
+            int vrc = 0;
+            if (!route_away(v, false, &owner)) {
+                if (cvol_why(v) >= 0 || repld_isr_short(v))
+                    vrc = TSDB_ERR_UNAVAILABLE;
+                else
+                    vrc = tsdb_summary_rule_add(db, v, sk, pl ? pat : NULL, &pol, fl, &rid);
+            } else {
+                uint8_t *sub = malloc(len);
+                uint8_t *rbuf = NULL;
+                size_t rlen = 0;
+                if (!sub) {
+                    vrc = TSDB_ERR_NOMEM;
+                } else {
+                    memcpy(sub, p, len);
+                    memcpy(sub, &v, 4);
+                    vrc = fwd_sync_reply(c, r, v, TSDB_OP_SUMMARY_RULE_ADD, sub, len, &rbuf, &rlen);
+                    free(sub);
+                    if (vrc == 0 && rlen >= TSDB_FRAME_HEADER + 4 + 4 + TSDB_SUMMARY_RULE_REPLY_ENT) {
+                        const uint8_t *rp = rbuf + TSDB_FRAME_HEADER + 4;
+                        memcpy(&rid, rp + 8, 8);
+                    } else if (vrc == 0) {
+                        vrc = TSDB_ERR_IO;
+                    }
+                    free(rbuf);
+                }
+            }
+            if (vrc == 0) {
+                uint8_t *e = out + 4 + (size_t)ok * TSDB_SUMMARY_RULE_REPLY_ENT;
+                memcpy(e, &v, 4);
+                memcpy(e + 4, &rid, 8);
+                ok++;
+            } else {
+                if (vrc == TSDB_ERR_INDETERMINATE)
+                    any_indet = true;
+                if (first_err == 0) {
+                    first_err = vrc;
+                    if (vrc == TSDB_ERR_UNAVAILABLE)
+                        unav_vol = (uint16_t)v;
+                }
+            }
+        }
+        cluster_copy_put(cp);
+        if (first_err == 0) {
+            memcpy(out, &ok, 4);
+            reply(c, r->id, 0, out, 4 + (size_t)ok * TSDB_SUMMARY_RULE_REPLY_ENT, NULL, 0, NULL, 0);
+            free(out);
+            return;
+        }
+        free(out);
+        rc = any_indet ? TSDB_ERR_INDETERMINATE : (ok > 0 ? TSDB_ERR_PARTIAL : first_err);
+        break;
+    }
+    case TSDB_OP_SUMMARY_RULE_DROP: {
+        /* u32 vol, u64 rule_id (12B) -> (nothing) */
+        if (atomic_load(&c->proto) < 17 || len != 12) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        uint32_t vol = 0;
+        uint64_t rid = 0;
+        memcpy(&vol, p, 4);
+        memcpy(&rid, p + 4, 8);
+        if (vol >= TSDB_VOL_ANY || rid == 0) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        if ((rc = u1_require_summary_upgrade("summary rule drop")) != 0)
+            break;
+        rc = tsdb_summary_rule_drop(db, vol, rid);
+        break;
+    }
+    case TSDB_OP_SUMMARY_RULE_LIST: {
+        /* u32 vol (4B) -> u32 count, count x {u64 id, u32 vol, u32 sel_kind, u32 flags, u32 pat_len,
+         *                                     i64 after, i64 iv, pat[pat_len]} */
+        if (atomic_load(&c->proto) < 17 || len != 4) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        uint32_t vol = 0;
+        memcpy(&vol, p, 4);
+        if (vol > TSDB_VOL_ANY) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        if (vol != TSDB_VOL_ANY || !cvol_active()) {
+            size_t cnt = 0;
+            rc = tsdb_summary_rule_list(db, vol, NULL, 0, &cnt);
+            if (rc != 0)
+                break;
+            tsdb_summary_rule *rules = cnt ? malloc(cnt * sizeof *rules) : NULL;
+            if (cnt && !rules) {
+                rc = TSDB_ERR_NOMEM;
+                break;
+            }
+            size_t got = cnt;
+            if (cnt)
+                rc = tsdb_summary_rule_list(db, vol, rules, cnt, &got);
+            if (rc != 0) {
+                free(rules);
+                break;
+            }
+            if (got > cnt)
+                got = cnt;
+            size_t cap = 4;
+            for (size_t i = 0; i < got; i++)
+                cap += TSDB_SUMMARY_RULE_WIRE_HDR + strlen(rules[i].pattern);
+            uint8_t *buf = malloc(cap);
+            if (!buf) {
+                free(rules);
+                rc = TSDB_ERR_NOMEM;
+                break;
+            }
+            uint32_t n32 = (uint32_t)got;
+            memcpy(buf, &n32, 4);
+            size_t pos = 4;
+            for (size_t i = 0; i < got; i++) {
+                uint32_t pl = (uint32_t)strlen(rules[i].pattern);
+                uint8_t *o = buf + pos;
+                memcpy(o, &rules[i].id, 8);
+                memcpy(o + 8, &rules[i].volume, 4);
+                memcpy(o + 12, &rules[i].sel_kind, 4);
+                memcpy(o + 16, &rules[i].flags, 4);
+                memcpy(o + 20, &pl, 4);
+                memcpy(o + 24, &rules[i].policy.summarize_after_ms, 8);
+                memcpy(o + 32, &rules[i].policy.interval_ms, 8);
+                if (pl > 0)
+                    memcpy(o + TSDB_SUMMARY_RULE_WIRE_HDR, rules[i].pattern, pl);
+                pos += TSDB_SUMMARY_RULE_WIRE_HDR + pl;
+            }
+            free(rules);
+            reply(c, r->id, 0, buf, pos, NULL, 0, NULL, 0);
+            free(buf);
+            return;
+        }
+        if (fwd_owner) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        const struct cluster_copy *cp = cluster_copy_get();
+        if (!cp) {
+            rc = TSDB_ERR_UNAVAILABLE;
+            break;
+        }
+        uint8_t *all = malloc(4);
+        size_t all_len = 4, all_cap = 4;
+        uint32_t total_rules = 0;
+        if (!all) {
+            cluster_copy_put(cp);
+            rc = TSDB_ERR_NOMEM;
+            break;
+        }
+        memset(all, 0, 4);
+        for (uint32_t i = 0; i < cp->nvolumes && rc == 0; i++) {
+            uint32_t v = cp->volumes[i].number;
+            if (v == 0 || v >= TSDB_VOL_ANY)
+                continue;
+            uint32_t owner = 0;
+            if (!route_away(v, true, &owner)) {
+                size_t cnt = 0;
+                int vrc = tsdb_summary_rule_list(db, v, NULL, 0, &cnt);
+                if (vrc != 0) {
+                    rc = vrc;
+                    if (vrc == TSDB_ERR_UNAVAILABLE)
+                        unav_vol = (uint16_t)v;
+                    break;
+                }
+                tsdb_summary_rule *rules = cnt ? malloc(cnt * sizeof *rules) : NULL;
+                if (cnt && !rules) {
+                    rc = TSDB_ERR_NOMEM;
+                    break;
+                }
+                size_t got = cnt;
+                if (cnt)
+                    vrc = tsdb_summary_rule_list(db, v, rules, cnt, &got);
+                if (vrc != 0) {
+                    free(rules);
+                    rc = vrc;
+                    if (vrc == TSDB_ERR_UNAVAILABLE)
+                        unav_vol = (uint16_t)v;
+                    break;
+                }
+                if (got > cnt)
+                    got = cnt;
+                for (size_t j = 0; j < got; j++) {
+                    uint32_t pl = (uint32_t)strlen(rules[j].pattern);
+                    size_t rsz = TSDB_SUMMARY_RULE_WIRE_HDR + pl;
+                    if (all_len + rsz > all_cap) {
+                        size_t nc = (all_cap * 2 > all_len + rsz) ? all_cap * 2 : all_len + rsz;
+                        uint8_t *na = realloc(all, nc);
+                        if (!na) {
+                            rc = TSDB_ERR_NOMEM;
+                            break;
+                        }
+                        all = na;
+                        all_cap = nc;
+                    }
+                    uint8_t *o = all + all_len;
+                    memcpy(o, &rules[j].id, 8);
+                    memcpy(o + 8, &rules[j].volume, 4);
+                    memcpy(o + 12, &rules[j].sel_kind, 4);
+                    memcpy(o + 16, &rules[j].flags, 4);
+                    memcpy(o + 20, &pl, 4);
+                    memcpy(o + 24, &rules[j].policy.summarize_after_ms, 8);
+                    memcpy(o + 32, &rules[j].policy.interval_ms, 8);
+                    if (pl > 0)
+                        memcpy(o + TSDB_SUMMARY_RULE_WIRE_HDR, rules[j].pattern, pl);
+                    all_len += rsz;
+                    total_rules++;
+                }
+                free(rules);
+            } else {
+                uint8_t *rbuf = NULL;
+                size_t rlen = 0;
+                int vrc = fwd_sync_reply(c, r, v, TSDB_OP_SUMMARY_RULE_LIST, (const uint8_t *)&v, 4, &rbuf, &rlen);
+                if (vrc != 0) {
+                    free(rbuf);
+                    rc = vrc;
+                    if (vrc == TSDB_ERR_UNAVAILABLE)
+                        unav_vol = (uint16_t)v;
+                    break;
+                }
+                if (rlen >= TSDB_FRAME_HEADER + 4 + 4) {
+                    const uint8_t *rp = rbuf + TSDB_FRAME_HEADER + 4;
+                    size_t rbody_len = rlen - (TSDB_FRAME_HEADER + 4);
+                    uint32_t rc_n = 0;
+                    memcpy(&rc_n, rp, 4);
+                    size_t body = rbody_len - 4;
+                    if (body > 0) {
+                        if (all_len + body > all_cap) {
+                            size_t nc = (all_cap * 2 > all_len + body) ? all_cap * 2 : all_len + body;
+                            uint8_t *na = realloc(all, nc);
+                            if (!na) {
+                                free(rbuf);
+                                rc = TSDB_ERR_NOMEM;
+                                break;
+                            }
+                            all = na;
+                            all_cap = nc;
+                        }
+                        memcpy(all + all_len, rp + 4, body);
+                        all_len += body;
+                    }
+                    total_rules += rc_n;
+                } else {
+                    free(rbuf);
+                    rc = TSDB_ERR_IO;
+                    break;
+                }
+                free(rbuf);
+            }
+        }
+        cluster_copy_put(cp);
         if (rc == 0) {
             memcpy(all, &total_rules, 4);
             reply(c, r->id, 0, all, all_len, NULL, 0, NULL, 0);

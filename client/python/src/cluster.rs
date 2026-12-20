@@ -15,10 +15,10 @@ use ::tsdb_client as tc;
 use tc::{ColumnRef, ValueType};
 
 use crate::{
-    Buckets, LossyBound, LossyConfig, LossyRule, SeriesFilter, TwaBuckets, buckets, closed, column_to_py,
-    connect_options_full, group, numpy_module, opts, parse_duration_ms, parse_filter_config, parse_lossy_selector,
-    parse_timestamp_ms, points_to_py, range, retry_budget, rows_to_py, seconds, series_column, to_pyerr,
-    topology_dict, ts_column, ts_to_py, twa_opts, validate_window_args, value_type, values_column,
+    Buckets, LossyBound, LossyConfig, LossyRule, SeriesFilter, SummaryPolicy, SummaryRule, TwaBuckets, buckets, closed,
+    column_to_py, connect_options_full, group, numpy_module, opts, parse_duration_ms, parse_filter_config,
+    parse_lossy_selector, parse_timestamp_ms, points_to_py, range, retry_budget, rows_to_py, seconds, series_column,
+    to_pyerr, topology_dict, ts_column, ts_to_py, twa_opts, validate_window_args, value_type, values_column,
 };
 
 /// Thread-safe, cluster-aware smart-routing client with background topology refresh and automatic reconnect.
@@ -800,6 +800,46 @@ impl ClusterClient {
     fn lossy_rule_list(&self, py: Python<'_>, volume: u32) -> PyResult<Vec<LossyRule>> {
         self.with(py, |c| c.lossy_rule_list(volume))
             .map(|v| v.into_iter().map(LossyRule::from).collect())
+    }
+
+    /// Sets or disables the age-based summary policy of `series`, routed to its volume leader (protocol 17).
+    fn series_set_summary(&self, py: Python<'_>, series: u64, policy: &SummaryPolicy) -> PyResult<()> {
+        let p = policy.inner;
+        self.with(py, |c| c.series_set_summary(series, &p))
+    }
+
+    /// Returns the active age-based summary policy of `series`, routed to its volume leader (protocol 17).
+    fn series_summary(&self, py: Python<'_>, series: u64) -> PyResult<SummaryPolicy> {
+        self.with(py, |c| c.series_summary(series)).map(SummaryPolicy::from)
+    }
+
+    /// Adds a rule-based age summary policy (`all`, `prefix:...`, `name:...`, or `glob:...`) (protocol 17).
+    #[pyo3(signature = (selector, policy, *, volume=tc::LOSSY_RULE_ALL_VOLUMES, existing=false))]
+    fn summary_rule_add(
+        &self,
+        py: Python<'_>,
+        selector: &str,
+        policy: &SummaryPolicy,
+        volume: u32,
+        existing: bool,
+    ) -> PyResult<u64> {
+        let sel = parse_lossy_selector(selector)?;
+        let p = policy.inner;
+        let flags = if existing { tc::LOSSY_RULE_EXISTING } else { 0 };
+        self.with(py, |c| c.summary_rule_add(volume, &sel, &p, flags))
+    }
+
+    /// Drops an active summary rule by id on `volume` (protocol 17).
+    #[pyo3(signature = (rule_id, *, volume=0))]
+    fn summary_rule_drop(&self, py: Python<'_>, rule_id: u64, volume: u32) -> PyResult<()> {
+        self.with(py, |c| c.summary_rule_drop(volume, rule_id))
+    }
+
+    /// Lists active summary rules on `volume` (default: all volumes) (protocol 17).
+    #[pyo3(signature = (volume=tc::LOSSY_RULE_ALL_VOLUMES))]
+    fn summary_rule_list(&self, py: Python<'_>, volume: u32) -> PyResult<Vec<SummaryRule>> {
+        self.with(py, |c| c.summary_rule_list(volume))
+            .map(|v| v.into_iter().map(SummaryRule::from).collect())
     }
 
     /// Inserts typed values into one series bypassing lossy rounding (TSDB_WRITE_EXACT, protocol 17).

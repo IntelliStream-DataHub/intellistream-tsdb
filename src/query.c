@@ -2425,8 +2425,8 @@ static int bq_window(void *ctx, int64_t start, int64_t end, void **out, size_t *
 }
 
 /* Streams live non-summary rows of `sn` in [raw_lo, raw_hi) in canonical (ts, dup-order) order. */
-static int sum_stream_non_summary_raw(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type,
-                                      int64_t raw_lo, int64_t raw_hi, slot_fn fn, void *ctx)
+int sum_stream_non_summary_raw(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type,
+                               int64_t raw_lo, int64_t raw_hi, slot_fn fn, void *ctx)
 {
     if (raw_lo >= raw_hi)
         return 0;

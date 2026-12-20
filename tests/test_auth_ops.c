@@ -22,7 +22,7 @@
 #include "auth_harness.h"
 
 /* §5's table, as this test reads it */
-enum { K_ANY, K_PRE, K_LOGIN, K_SERIES, K_SUPER, K_STATS, K_COMMIT, K_ADMIN, K_RET_ALL };
+enum { K_ANY, K_PRE, K_LOGIN, K_SERIES, K_SUPER, K_STATS, K_COMMIT, K_ADMIN, K_RET_ALL, K_READ_ALL };
 enum { BY_NONE, BY_ID, BY_NAME };
 enum { N_ANY = 0x80, N_R = 1, N_I = 2, N_D = 4, N_RET = 16, N_CREATE = 32 };
 
@@ -54,6 +54,11 @@ static const spec specs[] = {
     {TSDB_OP_LOSSY_RULE_ADD, K_RET_ALL, N_RET, BY_NONE, 0},
     {TSDB_OP_LOSSY_RULE_DROP, K_RET_ALL, N_RET, BY_NONE, 0},
     {TSDB_OP_LOSSY_RULE_LIST, K_LOGIN, 0, BY_NONE, 0},
+    {TSDB_OP_SERIES_SUMMARY_SET, K_SERIES, N_RET, BY_ID, 0},
+    {TSDB_OP_SERIES_SUMMARY_GET, K_SERIES, N_R, BY_ID, 0},
+    {TSDB_OP_SUMMARY_RULE_ADD, K_RET_ALL, N_RET, BY_NONE, 0},
+    {TSDB_OP_SUMMARY_RULE_DROP, K_RET_ALL, N_RET, BY_NONE, 0},
+    {TSDB_OP_SUMMARY_RULE_LIST, K_READ_ALL, N_R, BY_NONE, 0},
     {TSDB_OP_SERIES_LOSSY_SET, K_SERIES, N_RET, BY_ID, 0},
     {TSDB_OP_SERIES_LOSSY_SET_MULTI, K_SERIES, N_RET, BY_ID, 0},
     {TSDB_OP_GET_RETENTION, K_SERIES, N_ANY, BY_ID, 0},
@@ -163,6 +168,22 @@ static size_t build(const spec *s, tsdb_sid id, const char *name, uint8_t *b)
     case TSDB_OP_LOSSY_RULE_LIST:
         /* u32 vol=0, u32 0 */
         return 8;
+    case TSDB_OP_SERIES_SUMMARY_SET:
+        /* u64 sid, i64 after=0, i64 interval=0 (idempotent disable on existing series) */
+        put64(b, id); return 24;
+    case TSDB_OP_SERIES_SUMMARY_GET:
+        put64(b, id); return 8;
+    case TSDB_OP_SUMMARY_RULE_ADD:
+        /* u32 vol=0, u32 sel=ALL, u32 flags=0, u32 pat_len=0, i64 after=3d, i64 iv=1m */
+        put64(b + 16, (uint64_t)TSDB_SUMMARY_MIN_HORIZON_MS);
+        put64(b + 24, (uint64_t)TSDB_SUMMARY_MIN_INTERVAL_MS);
+        return TSDB_SUMMARY_RULE_ADD_HDR;
+    case TSDB_OP_SUMMARY_RULE_DROP:
+        /* u32 vol=0, u64 rule_id=99999 (non-mutating: returns NOTFOUND to root and retall) */
+        put64(b + 4, 99999); return 12;
+    case TSDB_OP_SUMMARY_RULE_LIST:
+        /* u32 vol=0 */
+        return 4;
     case TSDB_OP_SERIES_LIST: put32(b, 16); return 16; /* u32 limit, u16 plen, u16 lflags, u64 cursor */
     case TSDB_OP_STATE: put64(b, id); b[8] = s->variant; put16(b + 9, 2); memcpy(b + 11, "on", 2); return 13;
     case TSDB_OP_STATE_NAME: put64(b, id); put32(b + 8, 1); return 12; /* "on", the first code STATE made */
@@ -353,7 +374,13 @@ static void every_op(void)
             case K_STATS: want = t->stats ? 0 : TSDB_ERR_DENIED; break;
             case K_COMMIT: want = t->commit ? 0 : TSDB_ERR_DENIED; break;
             case K_RET_ALL:
-                want = t->ret_all ? (s->op == TSDB_OP_LOSSY_RULE_DROP ? TSDB_ERR_NOTFOUND : 0) : TSDB_ERR_DENIED;
+                want = t->ret_all ? ((s->op == TSDB_OP_LOSSY_RULE_DROP || s->op == TSDB_OP_SUMMARY_RULE_DROP)
+                                         ? TSDB_ERR_NOTFOUND
+                                         : 0)
+                                  : TSDB_ERR_DENIED;
+                break;
+            case K_READ_ALL:
+                want = t->stats ? 0 : TSDB_ERR_DENIED;
                 break;
             case K_ADMIN: /* aimed at root: only a superuser could; listing answers everyone */
                 if (t->super && s->op != TSDB_OP_USER_LIST)

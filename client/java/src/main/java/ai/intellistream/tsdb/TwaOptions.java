@@ -19,8 +19,14 @@ import java.util.Objects;
  * @param maxGapMs a segment longer than this covers nothing (the value is stale); 0 for no limit
  * @param order oldest or newest bucket first
  * @param limit the most buckets to return; 0 for all
+ * @param approximate allow finer or unaligned buckets over summarized ranges by counting whole summary intervals
+ *     ({@code TSDB_QOPT_APPROXIMATE})
  */
-public record TwaOptions(TwaMethod method, long maxGapMs, Order order, long limit) {
+public record TwaOptions(TwaMethod method, long maxGapMs, Order order, long limit, boolean approximate) {
+    /** Convenience constructor with {@code approximate = false}. */
+    public TwaOptions(TwaMethod method, long maxGapMs, Order order, long limit) {
+        this(method, maxGapMs, order, limit, false);
+    }
     /**
      * Checks the options.
      *
@@ -41,7 +47,7 @@ public record TwaOptions(TwaMethod method, long maxGapMs, Order order, long limi
      * @return step, no gap limit, oldest first, every bucket
      */
     public static TwaOptions step() {
-        return new TwaOptions(TwaMethod.STEP, 0, Order.ASC, 0);
+        return new TwaOptions(TwaMethod.STEP, 0, Order.ASC, 0, false);
     }
 
     /**
@@ -50,7 +56,7 @@ public record TwaOptions(TwaMethod method, long maxGapMs, Order order, long limi
      * @return linear, no gap limit, oldest first, every bucket
      */
     public static TwaOptions linear() {
-        return new TwaOptions(TwaMethod.LINEAR, 0, Order.ASC, 0);
+        return new TwaOptions(TwaMethod.LINEAR, 0, Order.ASC, 0, false);
     }
 
     /**
@@ -60,7 +66,7 @@ public record TwaOptions(TwaMethod method, long maxGapMs, Order order, long limi
      * @return these options with that gap
      */
     public TwaOptions maxGap(long ms) {
-        return new TwaOptions(method, ms, order, limit);
+        return new TwaOptions(method, ms, order, limit, approximate);
     }
 
     /**
@@ -74,7 +80,7 @@ public record TwaOptions(TwaMethod method, long maxGapMs, Order order, long limi
         if (maxGap.isNegative())
             throw new IllegalArgumentException("negative maxGap");
         long ms = maxGap.isZero() ? 0L : Math.max(1L, maxGap.toMillis());
-        return new TwaOptions(method, ms, order, limit);
+        return new TwaOptions(method, ms, order, limit, approximate);
     }
 
     /**
@@ -104,7 +110,7 @@ public record TwaOptions(TwaMethod method, long maxGapMs, Order order, long limi
      * @return these options in that order
      */
     public TwaOptions order(Order o) {
-        return new TwaOptions(method, maxGapMs, o, limit);
+        return new TwaOptions(method, maxGapMs, o, limit, approximate);
     }
 
     /**
@@ -132,6 +138,25 @@ public record TwaOptions(TwaMethod method, long maxGapMs, Order order, long limi
      * @return these options with that limit
      */
     public TwaOptions limit(long n) {
-        return new TwaOptions(method, maxGapMs, order, n);
+        return new TwaOptions(method, maxGapMs, order, n, approximate);
+    }
+
+    /**
+     * Allow finer or unaligned buckets over summarized ranges by counting whole summary intervals.
+     *
+     * @return these options with {@code approximate = true}
+     */
+    public TwaOptions allowApproximate() {
+        return new TwaOptions(method, maxGapMs, order, limit, true);
+    }
+
+    /**
+     * Sets whether finer or unaligned buckets are allowed over summarized ranges.
+     *
+     * @param allow whether to allow approximate summarized buckets
+     * @return these options with that flag
+     */
+    public TwaOptions approximate(boolean allow) {
+        return new TwaOptions(method, maxGapMs, order, limit, allow);
     }
 }

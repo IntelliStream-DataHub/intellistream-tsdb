@@ -58,6 +58,7 @@
 #include "tiers.h"
 #include "chunk.h"
 #include "settle.h"
+#include "summary.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -3051,6 +3052,77 @@ int tsdb_series_summary(tsdb *t, tsdb_sid id, tsdb_summary_policy *out)
     if (!route_q(t, id, &er, &local, &rc))
         return rc ? rc : TSDB_ERR_NOTFOUND;
     return eng_series_summary_get(er.e, local, out);
+}
+
+int summary_db_locked_iv(tsdb *t, tsdb_sid id, int64_t *out)
+{
+    if (!t || !out || sid_malformed(id))
+        return TSDB_ERR_INVALID;
+    *out = 0;
+    eroute er EROUTE = {0};
+    uint32_t local;
+    int rc = 0;
+    if (!route_q(t, id, &er, &local, &rc))
+        return rc ? rc : TSDB_ERR_NOTFOUND;
+    *out = summary_locked_iv_ms(er.e, local);
+    return 0;
+}
+
+int summary_db_validate_policy(tsdb *t, tsdb_sid id, const tsdb_summary_policy *pol, int64_t locked_iv)
+{
+    if (!t || !pol || sid_malformed(id))
+        return TSDB_ERR_INVALID;
+    eroute er EROUTE = {0};
+    uint32_t local;
+    int rc = 0;
+    if (!route_q(t, id, &er, &local, &rc))
+        return rc ? rc : TSDB_ERR_NOTFOUND;
+    int stype = eng_series_type(er.e, local);
+    if (stype < 0)
+        return TSDB_ERR_NOTFOUND;
+    if (pol->summarize_after_ms > 0 || pol->interval_ms > 0) {
+        if (!lossy_summary_pol_valid(stype, pol, er.e->partition_ms))
+            return TSDB_ERR_INVALID;
+    }
+    if (locked_iv > 0) {
+        tsdb_summary_policy probe = {lossy_summary_min_horizon_ms(), locked_iv};
+        if (probe.summarize_after_ms < locked_iv)
+            probe.summarize_after_ms = locked_iv;
+        if (!lossy_summary_pol_valid(stype, &probe, er.e->partition_ms))
+            return TSDB_ERR_INVALID;
+    }
+    int64_t cur_liv = summary_locked_iv_ms(er.e, local);
+    int64_t want_iv = pol->interval_ms > 0 ? pol->interval_ms : locked_iv;
+    if (cur_liv > 0 && want_iv > 0 && cur_liv != want_iv)
+        return TSDB_ERR_INVALID;
+    return 0;
+}
+
+int summary_db_export(tsdb *t, tsdb_sid id, int64_t from, int64_t to, bool *has_summary_out,
+                      summary_export_cb sums_cb, slot_fn raw_fn, void *raw_ctx)
+{
+    if (!t || sid_malformed(id))
+        return TSDB_ERR_INVALID;
+    eroute er EROUTE = {0};
+    uint32_t local;
+    int rc = 0;
+    if (!route_q(t, id, &er, &local, &rc))
+        return rc ? rc : TSDB_ERR_NOTFOUND;
+    return eng_summary_export_series(er.e, local, from, to, has_summary_out, sums_cb, raw_fn, raw_ctx);
+}
+
+int summary_db_import(tsdb *t, tsdb_sid id, int64_t locked_iv, const granule *gs, size_t n)
+{
+    if (!t || sid_malformed(id))
+        return TSDB_ERR_INVALID;
+    if (t->opt.read_only)
+        return TSDB_ERR_READONLY;
+    eroute er EROUTE = {0};
+    uint32_t local;
+    int rc = 0;
+    if (!route_q(t, id, &er, &local, &rc))
+        return rc ? rc : TSDB_ERR_NOTFOUND;
+    return eng_summary_import_granules(er.e, local, locked_iv, gs, n);
 }
 
 int tsdb_summary_rule_add(tsdb *t, uint32_t volume, uint32_t sel_kind, const char *pattern,

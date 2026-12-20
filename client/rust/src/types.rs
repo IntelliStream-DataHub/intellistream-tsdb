@@ -62,6 +62,9 @@ pub struct QueryOpts {
     /// At most this many rows or buckets; `None` returns all of them.
     /// `Some(0)` returns nothing, without asking the server.
     pub limit: Option<u64>,
+    /// Allow finer/unaligned buckets over summarized ranges by counting whole summary intervals
+    /// (`TSDB_QOPT_APPROXIMATE`). Default `false`.
+    pub approximate: bool,
 }
 
 impl QueryOpts {
@@ -72,12 +75,18 @@ impl QueryOpts {
 
     /// Descending, no limit.
     pub fn desc() -> Self {
-        QueryOpts { order: Order::Desc, limit: None }
+        QueryOpts { order: Order::Desc, limit: None, approximate: false }
     }
 
     /// Sets the limit.
     pub fn limit(mut self, n: u64) -> Self {
         self.limit = Some(n);
+        self
+    }
+
+    /// Allow approximate whole-interval answers over summarized ranges (`TSDB_QOPT_APPROXIMATE`).
+    pub fn approximate(mut self, yes: bool) -> Self {
+        self.approximate = yes;
         self
     }
 
@@ -354,6 +363,9 @@ pub struct TwaOpts {
     pub order: Order,
     /// At most this many buckets; `None` returns all of them, `Some(0)` none.
     pub limit: Option<u64>,
+    /// Allow finer/unaligned buckets over summarized ranges by counting whole summary intervals
+    /// (`TSDB_QOPT_APPROXIMATE`). Default `false`.
+    pub approximate: bool,
 }
 
 impl TwaOpts {
@@ -407,10 +419,16 @@ impl TwaOpts {
         self
     }
 
-    /// The order and limit as [`QueryOpts`].
+    /// Allow approximate whole-interval answers over summarized ranges (`TSDB_QOPT_APPROXIMATE`).
+    pub fn approximate(mut self, yes: bool) -> Self {
+        self.approximate = yes;
+        self
+    }
+
+    /// The order, limit, and approximate flag as [`QueryOpts`].
     #[doc(hidden)]
     pub fn query_opts(&self) -> QueryOpts {
-        QueryOpts { order: self.order, limit: self.limit }
+        QueryOpts { order: self.order, limit: self.limit, approximate: self.approximate }
     }
 }
 
@@ -562,9 +580,13 @@ pub struct QueryStats {
     pub max_abs_error: f64,
     /// Upper bound on relative error across any relative-error (mantissa) lossy rows in the answer (0 if none).
     pub max_rel_error: f64,
-    /// Bitmask of [`LOSSY_F_ABS`], [`LOSSY_F_REL`], [`LOSSY_F_DEADBAND`], and [`LOSSY_F_SWINGDOOR`]
-    /// (0 when every row in the answer is exact).
+    /// Bitmask of [`LOSSY_F_ABS`], [`LOSSY_F_REL`], [`LOSSY_F_DEADBAND`], [`LOSSY_F_SWINGDOOR`],
+    /// [`LOSSY_F_SUMMARY`], and [`LOSSY_F_SUMMARY_APPROX`] (0 when every row in the answer is exact).
     pub lossy_flags: u32,
+    /// Rows represented by summary granules (canonical or physical `GT_SUMMARY`).
+    pub rows_from_summary: u64,
+    /// Summary granules read (canonical or physical `GT_SUMMARY`).
+    pub granules_from_summary: u64,
 }
 
 impl QueryStats {
@@ -680,6 +702,16 @@ pub const LOSSY_F_REL: u32 = 1 << 1;
 pub const LOSSY_F_DEADBAND: u32 = 1 << 2;
 /// Lossy error-bound flag: answer span includes a declared `SWINGDOOR` filter.
 pub const LOSSY_F_SWINGDOOR: u32 = 1 << 3;
+/// Lossy error-bound flag: answer read canonical or physical `GT_SUMMARY` data (`TSDB_LOSSY_F_SUMMARY`).
+pub const LOSSY_F_SUMMARY: u32 = 1 << 4;
+/// Lossy error-bound flag: `approximate` counted a summary interval whole (`TSDB_LOSSY_F_SUMMARY_APPROX`).
+pub const LOSSY_F_SUMMARY_APPROX: u32 = 1 << 5;
+/// Minimum age-based summary horizon in ms (3 days, `TSDB_SUMMARY_MIN_HORIZON_MS`).
+pub const SUMMARY_MIN_HORIZON_MS: i64 = 3 * 86_400_000;
+/// Minimum summary bucket interval in ms (1 minute, `TSDB_SUMMARY_MIN_INTERVAL_MS`).
+pub const SUMMARY_MIN_INTERVAL_MS: i64 = 60_000;
+/// Maximum summary bucket interval in ms (1 day UTC, `TSDB_SUMMARY_MAX_INTERVAL_MS`).
+pub const SUMMARY_MAX_INTERVAL_MS: i64 = 86_400_000;
 /// Write flag bypassing lossy rounding on insert/replace (`TSDB_WRITE_EXACT`).
 pub const WRITE_EXACT: u32 = 1 << 0;
 
@@ -881,4 +913,47 @@ pub struct LossyRule {
     pub first_id: u32,
     /// Lossy configuration applied by the rule.
     pub config: LossyConfig,
+}
+
+/// Per-series age-based summary policy (`tsdb_summary_policy`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct SummaryPolicy {
+    /// Age threshold in ms; `0` disables summarization. Otherwise `>= SUMMARY_MIN_HORIZON_MS` and `>= interval_ms`.
+    pub summarize_after_ms: i64,
+    /// Summary bucket width in ms; `0` when disabled. Otherwise `1m..=1d`, dividing `86_400_000` and volume `partition_ms`.
+    pub interval_ms: i64,
+}
+
+impl SummaryPolicy {
+    /// Disabled (lossless) summary policy.
+    pub const fn disabled() -> Self {
+        Self { summarize_after_ms: 0, interval_ms: 0 }
+    }
+
+    /// Enabled summary policy with the given horizon and interval in ms.
+    pub const fn new(summarize_after_ms: i64, interval_ms: i64) -> Self {
+        Self { summarize_after_ms, interval_ms }
+    }
+
+    /// True if summarization is enabled.
+    pub const fn is_enabled(&self) -> bool {
+        self.summarize_after_ms > 0 && self.interval_ms > 0
+    }
+}
+
+/// Active rule-based age summary policy (`tsdb_summary_rule`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryRule {
+    /// Monotonic per-volume summary rule id (`>= 1`).
+    pub id: u64,
+    /// Volume index (`0` = root).
+    pub volume: u32,
+    /// Rule flags (`0` = future-only, [`LOSSY_RULE_EXISTING`] = existing + future).
+    pub flags: u32,
+    /// Series name selector.
+    pub selector: LossySelector,
+    /// First local series id created after the rule was recorded (`0` when retrieved over the network).
+    pub first_id: u32,
+    /// Summary policy applied by the rule.
+    pub policy: SummaryPolicy,
 }

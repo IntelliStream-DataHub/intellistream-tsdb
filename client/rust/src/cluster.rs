@@ -25,7 +25,7 @@ use crate::latest::{Latest, LatestOpts};
 use crate::tls::ReconnectOptions;
 use crate::types::{
     Bucket, Group, LOSSY_MULTI_MAX, LOSSY_RULE_ALL_VOLUMES, LossyBound, LossyConfig, LossyRule, LossySelector,
-    Points, QueryOpts, Rows, TwaBucket, TwaOpts,
+    Points, QueryOpts, Rows, SummaryPolicy, SummaryRule, TwaBucket, TwaOpts,
 };
 use crate::value::{Bitmap, ColumnRef, Value, ValueType, ValuesRef};
 
@@ -917,6 +917,51 @@ impl ClusterClient {
             self.exec(|| self.shared.addr_for_volume(volume as u16), true, |c| c.lossy_rule_list(volume))
         } else {
             self.exec(|| self.shared.pick_any_addr(), true, |c| c.lossy_rule_list(volume))
+        }
+    }
+
+    /// Sets or disables the age-based summary policy of `series`, routed to its volume leader (protocol 17).
+    pub fn series_set_summary(&self, series: SeriesId, policy: &SummaryPolicy) -> Result<()> {
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), false, |c| c.series_set_summary(series, policy))
+    }
+
+    /// Returns the active age-based summary policy of `series`, routed to its volume leader (protocol 17).
+    pub fn series_summary(&self, series: SeriesId) -> Result<SummaryPolicy> {
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), true, |c| c.series_summary(series))
+    }
+
+    /// Adds a rule-based age summary policy on `volume` (or `LOSSY_RULE_ALL_VOLUMES`).
+    pub fn summary_rule_add(
+        &self,
+        volume: u32,
+        selector: &LossySelector,
+        policy: &SummaryPolicy,
+        flags: u32,
+    ) -> Result<u64> {
+        if volume < LOSSY_RULE_ALL_VOLUMES {
+            self.exec(
+                || self.shared.addr_for_volume(volume as u16),
+                false,
+                |c| c.summary_rule_add(volume, selector, policy, flags),
+            )
+        } else {
+            self.exec(|| self.shared.pick_any_addr(), false, |c| c.summary_rule_add(volume, selector, policy, flags))
+        }
+    }
+
+    /// Drops an active summary rule by id on `volume`.
+    pub fn summary_rule_drop(&self, volume: u32, rule_id: u64) -> Result<()> {
+        self.exec(|| self.shared.addr_for_volume(volume as u16), false, |c| c.summary_rule_drop(volume, rule_id))
+    }
+
+    /// Lists active summary rules on `volume` (or `LOSSY_RULE_ALL_VOLUMES`).
+    pub fn summary_rule_list(&self, volume: u32) -> Result<Vec<SummaryRule>> {
+        if volume < LOSSY_RULE_ALL_VOLUMES {
+            self.exec(|| self.shared.addr_for_volume(volume as u16), true, |c| c.summary_rule_list(volume))
+        } else {
+            self.exec(|| self.shared.pick_any_addr(), true, |c| c.summary_rule_list(volume))
         }
     }
 

@@ -49,6 +49,11 @@ static const row rows[] = {
     {TSDB_OP_LOSSY_RULE_ADD, W, 0, "lossy_rule_add"},
     {TSDB_OP_LOSSY_RULE_DROP, W, 0, "lossy_rule_drop"},
     {TSDB_OP_LOSSY_RULE_LIST, R, 0, "lossy_rule_list"},
+    {TSDB_OP_SERIES_SUMMARY_SET, W, 0, "series_summary_set"},
+    {TSDB_OP_SERIES_SUMMARY_GET, R, 0, "series_summary_get"},
+    {TSDB_OP_SUMMARY_RULE_ADD, W, 0, "summary_rule_add"},
+    {TSDB_OP_SUMMARY_RULE_DROP, W, 0, "summary_rule_drop"},
+    {TSDB_OP_SUMMARY_RULE_LIST, R, 0, "summary_rule_list"},
     {TSDB_OP_INSERT, W, 0, "insert"},
     {TSDB_OP_INSERT_VALUES, W, 0, "insert_values"},
     {TSDB_OP_QUERY_RAW, R, 0, "query_raw"},
@@ -140,6 +145,23 @@ static size_t build(const row *s, uint8_t *b)
         put64(b + 8, 1); return 16; /* u32 vol (0), u32 0, u64 rule_id (1) */
     case TSDB_OP_LOSSY_RULE_LIST:
         return 8; /* u32 vol (0), u32 0 */
+    case TSDB_OP_SERIES_SUMMARY_SET:
+        put64(b, id);
+        put64(b + 8, (uint64_t)TSDB_SUMMARY_MIN_HORIZON_MS);
+        put64(b + 16, (uint64_t)TSDB_SUMMARY_MIN_INTERVAL_MS);
+        return 24;
+    case TSDB_OP_SERIES_SUMMARY_GET:
+        put64(b, id);
+        return 8;
+    case TSDB_OP_SUMMARY_RULE_ADD:
+        put64(b + 16, (uint64_t)TSDB_SUMMARY_MIN_HORIZON_MS);
+        put64(b + 24, (uint64_t)TSDB_SUMMARY_MIN_INTERVAL_MS);
+        return TSDB_SUMMARY_RULE_ADD_HDR;
+    case TSDB_OP_SUMMARY_RULE_DROP:
+        put64(b + 4, 1);
+        return 12;
+    case TSDB_OP_SUMMARY_RULE_LIST:
+        return 4;
     case TSDB_OP_SERIES_LIST: put32(b, 16); return 16;
     case TSDB_OP_STATE: /* the create variant names a code the database does not have */
         id = sid_; put64(b, id); b[8] = s->variant; put16(b + 9, s->variant ? 3 : 2);

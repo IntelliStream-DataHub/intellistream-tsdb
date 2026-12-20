@@ -64,10 +64,14 @@ pub(crate) const MANY_SERIES: u64 = u64::MAX;
 pub(crate) const BUCKET_ROW: usize = 64;
 /// QUERY_BUCKETS/QUERY_BOUNDS fields: the spread follows each bucket (version 8).
 pub(crate) const SPREAD: u8 = 1;
+/// QUERY_BUCKETS/QUERY_BOUNDS fields: allow approximate summary intervals (`TSDB_QFIELDS_APPROX`, version 17).
+pub(crate) const QFIELDS_APPROX: u8 = 2;
 /// Bytes per bucket in a reply with [`SPREAD`].
 pub(crate) const SPREAD_ROW: usize = 104;
 /// Bytes of a QUERY_TWA request before the bounds.
 pub(crate) const TWA_HEADER: usize = 60;
+/// QUERY_TWA p[27]: allow approximate summary intervals (`TSDB_TWA_F_APPROX`, version 17).
+pub(crate) const TWA_F_APPROX: u8 = 1;
 /// Bytes per bucket in a QUERY_TWA reply.
 pub(crate) const TWA_ROW: usize = 40;
 /// Header of a QUERY_VALUES chunk: last, type, flags, 0, n.
@@ -115,6 +119,7 @@ pub(crate) const MULTI_PER_END: u8 = 2;
 pub(crate) const MULTI_PER_INTERVAL: u8 = 4;
 pub(crate) const MULTI_TRIM_LO: u8 = 8;
 pub(crate) const MULTI_TRIM_HI: u8 = 16;
+pub(crate) const MULTI_APPROX: u8 = 32;
 /// Max series in one SET_RETENTION_MULTI (`TSDB_RETENTION_MULTI_MAX`).
 pub(crate) const RETENTION_MULTI_MAX: usize = 65536;
 /// Volume sentinel meaning all volumes (`TSDB_VOL_ANY`).
@@ -179,6 +184,11 @@ pub(crate) enum Op {
     LossyRuleAdd = 61,
     LossyRuleDrop = 62,
     LossyRuleList = 63,
+    SeriesSummarySet = 64,
+    SeriesSummaryGet = 65,
+    SummaryRuleAdd = 66,
+    SummaryRuleDrop = 67,
+    SummaryRuleList = 68,
 }
 
 /// Builds one request frame in a reusable buffer.

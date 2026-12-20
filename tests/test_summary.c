@@ -1128,8 +1128,9 @@ static void test_local_zone_and_flags(const char *scratch)
     rm_scratch(dir);
 }
 
-/* MUST-FIX #2: export refuses a series with an active summary policy (or physical GT_SUMMARY granule). */
-static void test_export_refuses_summary(const char *scratch, const char *argv0)
+/* D5: export/import round-trips a series with an active summary policy and physical GT_SUMMARY granules
+ * via non-optional REC_SUMMARY records. */
+static void test_export_summary_roundtrip(const char *scratch, const char *argv0)
 {
     char cli[1024];
     const char *slash = strrchr(argv0, '/');
@@ -1140,8 +1141,9 @@ static void test_export_refuses_summary(const char *scratch, const char *argv0)
     if (access(cli, X_OK) != 0)
         return;
 
-    char dir[512], out[528], err[528], cmd[2640];
+    char dir[512], dst[528], out[528], err[528], cmd[2640];
     mk_scratch(dir, sizeof dir, scratch, "export");
+    snprintf(dst, sizeof dst, "%s.dst", dir);
     snprintf(out, sizeof out, "%s.tsdbdump", dir);
     snprintf(err, sizeof err, "%s.err", dir);
     unlink(out);
@@ -1167,18 +1169,29 @@ static void test_export_refuses_summary(const char *scratch, const char *argv0)
 
     snprintf(cmd, sizeof cmd, "'%s' '%s' export -o '%s' 2>'%s'", cli, dir, out, err);
     int rc = system(cmd);
-    CHECK(rc != 0);
-    CHECK(access(out, F_OK) != 0);
+    CHECK(rc == 0);
+    CHECK(access(out, F_OK) == 0);
 
-    FILE *ef = fopen(err, "r");
-    CHECK(ef != NULL);
-    if (ef) {
-        char buf[512] = {0};
-        size_t nr = fread(buf, 1, sizeof buf - 1, ef);
-        (void)nr;
-        fclose(ef);
-        CHECK(strstr(buf, "uses age summaries") != NULL);
-    }
+    /* Import into a fresh database (matching partition_ms = 1h): succeeds and preserves summary policy + data! */
+    OK(tsdb_open(dst, &opt, &db));
+    OK(tsdb_close(db));
+    snprintf(cmd, sizeof cmd, "'%s' '%s' import '%s' 2>'%s'", cli, dst, out, err);
+    rc = system(cmd);
+    CHECK(rc == 0);
+
+    OK(tsdb_open(dst, &opt, &db));
+    tsdb_sid ds = 0;
+    OK(tsdb_series_lookup(db, "m.expsum", &ds));
+    tsdb_summary_policy dpol = {0, 0};
+    OK(tsdb_series_summary(db, ds, &dpol));
+    CHECK(dpol.summarize_after_ms == pol.summarize_after_ms);
+    CHECK(dpol.interval_ms == pol.interval_ms);
+    tsdb_bucket *bk = NULL;
+    size_t nb = 0;
+    OK(tsdb_query_agg_ex(db, ds, T0, T0 + 5 * MIN_MS, 5 * MIN_MS, NULL, &bk, &nb));
+    CHECK(nb == 1 && bk[0].count == 3 && bk[0].sum == 6.0);
+    free(bk);
+    OK(tsdb_close(db));
 
     /* Also test when policy is disabled on a series that still holds a physical GT_SUMMARY granule. */
     OK(tsdb_open(dir, &opt, &db));
@@ -1202,12 +1215,31 @@ static void test_export_refuses_summary(const char *scratch, const char *argv0)
     OK(tsdb_close(db));
     unlink(out);
     unlink(err);
+    snprintf(cmd, sizeof cmd, "'%s' '%s' export -o '%s' 2>'%s'", cli, dir, out, err);
     rc = system(cmd);
-    CHECK(rc != 0);
-    CHECK(access(out, F_OK) != 0);
+    CHECK(rc == 0);
+    CHECK(access(out, F_OK) == 0);
+
+    rm_scratch(dst);
+    OK(tsdb_open(dst, &opt, &db));
+    OK(tsdb_close(db));
+    snprintf(cmd, sizeof cmd, "'%s' '%s' import '%s' 2>'%s'", cli, dst, out, err);
+    rc = system(cmd);
+    CHECK(rc == 0);
+
+    OK(tsdb_open(dst, &opt, &db));
+    ds = 0;
+    OK(tsdb_series_lookup(db, "m.expsum", &ds));
+    nb = 0;
+    bk = NULL;
+    OK(tsdb_query_agg_ex(db, ds, T0 + 5 * MIN_MS, T0 + 10 * MIN_MS, 5 * MIN_MS, NULL, &bk, &nb));
+    CHECK(nb == 1 && bk[0].count == 2 && bk[0].sum == 19.0);
+    free(bk);
+    OK(tsdb_close(db));
 
     unlink(out);
     unlink(err);
+    rm_scratch(dst);
     rm_scratch(dir);
 }
 
@@ -3328,7 +3360,7 @@ int main(int argc, char **argv)
     test_policy_and_rules(scratch);
     test_oracle(scratch);
     test_local_zone_and_flags(scratch);
-    test_export_refuses_summary(scratch, argv[0]);
+    test_export_summary_roundtrip(scratch, argv[0]);
     test_many_interleaved_runs(scratch);
     test_raised_horizon_no_double_count(scratch);
     test_ttl_merge_straddling_interval(scratch);

@@ -316,22 +316,36 @@ pub fn range(start: Option<i64>, end: Option<i64>) -> (Range<i64>, Range<i64>) {
 }
 
 pub fn opts(order: &str, limit: Option<u64>) -> PyResult<tc::QueryOpts> {
+    opts_ex(order, limit, false)
+}
+
+pub fn opts_ex(order: &str, limit: Option<u64>, approximate: bool) -> PyResult<tc::QueryOpts> {
     let order = match order {
         "asc" => tc::Order::Asc,
         "desc" => tc::Order::Desc,
         o => return Err(PyValueError::new_err(format!("order must be 'asc' or 'desc', not {o:?}"))),
     };
-    Ok(tc::QueryOpts { order, limit })
+    Ok(tc::QueryOpts { order, limit, approximate })
 }
 
 pub fn twa_opts(method: &str, max_gap_ms: i64, order: &str, limit: Option<u64>) -> PyResult<tc::TwaOpts> {
+    twa_opts_ex(method, max_gap_ms, order, limit, false)
+}
+
+pub fn twa_opts_ex(
+    method: &str,
+    max_gap_ms: i64,
+    order: &str,
+    limit: Option<u64>,
+    approximate: bool,
+) -> PyResult<tc::TwaOpts> {
     let method = match method {
         "step" => tc::TwaMethod::Step,
         "linear" => tc::TwaMethod::Linear,
         m => return Err(PyValueError::new_err(format!("method must be 'step' or 'linear', not {m:?}"))),
     };
-    let o = opts(order, limit)?;
-    Ok(tc::TwaOpts { method, max_gap_ms, order: o.order, limit: o.limit })
+    let o = opts_ex(order, limit, approximate)?;
+    Ok(tc::TwaOpts { method, max_gap_ms, order: o.order, limit: o.limit, approximate: o.approximate })
 }
 
 /// The calendar grouping of query_group() and friends: None for one bucket over the range.
@@ -722,6 +736,8 @@ pub struct QueryStats {
     max_abs_error: f64,
     max_rel_error: f64,
     lossy_flags: u32,
+    rows_from_summary: u64,
+    granules_from_summary: u64,
 }
 
 #[pymethods]
@@ -804,10 +820,23 @@ impl QueryStats {
         self.max_rel_error
     }
 
-    /// Bitmask of LOSSY_F_ABS, LOSSY_F_REL, LOSSY_F_DEADBAND and LOSSY_F_SWINGDOOR (0 when every row in the answer is exact).
+    /// Bitmask of LOSSY_F_ABS, LOSSY_F_REL, LOSSY_F_DEADBAND, LOSSY_F_SWINGDOOR,
+    /// LOSSY_F_SUMMARY and LOSSY_F_SUMMARY_APPROX (0 when every row in the answer is exact).
     #[getter]
     fn lossy_flags(&self) -> u32 {
         self.lossy_flags
+    }
+
+    /// Rows represented by summary granules (canonical or physical GT_SUMMARY).
+    #[getter]
+    fn rows_from_summary(&self) -> u64 {
+        self.rows_from_summary
+    }
+
+    /// Summary granules read (canonical or physical GT_SUMMARY).
+    #[getter]
+    fn granules_from_summary(&self) -> u64 {
+        self.granules_from_summary
     }
 
     /// True if any lossy series contributed approximate values to the query answer.
@@ -826,7 +855,7 @@ impl QueryStats {
         format!(
             "QueryStats(elapsed_s={:?}, rows={}, rows_decoded={}, rows_from_stats={}, memtable_rows={}, bytes={}, \
              bytes_read={}, parts={}, granules={}, granules_from_stats={}, result_rows={}, max_abs_error={:?}, \
-             max_rel_error={:?}, lossy_flags={})",
+             max_rel_error={:?}, lossy_flags={}, rows_from_summary={}, granules_from_summary={})",
             self.elapsed_s,
             self.rows,
             self.rows_decoded,
@@ -840,7 +869,9 @@ impl QueryStats {
             self.result_rows,
             self.max_abs_error,
             self.max_rel_error,
-            self.lossy_flags
+            self.lossy_flags,
+            self.rows_from_summary,
+            self.granules_from_summary
         )
     }
 }
@@ -862,6 +893,8 @@ impl From<tc::QueryStats> for QueryStats {
             max_abs_error: s.max_abs_error,
             max_rel_error: s.max_rel_error,
             lossy_flags: s.lossy_flags,
+            rows_from_summary: s.rows_from_summary,
+            granules_from_summary: s.granules_from_summary,
         }
     }
 }
@@ -1291,6 +1324,140 @@ impl From<tc::LossyBound> for LossyBound {
     }
 }
 
+/// Per-series age-based summary policy (`tsdb_summary_policy`).
+#[cfg_attr(not(feature = "embedded"), pyclass(frozen, skip_from_py_object, module = "tsdb_client"))]
+#[cfg_attr(feature = "embedded", pyclass(frozen, skip_from_py_object, module = "tsdb_embedded"))]
+#[derive(Clone, Copy)]
+pub struct SummaryPolicy {
+    pub inner: tc::SummaryPolicy,
+}
+
+#[pymethods]
+impl SummaryPolicy {
+    #[new]
+    #[pyo3(signature = (summarize_after_ms = 0, interval_ms = 0))]
+    fn new(summarize_after_ms: i64, interval_ms: i64) -> Self {
+        Self { inner: tc::SummaryPolicy { summarize_after_ms, interval_ms } }
+    }
+
+    /// Returns a disabled (lossless) summary policy.
+    #[staticmethod]
+    fn disabled() -> Self {
+        Self { inner: tc::SummaryPolicy::disabled() }
+    }
+
+    /// Age threshold in ms (`0` = disabled).
+    #[getter]
+    fn summarize_after_ms(&self) -> i64 {
+        self.inner.summarize_after_ms
+    }
+
+    /// Summary bucket interval in ms (`0` when disabled).
+    #[getter]
+    fn interval_ms(&self) -> i64 {
+        self.inner.interval_ms
+    }
+
+    /// True if summarization is enabled.
+    #[getter]
+    fn is_enabled(&self) -> bool {
+        self.inner.is_enabled()
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other.extract::<PyRef<'_, SummaryPolicy>>().is_ok_and(|o| o.inner == self.inner)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SummaryPolicy(summarize_after_ms={}, interval_ms={})",
+            self.inner.summarize_after_ms, self.inner.interval_ms
+        )
+    }
+}
+
+impl From<tc::SummaryPolicy> for SummaryPolicy {
+    fn from(inner: tc::SummaryPolicy) -> Self {
+        Self { inner }
+    }
+}
+
+/// Active rule-based age summary policy (`tsdb_summary_rule`).
+#[cfg_attr(not(feature = "embedded"), pyclass(frozen, module = "tsdb_client"))]
+#[cfg_attr(feature = "embedded", pyclass(frozen, module = "tsdb_embedded"))]
+pub struct SummaryRule {
+    inner: tc::SummaryRule,
+}
+
+impl From<tc::SummaryRule> for SummaryRule {
+    fn from(inner: tc::SummaryRule) -> Self {
+        Self { inner }
+    }
+}
+
+#[pymethods]
+impl SummaryRule {
+    /// Monotonic per-volume summary rule id (`>= 1`).
+    #[getter]
+    fn id(&self) -> u64 {
+        self.inner.id
+    }
+
+    /// Volume index (`0` = root).
+    #[getter]
+    fn volume(&self) -> u32 {
+        self.inner.volume
+    }
+
+    /// Rule flags (`0` = future-only, `LOSSY_RULE_EXISTING` = existing + future).
+    #[getter]
+    fn flags(&self) -> u32 {
+        self.inner.flags
+    }
+
+    /// True if the rule also applies to existing matching series.
+    #[getter]
+    fn existing(&self) -> bool {
+        (self.inner.flags & tc::LOSSY_RULE_EXISTING) != 0
+    }
+
+    /// Selector string (`all`, `prefix:...`, `name:...`, or `glob:...`).
+    #[getter]
+    fn selector(&self) -> String {
+        match &self.inner.selector {
+            tc::LossySelector::All => "all".to_owned(),
+            tc::LossySelector::Prefix(p) => format!("prefix:{p}"),
+            tc::LossySelector::Name(p) => format!("name:{p}"),
+            tc::LossySelector::Glob(p) => format!("glob:{p}"),
+        }
+    }
+
+    /// First local series id created after the rule was recorded (`0` over the network).
+    #[getter]
+    fn first_id(&self) -> u32 {
+        self.inner.first_id
+    }
+
+    /// Summary policy applied by the rule.
+    #[getter]
+    fn policy(&self) -> SummaryPolicy {
+        SummaryPolicy::from(self.inner.policy)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SummaryRule(id={}, volume={}, selector={:?}, existing={}, first_id={}, policy=SummaryPolicy(summarize_after_ms={}, interval_ms={}))",
+            self.inner.id,
+            self.inner.volume,
+            self.selector(),
+            self.existing(),
+            self.inner.first_id,
+            self.inner.policy.summarize_after_ms,
+            self.inner.policy.interval_ms
+        )
+    }
+}
+
 /// UTC milliseconds representable by Python's ``datetime.datetime`` (0001-01-01 to 9999-12-31).
 const PY_DATETIME_MIN_MS: i64 = -62_135_596_800_000;
 const PY_DATETIME_MAX_MS: i64 = 253_402_300_799_999;
@@ -1428,11 +1595,18 @@ pub fn add_result_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LossyConfig>()?;
     m.add_class::<LossyBound>()?;
     m.add_class::<LossyRule>()?;
+    m.add_class::<SummaryPolicy>()?;
+    m.add_class::<SummaryRule>()?;
     m.add_class::<SeriesFilter>()?;
     m.add("LOSSY_F_ABS", tc::LOSSY_F_ABS)?;
     m.add("LOSSY_F_REL", tc::LOSSY_F_REL)?;
     m.add("LOSSY_F_DEADBAND", tc::LOSSY_F_DEADBAND)?;
     m.add("LOSSY_F_SWINGDOOR", tc::LOSSY_F_SWINGDOOR)?;
+    m.add("LOSSY_F_SUMMARY", tc::LOSSY_F_SUMMARY)?;
+    m.add("LOSSY_F_SUMMARY_APPROX", tc::LOSSY_F_SUMMARY_APPROX)?;
+    m.add("SUMMARY_MIN_HORIZON_MS", tc::SUMMARY_MIN_HORIZON_MS)?;
+    m.add("SUMMARY_MIN_INTERVAL_MS", tc::SUMMARY_MIN_INTERVAL_MS)?;
+    m.add("SUMMARY_MAX_INTERVAL_MS", tc::SUMMARY_MAX_INTERVAL_MS)?;
     m.add("LOSSY_TS_NOW", tc::LOSSY_TS_NOW)?;
     m.add("LOSSY_TS_ALL", tc::LOSSY_TS_ALL)?;
     m.add("LOSSY_RULE_EXISTING", tc::LOSSY_RULE_EXISTING)?;

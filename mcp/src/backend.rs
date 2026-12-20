@@ -902,7 +902,11 @@ impl TsdbBackend for LiveBackend {
 
     fn query_range(&mut self, params: &RangeQueryParams) -> Result<RangeQueryResult, BackendError> {
         let (id, name, series_type) = self.resolve_series(&params.series)?;
-        let opts = QueryOpts { order: if params.desc { Order::Desc } else { Order::Asc }, limit: Some(params.limit) };
+        let opts = QueryOpts {
+            order: if params.desc { Order::Desc } else { Order::Asc },
+            limit: Some(params.limit),
+            approximate: false,
+        };
         let range = make_range(params.start_ms, params.end_ms);
         let rows = self.client()?.query_rows(id, range, opts)?;
 
@@ -982,6 +986,7 @@ impl TsdbBackend for LiveBackend {
                 max_gap_ms: params.max_gap_ms,
                 order,
                 limit: Some(params.limit),
+                approximate: false,
             };
             if opts.max_gap_ms < 0 {
                 opts.max_gap_ms = 0;
@@ -999,7 +1004,7 @@ impl TsdbBackend for LiveBackend {
             };
             AggregateBuckets::Twa(raw.into_iter().map(TwaResultBucket::from).collect())
         } else {
-            let opts = QueryOpts { order, limit: Some(params.limit) };
+            let opts = QueryOpts { order, limit: Some(params.limit), approximate: false };
             let raw = match &params.spec {
                 BucketSpec::Single => c.query_agg_ex(id, range, 0, opts)?,
                 BucketSpec::FixedMs(ms) => c.query_agg_ex(id, range, *ms, opts)?,

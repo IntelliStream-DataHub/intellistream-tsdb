@@ -295,6 +295,23 @@ final class Native {
             JAVA_LONG.withName("max_gap_ms"))
             .withName("tsdb_lossy");
 
+    /** tsdb_summary_policy: summarize_after_ms (long), interval_ms (long). */
+    static final StructLayout SUMMARY_POLICY = MemoryLayout.structLayout(
+            JAVA_LONG.withName("summarize_after_ms"),
+            JAVA_LONG.withName("interval_ms"))
+            .withName("tsdb_summary_policy");
+
+    /** tsdb_summary_rule: id (long), volume (int), flags (int), sel_kind (int), first_id (int), policy, pattern. */
+    static final StructLayout SUMMARY_RULE = MemoryLayout.structLayout(
+            JAVA_LONG.withName("id"),
+            JAVA_INT.withName("volume"),
+            JAVA_INT.withName("flags"),
+            JAVA_INT.withName("sel_kind"),
+            JAVA_INT.withName("first_id"),
+            SUMMARY_POLICY.withName("policy"),
+            MemoryLayout.sequenceLayout(ai.intellistream.tsdb.SummaryRule.PAT_MAX, JAVA_BYTE).withName("pattern"))
+            .withName("tsdb_summary_rule");
+
     /* tsdb_multi_kind and the trim flags */
     static final int MULTI_VALUES = 1, MULTI_BUCKETS = 2, MULTI_SPREAD = 3, MULTI_TWA = 4, MULTI_LTTB = 5;
     static final int MULTI_TRIM_LO = 1, MULTI_TRIM_HI = 2;
@@ -588,6 +605,16 @@ final class Native {
     static final MethodHandle LOSSY_RULE_DROP = fn("tsdb_lossy_rule_drop",
             i(PTR, JAVA_INT, JAVA_LONG));
     static final MethodHandle LOSSY_RULE_LIST = fn("tsdb_lossy_rule_list",
+            i(PTR, JAVA_INT, PTR, SIZE_T, PTR));
+    static final MethodHandle SERIES_SET_SUMMARY = fn("tsdb_series_set_summary",
+            i(PTR, JAVA_LONG, PTR));
+    static final MethodHandle SERIES_SUMMARY = fn("tsdb_series_summary",
+            i(PTR, JAVA_LONG, PTR));
+    static final MethodHandle SUMMARY_RULE_ADD = fn("tsdb_summary_rule_add",
+            i(PTR, JAVA_INT, JAVA_INT, PTR, PTR, JAVA_INT, PTR));
+    static final MethodHandle SUMMARY_RULE_DROP = fn("tsdb_summary_rule_drop",
+            i(PTR, JAVA_INT, JAVA_LONG));
+    static final MethodHandle SUMMARY_RULE_LIST = fn("tsdb_summary_rule_list",
             i(PTR, JAVA_INT, PTR, SIZE_T, PTR));
     static final MethodHandle INSERT_SERIES_VALUES_EX = fn("tsdb_insert_series_values_ex",
             i(PTR, JAVA_LONG, PTR, PTR, SIZE_T, JAVA_INT));

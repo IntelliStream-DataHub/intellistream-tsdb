@@ -616,7 +616,12 @@ static bool lossy_summary_rec_unpack(const uint8_t rec[LOSSY_SUMMARY_REC_SIZE], 
     int64_t after, iv;
     memcpy(&after, rec + 8, 8);
     memcpy(&iv, rec + 24, 8);
-    if (after < 0 || iv < 0 || (after == 0 && iv != 0) || (after > 0 && iv == 0))
+    /* (after == 0, iv == 0): disabled, no interval lock.
+     * (after == 0, iv > 0): disabled, locked_interval_ms = iv (atomic lock record).
+     * (after > 0, iv > 0): active policy. */
+    if (after < 0 || iv < 0 || (after > 0 && iv == 0))
+        return false;
+    if (iv > 0 && (iv < TSDB_SUMMARY_MIN_INTERVAL_MS || iv > TSDB_SUMMARY_MAX_INTERVAL_MS || 86400000LL % iv != 0))
         return false;
     if (sid)
         *sid = load32(rec + 4);
@@ -1930,12 +1935,12 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
             if (rc != 0)
                 break;
             db->lossy.sum[sid].summarize_after_ms = pol.summarize_after_ms;
-            db->lossy.sum[sid].interval_ms = pol.interval_ms;
+            db->lossy.sum[sid].interval_ms = pol.summarize_after_ms > 0 ? pol.interval_ms : 0;
             if (pol.interval_ms > 0)
                 db->lossy.sum[sid].locked_interval_ms = pol.interval_ms;
             db->lossy.sum[sid].has_explicit = true;
             db->lossy.sum[sid].next_off = off + LOSSY_SUMMARY_REC_SIZE;
-            if (pol.summarize_after_ms > 0)
+            if (pol.summarize_after_ms > 0 || pol.interval_ms > 0)
                 any_summary = true;
             prev_sid = UINT32_MAX;
             prev_create = false;
@@ -5635,8 +5640,17 @@ static int series_set_summary_impl(eng *db, uint32_t sid, const tsdb_summary_pol
     int stype = eng_series_type(db, sid);
     if (stype < 0)
         return TSDB_ERR_NOTFOUND;
-    if (!lossy_summary_pol_valid(stype, pol, db->partition_ms))
+    bool is_lock_rec = is_replica && pol->summarize_after_ms == 0 && pol->interval_ms > 0;
+    if (is_lock_rec) {
+        tsdb_summary_policy probe = {.summarize_after_ms = lossy_summary_min_horizon_ms(),
+                                     .interval_ms = pol->interval_ms};
+        if (probe.summarize_after_ms < pol->interval_ms)
+            probe.summarize_after_ms = pol->interval_ms;
+        if (!lossy_summary_pol_valid(stype, &probe, db->partition_ms))
+            return TSDB_ERR_INVALID;
+    } else if (!lossy_summary_pol_valid(stype, pol, db->partition_ms)) {
         return TSDB_ERR_INVALID;
+    }
 
     bool pinned = false;
     pthread_mutex_lock(&db->lossy_lock);
@@ -5701,12 +5715,12 @@ static int series_set_summary_impl(eng *db, uint32_t sid, const tsdb_summary_pol
     rc = sum_reserve_locked(&db->lossy, sid);
     if (rc == 0) {
         db->lossy.sum[sid].summarize_after_ms = pol->summarize_after_ms;
-        db->lossy.sum[sid].interval_ms = pol->interval_ms;
+        db->lossy.sum[sid].interval_ms = pol->summarize_after_ms > 0 ? pol->interval_ms : 0;
         if (pol->interval_ms > 0)
             db->lossy.sum[sid].locked_interval_ms = pol->interval_ms;
         db->lossy.sum[sid].has_explicit = true;
         db->lossy.sum[sid].next_off = off + LOSSY_SUMMARY_REC_SIZE;
-        if (pol->summarize_after_ms > 0)
+        if (pol->summarize_after_ms > 0 || pol->interval_ms > 0)
             atomic_store_explicit(&db->has_summary, true, memory_order_release);
         atomic_fetch_add_explicit(&db->sum_gen, 1, memory_order_release);
     }
@@ -5735,6 +5749,91 @@ out_unlock:
 int eng_series_set_summary(eng *db, uint32_t sid, const tsdb_summary_policy *pol)
 {
     return series_set_summary_impl(db, sid, pol, false, 0);
+}
+
+int eng_series_summary_lock_iv(eng *db, uint32_t sid, int64_t locked_iv)
+{
+    if (!db || locked_iv <= 0)
+        return TSDB_ERR_INVALID;
+    int stype = eng_series_type(db, sid);
+    if (stype < 0)
+        return TSDB_ERR_NOTFOUND;
+    tsdb_summary_policy probe = {.summarize_after_ms = lossy_summary_min_horizon_ms(), .interval_ms = locked_iv};
+    if (probe.summarize_after_ms < locked_iv)
+        probe.summarize_after_ms = locked_iv;
+    if (!lossy_summary_pol_valid(stype, &probe, db->partition_ms))
+        return TSDB_ERR_INVALID;
+    /* Write a single atomic disabled-but-locked LOSSY_REC_SUMMARY record {after=0, iv=locked_iv}
+     * so there is never an enable-then-disable window that could summarize imported raw rows. */
+    tsdb_summary_policy lock_rec = {.summarize_after_ms = 0, .interval_ms = locked_iv};
+    bool pinned = false;
+    int rc = 0;
+    pthread_mutex_lock(&db->lossy_lock);
+    if (eng_check(db) != 0 || db->lossy.broken) {
+        rc = TSDB_ERR_IO;
+        goto out_unlock;
+    }
+    pthread_rwlock_rdlock(&db->lossy_rw);
+    int64_t cur_locked = (sid < db->lossy.sum_cap) ? db->lossy.sum[sid].locked_interval_ms : 0;
+    int64_t cur_iv = (sid < db->lossy.sum_cap) ? db->lossy.sum[sid].interval_ms : 0;
+    pthread_rwlock_unlock(&db->lossy_rw);
+    if (cur_locked == locked_iv || cur_iv == locked_iv)
+        goto out_unlock;
+    if (cur_locked != 0) {
+        rc = TSDB_ERR_INVALID;
+        goto out_unlock;
+    }
+    rc = lossy_ensure_file_locked(db, false);
+    if (rc != 0)
+        goto out_unlock;
+    uint64_t off = db->lossy.size;
+    if (eng_jr(db)) {
+        lossy_pin_begin(db);
+        pinned = true;
+        rc = lossy_emit_summary_marker_locked(db, sid, &lock_rec, off);
+        if (rc != 0) {
+            lossy_pin_end(db, rc);
+            pinned = false;
+            goto out_unlock;
+        }
+    }
+    uint8_t rec[LOSSY_SUMMARY_REC_SIZE];
+    lossy_summary_rec_pack(rec, off, sid, &lock_rec);
+    ssize_t wr = pwrite(db->lossy.fd, rec, LOSSY_SUMMARY_REC_SIZE, (off_t)off);
+    if (wr != LOSSY_SUMMARY_REC_SIZE || (db->opt.fsync && tsdb_fdatasync(db->lossy.fd) != 0)) {
+        db->lossy.broken = true;
+        eng_fail(db, "append summary lock record to LOSSY",
+                 wr >= 0 && wr != LOSSY_SUMMARY_REC_SIZE ? ENOSPC : errno);
+        if (pinned)
+            lossy_pin_end(db, TSDB_ERR_IO);
+        rc = TSDB_ERR_IO;
+        goto out_unlock;
+    }
+    db->lossy.size = off + LOSSY_SUMMARY_REC_SIZE;
+    db->lossy.nonfiner_size = db->lossy.size;
+    pthread_rwlock_wrlock(&db->lossy_rw);
+    rc = sum_reserve_locked(&db->lossy, sid);
+    if (rc == 0) {
+        db->lossy.sum[sid].locked_interval_ms = locked_iv;
+        db->lossy.sum[sid].has_explicit = true;
+        db->lossy.sum[sid].next_off = off + LOSSY_SUMMARY_REC_SIZE;
+        atomic_store_explicit(&db->has_summary, true, memory_order_release);
+        atomic_fetch_add_explicit(&db->sum_gen, 1, memory_order_release);
+    }
+    pthread_rwlock_unlock(&db->lossy_rw);
+    if (rc != 0) {
+        db->lossy.broken = true;
+        eng_fail(db, "commit summary lock in memory", ENOMEM);
+        if (pinned)
+            lossy_pin_end(db, TSDB_ERR_IO);
+        rc = TSDB_ERR_IO;
+        goto out_unlock;
+    }
+    if (pinned)
+        lossy_pin_end(db, 0);
+out_unlock:
+    pthread_mutex_unlock(&db->lossy_lock);
+    return rc;
 }
 
 int eng_series_summary_get(eng *db, uint32_t sid, tsdb_summary_policy *out)

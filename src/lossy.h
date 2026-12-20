@@ -208,6 +208,7 @@ bool lossy_summary_type_ok(int type);
 bool lossy_summary_pol_valid(int type, const tsdb_summary_policy *pol, int64_t partition_ms);
 int eng_series_set_summary(struct eng *db, uint32_t sid, const tsdb_summary_policy *pol);
 int eng_series_summary_get(struct eng *db, uint32_t sid, tsdb_summary_policy *out);
+int eng_series_summary_lock_iv(struct eng *db, uint32_t sid, int64_t locked_iv);
 bool eng_series_has_summary(const struct eng *db, uint32_t sid);
 void summary_note_phys_batch(struct eng *db, const uint32_t *sids, const int64_t *ts_max, size_t n);
 int eng_summary_rule_validate(uint32_t sel_kind, const char *pattern, const tsdb_summary_policy *pol, uint32_t flags,

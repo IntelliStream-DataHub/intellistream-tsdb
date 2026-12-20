@@ -372,6 +372,16 @@ static void usage(void)
             "                                     add rule (default --volume all; also --server)\n"
             "  lossy rule drop <id> [--volume N]  drop a lossy rule by id (default --volume 0; also --server)\n"
             "  lossy rule list [--volume N|all]   list active lossy rules (default --volume all; also --server)\n"
+            "  summarize set <series> (--after DUR --interval DUR | off | --disable)\n"
+            "                                     set or disable age-based summary policy; also --server\n"
+            "  summarize get <series>             show a series' summary policy; also --server\n"
+            "  summarize rule add (--all | --prefix P | --name N | --glob G) --after DUR --interval DUR\n"
+            "                     [--existing] [--volume N|all]\n"
+            "                                     add summary rule (default --volume all; also --server)\n"
+            "  summarize rule drop <id> [--volume N]\n"
+            "                                     drop a summary rule by id (default --volume 0; also --server)\n"
+            "  summarize rule list [--volume N|all]\n"
+            "                                     list active summary rules (default --volume all; also --server)\n"
             "  requantize [SERIES | --all] [--spec SPEC] [--dry-run] [--force]\n"
             "                                     offline rewrite of on-disk parts using active lossy setting\n"
             "                                     (or --spec); --dry-run estimates bytes & checks >10%% guard\n"
@@ -858,6 +868,9 @@ static void print_lossy_notice(const tsdb_query_stats *st)
         fprintf(stderr,
                 "rows filtered (swinging door ±%.12g): counts, sums and plain means count kept rows only; use the TWA\n",
                 st->max_abs_error);
+    if ((st->lossy_flags & TSDB_LOSSY_F_SUMMARY) != 0 || st->rows_from_summary > 0)
+        fprintf(stderr, "rows answered from summaries: %" PRIu64 "%s\n", st->rows_from_summary,
+                (st->lossy_flags & TSDB_LOSSY_F_SUMMARY_APPROX) ? " (approximate)" : "");
 }
 
 /* What the query did, as ClickHouse's client reports it, plus where the rows came from. */
@@ -945,7 +958,7 @@ static int cmd_query_impl(tsdb *db, tsdbc *c, int argc, char **argv)
     /* positional arguments, then --tz, --desc, --limit anywhere after them */
     const char *pos[5] = {0};
     int npos = 0;
-    tsdb_query_opts q = {TSDB_ASC, 0};
+    tsdb_query_opts q = {TSDB_ASC, 0, 0};
     const char *zone = NULL;
     tsdb_twa_opts tw = {.method = TSDB_TWA_STEP, .order = TSDB_ASC};
     for (int i = 0; i < argc; i++) {
@@ -958,7 +971,10 @@ static int cmd_query_impl(tsdb *db, tsdbc *c, int argc, char **argv)
             }
         } else if (strcmp(argv[i], "--desc") == 0)
             q.order = TSDB_DESC;
-        else if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) {
+        else if (strcmp(argv[i], "--approximate") == 0) {
+            q.flags |= TSDB_QOPT_APPROXIMATE;
+            tw.flags |= TSDB_QOPT_APPROXIMATE;
+        } else if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) {
             /* digits only: "abc" would be 0 (no limit) and "-1" the largest number */
             const char *l = argv[++i];
             char *e;
@@ -2221,6 +2237,218 @@ static int lossy_rule_exec(tsdb *db, tsdbc *c, int n, char **a)
     }
     usage();
     return 2;
+}
+
+static void print_summary_rule(const tsdb_summary_rule *r)
+{
+    const char *kn = "all";
+    if (r->sel_kind == TSDB_LOSSY_SEL_PREFIX)
+        kn = "prefix";
+    else if (r->sel_kind == TSDB_LOSSY_SEL_NAME)
+        kn = "name";
+    else if (r->sel_kind == TSDB_LOSSY_SEL_GLOB)
+        kn = "glob";
+    printf("%" PRIu64 "\tvol=%u\t", r->id, r->volume);
+    if (r->sel_kind == TSDB_LOSSY_SEL_ALL)
+        printf("all");
+    else
+        printf("%s:%s", kn, r->pattern);
+    printf("\tafter=%" PRId64 "ms\tinterval=%" PRId64 "ms\t%s\n", r->policy.summarize_after_ms, r->policy.interval_ms,
+           (r->flags & TSDB_LOSSY_RULE_EXISTING) ? "existing+future" : "future");
+}
+
+static int summarize_rule_exec(tsdb *db, tsdbc *c, int n, char **a)
+{
+    if (n < 1)
+        usage();
+    const char *verb = a[0];
+    int rc = 0;
+    if (strcmp(verb, "add") == 0) {
+        uint32_t sk = UINT32_MAX, vol = TSDB_LOSSY_RULE_ALL_VOLUMES, flags = 0;
+        const char *pat = "";
+        int64_t after = -1, iv = -1;
+        for (int i = 1; i < n; i++) {
+            if (strcmp(a[i], "--all") == 0) {
+                if (sk != UINT32_MAX)
+                    usage();
+                sk = TSDB_LOSSY_SEL_ALL;
+                pat = "";
+            } else if (strcmp(a[i], "--prefix") == 0 && i + 1 < n) {
+                if (sk != UINT32_MAX)
+                    usage();
+                sk = TSDB_LOSSY_SEL_PREFIX;
+                pat = a[++i];
+            } else if (strcmp(a[i], "--name") == 0 && i + 1 < n) {
+                if (sk != UINT32_MAX)
+                    usage();
+                sk = TSDB_LOSSY_SEL_NAME;
+                pat = a[++i];
+            } else if (strcmp(a[i], "--glob") == 0 && i + 1 < n) {
+                if (sk != UINT32_MAX)
+                    usage();
+                sk = TSDB_LOSSY_SEL_GLOB;
+                pat = a[++i];
+            } else if (strcmp(a[i], "--after") == 0 && i + 1 < n) {
+                if (!parse_interval(a[++i], &after) || after <= 0)
+                    usage();
+            } else if (strcmp(a[i], "--interval") == 0 && i + 1 < n) {
+                if (!parse_interval(a[++i], &iv) || iv <= 0)
+                    usage();
+            } else if (strcmp(a[i], "--existing") == 0) {
+                flags |= TSDB_LOSSY_RULE_EXISTING;
+            } else if (strcmp(a[i], "--volume") == 0 && i + 1 < n) {
+                if (!parse_lossy_volume(a[++i], &vol))
+                    usage();
+            } else {
+                usage();
+            }
+        }
+        if (sk == UINT32_MAX || after <= 0 || iv <= 0)
+            usage();
+        tsdb_summary_policy pol = {after, iv};
+        uint64_t rid = 0;
+        rc = c ? tsdbc_summary_rule_add(c, vol, sk, pat, &pol, flags, &rid)
+               : tsdb_summary_rule_add(db, vol, sk, pat, &pol, flags, &rid);
+        if (rc != 0)
+            die("summarize rule add", rc);
+        if (vol == TSDB_LOSSY_RULE_ALL_VOLUMES)
+            printf("ok\tvol=all\tafter=%" PRId64 "ms\tinterval=%" PRId64 "ms\t%s\n", after, iv,
+                   (flags & TSDB_LOSSY_RULE_EXISTING) ? "existing+future" : "future");
+        else
+            printf("%" PRIu64 "\tvol=%u\tafter=%" PRId64 "ms\tinterval=%" PRId64 "ms\t%s\n", rid, vol, after, iv,
+                   (flags & TSDB_LOSSY_RULE_EXISTING) ? "existing+future" : "future");
+        return 0;
+    }
+    if (strcmp(verb, "drop") == 0) {
+        if (n < 2 || !(a[1][0] >= '0' && a[1][0] <= '9'))
+            usage();
+        char *end = NULL;
+        errno = 0;
+        unsigned long long rid = strtoull(a[1], &end, 10);
+        if (errno || !end || end == a[1] || *end != '\0' || rid == 0)
+            usage();
+        uint32_t vol = 0;
+        for (int i = 2; i < n; i++) {
+            if (strcmp(a[i], "--volume") == 0 && i + 1 < n) {
+                if (!parse_lossy_volume(a[++i], &vol) || vol == TSDB_LOSSY_RULE_ALL_VOLUMES)
+                    usage();
+            } else {
+                usage();
+            }
+        }
+        rc = c ? tsdbc_summary_rule_drop(c, vol, (uint64_t)rid) : tsdb_summary_rule_drop(db, vol, (uint64_t)rid);
+        if (rc != 0)
+            die("summarize rule drop", rc);
+        printf("dropped\t%llu\tvol=%u\n", rid, vol);
+        return 0;
+    }
+    if (strcmp(verb, "list") == 0) {
+        uint32_t vol = TSDB_LOSSY_RULE_ALL_VOLUMES;
+        for (int i = 1; i < n; i++) {
+            if (strcmp(a[i], "--volume") == 0 && i + 1 < n) {
+                if (!parse_lossy_volume(a[++i], &vol))
+                    usage();
+            } else {
+                usage();
+            }
+        }
+        size_t cnt = 0;
+        rc = c ? tsdbc_summary_rule_list(c, vol, NULL, 0, &cnt) : tsdb_summary_rule_list(db, vol, NULL, 0, &cnt);
+        if (rc != 0)
+            die("summarize rule list", rc);
+        if (cnt == 0)
+            return 0;
+        tsdb_summary_rule *rules = malloc(cnt * sizeof *rules);
+        if (!rules)
+            die("summarize rule list", TSDB_ERR_NOMEM);
+        size_t got = cnt;
+        rc = c ? tsdbc_summary_rule_list(c, vol, rules, cnt, &got) : tsdb_summary_rule_list(db, vol, rules, cnt, &got);
+        if (rc != 0) {
+            free(rules);
+            die("summarize rule list", rc);
+        }
+        for (size_t i = 0; i < got && i < cnt; i++)
+            print_summary_rule(&rules[i]);
+        free(rules);
+        return 0;
+    }
+    usage();
+    return 2;
+}
+
+static int summarize_exec(tsdb *db, tsdbc *c, int n, char **a)
+{
+    if (n < 1)
+        usage();
+    if (strcmp(a[0], "rule") == 0)
+        return summarize_rule_exec(db, c, n - 1, a + 1);
+    if (strcmp(a[0], "get") == 0) {
+        if (n != 2)
+            usage();
+        tsdb_sid id;
+        int rc = c ? tsdbc_series(c, a[1], 0, &id) : tsdb_series_lookup(db, a[1], &id);
+        if (rc != 0)
+            die(a[1], rc);
+        tsdb_summary_policy pol = {0, 0};
+        rc = c ? tsdbc_series_summary(c, id, &pol) : tsdb_series_summary(db, id, &pol);
+        if (rc != 0)
+            die(a[1], rc);
+        if (pol.summarize_after_ms == 0 && pol.interval_ms == 0)
+            printf("%s\toff\n", a[1]);
+        else
+            printf("%s\tafter=%" PRId64 "ms\tinterval=%" PRId64 "ms\n", a[1], pol.summarize_after_ms, pol.interval_ms);
+        return 0;
+    }
+    if (strcmp(a[0], "set") == 0) {
+        if (n < 3)
+            usage();
+        const char *sname = a[1];
+        bool disable = false;
+        int64_t after = -1, iv = -1;
+        for (int i = 2; i < n; i++) {
+            if (strcmp(a[i], "off") == 0 || strcmp(a[i], "--disable") == 0) {
+                disable = true;
+            } else if (strcmp(a[i], "--after") == 0 && i + 1 < n) {
+                if (!parse_interval(a[++i], &after) || after <= 0)
+                    usage();
+            } else if (strcmp(a[i], "--interval") == 0 && i + 1 < n) {
+                if (!parse_interval(a[++i], &iv) || iv <= 0)
+                    usage();
+            } else {
+                usage();
+            }
+        }
+        if (disable && (after >= 0 || iv >= 0))
+            usage();
+        if (!disable && (after <= 0 || iv <= 0))
+            usage();
+        tsdb_sid id;
+        int rc = c ? tsdbc_series(c, sname, 0, &id) : tsdb_series_lookup(db, sname, &id);
+        if (rc != 0)
+            die(sname, rc);
+        tsdb_summary_policy pol = disable ? (tsdb_summary_policy){0, 0} : (tsdb_summary_policy){after, iv};
+        rc = c ? tsdbc_series_set_summary(c, id, &pol) : tsdb_series_set_summary(db, id, &pol);
+        if (rc != 0)
+            die(sname, rc);
+        if (disable)
+            printf("%s\toff\n", sname);
+        else
+            printf("%s\tafter=%" PRId64 "ms\tinterval=%" PRId64 "ms\n", sname, pol.summarize_after_ms, pol.interval_ms);
+        return 0;
+    }
+    usage();
+    return 2;
+}
+
+static int summarize_online(const char *server, const char *login, const char *pwfile, int n, char **a)
+{
+    tsdbc *c;
+    int rc = cli_connect(server, login, pwfile, &c);
+    if (rc)
+        exit(rc);
+    rc = summarize_exec(NULL, c, n, a);
+    tsdbc_close(c);
+    return rc;
 }
 
 static int lossy_online(const char *server, const char *login, const char *pwfile, int n, char **a)
@@ -4131,8 +4359,8 @@ int main(int argc, char **argv)
             return st < 0 ? 1 : st;
         }
     }
-    if (strcmp(argv[1], "create") == 0 || strcmp(argv[1], "lossy") == 0 || strcmp(argv[1], "query") == 0 ||
-        strcmp(argv[1], "latest") == 0) {
+    if (strcmp(argv[1], "create") == 0 || strcmp(argv[1], "lossy") == 0 || strcmp(argv[1], "summarize") == 0 ||
+        strcmp(argv[1], "query") == 0 || strcmp(argv[1], "latest") == 0) {
         int online = 0, has_pwfile = 0;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--server") == 0 || strncmp(argv[i], "--server=", 9) == 0)
@@ -4198,6 +4426,8 @@ int main(int argc, char **argv)
                 rc = create_online(server, login, pwfile, nr, rest);
             } else if (strcmp(argv[1], "lossy") == 0) {
                 rc = lossy_online(server, login, pwfile, nr, rest);
+            } else if (strcmp(argv[1], "summarize") == 0) {
+                rc = summarize_online(server, login, pwfile, nr, rest);
             } else {
                 tsdbc *c;
                 rc = cli_connect(server, login, pwfile, &c);
@@ -4272,6 +4502,10 @@ int main(int argc, char **argv)
                   (strcmp(cmd, "retention") == 0 && argc > 4) ||
                   (strcmp(cmd, "lossy") == 0 && argc > 4 &&
                    !(argc >= 5 && strcmp(argv[3], "rule") == 0 && strcmp(argv[4], "list") == 0)) ||
+                  (strcmp(cmd, "summarize") == 0 && argc > 3 &&
+                   (strcmp(argv[3], "set") == 0 ||
+                    (argc > 4 && strcmp(argv[3], "rule") == 0 &&
+                     (strcmp(argv[4], "add") == 0 || strcmp(argv[4], "drop") == 0)))) ||
                   (strcmp(cmd, "feed") == 0 && argc > 3 && strcmp(argv[3], "info") != 0);
     tsdb_options o;
     tsdb_options_init(&o);
@@ -4345,6 +4579,10 @@ int main(int argc, char **argv)
             printf("\t%s", lb);
         }
         putchar('\n');
+    } else if (strcmp(cmd, "summarize") == 0) {
+        rc = summarize_exec(db, NULL, argc - 3, argv + 3);
+        tsdb_close(db);
+        return rc;
     } else if (strcmp(cmd, "lossy") == 0) {
         if (argc < 4)
             usage();

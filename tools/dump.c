@@ -39,6 +39,8 @@
 #include <zstd.h>
 
 #include "../src/compat.h" /* tsdb_fsync (macOS: with the drive cache flush) */
+#include "../src/summary.h"
+#include "../src/lossy.h"
 
 #ifdef __APPLE__
 /* No syncfs, and sync() only starts the writeback without waiting for it, so a fresh import cannot be written with
@@ -66,14 +68,21 @@
 #define DUMP_NAME_MAX 65536       /* bytes of a series, path or state name */
 #define DUMP_STATES_SPLIT (1u << 20) /* this exporter starts a new STATES record beyond this many bytes */
 
-enum { REC_SERIES = 1, REC_STATES = 2, REC_CHUNK = 3, REC_END = 4, REC_TRAILER = 5, REC_LOSSY = 6 };
+enum { REC_SERIES = 1, REC_STATES = 2, REC_CHUNK = 3, REC_END = 4, REC_TRAILER = 5, REC_LOSSY = 6, REC_SUMMARY = 7 };
 #define REC_LOSSY_F_MAXGAP 1u
+#define REC_SUMMARY_SUB_POLICY 0u
+#define REC_SUMMARY_SUB_GRANULES 1u
+#define REC_SUMMARY_VER 1u
+#define REC_SUMMARY_POL_BYTES 28u
+#define REC_SUMMARY_GRAN_HDR 8u
+#define REC_SUMMARY_GRAN_BYTES 168u
+#define DUMP_SUMMARY_BATCH_MAX 4096u
 enum { REC_F_OPTIONAL = 1 };
 enum { CHUNK_F_NULLS = 1 };
 enum { COMP_NONE = 0, COMP_ZSTD = 1 };
 
 static const char *const type_name[] = {"float32", "float64", "int64", "bool", "state", "counter"};
-static const unsigned type_width[] = {4, 8, 8, 1, 4, 8};
+static const unsigned dump_type_width[] = {4, 8, 8, 1, 4, 8};
 
 #ifdef TSDB_TEST_HOOKS
 void (*dump_test_after_lossy_rec)(tsdb *db, tsdb_sid id);
@@ -611,7 +620,7 @@ static int ex_chunk(exporter *x)
     put_varint(r, ((uint64_t)x->ts[0] << 1) ^ (uint64_t)(x->ts[0] >> 63));
     for (size_t i = 1; i < x->n; i++)
         put_varint(r, (uint64_t)x->ts[i] - (uint64_t)x->ts[i - 1]);
-    unsigned w = type_width[x->type];
+    unsigned w = dump_type_width[x->type];
     buf_need(r, x->n * w);
     for (unsigned k = 0; k < w; k++) {
         uint8_t *plane = r->p + r->n + k * x->n;
@@ -650,7 +659,7 @@ static int ex_chunk(exporter *x)
 static int ex_rows(void *arg, const int64_t *ts, const tsdb_values *v, size_t n)
 {
     exporter *x = arg;
-    unsigned w = type_width[x->type];
+    unsigned w = dump_type_width[x->type];
     for (size_t i = 0; i < n;) {
         size_t k = n - i < DUMP_CHUNK_ROWS - x->n ? n - i : DUMP_CHUNK_ROWS - x->n;
         memcpy(x->ts + x->n, ts + i, k * 8);
@@ -698,6 +707,135 @@ static void export_usage(void)
 
 /* One series of the export: its record, then its rows in chunks, then its end record. Returns non-zero to stop
  * tsdb_series_foreach, with the error in x->rc (0 when the export stopped for x->failed). */
+static int ex_raw_slots(void *arg, const int64_t *ts, const void *v, size_t n)
+{
+    exporter *x = arg;
+    unsigned w = dump_type_width[x->type];
+    const uint8_t *src = v;
+    for (size_t i = 0; i < n;) {
+        size_t k = n - i < DUMP_CHUNK_ROWS - x->n ? n - i : DUMP_CHUNK_ROWS - x->n;
+        memcpy(x->ts + x->n, ts + i, k * 8);
+        memcpy(x->val + x->n * w, src + i * w, k * w);
+        for (size_t j = 0; j < k; j++) {
+            size_t d = x->n + j;
+            bool ok = true;
+            if (x->type == TSDB_FLOAT32) {
+                uint32_t u;
+                memcpy(&u, src + (i + j) * w, 4);
+                ok = u != TSDB_NULL_F32_BITS;
+            } else if (x->type == TSDB_FLOAT64) {
+                uint64_t u;
+                memcpy(&u, src + (i + j) * w, 8);
+                ok = u != TSDB_NULL_F64_BITS;
+            } else if (x->type == TSDB_INT64 || x->type == TSDB_COUNTER) {
+                uint64_t u;
+                memcpy(&u, src + (i + j) * w, 8);
+                ok = u != (uint64_t)INT64_MIN;
+            }
+            if (d % 8 == 0)
+                x->valid[d >> 3] = 0;
+            x->valid[d >> 3] |= (uint8_t)(ok << (d & 7));
+            if (!ok) {
+                memset(x->val + d * w, 0, w);
+                x->nulls = true;
+                x->s_nulls++;
+            }
+        }
+        x->n += k;
+        x->s_rows += k;
+        i += k;
+        if (x->n == DUMP_CHUNK_ROWS) {
+            int rc = ex_chunk(x);
+            if (rc)
+                return rc;
+        }
+    }
+    return 0;
+}
+
+static void put_sum_granule(buf *p, int type, const granule *g)
+{
+    bool is_flt = (type == TSDB_FLOAT32 || type == TSDB_FLOAT64);
+    uint64_t mn = 0, mx = 0, slo = 0, m2 = 0;
+    int64_t shi = 0;
+    uint64_t sq1 = 0, sq2 = 0;
+    if (is_flt) {
+        memcpy(&mn, &g->fmin, 8);
+        memcpy(&mx, &g->fmax, 8);
+        memcpy(&slo, &g->fsum, 8);
+        memcpy(&m2, &g->fm2, 8);
+    } else {
+        mn = (uint64_t)g->imin;
+        mx = (uint64_t)g->imax;
+        slo = g->isum_lo;
+        shi = g->isum_hi;
+        m2 = g->isq0;
+        sq1 = g->isq1;
+        sq2 = g->isq2;
+    }
+    uint64_t twf = 0, twl = 0, tws = 0, twln = 0;
+    memcpy(&twf, &g->tw_first, 8);
+    memcpy(&twl, &g->tw_last, 8);
+    memcpy(&tws, &g->tw_step, 8);
+    memcpy(&twln, &g->tw_lin, 8);
+    put_u64(p, (uint64_t)g->ts_min);
+    put_u64(p, (uint64_t)g->ts_max);
+    put_u32(p, g->count);
+    put_u32(p, g->nulls);
+    put_u64(p, mn);
+    put_u64(p, mx);
+    put_u64(p, slo);
+    put_u64(p, (uint64_t)shi);
+    put_u64(p, m2);
+    put_u64(p, sq1);
+    put_u64(p, sq2);
+    put_u64(p, twf);
+    put_u64(p, twl);
+    put_u64(p, tws);
+    put_u64(p, twln);
+    put_u64(p, g->tw_step_ms);
+    put_u64(p, g->tw_lin_ms);
+    put_u32(p, g->tw_gap);
+    put_u32(p, g->tw_flags);
+    put_u64(p, g->sum_first_bits);
+    put_u64(p, g->sum_last_bits);
+    put_u64(p, g->sum_lnn_delta);
+    put_u64(p, g->sum_lnn_bits);
+}
+
+static int ex_summary_emit(void *arg, const tsdb_summary_policy *pol, int64_t locked_iv, const summary_list *sums)
+{
+    exporter *x = arg;
+    buf *p = &x->rec;
+    /* Non-optional REC_SUMMARY (flags == 0): older readers must refuse instead of silently dropping summaries. */
+    if (pol->summarize_after_ms > 0 || pol->interval_ms > 0 || locked_iv > 0) {
+        p->n = 0;
+        put_u8(p, REC_SUMMARY_SUB_POLICY);
+        put_u8(p, REC_SUMMARY_VER);
+        put_u16(p, 0);
+        put_u64(p, (uint64_t)pol->summarize_after_ms);
+        put_u64(p, (uint64_t)pol->interval_ms);
+        put_u64(p, (uint64_t)(locked_iv > 0 ? locked_iv : pol->interval_ms));
+        ex_record(x, REC_SUMMARY, p);
+        if (x->failed)
+            return TSDB_ERR_IO;
+    }
+    for (size_t off = 0; sums && off < sums->n; off += DUMP_SUMMARY_BATCH_MAX) {
+        size_t cnt = sums->n - off > DUMP_SUMMARY_BATCH_MAX ? DUMP_SUMMARY_BATCH_MAX : sums->n - off;
+        p->n = 0;
+        put_u8(p, REC_SUMMARY_SUB_GRANULES);
+        put_u8(p, REC_SUMMARY_VER);
+        put_u16(p, 0);
+        put_u32(p, (uint32_t)cnt);
+        for (size_t i = 0; i < cnt; i++)
+            put_sum_granule(p, x->type, &sums->e[off + i].g);
+        ex_record(x, REC_SUMMARY, p);
+        if (x->failed)
+            return TSDB_ERR_IO;
+    }
+    return 0;
+}
+
 static int ex_series(void *ctx, tsdb_sid id)
 {
     exporter *x = ctx;
@@ -719,15 +857,6 @@ static int ex_series(void *ctx, tsdb_sid id)
     if ((rc = tsdb_series_type(db, id, &x->type)) != 0 || (rc = tsdb_series_flags(db, id, &sflags)) != 0 ||
         (rc = tsdb_get_retention(db, id, &keep)) != 0)
         return x->rc = rc;
-    tsdb_summary_policy spol;
-    if ((rc = tsdb_series_summary(db, id, &spol)) != 0)
-        return x->rc = rc;
-    if (spol.summarize_after_ms > 0 || spol.interval_ms > 0) {
-        char e[256];
-        fprintf(stderr, "tsdb: export: series %s uses age summaries (REC_SUMMARY export not yet supported)\n",
-                esc(name, e, sizeof e));
-        return x->rc = TSDB_ERR_INVALID;
-    }
     buf *p = &x->rec;
     p->n = 0;
     put_str32(p, name);
@@ -736,7 +865,7 @@ static int ex_series(void *ctx, tsdb_sid id)
     put_u64(p, (uint64_t)keep);
     put_u8(p, (uint8_t)sflags);
     ex_record(x, REC_SERIES, p);
-    /* Optional REC_LOSSY right after REC_SERIES (before STATES and CHUNK), stream version stays 1. */
+    /* Optional REC_LOSSY right after REC_SERIES (before STATES, SUMMARY and CHUNK), stream version stays 1. */
     tsdb_lossy hist[TSDB_LOSSY_HISTORY_MAX];
     size_t nhist = 0;
     if (x->type == TSDB_FLOAT32 || x->type == TSDB_FLOAT64) {
@@ -778,17 +907,10 @@ static int ex_series(void *ctx, tsdb_sid id)
     x->s_chunks = 0;
     if (x->named)
         memset(x->named, 0, x->named_cap / 8);
-    rc = tsdb_query_values(db, id, x->from, x->to, NULL, ex_rows, x);
-    if (!rc) {
-        tsdb_query_stats qs = {0};
-        tsdb_last_query_stats(&qs);
-        if (qs.rows_from_summary > 0 || (qs.lossy_flags & TSDB_LOSSY_F_SUMMARY)) {
-            char e[256];
-            fprintf(stderr, "tsdb: export: series %s uses age summaries (REC_SUMMARY export not yet supported)\n",
-                    esc(name, e, sizeof e));
-            return x->rc = TSDB_ERR_INVALID;
-        }
-    }
+    bool has_sum = false;
+    rc = summary_db_export(db, id, x->from, x->to, &has_sum, ex_summary_emit, ex_raw_slots, x);
+    if (!rc && !has_sum)
+        rc = tsdb_query_values(db, id, x->from, x->to, NULL, ex_rows, x);
     if (!rc)
         rc = ex_chunk(x);
     if (rc)
@@ -1133,6 +1255,10 @@ typedef struct series_span {
     int64_t lo, hi; /* [first_ts, last_ts + 1) when lo < hi; 0..0 when the series has no rows */
 } series_span;
 
+typedef struct imp_sum_span {
+    int64_t lo, hi; /* [lo, hi) for each imported REC_SUMMARY granule/interval */
+} imp_sum_span;
+
 typedef struct importer {
     tsdb *db;
 #ifndef TSDB_FUZZ_H
@@ -1181,6 +1307,14 @@ typedef struct importer {
     bool has_lossy;      /* REC_LOSSY seen for this series */
     tsdb_lossy lossy[TSDB_LOSSY_HISTORY_MAX];
     size_t lossy_n;
+    bool has_summary_pol;
+    bool has_summary_gran;
+    bool sum_pol_pending; /* defer activating summarize_after_ms > 0 until im_end after raw rows flush */
+    tsdb_summary_policy sum_pol;
+    int64_t sum_locked_iv;
+    int64_t sum_last_ts_max;
+    imp_sum_span *sum_spans;
+    size_t sum_spans_n, sum_spans_cap;
     char *name, *path;
     char vpath[PATH_MAX]; /* its volume in the target */
     tsdb_type type;
@@ -1985,7 +2119,7 @@ static int im_write(importer *im, size_t n)
         if (!n)
             return 0;
 #endif
-        unsigned w = type_width[im->btype];
+        unsigned w = dump_type_width[im->btype];
         for (size_t off = 0; off < n; off += NET_BATCH_ROWS) {
             size_t m = n - off < NET_BATCH_ROWS ? n - off : NET_BATCH_ROWS;
             tsdb_values v = {im->btype, im->val + off * w, im->nulls ? im->valid + off / 8 : NULL};
@@ -2104,7 +2238,27 @@ static int im_series_prepare(importer *im)
             return IFAIL(im, "series %s: server speaks protocol %u; importing %s requires protocol 17", name, ver,
                          im->has_lossy ? "a lossy series" : "--exact");
     }
+    if (im->server && !im->skip && (im->has_summary_pol || im->has_summary_gran))
+        return IFAIL(im, "series %s: importing REC_SUMMARY over --server is not supported; import into a local database directory",
+                     name);
 #endif
+    /* §7.5: refuse REC_SUMMARY into an existing series without a matching summary policy BEFORE modifying anything. */
+    if (im->apply && (im->has_summary_pol || im->has_summary_gran) && im->series_exists && !im->skip && im->db) {
+        tsdb_summary_policy tpol = {0, 0};
+        int64_t tlocked = 0;
+        int rc = tsdb_series_summary(im->db, im->id, &tpol);
+        if (rc != 0)
+            return IFAIL(im, "series %s: reading target summary policy: %s", name, tsdb_strerror(rc));
+        if ((rc = summary_db_locked_iv(im->db, im->id, &tlocked)) != 0)
+            return IFAIL(im, "series %s: reading target summary interval: %s", name, tsdb_strerror(rc));
+        int64_t eff_siv = im->sum_pol.interval_ms > 0 ? im->sum_pol.interval_ms : im->sum_locked_iv;
+        if (tpol.interval_ms == 0 || (eff_siv > 0 && tpol.interval_ms != eff_siv) ||
+            (tlocked > 0 && eff_siv > 0 && tlocked != eff_siv))
+            return IFAIL(im,
+                         "series %s: cannot import REC_SUMMARY into existing series without matching summary policy "
+                         "(target interval %" PRId64 " ms, stream interval %" PRId64 " ms)",
+                         name, tpol.interval_ms, eff_siv);
+    }
     /* X5: in apply pass, check target lossy history BEFORE modifying retention, deleting, or writing any row.
      * For declared filter entries (A3), extend the checked range end to the stream's range end (`im->to`). */
     if (im->apply && im->has_lossy && im->series_exists && !im->skip && im_has_target(im)) {
@@ -2189,6 +2343,16 @@ static int im_series_prepare(importer *im)
                 im->t_created++;
                 if (im->keep && (rc = tsdb_set_retention(im->db, im->id, im->keep)) != 0)
                     return IFAIL(im, "series %s: setting its retention: %s", name, tsdb_strerror(rc));
+                if (im->has_summary_pol &&
+                    (im->sum_pol.summarize_after_ms > 0 || im->sum_pol.interval_ms > 0 || im->sum_locked_iv > 0)) {
+                    /* MUST-FIX 1: validate policy/partition_ms upfront, but defer activating summarize_after_ms > 0
+                     * until im_end after all raw REC_CHUNK rows are written so moved horizons never reject raw tail. */
+                    if ((rc = summary_db_validate_policy(im->db, im->id, &im->sum_pol, im->sum_locked_iv)) != 0)
+                        return IFAIL(im, "series %s: incompatible summary policy for target volume: %s", name,
+                                     tsdb_strerror(rc));
+                    if (im->sum_pol.summarize_after_ms > 0 || im->sum_pol.interval_ms > 0)
+                        im->sum_pol_pending = true;
+                }
             } else if (im->replacing) {
                 if (!im->no_retention && (rc = tsdb_set_retention(im->db, im->id, im->retention)) != 0)
                     return IFAIL(im, "series %s: setting its retention: %s", name, tsdb_strerror(rc));
@@ -2239,6 +2403,186 @@ static int im_lossy(importer *im, cur *c)
     return 0;
 }
 
+static bool sum_iv_valid(int64_t iv)
+{
+    return iv >= TSDB_SUMMARY_MIN_INTERVAL_MS && iv <= TSDB_SUMMARY_MAX_INTERVAL_MS && 86400000LL % iv == 0;
+}
+
+static bool imp_sum_spans_hit(const imp_sum_span *sp, size_t n, int64_t ts)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (sp[mid].hi <= ts)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < n && ts >= sp[lo].lo && ts < sp[lo].hi;
+}
+
+static int im_summary(importer *im, cur *c)
+{
+    char e[256];
+    if (!im->in_series)
+        return IFAIL(im, "record %u (summary) is out of place: the stream is damaged", im->seq);
+    if (!lossy_summary_type_ok(im->type))
+        return IFAIL(im, "record %u (summary) on unsupported series type: the stream is damaged", im->seq);
+    uint8_t sub = take_u8(c);
+    uint8_t ver = take_u8(c);
+    uint16_t rsv = take_u16(c);
+    if (c->bad || ver != REC_SUMMARY_VER || rsv != 0)
+        return IFAIL(im, "record %u (summary) is damaged", im->seq);
+    if (sub == REC_SUMMARY_SUB_POLICY) {
+        if (im->series_ready || im->has_summary_pol || im->has_summary_gran || im->s_chunks > 0)
+            return IFAIL(im, "record %u (summary policy) is out of place: the stream is damaged", im->seq);
+        int64_t after = (int64_t)take_u64(c);
+        int64_t iv = (int64_t)take_u64(c);
+        int64_t liv = (int64_t)take_u64(c);
+        if (c->bad || c->p != c->end || after < 0 || iv < 0 || liv < 0)
+            return IFAIL(im, "record %u (summary policy) is damaged", im->seq);
+        if (after == 0 && iv == 0 && liv == 0)
+            return IFAIL(im, "record %u (summary policy) is empty: the stream is damaged", im->seq);
+        if ((after > 0) != (iv > 0))
+            return IFAIL(im, "record %u (summary policy) is damaged", im->seq);
+        if (iv > 0) {
+            int64_t min_h = lossy_summary_min_horizon_ms();
+            if (!sum_iv_valid(iv) || after < min_h || after < iv)
+                return IFAIL(im, "record %u (summary policy) has invalid horizon or interval", im->seq);
+        }
+        if (liv > 0 && (!sum_iv_valid(liv) || (iv > 0 && liv != iv)))
+            return IFAIL(im, "record %u (summary policy) has invalid locked interval", im->seq);
+        im->has_summary_pol = true;
+        im->sum_pol = (tsdb_summary_policy){after, iv};
+        im->sum_locked_iv = liv;
+        return 0;
+    }
+    if (sub != REC_SUMMARY_SUB_GRANULES)
+        return IFAIL(im, "record %u (summary) has unknown subkind %u: import it with a newer tsdb", im->seq, sub);
+    if (im->s_chunks > 0)
+        return IFAIL(im, "record %u (summary granules) follows raw rows: the stream is damaged", im->seq);
+    if (!im->has_summary_pol || (im->sum_pol.interval_ms <= 0 && im->sum_locked_iv <= 0))
+        return IFAIL(im, "record %u (summary granules) has no preceding summary policy with interval", im->seq);
+    uint32_t count = take_u32(c);
+    if (c->bad || count == 0 || count > DUMP_SUMMARY_BATCH_MAX ||
+        (size_t)(c->end - c->p) != (size_t)count * REC_SUMMARY_GRAN_BYTES)
+        return IFAIL(im, "record %u (summary granules) is damaged", im->seq);
+    granule *gs = calloc(count, sizeof *gs);
+    if (!gs)
+        return IFAIL(im, "out of memory");
+    bool is_flt = (im->type == TSDB_FLOAT32 || im->type == TSDB_FLOAT64);
+    int64_t eff_iv = im->sum_pol.interval_ms > 0 ? im->sum_pol.interval_ms : im->sum_locked_iv;
+    for (uint32_t i = 0; i < count; i++) {
+        granule *g = &gs[i];
+        g->ts_min = (int64_t)take_u64(c);
+        g->ts_max = (int64_t)take_u64(c);
+        g->count = take_u32(c);
+        g->nulls = take_u32(c);
+        uint64_t mn = take_u64(c);
+        uint64_t mx = take_u64(c);
+        uint64_t slo = take_u64(c);
+        int64_t shi = (int64_t)take_u64(c);
+        uint64_t m2 = take_u64(c);
+        uint64_t sq1 = take_u64(c);
+        uint64_t sq2 = take_u64(c);
+        uint64_t twf = take_u64(c);
+        uint64_t twl = take_u64(c);
+        uint64_t tws = take_u64(c);
+        uint64_t twln = take_u64(c);
+        g->tw_step_ms = take_u64(c);
+        g->tw_lin_ms = take_u64(c);
+        g->tw_gap = take_u32(c);
+        g->tw_flags = take_u32(c);
+        g->sum_first_bits = take_u64(c);
+        g->sum_last_bits = take_u64(c);
+        g->sum_lnn_delta = take_u64(c);
+        g->sum_lnn_bits = take_u64(c);
+        if (is_flt) {
+            if (shi != 0 || sq1 != 0 || sq2 != 0) {
+                free(gs);
+                return IFAIL(im, "record %u (summary granules) has non-zero integer fields on float series", im->seq);
+            }
+            memcpy(&g->fmin, &mn, 8);
+            memcpy(&g->fmax, &mx, 8);
+            memcpy(&g->fsum, &slo, 8);
+            memcpy(&g->fm2, &m2, 8);
+        } else {
+            g->imin = (int64_t)mn;
+            g->imax = (int64_t)mx;
+            g->isum_lo = slo;
+            g->isum_hi = shi;
+            g->isq0 = m2;
+            g->isq1 = sq1;
+            g->isq2 = sq2;
+        }
+        memcpy(&g->tw_first, &twf, 8);
+        memcpy(&g->tw_last, &twl, 8);
+        memcpy(&g->tw_step, &tws, 8);
+        memcpy(&g->tw_lin, &twln, 8);
+        if (c->bad || !granule_summary_valid(g) || g->ts_min < im->from || g->ts_max >= im->to ||
+            g->ts_max >= INT64_MAX) {
+            free(gs);
+            return IFAIL(im, "record %u (summary granules) has an invalid granule", im->seq);
+        }
+        if (im->has_summary_gran && g->ts_min <= im->sum_last_ts_max) {
+            free(gs);
+            return IFAIL(im, "record %u (summary granules): granules overlap or are out of order", im->seq);
+        }
+        if (eff_iv > 0 && summary_iv_start(g->ts_min, eff_iv) != summary_iv_start(g->ts_max, eff_iv)) {
+            free(gs);
+            return IFAIL(im, "record %u (summary granules): granule crosses summary interval boundary", im->seq);
+        }
+        int64_t sp_lo = eff_iv > 0 ? summary_iv_start(g->ts_min, eff_iv) : g->ts_min;
+        int64_t sp_hi = eff_iv > 0 ? summary_iv_end(g->ts_max, eff_iv) : sat_add(g->ts_max, 1);
+        if (im->sum_spans_n > 0 && sp_lo < im->sum_spans[im->sum_spans_n - 1].hi) {
+            free(gs);
+            return IFAIL(im, "record %u (summary granules): granules overlap summary intervals", im->seq);
+        }
+        if (im->sum_spans_n == im->sum_spans_cap) {
+            size_t nc = im->sum_spans_cap ? im->sum_spans_cap * 2 : 16;
+            imp_sum_span *ns = realloc(im->sum_spans, nc * sizeof *ns);
+            if (!ns) {
+                free(gs);
+                return IFAIL(im, "out of memory");
+            }
+            im->sum_spans = ns;
+            im->sum_spans_cap = nc;
+        }
+        im->sum_spans[im->sum_spans_n++] = (imp_sum_span){sp_lo, sp_hi};
+        im->sum_last_ts_max = g->ts_max;
+        im->has_summary_gran = true;
+    }
+    if (c->bad || c->p != c->end) {
+        free(gs);
+        return IFAIL(im, "record %u (summary granules) is damaged", im->seq);
+    }
+    if (im->apply && !im->skip) {
+        if (!im->series_ready && im_series_prepare(im)) {
+            free(gs);
+            return -1;
+        }
+        if (im->replacing && !im->deleted && im->db) {
+            int rc = tsdb_delete_range(im->db, im->id, im->from, im->to);
+            if (rc != 0) {
+                free(gs);
+                return IFAIL(im, "series %s: deleting existing range for --replace: %s", esc(im->name, e, sizeof e),
+                             tsdb_strerror(rc));
+            }
+            im->deleted = true;
+        }
+        if (im->db) {
+            int rc = summary_db_import(im->db, im->id, im->sum_locked_iv, gs, count);
+            if (rc != 0) {
+                free(gs);
+                return IFAIL(im, "series %s: importing summary granules: %s", esc(im->name, e, sizeof e),
+                             tsdb_strerror(rc));
+            }
+        }
+    }
+    free(gs);
+    return 0;
+}
+
 static int im_series(importer *im, cur *c)
 {
     char e1[256];
@@ -2271,6 +2615,13 @@ static int im_series(importer *im, cur *c)
     im->series_exists = false;
     im->has_lossy = false;
     im->lossy_n = 0;
+    im->has_summary_pol = false;
+    im->has_summary_gran = false;
+    im->sum_pol_pending = false;
+    im->sum_pol = (tsdb_summary_policy){0, 0};
+    im->sum_locked_iv = 0;
+    im->sum_last_ts_max = INT64_MIN;
+    im->sum_spans_n = 0;
     im->skip = im->created = im->written = im->any_rows = im->replacing = im->deleted = false;
     im->first_ts = im->last_ts = 0;
     im->s_rows = im->s_nulls = im->s_expired = 0;
@@ -2400,7 +2751,7 @@ static int im_chunk(importer *im, cur *c)
         return -1;
     uint32_t rows = take_u32(c), raw_len = take_u32(c);
     uint8_t comp = take_u8(c);
-    unsigned w = type_width[im->type];
+    unsigned w = dump_type_width[im->type];
     if (c->bad || rows == 0 || rows > DUMP_CHUNK_MAX || raw_len > 1 + (size_t)rows * (10 + w + 1))
         return IFAIL(im, "record %u (rows) is damaged", im->seq);
     const uint8_t *raw;
@@ -2440,6 +2791,8 @@ static int im_chunk(importer *im, cur *c)
                            : (im->any_rows && (strict_ts ? t <= im->last_ts : t < im->last_ts));
         if (bad_order || t < im->from || t >= im->to || t == TSDB_TS_MAX)
             return IFAIL(im, "record %u (rows): times out of order or out of range: the stream is damaged", im->seq);
+        if (im->has_summary_gran && imp_sum_spans_hit(im->sum_spans, im->sum_spans_n, t))
+            return IFAIL(im, "record %u (rows): raw rows overlap summary granules: the stream is damaged", im->seq);
         if (i == 0 && !im->any_rows)
             im->first_ts = t;
         if (write)
@@ -2563,7 +2916,7 @@ static int im_end(importer *im, cur *c)
         }
     }
     if (im->apply && im->replacing && !im->deleted) { /* the whole series in one batch: replaced atomically */
-        tsdb_values v = {im->type, im->val + im->cur0 * type_width[im->type], NULL};
+        tsdb_values v = {im->type, im->val + im->cur0 * dump_type_width[im->type], NULL};
         if (im->nulls) /* cur0 is 0 here: the batch was written before the series began */
             v.valid = im->valid;
         uint32_t wf = (im->bexact && !dump_lossy_mutant("importreplaceround")) ? TSDB_WRITE_EXACT : 0;
@@ -2573,6 +2926,16 @@ static int im_end(importer *im, cur *c)
         im->t_written_rows += im->n - im->cur0;
         im->n = im->cur0;
         im->nulls = false;
+    }
+    if (im->apply && !im->skip && im->db && im->sum_pol_pending) {
+        /* Flush this series' raw rows BEFORE activating summarize_after_ms > 0 (MUST-FIX 1). */
+        if (im->n > im->cur0 && im_insert(im))
+            return -1;
+        int rc = tsdb_series_set_summary(im->db, im->id, &im->sum_pol);
+        if (rc != 0)
+            return IFAIL(im, "series %s: setting its summary policy: %s", esc(im->name, e, sizeof e),
+                         tsdb_strerror(rc));
+        im->sum_pol_pending = false;
     }
     if (im->report && im->s_expired) {
         if (im->t_expired_series < 20)
@@ -2609,6 +2972,13 @@ static int im_pass(importer *im, bool magic_read)
     im->series_exists = false;
     im->has_lossy = false;
     im->lossy_n = 0;
+    im->has_summary_pol = false;
+    im->has_summary_gran = false;
+    im->sum_pol_pending = false;
+    im->sum_pol = (tsdb_summary_policy){0, 0};
+    im->sum_locked_iv = 0;
+    im->sum_last_ts_max = INT64_MIN;
+    im->sum_spans_n = 0;
     im->n = im->cur0 = 0;
     im->bexact = false;
     im->nulls = false;
@@ -2651,6 +3021,11 @@ static int im_pass(importer *im, bool magic_read)
             break;
         case REC_LOSSY:
             rc = im_lossy(im, &c);
+            break;
+        case REC_SUMMARY:
+            if (h[1] & REC_F_OPTIONAL)
+                return IFAIL(im, "record %u (summary) must not be marked optional: the stream is damaged", im->seq);
+            rc = im_summary(im, &c);
             break;
         case REC_STATES:
             rc = im_states(im, &c);
@@ -3652,6 +4027,7 @@ int dump_import_main(const char *dir, int argc, char **argv, FILE **csv)
     free(im.codes);
     free(im.names);
     free(im.spans);
+    free(im.sum_spans);
     free(im.rec.p);
     free(im.raw.p);
     free(im.name);

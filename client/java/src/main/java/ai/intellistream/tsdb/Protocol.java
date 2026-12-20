@@ -16,8 +16,10 @@ final class Protocol {
     static final int VALUES_HEADER = 16;   /* INSERT_VALUES: u32 n, u8 type, u8 flags, u16 0, u64 series */
     static final int REPLACE_HEADER = 32;  /* REPLACE_RANGE: VALUES_HEADER, then i64 start, i64 end (v7) */
     static final int SPREAD = 1;           /* QUERY_BUCKETS/QUERY_BOUNDS fields: the spread follows each bucket (v8) */
+    static final int QFIELDS_APPROX = 2;   /* QUERY_BUCKETS/QUERY_BOUNDS fields: TSDB_QOPT_APPROXIMATE (v17) */
     static final int SPREAD_ROW = 104;     /* BUCKET_ROW + f64 range, var_pop, var_samp, stddev_pop, stddev_samp */
     static final int TWA_HEADER = 60;      /* QUERY_TWA before the bounds (v6) */
+    static final int TWA_F_APPROX = 1;     /* QUERY_TWA p[27]: TSDB_QOPT_APPROXIMATE (v17) */
     static final int TWA_ROW = 40;         /* i64 start, f64 twa, f64 area, i64 covered_ms, u64 count */
     static final int STATS_REPLY = 88;     /* LAST_STATS v16: f64 elapsed_s, 10 x u64 */
     static final int STATS_REPLY_V17 = 128;/* LAST_STATS v17: v16 + f64 max_abs, f64 max_rel, u32 lossy_flags, u32 0, u64 rows_from_summary, u64 granules_from_summary */
@@ -37,6 +39,7 @@ final class Protocol {
     static final int MULTI_PER_INTERVAL = 4;
     static final int MULTI_TRIM_LO = 8;
     static final int MULTI_TRIM_HI = 16;
+    static final int MULTI_APPROX = 32;    /* TSDB_QOPT_APPROXIMATE (v17, BUCKETS/BOUNDS/TWA) */
 
     /* QUERY_LATEST (v14): u8 flags, u8 0, u16 threads, u32 n, i64 end, [i64 ends[n]], u64 ids[n]; the reply is frames of
      * i32 status, u32 first, u32 m, u8 last, 3 zero bytes, then m records of 24 bytes */
@@ -120,6 +123,14 @@ final class Protocol {
     static final byte OP_LOSSY_RULE_ADD = 61;
     static final byte OP_LOSSY_RULE_DROP = 62;
     static final byte OP_LOSSY_RULE_LIST = 63;
+    static final byte OP_SERIES_SUMMARY_SET = 64;
+    static final byte OP_SERIES_SUMMARY_GET = 65;
+    static final byte OP_SUMMARY_RULE_ADD = 66;
+    static final byte OP_SUMMARY_RULE_DROP = 67;
+    static final byte OP_SUMMARY_RULE_LIST = 68;
+    static final int SUMMARY_RULE_ADD_HDR = 32;
+    static final int SUMMARY_RULE_WIRE_HDR = 40;
+    static final int SUMMARY_RULE_REPLY_ENT = 12;
     static final int LOSSY_WIRE_REC = 32;
     static final int LOSSY_HISTORY_MAX = 64;
     static final int LOSSY_MULTI_MAX = 65536;
