@@ -520,10 +520,13 @@ class QueryStats:
         """Upper bound on relative error across any relative-error (mantissa) lossy rows in the answer (0.0 if none)."""
     @property
     def lossy_flags(self) -> int:
-        """Bitmask of LOSSY_F_ABS and LOSSY_F_REL (0 when every row in the answer is exact)."""
+        """Bitmask of LOSSY_F_ABS, LOSSY_F_REL, LOSSY_F_DEADBAND and LOSSY_F_SWINGDOOR (0 when every row in the answer is exact)."""
     @property
     def is_lossy(self) -> bool:
         """True if any lossy series contributed approximate values to the query answer."""
+    def lossy_warning(self) -> str | None:
+        """Returns a plain-text warning when the query spans a series with a declared client-side
+        deadband or swinging-door filter, or None otherwise."""
 
 @final
 class LossyConfig:
@@ -568,6 +571,34 @@ class LossyConfig:
     @property
     def max_gap_ms(self) -> int:
         """Forced-write max gap in ms for declared filter modes (0 = unbounded)."""
+
+@final
+class SeriesFilter:
+    """Stateful client-side deadband (including store-on-change) or swinging-door filter."""
+
+    @staticmethod
+    def store_on_change(max_gap_ms: int = 0) -> SeriesFilter:
+        """Creates a store-on-change filter (deadband with band = 0.0)."""
+    @staticmethod
+    def deadband(band: float, max_gap_ms: int = 0) -> SeriesFilter:
+        """Creates a deadband filter (keeps samples when |val - anchor| > band or gap >= max_gap_ms)."""
+    @staticmethod
+    def swing_door(band: float, max_gap_ms: int = 0) -> SeriesFilter:
+        """Creates a swinging-door trending (SDT) filter (band >= 0.0, max_gap_ms >= 0)."""
+    def push(self, ts: int, val: float | None) -> list[tuple[int, float | None]]:
+        """Pushes one (ts, val) sample into the filter and returns 0, 1, or 2 emitted (ts, val) tuples."""
+    def filter(self, ts: _Timestamps, values: _TypedValues) -> tuple[list[int], list[float | None]]:
+        """Filters parallel timestamp and float value sequences (supports None for nulls and numpy arrays)."""
+    def flush(self) -> tuple[int, float] | None:
+        """Emits and clears the pending swinging-door sample (if any). Returns None for deadband filters."""
+    def reset(self) -> None:
+        """Resets internal anchor/pending state and counters."""
+    @property
+    def config(self) -> LossyConfig:
+        """The filter's LossyConfig representation."""
+    @property
+    def stats(self) -> dict[str, int]:
+        """Dict of counters: {"input": int, "kept": int, "dropped": int}."""
 
 @final
 class LossyRule:

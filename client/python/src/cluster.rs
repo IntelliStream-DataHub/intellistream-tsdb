@@ -15,11 +15,10 @@ use ::tsdb_client as tc;
 use tc::{ColumnRef, ValueType};
 
 use crate::{
-    Buckets, LossyBound, LossyConfig, LossyRule, TwaBuckets, buckets, closed, column_to_py, connect_options_full,
-    group, parse_lossy_selector,
-    numpy_module, opts, parse_duration_ms, parse_timestamp_ms, points_to_py, range, retry_budget, rows_to_py, seconds,
-    series_column, to_pyerr, topology_dict, ts_column, ts_to_py, twa_opts, validate_window_args, value_type,
-    values_column,
+    Buckets, LossyBound, LossyConfig, LossyRule, SeriesFilter, TwaBuckets, buckets, closed, column_to_py,
+    connect_options_full, group, numpy_module, opts, parse_duration_ms, parse_filter_config, parse_lossy_selector,
+    parse_timestamp_ms, points_to_py, range, retry_budget, rows_to_py, seconds, series_column, to_pyerr,
+    topology_dict, ts_column, ts_to_py, twa_opts, validate_window_args, value_type, values_column,
 };
 
 /// Thread-safe, cluster-aware smart-routing client with background topology refresh and automatic reconnect.
@@ -689,6 +688,66 @@ impl ClusterClient {
     fn set_lossy(&self, py: Python<'_>, series: u64, lossy: &LossyConfig) -> PyResult<i64> {
         let cfg = lossy.inner;
         self.with(py, |c| c.set_lossy(series, &cfg))
+    }
+
+    /// Creates a float32/float64 series declaring a client-side deadband or swinging-door filter,
+    /// routed to `path`'s leader (protocol 17).
+    #[pyo3(signature = (name, value_type, filter, path=None, unique_ts=false))]
+    fn create_series_filtered(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        value_type: &str,
+        filter: &LossyConfig,
+        path: Option<&str>,
+        unique_ts: bool,
+    ) -> PyResult<u64> {
+        let ty = self::value_type(value_type)?;
+        let flags = if unique_ts { tc::SERIES_UNIQUE_TS } else { 0 };
+        let cfg = parse_filter_config(filter)?;
+        let id = self.with(py, |c| c.create_series_filtered(name, ty, path, flags, &cfg))?;
+        self.types.write().unwrap_or_else(|e| e.into_inner()).insert(id, ty);
+        Ok(id)
+    }
+
+    /// Declares a client-side deadband or swinging-door filter on an existing float series,
+    /// routed to its volume leader (protocol 17). Returns durable effective_from_ts.
+    fn declare_filter(&self, py: Python<'_>, series: u64, config: &LossyConfig) -> PyResult<i64> {
+        let cfg = parse_filter_config(config)?;
+        self.with(py, |c| c.declare_filter(series, &cfg))
+    }
+
+    /// Filters a float32/float64 sequence through `filter` (optionally flushing the pending
+    /// swinging-door sample at the end) and inserts the kept rows into `series`. Returns the row count sent.
+    #[pyo3(signature = (series, filter, ts, values, *, value_type = None, flush = false))]
+    fn insert_series_filtered(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        filter: &SeriesFilter,
+        ts: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+        value_type: Option<&str>,
+        flush: bool,
+    ) -> PyResult<usize> {
+        let ts = ts_column(ts)?;
+        let ty = match value_type {
+            Some(t) => self::value_type(t)?,
+            None => self.cached_type(py, series)?,
+        };
+        let col = values_column(values, ty)?;
+        let (ts_snap, col_snap) = (ts.snap(), col.snap());
+        filter
+            .with_staged(py, |staged| {
+                let (out_ts, out_col) = staged.filter_column(&ts_snap, ColumnRef::from(&col_snap), flush)?;
+                if !out_ts.is_empty() {
+                    let g = self.cluster.read().unwrap_or_else(|e| e.into_inner());
+                    let c = g.as_ref().ok_or_else(closed)?;
+                    c.insert_series_values(series, &out_ts, &out_col)?;
+                }
+                Ok(out_ts.len())
+            })
+            .map_err(|e| to_pyerr(py, e))
     }
 
     /// Changes the lossy setting of multiple series across cluster volumes (protocol 17, W14).

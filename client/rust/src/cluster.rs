@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use crate::SeriesId;
 use crate::client::{Client, ConnectOptions, DEFAULT_COMPRESSION};
 use crate::error::{Error, Result, Status};
+use crate::filter::{FilterConfig, SeriesFilter};
 use crate::ha::{self, DEFAULT_RETRY_BUDGET, ErrorInfo, MOVED_HANDOFF, Topology};
 use crate::latest::{Latest, LatestOpts};
 use crate::tls::ReconnectOptions;
@@ -777,6 +778,47 @@ impl ClusterClient {
     pub fn set_lossy(&self, series: SeriesId, lossy: &LossyConfig) -> Result<i64> {
         let vol = volume_of(series);
         self.exec(|| self.shared.addr_for_volume(vol), false, |c| c.set_lossy(series, lossy))
+    }
+
+    /// Creates a float32/float64 series declaring a client-side deadband or swinging-door filter,
+    /// routed to `path`'s leader (protocol 17).
+    pub fn create_series_filtered(
+        &self,
+        name: &str,
+        value_type: ValueType,
+        path: Option<&str>,
+        flags: u32,
+        filter: &FilterConfig,
+    ) -> Result<SeriesId> {
+        self.create_lossy_series(name, value_type, path, flags, &filter.to_lossy_config())
+    }
+
+    /// Declares a client-side deadband or swinging-door filter on an existing float series,
+    /// routed to its volume leader (protocol 17). Returns the durable effective `from_ts`.
+    pub fn declare_filter(&self, series: SeriesId, filter: &FilterConfig) -> Result<i64> {
+        self.exec(|| self.shared.addr_for_volume(volume_of(series)), false, |c| c.declare_filter(series, filter))
+    }
+
+    /// Filters a float32/float64 column through `filter` (optionally flushing the pending swinging-door
+    /// sample at the end) and inserts the kept rows into `series`. Returns the number of kept rows sent.
+    ///
+    /// Filter state is only committed if the insert succeeds, so failed inserts can be retried cleanly
+    /// without losing pending or anchor samples.
+    pub fn insert_series_filtered<'a>(
+        &self,
+        series: SeriesId,
+        filter: &mut SeriesFilter,
+        ts: &[i64],
+        values: impl Into<ColumnRef<'a>>,
+        flush: bool,
+    ) -> Result<usize> {
+        let mut staged = filter.clone();
+        let (out_ts, out_col) = staged.filter_column(ts, values.into(), flush)?;
+        if !out_ts.is_empty() {
+            self.insert_series_values(series, &out_ts, &out_col)?;
+        }
+        *filter = staged;
+        Ok(out_ts.len())
     }
 
     /// Changes the lossy setting of `series` across one or more cluster volumes (W14).

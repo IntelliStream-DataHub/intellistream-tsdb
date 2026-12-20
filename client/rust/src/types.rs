@@ -562,7 +562,8 @@ pub struct QueryStats {
     pub max_abs_error: f64,
     /// Upper bound on relative error across any relative-error (mantissa) lossy rows in the answer (0 if none).
     pub max_rel_error: f64,
-    /// Bitmask of [`LOSSY_F_ABS`] and [`LOSSY_F_REL`] (0 when every row in the answer is exact).
+    /// Bitmask of [`LOSSY_F_ABS`], [`LOSSY_F_REL`], [`LOSSY_F_DEADBAND`], and [`LOSSY_F_SWINGDOOR`]
+    /// (0 when every row in the answer is exact).
     pub lossy_flags: u32,
 }
 
@@ -570,6 +571,22 @@ impl QueryStats {
     /// True if any lossy series contributed approximate values to the query answer.
     pub const fn is_lossy(&self) -> bool {
         self.lossy_flags != 0
+    }
+
+    /// Returns a plain-text warning when the query spans a series with a declared client-side
+    /// deadband or swinging-door filter (`LOSSY_F_DEADBAND` / `LOSSY_F_SWINGDOOR`).
+    pub fn lossy_warning(&self) -> Option<String> {
+        let db = self.lossy_flags & LOSSY_F_DEADBAND != 0;
+        let sd = self.lossy_flags & LOSSY_F_SWINGDOOR != 0;
+        let kind = match (db, sd) {
+            (false, false) => return None,
+            (true, false) => "deadband",
+            (false, true) => "swinging-door",
+            (true, true) => "deadband and swinging-door",
+        };
+        Some(format!(
+            "Warning: series uses client-side {kind} filtering; row counts, sums, and plain means reflect stored points only — use time-weighted average (TWA) for unbiased means."
+        ))
     }
 }
 

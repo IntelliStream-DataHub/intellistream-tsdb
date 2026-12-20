@@ -153,33 +153,38 @@ struct Client {
 }
 
 impl Client {
+    /// Runs `f` on the connection state while already detached from the GIL.
+    fn with_inner_detached<T, F>(&self, f: F) -> std::result::Result<T, (tc::Error, Option<tc::ErrorInfo>)>
+    where
+        F: FnOnce(&mut Inner) -> tc::Result<T>,
+    {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| {
+            // a panic left the connection possibly in the middle of a reply: drop it
+            self.inner.clear_poison();
+            let mut g = e.into_inner();
+            g.conn = None;
+            g
+        });
+        let r = f(&mut inner);
+        // the body of an UNAVAILABLE, MOVED, PARTIAL or DROPPED reply, for the exception
+        let info = match &r {
+            Err(e) if matches!(e.code(), -13..=-10) => inner.conn.as_ref().map(|c| c.last_error().clone()),
+            _ => None,
+        };
+        // after an I/O error (a timeout included) the stream is out of step: close it unless auto_reconnect is on
+        if !self.auto_reconnect && inner.conn.as_ref().is_some_and(tc::Client::is_broken) {
+            inner.conn = None;
+        }
+        r.map_err(|e| (e, info))
+    }
+
     /// Runs `f` on the connection state with the GIL released.
     fn with_inner<T, F>(&self, py: Python<'_>, f: F) -> PyResult<T>
     where
         T: Send,
         F: FnOnce(&mut Inner) -> tc::Result<T> + Send,
     {
-        py.detach(|| {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| {
-                // a panic left the connection possibly in the middle of a reply: drop it
-                self.inner.clear_poison();
-                let mut g = e.into_inner();
-                g.conn = None;
-                g
-            });
-            let r = f(&mut inner);
-            // the body of an UNAVAILABLE, MOVED, PARTIAL or DROPPED reply, for the exception
-            let info = match &r {
-                Err(e) if matches!(e.code(), -13..=-10) => inner.conn.as_ref().map(|c| c.last_error().clone()),
-                _ => None,
-            };
-            // after an I/O error (a timeout included) the stream is out of step: close it unless auto_reconnect is on
-            if !self.auto_reconnect && inner.conn.as_ref().is_some_and(tc::Client::is_broken) {
-                inner.conn = None;
-            }
-            r.map_err(|e| (e, info))
-        })
-        .map_err(|(e, info)| to_pyerr_info(py, e, info.as_ref()))
+        py.detach(|| self.with_inner_detached(f)).map_err(|(e, info)| to_pyerr_info(py, e, info.as_ref()))
     }
 
     /// Runs `f` on the connection with the GIL released.
@@ -1880,6 +1885,67 @@ impl Client {
     fn set_lossy(&self, py: Python<'_>, series: u64, lossy: &LossyConfig) -> PyResult<i64> {
         let cfg = lossy.inner;
         self.with(py, |c| c.set_lossy(series, &cfg))
+    }
+
+    /// Creates a float32/float64 series declaring a client-side deadband or swinging-door filter (protocol 17).
+    #[pyo3(signature = (name, value_type, filter, path=None, unique_ts=false))]
+    fn create_series_filtered(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        value_type: &str,
+        filter: &LossyConfig,
+        path: Option<&str>,
+        unique_ts: bool,
+    ) -> PyResult<u64> {
+        let ty = self::value_type(value_type)?;
+        let flags = if unique_ts { tc::SERIES_UNIQUE_TS } else { 0 };
+        let cfg = parse_filter_config(filter)?;
+        self.with_inner(py, |i| {
+            let id = i.conn()?.create_series_filtered(name, ty, path, flags, &cfg)?;
+            i.types.insert(id, ty);
+            Ok(id)
+        })
+    }
+
+    /// Declares a client-side deadband or swinging-door filter on an existing float series (protocol 17).
+    /// Returns the durable effective_from_ts.
+    fn declare_filter(&self, py: Python<'_>, series: u64, config: &LossyConfig) -> PyResult<i64> {
+        let cfg = parse_filter_config(config)?;
+        self.with(py, |c| c.declare_filter(series, &cfg))
+    }
+
+    /// Filters a float32/float64 sequence through `filter` (optionally flushing the pending
+    /// swinging-door sample at the end) and inserts the kept rows into `series`. Returns the row count sent.
+    #[pyo3(signature = (series, filter, ts, values, *, value_type = None, flush = false))]
+    fn insert_series_filtered(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        filter: &SeriesFilter,
+        ts: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+        value_type: Option<&str>,
+        flush: bool,
+    ) -> PyResult<usize> {
+        let ts = ts_column(ts)?;
+        let ty = match value_type {
+            Some(t) => self::value_type(t)?,
+            None => self.with_inner(py, |i| i.series_type(series))?,
+        };
+        let col = values_column(values, ty)?;
+        let (ts_snap, col_snap) = (ts.snap(), col.snap());
+        filter
+            .with_staged(py, |staged| {
+                let (out_ts, out_col) = staged.filter_column(&ts_snap, ColumnRef::from(&col_snap), flush).map_err(
+                    |e| (e, None),
+                )?;
+                if !out_ts.is_empty() {
+                    self.with_inner_detached(|i| i.conn()?.insert_series_values(series, &out_ts, &out_col))?;
+                }
+                Ok(out_ts.len())
+            })
+            .map_err(|(e, info)| to_pyerr_info(py, e, info.as_ref()))
     }
 
     /// Changes the lossy setting of multiple series in list order (protocol 17, W14).

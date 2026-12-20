@@ -804,7 +804,7 @@ impl QueryStats {
         self.max_rel_error
     }
 
-    /// Bitmask of LOSSY_F_ABS and LOSSY_F_REL (0 when every row in the answer is exact).
+    /// Bitmask of LOSSY_F_ABS, LOSSY_F_REL, LOSSY_F_DEADBAND and LOSSY_F_SWINGDOOR (0 when every row in the answer is exact).
     #[getter]
     fn lossy_flags(&self) -> u32 {
         self.lossy_flags
@@ -814,6 +814,12 @@ impl QueryStats {
     #[getter]
     fn is_lossy(&self) -> bool {
         self.lossy_flags != 0
+    }
+
+    /// Returns a plain-text warning when the query spans a series with a declared client-side
+    /// deadband or swinging-door filter, or None otherwise.
+    fn lossy_warning(&self) -> Option<String> {
+        tc::QueryStats { lossy_flags: self.lossy_flags, ..Default::default() }.lossy_warning()
     }
 
     fn __repr__(&self) -> String {
@@ -1064,6 +1070,146 @@ pub fn parse_lossy_selector(s: &str) -> PyResult<tc::LossySelector> {
     }
 }
 
+/// Stateful client-side deadband (including store-on-change) or swinging-door filter.
+#[cfg_attr(not(feature = "embedded"), pyclass(module = "tsdb_client"))]
+#[cfg_attr(feature = "embedded", pyclass(module = "tsdb_embedded"))]
+pub struct SeriesFilter {
+    inner: std::sync::Mutex<tc::SeriesFilter>,
+}
+
+impl SeriesFilter {
+    /// Runs `f` with exclusive access to the underlying Rust [`tc::SeriesFilter`], releasing the GIL
+    /// while waiting for the mutex so concurrent Python threads never deadlock with `with_staged`.
+    pub fn with_inner<R, F>(&self, py: Python<'_>, f: F) -> R
+    where
+        R: Send,
+        F: FnOnce(&mut tc::SeriesFilter) -> R + Send,
+    {
+        py.detach(|| {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut guard)
+        })
+    }
+
+    /// Runs `f` against a cloned state while detached from the GIL and holding the filter lock,
+    /// committing the updated state only if `f` returns `Ok`. Prevents both GIL deadlocks and lost
+    /// concurrent updates during network inserts.
+    pub fn with_staged<T, E, F>(&self, py: Python<'_>, f: F) -> std::result::Result<T, E>
+    where
+        T: Send,
+        E: Send,
+        F: FnOnce(&mut tc::SeriesFilter) -> std::result::Result<T, E> + Send,
+    {
+        py.detach(|| {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut staged = guard.clone();
+            let res = f(&mut staged);
+            if res.is_ok() {
+                *guard = staged;
+            }
+            res
+        })
+    }
+}
+
+#[pymethods]
+impl SeriesFilter {
+    /// Creates a store-on-change filter (deadband with band = 0.0).
+    #[staticmethod]
+    #[pyo3(signature = (max_gap_ms = 0))]
+    fn store_on_change(max_gap_ms: i64) -> PyResult<Self> {
+        let cfg = tc::FilterConfig::store_on_change(max_gap_ms).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { inner: std::sync::Mutex::new(tc::SeriesFilter::new(cfg)) })
+    }
+
+    /// Creates a deadband filter (keeps samples when |val - anchor| > band or gap >= max_gap_ms).
+    #[staticmethod]
+    #[pyo3(signature = (band, max_gap_ms = 0))]
+    fn deadband(band: f64, max_gap_ms: i64) -> PyResult<Self> {
+        let cfg = tc::FilterConfig::deadband(band, max_gap_ms).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { inner: std::sync::Mutex::new(tc::SeriesFilter::new(cfg)) })
+    }
+
+    /// Creates a swinging-door trending (SDT) filter (band >= 0.0, max_gap_ms >= 0).
+    #[staticmethod]
+    #[pyo3(signature = (band, max_gap_ms = 0))]
+    fn swing_door(band: f64, max_gap_ms: i64) -> PyResult<Self> {
+        let cfg = tc::FilterConfig::swing_door(band, max_gap_ms).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { inner: std::sync::Mutex::new(tc::SeriesFilter::new(cfg)) })
+    }
+
+    /// Pushes one (ts, val) sample into the filter and returns 0, 1, or 2 emitted (ts, val) tuples.
+    fn push(&self, py: Python<'_>, ts: i64, val: Option<f64>) -> Vec<(i64, Option<f64>)> {
+        self.with_inner(py, |f| f.push(ts, val))
+    }
+
+    /// Filters parallel timestamp and float value sequences (supports None for nulls and numpy arrays).
+    fn filter(
+        &self,
+        py: Python<'_>,
+        ts: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+    ) -> PyResult<(Vec<i64>, Vec<Option<f64>>)> {
+        let ts_col = ts_column(ts)?;
+        let ts_snap = ts_col.snap();
+        let val_col = values_column(values, ValueType::Float64)?;
+        let val_snap = val_col.snap();
+        let col_ref = tc::ColumnRef::from(&val_snap);
+        let (out_ts, out_col) = self
+            .with_inner(py, |f| f.filter_column(&ts_snap, col_ref, false))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let out_vals = out_col
+            .to_options::<f64>()
+            .ok_or_else(|| PyValueError::new_err("unexpected non-float64 filter output"))?;
+        Ok((out_ts, out_vals))
+    }
+
+    /// Emits and clears the pending swinging-door sample (if any). Returns None for deadband filters.
+    fn flush(&self, py: Python<'_>) -> Option<(i64, f64)> {
+        self.with_inner(py, |f| f.flush())
+    }
+
+    /// Resets internal anchor/pending state and counters.
+    fn reset(&self, py: Python<'_>) {
+        self.with_inner(py, |f| f.reset());
+    }
+
+    /// The filter's LossyConfig representation.
+    #[getter]
+    fn config(&self, py: Python<'_>) -> LossyConfig {
+        LossyConfig::from(self.with_inner(py, |f| f.config().to_lossy_config()))
+    }
+
+    /// Dict of counters: {"input": int, "kept": int, "dropped": int}.
+    #[getter]
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let st = self.with_inner(py, |f| f.stats());
+        let d = PyDict::new(py);
+        d.set_item("input", st.input)?;
+        d.set_item("kept", st.kept)?;
+        d.set_item("dropped", st.dropped)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> String {
+        let (cfg, st) = self.with_inner(py, |f| (f.config(), f.stats()));
+        format!(
+            "SeriesFilter(mode={:?}, band={:?}, max_gap_ms={}, input={}, kept={}, dropped={})",
+            lossy_mode_str(cfg.mode()),
+            cfg.band(),
+            cfg.max_gap_ms(),
+            st.input,
+            st.kept,
+            st.dropped
+        )
+    }
+}
+
+/// Parses a `LossyConfig` as a validated `FilterConfig`.
+pub fn parse_filter_config(cfg: &LossyConfig) -> PyResult<tc::FilterConfig> {
+    tc::FilterConfig::from_lossy_config(&cfg.inner).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 /// Active rule-based lossy default.
 #[cfg_attr(not(feature = "embedded"), pyclass(frozen, module = "tsdb_client"))]
 #[cfg_attr(feature = "embedded", pyclass(frozen, module = "tsdb_embedded"))]
@@ -1282,6 +1428,7 @@ pub fn add_result_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LossyConfig>()?;
     m.add_class::<LossyBound>()?;
     m.add_class::<LossyRule>()?;
+    m.add_class::<SeriesFilter>()?;
     m.add("LOSSY_F_ABS", tc::LOSSY_F_ABS)?;
     m.add("LOSSY_F_REL", tc::LOSSY_F_REL)?;
     m.add("LOSSY_F_DEADBAND", tc::LOSSY_F_DEADBAND)?;

@@ -80,6 +80,7 @@ mod client;
 mod cluster;
 mod database;
 mod error;
+mod filter;
 mod fluent;
 mod ha;
 mod keepalive;
@@ -104,6 +105,7 @@ pub use cluster::{
 };
 pub use database::Database;
 pub use error::{Error, Result, Status, strerror};
+pub use filter::{FilterConfig, FilterStats, SeriesFilter};
 pub use fluent::{AggregateQuery, DownsampleQuery, PointsQuery, SpreadQuery, TimeWeightedAverageQuery};
 pub use ha::{
     DEFAULT_RETRY_BUDGET, ErrorInfo, MOVED_HANDOFF, Moved, PartialVol, TopoNode, TopoVol, Topology, Unavailable,

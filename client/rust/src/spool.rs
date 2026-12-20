@@ -36,6 +36,8 @@ use std::os::unix::io::AsRawFd;
 use crate::SeriesId;
 use crate::client::{Client, ConnectOptions, DEFAULT_COMPRESSION};
 use crate::error::{Error, Result, Status};
+use crate::filter::{FilterConfig, SeriesFilter};
+use crate::types::LOSSY_TS_NOW;
 use crate::value::{Bitmap, ColumnRef, ValueType, Values, ValuesRef};
 
 const SEG_MAGIC: &[u8; 8] = b"TSDBSPL1";
@@ -952,12 +954,45 @@ impl PeekFrame {
     }
 }
 
+struct SpoolFilterEntry {
+    filter: SeriesFilter,
+    last_vt: Option<ValueType>,
+    last_path: Option<String>,
+}
+
+fn encode_pending_point(
+    series: &str,
+    path: Option<&str>,
+    vt: ValueType,
+    ts: i64,
+    val: f64,
+    compression: i32,
+) -> Result<Vec<u8>> {
+    match vt {
+        ValueType::Float32 => {
+            let v = [val as f32];
+            encode_frame_unseq(series, path, &[ts], ColumnRef { values: ValuesRef::Float32(&v), valid: None }, compression)
+        }
+        ValueType::Float64 => {
+            let v = [val];
+            encode_frame_unseq(series, path, &[ts], ColumnRef { values: ValuesRef::Float64(&v), valid: None }, compression)
+        }
+        _ => Err(Error::InvalidArgument(format!("filter pending point requires float32 or float64, got {vt}"))),
+    }
+}
+
 struct SpoolState {
     closed: bool,
     /// An fsync (or a segment write) failed: fail-stop until reopened, see `SpoolInner::fail`.
     failed: bool,
     flush_nudge: bool,
     lock_file: Option<DirLock>,
+
+    filters: HashMap<String, SpoolFilterEntry>,
+    /// Last declared filter per series (retained when `set_filter(name, None)` clears the active
+    /// filter so already-queued filtered frames still get declared on connect).
+    decl_filters: HashMap<String, (FilterConfig, u64)>,
+    filter_gen: u64,
 
     ring: VecDeque<MemRec>,
     mem_bytes: u64,
@@ -986,6 +1021,9 @@ struct SpoolState {
     connected: bool,
     last_error_code: i32,
     last_error: Option<String>,
+    /// Last non-fatal filter declaration error per series on the current connection (preserved across
+    /// successful row acks so callers can observe denied/unsupported declarations in `stats()`).
+    decl_errors: HashMap<String, (i32, String)>,
 }
 
 impl SpoolState {
@@ -994,6 +1032,26 @@ impl SpoolState {
         if !self.failed {
             self.last_error_code = code;
             self.last_error = Some(msg);
+        }
+    }
+
+    fn note_decl_error(&mut self, series: &str, code: i32, msg: String) {
+        if !self.failed {
+            self.decl_errors.insert(series.to_owned(), (code, msg.clone()));
+            self.last_error_code = code;
+            self.last_error = Some(msg);
+        }
+    }
+
+    fn clear_ack_error(&mut self) {
+        if !self.failed {
+            if let Some((code, msg)) = self.decl_errors.values().next() {
+                self.last_error_code = *code;
+                self.last_error = Some(msg.clone());
+            } else {
+                self.last_error_code = 0;
+                self.last_error = None;
+            }
         }
     }
 }
@@ -1025,6 +1083,158 @@ struct SpoolInner {
 }
 
 impl SpoolInner {
+    fn filter_for(&self, name: &str) -> Option<(FilterConfig, u64)> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.decl_filters.get(name).copied()
+    }
+
+    fn note_decl_error(&self, series: &str, code: i32, msg: String) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.note_decl_error(series, code, msg);
+    }
+
+    fn clear_decl_error(&self, series: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.decl_errors.remove(series);
+    }
+
+    /// Wait on `space_cv` until signaled or `deadline` expires.
+    fn wait_for_space<'a>(
+        &'a self,
+        st: std::sync::MutexGuard<'a, SpoolState>,
+        deadline: Option<Instant>,
+    ) -> (std::sync::MutexGuard<'a, SpoolState>, Result<()>) {
+        match deadline {
+            None => (self.space_cv.wait(st).unwrap_or_else(|e| e.into_inner()), Ok(())),
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return (st, Err(Error::Io(io::Error::new(io::ErrorKind::TimedOut, "spool flush timed out"))));
+                }
+                let (guard, res) =
+                    self.space_cv.wait_timeout(st, dl - now).unwrap_or_else(|e| e.into_inner());
+                if res.timed_out() {
+                    (guard, Err(Error::Io(io::Error::new(io::ErrorKind::TimedOut, "spool flush timed out"))))
+                } else {
+                    (guard, Ok(()))
+                }
+            }
+        }
+    }
+
+    /// Appends one frame under the held `state` lock (never releases `st`).
+    /// Caller must ensure `frame` fits (or `allow_overflow` is true, used by `close()` under `Block`).
+    fn append_one_frame_now(&self, st: &mut SpoolState, mut frame: Vec<u8>, allow_overflow: bool) -> Result<()> {
+        let flen = frame.len() as u64;
+        if !allow_overflow && flen > self.max_bytes {
+            return Err(Error::InvalidArgument(format!(
+                "encoded record ({flen} bytes) exceeds max_bytes ({})",
+                self.max_bytes
+            )));
+        }
+
+        if !st.ring.is_empty()
+            && (st.mem_bytes + flen > self.mem_limit
+                || st.mem_bytes + st.disk_bytes + flen > self.max_bytes)
+        {
+            self.spill_ring_to_disk(st, false)?;
+        }
+
+        if !allow_overflow && self.full_policy == FullPolicy::DropOldest {
+            let cur = st.mem_bytes + st.disk_bytes;
+            if cur + flen > self.max_bytes {
+                self.evict_oldest(st, cur + flen - self.max_bytes)?;
+            }
+        }
+
+        let was_empty = st.queued_records == 0;
+        let seq = st.next_seq;
+        st.next_seq += 1;
+        stamp_frame_seq(&mut frame, seq);
+        if self.mem_limit > 0 && st.mem_bytes + flen <= self.mem_limit {
+            st.mem_bytes += flen;
+            st.ring.push_back(MemRec { seq, frame });
+        } else {
+            if !st.ring.is_empty() {
+                self.spill_ring_to_disk(st, false)?;
+            }
+            self.append_frame_to_disk(st, &frame, 1)?;
+        }
+        st.queued_records += 1;
+        if was_empty {
+            self.drain_cv.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Runs `produce(&mut st)` to stage at most one frame and commits callback state atomically
+    /// only after the frame is queued. Under `FullPolicy::Block`, compacts the ring before blocking,
+    /// sleeps on `space_cv` (respecting `deadline`), and re-runs `produce` from the latest state on wakeup.
+    fn stage_and_enqueue_one<C, P>(&self, deadline: Option<Instant>, mut produce: P) -> Result<()>
+    where
+        P: FnMut(&mut SpoolState) -> Result<(Option<Vec<u8>>, C)>,
+        C: FnOnce(&mut SpoolState),
+    {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.closed {
+                return Err(Error::Server(Status::Stopped));
+            }
+            if st.failed {
+                return Err(Error::Io(failed_err()));
+            }
+            let (frame_opt, commit) = produce(&mut st)?;
+            let Some(frame) = frame_opt else {
+                commit(&mut st);
+                return Ok(());
+            };
+            let flen = frame.len() as u64;
+            if flen > self.max_bytes {
+                return Err(Error::InvalidArgument(format!(
+                    "encoded record ({flen} bytes) exceeds max_bytes ({})",
+                    self.max_bytes
+                )));
+            }
+            if self.full_policy == FullPolicy::Block && st.mem_bytes + st.disk_bytes + flen > self.max_bytes {
+                // Compact the ring into a compressed batch before blocking, matching the C client.
+                if !st.ring.is_empty() {
+                    self.spill_ring_to_disk(&mut st, false)?;
+                }
+                if st.mem_bytes + st.disk_bytes + flen > self.max_bytes {
+                    let (guard, wr) = self.wait_for_space(st, deadline);
+                    st = guard;
+                    wr?;
+                    continue;
+                }
+            }
+            self.append_one_frame_now(&mut st, frame, false)?;
+            commit(&mut st);
+            return Ok(());
+        }
+    }
+
+    fn flush_one_pending_staged(&self, st: &SpoolState, name: &str) -> Result<Option<(Vec<u8>, SeriesFilter)>> {
+        let Some(entry) = st.filters.get(name) else {
+            return Ok(None);
+        };
+        let Some(vt) = entry.last_vt else {
+            return Ok(None);
+        };
+        let mut cloned = entry.filter.clone();
+        match cloned.flush() {
+            Some((pt, pv)) => {
+                let frame = encode_pending_point(name, entry.last_path.as_deref(), vt, pt, pv, self.compression)?;
+                Ok(Some((frame, cloned)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn pending_filter_names(&self) -> Vec<String> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.filters.keys().cloned().collect()
+    }
+
     /// Every fsync of a segment, of the cursor or of the directory after open goes through these two, so a test can
     /// fail any one of them (the call sites must each stop the spool: tests::every_failed_fsync_stops_the_spool).
     fn sync_file(&self, f: &File) -> io::Result<()> {
@@ -1897,9 +2107,91 @@ fn parse_seg_filename(name: &str) -> Option<u64> {
 
 // ------------------------------------------------------------------ drainer thread
 
-fn send_rows(
+fn create_or_lookup_series(conn: &mut Client, name: &str, vt: ValueType, p: Option<&str>) -> Result<SeriesId> {
+    match conn.series_create(name, vt, p) {
+        Ok(id) => Ok(id),
+        Err(Error::Server(Status::Invalid)) => {
+            /* Existing series may carry flags (e.g. SERIES_UNIQUE_TS); accept if type matches.
+             * Preserve the original Invalid if lookup/type reports NotFound or Invalid (e.g. an invalid
+             * volume path for a non-existent series) so permanent rejections never loop forever. */
+            match conn.series_lookup(name) {
+                Ok(existing) => match conn.series_type(existing) {
+                    Ok(actual) if actual == vt => Ok(existing),
+                    Ok(_) | Err(Error::Server(Status::NotFound | Status::Invalid)) => {
+                        Err(Error::Server(Status::Invalid))
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(Error::Server(Status::NotFound | Status::Invalid)) => Err(Error::Server(Status::Invalid)),
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn ensure_declared_filter(
+    inner: &SpoolInner,
     conn: &mut Client,
-    cache: &mut HashMap<(String, ValueType, String), SeriesId>,
+    sid: SeriesId,
+    name: &str,
+    cfg: &FilterConfig,
+    first_ts: Option<i64>,
+) -> Result<()> {
+    if conn.server_version() < 17 {
+        inner.note_decl_error(
+            name,
+            Status::Invalid.code(),
+            format!("filter declaration for {name}: server does not support protocol 17"),
+        );
+        return Ok(());
+    }
+    let lc = cfg.to_lossy_config();
+    match conn.series_lossy(sid) {
+        Ok(cur) => {
+            if cur.mode == lc.mode && cur.band.to_bits() == lc.band.to_bits() && cur.max_gap_ms == lc.max_gap_ms {
+                inner.clear_decl_error(name);
+                return Ok(());
+            }
+        }
+        // SERIES_LOSSY_GET requires R_READ while SERIES_LOSSY_SET only needs R_RETENTION:
+        // on Denied, proceed to set_lossy (the server treats identical configs as a no-op).
+        Err(Error::Server(Status::Denied)) => {}
+        Err(Error::Server(Status::Invalid)) => {
+            inner.note_decl_error(
+                name,
+                Status::Invalid.code(),
+                format!("filter declaration for {name}: {}", Status::Invalid),
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    }
+    let set_res = if let Some(ft) = first_ts.filter(|&t| t != LOSSY_TS_NOW) {
+        match conn.set_lossy(sid, &lc.from_ts(ft)) {
+            Err(Error::Server(Status::Invalid)) => conn.set_lossy(sid, &lc.from_ts(LOSSY_TS_NOW)),
+            other => other,
+        }
+    } else {
+        conn.set_lossy(sid, &lc.from_ts(LOSSY_TS_NOW))
+    };
+    match set_res {
+        Ok(_) => {
+            inner.clear_decl_error(name);
+            Ok(())
+        }
+        Err(Error::Server(s @ (Status::Invalid | Status::Denied))) => {
+            inner.note_decl_error(name, s.code(), format!("filter declaration for {name}: {s}"));
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn send_rows(
+    inner: &SpoolInner,
+    conn: &mut Client,
+    cache: &mut HashMap<(String, ValueType, String), (SeriesId, u64)>,
     name: &str,
     path: &str,
     vt: ValueType,
@@ -1908,34 +2200,72 @@ fn send_rows(
     valid: Option<&[u8]>,
 ) -> Result<()> {
     let key = (name.to_owned(), vt, path.to_owned());
-    let sid = if let Some(&id) = cache.get(&key) {
-        id
-    } else {
-        let p = if path.is_empty() { None } else { Some(path) };
-        let id = match conn.series_create(name, vt, p) {
-            Ok(id) => id,
-            Err(Error::Server(Status::Invalid)) => {
-                /* Existing series may carry flags (e.g. SERIES_UNIQUE_TS); accept if type matches.
-                 * Preserve the original Invalid if lookup/type reports NotFound or Invalid (e.g. an invalid
-                 * volume path for a non-existent series) so permanent rejections never loop forever. */
-                match conn.series_lookup(name) {
-                    Ok(existing) => match conn.series_type(existing) {
-                        Ok(actual) if actual == vt => existing,
-                        Ok(_) | Err(Error::Server(Status::NotFound | Status::Invalid)) => {
-                            return Err(Error::Server(Status::Invalid));
-                        }
-                        Err(e) => return Err(e),
-                    },
-                    Err(Error::Server(Status::NotFound | Status::Invalid)) => {
-                        return Err(Error::Server(Status::Invalid));
-                    }
-                    Err(e) => return Err(e),
+    let flt = if matches!(vt, ValueType::Float32 | ValueType::Float64) { inner.filter_for(name) } else { None };
+    let first_ts = ts.iter().copied().min();
+    let sid = match cache.get(&key).copied() {
+        Some((id, cached_gen)) => {
+            if let Some((cfg, cur_gen)) = flt {
+                if cur_gen != cached_gen {
+                    ensure_declared_filter(inner, conn, id, name, &cfg, first_ts)?;
+                    cache.insert(key, (id, cur_gen));
                 }
             }
-            Err(e) => return Err(e),
-        };
-        cache.insert(key, id);
-        id
+            id
+        }
+        None => {
+            let p = if path.is_empty() { None } else { Some(path) };
+            let (id, fgen) = if let Some((cfg, cur_gen)) = flt {
+                let lc = cfg.to_lossy_config();
+                let id = if conn.server_version() < 17 {
+                    inner.note_decl_error(
+                        name,
+                        Status::Invalid.code(),
+                        format!("filter declaration for {name}: server does not support protocol 17"),
+                    );
+                    create_or_lookup_series(conn, name, vt, p)?
+                } else {
+                    match conn.create_lossy_series(name, vt, p, 0, &lc) {
+                        Ok(id) => {
+                            inner.clear_decl_error(name);
+                            id
+                        }
+                        Err(Error::Server(decl_st @ (Status::Invalid | Status::Denied))) => {
+                            match conn.series_lookup(name) {
+                                Ok(existing) => match conn.series_type(existing) {
+                                    Ok(actual) if actual == vt => {
+                                        ensure_declared_filter(inner, conn, existing, name, &cfg, first_ts)?;
+                                        existing
+                                    }
+                                    Ok(_) | Err(Error::Server(Status::NotFound | Status::Invalid)) => {
+                                        return Err(Error::Server(Status::Invalid));
+                                    }
+                                    Err(e) => return Err(e),
+                                },
+                                Err(Error::Server(Status::NotFound)) => {
+                                    let plain_id = conn.series_create(name, vt, p)?;
+                                    inner.note_decl_error(
+                                        name,
+                                        decl_st.code(),
+                                        format!("filter declaration for {name}: {decl_st}"),
+                                    );
+                                    plain_id
+                                }
+                                Err(Error::Server(Status::Invalid)) => {
+                                    return Err(Error::Server(Status::Invalid));
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                (id, cur_gen)
+            } else {
+                (create_or_lookup_series(conn, name, vt, p)?, 0)
+            };
+            cache.insert(key, (id, fgen));
+            id
+        }
     };
 
     let mut vals = Values::new(vt);
@@ -1958,8 +2288,9 @@ enum DrainError {
 }
 
 fn send_single_frames(
+    inner: &SpoolInner,
     conn: &mut Client,
-    cache: &mut HashMap<(String, ValueType, String), SeriesId>,
+    cache: &mut HashMap<(String, ValueType, String), (SeriesId, u64)>,
     batch: &[PeekFrame],
 ) -> std::result::Result<(), DrainError> {
     let first = &batch[0];
@@ -1989,7 +2320,7 @@ fn send_single_frames(
         }
     }
 
-    send_rows(conn, cache, name, path, vt, &ts_all, &vals_all, valid_all.as_ref().map(Bitmap::as_bytes))
+    send_rows(inner, conn, cache, name, path, vt, &ts_all, &vals_all, valid_all.as_ref().map(Bitmap::as_bytes))
         .map_err(DrainError::Remote)
 }
 
@@ -1998,8 +2329,9 @@ fn is_permanent_record_error(e: &Error) -> bool {
 }
 
 fn send_batch_frame(
+    inner: &SpoolInner,
     conn: &mut Client,
-    cache: &mut HashMap<(String, ValueType, String), SeriesId>,
+    cache: &mut HashMap<(String, ValueType, String), (SeriesId, u64)>,
     frame: &PeekFrame,
 ) -> std::result::Result<(u64, u64, Option<(i32, String)>), DrainError> {
     let body_slice = &frame.payload[frame.hdr.body_off..];
@@ -2081,7 +2413,7 @@ fn send_batch_frame(
         off = sd_start + slen;
 
         let (ts, vals, valid) = unshape_to_le(sd, nrows, vt, has_valid).ok_or(DrainError::LocalCorrupt)?;
-        match send_rows(conn, cache, nm, pt, vt, &ts, &vals, valid.as_deref()) {
+        match send_rows(inner, conn, cache, nm, pt, vt, &ts, &vals, valid.as_deref()) {
             Ok(()) => drained += orig_recs,
             Err(e) if is_permanent_record_error(&e) => {
                 rejected += orig_recs;
@@ -2132,7 +2464,7 @@ fn sleep_backoff(inner: &SpoolInner, wait: Duration) {
 
 fn drainer_loop(inner: Arc<SpoolInner>) {
     let mut conn: Option<Client> = None;
-    let mut cache: HashMap<(String, ValueType, String), SeriesId> = HashMap::new();
+    let mut cache: HashMap<(String, ValueType, String), (SeriesId, u64)> = HashMap::new();
     let mut backoff = inner.initial_backoff;
     let mut rng = (Arc::as_ptr(&inner) as u64) ^ 0x9e37_79b9_7f4a_7c15;
     if rng == 0 {
@@ -2163,6 +2495,7 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                     st.reconnects += 1;
                     if !st.failed {
                         /* a fail-stop keeps its error for stats */
+                        st.decl_errors.clear();
                         st.last_error_code = 0;
                         st.last_error = None;
                     }
@@ -2212,18 +2545,14 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
 
         let c = conn.as_mut().unwrap();
         if batch.len() == 1 && (batch[0].hdr.flags & FLAG_BATCH) != 0 {
-            match send_batch_frame(c, &mut cache, &batch[0]) {
+            match send_batch_frame(&inner, c, &mut cache, &batch[0]) {
                 Ok((bd, br, perm)) => {
                     let bseq = batch[0].seq;
                     let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some((code, msg)) = perm {
                         st.note_error(code, msg);
                     } else {
-                        if !st.failed {
-                            /* a fail-stop keeps its error for stats */
-                            st.last_error_code = 0;
-                            st.last_error = None;
-                        }
+                        st.clear_ack_error();
                     }
                     inner.ack_up_to(&mut st, bseq, false, Some((bd, br)));
                     backoff = inner.initial_backoff;
@@ -2252,15 +2581,11 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
             }
         }
 
-        match send_single_frames(c, &mut cache, &batch) {
+        match send_single_frames(&inner, c, &mut cache, &batch) {
             Ok(()) => {
                 let last_seq = batch.last().unwrap().seq;
                 let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                if !st.failed {
-                    /* a fail-stop keeps its error for stats */
-                    st.last_error_code = 0;
-                    st.last_error = None;
-                }
+                st.clear_ack_error();
                 inner.ack_up_to(&mut st, last_seq, false, None);
                 backoff = inner.initial_backoff;
                 continue;
@@ -2290,14 +2615,10 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                 }
                 let mut transient: Option<Error> = None;
                 for rec in &batch {
-                    match send_single_frames(c, &mut cache, std::slice::from_ref(rec)) {
+                    match send_single_frames(&inner, c, &mut cache, std::slice::from_ref(rec)) {
                         Ok(()) => {
                             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                            if !st.failed {
-                                /* a fail-stop keeps its error for stats */
-                                st.last_error_code = 0;
-                                st.last_error = None;
-                            }
+                            st.clear_ack_error();
                             inner.ack_up_to(&mut st, rec.seq, false, None);
                             if st.failed {
                                 break; /* a cursor sync failed: the drainer sends nothing more (fail-stop) */
@@ -2420,6 +2741,9 @@ impl Spool {
                 failed: false,
                 flush_nudge: false,
                 lock_file: Some(lock_file),
+                filters: HashMap::new(),
+                decl_filters: HashMap::new(),
+                filter_gen: 0,
                 ring: VecDeque::new(),
                 mem_bytes: 0,
                 segs: VecDeque::new(),
@@ -2444,6 +2768,7 @@ impl Spool {
                 connected: false,
                 last_error_code: 0,
                 last_error: None,
+                decl_errors: HashMap::new(),
             }),
             drain_cv: Condvar::new(),
             space_cv: Condvar::new(),
@@ -2465,6 +2790,73 @@ impl Spool {
             .spawn(move || drainer_loop(drainer_inner))?;
 
         Ok(Spool { inner, drainer: Mutex::new(Some(handle)) })
+    }
+
+    /// Configures (or clears with `None`) a client-side deadband / swinging-door filter for `series`.
+    ///
+    /// Float32 and float64 writes for `series` are filtered before enqueueing, any pending swinging-door
+    /// sample is flushed on filter change, [`flush`](Self::flush), and [`close`](Self::close), and the
+    /// drainer declares the filter on the server when resolving `series`.
+    ///
+    /// Notes:
+    /// - Filter state and declarations live in memory per `Spool` instance (the shared disk spool
+    ///   segment format does not store filter configs); pending swinging-door points are held in
+    ///   memory until flushed or closed, so `fsync(true)` with `mem_bytes(0)` only makes emitted
+    ///   points crash-durable.
+    /// - Declaring a filter on the server requires the `retention` right (`R_RETENTION`) and protocol
+    ///   version >= 17. If declaration is rejected or denied, the drainer records the error in
+    ///   `stats().last_error` without discarding rows.
+    /// - Clearing with `None` flushes any pending point and retains the last declaration in memory so
+    ///   already-queued filtered frames are still declared on connect. Replacing a filter with a new
+    ///   config updates the declaration to the new config. The declaration replaces any existing
+    ///   server-side quantization setting (such as `Step10`) on the series, since a series has one
+    ///   active lossy mode.
+    /// - Under [`FullPolicy::Block`], flushing a pending point when replacing or clearing a filter
+    ///   may block until space is available.
+    pub fn set_filter(&self, series: &str, filter: Option<FilterConfig>) -> Result<()> {
+        if series.is_empty() || series.len() > 65_535 || series.as_bytes().contains(&0) {
+            return Err(Error::InvalidArgument("invalid series name".into()));
+        }
+        let series_owned = series.to_owned();
+        let compression = self.inner.compression;
+        self.inner.stage_and_enqueue_one(None, |st| {
+            let mut frame = None;
+            if let Some(old) = st.filters.get(&series_owned) {
+                if let Some(vt) = old.last_vt {
+                    let mut cloned = old.filter.clone();
+                    if let Some((pt, pv)) = cloned.flush() {
+                        frame = Some(encode_pending_point(
+                            &series_owned,
+                            old.last_path.as_deref(),
+                            vt,
+                            pt,
+                            pv,
+                            compression,
+                        )?);
+                    }
+                }
+            }
+            let s_commit = series_owned.clone();
+            Ok((
+                frame,
+                move |st: &mut SpoolState| {
+                    st.filters.remove(&s_commit);
+                    if let Some(cfg) = filter {
+                        st.filter_gen = st.filter_gen.wrapping_add(1).max(1);
+                        let g = st.filter_gen;
+                        st.decl_filters.insert(s_commit.clone(), (cfg, g));
+                        st.filters.insert(
+                            s_commit,
+                            SpoolFilterEntry {
+                                filter: SeriesFilter::new(cfg),
+                                last_vt: None,
+                                last_path: None,
+                            },
+                        );
+                    }
+                },
+            ))
+        })
     }
 
     /// Enqueues float32 samples for `series` in the default volume.
@@ -2519,70 +2911,114 @@ impl Spool {
             return Err(Error::InvalidArgument("timestamp i64::MAX is reserved".into()));
         }
 
-        let mut frame = encode_frame_unseq(series, path, ts, values, self.inner.compression)?;
-        let flen = frame.len() as u64;
-        if flen > self.inner.max_bytes {
-            return Err(Error::InvalidArgument(format!(
-                "encoded record ({flen} bytes) exceeds max_bytes ({})",
-                self.inner.max_bytes
-            )));
-        }
+        let vt = values.value_type();
+        let compression = self.inner.compression;
+        let has_filter = if matches!(vt, ValueType::Float32 | ValueType::Float64) {
+            self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).filters.contains_key(series)
+        } else {
+            false
+        };
 
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed {
-            return Err(Error::Server(Status::Stopped));
-        }
-        if st.failed {
-            return Err(Error::Io(failed_err()));
-        }
-
-        if !st.ring.is_empty()
-            && (st.mem_bytes + flen > self.inner.mem_limit
-                || st.mem_bytes + st.disk_bytes + flen > self.inner.max_bytes)
-        {
-            self.inner.spill_ring_to_disk(&mut st, false)?;
-        }
-
-        match self.inner.full_policy {
-            FullPolicy::Block => {
-                while !st.closed && !st.failed && st.mem_bytes + st.disk_bytes + flen > self.inner.max_bytes {
-                    st = self.inner.space_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                }
+        // Encode unfiltered writes outside the global state lock so concurrent writers do not serialize on ZSTD.
+        if !has_filter {
+            let frame = encode_frame_unseq(series, path, ts, values, compression)?;
+            let flen = frame.len() as u64;
+            if flen > self.inner.max_bytes {
+                return Err(Error::InvalidArgument(format!(
+                    "encoded record ({flen} bytes) exceeds max_bytes ({})",
+                    self.inner.max_bytes
+                )));
+            }
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
                 if st.closed {
                     return Err(Error::Server(Status::Stopped));
                 }
                 if st.failed {
                     return Err(Error::Io(failed_err()));
                 }
-            }
-            FullPolicy::DropOldest => {
-                let cur = st.mem_bytes + st.disk_bytes;
-                if cur + flen > self.inner.max_bytes {
-                    self.inner.evict_oldest(&mut st, cur + flen - self.inner.max_bytes)?;
+                // If a filter was installed concurrently for this float series, take the filtered path below.
+                if matches!(vt, ValueType::Float32 | ValueType::Float64) && st.filters.contains_key(series) {
+                    drop(st);
+                    break;
                 }
+                if self.inner.full_policy == FullPolicy::Block
+                    && st.mem_bytes + st.disk_bytes + flen > self.inner.max_bytes
+                {
+                    if !st.ring.is_empty() {
+                        self.inner.spill_ring_to_disk(&mut st, false)?;
+                    }
+                    if st.mem_bytes + st.disk_bytes + flen > self.inner.max_bytes {
+                        let (guard, wr) = self.inner.wait_for_space(st, None);
+                        st = guard;
+                        wr?;
+                        continue;
+                    }
+                }
+                return self.inner.append_one_frame_now(&mut st, frame, false);
             }
         }
 
-        let seq = st.next_seq;
-        st.next_seq += 1;
-        stamp_frame_seq(&mut frame, seq);
-
-        let was_empty = st.queued_records == 0;
-        if self.inner.mem_limit > 0 && st.mem_bytes + flen <= self.inner.mem_limit {
-            st.mem_bytes += flen;
-            st.ring.push_back(MemRec { seq, frame });
-        } else {
-            if !st.ring.is_empty() {
-                self.inner.spill_ring_to_disk(&mut st, false)?;
-            }
-            self.inner.append_frame_to_disk(&mut st, &frame, 1)?;
+        // If a float series changed value type (e.g. f32 -> f64), flush and commit any pending point
+        // from the old type first in its own single-frame enqueue so partial failures cannot duplicate.
+        let need_type_flush = {
+            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.filters.get(series).and_then(|e| e.last_vt).is_some_and(|old_vt| old_vt != vt)
+        };
+        if need_type_flush {
+            self.inner.stage_and_enqueue_one(None, |st| {
+                let commit_data = if let Some(entry) = st.filters.get(series) {
+                    if entry.last_vt.is_some_and(|old_vt| old_vt != vt) {
+                        self.inner.flush_one_pending_staged(st, series)?.map(|(f, staged)| (f, series.to_owned(), staged))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let (frame, commit_pair) = match commit_data {
+                    Some((f, s, staged)) => (Some(f), Some((s, staged))),
+                    None => (None, None),
+                };
+                Ok((
+                    frame,
+                    move |st: &mut SpoolState| {
+                        if let Some((s, staged)) = commit_pair {
+                            if let Some(entry) = st.filters.get_mut(&s) {
+                                entry.filter = staged;
+                            }
+                        }
+                    },
+                ))
+            })?;
         }
-
-        st.queued_records += 1;
-        if was_empty {
-            self.inner.drain_cv.notify_one();
-        }
-        Ok(())
+        self.inner.stage_and_enqueue_one(None, |st| {
+            let (frame, commit_data) = if let Some(entry) = st.filters.get(series) {
+                let mut staged = entry.filter.clone();
+                let (out_ts, out_col) = staged.filter_column(ts, values, false)?;
+                let frame = if out_ts.is_empty() {
+                    None
+                } else {
+                    Some(encode_frame_unseq(series, path, &out_ts, ColumnRef::from(&out_col), compression)?)
+                };
+                (frame, Some((series.to_owned(), staged, vt, path.map(str::to_owned))))
+            } else {
+                let frame = encode_frame_unseq(series, path, ts, values, compression)?;
+                (Some(frame), None)
+            };
+            Ok((
+                frame,
+                move |st: &mut SpoolState| {
+                    if let Some((s, staged, vty, p)) = commit_data {
+                        if let Some(entry) = st.filters.get_mut(&s) {
+                            entry.filter = staged;
+                            entry.last_vt = Some(vty);
+                            entry.last_path = p;
+                        }
+                    }
+                },
+            ))
+        })
     }
 
     /// Waits until all records enqueued before this call have been acknowledged by the server (or dropped/rejected).
@@ -2591,6 +3027,31 @@ impl Spool {
     /// Pass `None` to wait indefinitely, or `Some(timeout)` to return an `Error::Io` (`TimedOut`) on expiry.
     pub fn flush(&self, timeout: Option<Duration>) -> Result<()> {
         let deadline = timeout.map(|d| Instant::now() + d);
+        // Flush pending filter samples one series at a time so each frame fits max_bytes independently
+        // and commits immediately on enqueue (no partial multi-frame failure or lost wakeup).
+        for name in self.inner.pending_filter_names() {
+            match self.inner.stage_and_enqueue_one(deadline, |st| {
+                let (frame, staged_opt) = match self.inner.flush_one_pending_staged(st, &name)? {
+                    Some((f, s)) => (Some(f), Some(s)),
+                    None => (None, None),
+                };
+                let n = name.clone();
+                Ok((
+                    frame,
+                    move |st: &mut SpoolState| {
+                        if let Some(staged) = staged_opt {
+                            if let Some(entry) = st.filters.get_mut(&n) {
+                                entry.filter = staged;
+                            }
+                        }
+                    },
+                ))
+            }) {
+                Ok(()) => {}
+                Err(Error::Server(Status::Stopped)) => break,
+                Err(e) => return Err(e),
+            }
+        }
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let target_seq = st.next_seq.saturating_sub(1);
         if st.queued_records > 0 && st.acked_seq < target_seq {
@@ -2683,10 +3144,72 @@ impl Spool {
                  * spool writes nothing more, its reopen recovers from what is on disk */
                 let r = if st.failed {
                     Err(failed_err())
-                } else if !st.ring.is_empty() {
-                    self.inner.spill_ring_to_disk(&mut st, true)
                 } else {
-                    self.inner.sync_segments(&mut st)
+                    let mut pending_err: Option<io::Error> = None;
+                    let allow_overflow = self.inner.full_policy == FullPolicy::Block;
+                    let names: Vec<String> = st.filters.keys().cloned().collect();
+                    for name in names {
+                        match self.inner.flush_one_pending_staged(&st, &name) {
+                            Ok(Some((frame, staged))) => {
+                                if !allow_overflow && frame.len() as u64 > self.inner.max_bytes {
+                                    st.dropped_records += 1;
+                                    st.dropped_bytes += frame.len() as u64;
+                                    if pending_err.is_none() {
+                                        pending_err = Some(io::Error::other(format!(
+                                            "pending filter frame ({} bytes) exceeds max_bytes ({})",
+                                            frame.len(),
+                                            self.inner.max_bytes
+                                        )));
+                                    }
+                                    continue;
+                                }
+                                let flen = frame.len() as u64;
+                                match self.inner.append_one_frame_now(&mut st, frame, allow_overflow) {
+                                    Ok(()) => {
+                                        if let Some(entry) = st.filters.get_mut(&name) {
+                                            entry.filter = staged;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if !st.failed {
+                                            st.dropped_records += 1;
+                                            st.dropped_bytes += flen;
+                                        }
+                                        if pending_err.is_none() {
+                                            pending_err = Some(match e {
+                                                Error::Io(io_e) => io_e,
+                                                other => io::Error::other(other.to_string()),
+                                            });
+                                        }
+                                        if st.failed {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                if pending_err.is_none() {
+                                    pending_err = Some(match e {
+                                        Error::Io(io_e) => io_e,
+                                        other => io::Error::other(other.to_string()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    // Always attempt the final spill/sync unless fail-stopped, preserving ring records.
+                    let sync_res = if st.failed {
+                        Err(failed_err())
+                    } else if !st.ring.is_empty() {
+                        self.inner.spill_ring_to_disk(&mut st, true)
+                    } else {
+                        self.inner.sync_segments(&mut st)
+                    };
+                    match (pending_err, sync_res) {
+                        (Some(e), _) => Err(e),
+                        (None, r) => r,
+                    }
                 };
                 if let Err(e) = r {
                     spill_err = Some(e);
@@ -2942,6 +3465,30 @@ mod tests {
             sp.inner.read_cursor()
         );
         drop(sp);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_filter_retains_declaration_entry() {
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dir = std::env::temp_dir().join(format!("spool-decl-retain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sp = Spool::open(
+            &format!("127.0.0.1:{dead_port}"),
+            SpoolOptions::new(&dir).initial_backoff(Duration::from_millis(50)).max_backoff(Duration::from_millis(100)),
+        )
+        .unwrap();
+        let cfg = FilterConfig::swing_door(0.25, 0).unwrap();
+        sp.set_filter("s.retain", Some(cfg)).unwrap();
+        sp.write_series("s.retain", &[1000, 2000, 3000], &[1.0, 2.0, 3.0]).unwrap();
+        sp.set_filter("s.retain", None).unwrap();
+        let retained = sp.inner.filter_for("s.retain").expect("declaration must stay retained after clear");
+        assert_eq!(retained.0, cfg);
+        assert_eq!(sp.stats().queued_records, 2);
+        sp.close().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

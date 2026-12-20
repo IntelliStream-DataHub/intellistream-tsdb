@@ -24,6 +24,7 @@ use crate::SeriesId;
 use crate::auth::{self, PASSWORD_MAX, Rights, Scram, Selector, User};
 use crate::calendar;
 use crate::error::{Error, Result, Status};
+use crate::filter::{FilterConfig, SeriesFilter};
 use crate::ha::{self, DEFAULT_RETRY_BUDGET, ErrorInfo, MOVED_HANDOFF, Topology};
 use crate::keepalive::{self, KeepAlive};
 use crate::pack;
@@ -36,8 +37,8 @@ use crate::protocol::{
 };
 use crate::tls::{self, ReconnectOptions, TlsOptions, Transport};
 use crate::types::{
-    Bucket, Group, LOSSY_RULE_ALL_VOLUMES, LOSSY_RULE_EXISTING, LOSSY_RULE_PAT_MAX, LossyBound, LossyConfig,
-    LossyMode, LossyRule, LossySelector, Order, Points, QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS,
+    Bucket, Group, LOSSY_RULE_ALL_VOLUMES, LOSSY_RULE_EXISTING, LOSSY_RULE_PAT_MAX, LOSSY_TS_NOW, LossyBound,
+    LossyConfig, LossyMode, LossyRule, LossySelector, Order, Points, QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS,
     SeriesInfo, SeriesListPage, SpreadBucket, Stats, TwaBucket, TwaOpts, WRITE_EXACT,
 };
 use crate::value::{Bitmap, Column, ColumnRef, Native, Value, ValueType};
@@ -2540,6 +2541,10 @@ impl Client {
 
     // ---------------------------------------------------------------- lossy (protocol 17)
 
+    pub(crate) fn server_version(&self) -> u32 {
+        self.server_version.unwrap_or(0)
+    }
+
     fn require_v17(&mut self) -> Result<()> {
         if self.server_version.unwrap_or(0) < 17 {
             return Err(Error::Server(Status::Invalid));
@@ -2675,6 +2680,48 @@ impl Client {
             end(&r)?;
             Ok(eff)
         })
+    }
+
+    /// Creates a float32/float64 series declaring a client-side deadband or swinging-door filter
+    /// (`SERIES_CREATE_LOSSY`, protocol 17).
+    pub fn create_series_filtered(
+        &mut self,
+        name: &str,
+        value_type: ValueType,
+        path: Option<&str>,
+        flags: u32,
+        filter: &FilterConfig,
+    ) -> Result<SeriesId> {
+        self.create_lossy_series(name, value_type, path, flags, &filter.to_lossy_config())
+    }
+
+    /// Declares a client-side deadband or swinging-door filter on an existing float series
+    /// (`SERIES_LOSSY_SET` with `LOSSY_TS_NOW`, protocol 17). Returns the durable effective `from_ts`.
+    pub fn declare_filter(&mut self, series: SeriesId, filter: &FilterConfig) -> Result<i64> {
+        let cfg = filter.to_lossy_config().from_ts(LOSSY_TS_NOW);
+        self.set_lossy(series, &cfg)
+    }
+
+    /// Filters a float32/float64 column through `filter` (optionally flushing the pending swinging-door
+    /// sample at the end) and inserts the kept rows into `series`. Returns the number of kept rows sent.
+    ///
+    /// Filter state is only committed if the insert succeeds, so failed inserts can be retried cleanly
+    /// without losing pending or anchor samples.
+    pub fn insert_series_filtered<'a>(
+        &mut self,
+        series: SeriesId,
+        filter: &mut SeriesFilter,
+        ts: &[i64],
+        values: impl Into<ColumnRef<'a>>,
+        flush: bool,
+    ) -> Result<usize> {
+        let mut staged = filter.clone();
+        let (out_ts, out_col) = staged.filter_column(ts, values.into(), flush)?;
+        if !out_ts.is_empty() {
+            self.insert_series_values(series, &out_ts, &out_col)?;
+        }
+        *filter = staged;
+        Ok(out_ts.len())
     }
 
     /// Sends one `SERIES_LOSSY_SET_MULTI` frame (`<= LOSSY_MULTI_MAX`, already duplicate-checked).
