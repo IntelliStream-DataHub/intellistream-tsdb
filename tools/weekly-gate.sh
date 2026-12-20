@@ -51,7 +51,7 @@ EXCLUDED_TARGETS="integration-mutants|a step of its own (integration-mutants, ab
 COVERED_SCRIPTS="tests/auth_mutants.sh tests/copy_mutants.sh tests/fwd_mutants.sh tests/lease_mutants.sh tests/margin_mutants.sh
  tests/meta_mutants.sh tests/move_mutants.sh tests/oracle_mutants.sh tests/repld_mutants.sh tests/rewind_mutants.sh
  tests/rset_mutants.sh tests/transfer_mutants.sh tests/jepsen/mutant-crash.sh tests/jepsen/mutant-latest.sh
- tests/jepsen/mutant-loss.sh tests/jepsen/mutant-settle.sh tests/jepsen/mutant-slowprobe.sh tests/jepsen/mutant-tier.sh"
+ tests/jepsen/mutant-loss.sh tests/jepsen/mutant-lossy.sh tests/jepsen/mutant-settle.sh tests/jepsen/mutant-slowprobe.sh tests/jepsen/mutant-tier.sh"
 # jepsen.c's nemeses and workloads: what `make jepsen-run` (a step) runs
 # the harness selftests, soaks and sanitized harness runs (their steps above): the test requires every Makefile *-selftest,
 # *-soak and *-sanitized target to be here, in the steps, in make test or excluded with a reason
@@ -60,7 +60,7 @@ HARNESS_TARGETS="soak-selftest soakops-selftest alert-selftest runbook-selftest 
  jepsen-cluster-sanitized jepsen-selftest jepsen-cluster-selftest jepsen-backup-selftest sim-repl-soak place-soak
  sim-place-soak-classes meta-soak"
 JEPSEN_NEMESES_COVERED="kill power pause eio misdirect rot outage settle-steps store-eio store-stuck store-lost salvage fill single-copy"
-JEPSEN_WORKLOADS_COVERED="kv classes"
+JEPSEN_WORKLOADS_COVERED="kv classes lossy"
 # left out of the weekly gate on purpose (name|reason); the test requires a reason for every one
 EXCLUDED_LIST="
 nemesis:none|jepsen.c's none is the control run without faults, used inside the selftests

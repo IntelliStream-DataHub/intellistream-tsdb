@@ -92,6 +92,10 @@ gen_cells() {
         done; done
         # R12 young-part rot
         cell "$io/r12/meta,kv/rotyoung" $io 5 30 - --nemesis rotyoung --workload meta,kv @CRASHFS@
+        # Lossy compression replicated workload
+        for nem in kill partition; do
+            cell "$io/lossy/meta,lossy/$nem" $io 5 30 - --nemesis $nem --workload meta,lossy @CRASHFS@
+        done
         # --ec (jepsen-cluster-ec)
         for nem in kill partition partial pause diskloss rot midcommit power rotparity rotcold rotthenm; do
             cell "$io/ec/meta,kv/$nem" $io 7 30 ec --nodes 7 --ec 4+2 --nemesis $nem --workload meta,kv @CRASHFS@

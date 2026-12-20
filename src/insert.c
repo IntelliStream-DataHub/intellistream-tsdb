@@ -1046,7 +1046,8 @@ int insert_rows_leader_parallel_ex(eng *db, int type, const uint32_t *series, ui
         rc = lw_enter(db, &f) ? leader_unappended(mt_flush(db)) : 0;
         if (rc == 0) {
             bool held2 = cls_freeze(db);
-            if ((db->cls_on && cls_gen_now(db) != snap_gen) || (x.do_quant && lossy_gen_now(db) != snap_lgen)) {
+            if ((db->cls_on && cls_gen_now(db) != snap_gen) ||
+                (x.do_quant && lossy_mutant_get() != LOSSY_MUT_GEN_NO_CHECK && lossy_gen_now(db) != snap_lgen)) {
                 retry = true;
             } else {
                 bool pub = false;

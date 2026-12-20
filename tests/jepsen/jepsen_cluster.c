@@ -186,6 +186,7 @@ static size_t secret_len;
 static int want_meta = 1, want_kv = 1;
 static int want_rep, want_classes; /* workloads kv and classes: one volume of 3 replicas, written through its leader */
 static int want_via;               /* workload kv-via: kv, with the clients on entry nodes (forwarding), RYW, fwdstall */
+static int want_lossy;             /* workload lossy: dedicated 3-replica volume with lossy toggles (cluster_lossy.h) */
 static int want_ec_k, want_ec_m; /* --ec K+M: kvr is an erasure-coded volume (cluster_ec.h) */
 static int r10_convert_on, r10_need_ec; /* --convert A:B: live redundancy conversion on kvr (cluster_r10.h) */
 static void r10_poll_conv(void);
@@ -981,7 +982,7 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
     }
     if ((nemeses & N_BACKUP) && (nemeses & (N_KILL | N_PAUSE | N_PARTITION)) && !getenv("TSDB_CVOL_TEST")) /* nem_backup: hold a copy */
         envp[ne++] = "TSDB_CVOL_TEST=backup_hold_file=1";
-    if (!want_rep) /* the leader of a 1-replica cluster volume takes writes without the driver (kv-local) */
+    if (!want_rep && !want_lossy) /* the leader of a 1-replica cluster volume takes writes without the driver (kv-local) */
         envp[ne++] = "TSDB_CLUSTER_WRITES=1";
     {
         char ct[192] = "";
@@ -3233,6 +3234,8 @@ static int replicas_equal(const char *const *dirs, int n, int cluster)
     snaps_free(&first);
     return diff;
 }
+
+#include "cluster_lossy.h"
 
 /* The replica directories of the replicated volume (kv, classes): node directory/v<number>, the leader's among them. */
 static int replica_dirs(const char **dirs, int max)
@@ -8816,7 +8819,7 @@ static void usage(void)
                     "         [--disks nvme,nvme,hdd,hdd] [--hdd-dir DIR] [--hdd-slow-ms 4] [--hdd-rate-mb 150]\n"
                     "         [--diskback-hold-s S] [--rebuild-after-s S]\n"
                     "         [--convert A:B] [--convert-at 30] [--convert-timeout-s 90]\n"
-                    "         [--workload meta,kv-local|kv|kv-via|classes|users] [--auth] [--retain-s S]\n"
+                    "         [--workload meta,kv-local|kv|kv-via|classes|users|lossy] [--auth] [--retain-s S]\n"
                     "         [--peer-rdma auto|on|off] [--peer-rdma-pool-mb N] [--peer-rdma-device DEV[:PORT]]\n"
                     "         [--crashfs build/libcrashfs.so] [--outagefs build/liboutagefs.so]\n"
                     "         [--clockjump build/libclockjump.so] [--mutant NAME]\n"
@@ -9081,7 +9084,7 @@ int main(int argc, char **argv)
             if (nem)
                 nemeses = 0;
             else {
-                want_meta = want_kv = 0;
+                want_meta = want_kv = want_lossy = 0;
                 workload_set = 1;
             }
             for (char *t = strtok(list, ","); t; t = strtok(NULL, ",")) {
@@ -9105,6 +9108,8 @@ int main(int argc, char **argv)
                     want_rep = want_classes = 1;
                 else if (!strcmp(t, "users"))
                     want_users = want_auth = 1;
+                else if (!strcmp(t, "lossy"))
+                    want_lossy = 1;
                 else
                     usage();
             }
@@ -9294,8 +9299,8 @@ int main(int argc, char **argv)
     }
     if (!strcmp(mutant, "bumpearly"))
         setenv("TSDB_CLUSTER_MUTANT", "bumpearly", 1);
-    if (want_kv && want_rep) {
-        fprintf(stderr, "jepsen-cluster: kv-local (TSDB_CLUSTER_WRITES, no driver) and kv or classes (the driver) "
+    if (want_kv && (want_rep || want_lossy)) {
+        fprintf(stderr, "jepsen-cluster: kv-local (TSDB_CLUSTER_WRITES, no driver) and kv, classes or lossy (the driver) "
                         "cannot share a run\n");
         return 2;
     }
@@ -9557,6 +9562,8 @@ int main(int argc, char **argv)
         rep_setup();
         r13_nvmefill_setup();
     }
+    if (want_lossy)
+        cl_setup();
     if (rdma_tracking()) {
         struct rdma_mstat rms;
         rdma_sample_all(&rms);
@@ -9567,9 +9574,12 @@ int main(int argc, char **argv)
         kv_start();
     if (want_users)
         ju_start();
-    printf("jepsen-cluster: %d nodes, seed %" PRIu64 ", %d s, nemeses %" PRIu64 ", workloads%s%s%s%s, run in %s%s%s\n", nn, seed,
+    if (want_lossy)
+        cl_start();
+    printf("jepsen-cluster: %d nodes, seed %" PRIu64 ", %d s, nemeses %" PRIu64 ", workloads%s%s%s%s%s, run in %s%s%s\n", nn, seed,
            seconds, nemeses, want_meta ? " meta" : "", want_kv ? " kv-local" : "",
-           want_classes ? " classes" : want_via ? " kv-via" : want_rep ? " kv" : "", want_users ? " users" : "", rundir, term_cp >= 0 ? "; terminal crash point " : "",
+           want_classes ? " classes" : want_via ? " kv-via" : want_rep ? " kv" : "", want_users ? " users" : "",
+           want_lossy ? " lossy" : "", rundir, term_cp >= 0 ? "; terminal crash point " : "",
            term_cp >= 0 ? cps[term_cp].name : "");
     fflush(stdout);
 
@@ -9741,6 +9751,8 @@ int main(int argc, char **argv)
             nreads += hists[i].nr[0];
         }
     }
+    if (want_lossy)
+        r4_end_bad += cl_stop_and_check();
     atomic_store(&sampler_run, 0);
     pthread_join(sampler_th, NULL);
     proc_metrics_sample();
@@ -9787,6 +9799,8 @@ int main(int argc, char **argv)
         rdiff += r10_post_stop_check(dirs, nd);
     else if (want_ec_k && nd > 0)
         rdiff += ec_parts_check(dirs, nd);
+    if (want_lossy)
+        rdiff += cl_replicas_equal();
     int bk_rc = bk_end_check();
     if (bk_rc == 1)
         r4_end_bad++;
@@ -9838,6 +9852,7 @@ int main(int argc, char **argv)
     r10_summary();
     upg_summary();
     bk_summary();
+    cl_summary();
     if (want_via)
         printf("kv-via: %" PRIu64 " writes and %" PRIu64 " reads answered through a member that did not lead kvr, %" PRIu64
                " read-your-writes reads, %d stall window(s) checked, %" PRIu64 " of %" PRIu64 " nemesis picks aimed at an entry "

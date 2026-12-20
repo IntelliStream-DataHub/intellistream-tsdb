@@ -146,6 +146,14 @@ jepsen-run|for seed in $(JEPSEN_SEEDS); do
 jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --feed --nemesis power
 jepsen-run|--seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done &&
 jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --feed --nemesis eio
+jepsen-run|--seconds $(call jsec,20) --crashfs $(B)/libcrashfs.so &&
+jepsen-run|echo "== tsdbd --io $$io, workload lossy" &&
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload lossy --nemesis kill
+jepsen-run|--seconds $(call jsec,20) &&
+jepsen-run|for seed in $(JEPSEN_SEEDS); do
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload lossy --nemesis power
+jepsen-run|--seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done &&
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload lossy --nemesis eio
 jepsen-run|--seconds $(call jsec,20) --crashfs $(B)/libcrashfs.so || exit 1; done
 cell|uring/base/meta,kv-local/kill|uring|5|30|-|--nemesis kill --workload meta,kv-local @CRASHFS@
 cell|uring/base/meta,kv-local/partition|uring|5|30|-|--nemesis partition --workload meta,kv-local @CRASHFS@
@@ -189,6 +197,8 @@ cell|uring/r4/meta,classes/longdown|uring|5|30|-|--nemesis longdown --workload m
 cell|uring/r4/meta,classes/rebuild|uring|5|30|-|--nemesis rebuild --workload meta,classes @CRASHFS@ @OUTAGEFS@
 cell|uring/r4/meta,classes/churn|uring|5|30|-|--nemesis churn --workload meta,classes @CRASHFS@ @OUTAGEFS@
 cell|uring/r12/meta,kv/rotyoung|uring|5|30|-|--nemesis rotyoung --workload meta,kv @CRASHFS@
+cell|uring/lossy/meta,lossy/kill|uring|5|30|-|--nemesis kill --workload meta,lossy @CRASHFS@
+cell|uring/lossy/meta,lossy/partition|uring|5|30|-|--nemesis partition --workload meta,lossy @CRASHFS@
 cell|uring/ec/meta,kv/kill|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis kill --workload meta,kv @CRASHFS@
 cell|uring/ec/meta,kv/partition|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis partition --workload meta,kv @CRASHFS@
 cell|uring/ec/meta,kv/partial|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis partial --workload meta,kv @CRASHFS@
@@ -274,6 +284,8 @@ cell|epoll/r4/meta,classes/longdown|epoll|5|30|-|--nemesis longdown --workload m
 cell|epoll/r4/meta,classes/rebuild|epoll|5|30|-|--nemesis rebuild --workload meta,classes @CRASHFS@ @OUTAGEFS@
 cell|epoll/r4/meta,classes/churn|epoll|5|30|-|--nemesis churn --workload meta,classes @CRASHFS@ @OUTAGEFS@
 cell|epoll/r12/meta,kv/rotyoung|epoll|5|30|-|--nemesis rotyoung --workload meta,kv @CRASHFS@
+cell|epoll/lossy/meta,lossy/kill|epoll|5|30|-|--nemesis kill --workload meta,lossy @CRASHFS@
+cell|epoll/lossy/meta,lossy/partition|epoll|5|30|-|--nemesis partition --workload meta,lossy @CRASHFS@
 cell|epoll/ec/meta,kv/kill|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis kill --workload meta,kv @CRASHFS@
 cell|epoll/ec/meta,kv/partition|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis partition --workload meta,kv @CRASHFS@
 cell|epoll/ec/meta,kv/partial|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis partial --workload meta,kv @CRASHFS@

@@ -50,6 +50,12 @@ int lossy_mutant_parse(const char *name)
         return LOSSY_MUT_CREATE_TWO_MARKERS;
     if (strcmp(name, "finernofloor") == 0)
         return LOSSY_MUT_FINER_NO_FLOOR;
+    if (strcmp(name, "quantafterwal") == 0)
+        return LOSSY_MUT_QUANT_AFTER_WAL;
+    if (strcmp(name, "replicaquant") == 0)
+        return LOSSY_MUT_REPLICA_QUANT;
+    if (strcmp(name, "gennocheck") == 0)
+        return LOSSY_MUT_GEN_NO_CHECK;
     /* Export/import mutants handled in tools/dump.c: valid names, no engine mutation. */
     if (strcmp(name, "exporthistonce") == 0 || strcmp(name, "importmergeany") == 0 ||
         strcmp(name, "importbatchmix") == 0 || strcmp(name, "importreplaceround") == 0)
@@ -1351,6 +1357,8 @@ static int eng_series_set_lossy_impl(eng *db, uint32_t sid, const tsdb_lossy *lo
         rc = TSDB_ERR_INVALID;
     } else {
         int64_t newest = lossy_mutant_get() == LOSSY_MUT_FINER_NO_GUARD ? INT64_MIN : lossy_newest_row(db, sid);
+        if (lossy_mutant_get() == LOSSY_MUT_GEN_NO_CHECK)
+            usleep(5000); /* widen the odd-gen window after newest-row snapshot so racing writers expose W5 */
         int64_t now = eng_now_ms(db);
         int64_t min_ft = now;
         if (newest != INT64_MIN) {
@@ -1643,6 +1651,8 @@ bool lossy_quantize_batch(eng *db, int type, const uint32_t *series, uint32_t cs
 
 bool lossy_small_check_locked(eng *db, uint64_t gen_before, const uint32_t *series, uint32_t cs, size_t n)
 {
+    if (lossy_mutant_get() == LOSSY_MUT_GEN_NO_CHECK)
+        return true;
     uint64_t cur = atomic_load_explicit(&db->lossy_gen, memory_order_acquire);
     /* (b) gen_before is even and unchanged */
     if ((gen_before & 1u) == 0 && cur == gen_before)

@@ -2506,9 +2506,12 @@ int mem_insert_ex(eng *db, const uint32_t *series, uint32_t cs, const int64_t *t
                 lgen = lossy_gen_now(db);
                 lossy_quantize_batch(db, type, series, cs, ts, v, qv, n);
                 v_use = qv;
+                if (lossy_mutant_get() == LOSSY_MUT_GEN_NO_CHECK)
+                    usleep(1500);
             }
             if (want_col) {
-                pre_len = wal_col_encode(db, series, cs, ts, v_use, w, n, idemp, &eslot, &pre_rec, &pre_owned);
+                const void *wal_v = (check_lossy && lossy_mutant_get() == LOSSY_MUT_QUANT_AFTER_WAL) ? v : v_use;
+                pre_len = wal_col_encode(db, series, cs, ts, wal_v, w, n, idemp, &eslot, &pre_rec, &pre_owned);
                 if (idemp != NULL && pre_len == 0) {
                     if (pin_reserved)
                         sess_tab_pin_cancel(db->sess);
@@ -2580,8 +2583,9 @@ int mem_insert_ex(eng *db, const uint32_t *series, uint32_t cs, const int64_t *t
     bool counted = rc == 0;
     uint64_t fno0 = 0;
     if (rc == 0 && db->wal_enabled) {
+        const void *wal_v = (check_lossy && lossy_mutant_get() == LOSSY_MUT_QUANT_AFTER_WAL) ? v : v_use;
         rc = pre_len ? wal_buffer_pre(db, pre_rec, pre_len, n, &fno0)
-                     : wal_buffer(db, series, cs, ts, v_use, w, n, &fno0); /* can fail without side effects */
+                     : wal_buffer(db, series, cs, ts, wal_v, w, n, &fno0); /* can fail without side effects */
         counted = rc == 0;
         if (rc && series)
             mt_unreserve(db->active, series, n); /* no mt_add clears the counts */

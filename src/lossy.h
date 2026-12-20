@@ -122,6 +122,9 @@ enum {
     LOSSY_MUT_WTAIL_NO_CLASS,      /* wtailnoclass: skip building wtail when !cls_on && has_lossy (W11) */
     LOSSY_MUT_CREATE_TWO_MARKERS,  /* createtwomarkers: emit MK_SERIES ahead of MK_LOSSY_CREATE (S5) */
     LOSSY_MUT_FINER_NO_FLOOR,      /* finernofloor: skip leader replay-floor check on finer change (W12) */
+    LOSSY_MUT_QUANT_AFTER_WAL,     /* quantafterwal: log raw values to WAL and quantize only in memtable */
+    LOSSY_MUT_REPLICA_QUANT,       /* replicaquant: re-quantize replicated rows on follower apply */
+    LOSSY_MUT_GEN_NO_CHECK,        /* gennocheck: skip lossy generation recheck on racing writes */
 };
 #ifdef TSDB_TEST_HOOKS
 int lossy_mutant_parse(const char *name);

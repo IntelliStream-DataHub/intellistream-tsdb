@@ -2408,7 +2408,7 @@ $(B)/outage_server: tests/outage_server.c tests/harness.h tests/outagefs_ctl.h t
 $(B)/test_health: tests/test_health.c tests/outagefs_ctl.h src/health_rules.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
 
-$(B)/jepsen: tests/jepsen/jepsen.c tests/jepsen/feedcheck.c tests/jepsen/outage_judge.h tests/harness.h src/internal.h src/feed.h src/health_rules.h src/tiers.h src/tier.h src/tierctl.h src/eccache.h $(CLIB) $(LIB)
+$(B)/jepsen: tests/jepsen/jepsen.c tests/jepsen/feedcheck.c tests/jepsen/outage_judge.h tests/jepsen/lossy_workload.h tests/harness.h src/internal.h src/feed.h src/health_rules.h src/tiers.h src/tier.h src/tierctl.h src/eccache.h $(CLIB) $(LIB)
 	$(CC) $(CFLAGS) -Iclient -o $@ tests/jepsen/jepsen.c tests/jepsen/feedcheck.c $(CLIB) $(LIB) $(LDLIBS)
 
 # Jepsen-style fault injection: crashes, simulated power loss, I/O errors and pauses while
@@ -2511,6 +2511,14 @@ jepsen-run: $(B)/jepsen $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)/liboutagefs
 	        TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --feed --nemesis power \
 	            --seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done && \
 	    TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --feed --nemesis eio \
+	        --seconds $(call jsec,20) --crashfs $(B)/libcrashfs.so && \
+	    echo "== tsdbd --io $$io, workload lossy" && \
+	    TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload lossy --nemesis kill \
+	        --seconds $(call jsec,20) && \
+	    for seed in $(JEPSEN_SEEDS); do \
+	        TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload lossy --nemesis power \
+	            --seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done && \
+	    TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload lossy --nemesis eio \
 	        --seconds $(call jsec,20) --crashfs $(B)/libcrashfs.so || exit 1; done
 
 # The harness has to notice what it is meant to: a server that crashes (SIGSEGV, not crashfs's exit 99) fails the
@@ -2751,13 +2759,14 @@ jepsen-selftest-5:
 	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -Eq 'lost: final holds|before cut\): stale'; then echo "jepsen-selftest: 100x-late --wal-sync-ms under power went unnoticed (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \
 	    out=$$(REAL_TSDBD=./$(B)/tsdbd JEPSEN_TSDBD=tests/jepsen/late-walsync-tsdbd.sh ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest \
 	        --workload kv --wal-sync-ms 10 --nemesis kill --seconds 15 --seed 1 2>&1); rc=$$?; \
-	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -Eq 'lost: final holds|before cut\): stale'; then echo "jepsen-selftest: 100x-late --wal-sync-ms under kill went unnoticed (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi;
+	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -Eq 'lost: final holds|before cut\): stale'; then echo "jepsen-selftest: 100x-late --wal-sync-ms under kill went unnoticed (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \
+	    JEPSEN_TSDBD=$(B)/tsdbd JEPSEN_BIN=$(B)/jepsen tests/jepsen/mutant-lossy.sh $(JEPSEN_DIR)-selftest single || { echo "jepsen-selftest: a lossy mutant went unnoticed"; exit 1; };
 
 # jepsen-cluster (tests/jepsen/jepsen_cluster.c, docs/design-cluster.md 13.2): 3-8 tsdbd with a proxy of the harness in
 # front of every peer port, nemeses kill, partition, pause, midcommit (crash points, server/crashpt.h) and power
 # (crashfs), workloads meta and kv-local, a checker. One run per nemesis and backend; JEPSEN_SECONDS is the length of
 # each (default 30), JEPSEN_SEED the seed, JEPSEN_NODES the size (default 5). Its directory is per tree, like jepsen's.
-$(B)/jepsen_cluster: tests/jepsen/jepsen_cluster.c tests/jepsen/cluster_users.h tests/jepsen/cluster_ec.h tests/jepsen/cluster_r9.h tests/jepsen/cluster_r13.h tests/jepsen/cluster_r10.h tests/jepsen/cluster_upgrade.h tests/jepsen/cluster_backup.h tests/jepsen/cluster_clockjump.h tests/jepsen/clockjump_ctl.h tests/harness.h tests/cvol_check.h server/cluster.h server/meta.h server/cupgrade.h server/cprepare.h \
+$(B)/jepsen_cluster: tests/jepsen/jepsen_cluster.c tests/jepsen/cluster_users.h tests/jepsen/cluster_ec.h tests/jepsen/cluster_r9.h tests/jepsen/cluster_r13.h tests/jepsen/cluster_r10.h tests/jepsen/cluster_upgrade.h tests/jepsen/cluster_backup.h tests/jepsen/cluster_clockjump.h tests/jepsen/cluster_lossy.h tests/jepsen/clockjump_ctl.h tests/harness.h tests/cvol_check.h server/cluster.h server/meta.h server/cupgrade.h server/cprepare.h \
     server/crashpt.h server/users.h src/bkstore.h src/chunk.h src/disk.h $(CLUSTER_OBJ) $(B)/cvol_check.o $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB)
 	$(CC) $(CFLAGS) -Iclient -Iserver -Isrc -Isrc/raft/compat -Itests -o $@ $< $(CLUSTER_OBJ) $(B)/cvol_check.o \
 	    $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB) $(LDLIBS)
@@ -2785,6 +2794,7 @@ JEPSEN_VIA_NEMESES ?= fwdstall
 JEPSEN_R4_WORKLOADS ?= meta,kv meta,classes
 JEPSEN_R12_WORKLOADS ?= meta,kv
 JEPSEN_R12_NEMESES ?=
+JEPSEN_LOSSY_NEMESES ?= kill partition
 jepsen-cluster: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)/liboutagefs.so
 	for io in $(IO); do for wl in $(JEPSEN_CLUSTER_WORKLOADS); do for nem in $(JEPSEN_NEMESES); do \
 	    echo "== tsdbd --io $$io, workloads $$wl, nemesis $$nem"; \
@@ -2812,6 +2822,13 @@ jepsen-cluster: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)
 	        --nemesis $$nem --workload $$wl --seconds $(call jsec,30) --seed $(JEPSEN_SEED) --crashfs $(B)/libcrashfs.so \
 	        || exit 1; \
 	    done; done; done
+	lossy="$(JEPSEN_LOSSY_NEMESES)"; case "$$lossy" in none) lossy=;; esac; \
+	for io in $(IO); do for nem in $$lossy; do \
+	    echo "== tsdbd --io $$io, workloads meta,lossy, nemesis $$nem"; \
+	    TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb TSDBD_IO=$$io ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR) --nodes $(JEPSEN_NODES) \
+	        --nemesis $$nem --workload meta,lossy --seconds $(call jsec,30) --seed $(JEPSEN_SEED) --crashfs $(B)/libcrashfs.so \
+	        || exit 1; \
+	    done; done
 	$(MAKE) --no-print-directory jepsen-cluster-ec
 	$(MAKE) --no-print-directory jepsen-cluster-r9
 	$(MAKE) --no-print-directory jepsen-cluster-r13
@@ -3107,6 +3124,7 @@ jepsen-cluster-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashf
 	out=$$(TSDB_REPLICA_READS=1 $$j --seconds 30 --nemesis none --workload kv-via 2>&1); rc=$$?; \
 	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'read-your-writes: key'; then \
 	        echo "jepsen-cluster-selftest: a read served from a replica's own copy (replica reads on, no mutant) went unnoticed by read-your-writes (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \
+	JEPSEN_CLUSTER_BIN=./$(B)/jepsen_cluster JEPSEN_TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb tests/jepsen/mutant-lossy.sh $(JEPSEN_CLUSTER_DIR)-selftest cluster || { echo "jepsen-cluster-selftest: replicaquant went unnoticed"; exit 1; }; \
 	out=$$($$j --mutant nokill2 --seconds 25 --nemesis kill2 --workload meta,kv 2>&1); rc=$$?; \
 	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'kill2 nemesis (round .*had no effect'; then \
 	        echo "jepsen-cluster-selftest: a kill2 that kills one server went unnoticed (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \
