@@ -1056,7 +1056,9 @@ for (int i = 0; i &lt; pumps.length; i++) {
 <div class="tabpanel" role="tabpanel" data-key="c">
 <pre><code class="language-c" data-src="include/tsdb.h#@int tsdb_delete_range(../* ---- retention ----">int tsdb_delete_range(tsdb *db, tsdb_sid series, int64_t start, int64_t end);
 int tsdb_replace_range(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
-                       const tsdb_values *values, size_t n);</code></pre>
+                       const tsdb_values *values, size_t n);
+int tsdb_replace_range_ex(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
+                          const tsdb_values *values, size_t n, uint32_t write_flags);</code></pre>
 <pre><code class="language-c" data-src="include/tsdb.h#@int tsdb_set_retention(../* State dictionary:">int tsdb_set_retention(tsdb *db, tsdb_sid series, int64_t limit_ms);
 int tsdb_set_retention_all(tsdb *db, int64_t limit_ms);
 int tsdb_set_retention_multi(tsdb *db, const tsdb_sid *series, size_t n, int64_t limit_ms);
@@ -1371,6 +1373,71 @@ client.counterAdd(reqs, t0, 4L);
 client.counterAddBatch(reqs, new long[] {t0 + 60_000, t0 + 120_000}, new long[] {10L, 5L});
 
 long total = client.counterTotal(reqs, t0, t0 + 180_000); // 20</code></pre>
+</div>
+</div>
+
+<h2 id="lossy">10. Opt-in lossy compression</h2>
+<p>Every standard create method stays <strong>100% lossless</strong>. When you want smaller storage on noisy
+<code>float32</code> or <code>float64</code> sensor streams, call the explicit lossy create or set methods to pick
+a strict worst-case error bound (such as <code>bound(0.05)</code> for ±0.05, or <code>step10(2)</code> for 0.01
+decimal steps). Every query returns conservative error bounds on its query statistics, and you can inspect the full
+setting history or switch back to exact lossless at any time. See <a href="compression.html#lossy">Compression &rarr;
+Opt-in error-bounded lossy compression</a> for how each mode works.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="docs/site-examples.md#Opt-in lossy compression">/* C (libtsdbclient): create a series with a ±0.05 bound (default create stays 100% lossless) */
+tsdb_lossy cfg = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+tsdb_sid temp = 0;
+tsdbc_series_create_lossy(c, "pump1.temp", TSDB_FLOAT32, NULL, 0, &amp;cfg, &amp;temp);
+
+/* Check the guaranteed error bound over a time range */
+double max_abs = 0, max_rel = 0;
+uint32_t flags = 0;
+tsdbc_series_lossy_bound(c, temp, t0, t1, &amp;max_abs, &amp;max_rel, &amp;flags); /* max_abs &lt;= 0.05 */
+
+/* Switch back to exact lossless for future timestamps */
+tsdb_lossy exact = {.mode = TSDB_LOSSY_NONE, .from_ts = TSDB_LOSSY_TS_NOW};
+int64_t eff_ts = 0;
+tsdbc_series_set_lossy(c, temp, &amp;exact, &amp;eff_ts);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="docs/site-examples.md#Opt-in lossy compression">// Rust (intellistream-tsdb-client): opt-in ±0.05 bound (series_create stays 100% lossless)
+let cfg = LossyConfig::bound(0.05);
+let temp = client.create_lossy_series("pump1.temp", ValueType::Float32, None, 0, &amp;cfg)?;
+
+// Inspect the guaranteed error bound for a time window
+let bound = client.series_lossy_bound(temp, t0..t1)?; // bound.max_abs_error &lt;= 0.05
+
+// Switch back to exact lossless for future readings
+let effective_from = client.set_lossy(temp, &amp;LossyConfig::lossless())?;</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="docs/site-examples.md#Opt-in lossy compression"># Python (intellistream-tsdb-client): opt-in ±0.05 bound (series_create stays 100% lossless)
+from tsdb_client import LossyConfig
+
+temp = client.create_lossy_series("pump1.temp", "float32", LossyConfig.bound(0.05))
+
+# Inspect the guaranteed error bound for a time window
+bound = client.series_lossy_bound(temp, t0, t1)  # bound.max_abs_error &lt;= 0.05
+
+# Switch back to exact lossless for future readings
+effective_from = client.set_lossy(temp, LossyConfig.lossless())</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="docs/site-examples.md#Opt-in lossy compression">// Java (tsdb-client): opt-in ±0.05 bound (seriesCreate stays 100% lossless)
+long temp = client.createLossySeries("pump1.temp", ValueType.FLOAT32, null, 0, LossyConfig.bound(0.05));
+
+// Inspect the guaranteed error bound for a time window
+LossyBound bound = client.seriesLossyBound(temp, t0, t1); // bound.maxAbsError() &lt;= 0.05
+
+// Switch back to exact lossless for future readings
+long effectiveFrom = client.setLossy(temp, LossyConfig.lossless());</code></pre>
 </div>
 </div>
 

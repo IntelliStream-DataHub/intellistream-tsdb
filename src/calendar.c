@@ -75,6 +75,20 @@ static int window_bounds(const tsdb_group *g, bool desc, int64_t t, int64_t lim,
     }
 }
 
+static int probe_ts_query(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const tsdb_query_opts *o, int64_t *ts)
+{
+    /* A4d: internal timestamp probes must not pollute the outer query's decode/granule/lossy statistics. */
+    qstats *saved_qs = cur_qstats;
+    bool saved_probe = cur_qstats_probe;
+    qstats sink = {0};
+    cur_qstats = &sink;
+    cur_qstats_probe = true;
+    int rc = tsdb_query_values(db, series, start, end, o, first_ts, ts);
+    cur_qstats = saved_qs;
+    cur_qstats_probe = saved_probe;
+    return rc;
+}
+
 /* Buckets (spread false: tsdb_bucket) or the spread (tsdb_spread_bucket) of local periods. */
 static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const tsdb_group *group,
                        const tsdb_query_opts *opts, bool spread, void **out, size_t *nout)
@@ -91,15 +105,12 @@ static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
     bool outer = cur_qstats == NULL;
     if (outer)
         query_run_begin(db, &qr, 0);
-    /* bounds are listed one by one: cut an open range to the rows there are (A4d: probes note no lossy bound) */
+    /* bounds are listed one by one: cut an open range to the rows there are (A4d: probes run in an isolated sink) */
     int64_t lo = INT64_MAX, hi = INT64_MIN;
     tsdb_query_opts first = {TSDB_ASC, 1}, last = {TSDB_DESC, 1};
-    bool saved_probe = cur_qstats_probe;
-    cur_qstats_probe = true;
-    int rc = tsdb_query_values(db, series, start, end, &first, first_ts, &lo);
+    int rc = probe_ts_query(db, series, start, end, &first, &lo);
     if (rc == 0 || rc == TSDB_ERR_STOPPED)
-        rc = tsdb_query_values(db, series, start, end, &last, first_ts, &hi);
-    cur_qstats_probe = saved_probe;
+        rc = probe_ts_query(db, series, start, end, &last, &hi);
     if (rc && rc != TSDB_ERR_STOPPED) {
         if (outer)
             query_run_end(&qr, -1, 0);
@@ -175,11 +186,8 @@ static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
             break;
         /* the next window begins at the next row: none in between, and no bucket (A4d: probe) */
         int64_t nx = desc ? INT64_MIN : INT64_MAX;
-        saved_probe = cur_qstats_probe;
-        cur_qstats_probe = true;
-        rc = desc ? tsdb_query_values(db, series, start, qs, &last, first_ts, &nx)
-                  : tsdb_query_values(db, series, qe, end, &first, first_ts, &nx);
-        cur_qstats_probe = saved_probe;
+        rc = desc ? probe_ts_query(db, series, start, qs, &last, &nx)
+                  : probe_ts_query(db, series, qe, end, &first, &nx);
         if (rc && rc != TSDB_ERR_STOPPED)
             break;
         rc = 0;
@@ -224,10 +232,7 @@ static int edge_ts(tsdb *db, tsdb_sid series, int64_t start, int64_t end, tsdb_o
     if (start >= end)
         return 0;
     /* first_ts keeps INT64_MIN when there is no row; a row at INT64_MIN cannot be told apart, nor matter */
-    bool saved_probe = cur_qstats_probe;
-    cur_qstats_probe = true;
-    int rc = tsdb_query_values(db, series, start, end, &o, first_ts, &t);
-    cur_qstats_probe = saved_probe;
+    int rc = probe_ts_query(db, series, start, end, &o, &t);
     if (rc && rc != TSDB_ERR_STOPPED)
         return rc;
     *found = rc == TSDB_ERR_STOPPED;

@@ -16,6 +16,7 @@
 #include "bkcut.h"
 #include "quant.h"
 #include "tsdb.h"
+#include "tsdb_calendar.h"
 #include "../tools/datasets.h"
 #include "../tools/dump.h"
 
@@ -1260,6 +1261,23 @@ static void test_l4a_bounds_history_multi_and_s5(const char *root)
     free(tb);
     tsdb_last_query_stats(&qs);
     CHECK(qs.lossy_flags == TSDB_LOSSY_F_ABS && fabs(qs.max_abs_error - 0.5) < 1e-12);
+
+    /* A4d: local-calendar bucket & TWA edge probes touching coarser [50000..) must not leak ±0.5 into [0, 45000). */
+    tsdb_group loc_g = {TSDB_DAY, 1, "Europe/Oslo"};
+    CHECK(tsdb_query_group_local(db, s_hist, 0, 45000, &loc_g, NULL, &bk, &nbk) == 0 && nbk == 1);
+    free(bk);
+    tsdb_last_query_stats(&qs);
+    CHECK(qs.lossy_flags == TSDB_LOSSY_F_ABS && fabs(qs.max_abs_error - 0.05) < 1e-12 && qs.max_rel_error == 0.0);
+    CHECK(tsdb_query_twa_group_local(db, s_hist, 10000, 45000, &loc_g, &topts, &tb, &ntb) == 0 && ntb == 1);
+    free(tb);
+    tsdb_last_query_stats(&qs);
+    CHECK(qs.lossy_flags == TSDB_LOSSY_F_ABS && fabs(qs.max_abs_error - 0.05) < 1e-12 && qs.max_rel_error == 0.0);
+    /* A3: linear TWA over [10000, 45000) DOES interpolate to the closing reading at 50000 (±0.5). */
+    tsdb_twa_opts topts_lin = {.method = TSDB_TWA_LINEAR, .max_gap_ms = 0};
+    CHECK(tsdb_query_twa_group_local(db, s_hist, 10000, 45000, &loc_g, &topts_lin, &tb, &ntb) == 0 && ntb == 1);
+    free(tb);
+    tsdb_last_query_stats(&qs);
+    CHECK(qs.lossy_flags == TSDB_LOSSY_F_ABS && fabs(qs.max_abs_error - 0.5) < 1e-12 && qs.max_rel_error == 0.0);
 
     /* A1: multi-series folds max/OR across abs + rel + exact */
     tsdb_sid mids[3] = {s_exact, s_abs, s_rel};

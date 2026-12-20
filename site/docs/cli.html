@@ -41,12 +41,13 @@ may log in to tsdbd.</p>
 <thead><tr><th scope="col">Command</th><th scope="col">What it does</th></tr></thead>
 <tbody>
 <tr><td><code>insert SERIES</code></td><td>reads <code>time,value</code> lines from standard input into one series</td></tr>
-<tr><td><code>import [FILE]</code></td><td>reads <code>series,time,value</code> lines, or an export file (see <a href="operations.html#backup">backup</a>). New series are float32; an empty value or <code>null</code> is a null</td></tr>
+<tr><td><code>import [FILE] [--exact]</code></td><td>reads <code>series,time,value</code> CSV lines, or an export stream (see <a href="operations.html#backup">backup</a>). New series are float32; an empty value or <code>null</code> is a null; for export streams, <code>--exact</code> writes raw values without re-rounding into a lossy target</td></tr>
 <tr><td><code>export [-o FILE]</code></td><td>writes all series, or those matching <code>--series PATTERN</code>, in a time range with <code>--from</code> and <code>--to</code>; also while tsdbd runs</td></tr>
 <tr><td><code>query SERIES START END [what] [group]</code></td><td>raw points, or <code>count</code>, <code>sum</code>, <code>min</code>, <code>max</code>, <code>avg</code>, <code>all</code>, <code>range</code>, <code>stddev_pop</code>, <code>stddev_samp</code>, <code>var_pop</code>, <code>var_samp</code> per group</td></tr>
 <tr><td><code>query SERIES START END lttb N</code></td><td>N points that keep the shape of the line, for charts</td></tr>
 <tr><td><code>query SERIES START END twa [group]</code></td><td>time-weighted average; <code>--linear</code> for straight lines between readings, <code>--max-gap INTERVAL</code> for the longest silence that still counts</td></tr>
-<tr><td><code>create SERIES [PATH] [--type T] [--unique-ts]</code></td><td>creates a series of type <code>float32</code>, <code>float64</code>, <code>int64</code>, <code>bool</code>, <code>state</code>, or <code>counter</code> in volume PATH if given; pass <code>--unique-ts</code> for last-write-wins unique timestamps (default preserves duplicate same-ms timestamps)</td></tr>
+<tr><td><code>create SERIES [PATH] [--type T] [--unique-ts] [--lossy SPEC]</code></td><td>creates a series of type <code>float32</code>, <code>float64</code>, <code>int64</code>, <code>bool</code>, <code>state</code>, or <code>counter</code> in volume PATH if given (100% lossless by default); pass <code>--unique-ts</code> for last-write-wins unique timestamps, or <code>--lossy bound:E|step10:D|step2:D|mantissa:M</code> to opt in to error-bounded lossy compression on float series</td></tr>
+<tr><td><code>lossy SERIES [SPEC [--from TS]]</code></td><td>shows a series' active lossy setting and history, or changes it (locally or with <code>--server HOST:PORT</code>); see <a href="compression.html#lossy">Compression &rarr; Lossy</a></td></tr>
 <tr><td><code>series</code></td><td>lists the series with their type and volume</td></tr>
 <tr><td><code>volume add PATH</code>, <code>volume list</code></td><td>adds or lists <a href="operations.html#volumes">volumes</a></td></tr>
 <tr><td><code>latest SERIES...</code></td><td>the newest value of each listed series in one call</td></tr>
@@ -70,6 +71,22 @@ tsdb /data/sensors latest acme/pump1.flow acme/pump2.flow
 tsdb /data/sensors retention acme/pump1.flow 30d
 tsdb /data/sensors retention --list 90d acme/pump1.flow acme/pump2.flow
 tsdb /data/sensors retention --all 365d</code></pre>
+
+<h2 id="lossy">Lossy compression</h2>
+<p>Series are lossless unless you pass <code>--lossy</code> to <code>create</code> or change an existing float
+series with <code>lossy</code>. Both commands also work against a running server with <code>--server HOST:PORT</code>:</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#CLI lossy compression"># Local database: create with ±0.05 bound, inspect, or switch to lossless
+tsdb /data/sensors create pump1.temp --type float32 --lossy bound:0.05
+tsdb /data/sensors lossy pump1.temp
+tsdb /data/sensors lossy pump1.temp none
+
+# Against a running server (Protocol 17)
+tsdb create pump1.pressure --type float64 --lossy step10:2 --server 127.0.0.1:7070 --login admin
+tsdb lossy pump1.pressure --server 127.0.0.1:7070 --login admin
+
+# Repair a past range locally from an exact export without re-rounding it
+# (--replace deletes the exported range first and sets retention from the stream)
+tsdb /data/sensors import raw-backup.tsdbdump --replace --exact</code></pre>
 
 <h2 id="users">Users</h2>
 <p>tsdbd lets in only clients that log in, and it does not start until the database has a superuser, a user who may

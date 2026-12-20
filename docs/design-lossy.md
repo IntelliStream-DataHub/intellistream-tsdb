@@ -923,8 +923,10 @@ Invariants of the three fields (A for "answers"):
   query or sent no request, whatever input made it so** (no id, every name missing, a limit of 0, an empty range, no
   series); a client answers zeros itself rather than ask a server that still holds the call before. (c) **A client
   call of several requests** (frames, probes, fallbacks) reads `LAST_STATS` after each and folds them. (d) **A probe
-  notes no bound**: it hands its caller a timestamp or a type, not a value (its counters fold, its three fields stay
-  0): a limit of 0 asking one row for the type, a local TWA's edge probes (which search the whole series). Mutants
+  notes no bound**: it hands its caller a timestamp or a type, not a value (its three lossy fields stay 0; local
+  calendar probes in `src/calendar.c` run in an isolated `qstats` sink so they also preserve `group_local` granule-stats
+  decode counts, whereas `src/multi.c` `trim_bounds` folds its non-lossy I/O counters into the multi-query run): a limit
+  of 0 asking one row for the type, a local TWA's edge probes (which search the whole series). Mutants
   `localprobestats`, `localnestrun`, `latestemptystale`, `emptycallstale`, `clientemptystale`, `limitzerostale`,
   `emptyrangestale`, `multilastframe`, `multilocallast` (Java `multiLocal`'s fallback saves after each series),
   `twaprobebound`, `limitzeroprobe`.

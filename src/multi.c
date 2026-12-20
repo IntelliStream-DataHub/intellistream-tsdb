@@ -212,6 +212,7 @@ static int trim_bounds(mcall *c, tsdb_sid id, int64_t s, int64_t e, const int64_
     const tsdb_multi_query *q = c->q;
     int64_t lo = s, hi = e == INT64_MIN ? INT64_MIN : e - 1;
     int rc = 0;
+    /* A4d: keep trim probe I/O in multi-query stats, but never let probes attach lossy error bounds. */
     bool saved_probe = cur_qstats_probe;
     cur_qstats_probe = true;
     if (q->trim & TSDB_MULTI_TRIM_LO) {

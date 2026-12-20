@@ -445,3 +445,90 @@ vm.nr_hugepages = 224
 EOF
 sudo sysctl --system
 ```
+
+## Opt-in lossy compression
+
+```sh
+# Standard series are always 100% lossless
+tsdb /data/sensors create pump1.raw --type float64
+
+# Opt in to ±0.05 error-bounded compression on a noisy float sensor
+tsdb /data/sensors create pump1.temp --type float32 --lossy bound:0.05
+
+# Inspect the setting and its history, or switch back to exact lossless from now on
+tsdb /data/sensors lossy pump1.temp
+tsdb /data/sensors lossy pump1.temp none
+
+# Queries automatically show the error bound on stderr when lossy ranges are read
+tsdb /data/sensors query pump1.temp now-1h now avg 5m
+```
+
+```c
+/* C (libtsdbclient): create a series with a ±0.05 bound (default create stays 100% lossless) */
+tsdb_lossy cfg = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+tsdb_sid temp = 0;
+tsdbc_series_create_lossy(c, "pump1.temp", TSDB_FLOAT32, NULL, 0, &cfg, &temp);
+
+/* Check the guaranteed error bound over a time range */
+double max_abs = 0, max_rel = 0;
+uint32_t flags = 0;
+tsdbc_series_lossy_bound(c, temp, t0, t1, &max_abs, &max_rel, &flags); /* max_abs <= 0.05 */
+
+/* Switch back to exact lossless for future timestamps */
+tsdb_lossy exact = {.mode = TSDB_LOSSY_NONE, .from_ts = TSDB_LOSSY_TS_NOW};
+int64_t eff_ts = 0;
+tsdbc_series_set_lossy(c, temp, &exact, &eff_ts);
+```
+
+```rust
+// Rust (intellistream-tsdb-client): opt-in ±0.05 bound (series_create stays 100% lossless)
+let cfg = LossyConfig::bound(0.05);
+let temp = client.create_lossy_series("pump1.temp", ValueType::Float32, None, 0, &cfg)?;
+
+// Inspect the guaranteed error bound for a time window
+let bound = client.series_lossy_bound(temp, t0..t1)?; // bound.max_abs_error <= 0.05
+
+// Switch back to exact lossless for future readings
+let effective_from = client.set_lossy(temp, &LossyConfig::lossless())?;
+```
+
+```python
+# Python (intellistream-tsdb-client): opt-in ±0.05 bound (series_create stays 100% lossless)
+from tsdb_client import LossyConfig
+
+temp = client.create_lossy_series("pump1.temp", "float32", LossyConfig.bound(0.05))
+
+# Inspect the guaranteed error bound for a time window
+bound = client.series_lossy_bound(temp, t0, t1)  # bound.max_abs_error <= 0.05
+
+# Switch back to exact lossless for future readings
+effective_from = client.set_lossy(temp, LossyConfig.lossless())
+```
+
+```java
+// Java (tsdb-client): opt-in ±0.05 bound (seriesCreate stays 100% lossless)
+long temp = client.createLossySeries("pump1.temp", ValueType.FLOAT32, null, 0, LossyConfig.bound(0.05));
+
+// Inspect the guaranteed error bound for a time window
+LossyBound bound = client.seriesLossyBound(temp, t0, t1); // bound.maxAbsError() <= 0.05
+
+// Switch back to exact lossless for future readings
+long effectiveFrom = client.setLossy(temp, LossyConfig.lossless());
+```
+
+## CLI lossy compression
+
+```sh
+# Local database: create with ±0.05 bound, inspect, or switch to lossless
+tsdb /data/sensors create pump1.temp --type float32 --lossy bound:0.05
+tsdb /data/sensors lossy pump1.temp
+tsdb /data/sensors lossy pump1.temp none
+
+# Against a running server (Protocol 17)
+tsdb create pump1.pressure --type float64 --lossy step10:2 --server 127.0.0.1:7070 --login admin
+tsdb lossy pump1.pressure --server 127.0.0.1:7070 --login admin
+
+# Repair a past range locally from an exact export without re-rounding it
+# (--replace deletes the exported range first and sets retention from the stream)
+tsdb /data/sensors import raw-backup.tsdbdump --replace --exact
+```

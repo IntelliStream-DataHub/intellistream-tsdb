@@ -204,6 +204,7 @@ typedef struct twa_cur {
     twa_part *v;
     size_t n, cap;
     int err;
+    int64_t val_lo, val_hi; /* A3: min/max timestamp of readings whose value entered the TWA answer */
 } twa_cur;
 
 static void cur_init(twa_cur *c)
@@ -211,6 +212,8 @@ static void cur_init(twa_cur *c)
     memset(c, 0, sizeof *c);
     c->kb = 1;
     c->ke = 0; /* no bucket cached */
+    c->val_lo = INT64_MAX;
+    c->val_hi = INT64_MIN;
 }
 
 static inline void cur_bucket(const twa_q *q, twa_cur *c, int64_t t)
@@ -288,6 +291,13 @@ static inline void seg(const twa_q *q, twa_cur *c, twa_pt a, twa_pt b)
     if (a.t < q->floor) /* an expired reading: no value is in force until the next live one */
         return;
     int64_t x = MAX(a.t, q->start), y = MIN(b.t, q->end);
+    if (x < y) {
+        if (a.t < c->val_lo)
+            c->val_lo = a.t;
+        int64_t hi_t = q->linear ? b.t : a.t;
+        if (hi_t > c->val_hi)
+            c->val_hi = hi_t;
+    }
     while (x < y) {
         cur_bucket(q, c, x);
         int64_t e = MIN(y, c->ke);
@@ -303,6 +313,10 @@ static inline void feed(const twa_q *q, twa_cur *c, twa_pt p)
     if (c->have)
         seg(q, c, c->p, p);
     if (p.ok && p.t >= q->start && p.t < q->end) {
+        if (p.t < c->val_lo)
+            c->val_lo = p.t;
+        if (p.t > c->val_hi)
+            c->val_hi = p.t;
         cur_bucket(q, c, p.t);
         cur_add(c, 0, 0, 1);
     }
@@ -423,6 +437,7 @@ typedef struct twa_piece {
     twa_pt first, last;
     twa_part *v;
     size_t n;
+    int64_t val_lo, val_hi;
 } twa_piece;
 
 typedef struct twa_item {
@@ -514,6 +529,8 @@ static void twa_worker(void *arg, int idx)
         pc->last = (twa_pt){ts[n - 1], ok1 ? slot_val(j->q->type, v + (n - 1) * j->q->w) : 0, ok1};
         pc->v = c.v;
         pc->n = c.n;
+        pc->val_lo = c.val_lo;
+        pc->val_hi = c.val_hi;
         int lv = sched_leave();
         if (lv < 0)
             atomic_store(&j->err, lv);
@@ -552,6 +569,7 @@ typedef struct twa_run {
     int64_t max_gap;
     bool force_decode;
     int64_t first, last; /* the earliest and the latest reading in the snapshot (granule bounds) */
+    int64_t val_lo, val_hi; /* A3: min/max timestamp of readings whose value entered the answer */
 } twa_run;
 
 /* Covered time lies between two readings and a counted reading is one: no bucket before the first reading or
@@ -567,7 +585,7 @@ static bool twa_bound(void *ctx, int64_t lo, int64_t hi, bool newest, int64_t *a
 
 static int twa_window(void *ctx, int64_t start, int64_t end, void **outp, size_t *nout)
 {
-    const twa_run *R = ctx;
+    twa_run *R = ctx;
     eng *db = R->db;
     snapshot sn = R->sn; /* a copy to read: eng_query_twa releases it */
     uint32_t series = R->series;
@@ -766,6 +784,12 @@ static int twa_window(void *ctx, int64_t start, int64_t end, void **outp, size_t
             cur_bucket(&q, &c, g->ts_min);
             cur_add(&c, q.linear ? g->tw_lin : g->tw_step, q.linear ? g->tw_lin_ms : g->tw_step_ms,
                     g->count - g->nulls);
+            if (g->count > g->nulls) {
+                if (g->ts_min < c.val_lo)
+                    c.val_lo = g->ts_min;
+                if (g->ts_max > c.val_hi)
+                    c.val_hi = g->ts_max;
+            }
             c.p = (twa_pt){g->ts_max, g->tw_last, !(g->tw_flags & GT_LAST_NULL)};
             c.have = true;
             break;
@@ -785,6 +809,10 @@ static int twa_window(void *ctx, int64_t start, int64_t end, void **outp, size_t
         case PC_DECODE:
             if (c.have)
                 seg(&q, &c, c.p, x->first);
+            if (x->val_lo < c.val_lo)
+                c.val_lo = x->val_lo;
+            if (x->val_hi > c.val_hi)
+                c.val_hi = x->val_hi;
             c.p = x->last;
             c.have = true;
             {
@@ -858,6 +886,12 @@ static int twa_window(void *ctx, int64_t start, int64_t end, void **outp, size_t
             }
             *out = res;
             *nout = n;
+            if (n > 0 && c.val_lo <= c.val_hi) {
+                if (c.val_lo < R->val_lo)
+                    R->val_lo = c.val_lo;
+                if (c.val_hi > R->val_hi)
+                    R->val_hi = c.val_hi;
+            }
         }
     }
 done:
@@ -907,7 +941,7 @@ static __attribute__((noinline)) int query_twa(eng *db, uint32_t series, int64_t
     if (start >= end || type < 0)
         return 0;
     twa_run R = {.db = db, .series = series, .max_gap = max_gap, .force_decode = opts->no_stats,
-                 .first = INT64_MAX, .last = INT64_MIN};
+                 .first = INT64_MAX, .last = INT64_MIN, .val_lo = INT64_MAX, .val_hi = INT64_MIN};
     R.q = (twa_q){.bk = bk, .linear = method == TSDB_TWA_LINEAR, .max_gap = (uint64_t)max_gap, .start = start,
                   .end = end, .floor = cutoff, .type = type, .w = type_width(type)};
     /* the readings around the range that bound its first and last segments; none expired */
@@ -929,8 +963,8 @@ static __attribute__((noinline)) int query_twa(eng *db, uint32_t series, int64_t
     bk_windows w = {.bk = bk, .desc = opts->order == TSDB_DESC, .limit = opts->limit, .ctx = &R,
                     .run = twa_window, .bound = twa_bound, .row = sizeof(tsdb_twa_bucket)};
     rc = bucket_windows(&w, start, end, (void **)out, nout);
-    if (rc == 0 && *nout > 0)
-        lossy_note_qstats(db, series, R.lo, R.hi, R.sn.lossy_finer_seq);
+    if (rc == 0 && *nout > 0 && R.val_lo <= R.val_hi)
+        lossy_note_qstats(db, series, R.val_lo, sat_add(R.val_hi, 1), R.sn.lossy_finer_seq);
     snapshot_release(&R.sn);
     return rc;
 }
