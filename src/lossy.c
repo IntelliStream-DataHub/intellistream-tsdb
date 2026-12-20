@@ -88,6 +88,14 @@ int lossy_mutant_parse(const char *name)
         return LOSSY_MUT_FILTER_ROWS_ONLY;
     if (strcmp(name, "summarycrosspart") == 0)
         return LOSSY_MUT_SUMMARY_CROSS_PART;
+    if (strcmp(name, "sumopen") == 0)
+        return LOSSY_MUT_SUM_OPEN;
+    if (strcmp(name, "sumlate") == 0)
+        return LOSSY_MUT_SUM_LATE;
+    if (strcmp(name, "sumtwa") == 0)
+        return LOSSY_MUT_SUM_TWA;
+    if (strcmp(name, "sumpartialdel") == 0)
+        return LOSSY_MUT_SUM_PARTIAL_DEL;
     /* Export/import mutants handled in tools/dump.c: valid names, no engine mutation. */
     if (strcmp(name, "exporthistonce") == 0 || strcmp(name, "importmergeany") == 0 ||
         strcmp(name, "importbatchmix") == 0 || strcmp(name, "importreplaceround") == 0)
@@ -1154,9 +1162,32 @@ static int sum_reserve_locked(lossy_state *ls, uint32_t sid)
     if (!ns)
         return TSDB_ERR_NOMEM;
     memset(ns + ls->sum_cap, 0, (ncap - ls->sum_cap) * sizeof *ns);
+    for (size_t i = ls->sum_cap; i < ncap; i++)
+        ns[i].phys_sum_max_ts = INT64_MIN;
     ls->sum = ns;
     ls->sum_cap = ncap;
     return 0;
+}
+
+void summary_note_phys_batch(eng *db, const uint32_t *sids, const int64_t *ts_max, size_t n)
+{
+    if (!n)
+        return;
+    uint32_t max_sid = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (sids[i] > max_sid)
+            max_sid = sids[i];
+    }
+    pthread_rwlock_wrlock(&db->lossy_rw);
+    if (sum_reserve_locked(&db->lossy, max_sid) == 0) {
+        for (size_t i = 0; i < n; i++) {
+            uint32_t sid = sids[i];
+            if (ts_max[i] > db->lossy.sum[sid].phys_sum_max_ts)
+                db->lossy.sum[sid].phys_sum_max_ts = ts_max[i];
+        }
+        atomic_store_explicit(&db->has_summary, true, memory_order_release);
+    }
+    pthread_rwlock_unlock(&db->lossy_rw);
 }
 
 static int sum_rule_push_locked(lossy_state *ls, uint64_t rule_id, uint32_t first_id, uint32_t end_id, uint32_t sel_kind,
@@ -5677,6 +5708,7 @@ static int series_set_summary_impl(eng *db, uint32_t sid, const tsdb_summary_pol
         db->lossy.sum[sid].next_off = off + LOSSY_SUMMARY_REC_SIZE;
         if (pol->summarize_after_ms > 0)
             atomic_store_explicit(&db->has_summary, true, memory_order_release);
+        atomic_fetch_add_explicit(&db->sum_gen, 1, memory_order_release);
     }
     pthread_rwlock_unlock(&db->lossy_rw);
     if (rc != 0) {
@@ -5691,6 +5723,12 @@ static int series_set_summary_impl(eng *db, uint32_t sid, const tsdb_summary_pol
         lossy_pin_end(db, 0);
 out_unlock:
     pthread_mutex_unlock(&db->lossy_lock);
+    if (rc == 0 && pol->summarize_after_ms > 0) {
+        pthread_mutex_lock(&db->lock);
+        db->last_sum_ms = 0;
+        pthread_cond_signal(&db->merge_cv);
+        pthread_mutex_unlock(&db->lock);
+    }
     return rc;
 }
 
@@ -5921,6 +5959,8 @@ static int summary_rule_add_impl(eng *db, uint32_t sel_kind, const char *pattern
     }
     if (rc == 0 && first_id > db->lossy.sum_applied_nseries)
         db->lossy.sum_applied_nseries = first_id;
+    if (rc == 0)
+        atomic_fetch_add_explicit(&db->sum_gen, 1, memory_order_release);
     pthread_rwlock_unlock(&db->lossy_rw);
     free(apply_sids);
 
@@ -5940,6 +5980,12 @@ static int summary_rule_add_impl(eng *db, uint32_t sel_kind, const char *pattern
 out_unlock:
     pthread_mutex_unlock(&db->lossy_lock);
     pthread_mutex_unlock(&db->series.append_lock);
+    if (rc == 0 && !is_replica && pol->summarize_after_ms > 0) {
+        pthread_mutex_lock(&db->lock);
+        db->last_sum_ms = 0;
+        pthread_cond_signal(&db->merge_cv);
+        pthread_mutex_unlock(&db->lock);
+    }
     return rc;
 }
 
@@ -6035,6 +6081,7 @@ static int summary_rule_drop_impl(eng *db, uint64_t rule_id, bool is_replica, ui
     pthread_rwlock_wrlock(&db->lossy_rw);
     db->lossy.sum_rules[idx].end_id = end_id;
     db->lossy.sum_rules[idx].drop_off = off + LOSSY_REC_SIZE;
+    atomic_fetch_add_explicit(&db->sum_gen, 1, memory_order_release);
     pthread_rwlock_unlock(&db->lossy_rw);
     if (pinned)
         lossy_pin_end(db, 0);
@@ -6042,6 +6089,12 @@ static int summary_rule_drop_impl(eng *db, uint64_t rule_id, bool is_replica, ui
 out_unlock:
     pthread_mutex_unlock(&db->lossy_lock);
     pthread_mutex_unlock(&db->series.append_lock);
+    if (rc == 0 && !is_replica) {
+        pthread_mutex_lock(&db->lock);
+        db->last_sum_ms = 0;
+        pthread_cond_signal(&db->merge_cv);
+        pthread_mutex_unlock(&db->lock);
+    }
     return rc;
 }
 

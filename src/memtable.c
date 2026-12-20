@@ -39,6 +39,7 @@
  */
 #include "internal.h"
 #include "ppos.h"
+#include "summary.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -2494,6 +2495,7 @@ int mem_insert_ex(eng *db, const uint32_t *series, uint32_t cs, const int64_t *t
     }
     /* after the large write's publish this batch is the newer one, and wins as a memtable row (lw_fence) */
     bool announced = false;
+    bool sum_phys_checked = false;
     void (*hook)(void *, int) = NULL; /* the hook this wait counts with, from its first +1 to its -1 */
     void *hook_ctx = NULL;
     for (;;) {
@@ -2559,6 +2561,35 @@ int mem_insert_ex(eng *db, const uint32_t *series, uint32_t cs, const int64_t *t
             pre_owned = false;
             pre_len = 0;
             continue;
+        }
+        if (UNLIKELY(atomic_load_explicit(&db->has_summary, memory_order_acquire))) {
+            int sum_rc = summary_check_write_fast(db, series, cs, ts, n);
+            if (sum_rc == TSDB_ERR_SUMMARIZED || (sum_rc == 1 && !sum_phys_checked)) {
+                pthread_mutex_unlock(&db->buf_lock);
+                buf_held = false;
+                if (eslot) {
+                    wal_enc_release(eslot);
+                    eslot = NULL;
+                } else if (pre_owned) {
+                    free(pre_rec);
+                }
+                pre_rec = NULL;
+                pre_owned = false;
+                pre_len = 0;
+                if (sum_rc == 1) {
+                    sum_rc = summary_check_write(db, series, cs, ts, n);
+                    if (sum_rc == 0) {
+                        sum_phys_checked = true;
+                        continue;
+                    }
+                }
+                if (pin_reserved)
+                    sess_tab_pin_cancel(db->sess);
+                if (announced)
+                    hook(hook_ctx, -1);
+                free(qv_buf);
+                return sum_rc;
+            }
         }
         break;
     }
@@ -3014,7 +3045,9 @@ static int flush_waiting_collect(eng *db, memtable **retired, size_t *nretired, 
         rc = mt_write(db, m, &pl);
         bool keep_wt = db->cls_on || (atomic_load_explicit(&db->has_lossy, memory_order_relaxed) &&
                                       lossy_mutant_get() != LOSSY_MUT_WTAIL_NO_CLASS);
-        struct cls_wtail *wt = rc == 0 && keep_wt ? cls_wal_tail_new(m) : NULL;
+        struct cls_wtail *wt =
+            rc == 0 && keep_wt ? cls_wal_tail_new(m, atomic_load_explicit(&db->has_summary, memory_order_relaxed))
+                               : NULL;
         if (rc == 0) {
             pthread_mutex_lock(&db->publish_lock); /* numbered, named and listed in one step */
             db_pub_begin(db, pl.p, pl.n);

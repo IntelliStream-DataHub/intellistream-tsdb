@@ -2592,7 +2592,7 @@ public final class TsdbSpool implements AutoCloseable {
 
     private static boolean isPermanentRecordError(TsdbException e) {
         int s = e.status();
-        return s == Status.ERR_DROPPED || s == Status.ERR_INVALID;
+        return s == Status.ERR_DROPPED || s == Status.ERR_SUMMARIZED || s == Status.ERR_INVALID;
     }
 
     private long jitterBackoffMs(long baseMs, long[] rng) {

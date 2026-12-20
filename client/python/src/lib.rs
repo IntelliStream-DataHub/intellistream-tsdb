@@ -2625,6 +2625,7 @@ fn tsdb_client(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("ERR_DROPPED", tc::Status::Dropped),
         ("ERR_DENIED", tc::Status::Denied),
         ("ERR_AUTH", tc::Status::Auth),
+        ("ERR_SUMMARIZED", tc::Status::Summarized),
     ] {
         m.add(name, s.code())?;
     }

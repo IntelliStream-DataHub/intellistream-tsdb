@@ -41,6 +41,7 @@ pub const TSDB_ERR_TOO_MANY_BUCKETS: c_int = -7;
 /// A query callback returned non-zero, or the database is closing.
 pub const TSDB_ERR_STOPPED: c_int = -8;
 pub const TSDB_ERR_READONLY: c_int = -9;
+pub const TSDB_ERR_SUMMARIZED: c_int = -20;
 
 /// A series id (`tsdb_sid`): 64 bits, opaque, not dense.
 pub type tsdb_sid = u64;

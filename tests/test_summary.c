@@ -46,11 +46,11 @@ static int g_fail = 0;
         }                                                                                  \
     } while (0)
 
-static int64_t g_clock = 0;
+static _Atomic int64_t g_clock = 0;
 static int64_t fake_clock(void *arg)
 {
     (void)arg;
-    return g_clock;
+    return atomic_load(&g_clock);
 }
 
 static void mk_scratch(char *out, size_t cap, const char *base, const char *tag)
@@ -721,6 +721,7 @@ static void test_oracle(const char *scratch)
     opt.clock_ms = fake_clock;
     opt.query_threads = 4;
     opt.request_threads = 8;
+    opt.merge_threads = 0; /* keep db_log on the logical view during the oracle comparison */
 
     tsdb *db_log = NULL, *db_phys = NULL;
     OK(tsdb_open(dlog, &opt, &db_log));
@@ -732,9 +733,6 @@ static void test_oracle(const char *scratch)
     tsdb_sid f64_l, f64_p;
     OK(tsdb_series_create_ex(db_log, "s.f64", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &f64_l));
     OK(tsdb_series_create_ex(db_phys, "s.f64", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &f64_p));
-    OK(tsdb_series_set_summary(db_log, f64_l, &pol));
-    OK(tsdb_series_set_summary(db_phys, f64_p, &pol));
-
     int64_t ts64[12];
     double v64[12];
     uint8_t valid64[2] = {0xff, 0x0f};
@@ -757,6 +755,8 @@ static void test_oracle(const char *scratch)
     tsdb_values rval = {TSDB_FLOAT64, &rv, NULL};
     OK(tsdb_insert_series_values(db_log, f64_l, &rts, &rval, 1));
     OK(tsdb_flush(db_log));
+    OK(tsdb_series_set_summary(db_log, f64_l, &pol));
+    OK(tsdb_series_set_summary(db_phys, f64_p, &pol));
 
     /* Build canonical physical GT_SUMMARY granules for f64_p from logical snapshot. */
     {
@@ -768,9 +768,11 @@ static void test_oracle(const char *scratch)
         OK(summary_list_build(el, NULL, TSDB_SID_LOCAL(f64_l), TSDB_FLOAT64, &sn, INT64_MIN,
                               T0 + 7 * DAY_MS, iv, T0, T0 + HOUR_MS, true, &sl));
         CHECK(sl.n == 2);
-        granule gs[2] = {sl.e[0].g, sl.e[1].g};
-        OK(write_physical_summary_part(ep, TSDB_SID_LOCAL(f64_p), TSDB_FLOAT64,
-                                       partition_of(ep, TSDB_SID_LOCAL(f64_p), T0), gs, 2));
+        if (sl.n == 2) {
+            granule gs[2] = {sl.e[0].g, sl.e[1].g};
+            OK(write_physical_summary_part(ep, TSDB_SID_LOCAL(f64_p), TSDB_FLOAT64,
+                                           partition_of(ep, TSDB_SID_LOCAL(f64_p), T0), gs, 2));
+        }
         summary_list_free(&sl);
         snapshot_release(&sn);
     }
@@ -784,14 +786,14 @@ static void test_oracle(const char *scratch)
     tsdb_sid f32_l, f32_p;
     OK(tsdb_series_create(db_log, "s.f32", TSDB_FLOAT32, NULL, &f32_l));
     OK(tsdb_series_create(db_phys, "s.f32", TSDB_FLOAT32, NULL, &f32_p));
-    OK(tsdb_series_set_summary(db_log, f32_l, &pol));
-    OK(tsdb_series_set_summary(db_phys, f32_p, &pol));
     int64_t ts32[5] = {T0, T0 + 60000, T0 + 120000, T0 + 180000, T0 + 240000};
     float v32[5] = {1.5f, 0.0f, -2.25f, 4.75f, 3.0f};
     uint8_t val32[1] = {0x1d}; /* row 1 null */
     tsdb_values vals32 = {TSDB_FLOAT32, v32, val32};
     OK(tsdb_insert_series_values(db_log, f32_l, ts32, &vals32, 5));
     OK(tsdb_flush(db_log));
+    OK(tsdb_series_set_summary(db_log, f32_l, &pol));
+    OK(tsdb_series_set_summary(db_phys, f32_p, &pol));
     {
         eng *el = tsdb_test_engine(db_log, 0);
         eng *ep = tsdb_test_engine(db_phys, 0);
@@ -812,13 +814,13 @@ static void test_oracle(const char *scratch)
     tsdb_sid i64_l, i64_p;
     OK(tsdb_series_create(db_log, "s.i64", TSDB_INT64, NULL, &i64_l));
     OK(tsdb_series_create(db_phys, "s.i64", TSDB_INT64, NULL, &i64_p));
-    OK(tsdb_series_set_summary(db_log, i64_l, &pol));
-    OK(tsdb_series_set_summary(db_phys, i64_p, &pol));
     int64_t tsi[4] = {T0, T0 + 60000, T0 + 120000, T0 + 180000};
     int64_t vi[4] = {(1LL << 55) + 1, (1LL << 55) + 2, -((1LL << 55) + 3), (1LL << 55) + 17};
     tsdb_values valsi = {TSDB_INT64, vi, NULL};
     OK(tsdb_insert_series_values(db_log, i64_l, tsi, &valsi, 4));
     OK(tsdb_flush(db_log));
+    OK(tsdb_series_set_summary(db_log, i64_l, &pol));
+    OK(tsdb_series_set_summary(db_phys, i64_p, &pol));
     {
         eng *el = tsdb_test_engine(db_log, 0);
         eng *ep = tsdb_test_engine(db_phys, 0);
@@ -839,12 +841,12 @@ static void test_oracle(const char *scratch)
     tsdb_sid cnt_l, cnt_p;
     OK(tsdb_series_create(db_log, "s.cnt", TSDB_COUNTER, NULL, &cnt_l));
     OK(tsdb_series_create(db_phys, "s.cnt", TSDB_COUNTER, NULL, &cnt_p));
-    OK(tsdb_series_set_summary(db_log, cnt_l, &pol));
-    OK(tsdb_series_set_summary(db_phys, cnt_p, &pol));
     OK(tsdb_counter_add(db_log, cnt_l, T0 + 1000, 5));
     OK(tsdb_counter_add(db_log, cnt_l, T0 + 1000, 7));
     OK(tsdb_counter_add(db_log, cnt_l, T0 + 120000, 11));
     OK(tsdb_flush(db_log));
+    OK(tsdb_series_set_summary(db_log, cnt_l, &pol));
+    OK(tsdb_series_set_summary(db_phys, cnt_p, &pol));
     {
         eng *el = tsdb_test_engine(db_log, 0);
         eng *ep = tsdb_test_engine(db_phys, 0);
@@ -865,14 +867,14 @@ static void test_oracle(const char *scratch)
     tsdb_sid dup_l, dup_p;
     OK(tsdb_series_create_ex(db_log, "s.dup", TSDB_FLOAT64, NULL, 0, &dup_l));
     OK(tsdb_series_create_ex(db_phys, "s.dup", TSDB_FLOAT64, NULL, 0, &dup_p));
-    OK(tsdb_series_set_summary(db_log, dup_l, &pol));
-    OK(tsdb_series_set_summary(db_phys, dup_p, &pol));
     int64_t tdup[3] = {T0, T0, T0 + 60000};
     double vdup[3] = {0.0, 42.5, 0.0};
     uint8_t valid_dup[1] = {0x02}; /* row 0 null, row 1 = 42.5, row 2 null */
     tsdb_values vals_dup = {TSDB_FLOAT64, vdup, valid_dup};
     OK(tsdb_insert_series_values(db_log, dup_l, tdup, &vals_dup, 3));
     OK(tsdb_flush(db_log));
+    OK(tsdb_series_set_summary(db_log, dup_l, &pol));
+    OK(tsdb_series_set_summary(db_phys, dup_p, &pol));
     {
         eng *el = tsdb_test_engine(db_log, 0);
         eng *ep = tsdb_test_engine(db_phys, 0);
@@ -898,14 +900,14 @@ static void test_oracle(const char *scratch)
     tsdb_sid an_l, an_p;
     OK(tsdb_series_create(db_log, "s.allnull", TSDB_FLOAT64, NULL, &an_l));
     OK(tsdb_series_create(db_phys, "s.allnull", TSDB_FLOAT64, NULL, &an_p));
-    OK(tsdb_series_set_summary(db_log, an_l, &pol));
-    OK(tsdb_series_set_summary(db_phys, an_p, &pol));
     int64_t tan[3] = {T0, T0 + 60000, T0 + 120000};
     double van[3] = {0.0, 0.0, 0.0};
     uint8_t valid_an[1] = {0x00};
     tsdb_values vals_an = {TSDB_FLOAT64, van, valid_an};
     OK(tsdb_insert_series_values(db_log, an_l, tan, &vals_an, 3));
     OK(tsdb_flush(db_log));
+    OK(tsdb_series_set_summary(db_log, an_l, &pol));
+    OK(tsdb_series_set_summary(db_phys, an_p, &pol));
     {
         eng *el = tsdb_test_engine(db_log, 0);
         eng *ep = tsdb_test_engine(db_phys, 0);
@@ -941,13 +943,22 @@ static void test_oracle(const char *scratch)
         eng *ep = tsdb_test_engine(db_phys, 0);
         OK(write_physical_summary_part(ep, TSDB_SID_LOCAL(ln_p), TSDB_FLOAT64,
                                        partition_of(ep, TSDB_SID_LOCAL(ln_p), T0), &g, 1));
-        /* A newer null in memtable replacing lnn at T0 + 120000 forces with_nulls=0 to search inside
-         * (T0, T0 + 120000) where interior rows of the physical summary granule are unknown -> TSDB_ERR_INVALID. */
+        /* A newer null replacing lnn at T0 + 120000 is refused by D6 via public API; inject a pre-existing
+         * newer part directly to verify with_nulls=0 still refuses searching inside a physical summary granule. */
         int64_t tn = T0 + 120000;
+        uint64_t nv = type_null(TSDB_FLOAT64);
         double vn = 0.0;
         uint8_t valid_n = 0;
         tsdb_values valsn = {TSDB_FLOAT64, &vn, &valid_n};
-        OK(tsdb_insert_series_values(db_phys, ln_p, &tn, &valsn, 1));
+        CHECK(tsdb_insert_series_values(db_phys, ln_p, &tn, &valsn, 1) == TSDB_ERR_SUMMARIZED);
+        part_writer nw;
+        OK(pw_begin(&nw, ep, partition_of(ep, TSDB_SID_LOCAL(ln_p), tn), 1));
+        OK(pw_add(&nw, TSDB_SID_LOCAL(ln_p), TSDB_FLOAT64, &tn, &nv, 1));
+        part *np = NULL;
+        OK(pw_finish_pending(&nw, 0, 0, 0, &np));
+        part_ref(np);
+        OK(parts_publish(ep, &np, 1));
+        part_unref(np);
         tsdb_latest_opts lo_ln = {.end = T0 + iv, .with_nulls = 0};
         tsdb_latest_result r_ln = {0};
         OK(tsdb_latest(db_phys, &ln_p, 1, &lo_ln, &r_ln));
@@ -972,7 +983,18 @@ static void test_oracle(const char *scratch)
         eng *ep = tsdb_test_engine(db_phys, 0);
         OK(write_physical_summary_part(ep, TSDB_SID_LOCAL(pt_p), TSDB_FLOAT64,
                                        partition_of(ep, TSDB_SID_LOCAL(pt_p), T0), &g, 1));
-        OK(tsdb_delete_range(db_phys, pt_p, T0 + 60000, T0 + 120000));
+        /* Public partial delete is refused by D6; inject a pre-existing partial tombstone part directly to
+         * verify reader-side refusal on a physical summary granule. */
+        CHECK(tsdb_delete_range(db_phys, pt_p, T0 + 60000, T0 + 120000) == TSDB_ERR_SUMMARIZED);
+        part_writer tw;
+        tomb tb = {.series = TSDB_SID_LOCAL(pt_p), .start = T0 + 60000, .end = T0 + 120000};
+        OK(pw_begin(&tw, ep, partition_of(ep, TSDB_SID_LOCAL(pt_p), T0), 1));
+        OK(pw_set_tombs(&tw, &tb, 1));
+        part *tp = NULL;
+        OK(pw_finish_pending(&tw, 0, 0, 0, &tp));
+        part_ref(tp);
+        OK(parts_publish(ep, &tp, 1));
+        part_unref(tp);
         tsdb_bucket *bk = NULL;
         size_t nb = 0;
         CHECK(tsdb_query_agg(db_phys, pt_p, T0, T0 + iv, iv, &bk, &nb) == TSDB_ERR_INVALID);
@@ -1022,9 +1044,6 @@ static void test_local_zone_and_flags(const char *scratch)
 
     tsdb_sid s;
     OK(tsdb_series_create(db, "m.loc", TSDB_FLOAT64, NULL, &s));
-    tsdb_summary_policy pol = {3 * DAY_MS, 5 * MIN_MS};
-    OK(tsdb_series_set_summary(db, s, &pol));
-
     /* Write rows spanning 2 hours (24 five-minute intervals, 4 rows per interval -> 1 row/min). */
     const size_t nrows = 120;
     int64_t ts[120];
@@ -1036,6 +1055,8 @@ static void test_local_zone_and_flags(const char *scratch)
     tsdb_values vals = {TSDB_FLOAT64, v, NULL};
     OK(tsdb_insert_series_values(db, s, ts, &vals, nrows));
     OK(tsdb_flush(db));
+    tsdb_summary_policy pol = {3 * DAY_MS, 5 * MIN_MS};
+    OK(tsdb_series_set_summary(db, s, &pol));
 
     tsdb_group g_utc = {TSDB_HOUR, 1, "UTC"};
     tsdb_group g_ny = {TSDB_HOUR, 1, "America/New_York"};
@@ -1136,12 +1157,12 @@ static void test_export_refuses_summary(const char *scratch, const char *argv0)
 
     tsdb_sid s;
     OK(tsdb_series_create(db, "m.expsum", TSDB_FLOAT64, NULL, &s));
-    tsdb_summary_policy pol = {3 * DAY_MS, 5 * MIN_MS};
-    OK(tsdb_series_set_summary(db, s, &pol));
     int64_t ts[3] = {T0, T0 + MIN_MS, T0 + 2 * MIN_MS};
     double v[3] = {1.0, 2.0, 3.0};
     tsdb_values vals = {TSDB_FLOAT64, v, NULL};
     OK(tsdb_insert_series_values(db, s, ts, &vals, 3));
+    tsdb_summary_policy pol = {3 * DAY_MS, 5 * MIN_MS};
+    OK(tsdb_series_set_summary(db, s, &pol));
     OK(tsdb_close(db));
 
     snprintf(cmd, sizeof cmd, "'%s' '%s' export -o '%s' 2>'%s'", cli, dir, out, err);
@@ -1306,6 +1327,13 @@ static void test_raised_horizon_no_double_count(const char *scratch)
     tsdb_sid s;
     OK(tsdb_series_create(db, "m.hrz", TSDB_FLOAT64, NULL, &s));
     int64_t iv = 5 * MIN_MS;
+    /* Interval 1 [T0+5m, T0+10m): raw rows in a part (at +5m=10, +7m=50, +9m=30). */
+    int64_t rts[3] = {T0 + 5 * MIN_MS, T0 + 7 * MIN_MS, T0 + 9 * MIN_MS};
+    double rvs[3] = {10.0, 50.0, 30.0};
+    tsdb_values rvals = {TSDB_FLOAT64, rvs, NULL};
+    OK(tsdb_insert_series_values(db, s, rts, &rvals, 3));
+    OK(tsdb_flush(db));
+
     tsdb_summary_policy pol3d = {3 * DAY_MS, iv};
     OK(tsdb_series_set_summary(db, s, &pol3d));
 
@@ -1325,12 +1353,6 @@ static void test_raised_horizon_no_double_count(const char *scratch)
         OK(write_physical_summary_part(e, TSDB_SID_LOCAL(s), TSDB_FLOAT64,
                                        partition_of(e, TSDB_SID_LOCAL(s), T0), &g, 1));
     }
-    /* Interval 1 [T0+5m, T0+10m): raw rows in a part (at +5m=10, +7m=50, +9m=30). */
-    int64_t rts[3] = {T0 + 5 * MIN_MS, T0 + 7 * MIN_MS, T0 + 9 * MIN_MS};
-    double rvs[3] = {10.0, 50.0, 30.0};
-    tsdb_values rvals = {TSDB_FLOAT64, rvs, NULL};
-    OK(tsdb_insert_series_values(db, s, rts, &rvals, 3));
-    OK(tsdb_flush(db));
 
     /* Horizon = T0 + 10m (interval 0 is physical, interval 1 has raw rows below horizon, and we also add a
      * physical summary at interval 2 [T0+10m, T0+15m) so physical and logical ranges coexist). */
@@ -1411,9 +1433,6 @@ static void test_ttl_merge_straddling_interval(const char *scratch)
     tsdb_sid sl, sp;
     OK(tsdb_series_create(db, "m.ttl_log", TSDB_FLOAT64, NULL, &sl));
     OK(tsdb_series_create(db, "m.ttl_phys", TSDB_FLOAT64, NULL, &sp));
-    OK(tsdb_series_set_summary(db, sl, &pol));
-    OK(tsdb_series_set_summary(db, sp, &pol));
-
     /* Write 2 intervals in logical series across 2 flushed parts (so optimize actually merges them). */
     int64_t ts0[3] = {T0, T0 + MIN_MS, T0 + 2 * MIN_MS};
     double v0[3] = {1.0, 2.0, 3.0};
@@ -1447,6 +1466,8 @@ static void test_ttl_merge_straddling_interval(const char *scratch)
     tsdb_values pvals1 = {TSDB_FLOAT64, pv1, NULL};
     OK(tsdb_insert_series_values(db, sp, pts1, &pvals1, 1));
     OK(tsdb_flush(db));
+    OK(tsdb_series_set_summary(db, sl, &pol));
+    OK(tsdb_series_set_summary(db, sp, &pol));
 
     /* Set retention cutoff to T0 + 3m30s (straddling inside [T0, T0 + 5m)). */
     int64_t ret = g_clock - (T0 + 3 * MIN_MS + 30000);
@@ -1496,14 +1517,13 @@ static void test_unaligned_raw_and_lttb_clip(const char *scratch)
     tsdb_sid sl, sp;
     OK(tsdb_series_create(db_l, "m.clip", TSDB_FLOAT64, NULL, &sl));
     OK(tsdb_series_create(db_p, "m.clip", TSDB_FLOAT64, NULL, &sp));
-    OK(tsdb_series_set_summary(db_l, sl, &pol));
-    OK(tsdb_series_set_summary(db_p, sp, &pol));
-
     int64_t ts[4] = {T0, T0 + 1 * MIN_MS, T0 + 3 * MIN_MS, T0 + 4 * MIN_MS};
     double v[4] = {5.0, 1.0, 20.0, 6.0};
     tsdb_values vals = {TSDB_FLOAT64, v, NULL};
     OK(tsdb_insert_series_values(db_l, sl, ts, &vals, 4));
     OK(tsdb_flush(db_l));
+    OK(tsdb_series_set_summary(db_l, sl, &pol));
+    OK(tsdb_series_set_summary(db_p, sp, &pol));
     {
         eng *el = tsdb_test_engine(db_l, 0);
         eng *ep = tsdb_test_engine(db_p, 0);
@@ -1564,15 +1584,12 @@ static void test_approx_anchor_and_ltab_isolation(const char *scratch)
     tsdb_sid ss, sr;
     OK(tsdb_series_create(db, "m.sum", TSDB_FLOAT64, NULL, &ss));
     OK(tsdb_series_create(db, "m.raw", TSDB_FLOAT64, NULL, &sr));
-    OK(tsdb_series_set_summary(db, ss, &pol));
-
-    /* Interval [T0+10m, T0+20m) straddles 15m bucket boundary T0+15m, and its FIRST row is at T0+16m (> T0+15m)!
-     * Under §7.4 approximate mode, it MUST be placed in bucket T0 (of iv_start = T0+10m), NOT bucket T0+15m. */
     int64_t ts[2] = {T0 + 16 * MIN_MS, T0 + 18 * MIN_MS};
     double v[2] = {4.0, 6.0};
     tsdb_values vals = {TSDB_FLOAT64, v, NULL};
     OK(tsdb_insert_series_values(db, ss, ts, &vals, 2));
     OK(tsdb_flush(db));
+    OK(tsdb_series_set_summary(db, ss, &pol));
 
     tsdb_query_opts approx = {TSDB_ASC, 0, TSDB_QOPT_APPROXIMATE};
     tsdb_bucket *b = NULL;
@@ -1635,15 +1652,15 @@ static void test_torn_tail_requantize_replica_follower(const char *scratch)
 
     tsdb_sid s;
     OK(tsdb_series_create(db, "m.dur", TSDB_FLOAT64, NULL, &s));
-    tsdb_summary_policy pol = {3 * DAY_MS, 5 * MIN_MS};
-    OK(tsdb_series_set_summary(db, s, &pol));
-    uint64_t rid = 0;
-    OK(tsdb_summary_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "rule.", &pol, 0, &rid));
     int64_t ts[2] = {T0, T0 + MIN_MS};
     double v[2] = {1.25, 2.75};
     tsdb_values vals = {TSDB_FLOAT64, v, NULL};
     OK(tsdb_insert_series_values(db, s, ts, &vals, 2));
     OK(tsdb_flush(db));
+    tsdb_summary_policy pol = {3 * DAY_MS, 5 * MIN_MS};
+    OK(tsdb_series_set_summary(db, s, &pol));
+    uint64_t rid = 0;
+    OK(tsdb_summary_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "rule.", &pol, 0, &rid));
     OK(tsdb_close(db));
 
     /* Append a torn tail (7 junk bytes) to LOSSY and verify reopen recovers policy and rules cleanly. */
@@ -1815,6 +1832,11 @@ static void test_optout_rule_lock_and_overlap(const char *scratch)
     int64_t t0 = 1704067200000LL;
     int64_t part0 = t0 / o.partition_ms;
     tsdb_summary_policy p1m_ov = {.summarize_after_ms = TSDB_SUMMARY_MIN_HORIZON_MS, .interval_ms = 60000};
+    int64_t rts[3] = {t0 + 10000, t0 + 20000, g_clock - 1000};
+    double rv[3] = {2.0, 3.0, 99.0};
+    tsdb_values rvals = {.type = TSDB_FLOAT64, .values = rv};
+    OK(tsdb_insert_series_values(rdb, s_ov, rts, &rvals, 3));
+    OK(tsdb_flush(rdb));
     OK(tsdb_series_set_summary(rdb, s_ov, &p1m_ov));
     granule sg;
     memset(&sg, 0, sizeof sg);
@@ -1843,11 +1865,6 @@ static void test_optout_rule_lock_and_overlap(const char *scratch)
     part_ref(sp);
     OK(parts_publish(re, &sp, 1));
     part_unref(sp);
-    int64_t rts[3] = {t0 + 10000, t0 + 20000, g_clock - 1000};
-    double rv[3] = {2.0, 3.0, 99.0};
-    tsdb_values rvals = {.type = TSDB_FLOAT64, .values = rv};
-    OK(tsdb_insert_series_values(rdb, s_ov, rts, &rvals, 3));
-    OK(tsdb_flush(rdb));
 
     /* Raw values and LTTB must emit strictly monotonic timestamps even with overlapping entries */
     raw_buf rc_raw = {0};
@@ -1876,7 +1893,6 @@ static void test_optout_rule_lock_and_overlap(const char *scratch)
     {
         tsdb_sid s_desc = 0;
         OK(tsdb_series_create(rdb, "foo/desc_lim", TSDB_FLOAT64, NULL, &s_desc));
-        OK(tsdb_series_set_summary(rdb, s_desc, &p1m_ov));
         /* Insert 1 row below horizon and 150,000 rows above horizon (>2 desc_window_rows windows of 65536) */
         int64_t old_t = t0;
         double old_v = 1.0;
@@ -1894,6 +1910,7 @@ static void test_optout_rule_lock_and_overlap(const char *scratch)
         tsdb_values bvals = {.type = TSDB_FLOAT64, .values = bv};
         OK(tsdb_insert_series_values(rdb, s_desc, bts, &bvals, nbig));
         OK(tsdb_flush(rdb));
+        OK(tsdb_series_set_summary(rdb, s_desc, &p1m_ov));
         raw_buf rc_desc = {0};
         tsdb_query_opts qd1 = {.order = TSDB_DESC, .limit = 1};
         OK(tsdb_query_values(rdb, s_desc, t0, g_clock, &qd1, raw_buf_cb, &rc_desc));
@@ -1909,12 +1926,12 @@ static void test_optout_rule_lock_and_overlap(const char *scratch)
          * TSDB_ERR_TOO_MANY_BUCKETS without allocating gigabytes. */
         tsdb_sid s_cap = 0;
         OK(tsdb_series_create(rdb, "foo/cap", TSDB_FLOAT64, NULL, &s_cap));
-        OK(tsdb_series_set_summary(rdb, s_cap, &p1m_ov));
         int64_t cap_ts[2] = {0, g_clock - 1000}; /* ~54 years -> ~28M 1-minute buckets */
         double cap_v[2] = {10.0, 20.0};
         tsdb_values cap_vals = {.type = TSDB_FLOAT64, .values = cap_v};
         OK(tsdb_insert_series_values(rdb, s_cap, cap_ts, &cap_vals, 2));
         OK(tsdb_flush(rdb));
+        OK(tsdb_series_set_summary(rdb, s_cap, &p1m_ov));
         tsdb_twa_bucket *ctb = NULL;
         size_t nctb = 0;
         CHECK(tsdb_query_twa(rdb, s_cap, 0, g_clock, 60000, &tw, &ctb, &nctb) == TSDB_ERR_TOO_MANY_BUCKETS);
@@ -1945,13 +1962,23 @@ static void test_optout_rule_lock_and_overlap(const char *scratch)
             int64_t pk = partition_of(re, TSDB_SID_LOCAL(s_rin), t0);
             OK(write_physical_summary_part(re, TSDB_SID_LOCAL(s_rin), TSDB_FLOAT64, pk, &g_rin, 1));
         }
-        /* Disable summary policy so raw rows at t0 + 15000 stream as raw alongside the physical summary. */
+        /* Disable summary policy so a pre-existing raw row at t0 + 15000 streams as raw alongside the physical summary. */
         OK(tsdb_series_set_summary(rdb, s_rin, &p0));
         int64_t mid_t = t0 + 15000;
         double mid_v = 50.0;
         tsdb_values mid_vals = {.type = TSDB_FLOAT64, .values = &mid_v};
-        OK(tsdb_insert_series_values(rdb, s_rin, &mid_t, &mid_vals, 1));
-        OK(tsdb_flush(rdb));
+        CHECK(tsdb_insert_series_values(rdb, s_rin, &mid_t, &mid_vals, 1) == TSDB_ERR_SUMMARIZED);
+        {
+            eng *re2 = tsdb_test_engine(rdb, 0);
+            part_writer pw2;
+            OK(pw_begin(&pw2, re2, partition_of(re2, TSDB_SID_LOCAL(s_rin), mid_t), 1));
+            OK(pw_add(&pw2, TSDB_SID_LOCAL(s_rin), TSDB_FLOAT64, &mid_t, &mid_v, 1));
+            part *mp = NULL;
+            OK(pw_finish_pending(&pw2, 0, 0, 0, &mp));
+            part_ref(mp);
+            OK(parts_publish(re2, &mp, 1));
+            part_unref(mp);
+        }
         tb = NULL;
         ntb = 0;
         CHECK(tsdb_query_twa(rdb, s_rin, t0, t0 + 60000, 60000, &tw, &tb, &ntb) == TSDB_ERR_INVALID);
@@ -2187,22 +2214,1102 @@ static void test_crashfs_summary_sweep(const char *scratch)
 }
 #endif
 
+/* ---- Phase D Milestone D3 tests ---- */
+
+static uint64_t sum_part_bytes(const eng *db)
+{
+    uint64_t total = 0;
+    pthread_mutex_lock(&((eng *)db)->lock);
+    for (size_t i = 0; i < db->nparts; i++)
+        total += db->parts[i]->map_len;
+    pthread_mutex_unlock(&((eng *)db)->lock);
+    return total;
+}
+
+static bool sum_has_physical_granule(const eng *db)
+{
+    bool found = false;
+    pthread_mutex_lock(&((eng *)db)->lock);
+    for (size_t i = 0; i < db->nparts && !found; i++) {
+        part *p = db->parts[i];
+        if (gix_may_have_summary(p)) {
+            for (uint32_t g = 0; g < p->ng; g++) {
+                if (gx_is_summary(p, g)) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&((eng *)db)->lock);
+    return found;
+}
+
+static size_t sum_count_physical_granules(const eng *db)
+{
+    size_t n = 0;
+    pthread_mutex_lock(&((eng *)db)->lock);
+    for (size_t i = 0; i < db->nparts; i++) {
+        part *p = db->parts[i];
+        if (!gix_may_have_summary(p))
+            continue;
+        for (uint32_t g = 0; g < p->ng; g++) {
+            if (gx_is_summary(p, g))
+                n++;
+        }
+    }
+    pthread_mutex_unlock(&((eng *)db)->lock);
+    return n;
+}
+
+static size_t sum_select_test(eng *e, part **sel, bool *sync_wal, sum_sel_plan *plan_out)
+{
+    pthread_mutex_lock(&e->flush_lock);
+    pthread_mutex_lock(&e->lock);
+    e->last_sum_ms = 0;
+    size_t k = summary_select_locked(e, sel, sync_wal, plan_out);
+    pthread_mutex_unlock(&e->lock);
+    pthread_mutex_unlock(&e->flush_lock);
+    return k;
+}
+
+/* End-to-end physical age rewrite via the background merge thread: verifies GT_SUMMARY written on disk,
+ * disk bytes shrink on dense data, bit-exact query parity across all query kinds before vs after rewrite
+ * and after reopen, and no infinite re-rewrite loop. */
+static void test_d3_physical_rewrite(const char *scratch)
+{
+    char dir[512];
+    mk_scratch(dir, sizeof dir, scratch, "d3_rw");
+    g_clock = T0 + 10 * DAY_MS;
+    int64_t iv = 5 * MIN_MS;
+
+    tsdb_options opt;
+    tsdb_options_init(&opt);
+    opt.partition_ms = HOUR_MS;
+    opt.clock_ms = fake_clock;
+    opt.merge_threads = 0; /* capture baseline & bytes_before deterministically before any rewrite */
+    opt.wal_sync_ms = 0;
+    tsdb *db = NULL;
+    OK(tsdb_open(dir, &opt, &db));
+
+    tsdb_sid sf64, sf32, si64, scnt, sdup;
+    OK(tsdb_series_create_ex(db, "d3.f64", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &sf64));
+    OK(tsdb_series_create_ex(db, "d3.f32", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &sf32));
+    OK(tsdb_series_create_ex(db, "d3.i64", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &si64));
+    OK(tsdb_series_create(db, "d3.cnt", TSDB_COUNTER, NULL, &scnt));
+    OK(tsdb_series_create_ex(db, "d3.dup", TSDB_FLOAT64, NULL, 0, &sdup));
+
+    /* Write dense data (300 rows/interval * 4 intervals = 1200 rows) across [T0, T0+20m) so GT_SUMMARY shrinks bytes. */
+    const size_t n_dense = 1200;
+    int64_t *ts = malloc(n_dense * sizeof *ts);
+    double *vf64 = malloc(n_dense * sizeof *vf64);
+    float *vf32 = malloc(n_dense * sizeof *vf32);
+    int64_t *vi64 = malloc(n_dense * sizeof *vi64);
+    uint8_t *valid = malloc((n_dense + 7) / 8);
+    CHECK(ts && vf64 && vf32 && vi64 && valid);
+    memset(valid, 0xff, (n_dense + 7) / 8);
+    for (size_t i = 0; i < n_dense; i++) {
+        ts[i] = T0 + (int64_t)i * 1000LL; /* 1 Hz */
+        vf64[i] = 20.0 + sin((double)i * 0.13) * 5.0 + (double)(i % 11) * 0.017;
+        vf32[i] = (float)(10.0 + cos((double)i * 0.07) * 3.0);
+        vi64[i] = (int64_t)(i * 37) - 5000;
+        if (i % 53 == 7)
+            valid[i / 8] &= (uint8_t)~(1u << (i % 8));
+    }
+    tsdb_values val64 = {TSDB_FLOAT64, vf64, valid};
+    tsdb_values val32 = {TSDB_FLOAT32, vf32, valid};
+    tsdb_values vali64 = {TSDB_INT64, vi64, NULL};
+    OK(tsdb_insert_series_values(db, sf64, ts, &val64, n_dense));
+    OK(tsdb_insert_series_values(db, sf32, ts, &val32, n_dense));
+    OK(tsdb_insert_series_values(db, si64, ts, &vali64, n_dense));
+    OK(tsdb_counter_add(db, scnt, T0 + 1000, 3));
+    OK(tsdb_counter_add(db, scnt, T0 + 1000, 4));
+    OK(tsdb_counter_add(db, scnt, T0 + iv + 2000, 9));
+    int64_t td[4] = {T0, T0, T0 + 60000, T0 + 2 * iv};
+    double vd[4] = {1.25, 2.5, 3.75, 4.0};
+    tsdb_values vald = {TSDB_FLOAT64, vd, NULL};
+    OK(tsdb_insert_series_values(db, sdup, td, &vald, 4));
+
+    /* Also write an above-horizon raw tail at T0 + 7d + 1s (in a later partition, past horizon = T0 + 7d). */
+    int64_t tail_t = T0 + 7 * DAY_MS + 1000;
+    double tail_v = 123.5;
+    tsdb_values tail_val = {TSDB_FLOAT64, &tail_v, NULL};
+    OK(tsdb_insert_series_values(db, sf64, &tail_t, &tail_val, 1));
+    OK(tsdb_flush(db));
+
+    /* Whole-interval delete of interval 1 for sf64 before policy so we verify tombstones fold cleanly. */
+    OK(tsdb_delete_range(db, sf64, T0 + iv, T0 + 2 * iv));
+
+    /* Wait for WAL removal sync before measuring baseline bytes. */
+    eng *e = tsdb_test_engine(db, 0);
+    OK(eng_sync_dir(e, "test_d3_physical_rewrite baseline"));
+
+    tsdb_summary_policy pol = {3 * DAY_MS, iv};
+    OK(tsdb_series_set_summary(db, sf64, &pol));
+    OK(tsdb_series_set_summary(db, sf32, &pol));
+    OK(tsdb_series_set_summary(db, si64, &pol));
+    OK(tsdb_series_set_summary(db, scnt, &pol));
+    OK(tsdb_series_set_summary(db, sdup, &pol));
+
+    /* Capture logical-view answers across ALL query kinds BEFORE physical rewrite. */
+    int64_t qlo = T0, qhi = T0 + 4 * iv;
+    tsdb_bucket *b64_0 = NULL, *b32_0 = NULL, *bi64_0 = NULL, *bcnt_0 = NULL;
+    size_t nb64_0 = 0, nb32_0 = 0, nbi64_0 = 0, nbcnt_0 = 0;
+    tsdb_spread_bucket *sp64_0 = NULL;
+    size_t nsp64_0 = 0;
+    tsdb_twa_bucket *tw_step0 = NULL, *tw_lin0 = NULL;
+    size_t ntw_step0 = 0, ntw_lin0 = 0;
+    raw_buf r64_0 = {0}, l64_0 = {0};
+    tsdb_twa_opts lin_opt = {.method = TSDB_TWA_LINEAR};
+    OK(tsdb_query_agg(db, sf64, qlo, qhi, iv, &b64_0, &nb64_0));
+    OK(tsdb_query_agg(db, sf32, qlo, qhi, iv, &b32_0, &nb32_0));
+    OK(tsdb_query_agg(db, si64, qlo, qhi, iv, &bi64_0, &nbi64_0));
+    OK(tsdb_query_agg(db, scnt, qlo, qhi, iv, &bcnt_0, &nbcnt_0));
+    OK(tsdb_query_spread(db, sf64, qlo, qhi, iv, NULL, &sp64_0, &nsp64_0));
+    OK(tsdb_query_twa(db, sf64, qlo, qhi, iv, NULL, &tw_step0, &ntw_step0));
+    OK(tsdb_query_twa(db, sf64, qlo, qhi, iv, &lin_opt, &tw_lin0, &ntw_lin0));
+    OK(tsdb_query_values(db, sf64, qlo, qhi, NULL, raw_buf_cb, &r64_0));
+    OK(tsdb_query_lttb(db, sf64, qlo, qhi, 12, raw_buf_cb, &l64_0));
+
+    uint64_t bytes_before = sum_part_bytes(e);
+    CHECK(sum_count_physical_granules(e) == 0);
+
+    /* Close and reopen with merge_threads = 1 so the background thread runs physical age rewrite. */
+    OK(tsdb_close(db));
+    db = NULL;
+    opt.merge_threads = 1;
+    OK(tsdb_open(dir, &opt, &db));
+    e = tsdb_test_engine(db, 0);
+    OK(tsdb_series_lookup(db, "d3.f64", &sf64));
+    OK(tsdb_series_lookup(db, "d3.f32", &sf32));
+    OK(tsdb_series_lookup(db, "d3.i64", &si64));
+    OK(tsdb_series_lookup(db, "d3.cnt", &scnt));
+    OK(tsdb_series_lookup(db, "d3.dup", &sdup));
+
+    /* Wait up to 30 s for background merge thread to run physical age rewrite for all 5 series (15 intervals). */
+    bool rewrote = false;
+    for (int i = 0; i < 600; i++) {
+        if (sum_count_physical_granules(e) >= 15) {
+            rewrote = true;
+            break;
+        }
+        usleep(50000);
+    }
+    CHECK(rewrote);
+    uint64_t bytes_after = sum_part_bytes(e);
+    size_t n_sg = sum_count_physical_granules(e);
+    CHECK(n_sg >= 15); /* 3 live ivs f64 + 4 f32 + 4 i64 + 2 cnt + 2 dup = 15 */
+    CHECK(bytes_after < bytes_before);
+
+    /* Re-verify bit-exact parity across ALL query kinds right after rewrite AND after reopen. */
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            OK(tsdb_close(db));
+            db = NULL;
+            OK(tsdb_open(dir, &opt, &db));
+        }
+        tsdb_bucket *b64 = NULL, *b32 = NULL, *bi64 = NULL, *bcnt = NULL;
+        size_t nb64 = 0, nb32 = 0, nbi64 = 0, nbcnt = 0;
+        tsdb_spread_bucket *sp64 = NULL;
+        size_t nsp64 = 0;
+        tsdb_twa_bucket *tw_step = NULL, *tw_lin = NULL;
+        size_t ntw_step = 0, ntw_lin = 0;
+        raw_buf r64 = {0}, l64 = {0};
+        OK(tsdb_query_agg(db, sf64, qlo, qhi, iv, &b64, &nb64));
+        OK(tsdb_query_agg(db, sf32, qlo, qhi, iv, &b32, &nb32));
+        OK(tsdb_query_agg(db, si64, qlo, qhi, iv, &bi64, &nbi64));
+        OK(tsdb_query_agg(db, scnt, qlo, qhi, iv, &bcnt, &nbcnt));
+        OK(tsdb_query_spread(db, sf64, qlo, qhi, iv, NULL, &sp64, &nsp64));
+        OK(tsdb_query_twa(db, sf64, qlo, qhi, iv, NULL, &tw_step, &ntw_step));
+        OK(tsdb_query_twa(db, sf64, qlo, qhi, iv, &lin_opt, &tw_lin, &ntw_lin));
+        OK(tsdb_query_values(db, sf64, qlo, qhi, NULL, raw_buf_cb, &r64));
+        OK(tsdb_query_lttb(db, sf64, qlo, qhi, 12, raw_buf_cb, &l64));
+        tsdb_query_stats qs = {0};
+        tsdb_last_query_stats(&qs);
+        CHECK(qs.granules_from_summary > 0 && qs.rows_from_summary > 0);
+        CHECK(buckets_eq(b64_0, nb64_0, b64, nb64));
+        CHECK(buckets_eq(b32_0, nb32_0, b32, nb32));
+        CHECK(buckets_eq(bi64_0, nbi64_0, bi64, nbi64));
+        CHECK(buckets_eq(bcnt_0, nbcnt_0, bcnt, nbcnt));
+        CHECK(spread_eq(sp64_0, nsp64_0, sp64, nsp64));
+        CHECK(twa_eq(tw_step0, ntw_step0, tw_step, ntw_step));
+        CHECK(twa_eq(tw_lin0, ntw_lin0, tw_lin, ntw_lin));
+        CHECK(raw_buf_eq(&r64_0, &r64));
+        CHECK(raw_buf_eq(&l64_0, &l64));
+        /* Verify above-horizon tail survived intact. */
+        tsdb_latest_opts lo = {.end = TSDB_TS_MAX, .with_nulls = 0};
+        tsdb_latest_result lr = {0};
+        OK(tsdb_latest(db, &sf64, 1, &lo, &lr));
+        CHECK(lr.status == 0 && lr.kind == TSDB_LATEST_VALUE && lr.ts == tail_t && dbl_bits_eq(lr.v.f64, tail_v));
+        free(b64);
+        free(b32);
+        free(bi64);
+        free(bcnt);
+        free(sp64);
+        free(tw_step);
+        free(tw_lin);
+        raw_buf_free(&r64);
+        raw_buf_free(&l64);
+    }
+
+    free(b64_0);
+    free(b32_0);
+    free(bi64_0);
+    free(bcnt_0);
+    free(sp64_0);
+    free(tw_step0);
+    free(tw_lin0);
+    raw_buf_free(&r64_0);
+    raw_buf_free(&l64_0);
+    free(ts);
+    free(vf64);
+    free(vf32);
+    free(vi64);
+    free(valid);
+    OK(tsdb_close(db));
+    rm_scratch(dir);
+}
+
+/* Close rule (kills sumopen): active memtable or unremoved replayable WAL segment prevents physical rewrite. */
+static void test_d3_close_rule(const char *scratch)
+{
+    char dir[512];
+    mk_scratch(dir, sizeof dir, scratch, "d3_close");
+    g_clock = T0 + 10 * DAY_MS;
+    int64_t iv = 5 * MIN_MS;
+
+    tsdb_options opt;
+    tsdb_options_init(&opt);
+    opt.partition_ms = HOUR_MS;
+    opt.clock_ms = fake_clock;
+    opt.merge_threads = 0;
+    opt.flush_interval_ms = 600000;
+    opt.buffer_rows = 100000;
+    tsdb *db = NULL;
+    OK(tsdb_open(dir, &opt, &db));
+
+    tsdb_sid s;
+    OK(tsdb_series_create(db, "d3.cls", TSDB_FLOAT64, NULL, &s));
+    int64_t t1[2] = {T0, T0 + 60000};
+    double v1[2] = {1.0, 2.0};
+    tsdb_values val1 = {TSDB_FLOAT64, v1, NULL};
+    OK(tsdb_insert_series_values(db, s, t1, &val1, 2));
+    OK(tsdb_flush(db));
+    eng *e = tsdb_test_engine(db, 0);
+    OK(eng_sync_dir(e, "d3_close sync1"));
+
+    /* Insert a row into the ACTIVE memtable (no flush) inside the same interval [T0, T0+5m), THEN enable policy. */
+    int64_t t2 = T0 + 120000;
+    double v2 = 3.0;
+    tsdb_values val2 = {TSDB_FLOAT64, &v2, NULL};
+    OK(tsdb_insert_series_values(db, s, &t2, &val2, 1));
+    tsdb_summary_policy pol = {3 * DAY_MS, iv};
+    OK(tsdb_series_set_summary(db, s, &pol));
+
+    part *sel[MAX_MERGE_PARTS];
+    bool sync_wal = false;
+    sum_sel_plan sum_plan = {0};
+    size_t k = sum_select_test(e, sel, &sync_wal, &sum_plan);
+    pthread_mutex_lock(&e->lock);
+    for (size_t i = 0; i < k; i++) {
+        sel[i]->merging = false;
+        part_unref(sel[i]);
+    }
+    pthread_mutex_unlock(&e->lock);
+    sum_sel_plan_free(&sum_plan);
+    /* Active memtable row < iv_end MUST prevent rewrite (caught by sumopen!). */
+    CHECK(k == 0);
+
+    /* Now flush the memtable so the row is in a part, and advance wal_removed_synced: rewrite MUST now select it! */
+    OK(tsdb_flush(db));
+    OK(eng_sync_dir(e, "d3_close sync2"));
+    sync_wal = false;
+    k = sum_select_test(e, sel, &sync_wal, &sum_plan);
+    pthread_mutex_lock(&e->lock);
+    for (size_t i = 0; i < k; i++) {
+        sel[i]->merging = false;
+        part_unref(sel[i]);
+    }
+    pthread_mutex_unlock(&e->lock);
+    sum_sel_plan_free(&sum_plan);
+    CHECK(k == 2);
+
+    /* Also test unremoved/un-synced WAL segment (wal_removed_synced held below part->wal_seq). */
+    pthread_mutex_lock(&e->flush_lock);
+    pthread_mutex_lock(&e->lock);
+    uint64_t saved_sync = atomic_load(&e->wal_removed_synced);
+    atomic_store(&e->wal_removed_synced, 0);
+    e->last_sum_ms = 0;
+    sync_wal = false;
+    k = summary_select_locked(e, sel, &sync_wal, &sum_plan);
+    for (size_t i = 0; i < k; i++) {
+        sel[i]->merging = false;
+        part_unref(sel[i]);
+    }
+    atomic_store(&e->wal_removed_synced, saved_sync);
+    pthread_mutex_unlock(&e->lock);
+    pthread_mutex_unlock(&e->flush_lock);
+    sum_sel_plan_free(&sum_plan);
+    CHECK(k == 0 && sync_wal);
+
+    OK(tsdb_close(db));
+    rm_scratch(dir);
+}
+
+/* D6 write & replace horizon guards across ALL write paths (kills sumlate). */
+static void test_d3_write_horizon_guard(const char *scratch)
+{
+    char dir[512];
+    mk_scratch(dir, sizeof dir, scratch, "d3_wguard");
+    g_clock = T0 + 10 * DAY_MS;
+    int64_t iv = 5 * MIN_MS;
+    int64_t hor = T0 + 7 * DAY_MS;
+
+    tsdb_options opt;
+    tsdb_options_init(&opt);
+    opt.partition_ms = HOUR_MS;
+    opt.clock_ms = fake_clock;
+    opt.merge_threads = 0;
+    opt.wal_max_batch_rows = 8;
+    tsdb *db = NULL;
+    OK(tsdb_open(dir, &opt, &db));
+
+    tsdb_sid s, s_other;
+    OK(tsdb_series_create_ex(db, "d3.wg", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &s));
+    OK(tsdb_series_create_ex(db, "d3.other", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &s_other));
+    /* Seed one old row so we can physically rewrite it later. */
+    int64_t seed_t[2] = {T0, T0 + 60000};
+    double seed_v[2] = {5.0, 6.0};
+    tsdb_values seed_val = {TSDB_FLOAT64, seed_v, NULL};
+    OK(tsdb_insert_series_values(db, s, seed_t, &seed_val, 2));
+    OK(tsdb_flush(db));
+    eng *e = tsdb_test_engine(db, 0);
+    OK(eng_sync_dir(e, "d3_wguard sync"));
+
+    tsdb_summary_policy pol = {3 * DAY_MS, iv};
+    OK(tsdb_series_set_summary(db, s, &pol));
+
+    /* 1. Small single-series insert below horizon -> TSDB_ERR_SUMMARIZED. */
+    int64_t old_t = hor - 1;
+    double old_v = 99.0;
+    tsdb_values old_val = {TSDB_FLOAT64, &old_v, NULL};
+    CHECK(tsdb_insert_series_values(db, s, &old_t, &old_val, 1) == TSDB_ERR_SUMMARIZED);
+
+    /* 2. Small multi-series insert with one row below horizon -> refused whole! */
+    tsdb_sid ms[2] = {s_other, s};
+    int64_t mt[2] = {hor + 1000, hor - 1000};
+    double mv[2] = {1.0, 2.0};
+    tsdb_values mval = {TSDB_FLOAT64, mv, NULL};
+    CHECK(tsdb_insert_values(db, ms, mt, &mval, 2) == TSDB_ERR_SUMMARIZED);
+    raw_buf chk = {0};
+    OK(tsdb_query_values(db, s_other, hor, hor + 10000, NULL, raw_buf_cb, &chk));
+    CHECK(chk.n == 0);
+    raw_buf_free(&chk);
+
+    /* 3. Bulk sorted & unsorted inserts (>= wal_max_batch_rows) below horizon -> TSDB_ERR_SUMMARIZED. */
+    int64_t bt[16];
+    double bv[16];
+    for (int i = 0; i < 16; i++) {
+        bt[i] = hor + (i == 15 ? -1000 : i * 1000);
+        bv[i] = (double)i;
+    }
+    tsdb_values bval = {TSDB_FLOAT64, bv, NULL};
+    CHECK(tsdb_insert_series_values(db, s, bt, &bval, 16) == TSDB_ERR_SUMMARIZED); /* unsorted */
+    bt[0] = hor - 5000;
+    for (int i = 1; i < 16; i++)
+        bt[i] = hor + i * 1000;
+    CHECK(tsdb_insert_series_values(db, s, bt, &bval, 16) == TSDB_ERR_SUMMARIZED); /* sorted */
+
+    /* 4. TSDB_WRITE_EXACT does NOT bypass summary horizon! */
+    CHECK(tsdb_insert_series_values_ex(db, s, &old_t, &old_val, 1, TSDB_WRITE_EXACT) == TSDB_ERR_SUMMARIZED);
+
+    /* 5. tsdb_replace_range below horizon -> TSDB_ERR_SUMMARIZED. */
+    CHECK(tsdb_replace_range(db, s, hor - iv, hor, &old_t, &old_val, 1) == TSDB_ERR_SUMMARIZED);
+
+    /* 6. Exact horizon boundary and above succeed cleanly. */
+    int64_t ok_t[2] = {hor, hor + 1000};
+    double ok_v[2] = {10.0, 11.0};
+    tsdb_values ok_val = {TSDB_FLOAT64, ok_v, NULL};
+    OK(tsdb_insert_series_values(db, s, ok_t, &ok_val, 2));
+
+    /* 7. Physically rewrite [T0, T0+iv) into GT_SUMMARY, DISABLE policy, and confirm writing into that
+     * physical summary interval is STILL refused with TSDB_ERR_SUMMARIZED! */
+    part *sel[MAX_MERGE_PARTS];
+    bool sw = false;
+    sum_sel_plan sum_plan = {0};
+    size_t k = sum_select_test(e, sel, &sw, &sum_plan);
+    CHECK(k > 0);
+    if (k > 0) {
+        part *out = NULL;
+        OK(merge_parts_summary(e, sel, k, &sum_plan, &out));
+        pthread_mutex_lock(&e->lock);
+        bool stale = false;
+        CHECK(merge_commit_locked_summary(e, sel, k, out, 0, &sum_plan, &stale));
+        CHECK(!stale);
+        pthread_mutex_unlock(&e->lock);
+        for (size_t i = 0; i < k; i++)
+            part_unref(sel[i]);
+    }
+    sum_sel_plan_free(&sum_plan);
+    CHECK(sum_has_physical_granule(e));
+    tsdb_summary_policy off = {0, 0};
+    OK(tsdb_series_set_summary(db, s, &off));
+    int64_t phys_t = T0 + 120000; /* inside physical summary interval [T0, T0+5m) */
+    double phys_v = 77.0;
+    tsdb_values phys_val = {TSDB_FLOAT64, &phys_v, NULL};
+    CHECK(tsdb_insert_series_values(db, s, &phys_t, &phys_val, 1) == TSDB_ERR_SUMMARIZED);
+    /* Multi-series slow path into physical summary after policy disable: whole batch refused, zero rows added. */
+    tsdb_sid ms_phys[2] = {s_other, s};
+    int64_t mt_phys[2] = {hor + 5000, phys_t};
+    double mv_phys[2] = {5.0, 77.0};
+    tsdb_values mval_phys = {TSDB_FLOAT64, mv_phys, NULL};
+    CHECK(tsdb_insert_values(db, ms_phys, mt_phys, &mval_phys, 2) == TSDB_ERR_SUMMARIZED);
+    raw_buf chk2 = {0};
+    OK(tsdb_query_values(db, s_other, hor, hor + 10000, NULL, raw_buf_cb, &chk2));
+    CHECK(chk2.n == 0);
+    raw_buf_free(&chk2);
+
+    OK(tsdb_close(db));
+    rm_scratch(dir);
+}
+
+/* D6 delete horizon guard (kills sumpartialdel): partial deletes refused, whole-interval deletes allowed. */
+static void test_d3_delete_horizon_guard(const char *scratch)
+{
+    char dir[512];
+    mk_scratch(dir, sizeof dir, scratch, "d3_dguard");
+    g_clock = T0 + 10 * DAY_MS;
+    int64_t iv = 5 * MIN_MS;
+    int64_t hor = T0 + 7 * DAY_MS;
+
+    tsdb_options opt;
+    tsdb_options_init(&opt);
+    opt.partition_ms = HOUR_MS;
+    opt.clock_ms = fake_clock;
+    opt.merge_threads = 0;
+    tsdb *db = NULL;
+    OK(tsdb_open(dir, &opt, &db));
+
+    tsdb_sid s;
+    OK(tsdb_series_create(db, "d3.dg", TSDB_FLOAT64, NULL, &s));
+    int64_t ts[6] = {T0, T0 + 60000, T0 + iv, T0 + iv + 60000, hor, hor + 60000};
+    double vs[6] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+    tsdb_values vals = {TSDB_FLOAT64, vs, NULL};
+    OK(tsdb_insert_series_values(db, s, ts, &vals, 6));
+    OK(tsdb_flush(db));
+    eng *e = tsdb_test_engine(db, 0);
+    OK(eng_sync_dir(e, "d3_dguard sync"));
+
+    tsdb_summary_policy pol = {3 * DAY_MS, iv};
+    OK(tsdb_series_set_summary(db, s, &pol));
+
+    /* Partial deletes below horizon MUST be refused with TSDB_ERR_SUMMARIZED. */
+    CHECK(tsdb_delete_range(db, s, T0 + 1000, T0 + iv) == TSDB_ERR_SUMMARIZED);
+    CHECK(tsdb_delete_range(db, s, T0, T0 + iv - 1000) == TSDB_ERR_SUMMARIZED);
+    CHECK(tsdb_delete_range(db, s, T0 + 1000, hor + 30000) == TSDB_ERR_SUMMARIZED);
+
+    /* Whole-interval delete succeeds and removes rows! */
+    OK(tsdb_delete_range(db, s, T0, T0 + iv));
+    {
+        tsdb_bucket *bk = NULL;
+        size_t nb = 0;
+        OK(tsdb_query_agg(db, s, T0, T0 + iv, iv, &bk, &nb));
+        CHECK(nb == 0);
+        free(bk);
+    }
+    /* Delete spanning past horizon from an aligned start succeeds and removes rows! */
+    OK(tsdb_delete_range(db, s, T0 + iv, hor + 30000));
+    {
+        tsdb_bucket *bk = NULL;
+        size_t nb = 0;
+        OK(tsdb_query_agg(db, s, T0 + iv, hor + 30000, 0, &bk, &nb));
+        CHECK(nb == 0);
+        free(bk);
+    }
+    /* Unaligned delete wholly above horizon succeeds! */
+    OK(tsdb_delete_range(db, s, hor + 30000, hor + 90000));
+    /* Delete from INT64_MIN to horizon succeeds! */
+    OK(tsdb_delete_range(db, s, INT64_MIN, hor));
+
+    /* Also verify disabled policy still refuses partial delete overlapping a physical GT_SUMMARY granule. */
+    tsdb_sid s2;
+    OK(tsdb_series_create(db, "d3.dg2", TSDB_FLOAT64, NULL, &s2));
+    int64_t t2[2] = {T0, T0 + 60000};
+    double v2[2] = {10.0, 20.0};
+    tsdb_values val2 = {TSDB_FLOAT64, v2, NULL};
+    OK(tsdb_insert_series_values(db, s2, t2, &val2, 2));
+    OK(tsdb_flush(db));
+    OK(eng_sync_dir(e, "d3_dguard sync2"));
+    OK(tsdb_series_set_summary(db, s2, &pol));
+    part *sel[MAX_MERGE_PARTS];
+    bool sw = false;
+    sum_sel_plan sum_plan = {0};
+    size_t k = sum_select_test(e, sel, &sw, &sum_plan);
+    CHECK(k > 0);
+    if (k > 0) {
+        part *out = NULL;
+        OK(merge_parts_summary(e, sel, k, &sum_plan, &out));
+        pthread_mutex_lock(&e->lock);
+        bool stale = false;
+        CHECK(merge_commit_locked_summary(e, sel, k, out, 0, &sum_plan, &stale));
+        CHECK(!stale);
+        pthread_mutex_unlock(&e->lock);
+        for (size_t i = 0; i < k; i++)
+            part_unref(sel[i]);
+    }
+    sum_sel_plan_free(&sum_plan);
+    tsdb_summary_policy off = {0, 0};
+    OK(tsdb_series_set_summary(db, s2, &off));
+    CHECK(tsdb_delete_range(db, s2, T0 + 1000, T0 + iv) == TSDB_ERR_SUMMARIZED);
+    OK(tsdb_delete_range(db, s2, T0, T0 + iv)); /* whole-interval delete succeeds even when policy disabled! */
+    {
+        tsdb_bucket *bk = NULL;
+        size_t nb = 0;
+        OK(tsdb_query_agg(db, s2, T0, T0 + iv, iv, &bk, &nb));
+        CHECK(nb == 0);
+        free(bk);
+    }
+
+    OK(tsdb_close(db));
+    rm_scratch(dir);
+}
+
+/* Analytical TWA integrity across summarized/raw boundary (kills sumtwa). */
+static void test_d3_twa_integrity(const char *scratch)
+{
+    char dir[512];
+    mk_scratch(dir, sizeof dir, scratch, "d3_twa");
+    g_clock = T0 + 10 * DAY_MS;
+    int64_t iv = 5 * MIN_MS;
+    int64_t hor = T0 + 7 * DAY_MS;
+
+    tsdb_options opt;
+    tsdb_options_init(&opt);
+    opt.partition_ms = HOUR_MS;
+    opt.clock_ms = fake_clock;
+    opt.merge_threads = 0;
+    tsdb *db = NULL;
+    OK(tsdb_open(dir, &opt, &db));
+
+    tsdb_sid s;
+    OK(tsdb_series_create(db, "d3.twa", TSDB_FLOAT64, NULL, &s));
+    /* Two constant/step segments inside [hor-iv, hor) and one above horizon at hor:
+     *   [hor-5m, hor-2m): value 10.0 (180 s)
+     *   [hor-2m, hor):    value 20.0 (120 s)
+     *   at hor:           value 30.0
+     * Step TWA over [hor-5m, hor) = (10*180 + 20*120) / 300 = 4200 / 300 = 14.0 exact!
+     */
+    int64_t ts[3] = {hor - iv, hor - 2 * MIN_MS, hor};
+    double vs[3] = {10.0, 20.0, 30.0};
+    tsdb_values vals = {TSDB_FLOAT64, vs, NULL};
+    OK(tsdb_insert_series_values(db, s, ts, &vals, 3));
+    OK(tsdb_flush(db));
+    eng *e = tsdb_test_engine(db, 0);
+    OK(eng_sync_dir(e, "d3_twa sync"));
+
+    tsdb_summary_policy pol = {3 * DAY_MS, iv};
+    OK(tsdb_series_set_summary(db, s, &pol));
+
+    tsdb_twa_bucket *tb = NULL;
+    size_t ntb = 0;
+    OK(tsdb_query_twa(db, s, hor - iv, hor, iv, NULL, &tb, &ntb));
+    CHECK(ntb == 1 && dbl_bits_eq(tb[0].twa, 14.0));
+    free(tb);
+
+    /* Physically rewrite and re-verify exact analytical value 14.0. */
+    part *sel[MAX_MERGE_PARTS];
+    bool sw = false;
+    sum_sel_plan sum_plan = {0};
+    size_t k = sum_select_test(e, sel, &sw, &sum_plan);
+    CHECK(k > 0);
+    if (k > 0) {
+        part *out = NULL;
+        OK(merge_parts_summary(e, sel, k, &sum_plan, &out));
+        pthread_mutex_lock(&e->lock);
+        bool stale = false;
+        CHECK(merge_commit_locked_summary(e, sel, k, out, 0, &sum_plan, &stale));
+        CHECK(!stale);
+        pthread_mutex_unlock(&e->lock);
+        for (size_t i = 0; i < k; i++)
+            part_unref(sel[i]);
+    }
+    sum_sel_plan_free(&sum_plan);
+    CHECK(sum_has_physical_granule(e));
+    tb = NULL;
+    ntb = 0;
+    OK(tsdb_query_twa(db, s, hor - iv, hor, iv, NULL, &tb, &ntb));
+    CHECK(ntb == 1 && dbl_bits_eq(tb[0].twa, 14.0));
+    free(tb);
+
+    OK(tsdb_close(db));
+    rm_scratch(dir);
+}
+
+/* tsdb_latest (with_nulls=0 and with_nulls=1) when the newest row lives in a physical GT_SUMMARY granule. */
+static void test_d3_latest_physical_summary(const char *scratch)
+{
+    char dir[512];
+    mk_scratch(dir, sizeof dir, scratch, "d3_latest");
+    g_clock = T0 + 10 * DAY_MS;
+    int64_t iv = 5 * MIN_MS;
+
+    tsdb_options opt;
+    tsdb_options_init(&opt);
+    opt.partition_ms = HOUR_MS;
+    opt.clock_ms = fake_clock;
+    opt.merge_threads = 0;
+    tsdb *db = NULL;
+    OK(tsdb_open(dir, &opt, &db));
+
+    tsdb_sid s_fin, s_null;
+    OK(tsdb_series_create(db, "d3.lat_fin", TSDB_FLOAT64, NULL, &s_fin));
+    OK(tsdb_series_create(db, "d3.lat_null", TSDB_FLOAT64, NULL, &s_null));
+    int64_t ts[3] = {T0, T0 + 60000, T0 + 120000};
+    double vf[3] = {1.5, 2.5, 9.75};
+    tsdb_values valf = {TSDB_FLOAT64, vf, NULL};
+    OK(tsdb_insert_series_values(db, s_fin, ts, &valf, 3));
+    uint8_t valid_null = 0x03; /* row 2 is null */
+    double vn[3] = {1.5, 4.25, 0.0};
+    tsdb_values valn = {TSDB_FLOAT64, vn, &valid_null};
+    OK(tsdb_insert_series_values(db, s_null, ts, &valn, 3));
+    OK(tsdb_flush(db));
+    eng *e = tsdb_test_engine(db, 0);
+    OK(eng_sync_dir(e, "d3_latest sync"));
+    tsdb_summary_policy pol = {3 * DAY_MS, iv};
+    OK(tsdb_series_set_summary(db, s_fin, &pol));
+    OK(tsdb_series_set_summary(db, s_null, &pol));
+
+    part *sel[MAX_MERGE_PARTS];
+    bool sw = false;
+    sum_sel_plan sum_plan = {0};
+    size_t k = sum_select_test(e, sel, &sw, &sum_plan);
+    CHECK(k > 0);
+    if (k > 0) {
+        part *out = NULL;
+        OK(merge_parts_summary(e, sel, k, &sum_plan, &out));
+        pthread_mutex_lock(&e->lock);
+        bool stale = false;
+        CHECK(merge_commit_locked_summary(e, sel, k, out, 0, &sum_plan, &stale));
+        CHECK(!stale);
+        pthread_mutex_unlock(&e->lock);
+        for (size_t i = 0; i < k; i++)
+            part_unref(sel[i]);
+    }
+    sum_sel_plan_free(&sum_plan);
+    CHECK(sum_has_physical_granule(e));
+
+    tsdb_sid ids[2] = {s_fin, s_null};
+    tsdb_latest_opts lo0 = {.end = TSDB_TS_MAX, .with_nulls = 0};
+    tsdb_latest_opts lo1 = {.end = TSDB_TS_MAX, .with_nulls = 1};
+    tsdb_latest_result r0[2] = {0}, r1[2] = {0};
+    OK(tsdb_latest(db, ids, 2, &lo0, r0));
+    OK(tsdb_latest(db, ids, 2, &lo1, r1));
+    CHECK(r0[0].status == 0 && r0[0].kind == TSDB_LATEST_VALUE && r0[0].ts == ts[2] && dbl_bits_eq(r0[0].v.f64, 9.75));
+    CHECK(r0[1].status == 0 && r0[1].kind == TSDB_LATEST_VALUE && r0[1].ts == ts[1] && dbl_bits_eq(r0[1].v.f64, 4.25));
+    CHECK(r1[0].status == 0 && r1[0].kind == TSDB_LATEST_VALUE && r1[0].ts == ts[2] && dbl_bits_eq(r1[0].v.f64, 9.75));
+    CHECK(r1[1].status == 0 && r1[1].kind == TSDB_LATEST_NULL && r1[1].ts == ts[2]);
+
+    OK(tsdb_close(db));
+    rm_scratch(dir);
+}
+
+static int crashfs_rewrite_child(const char *dir)
+{
+    g_clock = T0 + 10 * DAY_MS;
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.partition_ms = HOUR_MS;
+    o.clock_ms = fake_clock;
+    o.fsync = 1;
+    o.merge_threads = 0;
+    tsdb *db = NULL;
+    if (tsdb_open(dir, &o, &db) != 0)
+        return 2;
+    eng *e = tsdb_test_engine(db, 0);
+    part *sel[MAX_MERGE_PARTS];
+    bool sw = false;
+    sum_sel_plan sum_plan = {0};
+    size_t k = sum_select_test(e, sel, &sw, &sum_plan);
+    if (k == 0) {
+        sum_sel_plan_free(&sum_plan);
+        tsdb_close(db);
+        return 3;
+    }
+    part *out = NULL;
+    if (merge_parts_summary(e, sel, k, &sum_plan, &out) != 0) {
+        for (size_t i = 0; i < k; i++)
+            part_unref(sel[i]);
+        sum_sel_plan_free(&sum_plan);
+        tsdb_close(db);
+        return 4;
+    }
+    pthread_mutex_lock(&e->lock);
+    bool stale = false;
+    bool listed = merge_commit_locked_summary(e, sel, k, out, 0, &sum_plan, &stale);
+    pthread_mutex_unlock(&e->lock);
+    for (size_t i = 0; i < k; i++)
+        part_unref(sel[i]);
+    sum_sel_plan_free(&sum_plan);
+    if (!listed || stale) {
+        tsdb_close(db);
+        return 5;
+    }
+    if (manifest_publish(e) != 0) {
+        tsdb_close(db);
+        return 6;
+    }
+    if (tsdb_close(db) != 0)
+        return 7;
+    exit(0);
+}
+
+/* Round 2 MUST-FIX #1: a failed summary rewrite sets BOTH sum_gen and sum_fail_until_s on its source parts,
+ * and summary_select_locked skips the entire partition key during the 30 s backoff window (including when a
+ * second un-backed-off part exists in the same key). */
+static void test_d3_failure_backoff(const char *scratch)
+{
+    char dir[512];
+    mk_scratch(dir, sizeof dir, scratch, "d3_backoff");
+    g_clock = T0 + 10 * DAY_MS;
+    int64_t iv = 5 * MIN_MS;
+
+    tsdb_options opt;
+    tsdb_options_init(&opt);
+    opt.partition_ms = HOUR_MS;
+    opt.clock_ms = fake_clock;
+    opt.merge_threads = 1;
+    opt.wal_sync_ms = 0;
+    tsdb *db = NULL;
+    OK(tsdb_open(dir, &opt, &db));
+
+    tsdb_sid s;
+    OK(tsdb_series_create(db, "d3.bo", TSDB_FLOAT64, NULL, &s));
+    int64_t ts[2] = {T0, T0 + 60000};
+    double vs[2] = {1.0, 2.0};
+    tsdb_values vals = {TSDB_FLOAT64, vs, NULL};
+    OK(tsdb_insert_series_values(db, s, ts, &vals, 2));
+    OK(tsdb_flush(db));
+    eng *e = tsdb_test_engine(db, 0);
+    OK(eng_sync_dir(e, "d3_backoff sync"));
+
+    /* Inject a merge failure so the background merge thread attempts & fails the summary rewrite. */
+    atomic_store(&merge_fault_ms, 50);
+    tsdb_summary_policy pol = {3 * DAY_MS, iv};
+    OK(tsdb_series_set_summary(db, s, &pol));
+
+    bool backed_off = false;
+    uint32_t cur_gen = atomic_load_explicit(&e->sum_gen, memory_order_acquire);
+    for (int i = 0; i < 100; i++) {
+        pthread_mutex_lock(&e->lock);
+        bool all_bo = e->nparts > 0;
+        for (size_t j = 0; j < e->nparts; j++) {
+            if (e->parts[j]->sum_gen != cur_gen || e->parts[j]->sum_fail_until_s == 0)
+                all_bo = false;
+        }
+        pthread_mutex_unlock(&e->lock);
+        if (all_bo) {
+            backed_off = true;
+            break;
+        }
+        usleep(50000);
+    }
+    atomic_store(&merge_fault_ms, 0);
+    CHECK(backed_off);
+
+    /* Even with merge_fault_ms cleared and a second fresh part in the same key, selector MUST skip the key. */
+    {
+        pthread_mutex_lock(&e->lock);
+        CHECK(e->nparts > 0);
+        int64_t pk = e->parts[0]->partition;
+        uint64_t ws = e->parts[0]->wal_seq;
+        uint64_t blk = e->next_block + 100;
+        e->next_block = blk + 1;
+        pthread_mutex_unlock(&e->lock);
+        part_writer w;
+        OK(pw_begin(&w, e, pk, ws));
+        int64_t t2 = T0 + 120000;
+        double v2 = 3.0;
+        OK(pw_add(&w, TSDB_SID_LOCAL(s), TSDB_FLOAT64, &t2, &v2, 1));
+        part *np = NULL;
+        OK(pw_finish(&w, blk, blk, 0, &np));
+        pthread_mutex_lock(&e->lock);
+        db_parts_insert_locked(e, np);
+        size_t np_cnt = e->nparts;
+        pthread_mutex_unlock(&e->lock);
+        CHECK(np_cnt == 2);
+    }
+
+    part *sel[MAX_MERGE_PARTS];
+    bool sw = false;
+    sum_sel_plan plan = {0};
+    size_t k = sum_select_test(e, sel, &sw, &plan);
+    pthread_mutex_lock(&e->lock);
+    for (size_t i = 0; i < k; i++) {
+        sel[i]->merging = false;
+        part_unref(sel[i]);
+    }
+    pthread_mutex_unlock(&e->lock);
+    sum_sel_plan_free(&plan);
+    CHECK(k == 0);
+    CHECK(!sum_has_physical_granule(e));
+
+    /* Changing the policy bumps sum_gen and clears the backoff, letting selection proceed. */
+    tsdb_summary_policy pol2 = {4 * DAY_MS, iv};
+    OK(tsdb_series_set_summary(db, s, &pol2));
+    k = sum_select_test(e, sel, &sw, &plan);
+    pthread_mutex_lock(&e->lock);
+    for (size_t i = 0; i < k; i++) {
+        sel[i]->merging = false;
+        part_unref(sel[i]);
+    }
+    pthread_mutex_unlock(&e->lock);
+    sum_sel_plan_free(&plan);
+    bool unblocked = (k == 2);
+    for (int i = 0; !unblocked && i < 100; i++) {
+        if (sum_has_physical_granule(e)) {
+            unblocked = true;
+            break;
+        }
+        usleep(50000);
+    }
+    CHECK(unblocked);
+
+    OK(tsdb_close(db));
+    rm_scratch(dir);
+}
+
+/* Round 2 MUST-FIX #2: changing summary policy between summary_select_locked and merge_parts_summary/commit
+ * runs the merge purely from the snapshotted plan, then aborts commit cleanly without failing the engine or
+ * summarizing intervals that are no longer below the new horizon. */
+static void test_d3_policy_race_stale_commit(const char *scratch)
+{
+    char dir[512];
+    mk_scratch(dir, sizeof dir, scratch, "d3_polrace");
+    g_clock = T0 + 10 * DAY_MS;
+    int64_t iv = 5 * MIN_MS;
+
+    tsdb_options opt;
+    tsdb_options_init(&opt);
+    opt.partition_ms = HOUR_MS;
+    opt.clock_ms = fake_clock;
+    opt.merge_threads = 0;
+    tsdb *db = NULL;
+    OK(tsdb_open(dir, &opt, &db));
+
+    tsdb_sid s;
+    OK(tsdb_series_create(db, "d3.pr", TSDB_FLOAT64, NULL, &s));
+    int64_t ts[3] = {T0, T0 + 60000, T0 + 120000};
+    double vs[3] = {1.0, 2.0, 3.0};
+    tsdb_values vals = {TSDB_FLOAT64, vs, NULL};
+    OK(tsdb_insert_series_values(db, s, ts, &vals, 3));
+    OK(tsdb_flush(db));
+    eng *e = tsdb_test_engine(db, 0);
+    OK(eng_sync_dir(e, "d3_polrace sync"));
+
+    /* Policy makes [T0, T0+iv) eligible (horizon = T0 + 7d). */
+    tsdb_summary_policy pol1 = {3 * DAY_MS, iv};
+    OK(tsdb_series_set_summary(db, s, &pol1));
+
+    part *sel[MAX_MERGE_PARTS];
+    bool sw = false;
+    sum_sel_plan plan = {0};
+    size_t k = sum_select_test(e, sel, &sw, &plan);
+    CHECK(k > 0);
+
+    /* Raise summarize_after_ms to 20 days BEFORE merge_parts_summary so T0 is now above the new horizon. */
+    tsdb_summary_policy pol2 = {20 * DAY_MS, iv};
+    OK(tsdb_series_set_summary(db, s, &pol2));
+
+    uint64_t fail_seq_before = 0;
+    pthread_mutex_lock(&e->lock);
+    fail_seq_before = e->merge_fail_seq;
+    pthread_mutex_unlock(&e->lock);
+
+    part *out = NULL;
+    OK(merge_parts_summary(e, sel, k, &plan, &out));
+    CHECK(out != NULL);
+
+    /* Commit MUST abort cleanly with stale == true, engine healthy, no fail_seq bump, and NO GT_SUMMARY listed. */
+    pthread_mutex_lock(&e->lock);
+    bool stale = false;
+    bool listed = merge_commit_locked_summary(e, sel, k, out, 0, &plan, &stale);
+    uint64_t fail_seq_after = e->merge_fail_seq;
+    pthread_mutex_unlock(&e->lock);
+    for (size_t i = 0; i < k; i++)
+        part_unref(sel[i]);
+    sum_sel_plan_free(&plan);
+
+    CHECK(!listed);
+    CHECK(stale);
+    CHECK(eng_check(e) == 0);
+    CHECK(fail_seq_after == fail_seq_before);
+    CHECK(!sum_has_physical_granule(e));
+
+    /* All raw rows remain intact and queryable. */
+    raw_buf rb = {0};
+    OK(tsdb_query_values(db, s, T0, T0 + iv, NULL, raw_buf_cb, &rb));
+    double v0 = 0.0, v2 = 0.0;
+    if (rb.n == 3) {
+        memcpy(&v0, &rb.bits[0], sizeof v0);
+        memcpy(&v2, &rb.bits[2], sizeof v2);
+    }
+    CHECK(rb.n == 3 && dbl_bits_eq(v0, 1.0) && dbl_bits_eq(v2, 3.0));
+    raw_buf_free(&rb);
+
+    /* Changing an UNRELATED series' summary policy bumps global sum_gen, but MUST NOT abort s's rewrite. */
+    tsdb_sid s_unrel = 0;
+    OK(tsdb_series_create(db, "d3.unrel", TSDB_FLOAT64, NULL, &s_unrel));
+    OK(tsdb_series_set_summary(db, s, &pol1));
+    k = sum_select_test(e, sel, &sw, &plan);
+    CHECK(k > 0);
+    tsdb_summary_policy pol_u = {5 * DAY_MS, iv};
+    OK(tsdb_series_set_summary(db, s_unrel, &pol_u));
+    out = NULL;
+    OK(merge_parts_summary(e, sel, k, &plan, &out));
+    CHECK(out != NULL);
+    pthread_mutex_lock(&e->lock);
+    stale = false;
+    listed = merge_commit_locked_summary(e, sel, k, out, 0, &plan, &stale);
+    pthread_mutex_unlock(&e->lock);
+    for (size_t i = 0; i < k; i++)
+        part_unref(sel[i]);
+    sum_sel_plan_free(&plan);
+    CHECK(listed);
+    CHECK(!stale);
+    CHECK(sum_has_physical_granule(e));
+
+    OK(tsdb_close(db));
+    rm_scratch(dir);
+}
+
+#ifndef __APPLE__
+static int run_crashfs_rewrite_child(const char *dir, int warmup, int seed)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        char asan[512], w[16], sd[16];
+        snprintf(asan, sizeof asan, "%s:verify_asan_link_order=0:detect_leaks=0",
+                 getenv("ASAN_OPTIONS") ? getenv("ASAN_OPTIONS") : "");
+        setenv("ASAN_OPTIONS", asan, 1);
+        snprintf(w, sizeof w, "%d", warmup);
+        snprintf(sd, sizeof sd, "%d", seed);
+        setenv("LD_PRELOAD", CRASHFS_SHIM, 1);
+        setenv("CRASHFS_ROOT", dir, 1);
+        setenv("CRASHFS_PROB", "1", 1);
+        setenv("CRASHFS_WARMUP", w, 1);
+        setenv("CRASHFS_AT_EXIT", "1", 1);
+        setenv("CRASHFS_TEAR", "1", 1);
+        setenv("CRASHFS_SEED", sd, 1);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            dup2(dn, 1);
+            dup2(dn, 2);
+            close(dn);
+        }
+        execl(SELF_EXE, "test_summary", "--child-rewrite", dir, (char *)NULL);
+        _exit(127);
+    }
+    int st = -1;
+    if (pid < 0 || waitpid(pid, &st, 0) != pid)
+        return -1;
+    if (WIFEXITED(st))
+        return WEXITSTATUS(st);
+    return 100 + WTERMSIG(st);
+}
+
+static void test_d3_crashfs_rewrite_sweep(const char *scratch)
+{
+    if (!CRASHFS_SHIM[0] || access(CRASHFS_SHIM, R_OK) != 0) {
+        if (getenv("TSDB_REQUIRE_CRASHFS")) {
+            fprintf(stderr, "FAIL %s:%d: TSDB_REQUIRE_CRASHFS set but %s missing\n", __FILE__, __LINE__, CRASHFS_SHIM);
+            g_fail++;
+        } else {
+            printf("  crashfs rewrite sweep: skipped (%s not built)\n", CRASHFS_SHIM);
+        }
+        return;
+    }
+    char cdir[512];
+    mk_scratch(cdir, sizeof cdir, scratch, "crashfs_rw");
+    g_clock = T0 + 10 * DAY_MS;
+    int64_t iv = 5 * MIN_MS;
+    int consec_ok = 0, seen_phys = 0;
+
+    for (int w = 0; w < 100; w++) {
+        rm_scratch(cdir);
+        tsdb_options o;
+        tsdb_options_init(&o);
+        o.partition_ms = HOUR_MS;
+        o.clock_ms = fake_clock;
+        o.fsync = 1;
+        o.merge_threads = 0;
+        tsdb *base = NULL;
+        OK(tsdb_open(cdir, &o, &base));
+        tsdb_sid s;
+        OK(tsdb_series_create(base, "rw.s", TSDB_FLOAT64, NULL, &s));
+        int64_t ts[6] = {T0, T0 + 60000, T0 + 120000, T0 + iv, T0 + iv + 60000, T0 + iv + 120000};
+        double vs[6] = {1.0, 2.0, 3.0, 10.0, 20.0, 30.0};
+        tsdb_values vals = {TSDB_FLOAT64, vs, NULL};
+        OK(tsdb_insert_series_values(base, s, ts, &vals, 6));
+        OK(tsdb_flush(base));
+        eng *be = tsdb_test_engine(base, 0);
+        OK(eng_sync_dir(be, "crashfs_rw base"));
+        tsdb_summary_policy pol = {3 * DAY_MS, iv};
+        OK(tsdb_series_set_summary(base, s, &pol));
+        OK(tsdb_close(base));
+
+        int ex = run_crashfs_rewrite_child(cdir, w, 700 + w);
+        CHECK(ex == 0 || ex == 99);
+
+        tsdb *rec = NULL;
+        int orc = tsdb_open(cdir, &o, &rec);
+        CHECK(orc == 0);
+        if (orc == 0) {
+            tsdb_sid rs;
+            OK(tsdb_series_lookup(rec, "rw.s", &rs));
+            tsdb_bucket *bk = NULL;
+            size_t nb = 0;
+            OK(tsdb_query_agg(rec, rs, T0, T0 + 2 * iv, iv, &bk, &nb));
+            CHECK(nb == 2 && bk[0].count == 3 && dbl_bits_eq(bk[0].sum, 6.0) &&
+                  bk[1].count == 3 && dbl_bits_eq(bk[1].sum, 60.0));
+            free(bk);
+            if (sum_has_physical_granule(tsdb_test_engine(rec, 0)))
+                seen_phys++;
+            OK(tsdb_close(rec));
+        }
+        if (ex == 0) {
+            if (++consec_ok >= 4)
+                break;
+        } else {
+            consec_ok = 0;
+        }
+    }
+    CHECK(seen_phys > 0);
+    CHECK(consec_ok >= 4);
+    rm_scratch(cdir);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     const char *scratch = "/tmp";
     const char *mut = NULL;
     const char *child_dir = NULL;
+    const char *child_rw_dir = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--mutant") == 0 && i + 1 < argc) {
             mut = argv[++i];
         } else if (strcmp(argv[i], "--child-summary") == 0 && i + 1 < argc) {
             child_dir = argv[++i];
+        } else if (strcmp(argv[i], "--child-rewrite") == 0 && i + 1 < argc) {
+            child_rw_dir = argv[++i];
         } else {
             scratch = argv[i];
         }
     }
     if (child_dir)
         return crashfs_summary_child(child_dir);
+    if (child_rw_dir)
+        return crashfs_rewrite_child(child_rw_dir);
     if (!realpath(argv[0], SELF_EXE))
         snprintf(SELF_EXE, sizeof SELF_EXE, "%s", argv[0]);
     const char *slash = strrchr(SELF_EXE, '/');
@@ -2230,8 +3337,17 @@ int main(int argc, char **argv)
     test_torn_tail_requantize_replica_follower(scratch);
     test_optout_rule_lock_and_overlap(scratch);
     test_lossy_create_under_summary_rule(scratch);
+    test_d3_physical_rewrite(scratch);
+    test_d3_close_rule(scratch);
+    test_d3_write_horizon_guard(scratch);
+    test_d3_delete_horizon_guard(scratch);
+    test_d3_twa_integrity(scratch);
+    test_d3_latest_physical_summary(scratch);
+    test_d3_failure_backoff(scratch);
+    test_d3_policy_race_stale_commit(scratch);
 #ifndef __APPLE__
     test_crashfs_summary_sweep(scratch);
+    test_d3_crashfs_rewrite_sweep(scratch);
 #endif
 
     if (g_fail) {

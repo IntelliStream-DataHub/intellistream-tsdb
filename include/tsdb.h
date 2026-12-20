@@ -86,6 +86,7 @@ enum {
        clients name them when the feed is built */
     TSDB_ERR_FEED_GONE = -18,  /* reserved: the feed position asked for is older than the retained log */
     TSDB_ERR_FEED_RESET = -19, /* reserved: the feed's history was rewritten; the consumer must start again */
+    TSDB_ERR_SUMMARIZED = -20, /* below the series' summary horizon; never applied, never resend (final) */
 };
 
 /* The ends of the time axis, for query ranges. Ranges are half-open, [start, end), so no range reaches a row at

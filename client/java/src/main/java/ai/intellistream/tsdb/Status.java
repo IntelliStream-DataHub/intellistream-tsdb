@@ -52,6 +52,8 @@ public final class Status {
      * verifier), or the server requires one. The connection is closed.
      */
     public static final int ERR_AUTH = -17;
+    /** Below the series' summary horizon; never applied, never resend (final). */
+    public static final int ERR_SUMMARIZED = -20;
 
     private Status() {
     }
@@ -80,6 +82,7 @@ public final class Status {
         case ERR_DROPPED: return "rows older than the drop watermark";
         case ERR_DENIED: return "permission denied";
         case ERR_AUTH: return "login failed or required";
+        case ERR_SUMMARIZED: return "below the series' summary horizon; never applied";
         default: return "unknown error";
         }
     }

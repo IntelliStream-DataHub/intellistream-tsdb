@@ -49,6 +49,28 @@ static inline int64_t summary_iv_end(int64_t ts, int64_t iv)
  * Returns INT64_MIN (and *interval_out = 0 if non-NULL) when series has no summary policy. */
 int64_t summary_horizon_ms(const eng *db, uint32_t sid, int64_t now, int64_t *interval_out);
 
+/* Returns the series' locked_interval_ms (0 if it has never had a summary policy). */
+int64_t summary_locked_iv_ms(const eng *db, uint32_t sid);
+
+/* D6 write guard (fast path, lossy_rw ONLY, NEVER takes db->lock):
+ * Returns 0 if safe, TSDB_ERR_SUMMARIZED if a row is below the active summary horizon,
+ * or 1 if a physical GT_SUMMARY granule may overlap the batch (caller should call summary_check_write
+ * outside buf_lock). */
+int summary_check_write_fast(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, size_t n);
+
+/* D6 write guard: refuses any row below the series' active summary horizon OR overlapping an
+ * existing physical GT_SUMMARY granule (even if policy was later disabled) with TSDB_ERR_SUMMARIZED.
+ * Fast-path gated on db->has_summary; takes db->lock only when phys_sum_max_ts >= batch min ts. */
+int summary_check_write(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, size_t n);
+
+/* Records physical GT_SUMMARY ts_max values from a newly listed part (caller holds db->lock). */
+void summary_note_phys_part_locked(eng *db, const part *p);
+
+/* D6 delete guard: refuses any partial-interval delete below the series' active summary horizon
+ * OR overlapping an existing physical GT_SUMMARY granule with TSDB_ERR_SUMMARIZED.
+ * Whole-interval deletes (start on an interval edge or INT64_MIN, and end on an interval edge or >= horizon) succeed. */
+int summary_check_delete(eng *db, uint32_t series, int64_t start, int64_t end);
+
 /* Fast O(np) check whether any part in sn may hold a GT_SUMMARY granule. */
 bool summary_snap_may_have_physical(const snapshot *sn);
 

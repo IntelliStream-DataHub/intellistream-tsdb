@@ -206,6 +206,7 @@
  *               then u16 n, n x entry (the UNAVAILABLE entries of the refused volumes). Bit i of not_applied is set
  *               when row i of the frame was not applied (status UNAVAILABLE or MOVED: send again; DROPPED: never).
  *   TSDB_ERR_DROPPED (-13)      u16 vol, i64 dropped_before. Final: not applied and never will be.
+ *   TSDB_ERR_SUMMARIZED (-20)   (empty error body). Below the series' summary horizon; final, never resend.
  *   TOPOLOGY    [u64 since_gen]  ->  u64 gen, u32 nn, nn x {u32 node_id, u8 alive, u16 len, addr},
  *               u32 n, n x {u16 vol, u8 role (TSDB_ROLE_*), u8 health (TSDB_HEALTH_*), u32 epoch, u8 reason, u8 0,
  *               u16 domain, i64 since_ms, u32 owner (a node_id), u16 server, u16 len, addr, u16 plen, path}

@@ -2125,7 +2125,7 @@ quant-mutants: $(B)/test_quant
 
 lossy-mutants: $(B)/test_lossy $(B)/test_summary $(B)/test_replica $(B)/test_export $(B)/tsdb $(B)/tsdbd $(CRASHFS_SO)
 	$(MUT) --name test_lossy --list "createseriesfirst createorphankeep lossyfinerearly finernoguard wtailnoclass exporthistonce filterrowsonly" -- ./$(B)/test_lossy --mutant @M@ @D@
-	$(MUT) --name test_summary --list "summarycrosspart" -- ./$(B)/test_summary --mutant @M@ @D@
+	$(MUT) --name test_summary --list "summarycrosspart sumopen sumlate sumtwa sumpartialdel" -- ./$(B)/test_summary --mutant @M@ @D@
 	$(MUT) --name test_lossy_replica --list "createtwomarkers finernofloor" -- env TSDB_LOSSY_MUTANT=@M@ TEST_REPLICA_PROMOTE_ONLY=1 ./$(B)/test_replica @D@
 	$(MUT) --name test_lossy_export --list "importmergeany importbatchmix importreplaceround" -- env TSDB_LOSSY_MUTANT=@M@ TSDB_CLI=$(B)/tsdb ./$(B)/test_export --lossy-only @D@
 

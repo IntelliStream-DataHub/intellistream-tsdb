@@ -65,7 +65,7 @@ typedef struct tsdbc_spool_stats {
     uint64_t drained_bytes;    /* framed bytes acknowledged by the server since open */
     uint64_t dropped_records;  /* records dropped by TSDBC_SPOOL_DROP_OLDEST */
     uint64_t dropped_bytes;    /* framed bytes dropped by TSDBC_SPOOL_DROP_OLDEST */
-    uint64_t rejected_records; /* records permanently rejected by server (TSDB_ERR_DROPPED or TSDB_ERR_INVALID);
+    uint64_t rejected_records; /* records permanently rejected by server (TSDB_ERR_DROPPED, TSDB_ERR_SUMMARIZED, or TSDB_ERR_INVALID);
                                 * other server/network errors retry with backoff and appear in last_error */
     uint64_t corrupt_frames;   /* corrupt or truncated tail frames recovered on open */
     uint64_t reconnects;       /* successful connections established by the drainer */

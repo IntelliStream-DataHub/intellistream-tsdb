@@ -351,9 +351,120 @@ static int64_t cut_of_frozen(const ecd_cut *cuts, size_t ncuts, uint32_t series)
 
 void (*_Atomic merge_hook)(int at);
 
-static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reencode, const ecd_cut *cuts,
-                          size_t ncuts, bool keep_tombs, const requant_plan *rq, part **out)
+typedef struct sum_emit_ctx {
+    bool active;
+    uint32_t cur_sid;
+    int cur_type;
+    int64_t sum_iv;
+    int64_t sum_horizon;
+    int64_t cur_iv_start;
+    uint32_t last_sum_sid;
+    int64_t last_sum_iv_end;
+    summary_acc acc;
+} sum_emit_ctx;
+
+static int64_t sat_add64(int64_t a, int64_t b);
+
+static const sum_pol_snap *sum_plan_lookup(const sum_sel_plan *plan, uint32_t sid)
 {
+    if (!plan || !plan->pols || !plan->npols)
+        return NULL;
+    size_t lo = 0, hi = plan->npols;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (plan->pols[mid].sid < sid)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return (lo < plan->npols && plan->pols[lo].sid == sid) ? &plan->pols[lo] : NULL;
+}
+
+static int64_t sum_plan_horizon(const sum_sel_plan *plan, uint32_t sid, int64_t *iv_out)
+{
+    const sum_pol_snap *sp = sum_plan_lookup(plan, sid);
+    if (!sp || sp->after <= 0 || sp->iv <= 0) {
+        if (iv_out)
+            *iv_out = 0;
+        return INT64_MIN;
+    }
+    if (iv_out)
+        *iv_out = sp->iv;
+    int64_t raw_hor = sat_add64(plan->now, -sp->after);
+    return raw_hor == INT64_MIN ? INT64_MIN : summary_iv_start(raw_hor, sp->iv);
+}
+
+static int sum_emit_flush(sum_emit_ctx *se, part_writer *w)
+{
+    if (!se->active)
+        return 0;
+    granule sg;
+    int rc = 0;
+    if (summary_acc_finish(&se->acc, &sg)) {
+        sg.series = se->cur_sid;
+        rc = pw_add_summary(w, &sg);
+        if (rc == 0 && se->sum_iv > 0) {
+            se->last_sum_sid = se->cur_sid;
+            se->last_sum_iv_end = summary_iv_end(se->cur_iv_start, se->sum_iv);
+        }
+    }
+    se->active = false;
+    return rc;
+}
+
+static int sum_emit_rows(const sum_sel_plan *plan, sum_emit_ctx *se, part_writer *w, uint32_t sid, int type,
+                         const int64_t *ts, const void *v, size_t m)
+{
+    if (m == 0)
+        return 0;
+    if (sid != se->cur_sid) {
+        int rc = sum_emit_flush(se, w);
+        if (rc != 0)
+            return rc;
+        se->sum_iv = 0;
+        se->sum_horizon = sum_plan_horizon(plan, sid, &se->sum_iv);
+        se->cur_sid = sid;
+        se->cur_type = type;
+    }
+    /* Reject raw rows arriving after an emitted or copied GT_SUMMARY in the same interval (prevents duplicate summaries). */
+    if (sid == se->last_sum_sid && ts[0] < se->last_sum_iv_end)
+        return TSDB_ERR_INVALID;
+    if (se->sum_iv <= 0 || se->sum_horizon <= INT64_MIN || ts[0] >= se->sum_horizon) {
+        int rc = sum_emit_flush(se, w);
+        if (rc != 0)
+            return rc;
+        return pw_add(w, sid, type, ts, v, m);
+    }
+    size_t wd = type_width(type);
+    const uint8_t *vb = v;
+    size_t i = 0;
+    while (i < m && ts[i] < se->sum_horizon) {
+        int64_t ivs = summary_iv_start(ts[i], se->sum_iv);
+        if (!se->active || ivs != se->cur_iv_start) {
+            int rc = sum_emit_flush(se, w);
+            if (rc != 0)
+                return rc;
+            summary_acc_init(&se->acc, type);
+            se->active = true;
+            se->cur_iv_start = ivs;
+        }
+        summary_acc_push(&se->acc, ts[i], slot_get(vb, wd, i));
+        i++;
+    }
+    if (i < m) {
+        int rc = sum_emit_flush(se, w);
+        if (rc != 0)
+            return rc;
+        return pw_add(w, sid, type, ts + i, vb + i * wd, m - i);
+    }
+    return 0;
+}
+
+static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reencode, const ecd_cut *cuts,
+                          size_t ncuts, bool keep_tombs, const requant_plan *rq, const sum_sel_plan *sum_plan,
+                          part **out)
+{
+    bool sum_rewrite = sum_plan != NULL;
     *out = NULL;
     cursor *cur = calloc(k, sizeof *cur);
     if (!cur)
@@ -397,7 +508,7 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
         tombs |= src[i]->nt > 0;
         min_ts = MIN(min_ts, src[i]->min_ts);
     }
-    int64_t now = reencode ? 0 : eng_now_ms(db); /* one instant for the whole merge */
+    int64_t now = sum_rewrite ? sum_plan->now : (reencode ? 0 : eng_now_ms(db)); /* one instant for the whole merge */
     bool ttl = rq ? false : (reencode ? (ncuts > 0) : atomic_load(&db->has_retention));
     part_writer w;
     int rc = pw_begin(&w, db, src[0]->partition, wal_seq);
@@ -458,6 +569,12 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
     cursor **heap = NULL;
     size_t hn = 0;
     bool use_heap = false;
+    sum_emit_ctx sum_ctx = {
+        .cur_sid = UINT32_MAX,
+        .sum_horizon = INT64_MIN,
+        .last_sum_sid = UINT32_MAX,
+        .last_sum_iv_end = INT64_MIN,
+    };
     if (rc == 0) {
         size_t active = 0;
         for (size_t i = 0; i < k; i++) {
@@ -561,12 +678,26 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
                     bool strict = (g->tw_flags & GT_STRICT_TS) != 0;
                     overlap = strict ? g->ts_min <= w.idx[w.ng - 1].ts_max : g->ts_min < w.idx[w.ng - 1].ts_max;
                 }
+                if (sum_rewrite && sum_ctx.active && sum_ctx.cur_sid == g->series && sum_ctx.sum_iv > 0 &&
+                    summary_iv_end(sum_ctx.cur_iv_start, sum_ctx.sum_iv) > g->ts_min)
+                    overlap = true;
                 if (overlap) {
                     rc = TSDB_ERR_INVALID;
                     break;
                 }
+                if (sum_rewrite && (rc = sum_emit_flush(&sum_ctx, &w)) != 0)
+                    break;
                 if ((rc = pw_copy_granule(&w, c->p, c->gi)) != 0)
                     break;
+                if (sum_rewrite) {
+                    int64_t siv = 0;
+                    (void)sum_plan_horizon(sum_plan, g->series, &siv);
+                    int64_t iv_end = siv > 0 ? summary_iv_end(g->ts_min, siv) : sat_add64(g->ts_max, 1);
+                    if (sum_ctx.last_sum_sid != g->series || iv_end > sum_ctx.last_sum_iv_end) {
+                        sum_ctx.last_sum_sid = g->series;
+                        sum_ctx.last_sum_iv_end = iv_end;
+                    }
+                }
                 rows += g->count;
                 copied++;
             }
@@ -600,8 +731,14 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
             bool merged = c->p->level > 0 && !part_is_ec(c->p);
             bool rq_hit = rq && g->series < rq->cap && rq->active[g->series] &&
                           g->ts_min < rq->before_ts[g->series];
+            bool sum_hit = false;
+            if (sum_rewrite) {
+                int64_t siv = 0;
+                int64_t shor = sum_plan_horizon(sum_plan, g->series, &siv);
+                sum_hit = siv > 0 && shor > INT64_MIN && g->ts_min < shor;
+            }
             int fit = 0;
-            if (!filter && !rq_hit && before_rest && day && merged && pend_ok) {
+            if (!filter && !rq_hit && !sum_hit && before_rest && day && merged && pend_ok) {
                 bool shrt = g->count < w.grows;
                 int64_t end, d;
                 if ((fit = pw_copy_fits(&w, c->p, c->gi, g, shrt, &end)) < 0) {
@@ -621,6 +758,8 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
                 }
             }
             if (fit) {
+                if (sum_rewrite && (rc = sum_emit_flush(&sum_ctx, &w)) != 0)
+                    break;
                 /* a fault in the copy marked the part: never read its index again (cur_refresh) */
                 if ((rc = pw_copy_granule(&w, c->p, c->gi)) != 0)
                     break;
@@ -735,7 +874,8 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
                 }
             }
             if (rc == 0 && any) {
-                rc = pw_add(&w, cs, TSDB_COUNTER, &bt, &acc, 1);
+                rc = sum_rewrite ? sum_emit_rows(sum_plan, &sum_ctx, &w, cs, TSDB_COUNTER, &bt, &acc, 1)
+                                 : pw_add(&w, cs, TSDB_COUNTER, &bt, &acc, 1);
                 rows++;
             }
             continue;
@@ -768,10 +908,16 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
                 if (qlen < m)
                     memcpy(fv + qlen * wd, c->v + (c->pos + qlen) * wd, (m - qlen) * wd);
             }
-            rc = m ? pw_add(&w, g->series, c->type, ts_out, fv, m) : 0;
+            rc = m ? (sum_rewrite ? sum_emit_rows(sum_plan, &sum_ctx, &w, g->series, c->type, ts_out, fv, m)
+                                  : pw_add(&w, g->series, c->type, ts_out, fv, m))
+                   : 0;
             rows += m;
         } else {
-            rc = pw_add(&w, g->series, c->type, c->ts + c->pos, c->v + c->pos * type_width(c->type), end - c->pos);
+            rc = sum_rewrite
+                     ? sum_emit_rows(sum_plan, &sum_ctx, &w, g->series, c->type, c->ts + c->pos,
+                                     c->v + c->pos * type_width(c->type), end - c->pos)
+                     : pw_add(&w, g->series, c->type, c->ts + c->pos, c->v + c->pos * type_width(c->type),
+                              end - c->pos);
             rows += end - c->pos;
         }
         c->pos = end;
@@ -821,6 +967,8 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
 
     if (heap != heap_buf)
         free(heap);
+    if (rc == 0 && sum_rewrite)
+        rc = sum_emit_flush(&sum_ctx, &w);
 
     if (cc)
         cc_put(db, cc);
@@ -849,14 +997,14 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
     /* On a cluster EC replica, ecapply_cold() may retire this merge's inputs while the merge is in flight and crash
      * before merge_commit_locked() runs; keep the merged output under its tmp_ name until merge_commit_locked() checks
      * !dropped under db->lock so a crash/restart never resurrects the already-settled rows beside the new .ec parts. */
-    bool defer_name = !pending && !reencode && db->rp != NULL && db->ppos != NULL;
+    bool defer_name = !pending && !reencode && ((db->rp != NULL && db->ppos != NULL) || sum_plan != NULL);
     uint64_t out_ppos = w.ppos; /* pw_finish_pending() zeroes w via pw_abort() */
     void (*hook)(int) = atomic_load(&merge_hook);
     if (hook && !reencode)
         hook(0);
     rc = (pending || defer_name) ? pw_finish_pending(&w, min_block, max_block, level + 1, out)
                                  : pw_finish(&w, min_block, max_block, level + 1, out);
-    if (rc == 0 && *out && defer_name) {
+    if (rc == 0 && *out && defer_name && db->ppos) {
         if (ppos_test_record)
             ppos_test_record(db, (*out)->name, 1, out_ppos);
         const char *nm = (*out)->name;
@@ -885,27 +1033,65 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
 
 int merge_parts(eng *db, part **src, size_t k, part **out)
 {
-    return merge_parts_ex(db, src, k, false, false, NULL, 0, false, NULL, out);
+    return merge_parts_ex(db, src, k, false, false, NULL, 0, false, NULL, NULL, out);
 }
 
 int merge_parts_reencode(eng *db, part **src, size_t k, const ecd_cut *cuts, size_t ncuts, bool keep_tombs, part **out)
 {
-    return merge_parts_ex(db, src, k, true, true, cuts, ncuts, keep_tombs, NULL, out);
+    return merge_parts_ex(db, src, k, true, true, cuts, ncuts, keep_tombs, NULL, NULL, out);
 }
 
 int merge_parts_requant(eng *db, part **src, size_t k, const requant_plan *rq, part **out)
 {
-    return merge_parts_ex(db, src, k, false, false, NULL, 0, false, rq, out);
+    return merge_parts_ex(db, src, k, false, false, NULL, 0, false, rq, NULL, out);
+}
+
+int merge_parts_summary(eng *db, part **src, size_t k, const sum_sel_plan *plan, part **out)
+{
+    if (!plan)
+        return TSDB_ERR_INVALID;
+    return merge_parts_ex(db, src, k, false, false, NULL, 0, false, NULL, plan, out);
 }
 
 /* Replaces src with out in the parts list. Caller holds db->lock and still
  * owns one reference to each source part (dropped later by the caller). Returns true when out was listed: only
  * then is the caller's out still a live part (otherwise this dropped the last reference to it). When a deferred
- * rename fails before out becomes visible, *rc_io is set to TSDB_ERR_IO so callers back off / stop instead of looping. */
-static bool merge_commit_locked_ex(eng *db, part **src, size_t k, part *out, int *rc_io)
+ * rename fails before out becomes visible, *rc_io is set to TSDB_ERR_IO so callers back off / stop instead of looping.
+ * When sum_sel_gen != 0 and db->sum_gen changed since selection, the rewrite is aborted cleanly without failing the
+ * engine or counting a merge failure (*stale_out = true, *rc_io = 0). */
+/* True when any series in plan->pols changed its summary policy since selection. Fast-path avoids taking
+ * lossy_rw when the volume's sum_gen has not moved; otherwise compares only the selected key's series so
+ * changes to unrelated series never abort an in-flight rewrite. Caller holds db->lock (lossy_rw is a leaf). */
+static bool sum_plan_is_stale(eng *db, const sum_sel_plan *plan)
+{
+    if (!plan)
+        return false;
+    if (atomic_load_explicit(&db->sum_gen, memory_order_acquire) == plan->gen)
+        return false;
+    bool stale = false;
+    pthread_rwlock_rdlock(&db->lossy_rw);
+    for (size_t i = 0; i < plan->npols; i++) {
+        uint32_t sid = plan->pols[i].sid;
+        int64_t after = 0, iv = 0;
+        if (sid < db->lossy.sum_cap) {
+            after = db->lossy.sum[sid].summarize_after_ms;
+            iv = db->lossy.sum[sid].interval_ms;
+        }
+        if (after != plan->pols[i].after || iv != plan->pols[i].iv) {
+            stale = true;
+            break;
+        }
+    }
+    pthread_rwlock_unlock(&db->lossy_rw);
+    return stale;
+}
+
+static bool merge_commit_locked_ex(eng *db, part **src, size_t k, part *out, int *rc_io, const sum_sel_plan *sum_plan,
+                                   bool *stale_out)
 {
     int rc = rc_io ? *rc_io : 0;
     bool dropped = false;
+    bool sum_stale = sum_plan_is_stale(db, sum_plan);
     /* A limit lengthened since this merge's sources were selected (db->ret_len_gen, bumped under db->lock): the
      * merge may have dropped rows the new limit keeps, and the latest table may name one of them. It lists across the
      * change (design-latest.md 3.5): in a write section of the table, which comes before db->lock, it marks the
@@ -916,17 +1102,23 @@ static bool merge_commit_locked_ex(eng *db, part **src, size_t k, part *out, int
         lengthened |= src[i]->merge_len_gen != atomic_load(&db->ret_len_gen);
     lt_sec lsec;
     bool in_sec = false;
-    if (lengthened && out && db->lt) {
+    if (!sum_stale && lengthened && out && db->lt) {
         pthread_mutex_unlock(&db->lock);
         lt_begin(db, &lsec);
         pthread_mutex_lock(&db->lock);
         in_sec = true;
+        if (sum_plan_is_stale(db, sum_plan))
+            sum_stale = true;
     }
+    if (stale_out)
+        *stale_out = sum_stale;
     for (size_t i = 0; i < k; i++) {
         src[i]->merging = false;
         dropped |= src[i]->dropped;
     }
-    if (!out && rc != 0 && rc != TSDB_ERR_STOPPED && !dropped) {
+    if (sum_stale && rc_io)
+        *rc_io = 0;
+    if (!sum_stale && !out && rc != 0 && rc != TSDB_ERR_STOPPED && !dropped) {
         /* a failed merge is no progress, whatever the reason (a full disk, EIO on the output, NOMEM): db_wait_merges
          * counts the time of its partition's merges as idle once one has failed since its wait began */
         db->merge_fail_seq++;
@@ -934,9 +1126,9 @@ static bool merge_commit_locked_ex(eng *db, part **src, size_t k, part *out, int
             src[i]->fail_seq = db->merge_fail_seq;
     }
     bool listed = false;
-    if (out && !dropped && eng_check(db)) {
+    if (out && !dropped && !sum_stale && eng_check(db)) {
         part_unref(out); /* failed engine: no renames; the next open sees what a crash here leaves */
-    } else if (out && !dropped) {
+    } else if (out && !dropped && !sum_stale) {
         bool named = true;
         if (out->pending) {
             /* Lock order: db->lock > dir_sync_lock > fail_lock. Cluster EC replica merges defer naming until !dropped
@@ -999,7 +1191,13 @@ static bool merge_commit_locked_ex(eng *db, part **src, size_t k, part *out, int
 
 bool merge_commit_locked(eng *db, part **src, size_t k, part *out, int rc)
 {
-    return merge_commit_locked_ex(db, src, k, out, &rc);
+    return merge_commit_locked_ex(db, src, k, out, &rc, NULL, NULL);
+}
+
+bool merge_commit_locked_summary(eng *db, part **src, size_t k, part *out, int rc, const sum_sel_plan *plan,
+                                 bool *stale_out)
+{
+    return merge_commit_locked_ex(db, src, k, out, &rc, plan, stale_out);
 }
 
 /* ------------------------------------------------------------ retention */
@@ -1182,6 +1380,445 @@ size_t ttl_select_locked(eng *db, part **sel, bool *dropped, bool *sync_wal, cha
     return k;
 }
 
+static bool sum_mt_has_below(const memtable *m, uint32_t sid, int64_t iv_end)
+{
+    if (!m || sid >= m->scap)
+        return false;
+    const mt_series *s = &m->s[sid];
+    if (s->pend > 0)
+        return true;
+    if (s->n == 0)
+        return false;
+    if (s->sorted)
+        return mt_series_ts(s, 0) < iv_end;
+    for (uint32_t i = 0; i < s->n; i++) {
+        if (mt_series_ts(s, i) < iv_end)
+            return true;
+    }
+    return false;
+}
+
+static bool sum_wtail_contains(const struct cls_wtail *e, uint32_t sid)
+{
+    if (!e->sorted) {
+        for (size_t i = 0; i < e->n; i++) {
+            if (e->ids[i] == sid)
+                return true;
+        }
+        return false;
+    }
+    size_t a = 0, z = e->n;
+    while (a < z) {
+        size_t mid = a + (z - a) / 2;
+        if (e->ids[mid] < sid)
+            a = mid + 1;
+        else
+            z = mid;
+    }
+    return a < e->n && e->ids[a] == sid;
+}
+
+/* True if any active/flushing memtable or replayable WAL segment may hold/replay a row for `sid` with ts < iv_end.
+ * Caller holds db->lock. */
+static bool sum_series_open_locked(eng *db, uint32_t sid, int64_t iv_end, uint64_t p_max_wal, bool *sync_wal)
+{
+#ifdef TSDB_TEST_HOOKS
+    if (UNLIKELY(lossy_mutant_get() == LOSSY_MUT_SUM_OPEN))
+        return false;
+#endif
+    uint64_t synced = atomic_load(&db->wal_removed_synced);
+    uint64_t removed = atomic_load(&db->wal_removed);
+    if (p_max_wal > synced) {
+        *sync_wal |= (p_max_wal <= removed);
+        return true;
+    }
+    if (db->wtail_all_seq && db->wtail_all_seq > synced) {
+        *sync_wal |= (db->wtail_all_seq <= removed);
+        return true;
+    }
+    for (struct cls_wtail *e = db->wtail; e; e = e->next) {
+        if (e->seq <= synced)
+            continue;
+        if (e->min_ts >= iv_end)
+            continue;
+        if (sum_wtail_contains(e, sid)) {
+            *sync_wal |= (e->seq <= removed);
+            return true;
+        }
+    }
+    pthread_mutex_lock(&db->buf_lock);
+    bool open = sum_mt_has_below(db->active, sid, iv_end);
+    for (size_t i = 0; !open && i < db->nflushing; i++)
+        open = sum_mt_has_below(db->flushing[i], sid, iv_end);
+    pthread_mutex_unlock(&db->buf_lock);
+    return open;
+}
+
+struct sum_rser_arg {
+    const part *p;
+    uint32_t *dst;
+    size_t cap;
+    size_t n;
+};
+
+/* Lock-free and allocation-free inside bg_run: collects run series ids from p's mmap index. */
+static int sum_collect_rser(void *v)
+{
+    struct sum_rser_arg *a = v;
+    const part *p = a->p;
+    for (uint32_t r = 0; r < p->ix.nruns && a->n < a->cap; r++)
+        a->dst[a->n++] = p->ix.rser[r];
+    return 0;
+}
+
+static int sum_u32_cmp(const void *pa, const void *pb)
+{
+    uint32_t a = *(const uint32_t *)pa;
+    uint32_t b = *(const uint32_t *)pb;
+    return (a > b) - (a < b);
+}
+
+struct sum_cand {
+    uint32_t sid;
+    int64_t iv_end;
+};
+
+struct sum_scan_arg {
+    const sum_pol_snap *pols; /* sorted by sid, compact (only active policies for this key) */
+    size_t npols;
+    const part *p;
+    int64_t now;
+    struct sum_cand *cands;
+    size_t ncands;
+    int64_t part_next_ms;
+    int64_t min_gmin;
+    int64_t min_hor;
+    int64_t min_iv;
+    int64_t min_after;
+    bool need_rw;
+    bool part_hit;
+};
+
+static size_t sum_cand_lower_bound(const struct sum_cand *cands, size_t n, uint32_t sid)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (cands[mid].sid < sid)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+/* Lock-free and allocation-free inside bg_run: caller snapshotted sorted policies and sized cands >= ncands + p->ix.nruns. */
+static int sum_scan_walk(void *v)
+{
+    struct sum_scan_arg *a = v;
+    const part *p = a->p;
+    int64_t part_next = INT64_MAX;
+    a->part_hit = false;
+    size_t pi = 0;
+    for (uint32_t r = 0; r < p->ix.nruns; r++) {
+        uint32_t sid = p->ix.rser[r];
+        while (pi < a->npols && a->pols[pi].sid < sid)
+            pi++;
+        if (pi >= a->npols)
+            break; /* both rser and pols are sorted by series id */
+        if (a->pols[pi].sid != sid)
+            continue;
+        int64_t after = a->pols[pi].after;
+        int64_t sum_iv = a->pols[pi].iv;
+        if (after <= 0 || sum_iv <= 0)
+            continue;
+        int64_t raw_hor = sat_add64(a->now, -after);
+        int64_t hor = raw_hor == INT64_MIN ? INT64_MIN : summary_iv_start(raw_hor, sum_iv);
+        uint32_t g0 = gix_rstart(&p->ix, r);
+        uint32_t g1 = r + 1 < p->ix.nruns ? gix_rstart(&p->ix, r + 1) : p->ng;
+        bool hit = false;
+        int64_t max_end = INT64_MIN;
+        int64_t first_gmin = INT64_MAX;
+        for (uint32_t g = g0; g < g1; g++) {
+            if (gx_is_summary(p, g))
+                continue;
+            int64_t gmin = gx_ts_min(p, g);
+            if (gmin < first_gmin)
+                first_gmin = gmin;
+            if (hor <= INT64_MIN || gmin >= hor) {
+                int64_t need_now = sat_add64(summary_iv_end(gmin, sum_iv), after);
+                if (need_now < part_next)
+                    part_next = need_now;
+                break; /* granules are in ascending timestamp order */
+            }
+            int64_t gmax = gx_ts_max(p, g);
+            int64_t ce = gmax >= hor ? hor : summary_iv_end(gmax, sum_iv);
+            if (ce > hor)
+                ce = hor;
+            if (ce > max_end)
+                max_end = ce;
+            hit = true;
+        }
+        if (!hit)
+            continue;
+        a->need_rw = true;
+        a->part_hit = true;
+        if (first_gmin < a->min_gmin)
+            a->min_gmin = first_gmin;
+        if (hor < a->min_hor)
+            a->min_hor = hor;
+        if (sum_iv < a->min_iv)
+            a->min_iv = sum_iv;
+        if (after < a->min_after)
+            a->min_after = after;
+        size_t idx = (a->ncands > 0 && a->cands[a->ncands - 1].sid < sid)
+                         ? a->ncands
+                         : sum_cand_lower_bound(a->cands, a->ncands, sid);
+        if (idx == a->ncands || a->cands[idx].sid != sid) {
+            if (idx < a->ncands)
+                memmove(a->cands + idx + 1, a->cands + idx, (a->ncands - idx) * sizeof *a->cands);
+            a->cands[idx] = (struct sum_cand){.sid = sid, .iv_end = max_end};
+            a->ncands++;
+        } else if (max_end > a->cands[idx].iv_end) {
+            a->cands[idx].iv_end = max_end;
+        }
+    }
+    a->part_next_ms = part_next;
+    return 0;
+}
+
+/* Standalone-only physical age rewrite selector alongside ttl_select_locked (docs/design-lossy.md §7.3, D3).
+ * Selects one whole partition key whose parts are all eligible, that holds non-GT_SUMMARY granules below the
+ * aligned summary horizon, and whose candidate intervals are closed (wtail + active/flushing memtables).
+ * Replicated volumes stay untouched until D4's leader-made marker path.
+ * Caller holds db->flush_lock AND db->lock (lock order: flush_lock > db->lock > buf_lock). */
+size_t summary_select_locked(eng *db, part **sel, bool *sync_wal, sum_sel_plan *plan_out)
+{
+    if (plan_out)
+        *plan_out = (sum_sel_plan){0};
+    if (db->opt.read_only || db->rp || db->leader_open || eng_jr(db) || eng_check(db))
+        return 0;
+    if (LIKELY(!atomic_load_explicit(&db->has_summary, memory_order_acquire)))
+        return 0;
+    struct timespec mono;
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    int64_t mono_ms = (int64_t)mono.tv_sec * 1000 + mono.tv_nsec / 1000000;
+    uint32_t mono_s = (uint32_t)mono.tv_sec;
+    if (db->last_sum_ms && mono_ms - db->last_sum_ms < 1000)
+        return 0;
+    /* Sample now and sum_gen BEFORE checking lw_head so any large write registering its fence afterwards sees now_w >= now. */
+    int64_t now = eng_now_ms(db);
+    uint32_t cur_gen = atomic_load_explicit(&db->sum_gen, memory_order_acquire);
+    /* Defer while any large write is between flush and publish so we never rewrite under an in-flight fence. */
+    pthread_mutex_lock(&db->buf_lock);
+    bool lw_busy = db->lw_head != NULL;
+    pthread_mutex_unlock(&db->buf_lock);
+    if (lw_busy)
+        return 0;
+    db->last_sum_ms = mono_ms;
+
+    size_t k = 0;
+    bool asked_sync = false;
+    size_t ccap = 0;
+    uint32_t *run_sids = NULL;
+    size_t run_cap = 0;
+    sum_pol_snap *pols = NULL;
+    size_t pol_cap = 0;
+    struct sum_scan_arg sa = {
+        .now = now,
+    };
+
+    for (size_t a = 0, b; a < db->nparts && !k; a = b) {
+        int64_t pkey = db->parts[a]->partition;
+        bool busy = partition_dropping(db, pkey);
+        bool all_cached_skip = true;
+        bool key_backoff = false;
+        uint64_t max_wal = 0;
+        size_t total_runs = 0;
+        for (b = a; b < db->nparts && db->parts[b]->partition == pkey; b++) {
+            part *p = db->parts[b];
+            busy |= p->merging || atomic_load(&p->damaged) || part_no_rewrite(p) || p->settling ||
+                    atomic_load(&p->ec) != NULL;
+            if (p->sum_gen != cur_gen) {
+                p->sum_fail_until_s = 0;
+                p->sum_fail_shift = 0;
+                all_cached_skip = false;
+            } else if (p->sum_fail_until_s != 0 && (int32_t)(mono_s - p->sum_fail_until_s) < 0) {
+                key_backoff = true;
+            } else if (now >= p->sum_next_ms) {
+                all_cached_skip = false;
+            }
+            if (p->wal_seq > max_wal)
+                max_wal = p->wal_seq;
+            total_runs += p->ix.nruns;
+        }
+        /* O(1) per-part cache & backoff check BEFORE reading any policy table or allocating buffers. */
+        if (busy || key_backoff || all_cached_skip || b - a == 0 || b - a > MAX_MERGE_PARTS)
+            continue;
+        bool any_ng = false;
+        for (size_t i = a; i < b; i++) {
+            part *p = db->parts[i];
+            if (!p->ng) {
+                p->sum_next_ms = INT64_MAX;
+                p->sum_gen = cur_gen;
+            } else {
+                any_ng = true;
+            }
+        }
+        if (!any_ng || total_runs == 0)
+            continue;
+        if (total_runs > run_cap) {
+            size_t nc = total_runs < 16 ? 16 : total_runs;
+            uint32_t *x = realloc(run_sids, nc * sizeof *x);
+            if (!x)
+                break;
+            run_sids = x;
+            run_cap = nc;
+        }
+        struct sum_rser_arg ra = {.dst = run_sids, .cap = total_runs, .n = 0};
+        bool fault = false;
+        for (size_t i = a; i < b; i++) {
+            part *p = db->parts[i];
+            if (!p->ng)
+                continue;
+            ra.p = p;
+            if (bg_run(p, "summary rewrite series", sum_collect_rser, &ra) != 0) {
+                fault = true;
+                break;
+            }
+        }
+        if (fault)
+            continue;
+        if (ra.n == 0) {
+            for (size_t i = a; i < b; i++) {
+                db->parts[i]->sum_next_ms = INT64_MAX;
+                db->parts[i]->sum_gen = cur_gen;
+            }
+            continue;
+        }
+        if (ra.n > 1)
+            qsort(run_sids, ra.n, sizeof *run_sids, sum_u32_cmp);
+        size_t nsids = 1;
+        for (size_t i = 1; i < ra.n; i++) {
+            if (run_sids[i] != run_sids[nsids - 1])
+                run_sids[nsids++] = run_sids[i];
+        }
+        if (nsids > pol_cap) {
+            size_t nc = nsids < 16 ? 16 : nsids;
+            sum_pol_snap *x = realloc(pols, nc * sizeof *x);
+            if (!x)
+                break;
+            pols = x;
+            pol_cap = nc;
+        }
+        /* Look up summary policies for ONLY this key's series (lossy_rw is a pure leaf lock). */
+        size_t npols = 0;
+        pthread_rwlock_rdlock(&db->lossy_rw);
+        for (size_t i = 0; i < nsids; i++) {
+            uint32_t sid = run_sids[i];
+            if (sid < db->lossy.sum_cap) {
+                int64_t after = db->lossy.sum[sid].summarize_after_ms;
+                int64_t iv = db->lossy.sum[sid].interval_ms;
+                if (after > 0 && iv > 0)
+                    pols[npols++] = (sum_pol_snap){.sid = sid, .after = after, .iv = iv};
+            }
+        }
+        pthread_rwlock_unlock(&db->lossy_rw);
+        if (npols == 0) {
+            for (size_t i = a; i < b; i++) {
+                db->parts[i]->sum_next_ms = INT64_MAX;
+                db->parts[i]->sum_gen = cur_gen;
+            }
+            continue;
+        }
+        if (total_runs > ccap) {
+            size_t nc = total_runs < 16 ? 16 : total_runs;
+            struct sum_cand *x = realloc(sa.cands, nc * sizeof *x);
+            if (!x)
+                break;
+            sa.cands = x;
+            ccap = nc;
+        }
+        sa.pols = pols;
+        sa.npols = npols;
+        sa.ncands = 0;
+        sa.need_rw = false;
+        sa.min_gmin = INT64_MAX;
+        sa.min_hor = INT64_MAX;
+        sa.min_iv = INT64_MAX;
+        sa.min_after = INT64_MAX;
+        for (size_t i = a; i < b; i++) {
+            part *p = db->parts[i];
+            if (!p->ng)
+                continue;
+            sa.p = p;
+            if (bg_run(p, "summary rewrite index", sum_scan_walk, &sa) != 0) {
+                fault = true;
+                break;
+            }
+            if (!sa.part_hit) {
+                p->sum_next_ms = sa.part_next_ms;
+                p->sum_gen = cur_gen;
+            }
+        }
+        if (fault)
+            continue;
+        if (!sa.need_rw)
+            continue;
+        /* Avoid write amplification on large still-open partitions: rewrite once the whole partition is past
+         * horizon, OR once at least MIN(pspan/8, 1 day) (and >= 16*iv for multi-day partitions) is past horizon. */
+        int64_t plo = 0, pend = 0;
+        partition_range(db, pkey, &plo, &pend);
+        if (pend > sa.min_hor) {
+            int64_t pspan = (pend != INT64_MAX && pend > plo) ? (pend - plo) : 0;
+            int64_t thresh = pspan > 86400000LL ? MAX(16LL * sa.min_iv, MIN(pspan / 8, 86400000LL))
+                                                : MIN(pspan / 8, 86400000LL);
+            if (sa.min_hor - sa.min_gmin < thresh) {
+                int64_t defer_now = sat_add64(sat_add64(sa.min_gmin, thresh), sa.min_after);
+                for (size_t i = a; i < b; i++) {
+                    db->parts[i]->sum_next_ms = defer_now;
+                    db->parts[i]->sum_gen = cur_gen;
+                }
+                continue;
+            }
+        }
+        bool open = false;
+        for (size_t i = 0; i < sa.ncands; i++) {
+            bool sw = false;
+            if (sum_series_open_locked(db, sa.cands[i].sid, sa.cands[i].iv_end, max_wal, &sw)) {
+                open = true;
+                asked_sync |= sw;
+                break;
+            }
+        }
+        if (open)
+            continue;
+        for (size_t i = a; i < b; i++) {
+            part *p = db->parts[i];
+            p->merging = true;
+            p->merge_len_gen = atomic_load(&db->ret_len_gen);
+            part_ref(p);
+            sel[k++] = p;
+        }
+        if (plan_out) {
+            plan_out->now = now;
+            plan_out->gen = cur_gen;
+            plan_out->pols = pols;
+            plan_out->npols = npols;
+            pols = NULL;
+            pol_cap = 0;
+        }
+    }
+    free(sa.cands);
+    free(run_sids);
+    free(pols);
+    if (asked_sync)
+        *sync_wal = true;
+    if (k || asked_sync)
+        db->last_sum_ms = 0;
+    return k;
+}
+
 /* Cap on concurrent background merge_parts() per device (st_dev of the volume's directory: a disk, or an NFS mount), so
  * a multi-volume node does not run dozens of simultaneous merges against one device and starve foreground ingest and
  * its I/O. The cap is per device, never per process: a merge hung in write, fdatasync or a page fault on a dead disk
@@ -1346,10 +1983,29 @@ void *merge_thread_main(void *arg)
     while (!atomic_load(&db->stop)) {
         bool full_hold = atomic_load_explicit(&db->disk_full, memory_order_acquire) && !eng_disk_fill_merge_on();
         size_t k = eng_check(db) ? 0 : select_merge_locked(db, sel, false, full_hold); /* a failed engine writes nothing more; E53 holds non-shrinking merges at >= young_high_pct */
-        bool dropped = false, sync_wal = false;
+        bool dropped = false, sync_wal = false, sum_rw = false;
+        sum_sel_plan sum_plan = {0};
         char drop_intent[64] = "";
         if (!k && !eng_check(db))
             k = ttl_select_locked(db, sel, &dropped, &sync_wal, drop_intent);
+        if (!k && !dropped && !eng_check(db) && !db->opt.read_only && !db->rp && !db->leader_open && !eng_jr(db) &&
+            atomic_load_explicit(&db->has_summary, memory_order_acquire)) {
+            struct timespec smono;
+            clock_gettime(CLOCK_MONOTONIC, &smono);
+            int64_t smono_ms = (int64_t)smono.tv_sec * 1000 + smono.tv_nsec / 1000000;
+            if (!db->last_sum_ms || smono_ms - db->last_sum_ms >= 1000) {
+                /* Lock order: flush_lock > db->lock > buf_lock (sort wtail under flush_lock BEFORE db->lock). */
+                pthread_mutex_unlock(&db->lock);
+                pthread_mutex_lock(&db->flush_lock);
+                cls_wtail_sort_listed(db);
+                pthread_mutex_lock(&db->lock);
+                if (!atomic_load(&db->stop) && !eng_check(db)) {
+                    k = summary_select_locked(db, sel, &sync_wal, &sum_plan);
+                    sum_rw = k > 0;
+                }
+                pthread_mutex_unlock(&db->flush_lock);
+            }
+        }
         if (!k && !dropped && !sync_wal && !eng_check(db))
             k = select_merge_locked(db, sel, true, full_hold);
         if (full_hold && !k && !dropped && !sync_wal && !eng_check(db)) {
@@ -1398,8 +2054,11 @@ void *merge_thread_main(void *arg)
                 merge_slot_release(dv); /* nothing left to merge: the next waiter gets the slot */
                 held = false;
             }
-            if (dropped)
+            if (dropped) {
+                sum_sel_plan_free(&sum_plan);
                 continue;
+            }
+            sum_sel_plan_free(&sum_plan);
             tsdb_cond_timedwait_ms(&db->merge_cv, &db->lock, 1000);
             continue;
         }
@@ -1422,14 +2081,36 @@ void *merge_thread_main(void *arg)
             busy = true;
         } else {
             held = false;
-            rc = merge_parts(db, sel, k, &out);
+            rc = sum_rw ? merge_parts_summary(db, sel, k, &sum_plan, &out) : merge_parts(db, sel, k, &out);
             merge_slot_release(slot);
         }
-        if (rc != 0 && rc != TSDB_ERR_STOPPED)
+        if (rc != 0 && rc != TSDB_ERR_STOPPED && (!sum_rw || sel[0]->sum_fail_shift == 0 || rc != TSDB_ERR_INVALID))
             fprintf(stderr, "tsdb: merge of %s..%s failed: %s\n", sel[0]->name, sel[k - 1]->name,
                     tsdb_strerror(rc));
         pthread_mutex_lock(&db->lock);
-        bool listed = merge_commit_locked_ex(db, sel, k, out, &rc);
+        bool sum_stale = false;
+        bool listed = merge_commit_locked_ex(db, sel, k, out, &rc, sum_rw ? &sum_plan : NULL,
+                                             sum_rw ? &sum_stale : NULL);
+        if (sum_rw && !listed && rc != 0 && rc != TSDB_ERR_STOPPED && !sum_stale) {
+            /* Exponential backoff (30 s .. 960 s); uint32_t monotonic seconds wrap safely via signed diff. */
+            struct timespec fmono;
+            clock_gettime(CLOCK_MONOTONIC, &fmono);
+            uint8_t sh = 0;
+            for (size_t i = 0; i < k; i++) {
+                if (sel[i]->sum_fail_shift > sh)
+                    sh = sel[i]->sum_fail_shift;
+            }
+            uint32_t delay_s = 30u << (sh > 5u ? 5u : sh);
+            uint32_t until = (uint32_t)fmono.tv_sec + delay_s;
+            until = until ? until : 1u;
+            uint8_t next_sh = sh < 5u ? (uint8_t)(sh + 1u) : 5u;
+            for (size_t i = 0; i < k; i++) {
+                sel[i]->sum_gen = sum_plan.gen;
+                sel[i]->sum_fail_until_s = until;
+                sel[i]->sum_fail_shift = next_sh;
+            }
+        }
+        sum_sel_plan_free(&sum_plan);
         part *watch = NULL; /* an idle partition merged down to one part: its series' rates are measured */
         if (listed && db->opt.merge_idle_s >= 0 &&
             time(NULL) - out->written >= db->opt.merge_idle_s && partition_part_count_locked(db, out->partition) == 1) {
@@ -1563,7 +2244,7 @@ static int optimize_where_inner(eng *db, const int64_t *keys, size_t nkeys)
         part *out = NULL;
         rc = merge_parts(db, sel, k, &out);
         pthread_mutex_lock(&db->lock);
-        bool listed = merge_commit_locked_ex(db, sel, k, out, &rc);
+        bool listed = merge_commit_locked_ex(db, sel, k, out, &rc, NULL, NULL);
         pthread_mutex_unlock(&db->lock);
         if (listed) {
             int mrc = manifest_publish(db);

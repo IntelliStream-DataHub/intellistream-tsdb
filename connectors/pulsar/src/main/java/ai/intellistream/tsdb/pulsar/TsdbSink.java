@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package ai.intellistream.tsdb.pulsar;
 
+import ai.intellistream.tsdb.Status;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -292,6 +293,8 @@ public class TsdbSink implements Sink<GenericObject> {
                     }
                 }
                 metrics.deadLettered();
+                if (p.status() == Status.ERR_SUMMARIZED)
+                    metrics.deadLetteredBelowSummaryHorizon();
                 log.warn("tsdb sink: record dead-lettered: {}", p.reason());
                 if (!deadLetter.settles())
                     p.record.ack();

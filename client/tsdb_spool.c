@@ -2526,7 +2526,7 @@ static int send_single_frames(tsdbc_spool *s, tsdbc *conn, sid_cache *cache, con
 
 static bool is_permanent_record_error(int rc)
 {
-    return rc == TSDB_ERR_DROPPED || rc == TSDB_ERR_INVALID;
+    return rc == TSDB_ERR_DROPPED || rc == TSDB_ERR_SUMMARIZED || rc == TSDB_ERR_INVALID;
 }
 
 /* Decompresses and drains a FLAG_BATCH frame series by series (permanent errors reject at

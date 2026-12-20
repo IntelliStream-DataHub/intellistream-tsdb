@@ -78,6 +78,8 @@ ERR_DENIED: int
 """The user may not do this (no grant covers the series, or not its admin)."""
 ERR_AUTH: int
 """The login failed or is required (an unknown user and a wrong password look alike)."""
+ERR_SUMMARIZED: int
+"""Below the series' summary horizon (-20): never applied, never resend (final)."""
 RIGHT_READ: int
 """Reading the series' rows, aggregates and metadata (1)."""
 RIGHT_INSERT: int

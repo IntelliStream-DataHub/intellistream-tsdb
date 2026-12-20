@@ -2325,7 +2325,7 @@ fn send_single_frames(
 }
 
 fn is_permanent_record_error(e: &Error) -> bool {
-    matches!(e, Error::Server(Status::Dropped | Status::Invalid))
+    matches!(e, Error::Server(Status::Dropped | Status::Summarized | Status::Invalid))
 }
 
 fn send_batch_frame(

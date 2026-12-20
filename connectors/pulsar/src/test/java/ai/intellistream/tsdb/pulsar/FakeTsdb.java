@@ -54,6 +54,7 @@ final class FakeTsdb implements TsdbConnection.Factory {
     final Set<String> refused = new HashSet<>();
     /** Series the sink's user has no right on: their rows are refused with ERR_DENIED. */
     final Set<String> denied = new HashSet<>();
+    final Set<String> summarized = new HashSet<>();
     /** While true, connect() and every call fail with ERR_IO. */
     volatile boolean down;
     /** While true, connect() fails with ERR_AUTH, as a refused login does. */
@@ -171,6 +172,8 @@ final class FakeTsdb implements TsdbConnection.Factory {
                         failed = failed != null ? failed : new TsdbException(Status.ERR_INVALID);
                     if (denied.contains(name)) /* tsdbd refuses the whole frame for one foreign id */
                         failed = failed != null ? failed : new TsdbException(Status.ERR_DENIED);
+                    if (summarized.contains(name))
+                        failed = failed != null ? failed : new TsdbException(Status.ERR_SUMMARIZED);
                     if (failed == null)
                         pending.add(new Row(name, ts[i], values.getDouble(i), values.type()));
                 }

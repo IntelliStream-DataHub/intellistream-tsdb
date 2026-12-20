@@ -31,6 +31,7 @@
 #include "internal.h"
 #include "fpmode.h"
 #include "eccache.h"
+#include "lossy.h"
 #include "summary.h"
 #include "tsdb_protocol.h"
 
@@ -1039,6 +1040,10 @@ static int twa_sum_feed_entry(twa_sum_ctx *st, const summary_entry *se)
     double area = st->q.linear ? g->tw_lin : g->tw_step;
     uint64_t ms = st->q.linear ? g->tw_lin_ms : g->tw_step_ms;
     uint64_t cnt = g->count - g->nulls;
+#ifdef TSDB_TEST_HOOKS
+    if (UNLIKELY(lossy_mutant_get() == LOSSY_MUT_SUM_TWA))
+        area += (st->c.have ? st->c.p.v : g->tw_first) * 1000.0;
+#endif
     b->a.area += area;
     b->a.ms += ms;
     b->a.count += cnt;

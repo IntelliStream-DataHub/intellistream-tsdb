@@ -311,6 +311,7 @@ const char *tsdbc_strerror(int err)
     case TSDB_ERR_DROPPED: return "below the volume's drop watermark; never applied";
     case TSDB_ERR_DENIED: return "permission denied";
     case TSDB_ERR_AUTH: return "login failed or required";
+    case TSDB_ERR_SUMMARIZED: return "below the series' summary horizon; never applied";
     default: return "unknown error";
     }
 }

@@ -501,7 +501,8 @@ final class Shard implements Runnable {
                         return isolatePermanentError(rows, true);
                     Resolved r = rows.get(0);
                     if (r.owner != null) {
-                        r.owner.pending.poison("tsdb refused the record: " + e.getMessage(), status);
+                        r.owner.pending.poison(
+                                DeadLetter.reasonFor(status, "tsdb refused the record: " + e.getMessage()), status);
                         return r.owner;
                     }
                     return null;
@@ -864,7 +865,8 @@ final class Shard implements Runnable {
                             return writeEvicted(items, closingFlush, true);
                         Evicted ev = items.get(0);
                         if (ev.heldPart != null)
-                            ev.heldPart.pending.poison("tsdb refused the record: " + e.getMessage(), status);
+                            ev.heldPart.pending.poison(
+                                    DeadLetter.reasonFor(status, "tsdb refused the record: " + e.getMessage()), status);
                         else
                             log.warn("tsdb sink shard {}: dropping refused evicted pending point of {}: {}",
                                     index, Point.brief(ev.point.series), e.getMessage());
@@ -928,7 +930,8 @@ final class Shard implements Runnable {
             if (live.size() == 1) {
                 if (retriedFresh) {
                     retriedFresh = false;
-                    live.get(0).pending.poison("tsdb refused the record: " + e.getMessage(), status);
+                    live.get(0).pending.poison(
+                            DeadLetter.reasonFor(status, "tsdb refused the record: " + e.getMessage()), status);
                     return 0;
                 }
                 retriedFresh = true;

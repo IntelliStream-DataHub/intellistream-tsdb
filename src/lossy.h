@@ -69,6 +69,7 @@ typedef struct lossy_sum_entry {
     int64_t summarize_after_ms;
     int64_t interval_ms;
     int64_t locked_interval_ms; /* first non-zero interval_ms ever set; never cleared on disable */
+    int64_t phys_sum_max_ts;    /* highest ts_max seen in a physical GT_SUMMARY granule (INT64_MIN if none) */
     bool has_explicit;
     uint64_t next_off;
 } lossy_sum_entry;
@@ -208,6 +209,7 @@ bool lossy_summary_pol_valid(int type, const tsdb_summary_policy *pol, int64_t p
 int eng_series_set_summary(struct eng *db, uint32_t sid, const tsdb_summary_policy *pol);
 int eng_series_summary_get(struct eng *db, uint32_t sid, tsdb_summary_policy *out);
 bool eng_series_has_summary(const struct eng *db, uint32_t sid);
+void summary_note_phys_batch(struct eng *db, const uint32_t *sids, const int64_t *ts_max, size_t n);
 int eng_summary_rule_validate(uint32_t sel_kind, const char *pattern, const tsdb_summary_policy *pol, uint32_t flags,
                               int64_t partition_ms, uint32_t *norm_kind, char *norm_pat, size_t *norm_len);
 int eng_summary_rule_add(struct eng *db, uint32_t volume, uint32_t sel_kind, const char *pattern,
@@ -258,6 +260,10 @@ enum {
     LOSSY_MUT_GEN_NO_CHECK,        /* gennocheck: skip lossy generation recheck on racing writes */
     LOSSY_MUT_FILTER_ROWS_ONLY,    /* filterrowsonly: restrict declared filter bounds to stored rows (A3) */
     LOSSY_MUT_SUMMARY_CROSS_PART,  /* summarycrosspart: skip partition_ms % interval_ms == 0 validation (§7.3) */
+    LOSSY_MUT_SUM_OPEN,            /* sumopen: skip wtail/memtable close check during physical age rewrite (D3) */
+    LOSSY_MUT_SUM_LATE,            /* sumlate: skip write horizon guard (D3/D6) */
+    LOSSY_MUT_SUM_TWA,             /* sumtwa: corrupt TWA area/boundary across a summarized interval (D3) */
+    LOSSY_MUT_SUM_PARTIAL_DEL,     /* sumpartialdel: skip partial-delete horizon guard (D3/D6) */
 };
 #ifdef TSDB_TEST_HOOKS
 extern _Atomic int64_t eng_test_summary_min_horizon_ms;

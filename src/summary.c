@@ -4,6 +4,7 @@
  * iterator (docs/design-lossy.md §7.2-7.4, Phase D Milestone D2).
  */
 #include "summary.h"
+#include "busguard.h"
 #include "fpmode.h"
 #include "lossy.h"
 
@@ -81,6 +82,434 @@ int64_t summary_horizon_ms(const eng *db, uint32_t sid, int64_t now, int64_t *in
     if (raw == INT64_MIN)
         return INT64_MIN;
     return summary_iv_start(raw, iv);
+}
+
+int64_t summary_locked_iv_ms(const eng *db, uint32_t sid)
+{
+    if (LIKELY(!atomic_load_explicit(&db->has_summary, memory_order_acquire)))
+        return 0;
+    int64_t iv = 0;
+    pthread_rwlock_rdlock(&((eng *)db)->lossy_rw);
+    if (sid < db->lossy.sum_cap)
+        iv = db->lossy.sum[sid].locked_interval_ms;
+    pthread_rwlock_unlock(&((eng *)db)->lossy_rw);
+    return iv;
+}
+
+typedef struct sum_iv_span {
+    int64_t lo, hi; /* [lo, hi) */
+} sum_iv_span;
+
+typedef struct sum_chk_entry {
+    uint32_t sid;
+    int64_t iv;
+    int64_t phys_max;
+    int64_t min_ts, max_ts;
+} sum_chk_entry;
+
+enum { SUM_PHYS_BATCH = 64 };
+
+typedef struct sum_phys_walk_arg {
+    const part *p;
+    uint32_t next_run;
+    uint32_t sids[SUM_PHYS_BATCH];
+    int64_t ts_max[SUM_PHYS_BATCH];
+    size_t nhits;
+} sum_phys_walk_arg;
+
+/* Allocation-free & lock-free inside bg_run: fills up to SUM_PHYS_BATCH hits per chunk. */
+static int sum_phys_walk(void *v)
+{
+    sum_phys_walk_arg *a = v;
+    const part *p = a->p;
+    a->nhits = 0;
+    while (a->next_run < p->ix.nruns && a->nhits < SUM_PHYS_BATCH) {
+        uint32_t r = a->next_run++;
+        uint32_t g0 = gix_rstart(&p->ix, r);
+        uint32_t g1 = r + 1 < p->ix.nruns ? gix_rstart(&p->ix, r + 1) : p->ng;
+        int64_t mx = INT64_MIN;
+        bool found = false;
+        for (uint32_t g = g0; g < g1; g++) {
+            if (!gx_is_summary(p, g))
+                continue;
+            int64_t gmax = gx_ts_max(p, g);
+            if (!found || gmax > mx)
+                mx = gmax;
+            found = true;
+        }
+        if (found) {
+            a->sids[a->nhits] = p->ix.rser[r];
+            a->ts_max[a->nhits] = mx;
+            a->nhits++;
+        }
+    }
+    return 0;
+}
+
+void summary_note_phys_part_locked(eng *db, const part *p)
+{
+    if (!p || !p->ng || !p->ix.nruns || !gix_may_have_summary(p))
+        return;
+    sum_phys_walk_arg a = {.p = p, .next_run = 0, .nhits = 0};
+    while (a.next_run < p->ix.nruns) {
+        if (bg_run(p, "summary phys note", sum_phys_walk, &a) != 0)
+            return;
+        if (a.nhits > 0)
+            summary_note_phys_batch(db, a.sids, a.ts_max, a.nhits);
+    }
+}
+
+static size_t sum_chk_find_sorted(const sum_chk_entry *ents, size_t n, uint32_t sid)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (ents[mid].sid < sid)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static void sum_get_meta_locked(const eng *db, uint32_t sid, int64_t now, int64_t *hor_out, int64_t *iv_out,
+                                int64_t *liv_out, int64_t *pmax_out)
+{
+    int64_t after = 0, iv = 0, liv = 0, pmax = INT64_MIN;
+    if (sid < db->lossy.sum_cap) {
+        after = db->lossy.sum[sid].summarize_after_ms;
+        iv = db->lossy.sum[sid].interval_ms;
+        liv = db->lossy.sum[sid].locked_interval_ms;
+        pmax = db->lossy.sum[sid].phys_sum_max_ts;
+    }
+    if (after > 0 && iv > 0) {
+        int64_t raw = sat_add(now, -after);
+        *hor_out = raw == INT64_MIN ? INT64_MIN : summary_iv_start(raw, iv);
+        *iv_out = iv;
+    } else {
+        *hor_out = INT64_MIN;
+        *iv_out = 0;
+    }
+    *liv_out = liv;
+    *pmax_out = pmax;
+}
+
+/* Fast check holding lossy_rw rdlock ONLY (never takes db->lock).
+ * Returns 0 if safe, TSDB_ERR_SUMMARIZED if below active horizon, or 1 if a physical GT_SUMMARY may overlap. */
+int summary_check_write_fast(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, size_t n)
+{
+    if (n == 0 || LIKELY(!atomic_load_explicit(&db->has_summary, memory_order_acquire)))
+        return 0;
+#ifdef TSDB_TEST_HOOKS
+    if (UNLIKELY(lossy_mutant_get() == LOSSY_MUT_SUM_LATE))
+        return 0;
+#endif
+    int64_t now = eng_now_ms(db);
+    int rc = 0;
+    pthread_rwlock_rdlock(&db->lossy_rw);
+    if (!series) {
+        int64_t hor = INT64_MIN, iv = 0, liv = 0, pmax = INT64_MIN;
+        sum_get_meta_locked(db, cs, now, &hor, &iv, &liv, &pmax);
+        if (iv <= 0 && liv <= 0 && pmax == INT64_MIN) {
+            pthread_rwlock_unlock(&db->lossy_rw);
+            return 0;
+        }
+        int64_t min_ts = ts[0];
+        for (size_t i = 0; i < n; i++) {
+            if (iv > 0 && hor > INT64_MIN && ts[i] < hor) {
+                rc = TSDB_ERR_SUMMARIZED;
+                break;
+            }
+            if (ts[i] < min_ts)
+                min_ts = ts[i];
+        }
+        if (rc == 0 && pmax > INT64_MIN) {
+            int64_t eff_iv = iv > 0 ? iv : liv;
+            int64_t phys_hi = eff_iv > 0 ? summary_iv_end(pmax, eff_iv) : sat_add(pmax, 1);
+            if (min_ts < phys_hi)
+                rc = 1;
+        }
+    } else {
+        uint32_t last_sid = UINT32_MAX;
+        int64_t last_hor = INT64_MIN, last_iv = 0, last_liv = 0, last_pmax = INT64_MIN;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t sid = series[i];
+            if (sid != last_sid) {
+                last_sid = sid;
+                sum_get_meta_locked(db, sid, now, &last_hor, &last_iv, &last_liv, &last_pmax);
+            }
+            if (last_iv > 0 && last_hor > INT64_MIN && ts[i] < last_hor) {
+                rc = TSDB_ERR_SUMMARIZED;
+                break;
+            }
+            if (last_pmax > INT64_MIN) {
+                int64_t eff_iv = last_iv > 0 ? last_iv : last_liv;
+                int64_t phys_hi = eff_iv > 0 ? summary_iv_end(last_pmax, eff_iv) : sat_add(last_pmax, 1);
+                if (ts[i] < phys_hi)
+                    rc = 1;
+            }
+        }
+    }
+    pthread_rwlock_unlock(&db->lossy_rw);
+    return rc;
+}
+
+static int sum_span_cmp(const void *a, const void *b)
+{
+    const sum_iv_span *sa = a, *sb = b;
+    return sa->lo < sb->lo ? -1 : sa->lo > sb->lo ? 1 : 0;
+}
+
+/* Collects physical GT_SUMMARY intervals of `sid` overlapping [qlo, qhi). Caller must NOT hold db->lock. */
+static int summary_collect_phys_spans(eng *db, uint32_t sid, int64_t qlo, int64_t qhi, int64_t iv,
+                                      sum_iv_span **out, size_t *out_n)
+{
+    *out = NULL;
+    *out_n = 0;
+    int64_t slo = iv > 0 ? summary_iv_start(qlo, iv) : qlo;
+    int64_t shi = iv > 0 ? summary_iv_end(qhi, iv) : sat_add(qhi, 1);
+    sum_iv_span *spans = NULL;
+    size_t n = 0, cap = 0;
+    int rc = 0;
+
+    pthread_mutex_lock(&db->lock);
+    for (size_t i = 0; rc == 0 && i < db->nparts; i++) {
+        part *p = db->parts[i];
+        if (p->max_ts < slo || p->min_ts >= shi || !gix_may_have_summary(p))
+            continue;
+        uint32_t gi = 0, gj = 0;
+        rc = part_find_g(p, "summary", false, sid, slo, shi, &gi, &gj);
+        for (uint32_t g = gi; rc == 0 && g < gj; g++) {
+            granule gl;
+            if ((rc = gx_load_g(p, "summary", g, GW_LOC | GW_TWEND, &gl)) != 0)
+                break;
+            if (!granule_is_summary(&gl))
+                continue;
+            int64_t ivs = iv > 0 ? summary_iv_start(gl.ts_min, iv) : gl.ts_min;
+            int64_t ive = iv > 0 ? summary_iv_end(gl.ts_min, iv) : sat_add(gl.ts_max, 1);
+            if (gl.ts_max >= ive)
+                ive = sat_add(gl.ts_max, 1);
+            if (n == cap) {
+                size_t nc = cap ? cap * 2 : 8;
+                sum_iv_span *x = realloc(spans, nc * sizeof *x);
+                if (!x) {
+                    rc = TSDB_ERR_NOMEM;
+                    break;
+                }
+                spans = x;
+                cap = nc;
+            }
+            spans[n++] = (sum_iv_span){.lo = ivs, .hi = ive};
+        }
+    }
+    pthread_mutex_unlock(&db->lock);
+    if (rc != 0) {
+        free(spans);
+        return rc;
+    }
+    if (n > 1)
+        qsort(spans, n, sizeof *spans, sum_span_cmp);
+    *out = spans;
+    *out_n = n;
+    return 0;
+}
+
+static bool sum_spans_hit(const sum_iv_span *spans, size_t nspans, int64_t ts)
+{
+    size_t lo = 0, hi = nspans;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (spans[mid].hi <= ts)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < nspans && ts >= spans[lo].lo && ts < spans[lo].hi;
+}
+
+int summary_check_write(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, size_t n)
+{
+    if (n == 0 || LIKELY(!atomic_load_explicit(&db->has_summary, memory_order_acquire)))
+        return 0;
+#ifdef TSDB_TEST_HOOKS
+    if (UNLIKELY(lossy_mutant_get() == LOSSY_MUT_SUM_LATE))
+        return 0;
+#endif
+    int64_t now = eng_now_ms(db);
+    if (!series) {
+        int64_t hor = INT64_MIN, sum_iv = 0, locked_iv = 0, phys_max = INT64_MIN;
+        pthread_rwlock_rdlock(&db->lossy_rw);
+        sum_get_meta_locked(db, cs, now, &hor, &sum_iv, &locked_iv, &phys_max);
+        pthread_rwlock_unlock(&db->lossy_rw);
+        if (sum_iv <= 0 && locked_iv <= 0 && phys_max == INT64_MIN)
+            return 0;
+        int64_t min_ts = ts[0], max_ts = ts[0];
+        for (size_t i = 0; i < n; i++) {
+            if (sum_iv > 0 && hor > INT64_MIN && ts[i] < hor)
+                return TSDB_ERR_SUMMARIZED;
+            if (ts[i] < min_ts)
+                min_ts = ts[i];
+            if (ts[i] > max_ts)
+                max_ts = ts[i];
+        }
+        /* Fast exit: zero db->lock unless phys_sum_max_ts can actually overlap batch! */
+        if (phys_max == INT64_MIN)
+            return 0;
+        int64_t iv = sum_iv > 0 ? sum_iv : locked_iv;
+        int64_t phys_hi = iv > 0 ? summary_iv_end(phys_max, iv) : sat_add(phys_max, 1);
+        if (min_ts >= phys_hi)
+            return 0;
+        sum_iv_span *spans = NULL;
+        size_t nspans = 0;
+        int rc = summary_collect_phys_spans(db, cs, min_ts, max_ts, iv, &spans, &nspans);
+        if (rc != 0)
+            return rc;
+        if (nspans > 0) {
+            for (size_t i = 0; i < n; i++) {
+                if (sum_spans_hit(spans, nspans, ts[i])) {
+                    rc = TSDB_ERR_SUMMARIZED;
+                    break;
+                }
+            }
+        }
+        free(spans);
+        return rc;
+    }
+
+    sum_chk_entry *ents = NULL;
+    size_t nents = 0, cap = 0;
+    uint32_t last_sid = UINT32_MAX;
+    int64_t last_hor = INT64_MIN, last_iv = 0, last_liv = 0, last_pmax = INT64_MIN;
+    int rc = 0;
+    pthread_rwlock_rdlock(&db->lossy_rw);
+    for (size_t i = 0; i < n; i++) {
+        uint32_t sid = series[i];
+        if (sid != last_sid) {
+            last_sid = sid;
+            sum_get_meta_locked(db, sid, now, &last_hor, &last_iv, &last_liv, &last_pmax);
+        }
+        if (last_iv > 0 && last_hor > INT64_MIN && ts[i] < last_hor) {
+            rc = TSDB_ERR_SUMMARIZED;
+            break;
+        }
+        if (last_pmax == INT64_MIN)
+            continue;
+        int64_t eff_iv = last_iv > 0 ? last_iv : last_liv;
+        int64_t phys_hi = eff_iv > 0 ? summary_iv_end(last_pmax, eff_iv) : sat_add(last_pmax, 1);
+        if (ts[i] >= phys_hi)
+            continue;
+        size_t idx = sum_chk_find_sorted(ents, nents, sid);
+        if (idx == nents || ents[idx].sid != sid) {
+            if (nents == cap) {
+                size_t nc = cap ? cap * 2 : 8;
+                sum_chk_entry *x = realloc(ents, nc * sizeof *x);
+                if (!x) {
+                    rc = TSDB_ERR_NOMEM;
+                    break;
+                }
+                ents = x;
+                cap = nc;
+            }
+            if (idx < nents)
+                memmove(ents + idx + 1, ents + idx, (nents - idx) * sizeof *ents);
+            ents[idx] = (sum_chk_entry){
+                .sid = sid,
+                .iv = eff_iv,
+                .phys_max = last_pmax,
+                .min_ts = ts[i],
+                .max_ts = ts[i],
+            };
+            nents++;
+        } else {
+            if (ts[i] < ents[idx].min_ts)
+                ents[idx].min_ts = ts[i];
+            if (ts[i] > ents[idx].max_ts)
+                ents[idx].max_ts = ts[i];
+        }
+    }
+    pthread_rwlock_unlock(&db->lossy_rw);
+    if (rc != 0 || nents == 0) {
+        free(ents);
+        return rc;
+    }
+
+    /* Collect spans once per candidate series (O(nents)), then check all rows in ONE pass (O(n log nents)). */
+    typedef struct {
+        sum_iv_span *spans;
+        size_t nspans;
+    } span_vec;
+    span_vec *svecs = calloc(nents, sizeof *svecs);
+    if (!svecs) {
+        free(ents);
+        return TSDB_ERR_NOMEM;
+    }
+    bool any_spans = false;
+    for (size_t j = 0; rc == 0 && j < nents; j++) {
+        rc = summary_collect_phys_spans(db, ents[j].sid, ents[j].min_ts, ents[j].max_ts, ents[j].iv, &svecs[j].spans,
+                                        &svecs[j].nspans);
+        if (svecs[j].nspans > 0)
+            any_spans = true;
+    }
+    if (rc == 0 && any_spans) {
+        for (size_t i = 0; i < n; i++) {
+            size_t idx = sum_chk_find_sorted(ents, nents, series[i]);
+            if (idx < nents && ents[idx].sid == series[i] && svecs[idx].nspans > 0 &&
+                sum_spans_hit(svecs[idx].spans, svecs[idx].nspans, ts[i])) {
+                rc = TSDB_ERR_SUMMARIZED;
+                break;
+            }
+        }
+    }
+    for (size_t j = 0; j < nents; j++)
+        free(svecs[j].spans);
+    free(svecs);
+    free(ents);
+    return rc;
+}
+
+int summary_check_delete(eng *db, uint32_t series, int64_t start, int64_t end)
+{
+    if (start >= end || LIKELY(!atomic_load_explicit(&db->has_summary, memory_order_acquire)))
+        return 0;
+#ifdef TSDB_TEST_HOOKS
+    if (UNLIKELY(lossy_mutant_get() == LOSSY_MUT_SUM_PARTIAL_DEL))
+        return 0;
+#endif
+    int64_t now = eng_now_ms(db);
+    int64_t hor = INT64_MIN, sum_iv = 0, locked_iv = 0, phys_max = INT64_MIN;
+    pthread_rwlock_rdlock(&db->lossy_rw);
+    sum_get_meta_locked(db, series, now, &hor, &sum_iv, &locked_iv, &phys_max);
+    pthread_rwlock_unlock(&db->lossy_rw);
+    if (sum_iv <= 0 && locked_iv <= 0 && phys_max == INT64_MIN)
+        return 0;
+    if (sum_iv > 0 && hor > INT64_MIN) {
+        if (start < hor && start != INT64_MIN && summary_iv_start(start, sum_iv) != start)
+            return TSDB_ERR_SUMMARIZED;
+        if (end < hor && summary_iv_start(end, sum_iv) != end)
+            return TSDB_ERR_SUMMARIZED;
+    }
+    /* Fast exit: zero db->lock when no physical summary can overlap [start, end). */
+    if (phys_max == INT64_MIN)
+        return 0;
+    int64_t iv = sum_iv > 0 ? sum_iv : locked_iv;
+    int64_t phys_hi = iv > 0 ? summary_iv_end(phys_max, iv) : sat_add(phys_max, 1);
+    if (start >= phys_hi)
+        return 0;
+    sum_iv_span *spans = NULL;
+    size_t nspans = 0;
+    int rc = summary_collect_phys_spans(db, series, start, end > INT64_MIN ? end - 1 : INT64_MIN, iv, &spans, &nspans);
+    if (rc != 0)
+        return rc;
+    for (size_t s = 0; s < nspans; s++) {
+        if (start < spans[s].hi && end > spans[s].lo) {
+            if (start > spans[s].lo || end < spans[s].hi) {
+                rc = TSDB_ERR_SUMMARIZED;
+                break;
+            }
+        }
+    }
+    free(spans);
+    return rc;
 }
 
 bool summary_snap_may_have_physical(const snapshot *sn)

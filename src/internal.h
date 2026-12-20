@@ -1028,7 +1028,10 @@ typedef struct part {
     uint64_t fail_seq;      /* db->merge_fail_seq when a merge that took it as a source last failed (db->lock) */
     uint64_t merge_len_gen; /* db->ret_len_gen when a merge selected it (db->lock) */
     int64_t ttl_any, ttl_all; /* retention "now" after which some row / every row and tombstone has expired */
+    int64_t sum_next_ms;      /* summary "now" after which some raw granule may be eligible (INT64_MAX: none) */
     uint32_t ttl_gen;         /* retention generation ttl_any/ttl_all were computed for; 0: never */
+    uint32_t sum_gen;         /* summary generation sum_next_ms was computed for; 0: never */
+    uint32_t sum_fail_until_s;/* CLOCK_MONOTONIC seconds backoff after a failed summary rewrite (0: none) */
     bool merging;
     bool dropped;
     bool settling;   /* R7: a settle has taken it (db->lock, like merging): out of merges, rewrites and TTL selection until
@@ -1038,6 +1041,7 @@ typedef struct part {
     bool retired;    /* set before obsolete: the file is retired_<name> (db_retire_locked), not <name> */
     bool t_owned;    /* t is a heap copy of the tombstones the part frees (part_own_tombs; a bool in the padding here,
                       * where a pointer would grow the struct past its bound) */
+    uint8_t sum_fail_shift; /* exponential backoff exponent (0..5 -> 30s..960s) after failed summary rewrite (db->lock) */
     /* the atomic flags, together in a word of their own (tests/check_atomic_words.py: a plain flag beside them can be
      * tested with one load of their word, which TSan takes for a race with their stores) */
     union {
@@ -1057,7 +1061,7 @@ typedef struct part {
         uint64_t flags_word_;
     };
 } part;
-_Static_assert(sizeof(part) <= 1408, "struct part layout regression");
+_Static_assert(sizeof(part) <= 1424, "struct part layout regression");
 _Static_assert(offsetof(part, verify) < 64, "query-hot part fields must sit in cache line 0");
 _Static_assert(offsetof(part, ix) == 64, "part.ix must start on cache line 1");
 _Static_assert(offsetof(part, refs) >= offsetof(part, name) + sizeof(((part *)0)->name) + 64,
@@ -1770,6 +1774,7 @@ struct cls_wtail {
     struct cls_wtail *next;
     uint64_t seq;
     uint64_t fno_end; /* the end of its segment's positions: a leader keeps it while a replica may hold one below */
+    int64_t min_ts;   /* minimum row timestamp in this segment (INT64_MIN if empty/unknown/folded) */
     size_t n;
     size_t bytes; /* allocated (tsdb_free_big) */
     bool sorted;  /* ids sorted (with max): only once a fold or a switch needed it (wtail_sort, under flush_lock) */
@@ -2579,9 +2584,11 @@ struct eng {
     int clk_failing; /* the last store failed (logged once per run of failures; flusher and close only) */
     atomic_uint_fast64_t st_clk_syncs; /* stores that reached the disk (tests wait on it) */
     atomic_uint ret_gen;             /* bumped by every change of a limit (parts cache their expiry) */
+    atomic_uint sum_gen;             /* bumped by every change of a summary policy/rule (parts cache eligibility) */
     atomic_uint_fast64_t ret_len_gen; /* bumped (db->lock) when a change lowers a series' cutoff: a merge that spans one
                                        * lists across it in a latest_rw section, marking its entries (merge_commit_locked) */
     int64_t last_ttl_ms;             /* merge thread: last scan for expired rows, CLOCK_MONOTONIC (under lock) */
+    int64_t last_sum_ms;             /* merge thread: last scan for physical summary rewrites, CLOCK_MONOTONIC (under lock) */
     bool drop_pending;               /* eng_drop_before is waiting for merges/re-encodes, then retiring (under lock) */
     bool drop_settled;               /* drop_settle_locked done: standalone publishers of <= drop_pending_end wait */
     int64_t drop_pending_end;        /* ...every partition ending at or before this: no merge/re-encode is selected */
@@ -3456,12 +3463,13 @@ int cls_flush_guard(eng *db, const memtable *m);
 int cls_observe(eng *db, part *p);
 /* A flushed memtable whose segment may still be replayed: its series' newest timestamps, built before the flush
  * takes its locks (NULL on ENOMEM), then added under db->lock (which also drops entries no longer replayable). */
-struct cls_wtail *cls_wal_tail_new(const memtable *m); /* unsorted (sorted lazily); built before any lock */
+struct cls_wtail *cls_wal_tail_new(const memtable *m, bool track_min_ts); /* unsorted (sorted lazily); built before any lock */
 /* db->lock held: lists e (NULL: out of memory) and unlists what can no longer be replayed into *dead, which the caller
  * hands to cls_wal_tail_fold once it has let go of its locks */
 void cls_wal_tail_locked(eng *db, struct cls_wtail *e, uint64_t seq, uint64_t fno_end, int64_t max_ts,
                          struct cls_wtail **dead);
 void cls_wal_tail_fold(eng *db, struct cls_wtail *dead); /* flush_lock held, no other engine lock */
+void cls_wtail_sort_listed(eng *db); /* flush_lock held, no other engine lock: sorts listed entries for O(log n) lookup */
 int64_t cls_wal_newest_locked(eng *db, uint32_t s);      /* db->lock held: newest ts for s in wtail */
 int64_t cls_test_wal_newest(eng *db, uint32_t s);      /* tests: the bound the WAL tail gives series s */
 /* Placements (large inserts, replaces, flushes) hold the class/lossy history frozen from their first lookup until
@@ -3583,9 +3591,34 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
                       const void *v, size_t n);
 int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int64_t end, const int64_t *ts,
                          const void *v, size_t n, uint32_t write_flags);
-/* merge.c: drops partitions every series of which has expired (sets *dropped) and selects a part to rewrite
+/* merge.c */
+typedef struct sum_pol_snap {
+    uint32_t sid;
+    int64_t after;
+    int64_t iv;
+} sum_pol_snap;
+
+typedef struct sum_sel_plan {
+    int64_t now;
+    uint32_t gen;
+    sum_pol_snap *pols; /* sorted by sid, only series present in the selected partition */
+    size_t npols;
+} sum_sel_plan;
+
+static inline void sum_sel_plan_free(sum_sel_plan *sp)
+{
+    free(sp->pols);
+    sp->pols = NULL;
+    sp->npols = 0;
+}
+
+/* drops partitions every series of which has expired (sets *dropped) and selects a part to rewrite
  * without its expired rows (returns 1, sel[0] marked merging and referenced); caller holds db->lock */
 size_t ttl_select_locked(eng *db, part **sel, bool *dropped, bool *sync_wal, char drop_intent[64]);
+size_t summary_select_locked(eng *db, part **sel, bool *sync_wal, sum_sel_plan *plan_out);
+int merge_parts_summary(eng *db, part **src, size_t k, const sum_sel_plan *plan, part **out);
+bool merge_commit_locked_summary(eng *db, part **src, size_t k, part *out, int rc, const sum_sel_plan *plan,
+                                 bool *stale_out);
 /* R13 r13-fill: test mutant getters (always false when TSDB_TEST_HOOKS is off). */
 bool eng_disk_fill_no_release(void);
 #ifdef TSDB_TEST_HOOKS

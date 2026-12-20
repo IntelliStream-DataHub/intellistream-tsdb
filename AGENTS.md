@@ -1386,7 +1386,12 @@ cgroup, so `nice` does not keep your work out of its way.
   orthogonal summary policies & rules in `LOSSY` (`LOSSY_REC_SUMMARY`, 40B per-series + rule add/drop, replicated via
   `MK_LOSSY`, with per-series `locked_interval_ms` immutable once set to a non-zero interval across disables/reloads),
   and the canonical streaming summary function + logical view in `src/summary.[ch]` (`tests/test_summary.c`,
-  `summarycrosspart` mutant).
+  `summarycrosspart` mutant). Milestone D3 adds `TSDB_ERR_SUMMARIZED` (`-20`, final/non-retryable across C/Rust/Python/Java
+  and Pulsar sink dead-letter reason `"below_summary_horizon"` + metric `tsdb_dead_lettered_below_summary_horizon`), D6
+  write/replace/partial-delete horizon guards (allowing whole-interval deletes), and standalone physical age rewrite
+  alongside `ttl_select_locked` (`summary_select_locked` taking `flush_lock` > `db->lock` > `buf_lock`, with `lossy_rw`
+  remaining a pure leaf under `buf_lock` and `db->lock`; planted mutants `sumopen`, `sumlate`, `sumtwa`, `sumpartialdel`
+  in `make lossy-mutants`).
   Tests: `tests/test_quant.c` (`make quant-mutants`), `tests/test_lossy.c` (incl. `crashfs` `META -> LOSSY -> SERIES`
   sweep and rule persistence/requantize interaction), `tests/test_requantize.c` (incl. `crashfs` sweeps and CLI e2e),
   `make lossy-mutants` (incl. `filterrowsonly`), `tests/test_filter.c`, `client/rust/tests/filter.rs`,

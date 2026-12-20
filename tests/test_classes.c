@@ -63,6 +63,7 @@
 #include <unistd.h>
 
 int tsdb_test_class_switch(tsdb *t, tsdb_sid series, int cls, const int64_t *at); /* internal test hooks */
+int tsdb_test_observe(tsdb *t);
 void tsdb_test_precommit(tsdb *t, void (*fn)(void *), void *arg);
 void tsdb_test_midplace(tsdb *t, void (*fn)(void *), void *arg);
 void tsdb_test_wal_state(tsdb *t, size_t *nwtail, uint64_t *removed, uint64_t *removed_synced);
@@ -2438,6 +2439,80 @@ static void test_hourcut(void)
         free(hcs[k].ts), free(hcs[k].v), free(hcs[k].alive);
 }
 
+static int64_t cls_sum_clock(void *ctx)
+{
+    (void)ctx;
+    return T0 + 10LL * DAY;
+}
+
+/* Phase D D3: summarized partitions (GT_SUMMARY granules) are excluded from cls_observe rate measurement
+ * so summarizing old dense data never causes a series to jump to a longer partition class. */
+static void test_summary_no_class_jump(void)
+{
+    char d[512];
+    dir_of(d, sizeof d, "sum_noclass");
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.partition_ms = 3600000LL; /* 1h partitions */
+    o.partition_classes = 1;
+    o.granule_rows = 64; /* target_rows = 512, so 600 rows over 10 min (3600/h) stays in class 0 */
+    o.clock_ms = cls_sum_clock;
+    o.merge_threads = 1;
+    o.fsync = 1;
+    tsdb *db = NULL;
+    OK(tsdb_open(d, &o, &db));
+    tsdb_sid s;
+    OK(tsdb_series_create(db, "cls.dense_sum", TSDB_FLOAT64, NULL, &s));
+    /* Dense class-0 rate: 1 row/sec over 10 minutes (600 rows in 2 five-minute summary intervals). */
+    const size_t n = 600;
+    int64_t *ts = malloc(n * sizeof *ts);
+    double *vs = malloc(n * sizeof *vs);
+    CK(ts && vs, "oom");
+    for (size_t i = 0; i < n; i++) {
+        ts[i] = T0 + (int64_t)i * 1000LL;
+        vs[i] = 10.0 + (double)(i % 10);
+    }
+    tsdb_values vals = {TSDB_FLOAT64, vs, NULL};
+    OK(tsdb_insert_series_values(db, s, ts, &vals, n));
+    OK(tsdb_flush(db));
+    free(ts);
+    free(vs);
+
+    int cls_before = -1;
+    OK(tsdb_series_class(db, s, &cls_before));
+    CK(cls_before == 0, "expected initial class 0, got %d", cls_before);
+
+    int64_t iv = 5LL * 60000LL;
+    tsdb_summary_policy pol = {3LL * DAY, iv};
+    OK(tsdb_series_set_summary(db, s, &pol));
+
+    /* Wait up to 30 s for background merge thread to physically rewrite the partition into GT_SUMMARY granules. */
+    bool rewrote = false;
+    for (int i = 0; i < 600 && !rewrote; i++) {
+        tsdb_bucket *bk = NULL;
+        size_t nb = 0;
+        if (tsdb_query_agg(db, s, T0, T0 + 2 * iv, iv, &bk, &nb) == 0) {
+            tsdb_query_stats qs = {0};
+            tsdb_last_query_stats(&qs);
+            if (qs.granules_from_stats > 0 && qs.granules_from_summary > 0)
+                rewrote = true;
+            free(bk);
+        }
+        if (!rewrote)
+            usleep(50000);
+    }
+    CK(rewrote, "background physical summary rewrite did not run");
+
+    /* Observe every part: cls_observe MUST skip summarized runs and keep class == 0! */
+    OK(tsdb_test_observe(db));
+    int cls_after = -1;
+    OK(tsdb_series_class(db, s, &cls_after));
+    CK(cls_after == 0, "summarized partition caused class jump to %d", cls_after);
+
+    OK(tsdb_close(db));
+    rm_rf(d);
+}
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_classes", 1200);
@@ -2465,6 +2540,7 @@ int main(int argc, char **argv)
     SECTION("daycut", "granules end at day edges in class partitions", test_daycut());
     SECTION("stall", "a pending switch does not hold flushes back", test_stall());
     SECTION("hourcut", "granules of dense series end at hour edges", test_hourcut());
+    SECTION("summary", "summarized partitions do not jump partition class", test_summary_no_class_jump());
 #undef SECTION
     if (fails) {
         printf("test_classes: %d FAILED\n", fails);

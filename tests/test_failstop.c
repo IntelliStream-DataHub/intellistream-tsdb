@@ -40,6 +40,7 @@
 
 #include "portable.h"
 #include "internal.h" /* the replica stage and the group-committed directory fsync (test_stage_dir_fsync) */
+#include "summary.h"
 #include "replica.h"
 #include "ecapply.h" /* rs_cold_begin, rs_cold_done: saves of RSTATE */
 
@@ -3401,6 +3402,85 @@ static void test_fsync_results(const char *base)
     printf("  every failed fsync while a database is created or opened reaches the open\n");
 }
 
+static int64_t fs_sum_clock(void *ctx)
+{
+    (void)ctx;
+    return 19723LL * 86400000LL + 10LL * 86400000LL;
+}
+
+/* Phase D D3: an EIO while writing the temporary output of a physical summary rewrite leaves prior parts intact
+ * and answers exact rows after reopen. */
+static void test_summary_rewrite_failstop(const char *root)
+{
+    printf("  summary rewrite I/O error leaves prior parts intact\n");
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/sum_rw_io", root);
+    mkdir(dir, 0755);
+    const int64_t t0 = 19723LL * 86400000LL;
+    const int64_t iv = 5LL * 60000LL;
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.partition_ms = 3600000LL;
+    o.clock_ms = fs_sum_clock;
+    o.merge_threads = 0;
+    o.fsync = 1;
+    tsdb *db = NULL;
+    OK(tsdb_open(dir, &o, &db));
+    tsdb_sid s;
+    OK(tsdb_series_create(db, "fs.sum", TSDB_FLOAT64, NULL, &s));
+    int64_t ts[6] = {t0, t0 + 60000, t0 + 120000, t0 + iv, t0 + iv + 60000, t0 + iv + 120000};
+    double vs[6] = {1.0, 2.0, 3.0, 10.0, 20.0, 30.0};
+    tsdb_values vals = {TSDB_FLOAT64, vs, NULL};
+    OK(tsdb_insert_series_values(db, s, ts, &vals, 6));
+    OK(tsdb_flush(db));
+    eng *e = tsdb_test_engine(db, 0);
+    OK(eng_sync_dir(e, "sum_rw_io base"));
+    tsdb_summary_policy pol = {3LL * 86400000LL, iv};
+    OK(tsdb_series_set_summary(db, s, &pol));
+
+    size_t parts_before = 0;
+    part *sel[MAX_MERGE_PARTS];
+    bool sw = false;
+    sum_sel_plan sum_plan = {0};
+    pthread_mutex_lock(&e->flush_lock);
+    pthread_mutex_lock(&e->lock);
+    parts_before = e->nparts;
+    e->last_sum_ms = 0;
+    size_t k = summary_select_locked(e, sel, &sw, &sum_plan);
+    pthread_mutex_unlock(&e->lock);
+    pthread_mutex_unlock(&e->flush_lock);
+    CHECK(k > 0);
+    if (k > 0) {
+        arm(F_WRITE, "tmp_", false, false);
+        part *out = NULL;
+        int rc = merge_parts_summary(e, sel, k, &sum_plan, &out);
+        CHECK(rc == TSDB_ERR_IO);
+        CHECK(out == NULL);
+        CHECK(f_fired > 0);
+        pthread_mutex_lock(&e->lock);
+        bool stale = false;
+        CHECK(merge_commit_locked_summary(e, sel, k, out, rc, &sum_plan, &stale) == false);
+        CHECK(!stale);
+        CHECK(e->nparts == parts_before);
+        pthread_mutex_unlock(&e->lock);
+        for (size_t i = 0; i < k; i++)
+            part_unref(sel[i]);
+    }
+    sum_sel_plan_free(&sum_plan);
+    OK(tsdb_close(db));
+
+    /* Reopen and verify every prior row is intact and exact. */
+    db = NULL;
+    OK(tsdb_open(dir, &o, &db));
+    OK(tsdb_series_lookup(db, "fs.sum", &s));
+    tsdb_bucket *bk = NULL;
+    size_t nb = 0;
+    OK(tsdb_query_agg(db, s, t0, t0 + 2 * iv, iv, &bk, &nb));
+    CHECK(nb == 2 && bk[0].count == 3 && bk[0].sum == 6.0 && bk[1].count == 3 && bk[1].sum == 60.0);
+    free(bk);
+    OK(tsdb_close(db));
+}
+
 static void run_all(const char *root)
 {
     test_group_commit(root);
@@ -3449,6 +3529,7 @@ static void run_all(const char *root)
     test_backpressure_guards(root);
     test_fsync_results(root);
     test_short_writes(root);
+    test_summary_rewrite_failstop(root);
 }
 
 int main(int argc, char **argv)

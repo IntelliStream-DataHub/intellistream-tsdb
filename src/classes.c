@@ -1015,11 +1015,13 @@ static void wtail_sort_listed(eng *db)
         (void)wtail_sort(e);
 }
 
+void cls_wtail_sort_listed(eng *db) { wtail_sort_listed(db); }
+
 /* A flushed memtable's entry, in the memtable's order: built by the flusher before it takes any lock. It is sorted
  * only if it lives to a fold or a switch (wtail_sort): sorting every entry here put tens of ms per flush of a million
  * series between the flush's write and its commit, on every engine with classes on, for entries that the next flush
  * mostly drops. Once listed, an entry changes only by that sort, under flush_lock. */
-struct cls_wtail *cls_wal_tail_new(const memtable *m)
+struct cls_wtail *cls_wal_tail_new(const memtable *m, bool track_min_ts)
 {
     size_t bytes = sizeof(struct cls_wtail) + (size_t)m->nids * (sizeof(int64_t) + sizeof(uint32_t));
     struct cls_wtail *e = malloc(bytes);
@@ -1031,10 +1033,29 @@ struct cls_wtail *cls_wal_tail_new(const memtable *m)
     e->sorted = false;
     e->max = (int64_t *)(e + 1);
     e->ids = (uint32_t *)(e->max + e->n);
+    int64_t min_ts = INT64_MAX;
     for (size_t i = 0; i < e->n; i++) {
-        e->ids[i] = m->ids[i];
-        e->max[i] = mt_newest(m, m->ids[i]);
+        uint32_t sid = m->ids[i];
+        e->ids[i] = sid;
+        e->max[i] = mt_newest(m, sid);
+        if (track_min_ts && sid < m->scap) {
+            const mt_series *ms = &m->s[sid];
+            if (ms->n > 0) {
+                if (ms->sorted) {
+                    int64_t t = mt_series_ts(ms, 0);
+                    if (t < min_ts)
+                        min_ts = t;
+                } else {
+                    for (uint32_t j = 0; j < ms->n; j++) {
+                        int64_t t = mt_series_ts(ms, j);
+                        if (t < min_ts)
+                            min_ts = t;
+                    }
+                }
+            }
+        }
     }
+    e->min_ts = (!track_min_ts || min_ts == INT64_MAX) ? INT64_MIN : min_ts;
     return e;
 }
 
@@ -1095,6 +1116,7 @@ static struct cls_wtail *wtail_fold(struct cls_wtail *y, struct cls_wtail *x)
     bool lo = eng_test_mutant == MUT_WTAIL_FOLD_MIN; /* planted: the fold lives only as long as the older entry */
     e->seq = lo ? MIN(y->seq, x->seq) : MAX(y->seq, x->seq);
     e->fno_end = lo ? MIN(y->fno_end, x->fno_end) : MAX(y->fno_end, x->fno_end);
+    e->min_ts = MIN(y->min_ts, x->min_ts);
     e->next = x->next;
     return e;
 }
