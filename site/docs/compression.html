@@ -745,6 +745,103 @@ if (w != null) System.err.println(w);</code></pre></div>
 }</code></pre></div>
 </div>
 
+<h3 id="age-summaries">Downsampling old data by age</h3>
+<p>Want full detail for recent weeks and tiny summaries for older history? Turn on an <strong>age-based summary
+policy</strong> (<code>FORMAT_VERSION</code> 13). <strong>By default, tsdb never downsamples anything</strong>
+— series stay 100% lossless until you opt in with <code>tsdb summarize</code> (or a summary rule).</p>
+<ul>
+<li><strong>Instant logical view, background rewrite:</strong> set a horizon (<code>--after</code>, at least
+3 days) and a bucket size (<code>--interval</code>, 1 minute to 1 day, dividing both 1 day UTC and the volume's
+partition size). Rows older than the horizon are immediately answered as canonical summaries and rewritten in the
+background into compact <code>GT_SUMMARY</code> granules. Works for <code>float32</code>, <code>float64</code>,
+<code>int64</code>, and <code>counter</code> series.</li>
+<li><strong>Safe queries by default:</strong> aligned buckets (e.g. <code>1h</code>, <code>1d</code>) combine
+summaries directly. Finer or unaligned buckets (e.g. <code>15m</code>) are refused unless you explicitly pass
+<code>--approximate</code> (which counts each summary interval whole). Raw reads return the <strong>2 real end
+rows</strong> (first and last) of each summarized interval.</li>
+<li><strong>Protecting old summaries:</strong> late writes, replaces, and partial deletes below the summary
+horizon are refused with <code>TSDB_ERR_SUMMARIZED</code> (whole-interval deletes are still allowed). The Pulsar
+sink dead-letters those records with reason <code>below_summary_horizon</code>.</li>
+<li><strong>Backups &amp; clusters:</strong> exports store summaries in a non-optional <code>REC_SUMMARY</code>
+record so older readers never silently drop them. In clusters, the leader produces the summaries and ships them
+via <code>MK_COLD_SUMMARY</code> so every replica stays bit-identical.</li>
+</ul>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/site-examples.md#Age-based downsampling"># Summarize pump1.temp readings older than 30 days into 1-hour summary granules
+# (default series stay 100% lossless with no downsampling; works online with --server)
+tsdb /data/sensors summarize set pump1.temp --after 30d --interval 1h
+tsdb /data/sensors summarize get pump1.temp
+
+# Apply the same policy automatically to future (and existing) sensors/temp/ series
+tsdb /data/sensors summarize rule add --prefix sensors/temp/ --after 30d --interval 1h --volume 0 --existing
+tsdb /data/sensors summarize rule list
+tsdb /data/sensors summarize rule drop 1 --volume 0
+
+# Aligned buckets (1h, 1d) combine summaries directly; finer/unaligned buckets (e.g. 15m)
+# are refused unless you opt in with --approximate (counts each summary interval whole)
+tsdb /data/sensors query pump1.temp now-60d now avg 1h
+tsdb /data/sensors query pump1.temp now-60d now avg 15m --approximate</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/site-examples.md#Age-based downsampling">/* C (libtsdbclient): summarize readings older than 30 days into 1-hour summary granules
+ * (minimum horizon is TSDB_SUMMARY_MIN_HORIZON_MS = 3 days; interval 1m..1d must divide
+ * 1 day UTC and the volume's partition_ms). Unconfigured series stay 100% lossless. */
+tsdb_summary_policy pol = {
+    .summarize_after_ms = TSDB_DAYS(30),
+    .interval_ms = TSDB_HOURS(1),
+};
+tsdbc_series_set_summary(c, temp, &amp;pol);
+
+/* Add a rule for future (and existing) sensors/temp/ series on volume 0
+ * (use TSDB_LOSSY_RULE_ALL_VOLUMES to apply to every volume) */
+uint64_t rule_id = 0;
+tsdbc_summary_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "sensors/temp/",
+                       &amp;pol, TSDB_LOSSY_RULE_EXISTING, &amp;rule_id);
+
+/* Finer/unaligned queries over summarized ranges are refused unless TSDB_QOPT_APPROXIMATE is set */
+tsdb_query_opts opts = {.order = TSDB_ASC, .limit = 0, .flags = TSDB_QOPT_APPROXIMATE};
+tsdb_bucket *buckets = NULL;
+size_t nb = 0;
+tsdbc_query_agg_ex(c, temp, start, end, TSDB_MINUTES(15), &amp;opts, &amp;buckets, &amp;nb);
+free(buckets);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/site-examples.md#Age-based downsampling">// Rust (intellistream-tsdb-client): summarize readings older than 30 days into 1-hour summaries
+let pol = SummaryPolicy::new(30 * 86_400_000, 3_600_000);
+client.series_set_summary(temp, &amp;pol)?;
+
+// Add a rule for future (and existing) sensors/temp/ series on volume 0
+// (pass LOSSY_RULE_ALL_VOLUMES for every volume)
+let sel = LossySelector::Prefix("sensors/temp/".into());
+let rule_id = client.summary_rule_add(0, &amp;sel, &amp;pol, LOSSY_RULE_EXISTING)?;
+
+// Opt in to approximate whole-interval answers when querying finer/unaligned buckets
+let opts = QueryOpts::asc().approximate(true);
+let buckets = client.query_agg_ex(temp, start..end, 900_000, opts)?;
+let _ = (rule_id, buckets);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/site-examples.md#Age-based downsampling"># Python (intellistream-tsdb-client): summarize readings older than 30 days into 1-hour summaries
+from tsdb_client import SummaryPolicy
+
+pol = SummaryPolicy(summarize_after_ms=30 * 86_400_000, interval_ms=3_600_000)
+client.series_set_summary(temp, pol)
+
+# Add a rule for future (and existing) sensors/temp/ series on volume 0
+# (omit volume= to target all volumes)
+rule_id = client.summary_rule_add("prefix:sensors/temp/", pol, volume=0, existing=True)
+
+# Opt in to approximate whole-interval answers for finer/unaligned buckets
+buckets = client.query_agg(temp, start, end, 900_000, approximate=True)</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/site-examples.md#Age-based downsampling">// Java (tsdb-client): summarize readings older than 30 days into 1-hour summary granules
+SummaryPolicy pol = new SummaryPolicy(30L * 86_400_000L, 3_600_000L);
+client.seriesSetSummary(temp, pol);
+
+// Add a rule for future (and existing) sensors/temp/ series on volume 0
+// (pass SummaryRule.ALL_VOLUMES for every volume)
+long ruleId = client.summaryRuleAdd(
+        0, SummaryRule.SEL_PREFIX, "sensors/temp/", pol, SummaryRule.FLAG_EXISTING);
+
+// Opt in to approximate whole-interval answers for finer/unaligned buckets
+List&lt;Bucket&gt; buckets = client.queryAgg(
+        temp, start, end, 900_000L, QueryOptions.defaults().allowApproximate());</code></pre></div>
+</div>
+
 <h2 id="papers">The papers</h2>
 <ul>
 <li><strong>ALP.</strong> Azim Afroozeh, Leonardo X. Kuffó and Peter Boncz,

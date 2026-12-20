@@ -49,6 +49,7 @@ may log in to tsdbd.</p>
 <tr><td><code>create SERIES [PATH] [--type T] [--unique-ts] [--lossy SPEC]</code></td><td>creates a series of type <code>float32</code>, <code>float64</code>, <code>int64</code>, <code>bool</code>, <code>state</code>, or <code>counter</code> in volume PATH if given (100% lossless by default); pass <code>--unique-ts</code> for last-write-wins unique timestamps, or <code>--lossy bound:E|step10:D|step2:D|mantissa:M|deadband:E[:GAP]|swingdoor:E[:GAP]</code> to opt in to error-bounded quantization or declare a client-side filter on float series</td></tr>
 <tr><td><code>lossy SERIES [SPEC [--from TS]]</code></td><td>shows a series' active lossy setting and history, or changes it (locally or with <code>--server HOST:PORT</code>); see <a href="compression.html#lossy">Compression &rarr; Lossy</a></td></tr>
 <tr><td><code>lossy rule add|drop|list ...</code></td><td>adds, drops, or lists automatic <a href="compression.html#lossy-rules">lossy default rules</a> by selector (<code>all</code>, <code>prefix:...</code>, <code>name:...</code>, <code>glob:...</code>); default <code>--volume all</code> for add/list (<code>list</code> opens read-only locally), <code>--volume 0</code> for drop; also supports <code>--server HOST:PORT</code></td></tr>
+<tr><td><code>summarize set|get|rule add|drop|list ...</code></td><td>configures, inspects, or adds rules for <a href="compression.html#age-summaries">age-based downsampling</a> (<code>--after DUR --interval DUR</code>, or <code>off</code>); also supports <code>--server HOST:PORT</code></td></tr>
 <tr><td><code>requantize [SERIES | --all] [--spec SPEC] [--dry-run] [--force]</code></td><td>offline, crash-safe tool to shrink existing lossless float data; refuses a live writer lock and checks the &gt;10% range safety guard unless <code>--force</code> is given; see <a href="compression.html#requantize">Compression &rarr; Offline requantize</a></td></tr>
 <tr><td><code>series</code></td><td>lists the series with their type and volume</td></tr>
 <tr><td><code>volume add PATH</code>, <code>volume list</code></td><td>adds or lists <a href="operations.html#volumes">volumes</a></td></tr>
@@ -140,6 +141,26 @@ tsdb /data/sensors create boiler.temp --type float64 --lossy swingdoor:0.2:5m
 tsdb /data/sensors query pump1.temp now-1h now twa 5m
 tsdb /data/sensors query boiler.temp now-1h now twa 5m --linear</code></pre>
 
+<h3 id="age-summaries">Age-based downsampling (<code>summarize</code>)</h3>
+<p>Roll old readings down to compact summary granules after an age horizon (at least 3 days) while keeping
+recent data exact. Default series stay 100% lossless with no downsampling. Pass <code>--approximate</code>
+to <code>query</code> when you want finer or unaligned buckets over summarized ranges (see
+<a href="compression.html#age-summaries">Compression &rarr; Downsampling old data by age</a>):</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Age-based downsampling"># Summarize pump1.temp readings older than 30 days into 1-hour summary granules
+# (default series stay 100% lossless with no downsampling; works online with --server)
+tsdb /data/sensors summarize set pump1.temp --after 30d --interval 1h
+tsdb /data/sensors summarize get pump1.temp
+
+# Apply the same policy automatically to future (and existing) sensors/temp/ series
+tsdb /data/sensors summarize rule add --prefix sensors/temp/ --after 30d --interval 1h --volume 0 --existing
+tsdb /data/sensors summarize rule list
+tsdb /data/sensors summarize rule drop 1 --volume 0
+
+# Aligned buckets (1h, 1d) combine summaries directly; finer/unaligned buckets (e.g. 15m)
+# are refused unless you opt in with --approximate (counts each summary interval whole)
+tsdb /data/sensors query pump1.temp now-60d now avg 1h
+tsdb /data/sensors query pump1.temp now-60d now avg 15m --approximate</code></pre>
+
 <h2 id="users">Users</h2>
 <p>tsdbd lets in only clients that log in, and it does not start until the database has a superuser, a user who may
 do everything. <code>tsdb DIR user</code> changes the file <code>USERS</code> in the database directory. It works while
@@ -188,6 +209,7 @@ build/tsdb user grant acme/dashboard read prefix:acme/ --server db1:7070 --login
 <li><code>--limit N</code>: at most N rows or buckets. With <code>--desc</code>, "the last 10 hours" reads about 10
 hours of data.</li>
 <li><code>--tz ZONE</code>: calendar groups in a time zone, such as <code>Europe/Oslo</code>. The default is UTC.</li>
+<li><code>--approximate</code>: allow finer or unaligned buckets over age-summarized ranges (counts each summary interval whole).</li>
 </ul>
 <pre><code class="language-sh" data-src="docs/site-examples.md#CLI query options"># Newest 20 raw rows (early stop)
 tsdb /data/sensors query pump7.flow min max raw --desc --limit 20

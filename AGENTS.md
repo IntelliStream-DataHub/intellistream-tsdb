@@ -1355,7 +1355,7 @@ cgroup, so `nice` does not keep your work out of its way.
   write and encode paths pay only a relaxed atomic load. Float32/float64 series may opt into `TSDB_LOSSY_STEP10`
   (`step = 10^-exp`), `TSDB_LOSSY_STEP2` (`step = 2^-exp`), `TSDB_LOSSY_MANTISSA` (keep `exp` stored mantissa bits,
   rel error `2^-(exp+1)`), or Option B `TSDB_LOSSY_BOUND` (arbitrary `±band` using adaptive `arb-q` + integer-slope
-  PLA, encoded losslessly via `BLK_QUANT_STEP`, block kind 21, `FORMAT_VERSION` 12). Values are rounded/smoothed once
+  PLA, encoded losslessly via `BLK_QUANT_STEP`, block kind 21, `FORMAT_VERSION` 13). Values are rounded/smoothed once
   on write before the WAL (never on flush/merge; `TSDB_WRITE_EXACT` bypasses rounding for repair/exact import).
   Per-volume append-only `LOSSY` (32-byte checksummed records) stores per-series monotonic timestamp histories; `META`
   records `requires=lossy` before `LOSSY` is created (M1) and `META` -> `LOSSY` -> `SERIES` ordering ensures a crash
@@ -1382,6 +1382,16 @@ cgroup, so `nice` does not keep your work out of its way.
   filters live in `client/tsdb_filter.[ch]` + `client/tsdb_spool.c`, `client/rust/src/filter.rs`,
   `client/python-common`, `client/java/.../SeriesFilter.java`, `client/java-native`, and `connectors/pulsar`
   (`filterMode`, `filterBand`, `filterMaxGapMs`), sharing `tests/data/lossy_filter_vectors.json`.
+  Phase D adds age-based downsampling via `GT_SUMMARY` summary granules (`FORMAT_VERSION` 13; zero-length row blocks,
+  canonical summary stats, and the interval's 2 real end rows, D7), policies/rules stored in `LOSSY`
+  (`LOSSY_REC_SUMMARY`), instant logical view + background physical age rewrite, D6 horizon guards
+  (`TSDB_ERR_SUMMARIZED`, Pulsar dead-letter reason `"below_summary_horizon"` /
+  `tsdb_dead_lettered_below_summary_horizon`), leader-made summary replication (`MK_COLD` with `MK_COLD_SUMMARY`),
+  `MK_DIGEST` and R10 re-encode coverage, non-optional `REC_SUMMARY` export/import (record kind 7, `REC_F_OPTIONAL == 0`;
+  `tools/dump.c` includes `src/summary.h` and `src/lossy.h`), Protocol 17 ops 64–68 (`SERIES_SUMMARY_SET|GET`,
+  `SUMMARY_RULE_ADD|DROP|LIST`), `TSDB_QOPT_APPROXIMATE` (wire `TSDB_QFIELDS_APPROX`, `TSDB_TWA_F_APPROX`,
+  `TSDB_MULTI_WIRE_APPROX`), `rows_from_summary`/`granules_from_summary` on 128B `LAST_STATS`, CLI `summarize` +
+  `query --approximate`, and C/Rust/Python/Java bindings.
   Phase D adds age-based downsampling via `GT_SUMMARY` granules (`FORMAT_VERSION` 13, `GF_SFIRST..GF_SLNNVAL`),
   orthogonal summary policies & rules in `LOSSY` (`LOSSY_REC_SUMMARY`, 40B per-series + rule add/drop, replicated via
   `MK_LOSSY`, with per-series `locked_interval_ms` immutable once set to a non-zero interval across disables/reloads),

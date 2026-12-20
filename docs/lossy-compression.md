@@ -129,6 +129,66 @@ Client-side filter helpers (Apache-2.0, identical keep/drop decisions across eve
 - **Pulsar sink (`connectors/pulsar`)**: `filterMode` (`none` default, `store-on-change`, `deadband`,
   `swingdoor`), `filterBand`, `filterMaxGapMs`.
 
+Age-based summary policy APIs (Phase D, Protocol 17 ops 64–68):
+
+- **C (`include/tsdb.h`, `client/tsdb_client.h`)**: `tsdb_summary_policy`, `tsdb_summary_rule`,
+  `TSDB_SUMMARY_MIN_HORIZON_MS`, `TSDB_SUMMARY_MIN_INTERVAL_MS`, `TSDB_SUMMARY_MAX_INTERVAL_MS`,
+  `TSDB_QOPT_APPROXIMATE`, `TSDB_ERR_SUMMARIZED`, `TSDB_LOSSY_F_SUMMARY`, `TSDB_LOSSY_F_SUMMARY_APPROX`,
+  `tsdb_series_set_summary`, `tsdb_series_summary`, `tsdb_summary_rule_add`, `tsdb_summary_rule_drop`,
+  `tsdb_summary_rule_list` (and `tsdbc_*` equivalents over Protocol 17).
+- **Rust (`tsdb_client`, `tsdb-embedded`)**: `SummaryPolicy`, `SummaryRule`, `QueryOpts::approximate`,
+  `TwaOpts::approximate`, `series_set_summary`, `series_summary`, `summary_rule_add`, `summary_rule_drop`,
+  `summary_rule_list`.
+- **Python (`tsdb_client`, `tsdb_embedded`)**: `SummaryPolicy`, `SummaryRule`, `approximate=True` on
+  bucketed/group/bounds/spread/twa/multi queries, `series_set_summary`, `series_summary`, `summary_rule_add`,
+  `summary_rule_drop`, `summary_rule_list`.
+- **Java (`tsdb-client`, `tsdb-client-native`, `tsdb-embedded`)**: `SummaryPolicy`, `SummaryRule`,
+  `QueryOptions.allowApproximate()`, `TwaOptions.allowApproximate()`, `seriesSetSummary`, `seriesSummary`,
+  `summaryRuleAdd`, `summaryRuleDrop`, `summaryRuleList`.
+- **Pulsar sink (`connectors/pulsar`)**: dead-letters writes rejected with `TSDB_ERR_SUMMARIZED` using reason
+  `"below_summary_horizon"` and increments `tsdb_dead_lettered_below_summary_horizon`.
+
+## Downsampling by Age (Summary Granules)
+
+By default, **tsdb never downsamples old data** (`summarize_after_ms == 0, interval_ms == 0`: 100% lossless).
+When you want to keep recent readings at full resolution and roll older history down to compact summaries,
+configure an **age-based summary policy** on a series or via a summary rule:
+
+- **How it works (`FORMAT_VERSION` 13):** once you set `summarize_after_ms` (at least 3 days,
+  `TSDB_SUMMARY_MIN_HORIZON_MS`) and `interval_ms` (1 minute to 1 day, dividing both 1 day UTC and the volume's
+  `partition_ms`), readings older than the horizon are **immediately** served through a canonical logical view and
+  rewritten in the background into compact **`GT_SUMMARY`** granules. Supported types: `float32`, `float64`,
+  `int64`, and `counter` (`bool` and `state` are refused; once set, a non-zero `interval_ms` cannot be changed to
+  a different non-zero interval).
+- **What queries return:**
+  - **Aligned buckets** (multiples of `interval_ms`) combine canonical summaries directly and stay fast.
+  - **Finer or unaligned buckets** are refused by default (`TSDB_ERR_INVALID` naming the summary interval) so
+    you never get misleading precision silently. Pass `--approximate` (`TSDB_QOPT_APPROXIMATE` /
+    `approximate=True` / `allowApproximate()`) to count each summary interval whole in its start bucket.
+  - **Raw reads** return the interval's **2 real end rows** (the first and last row of each summarized interval).
+  - **`latest`** stays exact, and **retention** expires a summary interval only once the whole interval is past
+    the cutoff. `tsdb_query_stats` reports `rows_from_summary`, `granules_from_summary`, `TSDB_LOSSY_F_SUMMARY`,
+    and `TSDB_LOSSY_F_SUMMARY_APPROX`.
+- **Late writes and deletes (`TSDB_ERR_SUMMARIZED`):** inserts, replaces, and partial deletes below the summary
+  horizon are refused with `TSDB_ERR_SUMMARIZED` (`-20`), while **whole-interval deletes** are allowed. The Pulsar
+  sink dead-letters records refused for this reason with property `tsdb-error=below_summary_horizon` and counts
+  them in `tsdb_dead_lettered_below_summary_horizon`.
+- **Backups and export/import:** `tsdb export` writes a **non-optional** `REC_SUMMARY` record (kind 7,
+  `REC_F_OPTIONAL == 0`), so older readers refuse the stream instead of silently dropping summary data.
+- **Clusters and EC:** on replicated volumes, the leader builds the canonical summary granules and ships them
+  via `MK_COLD` (`MK_COLD_SUMMARY`), keeping every replica bit-identical across failovers (covered by
+  `MK_DIGEST` and R10 re-encode).
+
+```sh
+# Summarize readings older than 30 days into 1-hour summary granules (works online with --server)
+tsdb /var/lib/tsdb summarize set pump1.temp --after 30d --interval 1h
+tsdb /var/lib/tsdb summarize rule add --prefix sensors/temp/ --after 30d --interval 1h --volume 0 --existing
+
+# Aligned queries work normally; finer/unaligned buckets require --approximate
+tsdb /var/lib/tsdb query pump1.temp now-60d now avg 1h
+tsdb /var/lib/tsdb query pump1.temp now-60d now avg 15m --approximate
+```
+
 ## Client-Side Filtering (Deadband, Store-on-Change, and Swinging Door)
 
 **The server never drops or filters incoming rows itself.** Every series created through standard APIs stays
