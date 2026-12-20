@@ -1376,6 +1376,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     pthread_cond_init(&db->lossy_cv, NULL);
     atomic_init(&db->has_lossy, false);
     atomic_init(&db->lossy_gen, 0);
+    atomic_init(&db->lossy_finer_seq, 0);
+    atomic_init(&db->lead_lossy_pin, 0);
     db->fs_fd = -1;
     pthread_cond_init(&db->wal_cv, NULL);
     tsdb_cond_init_mono(&db->merge_cv);
@@ -1938,7 +1940,7 @@ int eng_failed_msg(eng *db, char *msg, size_t len)
  * names are still found. */
 static int dict_get_hook(eng *db, series_dict *d, const char *what, const char *name, bool create, int type,
                          uint8_t flags, uint32_t *id, bool *created, int (*pre_sync)(void *ctx, uint32_t id),
-                         void *pre_ctx)
+                         void (*post_sync)(void *ctx, int rc), void *pre_ctx)
 {
     if (created)
         *created = false;
@@ -1947,7 +1949,7 @@ static int dict_get_hook(eng *db, series_dict *d, const char *what, const char *
         return rc == TSDB_ERR_NOTFOUND ? TSDB_ERR_IO : rc;
     }
     errno = 0;
-    int rc = series_get_ex_hook(d, name, create, type, flags, id, created, pre_sync, pre_ctx);
+    int rc = series_get_ex_hook(d, name, create, type, flags, id, created, pre_sync, post_sync, pre_ctx);
     /* errno 0: refused because an earlier append failed. That creator fails the engine with the real cause; this
      * one knows none, and the first eng_fail names the failure. */
     if (rc == TSDB_ERR_IO && create && !db->opt.read_only && errno != 0)
@@ -1958,7 +1960,7 @@ static int dict_get_hook(eng *db, series_dict *d, const char *what, const char *
 static int dict_get(eng *db, series_dict *d, const char *what, const char *name, bool create, int type, uint8_t flags,
                     uint32_t *id)
 {
-    return dict_get_hook(db, d, what, name, create, type, flags, id, NULL, NULL, NULL);
+    return dict_get_hook(db, d, what, name, create, type, flags, id, NULL, NULL, NULL, NULL);
 }
 
 /* A replica makes names only as its log says (replica.c): the entry with this id is the next one of the dictionary, or
@@ -2004,8 +2006,38 @@ int eng_state_apply(eng *db, const char *name, size_t len, uint32_t id)
     return dict_apply(db, &db->states, "append to the state dictionary", name, len, 0, 0, true, id);
 }
 
+int eng_series_apply_hook(eng *db, const char *name, size_t len, int type, uint8_t flags, uint32_t id,
+                          int (*pre_sync)(void *ctx, uint32_t id), void (*post_sync)(void *ctx, int rc), void *pre_ctx)
+{
+    char *s = malloc(len + 1);
+    if (!s)
+        return TSDB_ERR_NOMEM;
+    memcpy(s, name, len);
+    s[len] = 0;
+    uint32_t have = 0;
+    int rc;
+    uint32_t count = atomic_load(&db->series.count);
+    if (id < count) {
+        rc = series_get_ex(&db->series, s, false, type, flags, &have);
+        if (rc != 0 || have != id)
+            rc = TSDB_ERR_CORRUPT;
+    } else if (id > count) {
+        rc = TSDB_ERR_CORRUPT;
+    } else {
+        rc = dict_get_hook(db, &db->series, "append to the series dictionary", s, true, type, flags, &have, NULL,
+                           pre_sync, post_sync, pre_ctx);
+        if (rc == 0 && have != id)
+            rc = TSDB_ERR_CORRUPT;
+    }
+    if (rc == TSDB_ERR_CORRUPT)
+        fprintf(stderr, "tsdb: %s: the SERIES entry %" PRIu32 " (\"%s\") does not follow this replica's dictionary of %" PRIu32
+                        " entries: its history is not the leader's\n", db->dir, id, s, count);
+    free(s);
+    return rc;
+}
+
 int eng_series_ex_hook(eng *db, const char *name, int type, uint8_t flags, uint32_t *id, bool *created,
-                       int (*pre_sync)(void *ctx, uint32_t id), void *pre_ctx)
+                       int (*pre_sync)(void *ctx, uint32_t id), void (*post_sync)(void *ctx, int rc), void *pre_ctx)
 {
     if (created)
         *created = false;
@@ -2019,12 +2051,12 @@ int eng_series_ex_hook(eng *db, const char *name, int type, uint8_t flags, uint3
                    : rc;
     }
     return dict_get_hook(db, &db->series, "append to the series dictionary", name, true, type, flags, id, created,
-                         pre_sync, pre_ctx);
+                         pre_sync, post_sync, pre_ctx);
 }
 
 int eng_series_ex(eng *db, const char *name, int type, uint8_t flags, uint32_t *id)
 {
-    return eng_series_ex_hook(db, name, type, flags, id, NULL, NULL, NULL);
+    return eng_series_ex_hook(db, name, type, flags, id, NULL, NULL, NULL, NULL);
 }
 
 int eng_series(eng *db, const char *name, int type, uint32_t *id) { return eng_series_ex(db, name, type, 0, id); }

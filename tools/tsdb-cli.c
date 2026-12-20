@@ -737,6 +737,20 @@ static void readable_bytes(double b, char *buf, size_t len)
     snprintf(buf, len, "%.2f %s", b, u[k]);
 }
 
+static void print_lossy_notice(const tsdb_query_stats *st)
+{
+    if (!st || !st->lossy_flags)
+        return;
+    bool has_abs = (st->lossy_flags & TSDB_LOSSY_F_ABS) != 0 && st->max_abs_error > 0.0;
+    bool has_rel = (st->lossy_flags & TSDB_LOSSY_F_REL) != 0 && st->max_rel_error > 0.0;
+    if (has_abs && has_rel)
+        fprintf(stderr, "values within ±%.12g and ±%.6g%% (lossy)\n", st->max_abs_error, st->max_rel_error * 100.0);
+    else if (has_abs)
+        fprintf(stderr, "values within ±%.12g (lossy)\n", st->max_abs_error);
+    else if (has_rel)
+        fprintf(stderr, "values within ±%.6g%% (lossy)\n", st->max_rel_error * 100.0);
+}
+
 /* What the query did, as ClickHouse's client reports it, plus where the rows came from. */
 static void print_stats(const char *what)
 {
@@ -755,6 +769,7 @@ static void print_stats(const char *what)
             " rows decoded from %s, %" PRIu64 " in memory\n",
             st.result_rows, what, st.elapsed_s < 0.01 ? 6 : 3, st.elapsed_s, rows, bytes, rate, brate, st.parts, st.granules,
             st.granules_from_stats, st.rows_decoded, read, st.memtable_rows);
+    print_lossy_notice(&st);
 }
 
 /* "15m", "6h", "1d", "1w", "1mo", "1q", "1y" -> a group; plain numbers and
@@ -1763,6 +1778,9 @@ static int cmd_latest(tsdb *db, int argc, char **argv)
         }
         }
     }
+    tsdb_query_stats lst;
+    tsdb_last_query_stats(&lst);
+    print_lossy_notice(&lst);
     free(names);
     free(ids);
     free(out);

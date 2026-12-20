@@ -929,6 +929,8 @@ static __attribute__((noinline)) int query_twa(eng *db, uint32_t series, int64_t
     bk_windows w = {.bk = bk, .desc = opts->order == TSDB_DESC, .limit = opts->limit, .ctx = &R,
                     .run = twa_window, .bound = twa_bound, .row = sizeof(tsdb_twa_bucket)};
     rc = bucket_windows(&w, start, end, (void **)out, nout);
+    if (rc == 0 && *nout > 0)
+        lossy_note_qstats(db, series, R.lo, R.hi, R.sn.lossy_finer_seq);
     snapshot_release(&R.sn);
     return rc;
 }

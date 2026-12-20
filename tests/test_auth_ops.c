@@ -43,16 +43,23 @@ static const spec specs[] = {
     {TSDB_OP_SERIES, K_SERIES, N_ANY, BY_NAME, 0},
     {TSDB_OP_SERIES, K_SERIES, N_CREATE, BY_NAME, 1},
     {TSDB_OP_SERIES_CREATE, K_SERIES, N_CREATE, BY_NAME, 0},
+    {TSDB_OP_SERIES_CREATE_LOSSY, K_SERIES, N_CREATE | N_RET, BY_NAME, 0},
     {TSDB_OP_SERIES_NAME, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_SERIES_TYPE, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_SERIES_FLAGS, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_SERIES_LIST, K_LOGIN, 0, BY_NONE, 0},
+    {TSDB_OP_SERIES_LOSSY_GET, K_SERIES, N_R, BY_ID, 0},
+    {TSDB_OP_SERIES_LOSSY_HISTORY, K_SERIES, N_R, BY_ID, 0},
+    {TSDB_OP_SERIES_LOSSY_BOUND, K_SERIES, N_R, BY_ID, 0},
+    {TSDB_OP_SERIES_LOSSY_SET, K_SERIES, N_RET, BY_ID, 0},
+    {TSDB_OP_SERIES_LOSSY_SET_MULTI, K_SERIES, N_RET, BY_ID, 0},
     {TSDB_OP_GET_RETENTION, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_STATE, K_SERIES, N_I, BY_ID, 1},
     {TSDB_OP_STATE, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_STATE_NAME, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_INSERT, K_SERIES, N_I, BY_ID, 0},
     {TSDB_OP_INSERT_VALUES, K_SERIES, N_I, BY_ID, 0},
+    {TSDB_OP_INSERT_VALUES, K_SERIES, N_I | N_RET, BY_ID, 1}, /* TSDB_EXACT requires R_INSERT | R_RETENTION (P8) */
     {TSDB_OP_QUERY_RAW, K_SERIES, N_R, BY_ID, 0},
     {TSDB_OP_QUERY_VALUES, K_SERIES, N_R, BY_ID, 0},
     {TSDB_OP_QUERY_LTTB, K_SERIES, N_R, BY_ID, 0},
@@ -68,6 +75,7 @@ static const spec specs[] = {
     {TSDB_OP_SET_RETENTION_ALL, K_RET_ALL, N_RET, BY_NONE, 0},
     {TSDB_OP_SET_RETENTION_MULTI, K_SERIES, N_RET, BY_ID, 0},
     {TSDB_OP_REPLACE_RANGE, K_SERIES, N_I | N_D, BY_ID, 0},
+    {TSDB_OP_REPLACE_RANGE, K_SERIES, N_I | N_D | N_RET, BY_ID, 1}, /* TSDB_EXACT requires R_RETENTION too (P8) */
     {TSDB_OP_COMMIT, K_COMMIT, 0, BY_NONE, 0},
     {TSDB_OP_FLUSH, K_SUPER, 0, BY_NONE, 0},
     {TSDB_OP_OPTIMIZE, K_SUPER, 0, BY_NONE, 0},
@@ -127,13 +135,28 @@ static size_t build(const spec *s, tsdb_sid id, const char *name, uint8_t *b)
     case TSDB_OP_SERIES: b[0] = s->variant; put16(b + 1, (uint16_t)nl); memcpy(b + 3, name, nl); return 3 + nl;
     case TSDB_OP_SERIES_CREATE: b[0] = TSDB_FLOAT32; b[1] = 0; put16(b + 2, (uint16_t)nl); memcpy(b + 4, name, nl);
         return 6 + nl;
+    case TSDB_OP_SERIES_CREATE_LOSSY: {
+        b[0] = TSDB_FLOAT32; b[1] = 0; put16(b + 2, (uint16_t)nl); memcpy(b + 4, name, nl);
+        size_t o = 6 + nl;
+        put32(b + o, 1); /* nhist = 1, mode = NONE (matches existing lossless series) */
+        put64(b + o + 16, (uint64_t)TSDB_LOSSY_TS_ALL);
+        return o + 8 + TSDB_LOSSY_WIRE_REC;
+    }
     case TSDB_OP_SERIES_NAME: case TSDB_OP_SERIES_TYPE: case TSDB_OP_SERIES_FLAGS: case TSDB_OP_GET_RETENTION:
+    case TSDB_OP_SERIES_LOSSY_GET: case TSDB_OP_SERIES_LOSSY_HISTORY:
         put64(b, id); return 8;
+    case TSDB_OP_SERIES_LOSSY_BOUND:
+        put64(b, id); put64(b + 8, t0); put64(b + 16, t1); return 24;
+    case TSDB_OP_SERIES_LOSSY_SET:
+        put64(b, id); put64(b + 16, (uint64_t)TSDB_LOSSY_TS_NOW); return 8 + TSDB_LOSSY_WIRE_REC;
+    case TSDB_OP_SERIES_LOSSY_SET_MULTI:
+        put32(b, 1); put64(b + 8, (uint64_t)TSDB_LOSSY_TS_NOW); put64(b + 24, id); return 32;
     case TSDB_OP_SERIES_LIST: put32(b, 16); return 16; /* u32 limit, u16 plen, u16 lflags, u64 cursor */
     case TSDB_OP_STATE: put64(b, id); b[8] = s->variant; put16(b + 9, 2); memcpy(b + 11, "on", 2); return 13;
     case TSDB_OP_STATE_NAME: put64(b, id); put32(b + 8, 1); return 12; /* "on", the first code STATE made */
     case TSDB_OP_INSERT: case TSDB_OP_INSERT_VALUES: /* both: u32 n, (u32 0 | u8 type, u8 flags, u16 0), u64 id */
-        put32(b, 1); put64(b + 8, id); put64(b + 16, t0); memcpy(b + 24, &one, 4); return 28;
+        put32(b, 1); if (s->op == TSDB_OP_INSERT_VALUES && s->variant) b[5] = TSDB_EXACT;
+        put64(b + 8, id); put64(b + 16, t0); memcpy(b + 24, &one, 4); return 28;
     case TSDB_OP_QUERY_RAW: case TSDB_OP_QUERY_VALUES: case TSDB_OP_DELETE_RANGE:
         put64(b, id); put64(b + 8, t0); put64(b + 16, t1); return 24;
     case TSDB_OP_QUERY_LTTB: put64(b, id); put64(b + 8, t0); put64(b + 16, t1); put64(b + 24, 3); return 32;
@@ -145,7 +168,8 @@ static size_t build(const spec *s, tsdb_sid id, const char *name, uint8_t *b)
     case TSDB_OP_SET_RETENTION: put64(b, id); return 16; /* limit 0: keep everything */
     case TSDB_OP_SET_RETENTION_ALL: put32(b + 8, TSDB_VOL_ANY); return 16; /* limit 0, all volumes */
     case TSDB_OP_SET_RETENTION_MULTI: put32(b, 1); put64(b + 16, id); return 24; /* 1 series, limit 0 */
-    case TSDB_OP_REPLACE_RANGE: put32(b, 1); put64(b + 8, id); put64(b + 16, t0); put64(b + 24, t1);
+    case TSDB_OP_REPLACE_RANGE: put32(b, 1); if (s->variant) b[5] = TSDB_EXACT;
+        put64(b + 8, id); put64(b + 16, t0); put64(b + 24, t1);
         put64(b + 32, t0); memcpy(b + 40, &one, 4); return 44;
     case TSDB_OP_QUERY_MULTI: /* QUERY_VALUES over one series: header, the id, the template */
         b[0] = TSDB_OP_QUERY_VALUES; put32(b + 4, 1); put32(b + 16, 24); put64(b + 24, id);

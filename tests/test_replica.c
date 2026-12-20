@@ -59,6 +59,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <math.h>
 #include <unistd.h>
 
 static int failures;
@@ -9880,6 +9881,104 @@ static void case_delete_reopen_race(void)
     printf("  delete_reopen_race: promoted merge, concurrent flush, TTL rewrite & negative fail-stop ok\n");
 }
 
+struct lossy_dep_arg {
+    eng *db;
+    uint32_t sid;
+    tsdb_lossy cfg;
+    int rc;
+    union {
+        atomic_bool done;
+        uint64_t done_word_;
+    };
+};
+
+static void *lossy_dep_main(void *a)
+{
+    struct lossy_dep_arg *p = a;
+    p->rc = eng_series_set_lossy(p->db, p->sid, &p->cfg, NULL);
+    atomic_store(&p->done, true);
+    return NULL;
+}
+
+/* Track L4a: S5 single-marker MK_LOSSY_CREATE + MK_LOSSY replication + W12 replay-floor guard + C1 sticky pin. */
+static void case_lossy_s5_w12(void)
+{
+    xport x;
+    xp_start(&x, "lossy_s5_w12");
+
+    /* 1. S5 atomic create with 2-entry history on leader replicates to replica in one marker */
+    tsdb_lossy h_in[2] = {
+        {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL},
+        {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = T0 + 10000},
+    };
+    uint32_t sid = 0;
+    CHECK_EQ(eng_series_create_lossy_history(x.ld, "rep.lossy.s5", TSDB_FLOAT64, 0, h_in, 2, &sid), 0);
+    xp_step(&x, "lossy S5 create");
+
+    uint32_t rsid = 0;
+    CHECK_EQ(eng_series_lookup(x.rep, "rep.lossy.s5", &rsid), 0);
+    CHECK_EQ(rsid, sid);
+    tsdb_lossy rh[4];
+    size_t rcnt = 0;
+    CHECK_EQ(eng_series_lossy_history(x.rep, rsid, rh, 4, &rcnt), 0);
+    CHECK_EQ(rcnt, 2u);
+    CHECK(rh[0].mode == TSDB_LOSSY_STEP10 && rh[0].exp == 1);
+    CHECK(rh[1].mode == TSDB_LOSSY_BOUND && rh[1].from_ts == T0 + 10000 && fabs(rh[1].band - 0.05) < 1e-12);
+
+    /* 2. Coarser change replicates via MK_LOSSY */
+    tsdb_lossy coarser = {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = T0 + 20000};
+    int64_t eff_ft = 0;
+    CHECK_EQ(eng_series_set_lossy(x.ld, sid, &coarser, &eff_ft), 0);
+    xp_step(&x, "lossy coarser");
+    tsdb_lossy rcur = {0};
+    CHECK_EQ(eng_series_lossy_get(x.rep, rsid, &rcur), 0);
+    CHECK(rcur.mode == TSDB_LOSSY_STEP10 && rcur.exp == 0 && rcur.from_ts == eff_ft);
+
+    /* 3. W12: Finer change on leader immediately returns TSDB_ERR_UNAVAILABLE when lead_floor == 0 or < wtail_from */
+    tsdb_lossy finer = {.mode = TSDB_LOSSY_NONE, .from_ts = TSDB_LOSSY_TS_NOW};
+    eng_leader_replay_floor(x.ld, 0);
+    CHECK_EQ(eng_series_set_lossy(x.ld, sid, &finer, NULL), TSDB_ERR_UNAVAILABLE);
+    /* Once replay floor passes wtail_from, finer change succeeds and replicates */
+    eng_leader_replay_floor(x.ld, ld_last(&x) + 100);
+    int64_t f_ft = 0;
+    CHECK_EQ(eng_series_set_lossy(x.ld, sid, &finer, &f_ft), 0);
+    xp_step(&x, "lossy finer");
+    CHECK_EQ(eng_series_lossy_get(x.rep, rsid, &rcur), 0);
+    CHECK(rcur.mode == TSDB_LOSSY_NONE && rcur.from_ts == f_ft);
+
+    /* 4. Real C1 WAL pin: drive lossy_pin_begin/end through a coarser eng_series_set_lossy on a leader deposed
+     * mid-commit (TSDB_ERR_INDETERMINATE); verify pin stays sticky and prevents segment unlinking until close. */
+    xp_rows(&x, 0, 50, 5, 100);
+    xp_step(&x, "lossy pin rows");
+    CHECK_EQ(eng_flush(x.ld), 0);
+    CHECK(x.ld->nlk > 0);
+    x.manual = true;
+    uint64_t cpos = eng_wal_durable_fno(x.ld);
+    eng_leader_commit(x.ld, cpos);
+    struct lossy_dep_arg lda = {.db = x.ld,
+                                .sid = sid,
+                                .cfg = {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = f_ft + 1000},
+                                .rc = 0,
+                                .done = false};
+    pthread_t th;
+    pthread_create(&th, NULL, lossy_dep_main, &lda);
+    for (int i = 0; i < 2500 && eng_wal_durable_fno(x.ld) == cpos; i++)
+        usleep(2000);
+    CHECK(eng_wal_durable_fno(x.ld) > cpos); /* MK_LOSSY was appended, pin is active */
+    uint64_t active_pin = atomic_load_explicit(&x.ld->lead_lossy_pin, memory_order_acquire);
+    CHECK(active_pin > 0);
+    eng_leader_depose(x.ld);
+    join_within(th, &lda.done, "lossy C1 deposed wait");
+    CHECK_EQ(lda.rc, TSDB_ERR_INDETERMINATE);
+    CHECK(x.ld->lossy.pin_sticky);
+    CHECK_EQ(atomic_load_explicit(&x.ld->lead_lossy_pin, memory_order_acquire), active_pin);
+    /* A later call on the deposed leader must NOT clear the sticky pin. */
+    CHECK(eng_series_set_lossy(x.ld, sid, &lda.cfg, NULL) != 0);
+    CHECK_EQ(atomic_load_explicit(&x.ld->lead_lossy_pin, memory_order_acquire), active_pin);
+
+    xp_stop(&x);
+}
+
 int main(int argc, char **argv)
 {
     int a = 1;
@@ -10228,6 +10327,7 @@ int main(int argc, char **argv)
     case_wal_col_repl();
     case_link_sweep();
     case_keep_files();
+    case_lossy_s5_w12();
     case_promote_refused();
     for (int v = 0; v < 3; v++)
         case_promote(v);

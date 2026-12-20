@@ -305,18 +305,32 @@ enum {
     TSDB_WRITE_EXACT = 1u << 0, /* bypass lossy rounding on write (for repair / exact import) */
 };
 
+#define TSDB_LOSSY_MULTI_MAX 65536u /* max series ids in one tsdb_series_set_lossy_multi call */
+
 /* Get or create a series with an opt-in lossy setting. If `lossy` is NULL or has
  * mode == TSDB_LOSSY_NONE, creates a lossless series identical to tsdb_series_create_ex.
  * If the series already exists, returns its id when type, flags and lossy setting match,
  * or TSDB_ERR_INVALID otherwise. */
 int tsdb_series_create_lossy(tsdb *db, const char *name, tsdb_type type, const char *path, uint32_t flags,
                              const tsdb_lossy *lossy, tsdb_sid *id);
+/* Get or create a series with a full timestamp-ordered lossy history (1..TSDB_LOSSY_HISTORY_MAX entries,
+ * strictly increasing from_ts). Used by import and replication to create a series with its full history
+ * atomically in one step. If the series already exists, accepts idempotent retry only when type, flags,
+ * and every history entry match; otherwise returns TSDB_ERR_INVALID. */
+int tsdb_series_create_lossy_history(tsdb *db, const char *name, tsdb_type type, const char *path, uint32_t flags,
+                                     const tsdb_lossy *hist, size_t n, tsdb_sid *id);
 /* Change an existing float series' lossy setting from `lossy->from_ts` (TSDB_LOSSY_TS_NOW:
  * current time). When making a series finer (including back to TSDB_LOSSY_NONE), the effective
  * timestamp is moved past every row the series holds and never below now so no previously
  * rounded row is ever reported under a tighter bound. `*effective_from_ts` (optional) receives
  * the durable effective timestamp. */
 int tsdb_series_set_lossy(tsdb *db, tsdb_sid id, const tsdb_lossy *lossy, int64_t *effective_from_ts);
+/* Change the lossy setting of `n` (1..TSDB_LOSSY_MULTI_MAX) distinct float series in list order.
+ * Rejects duplicate ids before recording anything. On partial progress across volumes/batches,
+ * returns TSDB_ERR_PARTIAL with `*done` (optional) set to the count applied; `effective_from_ts`
+ * (optional, length `n`) receives each applied series' durable effective timestamp. */
+int tsdb_series_set_lossy_multi(tsdb *db, const tsdb_sid *ids, size_t n, const tsdb_lossy *lossy,
+                                int64_t *effective_from_ts, size_t *done);
 /* Current (newest) lossy setting of `id` (mode == TSDB_LOSSY_NONE for lossless series). */
 int tsdb_series_lossy(tsdb *db, tsdb_sid id, tsdb_lossy *out);
 /* Full timestamp-ordered lossy setting history of `id` (at most `cap` written; `*count` is total). */
@@ -981,6 +995,10 @@ typedef struct tsdb_query_stats {
     uint64_t granules;            /* their granules in the range */
     uint64_t granules_from_stats; /* granules answered from their index entry */
     uint64_t result_rows;         /* rows, or buckets, returned */
+    double max_abs_error;         /* conservative upper bound on absolute error (step/2 or band; 0 if exact) */
+    double max_rel_error;         /* conservative upper bound on relative error (2^-(m+1); 0 if exact) */
+    uint32_t lossy_flags;         /* TSDB_LOSSY_F_* bits covering any lossy mode read (0 = exact) */
+    uint32_t lossy_pad_;
 } tsdb_query_stats;
 void tsdb_last_query_stats(tsdb_query_stats *out);
 
@@ -1250,6 +1268,9 @@ size_t tsdb_struct_size(int kind);
  * number they were written for when they load the library and refuse another.
  *
  * History:
+ *   9: opt-in lossy compression query error bounds (tsdb_query_stats grows by 24 bytes:
+ *      max_abs_error, max_rel_error, lossy_flags + pad), tsdb_series_create_lossy_history,
+ *      tsdb_series_set_lossy_multi
  *   8: v0.12.0: duplicate-by-default timestamps, TSDB_SERIES_UNIQUE_TS, TSDB_COUNTER,
  *      tsdb_series_create_ex, tsdb_series_flags, tsdb_counter_add/_batch/_total
  *   7: tsdb_latest, tsdb_latest_stats and tsdb_get_latest_stats (design-latest.md; the bindings call them)
@@ -1259,7 +1280,7 @@ size_t tsdb_struct_size(int kind);
  *   4: statistics (tsdb_options.stats and stats_sweep_mb_s; design-stats.md steps 1-2)
  *   3: tsdb_options.insert_zstd_level (the struct grows by 8)
  *   2: tsdb_options.pin_index (in what was padding) */
-#define TSDB_ABI_VERSION 8
+#define TSDB_ABI_VERSION 9
 int tsdb_abi_version(void);
 
 /* ---- storage domains and their health (docs/ha.md 15.2) ----

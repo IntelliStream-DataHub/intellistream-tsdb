@@ -64,6 +64,10 @@ int main(void)
     F(tsdb_query_stats, granules);
     F(tsdb_query_stats, granules_from_stats);
     F(tsdb_query_stats, result_rows);
+    F(tsdb_query_stats, max_abs_error);
+    F(tsdb_query_stats, max_rel_error);
+    F(tsdb_query_stats, lossy_flags);
+    F(tsdb_query_stats, lossy_pad_);
 
     S(tsdb_stats);
     F(tsdb_stats, parts);

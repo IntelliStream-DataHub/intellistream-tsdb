@@ -407,7 +407,7 @@ static int tail_segment_fd(eng *db, wal_tail *t, int fd, const char *name)
     }
     size_t pos = 0;
     int rc = 0;
-    bool reloaded = false, unknown = false;
+    bool reloaded = false, unknown = false, deferred_lossy = false;
     uint32_t unknown_id = 0;
     size_t n, rec;
     wal_rec wr;
@@ -458,6 +458,37 @@ static int tail_segment_fd(eng *db, wal_tail *t, int fd, const char *name)
             wal_col_rows_free(&cr);
             break;
         }
+        /* F1/F7: reload LOSSY create & coarser records BEFORE new WAL tail rows become visible so followers
+         * never serve newly created or coarser-rounded rows with error bound 0 (finer entries wait for MANIFEST). */
+        if (n > 0) {
+            int lrc = lossy_reload_nonfiner(db);
+            if (lrc != 0) {
+                wal_col_rows_free(&cr);
+                rc = lrc;
+                break;
+            }
+            /* If this record touches a series whose finer LOSSY record is deferred waiting for MANIFEST, hold
+             * the WAL record back until follow_refresh installs the new view and finer entry together. */
+            if (lossy_has_deferred(db)) {
+                r = r0;
+                for (size_t i = 0; i < n; i++) {
+                    if (wr.kind == WAL_KIND_COL) {
+                        id = cr.ids ? cr.ids[i] : cr.cs;
+                    } else {
+                        wal_row(r, &id, &ts, &slot);
+                        r += WAL_ROW;
+                    }
+                    if (lossy_series_deferred(db, id)) {
+                        deferred_lossy = true;
+                        break;
+                    }
+                }
+                if (deferred_lossy) {
+                    wal_col_rows_free(&cr);
+                    break;
+                }
+            }
+        }
         /* A record holds whole inserts (the writer appends an insert to the WAL
          * buffer in one step, and writes what it took of it as one record): its
          * rows become visible together, so queries never see part of an insert. */
@@ -495,7 +526,8 @@ static int tail_segment_fd(eng *db, wal_tail *t, int fd, const char *name)
     /* A bad record with a valid one after it is damage, unless the writer's
      * appends reach us out of order (NFS): reported once it outlasts that.
      * So is a record of a series SERIES still lacks. */
-    if (rc == 0 && pos < (size_t)got && (unknown || wal_valid_after(buf, (size_t)got, pos, t->seq, t->off))) {
+    if (rc == 0 && !deferred_lossy && pos < (size_t)got &&
+        (unknown || wal_valid_after(buf, (size_t)got, pos, t->seq, t->off))) {
         int64_t now = mono_ms();
         if (t->bad_off != t->off + pos || !t->bad_since) {
             t->bad_off = t->off + pos;
@@ -790,7 +822,7 @@ int follow_refresh(eng *db)
         if (rc == 0)
             rc = cls_reload(db); /* records come before the parts that use them are listed */
         if (rc == 0)
-            rc = lossy_reload(db);
+            rc = lossy_reload_nonfiner(db); /* non-finer creates/coarser first; finer entries wait for view swap */
         /* the new part set: parts we have stay, new ones are opened */
         size_t ncur;
         part **cur = db_snapshot(db, INT64_MIN, INT64_MAX, &ncur);
@@ -901,13 +933,22 @@ int follow_refresh(eng *db)
                     db->tails[kept++] = db->tails[i];
             }
             db->ntails = kept;
-            db->follow_version = m.version;
-            db->follow_check = m.check;
             db->follow_flushed = m.wal_flushed;
             db->follow_active = m.wal_active;
             pthread_mutex_unlock(&db->buf_lock);
             pthread_mutex_unlock(&db->lock);
             stats_list_swapped(db); /* no per-part events for a swapped list: the sweeper diffs it with its records */
+            /* Install finer LOSSY entries only after the new part view is in place so no query ever pairs
+             * the old view with tighter bounds; keep follow_version unchanged on error so the next poll retries. */
+            int lrc = lossy_reload(db);
+            if (lrc == 0) {
+                pthread_mutex_lock(&db->lock);
+                db->follow_version = m.version;
+                db->follow_check = m.check;
+                pthread_mutex_unlock(&db->lock);
+            } else {
+                rc = lrc;
+            }
             for (size_t i = 0; i < nold; i++)
                 part_unref(old[i]);
             free(old);
@@ -966,10 +1007,15 @@ int follow_refresh(eng *db)
 
 int eng_refresh(eng *db) { return follow_refresh(db); }
 
-/* A follower's series names: those the writer appended since, read only when the file grew. Not the state names:
- * routing a series needs none, and a state lookup reads STATES again on its own miss (eng_state), as the refresh
- * does (follow_refresh, which reports a failure); a STATES that cannot be read must not hide a series. */
-int eng_series_reload(eng *db) { return series_reload(&db->series, db->dirfd); }
+/* A follower's series names and non-finer LOSSY entries (F1/F7: every SERIES reload also reads LOSSY create
+ * and coarser records so a newly created lossy series never reads as exact; finer changes wait for MANIFEST). */
+int eng_series_reload(eng *db)
+{
+    int rc = series_reload(&db->series, db->dirfd);
+    if (rc == 0)
+        rc = lossy_reload_nonfiner(db);
+    return rc;
+}
 
 void *follower_main(void *arg)
 {

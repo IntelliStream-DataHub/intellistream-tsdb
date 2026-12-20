@@ -128,7 +128,11 @@ public final class NativeClientLib {
             JAVA_LONG.withName("parts"),
             JAVA_LONG.withName("granules"),
             JAVA_LONG.withName("granules_from_stats"),
-            JAVA_LONG.withName("result_rows")).withName("tsdb_query_stats");
+            JAVA_LONG.withName("result_rows"),
+            JAVA_DOUBLE.withName("max_abs_error"),
+            JAVA_DOUBLE.withName("max_rel_error"),
+            JAVA_INT.withName("lossy_flags"),
+            JAVA_INT.withName("lossy_pad_")).withName("tsdb_query_stats");
 
     /** {@code tsdb_stats} from {@code include/tsdb.h}. */
     static final StructLayout STATS = MemoryLayout.structLayout(

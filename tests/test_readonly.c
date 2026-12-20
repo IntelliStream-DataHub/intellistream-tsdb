@@ -36,10 +36,16 @@ static const row rows[] = {
     {TSDB_OP_SERIES, R, 0, "series lookup"},
     {TSDB_OP_SERIES, W, 1, "series create by name"},
     {TSDB_OP_SERIES_CREATE, W, 0, "series_create"},
+    {TSDB_OP_SERIES_CREATE_LOSSY, W, 0, "series_create_lossy"},
     {TSDB_OP_SERIES_NAME, R, 0, "series_name"},
     {TSDB_OP_SERIES_TYPE, R, 0, "series_type"},
     {TSDB_OP_SERIES_FLAGS, R, 0, "series_flags"},
     {TSDB_OP_SERIES_LIST, R, 0, "series_list"},
+    {TSDB_OP_SERIES_LOSSY_SET, W, 0, "series_lossy_set"},
+    {TSDB_OP_SERIES_LOSSY_SET_MULTI, W, 0, "series_lossy_set_multi"},
+    {TSDB_OP_SERIES_LOSSY_GET, R, 0, "series_lossy_get"},
+    {TSDB_OP_SERIES_LOSSY_HISTORY, R, 0, "series_lossy_history"},
+    {TSDB_OP_SERIES_LOSSY_BOUND, R, 0, "series_lossy_bound"},
     {TSDB_OP_INSERT, W, 0, "insert"},
     {TSDB_OP_INSERT_VALUES, W, 0, "insert_values"},
     {TSDB_OP_QUERY_RAW, R, 0, "query_raw"},
@@ -103,7 +109,26 @@ static size_t build(const row *s, uint8_t *b)
     case TSDB_OP_CANCEL: put32(b, 12345); return 4;
     case TSDB_OP_SERIES: b[0] = s->variant; put16(b + 1, (uint16_t)nl); memcpy(b + 3, name, nl); return 3 + nl;
     case TSDB_OP_SERIES_CREATE: b[0] = TSDB_FLOAT32; b[1] = 0; put16(b + 2, 7); memcpy(b + 4, "ro/new2", 7); return 6 + 7;
-    case TSDB_OP_SERIES_NAME: case TSDB_OP_SERIES_TYPE: case TSDB_OP_SERIES_FLAGS: case TSDB_OP_GET_RETENTION: put64(b, id); return 8;
+    case TSDB_OP_SERIES_CREATE_LOSSY: {
+        b[0] = TSDB_FLOAT32; b[1] = 0; put16(b + 2, 7); memcpy(b + 4, "ro/new3", 7);
+        size_t o = 6 + 7;
+        put32(b + o, 1); /* nhist = 1, STEP10 exp=1 */
+        b[o + 8] = TSDB_LOSSY_STEP10;
+        b[o + 9] = 1;
+        put64(b + o + 16, (uint64_t)TSDB_LOSSY_TS_ALL);
+        return o + 8 + TSDB_LOSSY_WIRE_REC;
+    }
+    case TSDB_OP_SERIES_NAME: case TSDB_OP_SERIES_TYPE: case TSDB_OP_SERIES_FLAGS: case TSDB_OP_GET_RETENTION:
+    case TSDB_OP_SERIES_LOSSY_GET: case TSDB_OP_SERIES_LOSSY_HISTORY:
+        put64(b, id); return 8;
+    case TSDB_OP_SERIES_LOSSY_BOUND:
+        put64(b, id); put64(b + 8, t0); put64(b + 16, t1); return 24;
+    case TSDB_OP_SERIES_LOSSY_SET:
+        put64(b, id); b[8] = TSDB_LOSSY_STEP10; b[9] = 1; put64(b + 16, (uint64_t)TSDB_LOSSY_TS_NOW);
+        return 8 + TSDB_LOSSY_WIRE_REC;
+    case TSDB_OP_SERIES_LOSSY_SET_MULTI:
+        put32(b, 1); b[4] = TSDB_LOSSY_STEP10; b[5] = 1; put64(b + 8, (uint64_t)TSDB_LOSSY_TS_NOW);
+        put64(b + 24, id); return 32;
     case TSDB_OP_SERIES_LIST: put32(b, 16); return 16;
     case TSDB_OP_STATE: /* the create variant names a code the database does not have */
         id = sid_; put64(b, id); b[8] = s->variant; put16(b + 9, s->variant ? 3 : 2);

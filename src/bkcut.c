@@ -795,8 +795,10 @@ static int bk_cut_attempt(eng *db, int pfd, const char *parent, const char *tmp_
         goto out;
 
     /* ---- 1. Memory-only cut under flush_lock > publish_lock (same lock order as src/snapshot.c) ---- */
+    uint64_t lgen = 0;
     pthread_mutex_lock(&db->flush_lock);
     pthread_mutex_lock(&db->publish_lock);
+    lgen = lossy_gen_now(db); /* W15/C2: even under flush_lock; finer changes bump it */
     if (eng_check(db) || atomic_load(&db->stop)) {
         rc = TSDB_ERR_IO;
     } else if (is_leader) {
@@ -855,6 +857,11 @@ static int bk_cut_attempt(eng *db, int pfd, const char *parent, const char *tmp_
 
     /* ---- 3. Dictionaries via lock barrier (each lock taken alone, no new lock-order edge) ---- */
     dict_barrier(db, &dl);
+    /* W15/C2: if a finer lossy change ran between the cut and the dict barrier, retry. */
+    if (lossy_gen_now(db) != lgen) {
+        rc = BK_RETRY;
+        goto out;
+    }
     if ((rc = copy_dicts(&c, &dl)) != 0)
         goto out;
     if (bk_mutant == BK_MUT_PASTP) {

@@ -230,9 +230,48 @@ static inline void slot_put(void *v, size_t w, size_t i, uint64_t x)
 typedef struct qstats {
     atomic_uint_fast64_t rows_decoded, rows_from_stats, memtable_rows, bytes_read, young_bytes_read;
     atomic_uint_fast64_t parts, granules, granules_from_stats;
+    atomic_uint_fast64_t lossy_abs_bits, lossy_rel_bits, lossy_flags;
     bool unshared; /* thread-private worker accumulator: avoids lock xadd on every granule */
 } qstats;
 extern __thread qstats *cur_qstats;
+extern __thread bool cur_qstats_probe; /* true during internal timestamp probes (A4d): never note lossy bounds */
+static inline void qstats_max_double(atomic_uint_fast64_t *slot, double v, bool unshared)
+{
+    if (!(v > 0.0))
+        return;
+    uint64_t want;
+    memcpy(&want, &v, 8);
+    uint64_t cur = atomic_load_explicit(slot, memory_order_relaxed);
+    if (unshared) {
+        double cd;
+        memcpy(&cd, &cur, 8);
+        if (v > cd)
+            atomic_store_explicit(slot, want, memory_order_relaxed);
+        return;
+    }
+    for (;;) {
+        double cd;
+        memcpy(&cd, &cur, 8);
+        if (!(v > cd))
+            return;
+        if (atomic_compare_exchange_weak_explicit(slot, &cur, want, memory_order_relaxed, memory_order_relaxed))
+            return;
+    }
+}
+static inline void qstats_note_lossy(qstats *q, double abs_e, double rel_e, uint32_t fl)
+{
+    if (!q || !fl)
+        return;
+    if (abs_e > 0.0)
+        qstats_max_double(&q->lossy_abs_bits, abs_e, q->unshared);
+    if (rel_e > 0.0)
+        qstats_max_double(&q->lossy_rel_bits, rel_e, q->unshared);
+    if (q->unshared)
+        atomic_store_explicit(&q->lossy_flags, atomic_load_explicit(&q->lossy_flags, memory_order_relaxed) | fl,
+                              memory_order_relaxed);
+    else
+        atomic_fetch_or_explicit(&q->lossy_flags, fl, memory_order_relaxed);
+}
 #define QS_ADD(field, v)                                                                     \
     do {                                                                                     \
         qstats *q_ = cur_qstats;                                                             \
@@ -266,6 +305,14 @@ static inline void qstats_fold(qstats *dst, const qstats *src)
         atomic_fetch_add_explicit(&dst->granules, v, memory_order_relaxed);
     if ((v = atomic_load_explicit(&src->granules_from_stats, memory_order_relaxed)))
         atomic_fetch_add_explicit(&dst->granules_from_stats, v, memory_order_relaxed);
+    if ((v = atomic_load_explicit(&src->lossy_flags, memory_order_relaxed))) {
+        double a = 0.0, r = 0.0;
+        uint64_t ab = atomic_load_explicit(&src->lossy_abs_bits, memory_order_relaxed);
+        uint64_t rb = atomic_load_explicit(&src->lossy_rel_bits, memory_order_relaxed);
+        memcpy(&a, &ab, 8);
+        memcpy(&r, &rb, 8);
+        qstats_note_lossy(dst, a, r, (uint32_t)v);
+    }
 }
 
 /* ---- hashing (xxhash64) ---- */
@@ -1377,9 +1424,12 @@ void series_close(series_dict *d);
 int series_get(series_dict *d, const char *name, bool create, int type, uint32_t *id);
 int series_get_ex(series_dict *d, const char *name, bool create, int type, uint8_t flags, uint32_t *id);
 /* Like series_get_ex, plus calls pre_sync(pre_ctx, next_id) under d->append_lock before appending a new SERIES
- * record (and sets *created when non-NULL). Used by eng_series_create_lossy (lossy.c) to persist LOSSY first. */
+ * record (skipping d->before_append when pre_sync != NULL so S5 emits a single MK_LOSSY create marker) and calls
+ * post_sync(pre_ctx, rc) after the SERIES record is synced/published (still under d->append_lock) whenever pre_sync
+ * returned 0. */
 int series_get_ex_hook(series_dict *d, const char *name, bool create, int type, uint8_t flags, uint32_t *id,
-                       bool *created, int (*pre_sync)(void *ctx, uint32_t id), void *pre_ctx);
+                       bool *created, int (*pre_sync)(void *ctx, uint32_t id), void (*post_sync)(void *ctx, int rc),
+                       void *pre_ctx);
 const char *series_name(series_dict *d, uint32_t id);
 int series_type(series_dict *d, uint32_t id);  /* -1 for an unknown id */
 int series_flags(series_dict *d, uint32_t id); /* -1 for an unknown id, else uint8 flags */
@@ -2415,7 +2465,8 @@ struct eng {
         atomic_bool has_lossy;  /* fast path: false when no series in volume has active lossy mode */
         uint64_t has_lossy_word_;
     };
-    atomic_uint_fast64_t lossy_gen; /* even when quiescent, odd during a finer change (W5/W7) */
+    atomic_uint_fast64_t lossy_gen;       /* even when quiescent, odd during a finer change (W5/W7) */
+    atomic_uint_fast64_t lossy_finer_seq; /* monotonic finer-change counter for query view isolation (W15) */
     lossy_state lossy;
     int8_t meta_tier_cache; /* load_parts batch cache for meta_says_tier(): 0=off, 1=active/unread, 2=no, 3=yes */
     struct ppos *ppos;
@@ -2522,7 +2573,8 @@ struct eng {
     atomic_uint_fast64_t lead_keep; /* with jr: eng_leader_keep's bound */
     atomic_uint_fast64_t lead_saved; /* with jr: the commit floor the driver saved (eng_leader_keep_floor) */
     atomic_uint_fast64_t lead_cap_bytes, lead_cap_ms; /* with jr: eng_leader_keep_cap (0: no cap) */
-    atomic_uint_fast64_t lead_snap_pin; /* with jr: snapshot WAL pin (P + 1; 0: none), immune to lead_cap_ms */
+    atomic_uint_fast64_t lead_snap_pin;  /* with jr: snapshot WAL pin (P + 1; 0: none), immune to lead_cap_ms */
+    atomic_uint_fast64_t lead_lossy_pin; /* with jr: C1 WAL pin while a leader MK_LOSSY syncs (fno; 0: none) */
     atomic_uint_fast64_t lead_now_ms, lead_seal_ms; /* with jr: eng_leader_clock (0: off) */
     int64_t lead_now_next;   /* the flusher's: when the next NOW marker is due (mono ms) */
     struct {
@@ -2962,7 +3014,10 @@ int eng_reopen(eng *old, const char *dir, const tsdb_options *opts, struct sched
 int eng_series(eng *db, const char *name, int type, uint32_t *id);
 int eng_series_ex(eng *db, const char *name, int type, uint8_t flags, uint32_t *id);
 int eng_series_ex_hook(eng *db, const char *name, int type, uint8_t flags, uint32_t *id, bool *created,
-                       int (*pre_sync)(void *ctx, uint32_t id), void *pre_ctx);
+                       int (*pre_sync)(void *ctx, uint32_t id), void (*post_sync)(void *ctx, int rc), void *pre_ctx);
+/* Replica apply variant for S5/S6 MK_LOSSY_CREATE: runs under series.append_lock without d->before_append. */
+int eng_series_apply_hook(eng *db, const char *name, size_t len, int type, uint8_t flags, uint32_t id,
+                          int (*pre_sync)(void *ctx, uint32_t id), void (*post_sync)(void *ctx, int rc), void *pre_ctx);
 int eng_series_lookup(eng *db, const char *name, uint32_t *id);
 uint32_t eng_series_count(eng *db);
 /* whether part p holds rows or tombstones of a series id >= n (the first such id in *s); db.c */
@@ -3051,6 +3106,7 @@ typedef struct snapshot {
     uint64_t *mprio; /* per run: its priority on equal timestamps */
     size_t nmem;
     int64_t start, end; /* the range gi/gj were found for */
+    uint64_t lossy_finer_seq; /* W15: ignore finer lossy entries installed after this snapshot */
     bool borrowed;      /* parts[0..np) are pinned by a qcut: do not part_ref / part_unref */
     bool parts_owned;   /* parts array itself is heap-allocated and freed on release */
     part *inline_parts[64];
@@ -3075,6 +3131,7 @@ typedef struct qcut {
     memtable *tails[MAX_TAILS];
     size_t ntails;
     uint64_t visible, tail_visible; /* rows with a higher lsn came after the cut */
+    uint64_t lossy_finer_seq;       /* W15: ignore finer lossy entries installed after this cut */
 } qcut;
 typedef struct qcuts {
     pthread_mutex_t lock;

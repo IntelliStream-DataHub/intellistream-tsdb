@@ -9,17 +9,17 @@ protocol** (what tsdbd and its clients say to each other). Both have a version n
 | release version | the file `VERSION`, `tsdb.h` (`TSDB_VERSION`), `tsdbd --version`, `tsdb --version` | 0.12.1 (unreleased dev tree) |
 | disk format version (`disk`) | `FORMAT_VERSION` in `src/internal.h`, in the `META` and `MANIFEST` files | 12 (next release; 0.12.x wrote 11, 0.11.0 wrote 10, 0.10.x wrote 9, 0.9.0 and 0.9.1 wrote 8) |
 | metadata snapshot version (`meta`) | `META_SNAP_VERSION` in `server/meta.h`, in cluster snapshots and `meta.snap` | 14 |
-| peer protocol version (`peer`) | `PL_CL_VERSION` in `server/peerlink.h` (covers client ops too, via forwarding) | 13 |
-| wire protocol version | `TSDB_PROTOCOL_VERSION` in `include/tsdb_protocol.h`, answered to `HELLO` | 16 |
+| peer protocol version (`peer`) | `PL_CL_VERSION` in `server/peerlink.h` (covers client ops too, via forwarding) | 14 |
+| wire protocol version | `TSDB_PROTOCOL_VERSION` in `include/tsdb_protocol.h`, answered to `HELLO` | 17 |
 | oldest protocol spoken (the floor) | `TSDB_PROTOCOL_MIN` in `include/tsdb_protocol.h` | 16 |
-| embedded C ABI version | `TSDB_ABI_VERSION` in `include/tsdb.h`, `tsdb_abi_version()` | 8 |
-| compat triple (`disk meta peer`) | `src/compat_triple.h`, `tsdbd --compat`, `tsdb --compat` | `12 14 13` (`level 1`) |
+| embedded C ABI version | `TSDB_ABI_VERSION` in `include/tsdb.h`, `tsdb_abi_version()` | 9 |
+| compat triple (`disk meta peer`) | `src/compat_triple.h`, `tsdbd --compat`, `tsdb --compat` | `12 14 14` (`level 1`) |
 
 **What each release reads and speaks:**
 
 | release | reads disk format | wire protocol (floor) | embedded C ABI | clients it talks to |
 |---|---|---|---|---|
-| next (unreleased) | 12 (export/import from 0.12.x) | 16 (16) | 8 | protocol 16 only |
+| next (unreleased) | 12 (export/import from 0.12.x) | 17 (16) | 9 | protocol 16 and 17 clients |
 | 0.12.x | 11 | 16 (16) | 8 | protocol 16 only |
 | 0.11.0 | 10 | 15 (12) | 7 | clients and servers of protocol 12, 13, 14 and 15 |
 | 0.10.1 | 9 (a format-8 database after `tsdb <dir> upgrade`, below) | 14 (12) | 7 | clients and servers of protocol 12, 13 and 14 |

@@ -47,7 +47,7 @@ pub type tsdb_sid = u64;
 
 /// Raised with every incompatible change of a public struct's layout or of a function's signature;
 /// bindings refuse a library whose [`tsdb_abi_version`] differs.
-pub const TSDB_ABI_VERSION: c_int = 8;
+pub const TSDB_ABI_VERSION: c_int = 9;
 
 pub const TSDB_TS_MIN: i64 = i64::MIN;
 pub const TSDB_TS_MAX: i64 = i64::MAX;
@@ -243,6 +243,10 @@ pub struct tsdb_query_stats {
     pub granules: u64,
     pub granules_from_stats: u64,
     pub result_rows: u64,
+    pub max_abs_error: f64,
+    pub max_rel_error: f64,
+    pub lossy_flags: u32,
+    pub lossy_pad_: u32,
 }
 
 #[repr(C)]

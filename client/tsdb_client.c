@@ -2764,7 +2764,8 @@ int tsdbc_last_query_stats(tsdbc *c, tsdb_query_stats *st)
     int rc = call(c, TSDB_OP_LAST_STATS, NULL, 0, NULL, 0, &b, &n);
     if (rc)
         return rc;
-    if (n != TSDB_STATS_REPLY)
+    /* P7: protocol-16 servers reply 88 bytes (bounds 0); protocol-17+ servers reply 112 bytes (+24B bounds). */
+    if (n != TSDB_STATS_REPLY && n != TSDB_STATS_REPLY_V17)
         return TSDB_ERR_CORRUPT;
     uint64_t v[10];
     memcpy(&st->elapsed_s, b, 8);
@@ -2779,6 +2780,17 @@ int tsdbc_last_query_stats(tsdbc *c, tsdb_query_stats *st)
     st->granules = v[7];
     st->granules_from_stats = v[8];
     st->result_rows = v[9];
+    if (n == TSDB_STATS_REPLY_V17) {
+        memcpy(&st->max_abs_error, b + 88, 8);
+        memcpy(&st->max_rel_error, b + 96, 8);
+        memcpy(&st->lossy_flags, b + 104, 4);
+        st->lossy_pad_ = 0;
+    } else {
+        st->max_abs_error = 0.0;
+        st->max_rel_error = 0.0;
+        st->lossy_flags = 0;
+        st->lossy_pad_ = 0;
+    }
     return 0;
 }
 

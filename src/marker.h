@@ -116,15 +116,30 @@ typedef struct mk_session {
     uint64_t seq;
 } mk_session;
 
-/* LOSSY: a series' opt-in lossy compression record (record_off is its offset in LOSSY). */
+/* mk.flags for MK_LOSSY:
+ *   0:                single setting record for an existing series (32-byte body)
+ *   MK_LOSSY_CREATE:  S5 atomic series creation carrying MK_SERIES's fields + full history
+ *                     of 1..TSDB_LOSSY_HISTORY_MAX entries (24 bytes each, no separate MK_SERIES) */
+#define MK_LOSSY_CREATE 1u
+#define MK_LOSSY_HIST_ENTRY 24u
+#define MK_LOSSY_HIST_MAX 1024u
+
+/* LOSSY: either a single series lossy record (m->flags == 0) or an S5 atomic create (m->flags == MK_LOSSY_CREATE). */
 typedef struct mk_lossy {
     uint32_t series;     /* local id */
-    uint8_t mode;        /* QUANT_NONE .. QUANT_BOUND */
-    int8_t exp;
-    uint16_t rec_flags;  /* bit 0 = create flag */
-    int64_t from_ts;
-    double band;         /* QUANT_BOUND: error bound e > 0; 0.0 for all other modes */
-    uint64_t record_off; /* offset of its 32-byte record in LOSSY */
+    uint8_t mode;        /* flags==0: QUANT_NONE .. QUANT_BOUND */
+    int8_t exp;          /* flags==0 */
+    uint16_t rec_flags;  /* flags==0: bit 0 = create flag */
+    int64_t from_ts;     /* flags==0 */
+    double band;         /* flags==0: QUANT_BOUND error bound e > 0; 0.0 for all other modes */
+    uint64_t record_off; /* offset in LOSSY of the record (or first record of a create run) */
+    /* MK_LOSSY_CREATE fields (valid when m->flags & MK_LOSSY_CREATE): */
+    uint32_t vtype;      /* TSDB_FLOAT32 or TSDB_FLOAT64 */
+    uint8_t sflags;      /* TSDB_SERIES_* */
+    const char *name;    /* not NUL terminated; 1 .. MK_SNAME_MAX bytes, no NUL */
+    uint32_t name_len;
+    uint32_t nhist;      /* 1 .. MK_LOSSY_HIST_MAX */
+    const uint8_t *hist; /* nhist x MK_LOSSY_HIST_ENTRY bytes (mk_lossy_hist_put / mk_lossy_hist_get) */
 } mk_lossy;
 
 typedef struct mk_drop {
@@ -312,6 +327,8 @@ bool mk_cold_file_next(const mk_cold *c, size_t *pos, mk_file *f);
 const uint8_t *mk_oid_at(const uint8_t *oids, uint32_t i);
 void mk_sess_put(uint8_t *buf, uint32_t i, const uint8_t session[16], uint64_t seq);
 void mk_sess_get(const uint8_t *buf, uint32_t i, uint8_t session[16], uint64_t *seq);
+void mk_lossy_hist_put(uint8_t *buf, uint32_t i, uint8_t mode, int8_t exp, int64_t from_ts, double band);
+void mk_lossy_hist_get(const uint8_t *buf, uint32_t i, uint8_t *mode, int8_t *exp, int64_t *from_ts, double *band);
 /* Planted bugs of the R8 bodies (tests/test_marker.c --mutant NAME; the Makefile requires each to fail it). */
 enum { MK_MUT_NONE = 0, MK_MUT_COLD_BOUNDS /* mkcoldbounds: R8's counts unbounded */,
        MK_MUT_ADMIT_ALL /* mkadmitall: an open without requires=ec admits GC and DIGEST */,

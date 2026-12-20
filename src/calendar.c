@@ -86,24 +86,44 @@ static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
     if (!group || !group->timezone || strcmp(group->timezone, "UTC") == 0)
         return spread ? tsdb_query_spread_group(db, series, start, end, group, opts, (tsdb_spread_bucket **)out, nout)
                       : tsdb_query_group_ex(db, series, start, end, group, opts, (tsdb_bucket **)out, nout);
-    /* bounds are listed one by one: cut an open range to the rows there are */
+    /* A4a: one statistics run when outermost, or part of tsdb_query_multi's run inside it. */
+    qrun qr;
+    bool outer = cur_qstats == NULL;
+    if (outer)
+        query_run_begin(db, &qr, 0);
+    /* bounds are listed one by one: cut an open range to the rows there are (A4d: probes note no lossy bound) */
     int64_t lo = INT64_MAX, hi = INT64_MIN;
     tsdb_query_opts first = {TSDB_ASC, 1}, last = {TSDB_DESC, 1};
+    bool saved_probe = cur_qstats_probe;
+    cur_qstats_probe = true;
     int rc = tsdb_query_values(db, series, start, end, &first, first_ts, &lo);
     if (rc == 0 || rc == TSDB_ERR_STOPPED)
         rc = tsdb_query_values(db, series, start, end, &last, first_ts, &hi);
-    if (rc && rc != TSDB_ERR_STOPPED)
+    cur_qstats_probe = saved_probe;
+    if (rc && rc != TSDB_ERR_STOPPED) {
+        if (outer)
+            query_run_end(&qr, -1, 0);
         return rc;
-    if (lo > hi)
+    }
+    if (lo > hi) {
+        if (outer)
+            query_run_end(&qr, -1, 0);
         return 0; /* no rows */
+    }
     bool cut;
-    if ((rc = local_range(db, series, start, end, &lo, &hi, &cut)))
+    if ((rc = local_range(db, series, start, end, &lo, &hi, &cut))) {
+        if (outer)
+            query_run_end(&qr, -1, 0);
         return rc;
+    }
     /* The windows keep the memory to the buckets with rows, but a query spans no more periods than one in UTC may
      * (query.c MAX_BUCKETS), counted at their nominal length. */
     int64_t len = period_ms(group);
-    if (len > 0 && ((uint64_t)hi - (uint64_t)lo) / (uint64_t)len >= LOCAL_MAX_BUCKETS)
+    if (len > 0 && ((uint64_t)hi - (uint64_t)lo) / (uint64_t)len >= LOCAL_MAX_BUCKETS) {
+        if (outer)
+            query_run_end(&qr, -1, 0);
         return TSDB_ERR_TOO_MANY_BUCKETS;
+    }
     bool desc = opts && opts->order == TSDB_DESC;
     size_t limit = opts ? opts->limit : 0, size = spread ? sizeof(tsdb_spread_bucket) : sizeof(tsdb_bucket);
     /* asc: windows from the first row on, [qs, qe) the rows of one; desc: back from the last row */
@@ -153,10 +173,13 @@ static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
         }
         if (final || (limit && nres >= limit))
             break;
-        /* the next window begins at the next row: none in between, and no bucket */
+        /* the next window begins at the next row: none in between, and no bucket (A4d: probe) */
         int64_t nx = desc ? INT64_MIN : INT64_MAX;
+        saved_probe = cur_qstats_probe;
+        cur_qstats_probe = true;
         rc = desc ? tsdb_query_values(db, series, start, qs, &last, first_ts, &nx)
                   : tsdb_query_values(db, series, qe, end, &first, first_ts, &nx);
+        cur_qstats_probe = saved_probe;
         if (rc && rc != TSDB_ERR_STOPPED)
             break;
         rc = 0;
@@ -169,10 +192,14 @@ static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
     }
     if (rc) {
         free(res);
+        if (outer)
+            query_run_end(&qr, -1, 0);
         return rc;
     }
     *out = res;
     *nout = nres;
+    if (outer)
+        query_run_end(&qr, -1, nres);
     return 0;
 }
 
@@ -197,7 +224,10 @@ static int edge_ts(tsdb *db, tsdb_sid series, int64_t start, int64_t end, tsdb_o
     if (start >= end)
         return 0;
     /* first_ts keeps INT64_MIN when there is no row; a row at INT64_MIN cannot be told apart, nor matter */
+    bool saved_probe = cur_qstats_probe;
+    cur_qstats_probe = true;
     int rc = tsdb_query_values(db, series, start, end, &o, first_ts, &t);
+    cur_qstats_probe = saved_probe;
     if (rc && rc != TSDB_ERR_STOPPED)
         return rc;
     *found = rc == TSDB_ERR_STOPPED;
@@ -220,6 +250,10 @@ int tsdb_query_twa_group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t
         return rc;
     if (type == TSDB_STATE)
         return TSDB_ERR_INVALID;
+    qrun qr;
+    bool outer = cur_qstats == NULL;
+    if (outer)
+        query_run_begin(db, &qr, 0);
     /* Segments cover time between the first and the last reading in range,
      * and beyond them up to start (end) when a reading before (after) the
      * range carries the value in (ends the last segment). */
@@ -227,29 +261,44 @@ int tsdb_query_twa_group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t
     bool in, before, after;
     if ((rc = edge_ts(db, series, start, end, TSDB_ASC, &lo, &in)) ||
         (rc = edge_ts(db, series, INT64_MIN, start, TSDB_DESC, &t, &before)) ||
-        (rc = edge_ts(db, series, end, INT64_MAX, TSDB_ASC, &t, &after)))
+        (rc = edge_ts(db, series, end, INT64_MAX, TSDB_ASC, &t, &after))) {
+        if (outer)
+            query_run_end(&qr, -1, 0);
         return rc;
+    }
     if (in)
         rc = edge_ts(db, series, start, end, TSDB_DESC, &hi, &in);
-    if (rc)
+    if (rc) {
+        if (outer)
+            query_run_end(&qr, -1, 0);
         return rc;
+    }
     if (before)
         lo = start;
     if (after)
         hi = end - 1;
-    if (!in && !(before && after))
+    if (!in && !(before && after)) {
+        if (outer)
+            query_run_end(&qr, -1, 0);
         return 0; /* nothing in range, and no segment crosses it */
+    }
     bool cut;
-    if ((rc = local_range(db, series, start, end, &lo, &hi, &cut)))
+    if ((rc = local_range(db, series, start, end, &lo, &hi, &cut))) {
+        if (outer)
+            query_run_end(&qr, -1, 0);
         return rc;
+    }
     /* Segments fill every period they cross, so the bounds are listed in full, but no more of them than a TWA
      * answers (twa.c TWA_MAX_BUCKETS, by the span of its buckets): not 512 MB of bounds to be refused after. */
     /* Local periods are seldom longer than nominal (a day of 25 hours, a day repeated where a zone crossed the
      * date line), never four times over a whole span: one that long holds too many whatever the zone, refused
      * before any bound is listed. */
     int64_t len = period_ms(group);
-    if (len > 0 && hi >= lo && ((uint64_t)hi - (uint64_t)lo) / 4 / (uint64_t)len > TWA_LOCAL_MAX_BOUNDS)
+    if (len > 0 && hi >= lo && ((uint64_t)hi - (uint64_t)lo) / 4 / (uint64_t)len > TWA_LOCAL_MAX_BOUNDS) {
+        if (outer)
+            query_run_end(&qr, -1, 0);
         return TSDB_ERR_TOO_MANY_BUCKETS;
+    }
     int64_t *bounds = NULL;
     t = lo;
     size_t n = 0, cap = 0;
@@ -283,6 +332,8 @@ int tsdb_query_twa_group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t
     if (rc == 0)
         rc = tsdb_query_twa_bounds(db, series, start, end, bounds, n, opts, out, nout);
     free(bounds);
+    if (outer)
+        query_run_end(&qr, -1, rc == 0 ? *nout : 0);
     return rc;
 }
 

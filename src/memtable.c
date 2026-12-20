@@ -2825,6 +2825,9 @@ static void leader_unlink_due(eng *db)
 {
     uint64_t bound = atomic_load(&db->lead_keep), c = atomic_load(&db->lead_commit);
     uint64_t spin = atomic_load_explicit(&db->lead_snap_pin, memory_order_acquire);
+    uint64_t lpin = atomic_load_explicit(&db->lead_lossy_pin, memory_order_acquire);
+    if (lpin && (!spin || lpin < spin))
+        spin = lpin;
     if (spin && bound > spin - 1)
         bound = spin - 1;
     uint64_t cap = lk_cap_bound(db, spin);
@@ -2857,8 +2860,11 @@ static int lk_push(eng *db, uint64_t seq, uint64_t fno_end)
 static void leader_flushed(eng *db, uint64_t seq, uint64_t fno_end)
 {
     /* RSTATE names it as holding nothing outside the parts before it can outlive a drop of its rows: a writer's open
-     * neither replays nor removes it (fails the engine on error). */
-    leader_rs_kept(db, seq, fno_end);
+     * neither replays nor removes it (fails the engine on error). C1: do not advance kept past an active MK_LOSSY
+     * WAL pin while the leader is still syncing LOSSY/SERIES. */
+    uint64_t lpin = atomic_load_explicit(&db->lead_lossy_pin, memory_order_acquire);
+    if (!lpin || fno_end <= lpin)
+        leader_rs_kept(db, seq, fno_end);
     if (lk_push(db, seq, fno_end) != 0) {
         db->lk_stuck = true; /* the segment stays; a later one must not go before it */
         return;
@@ -2894,6 +2900,9 @@ int eng_leader_keep_excess(eng *db, uint64_t normal_bytes, uint64_t normal_ms, u
         uint64_t saved = atomic_load(&db->lead_saved), commit = atomic_load(&db->lead_commit);
         uint64_t lim = MIN(saved, commit);
         uint64_t spin = atomic_load_explicit(&db->lead_snap_pin, memory_order_acquire);
+        uint64_t lpin = atomic_load_explicit(&db->lead_lossy_pin, memory_order_acquire);
+        if (lpin && (!spin || lpin < spin))
+            spin = lpin;
         for (size_t i = db->nlk; i-- > 0;) {
             sum += db->lk[i].bytes;
             if ((normal_bytes && sum > normal_bytes) ||
@@ -3747,7 +3756,7 @@ int wal_open(eng *db, int (*before_replay)(eng *))
         }
         size_t pos = 0, rec;
         wal_rec wr;
-        int64_t cached_p = 0;
+        int64_t cached_p = 0, seg_max_ts = INT64_MIN;
         uint64_t cached_seq = 0;
         bool have_cache = false, reloaded = false;
         while (rc == 0 && (rec = wal_record(buf + pos, len - pos, segs[k].seq, pos, &wr)) != 0) {
@@ -3808,6 +3817,8 @@ int wal_open(eng *db, int (*before_replay)(eng *))
                 if (id >= eng_series_count(db) && ro && !reloaded) {
                     /* a reader read SERIES before this segment: a writer may have created the series since */
                     rc = series_reload(&db->series, db->dirfd);
+                    if (rc == 0)
+                        rc = lossy_reload_nonfiner(db);
                     reloaded = true;
                 }
                 if (rc == 0 && id >= eng_series_count(db)) {
@@ -3823,6 +3834,8 @@ int wal_open(eng *db, int (*before_replay)(eng *))
                 }
                 if (rc)
                     break;
+                if (ts > seg_max_ts)
+                    seg_max_ts = ts;
                 int64_t p = partition_of(db, id, ts);
                 if (!have_cache || p != cached_p) {
                     cached_p = p;
@@ -3900,6 +3913,17 @@ int wal_open(eng *db, int (*before_replay)(eng *))
             if (rc == 0 && stuck && segs[k].fno_first)
                 wsegs_add(db, segs[k].seq, segs[k].fno_first,
                           segs[k].fno_end ? segs[k].fno_end - 1 : segs[k].fno_first);
+            /* W11: any segment replay could not remove must be covered by wtail for EVERY row it holds
+             * (including rows skipped because cached_seq >= segs[k].seq), so a later finer lossy change or
+             * class switch never places from_ts at or below a row that a partition drop could replay. */
+            if (rc == 0 && stuck && seg_max_ts != INT64_MIN &&
+                (db->cls_on || atomic_load_explicit(&db->has_lossy, memory_order_relaxed))) {
+                struct cls_wtail *wdead = NULL;
+                pthread_mutex_lock(&db->lock);
+                cls_wal_tail_locked(db, NULL, segs[k].seq, segs[k].fno_end, seg_max_ts, &wdead);
+                pthread_mutex_unlock(&db->lock);
+                cls_wal_tail_fold(db, wdead);
+            }
         }
     }
     free(segs);

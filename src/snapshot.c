@@ -774,8 +774,10 @@ int snap_make(eng *db, const char *name, struct snap_info *out)
 
     /* ---- the cut (snapshot.c's header): memory only ---- */
     uint64_t p, done, mem_seq = UINT64_MAX;
+    uint64_t lgen = 0;
     pthread_mutex_lock(&db->flush_lock);
     pthread_mutex_lock(&db->publish_lock);
+    lgen = lossy_gen_now(db); /* W15/C2: even under flush_lock; finer changes bump it */
     p = atomic_load_explicit(&db->lead_commit, memory_order_acquire);
     if (ecunsettle_mut() != ECUNSETTLE_MUT_SNAPNOHOLD && eng_unsettle_hold_pos(db) != 0) {
         /* R10 (r10-unsettle): load lead_commit FIRST, then check unsettle_hold_pos while holding publish_lock.
@@ -824,6 +826,12 @@ int snap_make(eng *db, const char *name, struct snap_info *out)
     /* ---- the dictionaries, through the lock barrier ---- */
     if (snap_mutant != SNAP_MUT_DICTSHORT)
         dict_lengths(db, &dl);
+    /* W15/C2: if a finer lossy change ran between the cut and the dict barrier, retry so the snapshot
+     * never pairs older parts/WAL rows with a newer finer LOSSY entry. */
+    if (lossy_gen_now(db) != lgen) {
+        rc = SNAP_RETRY;
+        goto out;
+    }
     if ((rc = copy_dicts(&c, &dl)) != 0)
         goto out;
     if (snap_mutant == SNAP_MUT_AFTERP) { /* planted: the list as it is now, past the cut */

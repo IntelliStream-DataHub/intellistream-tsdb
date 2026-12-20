@@ -197,9 +197,10 @@ static void test_default_lossless(const char *root)
     eng *e0 = tsdb_test_engine(db, 0);
     if (e0) {
         e0->leader_open = true;
-        CHECK(tsdb_series_set_lossy(db, s1, &c_bad, NULL) == TSDB_ERR_INVALID);
+        /* leader_open without attached journal returns TSDB_ERR_UNAVAILABLE without creating LOSSY/META. */
+        CHECK(tsdb_series_set_lossy(db, s1, &c_bad, NULL) == TSDB_ERR_UNAVAILABLE);
         tsdb_sid s_l = 0;
-        CHECK(tsdb_series_create_lossy(db, "def.lead", TSDB_FLOAT32, NULL, 0, &c_bad, &s_l) == TSDB_ERR_INVALID);
+        CHECK(tsdb_series_create_lossy(db, "def.lead", TSDB_FLOAT32, NULL, 0, &c_bad, &s_l) == TSDB_ERR_UNAVAILABLE);
         e0->leader_open = false;
     }
 
@@ -316,6 +317,23 @@ static void test_catalog_and_recovery(const char *root)
         CHECK(tsdb_series_lossy(db, s4, &l4) == 0 && l4.mode == TSDB_LOSSY_NONE);
         CHECK(tsdb_close(db) == 0);
         struct stat st2;
+        CHECK(stat(lp, &st2) == 0 && st2.st_size == st0.st_size);
+
+        /* Multi-record torn create remnant: 2 valid create records for nseries (5) + 1 garbage aligned record -> cut whole. */
+        int tfd = open(lp, O_WRONLY | O_APPEND);
+        CHECK(tfd >= 0);
+        uint8_t r1[LOSSY_REC_SIZE], r2[LOSSY_REC_SIZE], garb[LOSSY_REC_SIZE];
+        quant_cfg qc1 = {.mode = QUANT_STEP10, .exp = 1, .band = 0.0};
+        quant_cfg qc2 = {.mode = QUANT_STEP10, .exp = 0, .band = 0.0};
+        lossy_rec_pack(r1, (uint64_t)st0.st_size, 5, TSDB_LOSSY_TS_ALL, &qc1, LOSSY_REC_CREATE);
+        lossy_rec_pack(r2, (uint64_t)st0.st_size + LOSSY_REC_SIZE, 5, 50000, &qc2, LOSSY_REC_CREATE);
+        memset(garb, 0xA5, sizeof garb);
+        CHECK(write(tfd, r1, LOSSY_REC_SIZE) == LOSSY_REC_SIZE);
+        CHECK(write(tfd, r2, LOSSY_REC_SIZE) == LOSSY_REC_SIZE);
+        CHECK(write(tfd, garb, LOSSY_REC_SIZE) == LOSSY_REC_SIZE);
+        close(tfd);
+        CHECK(tsdb_open(dir, &o, &db) == 0);
+        CHECK(tsdb_close(db) == 0);
         CHECK(stat(lp, &st2) == 0 && st2.st_size == st0.st_size);
     }
 
@@ -840,6 +858,42 @@ static void test_follower_and_snapshot(const char *root)
         usleep(20000);
     }
     CHECK(ok);
+
+    /* F1/F7 regression: no-flush create + small write -> follower lookup & WAL tail must report ±0.05 (never 0). */
+    tsdb_sid nf_sid = 0;
+    tsdb_lossy nf_cfg = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL}; /* ±0.05 */
+    CHECK(tsdb_series_create_lossy(w, "fol.noflush", TSDB_FLOAT32, NULL, 0, &nf_cfg, &nf_sid) == 0);
+    int64_t nf_ts = 20000;
+    float nf_v = 7.777f;
+    CHECK(tsdb_insert_series(w, nf_sid, &nf_ts, &nf_v, 1) == 0); /* NO flush! */
+    /* Follower discovers series via lookup (eng_series_reload) and tails WAL row without any MANIFEST change */
+    tsdb_sid f_nfsid = 0;
+    CHECK(tsdb_series_lookup(f, "fol.noflush", &f_nfsid) == 0 && f_nfsid == nf_sid);
+    tsdb_lossy nf_got = {0};
+    CHECK(tsdb_series_lossy(f, f_nfsid, &nf_got) == 0 && nf_got.mode == TSDB_LOSSY_STEP10 && nf_got.exp == 1);
+    double nf_ma = 0.0, nf_mr = 0.0;
+    uint32_t nf_fl = 0;
+    CHECK(tsdb_series_lossy_bound(f, f_nfsid, 0, 50000, &nf_ma, &nf_mr, &nf_fl) == 0);
+    CHECK(nf_fl == TSDB_LOSSY_F_ABS && fabs(nf_ma - 0.05) < 1e-12);
+    /* Wait for follower WAL tail to expose the small row and check query error bound */
+    bool tailed = false;
+    for (int i = 0; i < 100; i++) {
+        tsdb_points pts = {0};
+        if (tsdb_query_points(f, f_nfsid, 0, 50000, &pts) == 0) {
+            if (pts.n == 1) {
+                tsdb_query_stats fqs;
+                tsdb_last_query_stats(&fqs);
+                CHECK(fqs.lossy_flags == TSDB_LOSSY_F_ABS && fabs(fqs.max_abs_error - 0.05) < 1e-12);
+                tailed = true;
+                tsdb_points_free(&pts);
+                break;
+            }
+            tsdb_points_free(&pts);
+        }
+        usleep(20000);
+    }
+    CHECK(tailed);
+
     tsdb_stats fst = {0};
     CHECK(tsdb_get_stats(f, &fst) == 0);
     CHECK(fst.follow_errors == 0);
@@ -883,6 +937,82 @@ static void test_follower_and_snapshot(const char *root)
     CHECK(tsdb_close(w) == 0);
     rm_rf(dir);
     rm_rf(sdir);
+
+    /* Follower ordering regression: opened before LOSSY exists (from_off == 0), then writer records a finer change
+     * for A followed by a coarser change for B and a new lossy create C. Non-finer reload must defer ONLY A while
+     * immediately applying B and C (never reporting B or C as exact), and full refresh must apply A with no dupes. */
+    snprintf(dir, sizeof dir, "%s/t_follow_ord", root);
+    rm_rf(dir);
+    tsdb_options ow2, of2;
+    tsdb_options_init(&ow2);
+    ow2.fsync = 0;
+    tsdb_options_init(&of2);
+    of2.follow = 1;
+    of2.refresh_ms = 60000; /* deterministic manual reload/refresh */
+    tsdb *w2 = NULL, *f2 = NULL;
+    CHECK(tsdb_open(dir, &ow2, &w2) == 0);
+    CHECK(tsdb_open(dir, &of2, &f2) == 0); /* LOSSY does not exist yet: size == 0 */
+
+    tsdb_sid sA = 0, sB = 0, sC = 0;
+    tsdb_lossy cfgA0 = {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = TSDB_LOSSY_TS_ALL}; /* ±0.5 */
+    CHECK(tsdb_series_create_lossy(w2, "ord.A", TSDB_FLOAT32, NULL, 0, &cfgA0, &sA) == 0);
+    CHECK(tsdb_series_create(w2, "ord.B", TSDB_FLOAT32, NULL, &sB) == 0);
+    /* Write a row to A so A's finer change has a clear timestamp boundary */
+    int64_t tA = 10000;
+    float vA = 1.23f;
+    CHECK(tsdb_insert_series(w2, sA, &tA, &vA, 1) == 0);
+    /* A becomes finer (NONE), then B becomes coarser (STEP10(0)), then C is created lossy (STEP10(1)) */
+    tsdb_lossy cfgA1 = {.mode = TSDB_LOSSY_NONE, .from_ts = TSDB_LOSSY_TS_NOW};
+    CHECK(tsdb_series_set_lossy(w2, sA, &cfgA1, NULL) == 0);
+    tsdb_lossy cfgB1 = {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = TSDB_LOSSY_TS_ALL};
+    CHECK(tsdb_series_set_lossy(w2, sB, &cfgB1, NULL) == 0);
+    tsdb_lossy cfgC0 = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL};
+    CHECK(tsdb_series_create_lossy(w2, "ord.C", TSDB_FLOAT32, NULL, 0, &cfgC0, &sC) == 0);
+
+    eng *fe2 = tsdb_test_engine(f2, 0);
+    CHECK(fe2 != NULL);
+    /* Non-finer reload from offset 0: A's create applied & A's finer deferred; B & C immediately applied! */
+    CHECK(eng_series_reload(fe2) == 0);
+    CHECK(lossy_has_deferred(fe2));
+    CHECK(lossy_series_deferred(fe2, (uint32_t)sA));
+    CHECK(!lossy_series_deferred(fe2, (uint32_t)sB));
+    CHECK(!lossy_series_deferred(fe2, (uint32_t)sC));
+    tsdb_lossy gA = {0}, gB = {0}, gC = {0};
+    CHECK(tsdb_series_lossy(f2, sA, &gA) == 0 && gA.mode == TSDB_LOSSY_STEP10 && gA.exp == 0);
+    CHECK(tsdb_series_lossy(f2, sB, &gB) == 0 && gB.mode == TSDB_LOSSY_STEP10 && gB.exp == 0);
+    CHECK(tsdb_series_lossy(f2, sC, &gC) == 0 && gC.mode == TSDB_LOSSY_STEP10 && gC.exp == 1);
+
+    /* Full refresh swaps the view and applies A's finer entry without duplicating B or C */
+    CHECK(eng_refresh(fe2) == 0);
+    CHECK(!lossy_has_deferred(fe2));
+    CHECK(!lossy_series_deferred(fe2, (uint32_t)sA));
+    CHECK(tsdb_series_lossy(f2, sA, &gA) == 0 && gA.mode == TSDB_LOSSY_NONE);
+    size_t hA = 0, hB = 0, hC = 0;
+    CHECK(tsdb_series_lossy_history(f2, sA, NULL, 0, &hA) == 0 && hA == 2);
+    CHECK(tsdb_series_lossy_history(f2, sB, NULL, 0, &hB) == 0 && hB == 1);
+    CHECK(tsdb_series_lossy_history(f2, sC, NULL, 0, &hC) == 0 && hC == 1);
+
+    /* Corrupt a new record before a valid trailing record -> eng_series_reload must propagate CORRUPT (not swallow) */
+    char lpath[1088];
+    snprintf(lpath, sizeof lpath, "%s/LOSSY", dir);
+    int lfd = open(lpath, O_RDWR);
+    CHECK(lfd >= 0);
+    if (lfd >= 0) {
+        struct stat lst;
+        CHECK(fstat(lfd, &lst) == 0);
+        uint8_t bad[LOSSY_REC_SIZE], good[LOSSY_REC_SIZE];
+        memset(bad, 0xAA, sizeof bad);
+        quant_cfg qc = {.mode = QUANT_STEP10, .exp = -1};
+        lossy_rec_pack(good, (uint64_t)lst.st_size + LOSSY_REC_SIZE, (uint32_t)sC, 999999999LL, &qc, 0);
+        CHECK(pwrite(lfd, bad, sizeof bad, lst.st_size) == LOSSY_REC_SIZE);
+        CHECK(pwrite(lfd, good, sizeof good, lst.st_size + LOSSY_REC_SIZE) == LOSSY_REC_SIZE);
+        close(lfd);
+        CHECK(eng_series_reload(fe2) == TSDB_ERR_CORRUPT);
+    }
+
+    CHECK(tsdb_close(f2) == 0);
+    CHECK(tsdb_close(w2) == 0);
+    rm_rf(dir);
     printf("  follower reload & snapshot preservation: ok\n");
 }
 
@@ -940,12 +1070,12 @@ static void test_durability_failstop_and_apply(const char *root)
 
         /* Fail-stop: once engine fails, lossy create and set must return TSDB_ERR_IO without writing LOSSY */
         uint64_t sz_before = lossy_file_size(e);
-        /* Replicated leader guard (MUST-FIX 2): leader_open refuses lossy create/set cleanly with TSDB_ERR_INVALID */
+        /* Replicated leader guard without journal: leader_open && !eng_jr returns TSDB_ERR_UNAVAILABLE. */
         e->leader_open = true;
         uint32_t sl = 0;
-        CHECK(eng_series_create_lossy(e, "dur.lead", TSDB_FLOAT32, 0, &cb, &sl) == TSDB_ERR_INVALID);
+        CHECK(eng_series_create_lossy(e, "dur.lead", TSDB_FLOAT32, 0, &cb, &sl) == TSDB_ERR_UNAVAILABLE);
         tsdb_lossy cbl = {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = 9000};
-        CHECK(eng_series_set_lossy(e, TSDB_SID_LOCAL(sid), &cbl, NULL) == TSDB_ERR_INVALID);
+        CHECK(eng_series_set_lossy(e, TSDB_SID_LOCAL(sid), &cbl, NULL) == TSDB_ERR_UNAVAILABLE);
         e->leader_open = false;
         CHECK(lossy_file_size(e) == sz_before);
 
@@ -1020,6 +1150,223 @@ static void test_tier_meta_race(const char *root)
 }
 #endif
 
+/* 9. Track L4a: Query approximate-answer stats (ABI 9, A1-A4), W15 view isolation,
+ *    multi-entry create history, set_lossy_multi (W13), and S5 MK_LOSSY_CREATE marker + replica apply. */
+static int noop_vals_cb(void *ctx, const int64_t *ts, const tsdb_values *v, size_t n)
+{
+    (void)ts;
+    (void)v;
+    *(size_t *)ctx += n;
+    return 0;
+}
+
+static void test_l4a_bounds_history_multi_and_s5(const char *root)
+{
+    char dir[1024], vol2[1024], rdir[1024];
+    snprintf(dir, sizeof dir, "%s/t_l4a", root);
+    snprintf(vol2, sizeof vol2, "%s/t_l4a_v2", root);
+    snprintf(rdir, sizeof rdir, "%s/t_l4a_rep", root);
+    rm_rf(dir);
+    rm_rf(vol2);
+    rm_rf(rdir);
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.fsync = 0;
+    o.merge_threads = 0;
+    tsdb *db = NULL;
+    CHECK(tsdb_open(dir, &o, &db) == 0);
+    uint32_t v2 = 0;
+    CHECK(tsdb_volume_add(db, vol2, &v2) == 0 && v2 == 1);
+
+    /* Exact series, absolute-bound series, relative-mantissa series, and multi-entry create history */
+    tsdb_sid s_exact = 0, s_abs = 0, s_rel = 0, s_hist = 0, s_v2 = 0;
+    CHECK(tsdb_series_create(db, "l4a.exact", TSDB_FLOAT64, NULL, &s_exact) == 0);
+    tsdb_lossy c_abs = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+    CHECK(tsdb_series_create_lossy(db, "l4a.abs", TSDB_FLOAT64, NULL, 0, &c_abs, &s_abs) == 0);
+    tsdb_lossy c_rel = {.mode = TSDB_LOSSY_MANTISSA, .exp = 10, .from_ts = TSDB_LOSSY_TS_ALL};
+    CHECK(tsdb_series_create_lossy(db, "l4a.rel", TSDB_FLOAT32, NULL, 0, &c_rel, &s_rel) == 0);
+    CHECK(tsdb_series_create(db, "l4a.v2", TSDB_FLOAT64, vol2, &s_v2) == 0);
+
+    tsdb_lossy h_in[2] = {
+        {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL}, /* step 0.1 -> ±0.05 */
+        {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = 50000},             /* step 1.0 -> ±0.5 */
+    };
+    CHECK(tsdb_series_create_lossy_history(db, "l4a.hist", TSDB_FLOAT64, NULL, 0, h_in, 2, &s_hist) == 0);
+    /* Idempotent retry with identical history succeeds; different history fails */
+    tsdb_sid s_hist2 = 0;
+    CHECK(tsdb_series_create_lossy_history(db, "l4a.hist", TSDB_FLOAT64, NULL, 0, h_in, 2, &s_hist2) == 0 &&
+          s_hist2 == s_hist);
+    CHECK(tsdb_series_create_lossy(db, "l4a.hist", TSDB_FLOAT64, NULL, 0, &h_in[0], &s_hist2) == TSDB_ERR_INVALID);
+    tsdb_lossy h_got[4];
+    size_t h_cnt = 0;
+    CHECK(tsdb_series_lossy_history(db, s_hist, h_got, 4, &h_cnt) == 0 && h_cnt == 2);
+    CHECK(h_got[0].exp == 1 && h_got[1].exp == 0 && h_got[1].from_ts == 50000);
+
+    int64_t ts[10];
+    double dv[10];
+    float fv[10];
+    for (int i = 0; i < 10; i++) {
+        ts[i] = 10000 + i * 10000; /* 10s .. 100s */
+        dv[i] = 20.0 + i * 0.1234;
+        fv[i] = 100.0f + i * 0.5f;
+    }
+    tsdb_values cv64 = {TSDB_FLOAT64, dv, NULL};
+    tsdb_values cv32 = {TSDB_FLOAT32, fv, NULL};
+    CHECK(tsdb_insert_series_values(db, s_exact, ts, &cv64, 10) == 0);
+    CHECK(tsdb_insert_series_values(db, s_abs, ts, &cv64, 10) == 0);
+    CHECK(tsdb_insert_series_values(db, s_rel, ts, &cv32, 10) == 0);
+    CHECK(tsdb_insert_series_values(db, s_hist, ts, &cv64, 10) == 0);
+    CHECK(tsdb_flush(db) == 0);
+
+    /* ABI 9 query stats: exact -> 0, abs -> 0.05 / F_ABS, rel -> 2^-11 / F_REL */
+    tsdb_query_stats qs;
+    size_t got_n = 0;
+    CHECK(tsdb_query_values(db, s_exact, 0, 200000, NULL, noop_vals_cb, &got_n) == 0 && got_n == 10);
+    tsdb_last_query_stats(&qs);
+    CHECK(qs.lossy_flags == 0 && qs.max_abs_error == 0.0 && qs.max_rel_error == 0.0);
+
+    got_n = 0;
+    CHECK(tsdb_query_values(db, s_abs, 0, 200000, NULL, noop_vals_cb, &got_n) == 0 && got_n == 10);
+    tsdb_last_query_stats(&qs);
+    CHECK(qs.lossy_flags == TSDB_LOSSY_F_ABS && fabs(qs.max_abs_error - 0.05) < 1e-12 && qs.max_rel_error == 0.0);
+
+    /* Agg, Spread, LTTB, TWA */
+    tsdb_bucket *bk = NULL;
+    size_t nbk = 0;
+    CHECK(tsdb_query_agg(db, s_rel, 0, 200000, 0, &bk, &nbk) == 0 && nbk == 1);
+    free(bk);
+    tsdb_last_query_stats(&qs);
+    CHECK(qs.lossy_flags == TSDB_LOSSY_F_REL && qs.max_abs_error == 0.0 &&
+          fabs(qs.max_rel_error - ldexp(1.0, -11)) < 1e-12);
+
+    tsdb_twa_bucket *tb = NULL;
+    size_t ntb = 0;
+    tsdb_twa_opts topts = {.method = TSDB_TWA_STEP, .max_gap_ms = 0};
+    /* A3: TWA over [60000, 70000) on s_hist carries in row at <=60000 (from_ts 50000 -> ±0.5) */
+    CHECK(tsdb_query_twa(db, s_hist, 60000, 70000, 10000, &topts, &tb, &ntb) == 0 && ntb == 1);
+    free(tb);
+    tsdb_last_query_stats(&qs);
+    CHECK(qs.lossy_flags == TSDB_LOSSY_F_ABS && fabs(qs.max_abs_error - 0.5) < 1e-12);
+
+    /* A1: multi-series folds max/OR across abs + rel + exact */
+    tsdb_sid mids[3] = {s_exact, s_abs, s_rel};
+    tsdb_multi_query mq = {.kind = TSDB_MULTI_BUCKETS, .start = 0, .end = 200000, .interval_ms = 0};
+    tsdb_series_result *mres = NULL;
+    CHECK(tsdb_query_multi_collect(db, &mq, mids, 3, NULL, &mres) == 0);
+    tsdb_series_results_free(mres, 3);
+    tsdb_last_query_stats(&qs);
+    CHECK(qs.lossy_flags == (TSDB_LOSSY_F_ABS | TSDB_LOSSY_F_REL));
+    CHECK(fabs(qs.max_abs_error - 0.05) < 1e-12 && fabs(qs.max_rel_error - ldexp(1.0, -11)) < 1e-12);
+
+    /* A2/A3/A4b: tsdb_latest reports combined bounds and empty call resets to 0 */
+    tsdb_latest_result lres[3];
+    CHECK(tsdb_latest(db, mids, 3, NULL, lres) == 0);
+    tsdb_last_query_stats(&qs);
+    CHECK(qs.lossy_flags == (TSDB_LOSSY_F_ABS | TSDB_LOSSY_F_REL));
+    CHECK(fabs(qs.max_abs_error - 0.05) < 1e-12 && fabs(qs.max_rel_error - ldexp(1.0, -11)) < 1e-12);
+    CHECK(tsdb_latest(db, mids, 0, NULL, lres) == 0);
+    tsdb_last_query_stats(&qs);
+    CHECK(qs.lossy_flags == 0 && qs.max_abs_error == 0.0 && qs.max_rel_error == 0.0);
+
+    /* W15: view isolation against late finer change */
+    eng *e0 = tsdb_test_engine(db, 0);
+    CHECK(e0 != NULL);
+    uint64_t fseq_before = atomic_load(&e0->lossy_finer_seq);
+    tsdb_lossy finer_none = {.mode = TSDB_LOSSY_NONE, .from_ts = TSDB_LOSSY_TS_NOW};
+    int64_t eff_ft = 0;
+    CHECK(tsdb_series_set_lossy(db, s_abs, &finer_none, &eff_ft) == 0);
+    CHECK(atomic_load(&e0->lossy_finer_seq) > fseq_before);
+    /* A snapshot taken BEFORE the finer change still sees ±0.05 past eff_ft; a fresh query at eff_ft+1000 sees exact */
+    qstats qold = {0}, qnew = {0};
+    cur_qstats = &qold;
+    lossy_note_qstats(e0, TSDB_SID_LOCAL(s_abs), eff_ft, eff_ft + 1000, fseq_before);
+    cur_qstats = &qnew;
+    lossy_note_qstats(e0, TSDB_SID_LOCAL(s_abs), eff_ft, eff_ft + 1000, atomic_load(&e0->lossy_finer_seq));
+    cur_qstats = NULL;
+    CHECK(atomic_load(&qold.lossy_flags) == TSDB_LOSSY_F_ABS);
+    CHECK(atomic_load(&qnew.lossy_flags) == 0);
+
+    /* W13: tsdb_series_set_lossy_multi across volumes + duplicate/malformed rejection + PARTIAL *done */
+    tsdb_lossy c_m = {.mode = TSDB_LOSSY_STEP10, .exp = -2, .from_ts = TSDB_LOSSY_TS_NOW};
+    tsdb_sid dup_ids[2] = {s_exact, s_exact};
+    CHECK(tsdb_series_set_lossy_multi(db, dup_ids, 2, &c_m, NULL, NULL) == TSDB_ERR_INVALID);
+    /* Malformed id (0) after valid id must be refused BEFORE mutating s_exact, with *done == 0 */
+    tsdb_sid bad_ids[2] = {s_exact, 0};
+    size_t mdone = 99;
+    CHECK(tsdb_series_set_lossy_multi(db, bad_ids, 2, &c_m, NULL, &mdone) == TSDB_ERR_INVALID && mdone == 0);
+    tsdb_lossy g1 = {0}, g2 = {0};
+    CHECK(tsdb_series_lossy(db, s_exact, &g1) == 0 && g1.mode == TSDB_LOSSY_NONE);
+    /* Multi-volume PARTIAL: vol 0 batch succeeds, vol 1 unknown series fails -> TSDB_ERR_PARTIAL with *done == 1 */
+    tsdb_sid part_ids[2] = {s_exact, TSDB_SID(v2, 99999)};
+    int64_t part_fts[2] = {0, 0};
+    mdone = 0;
+    CHECK(tsdb_series_set_lossy_multi(db, part_ids, 2, &c_m, part_fts, &mdone) == TSDB_ERR_PARTIAL && mdone == 1);
+    CHECK(tsdb_series_lossy(db, s_exact, &g1) == 0 && g1.mode == TSDB_LOSSY_STEP10 && g1.exp == -2);
+    /* Full multi-volume batch succeeds */
+    tsdb_lossy c_m2 = {.mode = TSDB_LOSSY_STEP10, .exp = -3, .from_ts = TSDB_LOSSY_TS_NOW};
+    tsdb_sid multi_ids[2] = {s_exact, s_v2};
+    int64_t multi_fts[2] = {0, 0};
+    mdone = 0;
+    CHECK(tsdb_series_set_lossy_multi(db, multi_ids, 2, &c_m2, multi_fts, &mdone) == 0 && mdone == 2);
+    CHECK(tsdb_series_lossy(db, s_exact, &g1) == 0 && g1.mode == TSDB_LOSSY_STEP10 && g1.exp == -3);
+    CHECK(tsdb_series_lossy(db, s_v2, &g2) == 0 && g2.mode == TSDB_LOSSY_STEP10 && g2.exp == -3);
+    /* O(1) active_lossy_series counter tracks active lossy series accurately (s_rel, s_hist, s_exact active on vol 0) */
+    CHECK(eng_lossy_series_count(e0) == 3);
+
+    /* S5/S6: MK_LOSSY(MK_LOSSY_CREATE) single-marker encode/decode + replica apply + idempotent replay */
+    uint8_t hbuf[2 * MK_LOSSY_HIST_ENTRY];
+    mk_lossy_hist_put(hbuf, 0, TSDB_LOSSY_STEP10, -1, TSDB_LOSSY_TS_ALL, 0.0);
+    mk_lossy_hist_put(hbuf, 1, TSDB_LOSSY_BOUND, 0, 50000, 0.25);
+    mk m_in = {0};
+    m_in.type = MK_LOSSY;
+    m_in.flags = MK_LOSSY_CREATE;
+    m_in.span = 1;
+    m_in.u.lossy = (mk_lossy){
+        .series = 0,
+        .record_off = 0,
+        .vtype = TSDB_FLOAT64,
+        .sflags = 0,
+        .name = "rep.lossy",
+        .name_len = 9,
+        .nhist = 2,
+        .hist = hbuf,
+    };
+    uint8_t *enc = NULL;
+    size_t elen = 0;
+    CHECK(mk_encode(&m_in, &enc, &elen) == 0 && enc != NULL);
+    mk m_out = {0};
+    CHECK(mk_decode(enc, elen, &m_out) == 0);
+    CHECK(m_out.type == MK_LOSSY && m_out.flags == MK_LOSSY_CREATE && m_out.u.lossy.nhist == 2 &&
+          m_out.u.lossy.name_len == 9 && memcmp(m_out.u.lossy.name, "rep.lossy", 9) == 0);
+
+    tsdb *rdb = NULL;
+    CHECK(tsdb_open(rdir, &o, &rdb) == 0);
+    eng *re = tsdb_test_engine(rdb, 0);
+    CHECK(re != NULL);
+    CHECK(lossy_apply_create_marker(re, &m_out.u.lossy) == 0);
+    /* Idempotent second apply succeeds */
+    CHECK(lossy_apply_create_marker(re, &m_out.u.lossy) == 0);
+    tsdb_sid rsid = 0;
+    CHECK(tsdb_series_lookup(rdb, "rep.lossy", &rsid) == 0 && TSDB_SID_LOCAL(rsid) == 0);
+    tsdb_lossy rh[4];
+    size_t rcnt = 0;
+    CHECK(tsdb_series_lossy_history(rdb, rsid, rh, 4, &rcnt) == 0 && rcnt == 2);
+    CHECK(rh[0].mode == TSDB_LOSSY_STEP10 && rh[0].exp == -1);
+    CHECK(rh[1].mode == TSDB_LOSSY_BOUND && rh[1].from_ts == 50000 && fabs(rh[1].band - 0.25) < 1e-12);
+    /* Diverged replay fails with CORRUPT */
+    mk_lossy_hist_put(hbuf, 1, TSDB_LOSSY_BOUND, 0, 50000, 0.5);
+    m_out.u.lossy.hist = hbuf;
+    CHECK(lossy_apply_create_marker(re, &m_out.u.lossy) == TSDB_ERR_CORRUPT);
+    free(enc);
+
+    CHECK(tsdb_close(rdb) == 0);
+    CHECK(tsdb_close(db) == 0);
+    rm_rf(dir);
+    rm_rf(vol2);
+    rm_rf(rdir);
+    printf("  L4a query bounds (ABI 9), W15, multi-set & S5 create marker: ok\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *scratch = argc > 1 ? argv[1] : "/tmp";
@@ -1037,6 +1384,7 @@ int main(int argc, char **argv)
 #ifdef TSDB_EC
     test_tier_meta_race(root);
 #endif
+    test_l4a_bounds_history_multi_and_s5(root);
     rm_rf(root);
     if (failures) {
         fprintf(stderr, "test_lossy: %d failure(s)\n", failures);

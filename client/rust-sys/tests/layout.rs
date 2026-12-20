@@ -32,7 +32,7 @@ fn structs_match_the_c_header() {
         tsdb_twa_opts { method, max_gap_ms, order, limit, no_stats }
         tsdb_twa_bucket { start, twa, area, covered_ms, count }
         tsdb_query_stats { elapsed_s, rows, rows_decoded, rows_from_stats, memtable_rows, bytes, bytes_read, parts,
-            granules, granules_from_stats, result_rows }
+            granules, granules_from_stats, result_rows, max_abs_error, max_rel_error, lossy_flags, lossy_pad_ }
         tsdb_stats { parts, partitions, rows, bytes, merges, merged_rows, passthrough_granules, memtable_rows,
             broken_parts, follow_errors }
         tsdb_part_info { name, partition, min_ts, max_ts, rows, bytes, granules, level, created_s, written_s, cls,

@@ -42,6 +42,8 @@ int main(void)
     F(tsdb_query_stats, rows_from_stats); F(tsdb_query_stats, memtable_rows); F(tsdb_query_stats, bytes);
     F(tsdb_query_stats, bytes_read); F(tsdb_query_stats, parts); F(tsdb_query_stats, granules);
     F(tsdb_query_stats, granules_from_stats); F(tsdb_query_stats, result_rows);
+    F(tsdb_query_stats, max_abs_error); F(tsdb_query_stats, max_rel_error);
+    F(tsdb_query_stats, lossy_flags); F(tsdb_query_stats, lossy_pad_);
     S(tsdb_stats);
     F(tsdb_stats, parts); F(tsdb_stats, partitions); F(tsdb_stats, rows); F(tsdb_stats, bytes); F(tsdb_stats, merges);
     F(tsdb_stats, merged_rows); F(tsdb_stats, passthrough_granules); F(tsdb_stats, memtable_rows);

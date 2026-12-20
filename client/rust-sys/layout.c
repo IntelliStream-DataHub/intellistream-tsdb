@@ -38,6 +38,8 @@ static const size_t layout[] = {
     O(tsdb_query_stats, rows_from_stats), O(tsdb_query_stats, memtable_rows), O(tsdb_query_stats, bytes),
     O(tsdb_query_stats, bytes_read), O(tsdb_query_stats, parts), O(tsdb_query_stats, granules),
     O(tsdb_query_stats, granules_from_stats), O(tsdb_query_stats, result_rows),
+    O(tsdb_query_stats, max_abs_error), O(tsdb_query_stats, max_rel_error),
+    O(tsdb_query_stats, lossy_flags), O(tsdb_query_stats, lossy_pad_),
     S(tsdb_stats), O(tsdb_stats, parts), O(tsdb_stats, partitions), O(tsdb_stats, rows), O(tsdb_stats, bytes),
     O(tsdb_stats, merges), O(tsdb_stats, merged_rows), O(tsdb_stats, passthrough_granules),
     O(tsdb_stats, memtable_rows), O(tsdb_stats, broken_parts), O(tsdb_stats, follow_errors),

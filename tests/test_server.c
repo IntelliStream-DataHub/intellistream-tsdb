@@ -4904,6 +4904,202 @@ static void test_parts_cap(const char *base)
 }
 #endif
 
+static void test_lossy_proto17(const char *base)
+{
+    char cmd[2048];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", base);
+    if (system(cmd) != 0)
+        failures++;
+    pid_t srv = start_server(base);
+    int fd = raw_connect();
+    CHECK(fd >= 0);
+
+    /* HELLO with protocol 17 */
+    uint8_t hreq[20] = {0};
+    uint32_t v17 = 17;
+    memcpy(hreq, &v17, 4);
+    hreq[4] = 1;
+    uint8_t body[1024];
+    uint32_t rid = 0;
+    size_t n = 0;
+    raw_send(fd, 1, TSDB_OP_HELLO, hreq, sizeof hreq);
+    CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0 && rid == 1 && n >= 4);
+    uint32_t sv = 0;
+    memcpy(&sv, body, 4);
+    CHECK(sv == 17);
+
+    /* SERIES_CREATE_LOSSY (59): create float64 series with 2-entry history */
+    uint8_t cr[128] = {0};
+    const char *sname = "p17.bound";
+    uint16_t nl = (uint16_t)strlen(sname);
+    cr[0] = TSDB_FLOAT64;
+    cr[1] = 0;
+    memcpy(cr + 2, &nl, 2);
+    memcpy(cr + 4, sname, nl);
+    size_t off = 6 + nl; /* path_len = 0 */
+    uint32_t nh = 2;
+    memcpy(cr + off, &nh, 4);
+    off += 8;
+    /* entry 0: BOUND 0.05 from TS_ALL */
+    cr[off] = TSDB_LOSSY_BOUND;
+    int64_t ft0 = TSDB_LOSSY_TS_ALL;
+    double b0 = 0.05;
+    memcpy(cr + off + 8, &ft0, 8);
+    memcpy(cr + off + 16, &b0, 8);
+    off += TSDB_LOSSY_WIRE_REC;
+    /* entry 1: STEP10 exp=1 (±0.05) from T0 + 50000 */
+    cr[off] = TSDB_LOSSY_STEP10;
+    cr[off + 1] = 1;
+    int64_t ft1 = T0 + 50000;
+    memcpy(cr + off + 8, &ft1, 8);
+    off += TSDB_LOSSY_WIRE_REC;
+    raw_send(fd, 2, TSDB_OP_SERIES_CREATE_LOSSY, cr, (uint32_t)off);
+    CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0 && rid == 2 && n == 8);
+    tsdb_sid sid = 0;
+    memcpy(&sid, body, 8);
+
+    /* SERIES_LOSSY_GET (57) */
+    raw_send(fd, 3, TSDB_OP_SERIES_LOSSY_GET, &sid, 8);
+    CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0 && n == TSDB_LOSSY_WIRE_REC);
+    CHECK(body[0] == TSDB_LOSSY_STEP10 && (int8_t)body[1] == 1);
+
+    /* SERIES_LOSSY_HISTORY (58) */
+    raw_send(fd, 4, TSDB_OP_SERIES_LOSSY_HISTORY, &sid, 8);
+    CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0 && n == 8 + 2 * TSDB_LOSSY_WIRE_REC);
+    uint32_t hcnt = 0;
+    memcpy(&hcnt, body, 4);
+    CHECK(hcnt == 2 && body[8] == TSDB_LOSSY_BOUND && body[8 + TSDB_LOSSY_WIRE_REC] == TSDB_LOSSY_STEP10);
+
+    /* SERIES_LOSSY_BOUND (60) */
+    uint8_t br[24];
+    int64_t bs = T0, be = T0 + 100000;
+    memcpy(br, &sid, 8);
+    memcpy(br + 8, &bs, 8);
+    memcpy(br + 16, &be, 8);
+    raw_send(fd, 5, TSDB_OP_SERIES_LOSSY_BOUND, br, 24);
+    CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0 && n == 24);
+    double ma = 0, mr = 0;
+    uint32_t lf = 0;
+    memcpy(&ma, body, 8);
+    memcpy(&mr, body + 8, 8);
+    memcpy(&lf, body + 16, 4);
+    CHECK(lf == TSDB_LOSSY_F_ABS && fabs(ma - 0.05) < 1e-12 && mr == 0.0);
+
+    /* INSERT_VALUES with TSDB_EXACT (bit 3 = 8) stores exact unrounded value; normal insert rounds */
+    uint8_t ins[16 + 8 + 8] = {0};
+    uint32_t cnt1 = 1;
+    int64_t t_ex = T0 + 60000;
+    double v_ex = 12.3456789;
+    memcpy(ins, &cnt1, 4);
+    ins[4] = TSDB_FLOAT64;
+    ins[5] = TSDB_EXACT;
+    memcpy(ins + 8, &sid, 8);
+    memcpy(ins + 16, &t_ex, 8);
+    memcpy(ins + 24, &v_ex, 8);
+    raw_send(fd, 6, TSDB_OP_INSERT_VALUES, ins, sizeof ins);
+    CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0);
+
+    /* Normal insert at t_ex + 1000 rounds to step 0.1 (12.3) */
+    int64_t t_rd = T0 + 61000;
+    ins[5] = 0;
+    memcpy(ins + 16, &t_rd, 8);
+    raw_send(fd, 7, TSDB_OP_INSERT_VALUES, ins, sizeof ins);
+    CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0);
+
+    /* SERIES_LOSSY_SET (55) + SERIES_LOSSY_SET_MULTI (56) */
+    uint8_t sreq[8 + TSDB_LOSSY_WIRE_REC] = {0};
+    memcpy(sreq, &sid, 8);
+    sreq[8] = TSDB_LOSSY_STEP10;
+    sreq[9] = 0; /* coarser: step 1.0 -> ±0.5 */
+    int64_t ft2 = T0 + 80000;
+    memcpy(sreq + 16, &ft2, 8);
+    raw_send(fd, 8, TSDB_OP_SERIES_LOSSY_SET, sreq, sizeof sreq);
+    CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0 && n == 8);
+
+    /* Query via tsdbc client (proto 17) + check 112-byte LAST_STATS after agg AND after QUERY_LATEST */
+    tsdbc *c = NULL;
+    OK(tsdbc_connect("127.0.0.1", port, &c));
+    CHECK(tsdbc_server_version(c) == 17);
+    tsdb_bucket *bk = NULL;
+    size_t nb = 0;
+    OK(tsdbc_query_agg(c, sid, T0, T0 + 70000, 0, &bk, &nb));
+    CHECK(nb == 1 && bk[0].count == 2);
+    free(bk);
+    tsdb_query_stats st;
+    OK(tsdbc_last_query_stats(c, &st));
+    CHECK(st.lossy_flags == TSDB_LOSSY_F_ABS && fabs(st.max_abs_error - 0.05) < 1e-12);
+
+    tsdb_latest_result lr;
+    OK(tsdbc_latest(c, &sid, 1, NULL, &lr));
+    CHECK(lr.status == 0 && lr.kind == TSDB_LATEST_VALUE && lr.ts == t_rd && fabs(lr.v.f64 - 12.3) < 1e-6);
+    OK(tsdbc_last_query_stats(c, &st));
+    CHECK(st.lossy_flags == TSDB_LOSSY_F_ABS && fabs(st.max_abs_error - 0.05) < 1e-12);
+
+    /* P7: a protocol-16 client receives an 88-byte LAST_STATS reply (and refuses TSDB_EXACT). */
+    int fd16 = raw_connect();
+    CHECK(fd16 >= 0);
+    uint32_t v16 = 16;
+    memcpy(hreq, &v16, 4);
+    raw_send(fd16, 1, TSDB_OP_HELLO, hreq, sizeof hreq);
+    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == 0 && n >= 4);
+    memcpy(&sv, body, 4);
+    CHECK(sv == 16);
+    raw_send(fd16, 2, TSDB_OP_LAST_STATS, NULL, 0);
+    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == 0 && n == TSDB_STATS_REPLY);
+    /* TSDB_EXACT on proto 16 is refused with INVALID */
+    ins[5] = TSDB_EXACT;
+    raw_send(fd16, 3, TSDB_OP_INSERT_VALUES, ins, sizeof ins);
+    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
+    close(fd16);
+
+    /* SERIES_LOSSY_SET_MULTI on two series */
+    tsdb_sid s2 = 0;
+    OK(tsdbc_series_create(c, "p17.s2", TSDB_FLOAT64, NULL, &s2));
+    uint8_t mreq[24 + 16] = {0};
+    uint32_t mc = 2;
+    memcpy(mreq, &mc, 4);
+    mreq[4] = TSDB_LOSSY_STEP10;
+    mreq[5] = (uint8_t)(int8_t)-1; /* coarser than step 1.0: step 10.0 */
+    int64_t ftm = T0 + 90000;
+    memcpy(mreq + 8, &ftm, 8);
+    memcpy(mreq + 24, &sid, 8);
+    memcpy(mreq + 32, &s2, 8);
+    raw_send(fd, 9, TSDB_OP_SERIES_LOSSY_SET_MULTI, mreq, sizeof mreq);
+    CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0 && n == 16);
+
+    /* SERIES_LOSSY_SET_MULTI with malformed id 0 is refused INVALID with nothing mutated */
+    tsdb_sid zero_id = 0;
+    memcpy(mreq + 32, &zero_id, 8);
+    raw_send(fd, 10, TSDB_OP_SERIES_LOSSY_SET_MULTI, mreq, sizeof mreq);
+    CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
+
+    /* SERIES_LOSSY_SET_MULTI partial across two volumes: vol 0 applied (bit 0 clear), vol 1 missing id (bit 1 set) */
+    char v2dir[640];
+    snprintf(v2dir, sizeof v2dir, "%s.vol2", base);
+    uint32_t v2num = 0;
+    OK(tsdb_volume_add_dir(base, v2dir, &v2num));
+    tsdb_sid s_v2_missing = TSDB_SID(v2num, 99999);
+    mreq[5] = (uint8_t)(int8_t)-2; /* step 100.0 (coarser) */
+    int64_t ftm2 = T0 + 95000;
+    memcpy(mreq + 8, &ftm2, 8);
+    memcpy(mreq + 24, &s2, 8);
+    memcpy(mreq + 32, &s_v2_missing, 8);
+    raw_send(fd, 11, TSDB_OP_SERIES_LOSSY_SET_MULTI, mreq, sizeof mreq);
+    CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == TSDB_ERR_PARTIAL);
+    unsigned pnv = 0, pne = 0;
+    uint32_t pnrows = 0;
+    const uint8_t *pbits = NULL;
+    CHECK(tsdb_wire_get_partial(body, n, NULL, 0, &pnv, &pnrows, &pbits, NULL, 0, &pne) == 0);
+    CHECK(pnrows == 2 && pbits != NULL && (pbits[0] & 1u) == 0 && (pbits[0] & 2u) != 0);
+
+    close(fd);
+    tsdbc_close(c);
+    stop_server(srv);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s'", base, v2dir);
+    if (system(cmd) != 0)
+        failures++;
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN); /* a check failing on a connection the server closed must not end the run */
@@ -5184,6 +5380,9 @@ int main(int argc, char **argv)
 #else
     printf("  (skipped: requires TSDB_TEST_HOOKS)\n");
 #endif
+    printf("protocol 17 lossy ops, TSDB_EXACT & LAST_STATS P7\n");
+    snprintf(dir, sizeof dir, "%s/tsdbd-lossy17-%d", argc > 1 ? argv[1] : "/tmp", (int)getpid());
+    test_lossy_proto17(dir);
     if (failures) {
         printf("FAILED: %d checks\n", failures);
         return 1;

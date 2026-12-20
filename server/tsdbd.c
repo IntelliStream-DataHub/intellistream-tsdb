@@ -1619,6 +1619,12 @@ static const char *req_op_name(uint8_t op)
     case TSDB_OP_SET_RETENTION: return "RETENTION";
     case TSDB_OP_SET_RETENTION_ALL: return "RETENTION_ALL";
     case TSDB_OP_SET_RETENTION_MULTI: return "RETENTION_MULTI";
+    case TSDB_OP_SERIES_CREATE_LOSSY: return "SERIES_CREATE_LOSSY";
+    case TSDB_OP_SERIES_LOSSY_SET: return "LOSSY_SET";
+    case TSDB_OP_SERIES_LOSSY_SET_MULTI: return "LOSSY_SET_MULTI";
+    case TSDB_OP_SERIES_LOSSY_GET: return "LOSSY_GET";
+    case TSDB_OP_SERIES_LOSSY_HISTORY: return "LOSSY_HISTORY";
+    case TSDB_OP_SERIES_LOSSY_BOUND: return "LOSSY_BOUND";
     }
     switch (tn_group(op)) {
     case TN_REQ_INSERT: return "INSERT";
@@ -1659,7 +1665,9 @@ static int tn_group(uint8_t op)
         return TN_REQ_QUERY;
     case TSDB_OP_INSERT: case TSDB_OP_INSERT_VALUES: return TN_REQ_INSERT;
     case TSDB_OP_DELETE_RANGE: case TSDB_OP_REPLACE_RANGE: case TSDB_OP_SET_RETENTION:
-    case TSDB_OP_SET_RETENTION_ALL: case TSDB_OP_SET_RETENTION_MULTI: return TN_REQ_DELETE;
+    case TSDB_OP_SET_RETENTION_ALL: case TSDB_OP_SET_RETENTION_MULTI:
+    case TSDB_OP_SERIES_LOSSY_SET: case TSDB_OP_SERIES_LOSSY_SET_MULTI:
+        return TN_REQ_DELETE;
     case TSDB_OP_USER_CREATE: case TSDB_OP_USER_DROP: case TSDB_OP_USER_ALTER: case TSDB_OP_USER_PASSWORD:
     case TSDB_OP_GRANT: case TSDB_OP_REVOKE: case TSDB_OP_USER_LIST: case TSDB_OP_FLUSH: case TSDB_OP_OPTIMIZE:
         return TN_REQ_ADMIN;
@@ -2103,11 +2111,13 @@ static int parse_idemp(const conn *c, const uint8_t *p, size_t len, tsdb_write_i
     return 0;
 }
 
-static int insert_packed(conn *c, const uint8_t *p, size_t len, uint32_t n, tsdb_sid s, size_t data_off)
+static int insert_packed(conn *c, const uint8_t *p, size_t len, uint32_t n, tsdb_sid s, size_t data_off,
+                         uint32_t wflags)
 {
     auth_conn *a = &c->auth;
     unsigned type = p[4];
     bool valid = p[5] & TSDB_VALID, many = s == TSDB_MANY_SERIES;
+    uint8_t auth_need = (uint8_t)(R_INSERT | ((wflags & TSDB_WRITE_EXACT) ? R_RETENTION : 0));
     uint32_t raw_len;
     if (len < data_off + 4)
         return TSDB_ERR_INVALID;
@@ -2156,8 +2166,8 @@ static int insert_packed(conn *c, const uint8_t *p, size_t len, uint32_t n, tsdb
         }
         if (urc != 0) {
             rc = TSDB_ERR_INVALID;
-        } else if (many && ((rc = route_ids(c, series, n, false)) != 0 || (rc = auth_ids(a, series, n, R_INSERT)) != 0)) {
-            /* one row of a series the user may not insert into refuses the whole frame (A16) */
+        } else if (many && ((rc = route_ids(c, series, n, false)) != 0 || (rc = auth_ids(a, series, n, auth_need)) != 0)) {
+            /* one row of a series the user may not insert into refuses the whole frame (A16, P8) */
         } else if (many && (rc = cvol_refuse_ids(series, n)) != 0) {
 #ifdef TSDB_TEST_HOOKS
         } else if (n >= 16 && test_drop_insert_hit()) { /* the planted bug of TSDB_OP_INSERT's case, for packed frames */
@@ -2176,7 +2186,8 @@ static int insert_packed(conn *c, const uint8_t *p, size_t len, uint32_t n, tsdb
                 dom_enter_list dlist = {.vols = NULL, .n = 0};
                 rc = many ? dom_enter_ids(series, n, &dlist) : 0; /* a volume of a domain: handle() entered the one */
                 if (rc == 0) {
-                    rc = many ? tsdb_insert_values(db, series, ts, &col, n) : tsdb_insert_series_values(db, s, ts, &col, n);
+                    rc = many ? tsdb_insert_values_ex(db, series, ts, &col, n, wflags)
+                              : tsdb_insert_series_values_ex(db, s, ts, &col, n, wflags);
                     dom_exit_all(&dlist);
                     if (rc == 0 && many)
                         rc = cvol_full_after_admit_ids(series, n);
@@ -2701,6 +2712,12 @@ static void latest_acc(void)
     t->memtable_rows += s.memtable_rows, t->bytes += s.bytes, t->bytes_read += s.bytes_read;
     t->parts += s.parts, t->granules += s.granules, t->granules_from_stats += s.granules_from_stats;
     t->result_rows += s.result_rows;
+    /* A1: fold error bounds by max / OR (never sum). */
+    if (s.max_abs_error > t->max_abs_error)
+        t->max_abs_error = s.max_abs_error;
+    if (s.max_rel_error > t->max_rel_error)
+        t->max_rel_error = s.max_rel_error;
+    t->lossy_flags |= s.lossy_flags;
 }
 
 static void handle_latest(conn *c, req *r)
@@ -3599,7 +3616,8 @@ static int route_decide(req *r)
             if (cv && cv->number < TSDB_VOL_ANY)
                 v = cv->number;
         }
-    } else if (v == TSDB_VOL_ANY && r->op == TSDB_OP_SERIES_CREATE && len >= 6) {
+    } else if (v == TSDB_VOL_ANY && (r->op == TSDB_OP_SERIES_CREATE || r->op == TSDB_OP_SERIES_CREATE_LOSSY) &&
+               len >= 6) {
         uint16_t n, pn;
         memcpy(&n, p + 2, 2);
         if (len >= 6u + n && (memcpy(&pn, p + 4 + n, 2), pn > 0) && len >= 6u + n + pn) {
@@ -4218,7 +4236,9 @@ static void handle_in(req *r)
                 dom_enter_list dlist = {.vols = NULL, .n = 0};
                 /* rights before admission: a user without them is DENIED whatever the volume's state, or the
                  * answer would tell which volumes exist and are degraded (review m3) */
-                if ((rc = route_ids(c, ids, n, false)) != 0 || (rc = auth_ids(&c->auth, ids, n, R_INSERT)) != 0) {
+                uint8_t dom_need = (uint8_t)(R_INSERT |
+                    ((r->op == TSDB_OP_INSERT_VALUES && (p[5] & TSDB_EXACT)) ? R_RETENTION : 0));
+                if ((rc = route_ids(c, ids, n, false)) != 0 || (rc = auth_ids(&c->auth, ids, n, dom_need)) != 0) {
                     reply_error(c, r->id, r->op, rc);
                     goto admit_done;
                 }
@@ -4646,11 +4666,15 @@ static void handle_op(req *r)
         uint16_t zero;
         tsdb_sid s;
         /* reserved bytes and flags must be zero, so they can mean something later */
+        bool exact = (p[5] & TSDB_EXACT) != 0;
         if (len < TSDB_VALUES_HEADER || p[4] > TSDB_COUNTER ||
-            (p[5] & ~(TSDB_VALID | TSDB_PACKED | TSDB_IDEMP)) || (memcpy(&zero, p + 6, 2), zero)) {
+            (p[5] & ~(TSDB_VALID | TSDB_PACKED | TSDB_IDEMP | TSDB_EXACT)) ||
+            (exact && atomic_load(&c->proto) < 17) || (memcpy(&zero, p + 6, 2), zero)) {
             rc = TSDB_ERR_INVALID;
             break;
         }
+        uint32_t wflags = exact ? TSDB_WRITE_EXACT : 0;
+        uint8_t auth_need = (uint8_t)(R_INSERT | (exact ? R_RETENTION : 0));
         bool has_idemp = (p[5] & TSDB_IDEMP) != 0;
         tsdb_write_idemp idemp;
         size_t data_off = TSDB_VALUES_HEADER;
@@ -4665,7 +4689,7 @@ static void handle_op(req *r)
         if (p[5] & TSDB_PACKED) {
             if (has_idemp)
                 tsdb_set_write_idemp(&idemp);
-            rc = insert_packed(c, p, len, n, s, data_off);
+            rc = insert_packed(c, p, len, n, s, data_off, wflags);
             if (has_idemp)
                 tsdb_set_write_idemp(NULL);
             break;
@@ -4677,8 +4701,8 @@ static void handle_op(req *r)
             rc = TSDB_ERR_INVALID;
             break;
         }
-        if (many && ((rc = route_ids(c, ids, n, false)) != 0 || (rc = auth_ids(&c->auth, ids, n, R_INSERT)) != 0))
-            break; /* all or nothing (A16) */
+        if (many && ((rc = route_ids(c, ids, n, false)) != 0 || (rc = auth_ids(&c->auth, ids, n, auth_need)) != 0))
+            break; /* all or nothing (A16, P8) */
         if (many && (rc = cvol_refuse_ids(ids, n)) != 0)
             break;
 #ifdef TSDB_TEST_HOOKS
@@ -4690,7 +4714,8 @@ static void handle_op(req *r)
         tsdb_values col = {(tsdb_type)p[4], vals, valid ? vals + vb : NULL};
         if (has_idemp)
             tsdb_set_write_idemp(&idemp);
-        rc = many ? tsdb_insert_values(db, ids, ts, &col, n) : tsdb_insert_series_values(db, s, ts, &col, n);
+        rc = many ? tsdb_insert_values_ex(db, ids, ts, &col, n, wflags)
+                  : tsdb_insert_series_values_ex(db, s, ts, &col, n, wflags);
         if (has_idemp)
             tsdb_set_write_idemp(NULL);
         if (rc == 0 && many)
@@ -4800,7 +4825,16 @@ static void handle_op(req *r)
         }
         uint64_t v[10] = {st.rows,  st.rows_decoded, st.rows_from_stats, st.memtable_rows,       st.bytes,
                           st.bytes_read, st.parts,  st.granules,        st.granules_from_stats, st.result_rows};
-        reply(c, r->id, 0, &st.elapsed_s, 8, v, sizeof v, NULL, 0);
+        if (atomic_load(&c->proto) >= 17) {
+            uint8_t tail[24];
+            memset(tail, 0, sizeof tail);
+            memcpy(tail, &st.max_abs_error, 8);
+            memcpy(tail + 8, &st.max_rel_error, 8);
+            memcpy(tail + 16, &st.lossy_flags, 4);
+            reply(c, r->id, 0, &st.elapsed_s, 8, v, sizeof v, tail, sizeof tail);
+        } else {
+            reply(c, r->id, 0, &st.elapsed_s, 8, v, sizeof v, NULL, 0);
+        }
         return;
     }
     case TSDB_OP_QUERY_BOUNDS: {
@@ -4859,11 +4893,14 @@ static void handle_op(req *r)
         uint16_t zero;
         tsdb_sid s;
         int64_t start, end;
-        if (len < TSDB_REPLACE_HEADER || p[4] > TSDB_COUNTER || (p[5] & ~(TSDB_VALID | TSDB_IDEMP)) ||
+        bool exact = (p[5] & TSDB_EXACT) != 0;
+        if (len < TSDB_REPLACE_HEADER || p[4] > TSDB_COUNTER ||
+            (p[5] & ~(TSDB_VALID | TSDB_IDEMP | TSDB_EXACT)) || (exact && atomic_load(&c->proto) < 17) ||
             (memcpy(&zero, p + 6, 2), zero)) {
             rc = TSDB_ERR_INVALID;
             break;
         }
+        uint32_t wflags = exact ? TSDB_WRITE_EXACT : 0;
         bool has_idemp = (p[5] & TSDB_IDEMP) != 0;
         tsdb_write_idemp idemp;
         size_t data_off = TSDB_REPLACE_HEADER;
@@ -4886,7 +4923,7 @@ static void handle_op(req *r)
         tsdb_values col = {(tsdb_type)p[4], vals, valid ? vals + vb : NULL};
         if (has_idemp)
             tsdb_set_write_idemp(&idemp);
-        rc = tsdb_replace_range(db, s, start, end, ts, &col, n);
+        rc = tsdb_replace_range_ex(db, s, start, end, ts, &col, n, wflags);
         if (has_idemp)
             tsdb_set_write_idemp(NULL);
         break;
@@ -4981,11 +5018,260 @@ static void handle_op(req *r)
         const tsdb_sid *ids = (const tsdb_sid *)(const void *)(p + 16); /* 8-aligned in req payload */
         if ((rc = route_ids(c, ids, n, false)) != 0)
             break;
-        if ((rc = cvol_refuse_ids_ex(ids, n, false, true)) != 0)
-            break;
+        /* P8: check rights before volume admission gates. */
         if ((rc = auth_ids(&c->auth, ids, n, R_RETENTION)) != 0)
             break;
+        if ((rc = cvol_refuse_ids_ex(ids, n, false, true)) != 0)
+            break;
         rc = tsdb_set_retention_multi(db, ids, n, limit);
+        break;
+    }
+    case TSDB_OP_SERIES_CREATE_LOSSY: {
+        /* u8 type, u8 flags, u16 name_len, name, u16 path_len, path, u32 nhist (1..TSDB_LOSSY_HISTORY_MAX), u32 0, nhist x 24B */
+        uint16_t n = 0, pn = 0;
+        if (len < 14 || (memcpy(&n, p + 2, 2), len < 14u + n)) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        memcpy(&pn, p + 4 + n, 2);
+        size_t hdr_end = 6u + n + pn;
+        if (n == 0 || len < hdr_end + 8 || memchr(p + 4, 0, n) || memchr(p + 6 + n, 0, pn)) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        uint32_t nhist = 0, z32 = 0;
+        memcpy(&nhist, p + hdr_end, 4);
+        memcpy(&z32, p + hdr_end + 4, 4);
+        if (nhist == 0 || nhist > TSDB_LOSSY_HISTORY_MAX || z32 != 0 ||
+            len != hdr_end + 8 + (size_t)nhist * TSDB_LOSSY_WIRE_REC) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        tsdb_lossy stack_h[16];
+        tsdb_lossy *hist = nhist <= 16 ? stack_h : malloc((size_t)nhist * sizeof *hist);
+        if (!hist) {
+            rc = TSDB_ERR_NOMEM;
+            break;
+        }
+        bool ok = true;
+        for (uint32_t i = 0; i < nhist; i++) {
+            const uint8_t *ep = p + hdr_end + 8 + (size_t)i * TSDB_LOSSY_WIRE_REC;
+            uint16_t ez16 = 0;
+            uint32_t ez32 = 0;
+            memcpy(&ez16, ep + 2, 2);
+            memcpy(&ez32, ep + 4, 4);
+            if (ez16 != 0 || ez32 != 0 || ep[0] > TSDB_LOSSY_BOUND) {
+                ok = false;
+                break;
+            }
+            hist[i].mode = (tsdb_lossy_mode)ep[0];
+            hist[i].exp = (int8_t)ep[1];
+            memcpy(&hist[i].from_ts, ep + 8, 8);
+            memcpy(&hist[i].band, ep + 16, 8);
+        }
+        if (!ok) {
+            if (hist != stack_h)
+                free(hist);
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        char *name = strndup((const char *)p + 4, n);
+        char *path = pn ? strndup((const char *)p + 6 + n, pn) : NULL;
+        tsdb_sid id = 0;
+        rc = !name || (pn && !path)
+                 ? TSDB_ERR_NOMEM
+                 : tsdb_series_create_lossy_history(db, name, (tsdb_type)p[0], path, (uint32_t)p[1], hist, nhist, &id);
+        if (rc == TSDB_ERR_NOTFOUND && path && *path && cvol_active() && !cvol_synced())
+            rc = TSDB_ERR_UNAVAILABLE;
+        if (rc == TSDB_ERR_UNAVAILABLE || rc == TSDB_ERR_READONLY) {
+            unav_vol = path_volume(path);
+            unav_write |= rc == TSDB_ERR_READONLY;
+        }
+        if (hist != stack_h)
+            free(hist);
+        free(name);
+        free(path);
+        if (rc == 0) {
+            reply(c, r->id, 0, &id, 8, NULL, 0, NULL, 0);
+            return;
+        }
+        break;
+    }
+    case TSDB_OP_SERIES_LOSSY_SET: {
+        /* u64 series_id, 24B lossy record (32 bytes total) -> i64 effective_from_ts */
+        if (len != 8 + TSDB_LOSSY_WIRE_REC) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        tsdb_sid s;
+        memcpy(&s, p, 8);
+        uint16_t ez16 = 0;
+        uint32_t ez32 = 0;
+        memcpy(&ez16, p + 10, 2);
+        memcpy(&ez32, p + 12, 4);
+        if (ez16 != 0 || ez32 != 0 || p[8] > TSDB_LOSSY_BOUND) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        tsdb_lossy cfg = {.mode = (tsdb_lossy_mode)p[8], .exp = (int8_t)p[9]};
+        memcpy(&cfg.from_ts, p + 16, 8);
+        memcpy(&cfg.band, p + 24, 8);
+        int64_t eff_ft = 0;
+        if ((rc = tsdb_series_set_lossy(db, s, &cfg, &eff_ft)) == 0) {
+            reply(c, r->id, 0, &eff_ft, 8, NULL, 0, NULL, 0);
+            return;
+        }
+        break;
+    }
+    case TSDB_OP_SERIES_LOSSY_SET_MULTI: {
+        /* u32 count, u8 mode, i8 exp, u16 0, i64 from_ts, f64 band, count x u64 ids -> count x i64 eff_from_ts */
+        if (len < 24) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        uint32_t n = 0;
+        uint16_t ez16 = 0;
+        memcpy(&n, p, 4);
+        memcpy(&ez16, p + 6, 2);
+        if (n == 0 || n > TSDB_LOSSY_MULTI_MAX || ez16 != 0 || p[4] > TSDB_LOSSY_BOUND || len != 24 + (size_t)n * 8) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        tsdb_lossy cfg = {.mode = (tsdb_lossy_mode)p[4], .exp = (int8_t)p[5]};
+        memcpy(&cfg.from_ts, p + 8, 8);
+        memcpy(&cfg.band, p + 16, 8);
+        const tsdb_sid *ids = (const tsdb_sid *)(const void *)(p + 24);
+        if ((rc = route_ids(c, ids, n, false)) != 0)
+            break;
+        /* P8: check rights before volume admission gates. */
+        if ((rc = auth_ids(&c->auth, ids, n, R_RETENTION)) != 0)
+            break;
+        if ((rc = cvol_refuse_ids_ex(ids, n, false, true)) != 0)
+            break;
+        /* Pre-allocate reply and PARTIAL buffers before mutating anything so OOM can never mask TSDB_ERR_PARTIAL. */
+        size_t bsz = ((size_t)n + 7) / 8;
+        size_t pbuf_cap = 2 + 4 + bsz + 2;
+        int64_t *fts = malloc((size_t)n * sizeof *fts);
+        uint8_t *bits = calloc(bsz ? bsz : 1, 1);
+        uint8_t *pbuf = malloc(pbuf_cap);
+        if (!fts || !bits || !pbuf) {
+            free(fts);
+            free(bits);
+            free(pbuf);
+            rc = TSDB_ERR_NOMEM;
+            break;
+        }
+        size_t done = 0;
+        rc = tsdb_series_set_lossy_multi(db, ids, n, &cfg, fts, &done);
+        if (rc == 0) {
+            reply(c, r->id, 0, fts, (size_t)n * 8, NULL, 0, NULL, 0);
+            free(fts);
+            free(bits);
+            free(pbuf);
+            return;
+        }
+        free(fts);
+        if (rc == TSDB_ERR_PARTIAL) {
+            for (size_t i = done; i < n; i++)
+                bits[i >> 3] |= (uint8_t)(1u << (i & 7));
+            size_t pn = tsdb_wire_put_partial(pbuf, pbuf_cap, NULL, 0, n, bits, NULL, 0);
+            free(bits);
+            reply(c, r->id, TSDB_ERR_PARTIAL, pbuf, pn, NULL, 0, NULL, 0);
+            free(pbuf);
+            return;
+        }
+        free(bits);
+        free(pbuf);
+        break;
+    }
+    case TSDB_OP_SERIES_LOSSY_GET: {
+        if (len != 8) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        tsdb_sid s;
+        memcpy(&s, p, 8);
+        tsdb_lossy cur;
+        if ((rc = tsdb_series_lossy(db, s, &cur)) == 0) {
+            uint8_t out[TSDB_LOSSY_WIRE_REC];
+            memset(out, 0, sizeof out);
+            out[0] = (uint8_t)cur.mode;
+            out[1] = (uint8_t)(int8_t)cur.exp;
+            memcpy(out + 8, &cur.from_ts, 8);
+            double b = cur.mode == TSDB_LOSSY_BOUND ? cur.band : 0.0;
+            memcpy(out + 16, &b, 8);
+            reply(c, r->id, 0, out, sizeof out, NULL, 0, NULL, 0);
+            return;
+        }
+        break;
+    }
+    case TSDB_OP_SERIES_LOSSY_HISTORY: {
+        if (len != 8) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        tsdb_sid s;
+        memcpy(&s, p, 8);
+        size_t cnt = 0;
+        if ((rc = tsdb_series_lossy_history(db, s, NULL, 0, &cnt)) != 0)
+            break;
+        if (cnt > TSDB_LOSSY_HISTORY_MAX)
+            cnt = TSDB_LOSSY_HISTORY_MAX;
+        tsdb_lossy *hist = cnt ? malloc(cnt * sizeof *hist) : NULL;
+        uint8_t *buf = malloc(8 + cnt * TSDB_LOSSY_WIRE_REC);
+        if ((cnt && !hist) || !buf) {
+            free(hist);
+            free(buf);
+            rc = TSDB_ERR_NOMEM;
+            break;
+        }
+        size_t cnt2 = cnt;
+        rc = cnt ? tsdb_series_lossy_history(db, s, hist, cnt, &cnt2) : 0;
+        if (rc == 0) {
+            if (cnt2 > cnt)
+                cnt2 = cnt;
+            uint32_t n32 = (uint32_t)cnt2, z32 = 0;
+            memcpy(buf, &n32, 4);
+            memcpy(buf + 4, &z32, 4);
+            for (size_t i = 0; i < cnt2; i++) {
+                uint8_t *o = buf + 8 + i * TSDB_LOSSY_WIRE_REC;
+                memset(o, 0, TSDB_LOSSY_WIRE_REC);
+                o[0] = (uint8_t)hist[i].mode;
+                o[1] = (uint8_t)(int8_t)hist[i].exp;
+                memcpy(o + 8, &hist[i].from_ts, 8);
+                double b = hist[i].mode == TSDB_LOSSY_BOUND ? hist[i].band : 0.0;
+                memcpy(o + 16, &b, 8);
+            }
+            reply(c, r->id, 0, buf, 8 + cnt2 * TSDB_LOSSY_WIRE_REC, NULL, 0, NULL, 0);
+            free(hist);
+            free(buf);
+            return;
+        }
+        free(hist);
+        free(buf);
+        break;
+    }
+    case TSDB_OP_SERIES_LOSSY_BOUND: {
+        if (len != 24) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        tsdb_sid s;
+        int64_t start, end;
+        memcpy(&s, p, 8);
+        memcpy(&start, p + 8, 8);
+        memcpy(&end, p + 16, 8);
+        double ma = 0.0, mr = 0.0;
+        uint32_t fl = 0;
+        if ((rc = tsdb_series_lossy_bound(db, s, start, end, &ma, &mr, &fl)) == 0) {
+            uint8_t out[24];
+            memset(out, 0, sizeof out);
+            memcpy(out, &ma, 8);
+            memcpy(out + 8, &mr, 8);
+            memcpy(out + 16, &fl, 4);
+            reply(c, r->id, 0, out, sizeof out, NULL, 0, NULL, 0);
+            return;
+        }
         break;
     }
     case TSDB_OP_GET_RETENTION: {
@@ -5215,7 +5501,7 @@ static void *worker_main(void *arg)
                     disks_io_vol_read_bytes(unav_vol, yb); /* mmap young bytes only: keep read_ops/read_wait undiluted */
             }
         }
-        if (query_op(r->op)) {
+        if (query_op(r->op) || r->op == TSDB_OP_QUERY_LATEST) {
             pthread_mutex_lock(&r->c->lock);
             r->c->last_stats = st;
             pthread_mutex_unlock(&r->c->lock);

@@ -167,14 +167,17 @@ static int hist_ensure(lossy_state *ls, uint32_t sid)
     return 0;
 }
 
-static int hist_reserve_locked(lossy_state *ls, uint32_t sid)
+static int hist_reserve_n_locked(lossy_state *ls, uint32_t sid, uint32_t extra)
 {
     int rc = hist_ensure(ls, sid);
     if (rc)
         return rc;
     lossy_hist *h = &ls->h[sid];
-    if (h->n == h->cap) {
-        uint32_t nc = h->cap ? h->cap * 2 : 4;
+    uint32_t need = h->n + extra;
+    if (need > h->cap) {
+        uint32_t nc = h->cap ? h->cap : 4;
+        while (nc < need)
+            nc *= 2;
         lossy_entry *ne = realloc(h->e, nc * sizeof *ne);
         if (!ne)
             return TSDB_ERR_NOMEM;
@@ -184,12 +187,19 @@ static int hist_reserve_locked(lossy_state *ls, uint32_t sid)
     return 0;
 }
 
-static int hist_push(lossy_state *ls, uint32_t sid, int64_t from_ts, const quant_cfg *cfg, bool replace_create)
+static int hist_reserve_locked(lossy_state *ls, uint32_t sid)
+{
+    return hist_reserve_n_locked(ls, sid, 1);
+}
+
+static int hist_push_seq(lossy_state *ls, uint32_t sid, int64_t from_ts, const quant_cfg *cfg, bool replace_create,
+                         uint64_t finer_seq)
 {
     int rc = hist_reserve_locked(ls, sid);
     if (rc)
         return rc;
     lossy_hist *h = &ls->h[sid];
+    bool was_lossy = h->n > 0 && h->e[h->n - 1].cfg.mode != QUANT_NONE;
     if (replace_create) {
         h->n = 0;
     } else if (h->n > 0) {
@@ -200,7 +210,13 @@ static int hist_push(lossy_state *ls, uint32_t sid, int64_t from_ts, const quant
     }
     h->e[h->n].from_ts = from_ts;
     h->e[h->n].cfg = *cfg;
+    h->e[h->n].finer_seq = finer_seq;
     h->n++;
+    bool now_lossy = cfg->mode != QUANT_NONE;
+    if (!was_lossy && now_lossy)
+        ls->active_lossy_series++;
+    else if (was_lossy && !now_lossy && ls->active_lossy_series > 0)
+        ls->active_lossy_series--;
     return 0;
 }
 
@@ -269,39 +285,30 @@ static bool meta_has_lossy_word(int dirfd)
     return (feats & META_REQ_LOSSY) != 0;
 }
 
-static int lossy_read_from(eng *db, bool read_only, uint64_t from_off)
+static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t from_off, bool allow_finer,
+                         bool is_reload)
 {
-    int fd = openat(db->dirfd, LOSSY_FILE, (read_only ? O_RDONLY : O_RDWR) | O_CLOEXEC);
-    if (fd < 0) {
-        if (errno == ENOENT)
-            return 0;
-        return TSDB_ERR_IO;
-    }
     /* M1: LOSSY exists -> META must declare requires=lossy. */
     if (!atomic_load_explicit(&db->lossy_req, memory_order_acquire)) {
         if (!read_only || !meta_has_lossy_word(db->dirfd)) {
             fprintf(stderr, "tsdb: %s/%s exists but META lacks requires=lossy: refused\n", db->dir, LOSSY_FILE);
-            close(fd);
             return TSDB_ERR_CORRUPT;
         }
         atomic_store_explicit(&db->lossy_req, true, memory_order_release);
     }
-    struct stat st;
-    if (fstat(fd, &st) != 0) {
-        close(fd);
-        return TSDB_ERR_IO;
-    }
-    uint64_t fsz = (uint64_t)st.st_size;
-    if (fsz < from_off) {
-        close(fd);
+    if (fsz < from_off)
         return TSDB_ERR_CORRUPT;
-    }
     uint64_t nrecs = (fsz - from_off) / LOSSY_REC_SIZE;
     bool partial_tail = (fsz - from_off) % LOSSY_REC_SIZE != 0;
     uint32_t nseries = eng_series_count(db);
-    uint64_t good_off = from_off;
+    uint64_t applied_off = from_off;
+    uint64_t scan_off = from_off;
+    bool had_prior_deferred = !allow_finer && db->lossy.size < from_off;
+    bool had_deferred = false;
     bool any_lossy = atomic_load_explicit(&db->has_lossy, memory_order_relaxed);
     uint8_t rec[LOSSY_REC_SIZE];
+    uint32_t prev_sid = UINT32_MAX;
+    bool prev_create = false;
     int rc = 0;
 
     for (uint64_t i = 0; i < nrecs; i++) {
@@ -335,7 +342,9 @@ static int lossy_read_from(eng *db, bool read_only, uint64_t from_off)
          * SERIES and pick it up on the next reload (mirrors src/classes.c:317-323). */
         if (sid >= nseries && read_only)
             break;
-        /* S5: trailing create-flagged remnant naming the next uncommitted series id -> cut on writer open. */
+        /* S5: trailing create-flagged remnant naming the next uncommitted series id -> cut on writer open.
+         * Also tolerate a torn/unwritten trailing record after valid create-remnant records when no later record
+         * unpacks validly (e.g. multi-record create pwrite cut by crash). */
         if (sid == nseries && (fl & LOSSY_REC_CREATE)) {
             bool all_remnant = true;
             for (uint64_t j = i + 1; j < nrecs; j++) {
@@ -344,8 +353,23 @@ static int lossy_read_from(eng *db, bool read_only, uint64_t from_off)
                 int64_t ft2;
                 quant_cfg c2;
                 uint16_t fl2;
-                if (pread(fd, rec, LOSSY_REC_SIZE, (off_t)off2) != LOSSY_REC_SIZE ||
-                    !lossy_rec_unpack(rec, off2, &s2, &ft2, &c2, &fl2) || s2 != nseries || !(fl2 & LOSSY_REC_CREATE)) {
+                if (pread(fd, rec, LOSSY_REC_SIZE, (off_t)off2) != LOSSY_REC_SIZE) {
+                    all_remnant = false;
+                    break;
+                }
+                if (!lossy_rec_unpack(rec, off2, &s2, &ft2, &c2, &fl2)) {
+                    /* Invalid record: part of torn tail iff no subsequent record unpacks validly. */
+                    for (uint64_t k = j + 1; k < nrecs; k++) {
+                        uint64_t off3 = from_off + k * LOSSY_REC_SIZE;
+                        if (pread(fd, rec, LOSSY_REC_SIZE, (off_t)off3) == LOSSY_REC_SIZE &&
+                            lossy_rec_unpack(rec, off3, &s2, &ft2, &c2, &fl2)) {
+                            all_remnant = false;
+                            break;
+                        }
+                    }
+                    break;
+                }
+                if (s2 != nseries || !(fl2 & LOSSY_REC_CREATE)) {
                     all_remnant = false;
                     break;
                 }
@@ -370,31 +394,86 @@ static int lossy_read_from(eng *db, bool read_only, uint64_t from_off)
             rc = TSDB_ERR_CORRUPT;
             break;
         }
-        rc = hist_push(&db->lossy, sid, ft, &cfg, (fl & LOSSY_REC_CREATE) != 0);
+        bool is_create = (fl & LOSSY_REC_CREATE) != 0;
+        /* Follower full reload re-scanning past a deferred finer record skips records already applied by an earlier
+         * lossy_reload_nonfiner pass. */
+        if (read_only && sid < db->lossy.cap && off < db->lossy.h[sid].next_off) {
+            prev_sid = sid;
+            prev_create = is_create;
+            scan_off = off + LOSSY_REC_SIZE;
+            if (!had_deferred)
+                applied_off = scan_off;
+            continue;
+        }
+        /* F7/W15: on follower non-finer reload, defer any finer record AND any later record of that same series
+         * without blocking creates or coarser records of other series; follow_refresh applies deferred entries once
+         * the new MANIFEST view is swapped in. */
+        if (!allow_finer && sid < db->lossy.cap && db->lossy.h[sid].deferred) {
+            had_deferred = true;
+            prev_sid = UINT32_MAX;
+            prev_create = false;
+            scan_off = off + LOSSY_REC_SIZE;
+            continue;
+        }
+        /* S3: a create's run is contiguous and precedes every other record of its id; first record of the run
+         * replaces (must start an empty history), subsequent create records of the same contiguous run append. */
+        bool is_create_first = false;
+        if (is_create) {
+            bool same_run = prev_create && prev_sid == sid;
+            if (!same_run) {
+                if (sid < db->lossy.cap && db->lossy.h[sid].n > 0) {
+                    fprintf(stderr, "tsdb: %s create record at offset %llu follows existing history for series %u\n",
+                            LOSSY_FILE, (unsigned long long)off, sid);
+                    rc = TSDB_ERR_CORRUPT;
+                    break;
+                }
+                is_create_first = true;
+            }
+        }
+        uint64_t fseq = 0;
+        if (is_reload && !is_create && sid < db->lossy.cap && db->lossy.h[sid].n > 0) {
+            const quant_cfg *prev_c = &db->lossy.h[sid].e[db->lossy.h[sid].n - 1].cfg;
+            if (lossy_is_finer(stype, prev_c, &cfg)) {
+                if (!allow_finer) {
+                    db->lossy.h[sid].deferred = true;
+                    had_deferred = true;
+                    prev_sid = UINT32_MAX;
+                    prev_create = false;
+                    scan_off = off + LOSSY_REC_SIZE;
+                    continue;
+                }
+                fseq = atomic_fetch_add_explicit(&db->lossy_finer_seq, 1, memory_order_acq_rel) + 1;
+            }
+        }
+        rc = hist_push_seq(&db->lossy, sid, ft, &cfg, is_create_first, fseq);
         if (rc) {
             fprintf(stderr, "tsdb: %s record at offset %llu breaks monotonic history for series %u\n", LOSSY_FILE,
                     (unsigned long long)off, sid);
             break;
         }
+        db->lossy.h[sid].next_off = off + LOSSY_REC_SIZE;
+        prev_sid = sid;
+        prev_create = is_create;
         if (cfg.mode != QUANT_NONE)
             any_lossy = true;
-        good_off = off + LOSSY_REC_SIZE;
+        scan_off = off + LOSSY_REC_SIZE;
+        if (!had_deferred)
+            applied_off = scan_off;
     }
 
     if (rc == 0 && partial_tail && !db->lossy.has_cut && !read_only)
-        rc = lossy_save_tail(&db->lossy, fd, good_off, fsz);
-    /* Always advance size to match every record already pushed into db->lossy.h so a reload never replays them. */
-    db->lossy.size = good_off;
+        rc = lossy_save_tail(&db->lossy, fd, applied_off, fsz);
+    /* Advance cursors: size stays at the first deferred record (if any), nonfiner_size tracks the full scanned prefix. */
+    if (!had_prior_deferred)
+        db->lossy.size = applied_off;
+    if (scan_off > db->lossy.nonfiner_size)
+        db->lossy.nonfiner_size = scan_off;
+    if (allow_finer && rc == 0 && applied_off >= db->lossy.nonfiner_size) {
+        for (size_t s = 0; s < db->lossy.cap; s++)
+            db->lossy.h[s].deferred = false;
+    }
     if (any_lossy)
         atomic_store_explicit(&db->has_lossy, true, memory_order_release);
-    if (rc == 0 && !read_only) {
-        if (db->lossy.fd >= 0)
-            close(db->lossy.fd);
-        db->lossy.fd = fd;
-        fd = -1;
-    }
-    if (fd >= 0)
-        close(fd);
     return rc;
 }
 
@@ -402,12 +481,30 @@ int lossy_open(eng *db, bool read_only)
 {
     db->lossy.fd = -1;
     db->lossy.size = 0;
+    db->lossy.nonfiner_size = 0;
     db->lossy.has_cut = false;
     db->lossy.cut_len = 0;
     db->lossy.cut_tail = NULL;
     db->lossy.cut_tail_len = 0;
     db->lossy.broken = false;
-    return lossy_read_from(db, read_only, 0);
+    db->lossy.pin_sticky = false;
+    db->lossy.active_lossy_series = 0;
+    int fd = openat(db->dirfd, LOSSY_FILE, (read_only ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : TSDB_ERR_IO;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return TSDB_ERR_IO;
+    }
+    int rc = lossy_read_fd(db, fd, (uint64_t)st.st_size, read_only, 0, true, false);
+    if (rc == 0 && !read_only) {
+        db->lossy.fd = fd;
+        fd = -1;
+    }
+    if (fd >= 0)
+        close(fd);
+    return rc;
 }
 
 int lossy_cut_tail(eng *db)
@@ -426,6 +523,7 @@ int lossy_cut_tail(eng *db)
     if (db->opt.fsync && tsdb_fdatasync(db->lossy.fd) != 0)
         return TSDB_ERR_IO;
     db->lossy.size = db->lossy.cut_len;
+    db->lossy.nonfiner_size = db->lossy.cut_len;
     db->lossy.has_cut = false;
     free(db->lossy.cut_tail);
     db->lossy.cut_tail = NULL;
@@ -442,12 +540,44 @@ void lossy_close(eng *db)
     lossy_free_entries(&db->lossy);
 }
 
-int lossy_reload(eng *db)
+static int lossy_reload_impl(eng *db, bool allow_finer)
 {
+    /* Open first, then fstat(fd): revalidates the file size on NFS instead of trusting a cached fstatat attribute. */
+    int fd = openat(db->dirfd, LOSSY_FILE, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : TSDB_ERR_IO;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return TSDB_ERR_IO;
+    }
+    uint64_t fsz = (uint64_t)st.st_size;
     pthread_rwlock_wrlock(&db->lossy_rw);
-    int rc = lossy_read_from(db, true, db->lossy.size);
+    uint64_t start_off = allow_finer ? db->lossy.size : db->lossy.nonfiner_size;
+    int rc = fsz == start_off ? 0 : lossy_read_fd(db, fd, fsz, true, start_off, allow_finer, true);
     pthread_rwlock_unlock(&db->lossy_rw);
+    close(fd);
     return rc;
+}
+
+int lossy_reload(eng *db) { return lossy_reload_impl(db, true); }
+
+int lossy_reload_nonfiner(eng *db) { return lossy_reload_impl(db, false); }
+
+bool lossy_has_deferred(const eng *db)
+{
+    pthread_rwlock_rdlock(&((eng *)db)->lossy_rw);
+    bool d = db->lossy.size < db->lossy.nonfiner_size;
+    pthread_rwlock_unlock(&((eng *)db)->lossy_rw);
+    return d;
+}
+
+bool lossy_series_deferred(const eng *db, uint32_t sid)
+{
+    pthread_rwlock_rdlock(&((eng *)db)->lossy_rw);
+    bool d = sid < db->lossy.cap && db->lossy.h[sid].deferred;
+    pthread_rwlock_unlock(&((eng *)db)->lossy_rw);
+    return d;
 }
 
 uint64_t lossy_file_size(eng *db)
@@ -627,17 +757,66 @@ static int64_t lossy_newest_row(eng *db, uint32_t sid)
     return best;
 }
 
+/* ---- C1 WAL segment pin & W12 replay floor helpers ---- */
+
+/* C1: Pin the leader's WAL from before emitting MK_LOSSY until LOSSY (and SERIES on create) are synced,
+ * so no concurrent flush can mark the marker's segment in RSTATE.kept or unlink it. */
+static void lossy_pin_begin(eng *db)
+{
+    if (!eng_jr(db) || db->rp || db->lossy.pin_sticky)
+        return; /* sticky pin from an earlier INDETERMINATE stays at its lower fno until eng_close */
+    pthread_mutex_lock(&db->buf_lock);
+    uint64_t pin = db->fno_next;
+    pthread_mutex_unlock(&db->buf_lock);
+    atomic_store_explicit(&db->lead_lossy_pin, pin ? pin : 1, memory_order_release);
+}
+
+static void lossy_pin_end(eng *db, int rc)
+{
+    if (!eng_jr(db) || db->rp)
+        return;
+    /* A deposed leader (TSDB_ERR_INDETERMINATE) keeps the pin sticky until eng_close (C1). */
+    if (rc == TSDB_ERR_INDETERMINATE) {
+        db->lossy.pin_sticky = true;
+        return;
+    }
+    if (!db->lossy.pin_sticky)
+        atomic_store_explicit(&db->lead_lossy_pin, 0, memory_order_release);
+}
+
+/* W12: On a replicated leader, a finer change immediately returns TSDB_ERR_UNAVAILABLE while the members'
+ * replay floor is unknown (0) or below wtail_from. */
+static bool lossy_leader_floor_ready(eng *db)
+{
+    if (!eng_jr(db) || db->rp)
+        return true;
+    uint64_t fl = atomic_load_explicit(&db->lead_floor, memory_order_acquire);
+    pthread_mutex_lock(&db->lock);
+    uint64_t wf = db->wtail_from;
+    pthread_mutex_unlock(&db->lock);
+    return fl != 0 && fl >= wf;
+}
+
 /* ---- Create and Set operations ---- */
 
 struct create_lossy_ctx {
     eng *db;
-    quant_cfg cfg;
-    int64_t from_ts;
+    const char *name;
+    size_t name_len;
+    int type;
+    uint8_t sflags;
+    const quant_cfg *cfgs;
+    const int64_t *from_ts;
+    size_t nhist;
+    bool is_replica_apply;
+    uint64_t expected_off; /* replica apply only */
+    bool pinned;
+    bool locked;
 };
 
 /* Reserves memory before persisting a record, then commits to memory (fail-stop if memory commit ever fails). */
 static int lossy_persist_and_push_locked(eng *db, uint32_t sid, int64_t from_ts, const quant_cfg *cfg,
-                                         uint16_t rec_flags)
+                                         uint16_t rec_flags, uint64_t finer_seq)
 {
     pthread_rwlock_wrlock(&db->lossy_rw);
     int rc = hist_reserve_locked(&db->lossy, sid);
@@ -648,7 +827,7 @@ static int lossy_persist_and_push_locked(eng *db, uint32_t sid, int64_t from_ts,
     if (rc != 0)
         return rc;
     pthread_rwlock_wrlock(&db->lossy_rw);
-    rc = hist_push(&db->lossy, sid, from_ts, cfg, (rec_flags & LOSSY_REC_CREATE) != 0);
+    rc = hist_push_seq(&db->lossy, sid, from_ts, cfg, (rec_flags & LOSSY_REC_CREATE) != 0, finer_seq);
     pthread_rwlock_unlock(&db->lossy_rw);
     if (rc != 0) {
         db->lossy.broken = true;
@@ -660,63 +839,261 @@ static int lossy_persist_and_push_locked(eng *db, uint32_t sid, int64_t from_ts,
     return 0;
 }
 
+/* S5/S6: Runs under series.append_lock. Acquires lossy_lock and KEEPS IT HELD across SERIES write+fdatasync
+ * until create_lossy_post_sync releases it, so a create's LOSSY records are always the trailing records at crash. */
 static int create_lossy_pre_sync(void *vctx, uint32_t next_id)
 {
     struct create_lossy_ctx *c = vctx;
     eng *db = c->db;
+    int rc = 0;
+
+    if (!c->is_replica_apply && db->leader_open && !db->rp && !eng_jr(db))
+        return TSDB_ERR_UNAVAILABLE;
+
     pthread_mutex_lock(&db->lossy_lock);
-    int rc = lossy_persist_and_push_locked(db, next_id, c->from_ts, &c->cfg, LOSSY_REC_CREATE);
-    pthread_mutex_unlock(&db->lossy_lock);
+    c->locked = true;
+
+    if (eng_check(db) != 0 || db->lossy.broken) {
+        rc = TSDB_ERR_IO;
+        goto fail;
+    }
+
+    /* Pre-allocate history capacity and record buffer before marker / disk writes. */
+    pthread_rwlock_wrlock(&db->lossy_rw);
+    rc = hist_reserve_n_locked(&db->lossy, next_id, (uint32_t)c->nhist);
+    pthread_rwlock_unlock(&db->lossy_rw);
+    if (rc != 0)
+        goto fail;
+
+    rc = lossy_ensure_file_locked(db);
+    if (rc != 0)
+        goto fail;
+
+    uint64_t off = db->lossy.size;
+    size_t total_bytes = c->nhist * LOSSY_REC_SIZE;
+    uint8_t *recs = malloc(total_bytes);
+    if (!recs) {
+        rc = TSDB_ERR_NOMEM;
+        goto fail;
+    }
+    for (size_t i = 0; i < c->nhist; i++)
+        lossy_rec_pack(recs + i * LOSSY_REC_SIZE, off + i * LOSSY_REC_SIZE, next_id, c->from_ts[i], &c->cfgs[i],
+                       LOSSY_REC_CREATE);
+
+    if (c->is_replica_apply) {
+        if (c->expected_off < db->lossy.size) {
+            /* Partial replay: verify already-written LOSSY records match marker byte-for-byte. */
+            if (c->expected_off + total_bytes > db->lossy.size) {
+                free(recs);
+                rc = TSDB_ERR_CORRUPT;
+                goto fail;
+            }
+            for (size_t i = 0; i < c->nhist; i++)
+                lossy_rec_pack(recs + i * LOSSY_REC_SIZE, c->expected_off + i * LOSSY_REC_SIZE, next_id,
+                               c->from_ts[i], &c->cfgs[i], LOSSY_REC_CREATE);
+            uint8_t *have = malloc(total_bytes);
+            if (!have) {
+                free(recs);
+                rc = TSDB_ERR_NOMEM;
+                goto fail;
+            }
+            ssize_t r = db->lossy.fd >= 0 ? pread(db->lossy.fd, have, total_bytes, (off_t)c->expected_off) : -1;
+            bool ok = r == (ssize_t)total_bytes && memcmp(have, recs, total_bytes) == 0;
+            free(have);
+            free(recs);
+            if (!ok) {
+                rc = TSDB_ERR_CORRUPT;
+                goto fail;
+            }
+            goto install;
+        }
+        if (c->expected_off != db->lossy.size) {
+            fprintf(stderr, "tsdb: %s: leader's LOSSY create is at offset %" PRIu64 ", replica ends at %" PRIu64 "\n",
+                    db->dir, c->expected_off, db->lossy.size);
+            free(recs);
+            rc = TSDB_ERR_CORRUPT;
+            goto fail;
+        }
+    } else if (eng_jr(db) && !db->rp) {
+        /* S5: Emit ONE MK_LOSSY(MK_LOSSY_CREATE) carrying series metadata + whole history, with ZERO MK_SERIES. */
+        uint8_t *hbuf = malloc(c->nhist * MK_LOSSY_HIST_ENTRY);
+        if (!hbuf) {
+            free(recs);
+            rc = TSDB_ERR_NOMEM;
+            goto fail;
+        }
+        for (size_t i = 0; i < c->nhist; i++)
+            mk_lossy_hist_put(hbuf, (uint32_t)i, c->cfgs[i].mode, c->cfgs[i].exp, c->from_ts[i], c->cfgs[i].band);
+        mk m;
+        memset(&m, 0, sizeof m);
+        m.type = MK_LOSSY;
+        m.flags = MK_LOSSY_CREATE;
+        m.span = 1;
+        m.u.lossy = (mk_lossy){
+            .series = next_id,
+            .record_off = off,
+            .vtype = (uint32_t)c->type,
+            .sflags = c->sflags,
+            .name = c->name,
+            .name_len = (uint32_t)c->name_len,
+            .nhist = (uint32_t)c->nhist,
+            .hist = hbuf,
+        };
+        lossy_pin_begin(db);
+        c->pinned = true;
+        rc = jr_markers(db, &m, 1, "a LOSSY create marker was appended but its commit point did not come");
+        free(hbuf);
+        if (rc != 0) {
+            free(recs);
+            goto fail;
+        }
+    }
+
+    ssize_t wr = pwrite(db->lossy.fd, recs, total_bytes, (off_t)off);
+    free(recs);
+    if (wr != (ssize_t)total_bytes || (db->opt.fsync && tsdb_fdatasync(db->lossy.fd) != 0)) {
+        db->lossy.broken = true;
+        eng_fail(db, "append to LOSSY", wr >= 0 && wr != (ssize_t)total_bytes ? ENOSPC : errno);
+        rc = TSDB_ERR_IO;
+        goto fail;
+    }
+    db->lossy.size = off + total_bytes;
+
+install:;
+    bool any_lossy = false;
+    pthread_rwlock_wrlock(&db->lossy_rw);
+    for (size_t i = 0; i < c->nhist; i++) {
+        int prc = hist_push_seq(&db->lossy, next_id, c->from_ts[i], &c->cfgs[i], i == 0, 0);
+        if (prc != 0) {
+            pthread_rwlock_unlock(&db->lossy_rw);
+            db->lossy.broken = true;
+            eng_fail(db, "update LOSSY history after durable append", prc == TSDB_ERR_NOMEM ? ENOMEM : EIO);
+            rc = TSDB_ERR_IO;
+            goto fail;
+        }
+        if (c->cfgs[i].mode != QUANT_NONE)
+            any_lossy = true;
+    }
+    pthread_rwlock_unlock(&db->lossy_rw);
+    if (any_lossy)
+        atomic_store_explicit(&db->has_lossy, true, memory_order_release);
+    /* Return 0 with lossy_lock STILL HELD; create_lossy_post_sync unlocks it after SERIES sync. */
+    return 0;
+
+fail:
+    if (c->pinned) {
+        lossy_pin_end(db, rc);
+        c->pinned = false;
+    }
+    if (c->locked) {
+        pthread_mutex_unlock(&db->lossy_lock);
+        c->locked = false;
+    }
+    return rc;
+}
+
+static void create_lossy_post_sync(void *vctx, int rc)
+{
+    struct create_lossy_ctx *c = vctx;
+    if (c->pinned) {
+        lossy_pin_end(c->db, rc);
+        c->pinned = false;
+    }
+    if (c->locked) {
+        pthread_mutex_unlock(&c->db->lossy_lock);
+        c->locked = false;
+    }
+}
+
+int eng_series_create_lossy_history(eng *db, const char *name, int type, uint32_t flags, const tsdb_lossy *hist,
+                                    size_t nhist, uint32_t *id)
+{
+    if (!hist || nhist == 0)
+        return eng_series_ex(db, name, type, (uint8_t)flags, id);
+    if (nhist == 1 && hist[0].mode == TSDB_LOSSY_NONE)
+        return eng_series_ex(db, name, type, (uint8_t)flags, id);
+    if (db->opt.read_only || db->rp)
+        return TSDB_ERR_READONLY;
+    if (db->leader_open && !db->rp && !eng_jr(db))
+        return TSDB_ERR_UNAVAILABLE;
+    if (!name || !name[0] || strlen(name) > MK_SNAME_MAX || nhist > TSDB_LOSSY_HISTORY_MAX)
+        return TSDB_ERR_INVALID;
+    if (type != TSDB_FLOAT32 && type != TSDB_FLOAT64)
+        return TSDB_ERR_INVALID;
+    if (!series_flags_valid(type, (uint8_t)flags))
+        return TSDB_ERR_INVALID;
+
+    quant_cfg stack_cfgs[16];
+    int64_t stack_fts[16];
+    quant_cfg *cfgs = nhist <= 16 ? stack_cfgs : malloc(nhist * sizeof *cfgs);
+    int64_t *fts = nhist <= 16 ? stack_fts : malloc(nhist * sizeof *fts);
+    if (!cfgs || !fts) {
+        if (cfgs != stack_cfgs)
+            free(cfgs);
+        if (fts != stack_fts)
+            free(fts);
+        return TSDB_ERR_NOMEM;
+    }
+    bool any_lossy = false;
+    int rc = 0;
+    for (size_t i = 0; i < nhist; i++) {
+        if (hist[i].from_ts == INT64_MAX || (i > 0 && hist[i].from_ts <= hist[i - 1].from_ts) ||
+            !lossy_from_api(type, &hist[i], &cfgs[i])) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        fts[i] = hist[i].from_ts;
+        if (cfgs[i].mode != QUANT_NONE)
+            any_lossy = true;
+    }
+    if (rc == 0)
+        rc = eng_check(db);
+    if (rc == 0 && any_lossy && !atomic_load_explicit(&db->has_lossy, memory_order_acquire)) {
+        /* W4: set has_lossy under flush_lock before series.append_lock/lossy_lock. */
+        pthread_mutex_lock(&db->flush_lock);
+        atomic_store_explicit(&db->has_lossy, true, memory_order_release);
+        pthread_mutex_unlock(&db->flush_lock);
+    }
+    if (rc == 0) {
+        struct create_lossy_ctx ctx = {
+            .db = db,
+            .name = name,
+            .name_len = strlen(name),
+            .type = type,
+            .sflags = (uint8_t)flags,
+            .cfgs = cfgs,
+            .from_ts = fts,
+            .nhist = nhist,
+            .is_replica_apply = false,
+        };
+        bool created = false;
+        rc = eng_series_ex_hook(db, name, type, (uint8_t)flags, id, &created, create_lossy_pre_sync,
+                                create_lossy_post_sync, &ctx);
+        if (rc == 0 && !created) {
+            /* Existing series: accept idempotent retry iff its full history matches requested history. */
+            pthread_rwlock_rdlock(&db->lossy_rw);
+            bool match = (*id < db->lossy.cap && db->lossy.h[*id].n == nhist);
+            for (size_t i = 0; match && i < nhist; i++) {
+                const lossy_entry *e = &db->lossy.h[*id].e[i];
+                match = e->from_ts == fts[i] && quant_cfg_equal(&e->cfg, &cfgs[i]);
+            }
+            pthread_rwlock_unlock(&db->lossy_rw);
+            if (!match)
+                rc = TSDB_ERR_INVALID;
+        }
+    }
+    if (cfgs != stack_cfgs)
+        free(cfgs);
+    if (fts != stack_fts)
+        free(fts);
     return rc;
 }
 
 int eng_series_create_lossy(eng *db, const char *name, int type, uint32_t flags, const tsdb_lossy *lossy, uint32_t *id)
 {
     if (!lossy || lossy->mode == TSDB_LOSSY_NONE)
-        return eng_series_ex(db, name, type, flags, id);
-    if (db->opt.read_only || db->rp)
-        return TSDB_ERR_READONLY;
-    /* Track L4a will add S5 single-marker replication; refuse replicated leaders until then so two-marker
-     * split-brain (MK_SERIES committed before MK_LOSSY) can never occur. */
-    if (eng_jr(db) || db->leader_open) {
-        fprintf(stderr, "tsdb: %s: opt-in lossy series on replicated cluster volumes is not yet supported\n", db->dir);
-        return TSDB_ERR_INVALID;
-    }
-    if (lossy->from_ts == INT64_MAX)
-        return TSDB_ERR_INVALID;
-    quant_cfg cfg;
-    if (!lossy_from_api(type, lossy, &cfg))
-        return TSDB_ERR_INVALID;
-    int rc = eng_check(db);
-    if (rc)
-        return rc;
-
-    /* Ensure has_lossy setup obeys W4: if first lossy series on this volume, take flush_lock briefly
-     * before series.append_lock/lossy_lock so in-flight flushes see consistent state. */
-    if (!atomic_load_explicit(&db->has_lossy, memory_order_acquire)) {
-        pthread_mutex_lock(&db->flush_lock);
-        atomic_store_explicit(&db->has_lossy, true, memory_order_release);
-        pthread_mutex_unlock(&db->flush_lock);
-    }
-
-    struct create_lossy_ctx ctx = {db, cfg, lossy->from_ts};
-    bool created = false;
-    rc = eng_series_ex_hook(db, name, type, (uint8_t)flags, id, &created, create_lossy_pre_sync, &ctx);
-    if (rc != 0)
-        return rc;
-    if (!created) {
-        /* Existing series: accept idempotent retry iff its single history entry matches requested setting. */
-        pthread_rwlock_rdlock(&db->lossy_rw);
-        bool match = false;
-        if (*id < db->lossy.cap && db->lossy.h[*id].n == 1) {
-            const lossy_entry *e = &db->lossy.h[*id].e[0];
-            match = e->from_ts == lossy->from_ts && quant_cfg_equal(&e->cfg, &cfg);
-        }
-        pthread_rwlock_unlock(&db->lossy_rw);
-        if (!match)
-            return TSDB_ERR_INVALID;
-    }
-    return 0;
+        return eng_series_ex(db, name, type, (uint8_t)flags, id);
+    return eng_series_create_lossy_history(db, name, type, flags, lossy, 1, id);
 }
 
 int eng_series_set_lossy_preflight(eng *db, uint32_t sid, const tsdb_lossy *lossy, bool *need_write,
@@ -727,10 +1104,8 @@ int eng_series_set_lossy_preflight(eng *db, uint32_t sid, const tsdb_lossy *loss
         *noop_from_ts = INT64_MIN;
     if (db->opt.read_only || db->rp)
         return TSDB_ERR_READONLY;
-    if (eng_jr(db) || db->leader_open) {
-        fprintf(stderr, "tsdb: %s: opt-in lossy series on replicated cluster volumes is not yet supported\n", db->dir);
-        return TSDB_ERR_INVALID;
-    }
+    if (db->leader_open && !db->rp && !eng_jr(db))
+        return TSDB_ERR_UNAVAILABLE;
     if (!lossy || lossy->from_ts == INT64_MAX)
         return TSDB_ERR_INVALID;
     int rc = eng_check(db);
@@ -769,7 +1144,8 @@ int eng_series_set_lossy_preflight(eng *db, uint32_t sid, const tsdb_lossy *loss
     return 0;
 }
 
-int eng_series_set_lossy(eng *db, uint32_t sid, const tsdb_lossy *lossy, int64_t *eff_from_ts)
+static int eng_series_set_lossy_impl(eng *db, uint32_t sid, const tsdb_lossy *lossy, int64_t *eff_from_ts,
+                                     bool publish_manifest)
 {
     bool need_write = false;
     int64_t noop_ft = INT64_MIN;
@@ -852,16 +1228,23 @@ int eng_series_set_lossy(eng *db, uint32_t sid, const tsdb_lossy *lossy, int64_t
                     return TSDB_ERR_INVALID;
                 }
             }
-            rc = lossy_persist_and_push_locked(db, sid, ft, &new_cfg, 0);
+            lossy_pin_begin(db);
+            rc = lossy_persist_and_push_locked(db, sid, ft, &new_cfg, 0, 0);
+            lossy_pin_end(db, rc);
             pthread_mutex_unlock(&db->lossy_lock);
             if (rc == 0) {
-                manifest_publish(db);
+                if (publish_manifest)
+                    manifest_publish(db);
                 if (eff_from_ts)
                     *eff_from_ts = ft;
             }
             return rc;
         }
     }
+
+    /* W12: On a leader, immediately refuse finer change if replay floor < wtail_from (never block). */
+    if (!lossy_leader_floor_ready(db))
+        return TSDB_ERR_UNAVAILABLE;
 
     /* W8/W9: Finer change (including back to TSDB_LOSSY_NONE).
      * Lock order: flush_lock > cls_rw (write) > lossy_lock.
@@ -882,10 +1265,18 @@ int eng_series_set_lossy(eng *db, uint32_t sid, const tsdb_lossy *lossy, int64_t
     }
     pthread_mutex_lock(&db->lossy_lock);
 
+    /* Re-check W12 under flush_lock/lossy_lock. */
+    if (!lossy_leader_floor_ready(db)) {
+        pthread_mutex_unlock(&db->lossy_lock);
+        pthread_rwlock_unlock(&db->cls_rw);
+        pthread_mutex_unlock(&db->flush_lock);
+        return TSDB_ERR_UNAVAILABLE;
+    }
+
     /* Publish affected series id and turn lossy_gen odd under buf_lock (W5). */
     pthread_mutex_lock(&db->buf_lock);
-    db->lossy.active_finer_sid = sid;
-    db->lossy.has_active_finer = true;
+    db->lossy.active_finer_sids = &sid;
+    db->lossy.active_finer_n = 1;
     atomic_fetch_add_explicit(&db->lossy_gen, 1, memory_order_release); /* even -> odd */
     pthread_mutex_unlock(&db->buf_lock);
 
@@ -921,13 +1312,15 @@ int eng_series_set_lossy(eng *db, uint32_t sid, const tsdb_lossy *lossy, int64_t
         }
         if (rc == 0) {
             ft = (lossy->from_ts == TSDB_LOSSY_TS_NOW || lossy->from_ts < min_ft) ? min_ft : lossy->from_ts;
-            rc = lossy_persist_and_push_locked(db, sid, ft, &new_cfg, 0);
+            uint64_t fseq = atomic_fetch_add_explicit(&db->lossy_finer_seq, 1, memory_order_acq_rel) + 1;
+            rc = lossy_persist_and_push_locked(db, sid, ft, &new_cfg, 0, fseq);
         }
     }
 
     /* Always restore lossy_gen to even before releasing locks (W8). */
     pthread_mutex_lock(&db->buf_lock);
-    db->lossy.has_active_finer = false;
+    db->lossy.active_finer_sids = NULL;
+    db->lossy.active_finer_n = 0;
     atomic_fetch_add_explicit(&db->lossy_gen, 1, memory_order_release); /* odd -> even */
     pthread_cond_broadcast(&db->lossy_cv);
     pthread_mutex_unlock(&db->buf_lock);
@@ -937,11 +1330,57 @@ int eng_series_set_lossy(eng *db, uint32_t sid, const tsdb_lossy *lossy, int64_t
     pthread_mutex_unlock(&db->flush_lock);
 
     if (rc == 0) {
-        manifest_publish(db);
+        if (publish_manifest)
+            manifest_publish(db);
         if (eff_from_ts)
             *eff_from_ts = ft;
     }
     return rc;
+}
+
+int eng_series_set_lossy(eng *db, uint32_t sid, const tsdb_lossy *lossy, int64_t *eff_from_ts)
+{
+    return eng_series_set_lossy_impl(db, sid, lossy, eff_from_ts, true);
+}
+
+int eng_series_set_lossy_batch(eng *db, const uint32_t *sids, size_t n, const tsdb_lossy *lossy, int64_t *eff_from_ts,
+                               size_t *done)
+{
+    if (done)
+        *done = 0;
+    if (!sids || n == 0 || !lossy)
+        return TSDB_ERR_INVALID;
+    /* Validate every sid in the batch before mutating anything. */
+    for (size_t i = 0; i < n; i++) {
+        bool nw = false;
+        int rc = eng_series_set_lossy_preflight(db, sids[i], lossy, &nw, NULL);
+        if (rc != 0)
+            return rc;
+    }
+    size_t completed = 0;
+    int err = 0;
+    for (size_t i = 0; i < n; i++) {
+        int64_t ft = INT64_MIN;
+        int rc = eng_series_set_lossy_impl(db, sids[i], lossy, &ft, false);
+        if (rc != 0) {
+            err = rc;
+            break;
+        }
+        if (eff_from_ts)
+            eff_from_ts[i] = ft;
+        completed++;
+    }
+    /* Publish MANIFEST once for the whole batch (if anything was applied). */
+    if (completed > 0 && err != TSDB_ERR_INDETERMINATE)
+        manifest_publish(db);
+    if (done)
+        *done = completed;
+    if (err != 0) {
+        if (err == TSDB_ERR_INDETERMINATE)
+            return TSDB_ERR_INDETERMINATE; /* W13: never mask indeterminate */
+        return completed > 0 ? TSDB_ERR_PARTIAL : err;
+    }
+    return 0;
 }
 
 int eng_series_lossy_get(eng *db, uint32_t sid, tsdb_lossy *out)
@@ -1153,27 +1592,90 @@ bool lossy_small_check_locked(eng *db, uint64_t gen_before, const uint32_t *seri
     if ((gen_before & 1u) == 0 && cur == gen_before)
         return true;
     /* (c) cur is odd, cur == gen_before or cur == gen_before + 1, and none of our series is affected */
-    if ((cur & 1u) != 0 && (cur == gen_before || cur == gen_before + 1) && db->lossy.has_active_finer) {
-        uint32_t af = db->lossy.active_finer_sid;
+    if ((cur & 1u) != 0 && (cur == gen_before || cur == gen_before + 1) && db->lossy.active_finer_n > 0) {
+        const uint32_t *af = db->lossy.active_finer_sids;
+        size_t afn = db->lossy.active_finer_n;
+        bool hit = false;
         if (!series) {
-            if (cs != af)
-                return true;
-        } else {
-            bool hit = false;
-            for (size_t i = 0; i < n; i++) {
-                if (series[i] == af) {
+            for (size_t k = 0; k < afn; k++)
+                if (cs == af[k]) {
                     hit = true;
                     break;
                 }
-            }
-            if (!hit)
-                return true;
+        } else {
+            for (size_t i = 0; i < n && !hit; i++)
+                for (size_t k = 0; k < afn; k++)
+                    if (series[i] == af[k]) {
+                        hit = true;
+                        break;
+                    }
         }
+        if (!hit)
+            return true;
     }
     /* Wait while odd, then caller re-rounds from caller's original values (W5). */
     while ((atomic_load_explicit(&db->lossy_gen, memory_order_acquire) & 1u) != 0)
         pthread_cond_wait(&db->lossy_cv, &db->buf_lock);
     return false;
+}
+
+void lossy_note_qstats(eng *db, uint32_t sid, int64_t start, int64_t end, uint64_t snap_finer_seq)
+{
+    if (!cur_qstats || cur_qstats_probe || start >= end)
+        return;
+    if (LIKELY(!atomic_load_explicit(&db->has_lossy, memory_order_acquire)))
+        return;
+    if (sid >= eng_series_count(db))
+        return;
+    int type = series_type(&db->series, sid);
+    double ma = 0.0, mr = 0.0;
+    uint32_t fl = 0;
+    pthread_rwlock_rdlock(&db->lossy_rw);
+    if (sid < db->lossy.cap && db->lossy.h[sid].n > 0) {
+        const lossy_hist *h = &db->lossy.h[sid];
+        /* W15: skip any finer entry installed after snap_finer_seq; extend prior entry's hi past skipped entries. */
+        for (uint32_t i = 0; i < h->n; i++) {
+            if (h->e[i].finer_seq > snap_finer_seq)
+                continue;
+            int64_t lo = h->e[i].from_ts;
+            int64_t hi = INT64_MAX;
+            for (uint32_t j = i + 1; j < h->n; j++) {
+                if (h->e[j].finer_seq <= snap_finer_seq) {
+                    hi = h->e[j].from_ts;
+                    break;
+                }
+            }
+            if (hi <= start || lo >= end)
+                continue;
+            const quant_cfg *c = &h->e[i].cfg;
+            if (c->mode == QUANT_NONE)
+                continue;
+            if (c->mode == QUANT_MANTISSA) {
+                double r = quant_rel_error(c);
+                if (r > mr)
+                    mr = r;
+                fl |= TSDB_LOSSY_F_REL;
+            } else {
+                double a = quant_abs_error(type, c);
+                if (a > ma)
+                    ma = a;
+                fl |= TSDB_LOSSY_F_ABS;
+            }
+        }
+    }
+    pthread_rwlock_unlock(&db->lossy_rw);
+    if (fl)
+        qstats_note_lossy(cur_qstats, ma, mr, fl);
+}
+
+uint64_t eng_lossy_series_count(eng *db)
+{
+    if (!db || !atomic_load_explicit(&db->has_lossy, memory_order_acquire))
+        return 0;
+    pthread_rwlock_rdlock(&db->lossy_rw);
+    uint64_t cnt = db->lossy.active_lossy_series;
+    pthread_rwlock_unlock(&db->lossy_rw);
+    return cnt;
 }
 
 double lossy_bound_hint(eng *db, uint32_t sid, int64_t tmin, int64_t tmax)
@@ -1198,6 +1700,99 @@ double lossy_bound_hint(eng *db, uint32_t sid, int64_t tmin, int64_t tmax)
     return e;
 }
 
+int lossy_apply_create_marker(eng *db, const mk_lossy *ml)
+{
+    if (!ml || ml->nhist == 0 || ml->nhist > TSDB_LOSSY_HISTORY_MAX || !ml->hist || !ml->name || ml->name_len == 0)
+        return TSDB_ERR_CORRUPT;
+    if (ml->record_off % LOSSY_REC_SIZE != 0)
+        return TSDB_ERR_CORRUPT;
+    if (ml->vtype != TSDB_FLOAT32 && ml->vtype != TSDB_FLOAT64)
+        return TSDB_ERR_CORRUPT;
+    quant_cfg stack_cfgs[16];
+    int64_t stack_fts[16];
+    quant_cfg *cfgs = ml->nhist <= 16 ? stack_cfgs : malloc(ml->nhist * sizeof *cfgs);
+    int64_t *fts = ml->nhist <= 16 ? stack_fts : malloc(ml->nhist * sizeof *fts);
+    if (!cfgs || !fts) {
+        if (cfgs != stack_cfgs)
+            free(cfgs);
+        if (fts != stack_fts)
+            free(fts);
+        return TSDB_ERR_NOMEM;
+    }
+    bool any_lossy = false;
+    int rc = 0;
+    for (uint32_t i = 0; i < ml->nhist; i++) {
+        uint8_t em;
+        int8_t ee;
+        int64_t ft;
+        double eb;
+        mk_lossy_hist_get(ml->hist, i, &em, &ee, &ft, &eb);
+        cfgs[i] = (quant_cfg){.mode = em, .exp = ee, .band = eb};
+        fts[i] = ft;
+        if (ft == INT64_MAX || (i > 0 && ft <= fts[i - 1]) || !quant_cfg_valid((int)ml->vtype, &cfgs[i])) {
+            rc = TSDB_ERR_CORRUPT;
+            break;
+        }
+        if (cfgs[i].mode != QUANT_NONE)
+            any_lossy = true;
+    }
+    if (rc == 0 && any_lossy && !atomic_load_explicit(&db->has_lossy, memory_order_acquire)) {
+        pthread_mutex_lock(&db->flush_lock);
+        atomic_store_explicit(&db->has_lossy, true, memory_order_release);
+        pthread_mutex_unlock(&db->flush_lock);
+    }
+    if (rc == 0) {
+        uint32_t count = eng_series_count(db);
+        if (ml->series < count) {
+            /* Idempotent replay: verify SERIES entry matches AND LOSSY bytes at record_off match. */
+            rc = eng_series_apply_hook(db, ml->name, ml->name_len, (int)ml->vtype, ml->sflags, ml->series, NULL, NULL,
+                                       NULL);
+            if (rc == 0) {
+                size_t total = (size_t)ml->nhist * LOSSY_REC_SIZE;
+                uint8_t *want = malloc(total);
+                uint8_t *have = malloc(total);
+                if (!want || !have) {
+                    rc = TSDB_ERR_NOMEM;
+                } else {
+                    for (uint32_t i = 0; i < ml->nhist; i++)
+                        lossy_rec_pack(want + (size_t)i * LOSSY_REC_SIZE, ml->record_off + (uint64_t)i * LOSSY_REC_SIZE,
+                                       ml->series, fts[i], &cfgs[i], LOSSY_REC_CREATE);
+                    pthread_mutex_lock(&db->lossy_lock);
+                    ssize_t r = (db->lossy.fd >= 0 && ml->record_off + total <= db->lossy.size)
+                                    ? pread(db->lossy.fd, have, total, (off_t)ml->record_off)
+                                    : -1;
+                    pthread_mutex_unlock(&db->lossy_lock);
+                    if (r != (ssize_t)total || memcmp(have, want, total) != 0)
+                        rc = TSDB_ERR_CORRUPT;
+                }
+                free(want);
+                free(have);
+            }
+        } else {
+            /* S6: Run writer's create under series.append_lock > lossy_lock without marker emission. */
+            struct create_lossy_ctx ctx = {
+                .db = db,
+                .name = ml->name,
+                .name_len = ml->name_len,
+                .type = (int)ml->vtype,
+                .sflags = ml->sflags,
+                .cfgs = cfgs,
+                .from_ts = fts,
+                .nhist = ml->nhist,
+                .is_replica_apply = true,
+                .expected_off = ml->record_off,
+            };
+            rc = eng_series_apply_hook(db, ml->name, ml->name_len, (int)ml->vtype, ml->sflags, ml->series,
+                                       create_lossy_pre_sync, create_lossy_post_sync, &ctx);
+        }
+    }
+    if (cfgs != stack_cfgs)
+        free(cfgs);
+    if (fts != stack_fts)
+        free(fts);
+    return rc;
+}
+
 int lossy_apply_marker(eng *db, const mk_lossy *ml)
 {
     if (!ml || (ml->rec_flags & ~(uint16_t)LOSSY_REC_CREATE) != 0)
@@ -1218,6 +1813,12 @@ int lossy_apply_marker(eng *db, const mk_lossy *ml)
         fprintf(stderr, "tsdb: %s: LOSSY marker offset %" PRIu64 " is not aligned to %u\n", db->dir, ml->record_off,
                 (unsigned)LOSSY_REC_SIZE);
         return TSDB_ERR_CORRUPT;
+    }
+    if (cfg.mode != QUANT_NONE && !atomic_load_explicit(&db->has_lossy, memory_order_acquire)) {
+        /* W4: set has_lossy under flush_lock before taking lossy_lock */
+        pthread_mutex_lock(&db->flush_lock);
+        atomic_store_explicit(&db->has_lossy, true, memory_order_release);
+        pthread_mutex_unlock(&db->flush_lock);
     }
     pthread_mutex_lock(&db->lossy_lock);
     if (ml->record_off < db->lossy.size) {
@@ -1240,7 +1841,17 @@ int lossy_apply_marker(eng *db, const mk_lossy *ml)
         pthread_mutex_unlock(&db->lossy_lock);
         return TSDB_ERR_CORRUPT;
     }
-    int rc = lossy_persist_and_push_locked(db, ml->series, ml->from_ts, &cfg, ml->rec_flags);
+    uint64_t fseq = 0;
+    pthread_rwlock_rdlock(&db->lossy_rw);
+    if (ml->series < db->lossy.cap && db->lossy.h[ml->series].n > 0) {
+        const quant_cfg *prev_c = &db->lossy.h[ml->series].e[db->lossy.h[ml->series].n - 1].cfg;
+        if (lossy_is_finer(stype, prev_c, &cfg))
+            fseq = atomic_fetch_add_explicit(&db->lossy_finer_seq, 1, memory_order_acq_rel) + 1;
+    }
+    pthread_rwlock_unlock(&db->lossy_rw);
+    int rc = lossy_persist_and_push_locked(db, ml->series, ml->from_ts, &cfg, ml->rec_flags, fseq);
     pthread_mutex_unlock(&db->lossy_lock);
+    if (rc == 0)
+        manifest_publish(db);
     return rc;
 }

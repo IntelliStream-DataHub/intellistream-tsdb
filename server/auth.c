@@ -71,6 +71,12 @@ const auth_op auth_ops[256] = {
     [TSDB_OP_SERIES_TYPE] = ID0(NEED_ANY, S_STATUS),
     [TSDB_OP_SERIES_FLAGS] = ID0(NEED_ANY, S_STATUS),
     [TSDB_OP_SERIES_LIST] = {P_LOGIN, W_NONE, S_STATUS, 0, 0}, /* per-series R_READ check in handler */
+    [TSDB_OP_SERIES_CREATE_LOSSY] = {P_SERIES, W_NAME4, S_STATUS, R_CREATE | R_RETENTION, 0},
+    [TSDB_OP_SERIES_LOSSY_SET] = ID0(R_RETENTION, S_STATUS),
+    [TSDB_OP_SERIES_LOSSY_SET_MULTI] = {P_SERIES, W_MULTI, S_STATUS, R_RETENTION, 0},
+    [TSDB_OP_SERIES_LOSSY_GET] = ID0(R_READ, S_STATUS),
+    [TSDB_OP_SERIES_LOSSY_HISTORY] = ID0(R_READ, S_STATUS),
+    [TSDB_OP_SERIES_LOSSY_BOUND] = ID0(R_READ, S_STATUS),
     [TSDB_OP_GET_RETENTION] = ID0(NEED_ANY, S_STATUS),
     [TSDB_OP_STATE] = {P_SERIES, W_ID0, S_STATUS, NEED_ANY, 9},
     [TSDB_OP_STATE_NAME] = ID0(NEED_ANY, S_STATUS),
@@ -1367,6 +1373,10 @@ static int check_pre(auth_conn *a, const auth_op *e, uint8_t op, const uint8_t *
     *need = e->need;
     if (e->create_at && len >= e->create_at && p[e->create_at - 1])
         *need = op == TSDB_OP_SERIES ? R_CREATE : R_INSERT;
+    /* P8/D8: TSDB_EXACT write requires the setting right (R_RETENTION) in addition to write rights,
+     * raised here before the `au->all` shortcut so an ingest user with R_INSERT on `all` cannot bypass it. */
+    if ((op == TSDB_OP_INSERT_VALUES || op == TSDB_OP_REPLACE_RANGE) && len >= 6 && (p[5] & TSDB_EXACT))
+        *need |= R_RETENTION;
     return enough(au->all, *need) ? 0 : 1;
 }
 

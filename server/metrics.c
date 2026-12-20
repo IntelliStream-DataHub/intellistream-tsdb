@@ -26,6 +26,7 @@
  */
 #define _GNU_SOURCE
 #include "metrics.h"
+#include "../src/qstats.h"
 #include "clockinfo.h"
 #include "creport.h" /* struct creport_snap layout only: no direct call, so binaries without creport.o still link */
 #include "margins.h" /* enum margin_tier only: no call, so every binary with metrics.c links without margins.c */
@@ -688,6 +689,15 @@ static void render(sb *b)
     }
     VOL_FAMILY("tsdb_failed", "gauge", "1 once the volume is in its fail-stop state (writes return IO errors).",
                failed);
+    if (cfg.db && nv > 0) {
+        family(b, "tsdb_lossy_series", "gauge",
+               "Series on this volume whose active compression setting is opt-in lossy.");
+        for (uint32_t i = 0; i < nv; i++) {
+            sb_add(b, "tsdb_lossy_series{volume=\"%u\",path=\"", i);
+            sb_label(b, tsdb_volume_path(cfg.db, i) ? tsdb_volume_path(cfg.db, i) : "");
+            sb_add(b, "\"} %llu\n", (unsigned long long)eng_volume_lossy_series(cfg.db, i));
+        }
+    }
     if (cfg.vol_diverged) { /* tsdbd's one answer (vol_diverged): the DIVERGED file or the outage reopen's report */
         family(b, "tsdb_volume_diverged", "gauge",
                "1 while the volume is DIVERGED (refused until an operator acts: tsdb DIR volume diverged).");

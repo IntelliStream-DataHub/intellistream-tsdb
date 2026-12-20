@@ -2329,8 +2329,8 @@ static void name_release(tsdb *t, const char *name)
     pthread_mutex_unlock(&t->name_mu);
 }
 
-/* An existing series of the right type, flags, and (when non-NULL and non-NONE) initial lossy setting. */
-static int series_found(tsdb *t, int type, uint32_t flags, const tsdb_lossy *lossy, tsdb_sid id)
+/* An existing series of the right type, flags, and (when non-NULL) initial lossy history. */
+static int series_found(tsdb *t, int type, uint32_t flags, const tsdb_lossy *hist, size_t nhist, tsdb_sid id)
 {
     if (type >= 0) {
         tsdb_type have;
@@ -2339,19 +2339,48 @@ static int series_found(tsdb *t, int type, uint32_t flags, const tsdb_lossy *los
             hflags != flags)
             return TSDB_ERR_INVALID;
     }
-    if (lossy && lossy->mode != TSDB_LOSSY_NONE) {
-        tsdb_lossy hist[2];
+    if (hist && nhist > 0 && !(nhist == 1 && hist[0].mode == TSDB_LOSSY_NONE)) {
+        tsdb_lossy stack_h[16];
+        tsdb_lossy *got = nhist <= 16 ? stack_h : malloc(nhist * sizeof *got);
+        if (!got)
+            return TSDB_ERR_NOMEM;
         size_t cnt = 0;
-        if (tsdb_series_lossy_history(t, id, hist, 2, &cnt) != 0 || cnt != 1)
-            return TSDB_ERR_INVALID;
-        if (hist[0].mode != lossy->mode || hist[0].from_ts != lossy->from_ts)
-            return TSDB_ERR_INVALID;
-        if (lossy->mode == TSDB_LOSSY_BOUND) {
-            if (hist[0].band != lossy->band)
-                return TSDB_ERR_INVALID;
-        } else if (hist[0].exp != lossy->exp) {
-            return TSDB_ERR_INVALID;
+        int rc = tsdb_series_lossy_history(t, id, got, nhist, &cnt);
+        bool match = (rc == 0 && cnt == nhist);
+        for (size_t i = 0; match && i < nhist; i++) {
+            if (got[i].mode != hist[i].mode || got[i].from_ts != hist[i].from_ts)
+                match = false;
+            else if (hist[i].mode == TSDB_LOSSY_BOUND) {
+                if (got[i].band != hist[i].band)
+                    match = false;
+            } else if (got[i].exp != hist[i].exp) {
+                match = false;
+            }
         }
+        if (got != stack_h)
+            free(got);
+        if (!match)
+            return TSDB_ERR_INVALID;
+    }
+    return 0;
+}
+
+static bool lossy_hist_is_plain(const tsdb_lossy *hist, size_t nhist)
+{
+    return !hist || nhist == 0 || (nhist == 1 && hist[0].mode == TSDB_LOSSY_NONE);
+}
+
+static int lossy_hist_validate(int eff_type, const tsdb_lossy *hist, size_t nhist)
+{
+    if (lossy_hist_is_plain(hist, nhist))
+        return 0;
+    if (nhist > TSDB_LOSSY_HISTORY_MAX)
+        return TSDB_ERR_INVALID;
+    for (size_t i = 0; i < nhist; i++) {
+        quant_cfg qchk;
+        if (hist[i].from_ts == INT64_MAX || (i > 0 && hist[i].from_ts <= hist[i - 1].from_ts) ||
+            !lossy_from_api(eff_type, &hist[i], &qchk))
+            return TSDB_ERR_INVALID;
     }
     return 0;
 }
@@ -2360,14 +2389,13 @@ static int series_found(tsdb *t, int type, uint32_t flags, const tsdb_lossy *los
  * only (names are unique per volume); none in the root. A volume this server does not hold, or one being swapped, is
  * UNAVAILABLE. */
 static int cvol_series_make(tsdb *t, const char *name, int type, uint32_t flags, const char *vname,
-                            const tsdb_lossy *lossy, tsdb_sid *id)
+                            const tsdb_lossy *hist, size_t nhist, tsdb_sid *id)
 {
     int eff_type = type < 0 ? TSDB_FLOAT32 : type;
     if (!name || !*name || (type >= 0 && !type_valid(type)) || !series_flags_valid(eff_type, flags) || !vname ||
         !*vname)
         return TSDB_ERR_INVALID; /* no volume named: the root holds no series */
-    quant_cfg qchk;
-    if (lossy && !lossy_from_api(eff_type, lossy, &qchk))
+    if (lossy_hist_validate(eff_type, hist, nhist) != 0)
         return TSDB_ERR_INVALID;
     uint32_t v;
     int rc = tsdb_cvol_find(t, vname, &v);
@@ -2383,14 +2411,14 @@ static int cvol_series_make(tsdb *t, const char *name, int type, uint32_t flags,
     rc = eng_series_lookup(e, name, &local);
     if (rc == 0) {
         *id = TSDB_SID(v, local);
-        return series_found(t, type, flags, lossy, *id);
+        return series_found(t, type, flags, hist, nhist, *id);
     }
     if (rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INVALID)
         return rc;
     if (t->opt.read_only)
         return TSDB_ERR_READONLY;
-    if (lossy && lossy->mode != TSDB_LOSSY_NONE)
-        rc = eng_series_create_lossy(e, name, eff_type, flags, lossy, &local);
+    if (!lossy_hist_is_plain(hist, nhist))
+        rc = eng_series_create_lossy_history(e, name, eff_type, flags, hist, nhist, &local);
     else
         rc = eng_series_ex(e, name, eff_type, (uint8_t)flags, &local);
     if (rc == 0)
@@ -2427,16 +2455,15 @@ static int lossy_ensure_meta(tsdb *t, eng *e)
 /* Gets or creates a series. type < 0: any existing type/flags, else created as
  * float32 with flags=0; otherwise an existing series must have this type and flags.
  * An existing name stays in the volume it was created in, whatever path is asked for. */
-static int series_make(tsdb *t, const char *name, int type, uint32_t flags, const char *path, const tsdb_lossy *lossy,
-                       tsdb_sid *id)
+static int series_make(tsdb *t, const char *name, int type, uint32_t flags, const char *path, const tsdb_lossy *hist,
+                       size_t nhist, tsdb_sid *id)
 {
     if (t->cluster)
-        return cvol_series_make(t, name, type, flags, path, lossy, id);
+        return cvol_series_make(t, name, type, flags, path, hist, nhist, id);
     int eff_type = type < 0 ? TSDB_FLOAT32 : type;
     if (!name || !*name || (type >= 0 && !type_valid(type)) || !series_flags_valid(eff_type, flags))
         return TSDB_ERR_INVALID;
-    quant_cfg qchk;
-    if (lossy && !lossy_from_api(eff_type, lossy, &qchk))
+    if (lossy_hist_validate(eff_type, hist, nhist) != 0)
         return TSDB_ERR_INVALID;
     char norm[PATH_MAX], canon[PATH_MAX];
     uint32_t vol = 0;
@@ -2449,7 +2476,7 @@ static int series_make(tsdb *t, const char *name, int type, uint32_t flags, cons
     if (rc == TSDB_ERR_NOTFOUND && t->opt.read_only)
         rc = tsdb_series_lookup(t, name, id); /* with a catch-up */
     if (rc == 0)
-        return series_found(t, type, flags, lossy, *id);
+        return series_found(t, type, flags, hist, nhist, *id);
     if (rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INVALID) /* INVALID: a name too long, refused below */
         return rc;
     if (t->opt.read_only)
@@ -2468,7 +2495,7 @@ static int series_make(tsdb *t, const char *name, int type, uint32_t flags, cons
     rc = lookup_from(t, name, path ? 0 : vol, id);
     if (rc == 0) {
         name_release(t, name);
-        return series_found(t, type, flags, lossy, *id);
+        return series_found(t, type, flags, hist, nhist, *id);
     }
     rc = rc == TSDB_ERR_NOTFOUND || rc == TSDB_ERR_INVALID ? 0 : rc; /* INVALID: the engine says why below */
     if (rc == 0 && path) {
@@ -2483,13 +2510,13 @@ static int series_make(tsdb *t, const char *name, int type, uint32_t flags, cons
         pthread_rwlock_unlock(&t->lock);
         if (!e) {
             rc = TSDB_ERR_UNAVAILABLE;
-        } else if (lossy && lossy->mode != TSDB_LOSSY_NONE) {
+        } else if (!lossy_hist_is_plain(hist, nhist)) {
             if (e->opt.read_only || e->rp)
                 rc = TSDB_ERR_READONLY;
-            else if (eng_jr(e) || e->leader_open || lossy->from_ts == INT64_MAX)
-                rc = TSDB_ERR_INVALID;
+            else if (e->leader_open && !e->rp && !eng_jr(e))
+                rc = TSDB_ERR_UNAVAILABLE;
             else if ((rc = eng_check(e)) == 0 && (rc = lossy_ensure_meta(t, e)) == 0)
-                rc = eng_series_create_lossy(e, name, eff_type, flags, lossy, &local);
+                rc = eng_series_create_lossy_history(e, name, eff_type, flags, hist, nhist, &local);
         } else {
             rc = eng_series_ex(e, name, eff_type, (uint8_t)flags, &local); /* one append, in the volume */
         }
@@ -2502,25 +2529,131 @@ static int series_make(tsdb *t, const char *name, int type, uint32_t flags, cons
 
 int tsdb_series_at(tsdb *t, const char *name, const char *path, tsdb_sid *id)
 {
-    return series_make(t, name, -1, 0, path, NULL, id);
+    return series_make(t, name, -1, 0, path, NULL, 0, id);
 }
 
-int tsdb_series(tsdb *t, const char *name, tsdb_sid *id) { return series_make(t, name, -1, 0, NULL, NULL, id); }
+int tsdb_series(tsdb *t, const char *name, tsdb_sid *id) { return series_make(t, name, -1, 0, NULL, NULL, 0, id); }
 
 int tsdb_series_create(tsdb *t, const char *name, tsdb_type type, const char *path, tsdb_sid *id)
 {
-    return series_make(t, name, (int)type, 0, path, NULL, id);
+    return series_make(t, name, (int)type, 0, path, NULL, 0, id);
 }
 
 int tsdb_series_create_ex(tsdb *t, const char *name, tsdb_type type, const char *path, uint32_t flags, tsdb_sid *id)
 {
-    return series_make(t, name, (int)type, flags, path, NULL, id);
+    return series_make(t, name, (int)type, flags, path, NULL, 0, id);
 }
 
 int tsdb_series_create_lossy(tsdb *t, const char *name, tsdb_type type, const char *path, uint32_t flags,
                              const tsdb_lossy *lossy, tsdb_sid *id)
 {
-    return series_make(t, name, (int)type, flags, path, lossy, id);
+    return series_make(t, name, (int)type, flags, path, lossy, lossy ? 1 : 0, id);
+}
+
+int tsdb_series_create_lossy_history(tsdb *t, const char *name, tsdb_type type, const char *path, uint32_t flags,
+                                     const tsdb_lossy *hist, size_t n, tsdb_sid *id)
+{
+    if (!hist || n == 0 || n > TSDB_LOSSY_HISTORY_MAX)
+        return TSDB_ERR_INVALID;
+    return series_make(t, name, (int)type, flags, path, hist, n, id);
+}
+
+static int cmp_u64_sid(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+int tsdb_series_set_lossy_multi(tsdb *t, const tsdb_sid *ids, size_t n, const tsdb_lossy *lossy,
+                                int64_t *eff_from_ts, size_t *done)
+{
+    if (done)
+        *done = 0;
+    if (t->opt.read_only)
+        return TSDB_ERR_READONLY;
+    if (!ids || n == 0 || n > TSDB_LOSSY_MULTI_MAX || !lossy || lossy->from_ts == INT64_MAX)
+        return TSDB_ERR_INVALID;
+    /* Reject malformed ids (zero volume field or reserved high bits) before mutating anything. */
+    for (size_t k = 0; k < n; k++)
+        if (sid_volume(ids[k]) < 0)
+            return TSDB_ERR_INVALID;
+    /* P1: Reject duplicate series ids before recording anything. */
+    if (n > 1) {
+        tsdb_sid *sorted = malloc(n * sizeof *sorted);
+        if (!sorted)
+            return TSDB_ERR_NOMEM;
+        memcpy(sorted, ids, n * sizeof *sorted);
+        qsort(sorted, n, sizeof *sorted, cmp_u64_sid);
+        bool dup = false;
+        for (size_t i = 1; i < n; i++)
+            if (sorted[i] == sorted[i - 1]) {
+                dup = true;
+                break;
+            }
+        free(sorted);
+        if (dup)
+            return TSDB_ERR_INVALID;
+    }
+    /* Run consecutive same-volume batches in list order (W13). */
+    size_t completed = 0;
+    size_t i = 0;
+    while (i < n) {
+        int64_t v0 = sid_volume(ids[i]);
+        if (v0 < 0) {
+            if (done)
+                *done = completed;
+            return completed > 0 ? TSDB_ERR_PARTIAL : TSDB_ERR_INVALID;
+        }
+        size_t j = i + 1;
+        while (j < n && sid_volume(ids[j]) == v0)
+            j++;
+        size_t bn = j - i;
+        eng *e EREF = NULL;
+        uint32_t local0 = 0;
+        if (!route(t, ids[i], &e, &local0)) {
+            int rc = route_fail(TSDB_ERR_NOTFOUND);
+            if (done)
+                *done = completed;
+            return completed > 0 ? TSDB_ERR_PARTIAL : rc;
+        }
+        uint32_t stack_sids[64];
+        uint32_t *bsids = bn <= 64 ? stack_sids : malloc(bn * sizeof *bsids);
+        if (!bsids) {
+            if (done)
+                *done = completed;
+            return completed > 0 ? TSDB_ERR_PARTIAL : TSDB_ERR_NOMEM;
+        }
+        bool any_write = false;
+        int rc = 0;
+        for (size_t k = 0; k < bn; k++) {
+            bsids[k] = TSDB_SID_LOCAL(ids[i + k]);
+            bool nw = false;
+            rc = eng_series_set_lossy_preflight(e, bsids[k], lossy, &nw, NULL);
+            if (rc != 0)
+                break;
+            if (nw)
+                any_write = true;
+        }
+        if (rc == 0 && any_write)
+            rc = lossy_ensure_meta(t, e);
+        size_t bdone = 0;
+        if (rc == 0)
+            rc = eng_series_set_lossy_batch(e, bsids, bn, lossy, eff_from_ts ? eff_from_ts + i : NULL, &bdone);
+        if (bsids != stack_sids)
+            free(bsids);
+        completed += bdone;
+        if (rc != 0) {
+            if (done)
+                *done = completed;
+            if (rc == TSDB_ERR_INDETERMINATE)
+                return TSDB_ERR_INDETERMINATE;
+            return completed > 0 ? TSDB_ERR_PARTIAL : rc;
+        }
+        i = j;
+    }
+    if (done)
+        *done = completed;
+    return 0;
 }
 
 int tsdb_series_set_lossy(tsdb *t, tsdb_sid series, const tsdb_lossy *lossy, int64_t *eff_from_ts)
@@ -3874,6 +4007,7 @@ int tsdb_drop_before(tsdb *t, int64_t ts)
 /* --------------------------------------------------------------- queries */
 
 __thread qstats *cur_qstats;
+__thread bool cur_qstats_probe;
 static __thread tsdb_query_stats last_stats;
 static __thread uint64_t last_young_bytes;
 
@@ -3932,6 +4066,12 @@ static void qs_end(qrun *r, int type, uint64_t result_rows)
     s->granules = atomic_load(&r->q.granules);
     s->granules_from_stats = atomic_load(&r->q.granules_from_stats);
     s->result_rows = result_rows;
+    uint64_t ab = atomic_load(&r->q.lossy_abs_bits);
+    uint64_t rb = atomic_load(&r->q.lossy_rel_bits);
+    memcpy(&s->max_abs_error, &ab, 8);
+    memcpy(&s->max_rel_error, &rb, 8);
+    s->lossy_flags = (uint32_t)atomic_load(&r->q.lossy_flags);
+    s->lossy_pad_ = 0;
     if (r->reg) { /* the handle's totals: a few stores into this thread's own block (stats.c) */
         uint64_t v[QC_N] = {[QC_QUERIES] = 1,
                             [QC_ROWS_DECODED] = s->rows_decoded,
@@ -3957,6 +4097,16 @@ void query_stats_forget(void)
 {
     memset(&last_stats, 0, sizeof last_stats);
     last_young_bytes = 0;
+}
+
+uint64_t eng_volume_lossy_series(tsdb *t, uint32_t vol)
+{
+    if (!t)
+        return 0;
+    pthread_rwlock_rdlock(&t->lock);
+    eng *e EREF = (vol < t->nvols && t->vols[vol]) ? eng_ref(t->vols[vol]) : NULL;
+    pthread_rwlock_unlock(&t->lock);
+    return e ? eng_lossy_series_count(e) : 0;
 }
 
 int tsdb_query_totals_get(tsdb *t, tsdb_query_totals *out)
@@ -4126,6 +4276,7 @@ typedef struct latest_item {
     eng *e;
     uint32_t local;
     uint32_t idx; /* position in the caller's arrays */
+    uint64_t finer_seq;
 } latest_item;
 
 typedef struct latest_job {
@@ -4295,8 +4446,11 @@ int tsdb_latest(tsdb *t, const tsdb_sid *ids, size_t n, const tsdb_latest_opts *
         out[i].status = TSDB_ERR_NOTFOUND;
         out[i].kind = TSDB_LATEST_NONE;
     }
-    if (n == 0)
+    if (n == 0) {
+        if (!cur_qstats)
+            query_stats_forget();
         return 0;
+    }
     latest_item *it = malloc(n * sizeof *it);
     size_t *cstart = malloc((n + 2) * sizeof *cstart);
     if (!it || !cstart) {
@@ -4349,7 +4503,7 @@ int tsdb_latest(tsdb *t, const tsdb_sid *ids, size_t n, const tsdb_latest_opts *
         if (ent->e) {
             uint32_t local = TSDB_SID_LOCAL(ids[i]);
             if (local < ent->cnt) {
-                it[m++] = (latest_item){ent->e, local, (uint32_t)i};
+                it[m++] = (latest_item){ent->e, local, (uint32_t)i, 0};
             } else if (ro && (rc = miss_push(&miss, &nmiss, &miss_cap, i)) != 0) {
                 break;
             }
@@ -4405,7 +4559,7 @@ int tsdb_latest(tsdb *t, const tsdb_sid *ids, size_t n, const tsdb_latest_opts *
             if (ent->e) {
                 uint32_t local = TSDB_SID_LOCAL(ids[idx]);
                 if (local < ent->cnt) {
-                    it[m++] = (latest_item){ent->e, local, (uint32_t)idx};
+                    it[m++] = (latest_item){ent->e, local, (uint32_t)idx, 0};
                     ent->refreshed = true;
                 }
             } else if (ent->rc) {
@@ -4422,9 +4576,15 @@ int tsdb_latest(tsdb *t, const tsdb_sid *ids, size_t n, const tsdb_latest_opts *
     if (rc == 0 && m) {
         qsort(it, m, sizeof *it, cmp_latest_item);
         size_t nc = 0;
-        for (size_t i = 0; i < m; i++)
+        for (size_t i = 0; i < m; i++) {
             if (i == 0 || it[i].e != it[i - 1].e || (i - cstart[nc - 1]) >= LATEST_CHUNK)
                 cstart[nc++] = i;
+            /* W15: capture lossy_finer_seq before latest_worker runs. */
+            if (i == 0 || it[i].e != it[i - 1].e)
+                it[i].finer_seq = atomic_load_explicit(&it[i].e->lossy_finer_seq, memory_order_acquire);
+            else
+                it[i].finer_seq = it[i - 1].finer_seq;
+        }
         cstart[nc] = m;
         if (nc) {
             latest_job j = {.it = it, .nchunks = nc, .cstart = cstart, .ends = opts ? opts->ends : NULL,
@@ -4443,8 +4603,18 @@ int tsdb_latest(tsdb *t, const tsdb_sid *ids, size_t n, const tsdb_latest_opts *
             int ce = atomic_load(&j.cold_err);
             if (ce != 0)
                 eccache_note_thread_err(ce);
+            /* A2/A3: compute lossy bounds on calling thread after worker jobs join. */
+            if (rc == 0) {
+                for (size_t i = 0; i < m; i++) {
+                    const tsdb_latest_result *lr = &out[it[i].idx];
+                    if (lr->status == 0 && lr->kind == TSDB_LATEST_VALUE && lr->ts < INT64_MAX)
+                        lossy_note_qstats(it[i].e, it[i].local, lr->ts, lr->ts + 1, it[i].finer_seq);
+                }
+            }
             qs_end(&qr, -1, m);
         }
+    } else if (rc == 0 && m == 0 && !cur_qstats) {
+        query_stats_forget(); /* A4b: empty/all-notfound latest call resets last_stats to 0 */
     }
     for (size_t k = 0; k < vm.cap; k++)
         if (vm.e[k].used && vm.e[k].e)
