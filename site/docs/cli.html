@@ -46,7 +46,7 @@ may log in to tsdbd.</p>
 <tr><td><code>query SERIES START END [what] [group]</code></td><td>raw points, or <code>count</code>, <code>sum</code>, <code>min</code>, <code>max</code>, <code>avg</code>, <code>all</code>, <code>range</code>, <code>stddev_pop</code>, <code>stddev_samp</code>, <code>var_pop</code>, <code>var_samp</code> per group</td></tr>
 <tr><td><code>query SERIES START END lttb N</code></td><td>N points that keep the shape of the line, for charts</td></tr>
 <tr><td><code>query SERIES START END twa [group]</code></td><td>time-weighted average; <code>--linear</code> for straight lines between readings, <code>--max-gap INTERVAL</code> for the longest silence that still counts</td></tr>
-<tr><td><code>create SERIES [PATH] [--type T] [--unique-ts] [--lossy SPEC]</code></td><td>creates a series of type <code>float32</code>, <code>float64</code>, <code>int64</code>, <code>bool</code>, <code>state</code>, or <code>counter</code> in volume PATH if given (100% lossless by default); pass <code>--unique-ts</code> for last-write-wins unique timestamps, or <code>--lossy bound:E|step10:D|step2:D|mantissa:M</code> to opt in to error-bounded lossy compression on float series</td></tr>
+<tr><td><code>create SERIES [PATH] [--type T] [--unique-ts] [--lossy SPEC]</code></td><td>creates a series of type <code>float32</code>, <code>float64</code>, <code>int64</code>, <code>bool</code>, <code>state</code>, or <code>counter</code> in volume PATH if given (100% lossless by default); pass <code>--unique-ts</code> for last-write-wins unique timestamps, or <code>--lossy bound:E|step10:D|step2:D|mantissa:M|deadband:E[:GAP]|swingdoor:E[:GAP]</code> to opt in to error-bounded quantization or declare a client-side filter on float series</td></tr>
 <tr><td><code>lossy SERIES [SPEC [--from TS]]</code></td><td>shows a series' active lossy setting and history, or changes it (locally or with <code>--server HOST:PORT</code>); see <a href="compression.html#lossy">Compression &rarr; Lossy</a></td></tr>
 <tr><td><code>lossy rule add|drop|list ...</code></td><td>adds, drops, or lists automatic <a href="compression.html#lossy-rules">lossy default rules</a> by selector (<code>all</code>, <code>prefix:...</code>, <code>name:...</code>, <code>glob:...</code>); default <code>--volume all</code> for add/list (<code>list</code> opens read-only locally), <code>--volume 0</code> for drop; also supports <code>--server HOST:PORT</code></td></tr>
 <tr><td><code>requantize [SERIES | --all] [--spec SPEC] [--dry-run] [--force]</code></td><td>offline, crash-safe tool to shrink existing lossless float data; refuses a live writer lock and checks the &gt;10% range safety guard unless <code>--force</code> is given; see <a href="compression.html#requantize">Compression &rarr; Offline requantize</a></td></tr>
@@ -122,6 +122,23 @@ tsdb /data/sensors requantize --all
 # Or shrink one specific series using an explicit setting (add --force to override the &gt;10% guard)
 tsdb /data/sensors requantize pump1.temp --spec bound:0.05 --dry-run
 tsdb /data/sensors requantize pump1.temp --spec bound:0.05</code></pre>
+
+<h3 id="client-filters">Declaring client-side filters</h3>
+<p>The server never drops rows itself. When your client, spool, or Pulsar sink filters data with
+store-on-change, deadband, or swinging door, declare it on the series with <code>deadband:E[:GAP]</code> or
+<code>swingdoor:E[:GAP]</code> so queries warn you automatically and point you to <code>twa</code> (see
+<a href="compression.html#client-filters">Compression &rarr; Client-side filters</a>):</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Client-side filters"># Declare store-on-change (deadband:0 with a 60 s heartbeat) on a new float series
+# (tsdbd never drops rows itself — clients filter before sending and declare the mode)
+tsdb /data/sensors create valve.pos --type float64 --lossy deadband:0:60s
+
+# Or declare ±0.5 deadband or ±0.2 swinging door (on create, lossy, or lossy rule add)
+tsdb /data/sensors create pump1.temp --type float64 --lossy deadband:0.5:5m
+tsdb /data/sensors create boiler.temp --type float64 --lossy swingdoor:0.2:5m
+
+# Queries on filtered series automatically warn on stderr — use TWA for unbiased means
+tsdb /data/sensors query pump1.temp now-1h now twa 5m
+tsdb /data/sensors query boiler.temp now-1h now twa 5m --linear</code></pre>
 
 <h2 id="users">Users</h2>
 <p>tsdbd lets in only clients that log in, and it does not start until the database has a superuser, a user who may

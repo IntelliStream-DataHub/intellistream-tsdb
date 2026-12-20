@@ -1517,6 +1517,101 @@ client.lossyRuleDrop(0, ruleId);</code></pre>
 </div>
 </div>
 
+<h3 id="client-filters">Client-side deadband and swinging-door filters</h3>
+<p>Drop redundant rows <em>before</em> they cross the network with store-on-change, deadband, or swinging-door
+filters in C, Rust, Python, Java (pure &amp; native FFM), or the Pulsar sink, and declare the filter on the
+server so queries warn callers to use <strong>TWA</strong>. The server itself never filters incoming rows, and
+every client shares identical keep/drop test vectors (<code>tests/data/lossy_filter_vectors.json</code>). See
+<a href="compression.html#client-filters">Compression &rarr; Client-side filters</a> for how each mode works.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+<button type="button" role="tab" data-key="pulsar">Pulsar</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="docs/site-examples.md#Client-side filters">/* C (libtsdbclient + tsdb_filter.h + tsdb_spool.h):
+ * filter redundant rows on the client and declare the filter on the server */
+tsdb_filter_cfg fcfg = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .max_gap_ms = 60000};
+tsdb_filter f;
+tsdb_filter_init(&amp;f, &amp;fcfg);
+
+tsdb_sid temp = 0;
+tsdbc_series_create_filtered(c, "pump1.temp", TSDB_FLOAT64, NULL, 0, &amp;fcfg, &amp;temp);
+
+tsdb_values vals = {.type = TSDB_FLOAT64, .values = v};
+tsdbc_insert_series_filtered(c, temp, &amp;f, ts, &amp;vals, n, false); /* rolls back f on error */
+
+/* Or attach directly to an offline store-and-forward spool */
+tsdbc_spool_set_filter(spool, "pump1.temp", &amp;fcfg);
+
+/* Print a plain warning when query stats span a filtered series */
+char warn[256];
+if (tsdb_filter_query_warning(&amp;st, warn, sizeof warn))
+    fprintf(stderr, "%s\n", warn);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="docs/site-examples.md#Client-side filters">// Rust (intellistream-tsdb-client): filter before sending and declare on the server
+// (also: FilterConfig::store_on_change(60_000)?, FilterConfig::swing_door(0.2, 300_000)?)
+let cfg = FilterConfig::deadband(0.5, 60_000)?;
+let mut filter = SeriesFilter::new(cfg);
+
+let temp = client.create_series_filtered("pump1.temp", ValueType::Float64, None, 0, &amp;cfg)?;
+client.insert_series_filtered(temp, &amp;mut filter, &amp;ts, &amp;values[..], false)?;
+
+// Or attach to an offline store-and-forward spool (None clears &amp; flushes pending point)
+spool.set_filter("pump1.temp", Some(cfg))?;
+
+// Warn when query stats cover a filtered series (advises TWA)
+if let Some(w) = stats.lossy_warning() {
+    eprintln!("{w}");
+}</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="docs/site-examples.md#Client-side filters"># Python (intellistream-tsdb-client): filter before sending and declare on the server
+# (also: SeriesFilter.store_on_change(60_000), SeriesFilter.swing_door(0.2, 300_000))
+from tsdb_client import LossyConfig, SeriesFilter
+
+cfg = LossyConfig.deadband(0.5, max_gap_ms=60_000)
+flt = SeriesFilter.deadband(0.5, max_gap_ms=60_000)
+
+temp = client.create_series_filtered("pump1.temp", "float64", cfg)
+client.insert_series_filtered(temp, flt, ts, values, flush=False)
+
+# Or attach to an offline store-and-forward spool
+spool.set_filter("pump1.temp", cfg)
+
+# Warn when query stats cover a filtered series (advises TWA)
+if (w := stats.lossy_warning()):
+    print(w)</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="docs/site-examples.md#Client-side filters">// Java (tsdb-client / tsdb-client-native): filter before sending and declare on the server
+// (also: SeriesFilter.storeOnChange(60_000L), SeriesFilter.swingDoor(0.2, 300_000L))
+LossyConfig cfg = LossyConfig.deadband(0.5, 60_000L);
+SeriesFilter filter = SeriesFilter.deadband(0.5, 60_000L);
+
+long temp = client.createSeriesFiltered("pump1.temp", ValueType.FLOAT64, null, 0, cfg);
+client.insertSeriesFiltered(temp, filter, ts, Column.ofDoubles(values), false);
+
+// Or attach to an offline store-and-forward spool
+spool.setFilter("pump1.temp", cfg);
+
+// Warn when query stats cover a filtered series (advises TWA)
+String w = stats.lossyWarning();
+if (w != null) System.err.println(w);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="pulsar">
+<pre><code class="language-json" data-src="docs/site-examples.md#Client-side filters">{
+  "filterMode": "swingdoor",
+  "filterBand": 0.2,
+  "filterMaxGapMs": 300000
+}</code></pre>
+</div>
+</div>
+
 <h2 id="more">More</h2>
 <ul>
 <li>Each client's README has the whole API: <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/rust/README.md">Rust</a>,

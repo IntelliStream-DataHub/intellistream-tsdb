@@ -641,3 +641,103 @@ if (rc == 0) {
 /* Apply offline using each series' active lossy setting (lossless series stay untouched) */
 rc = tsdb_requantize("/data/sensors", NULL, NULL, TSDB_REQUANT_ALL, NULL, NULL, &st);
 ```
+
+## Client-side filters
+
+```sh
+# Declare store-on-change (deadband:0 with a 60 s heartbeat) on a new float series
+# (tsdbd never drops rows itself — clients filter before sending and declare the mode)
+tsdb /data/sensors create valve.pos --type float64 --lossy deadband:0:60s
+
+# Or declare ±0.5 deadband or ±0.2 swinging door (on create, lossy, or lossy rule add)
+tsdb /data/sensors create pump1.temp --type float64 --lossy deadband:0.5:5m
+tsdb /data/sensors create boiler.temp --type float64 --lossy swingdoor:0.2:5m
+
+# Queries on filtered series automatically warn on stderr — use TWA for unbiased means
+tsdb /data/sensors query pump1.temp now-1h now twa 5m
+tsdb /data/sensors query boiler.temp now-1h now twa 5m --linear
+```
+
+```c
+/* C (libtsdbclient + tsdb_filter.h + tsdb_spool.h):
+ * filter redundant rows on the client and declare the filter on the server */
+tsdb_filter_cfg fcfg = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .max_gap_ms = 60000};
+tsdb_filter f;
+tsdb_filter_init(&f, &fcfg);
+
+tsdb_sid temp = 0;
+tsdbc_series_create_filtered(c, "pump1.temp", TSDB_FLOAT64, NULL, 0, &fcfg, &temp);
+
+tsdb_values vals = {.type = TSDB_FLOAT64, .values = v};
+tsdbc_insert_series_filtered(c, temp, &f, ts, &vals, n, false); /* rolls back f on error */
+
+/* Or attach directly to an offline store-and-forward spool */
+tsdbc_spool_set_filter(spool, "pump1.temp", &fcfg);
+
+/* Print a plain warning when query stats span a filtered series */
+char warn[256];
+if (tsdb_filter_query_warning(&st, warn, sizeof warn))
+    fprintf(stderr, "%s\n", warn);
+```
+
+```rust
+// Rust (intellistream-tsdb-client): filter before sending and declare on the server
+// (also: FilterConfig::store_on_change(60_000)?, FilterConfig::swing_door(0.2, 300_000)?)
+let cfg = FilterConfig::deadband(0.5, 60_000)?;
+let mut filter = SeriesFilter::new(cfg);
+
+let temp = client.create_series_filtered("pump1.temp", ValueType::Float64, None, 0, &cfg)?;
+client.insert_series_filtered(temp, &mut filter, &ts, &values[..], false)?;
+
+// Or attach to an offline store-and-forward spool (None clears & flushes pending point)
+spool.set_filter("pump1.temp", Some(cfg))?;
+
+// Warn when query stats cover a filtered series (advises TWA)
+if let Some(w) = stats.lossy_warning() {
+    eprintln!("{w}");
+}
+```
+
+```python
+# Python (intellistream-tsdb-client): filter before sending and declare on the server
+# (also: SeriesFilter.store_on_change(60_000), SeriesFilter.swing_door(0.2, 300_000))
+from tsdb_client import LossyConfig, SeriesFilter
+
+cfg = LossyConfig.deadband(0.5, max_gap_ms=60_000)
+flt = SeriesFilter.deadband(0.5, max_gap_ms=60_000)
+
+temp = client.create_series_filtered("pump1.temp", "float64", cfg)
+client.insert_series_filtered(temp, flt, ts, values, flush=False)
+
+# Or attach to an offline store-and-forward spool
+spool.set_filter("pump1.temp", cfg)
+
+# Warn when query stats cover a filtered series (advises TWA)
+if (w := stats.lossy_warning()):
+    print(w)
+```
+
+```java
+// Java (tsdb-client / tsdb-client-native): filter before sending and declare on the server
+// (also: SeriesFilter.storeOnChange(60_000L), SeriesFilter.swingDoor(0.2, 300_000L))
+LossyConfig cfg = LossyConfig.deadband(0.5, 60_000L);
+SeriesFilter filter = SeriesFilter.deadband(0.5, 60_000L);
+
+long temp = client.createSeriesFiltered("pump1.temp", ValueType.FLOAT64, null, 0, cfg);
+client.insertSeriesFiltered(temp, filter, ts, Column.ofDoubles(values), false);
+
+// Or attach to an offline store-and-forward spool
+spool.setFilter("pump1.temp", cfg);
+
+// Warn when query stats cover a filtered series (advises TWA)
+String w = stats.lossyWarning();
+if (w != null) System.err.println(w);
+```
+
+```json
+{
+  "filterMode": "swingdoor",
+  "filterBand": 0.2,
+  "filterMaxGapMs": 300000
+}
+```

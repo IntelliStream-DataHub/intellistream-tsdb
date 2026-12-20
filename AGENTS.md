@@ -1375,12 +1375,21 @@ cgroup, so `nice` does not keep your work out of its way.
   Offline crash-safe historical requantization is provided by `tsdb_requantize()` and `tsdb DIR requantize
   [SERIES | --all] [--spec SPEC] [--dry-run] [--force]` (exclusive writer lock, D19 >10% guard unless `--force`,
   never double-rounds, preserves rules in causal order, skips settled `.ec` parts).
+  Phase E adds declared client-side filters (`TSDB_LOSSY_DEADBAND`, `TSDB_LOSSY_SWINGDOOR`, `max_gap_ms`,
+  `TSDB_LOSSY_F_DEADBAND`, `TSDB_LOSSY_F_SWINGDOOR`, `requires=lossyfilter` in `META`, 40-byte
+  `LOSSY_FILTER_REC_SIZE` records on disk, 32-byte `TSDB_LOSSY_WIRE_REC` on the wire, A3 time-span bounds incl.
+  empty trailing ranges, X5 export/import). The server never filters rows itself; Apache-2.0 client/spool/sink
+  filters live in `client/tsdb_filter.[ch]` + `client/tsdb_spool.c`, `client/rust/src/filter.rs`,
+  `client/python-common`, `client/java/.../SeriesFilter.java`, `client/java-native`, and `connectors/pulsar`
+  (`filterMode`, `filterBand`, `filterMaxGapMs`), sharing `tests/data/lossy_filter_vectors.json`.
   Tests: `tests/test_quant.c` (`make quant-mutants`), `tests/test_lossy.c` (incl. `crashfs` `META -> LOSSY -> SERIES`
   sweep and rule persistence/requantize interaction), `tests/test_requantize.c` (incl. `crashfs` sweeps and CLI e2e),
-  `make lossy-mutants`, `tests/jepsen/lossy_workload.h` (`jepsen --workload lossy`), `tests/jepsen/cluster_lossy.h`
-  (`jepsen_cluster --workload meta,lossy`), `tests/jepsen/mutant-lossy.sh` (`quantafterwal`, `gennocheck`,
-  `replicaquant`), `tests/test_export.c`, `tests/test_bkexport.c`, `tests/test_replica.c`, `tests/test_server.c`,
-  `tests/test_auth_ops.c`, and C/Rust/Python/Java client suites.
+  `make lossy-mutants` (incl. `filterrowsonly`), `tests/test_filter.c`, `client/rust/tests/filter.rs`,
+  `client/python/tests/test_filter.py`, `SeriesFilterTest`, `FilterSinkTest`, `tests/jepsen/lossy_workload.h`
+  (`jepsen --workload lossy`), `tests/jepsen/cluster_lossy.h` (`jepsen_cluster --workload meta,lossy`),
+  `tests/jepsen/mutant-lossy.sh` (`quantafterwal`, `gennocheck`, `replicaquant`), `tests/test_export.c`,
+  `tests/test_bkexport.c`, `tests/test_replica.c`, `tests/test_server.c`, `tests/test_auth_ops.c`, and
+  C/Rust/Python/Java client suites.
 - **Snapshots** (R4; `src/snapshot.c`, `server/rsnap.c`, `server/snapinst_run.c`; design-cluster.md 8.1). A leader's
   snapshot is its **crash image at the cut P** (its commit point): what a restart of the leader at P would find, taken
   without stopping writes. The cut reads memory only, under `flush_lock` then `publish_lock`, and lets go of both before it
