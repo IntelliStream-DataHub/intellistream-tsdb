@@ -2708,6 +2708,141 @@ int tsdb_series_lossy_bound(tsdb *t, tsdb_sid series, int64_t start, int64_t end
     return eng_series_lossy_bound(e, local, start, end, max_abs, max_rel, flags);
 }
 
+int tsdb_requantize(const char *dir, const char *series_name, const tsdb_lossy *spec, uint32_t flags,
+                    tsdb_requant_cb cb, void *ctx, tsdb_requant_stats *out)
+{
+    if (out)
+        memset(out, 0, sizeof *out);
+    if (!dir || !dir[0])
+        return TSDB_ERR_INVALID;
+    if (flags & ~(TSDB_REQUANT_DRY_RUN | TSDB_REQUANT_FORCE | TSDB_REQUANT_ALL))
+        return TSDB_ERR_INVALID;
+    bool has_name = series_name && series_name[0];
+    bool all = (flags & TSDB_REQUANT_ALL) != 0;
+    if (has_name == all)
+        return TSDB_ERR_INVALID;
+    if (spec && (spec->mode <= TSDB_LOSSY_NONE || spec->mode > TSDB_LOSSY_BOUND))
+        return TSDB_ERR_INVALID;
+    if (access(dir, F_OK) != 0)
+        return TSDB_ERR_NOTFOUND;
+    size_t dlen = strlen(dir);
+    char *mpath = malloc(dlen + 6);
+    if (!mpath)
+        return TSDB_ERR_NOMEM;
+    snprintf(mpath, dlen + 6, "%s/META", dir);
+    bool has_meta = access(mpath, F_OK) == 0;
+    free(mpath);
+    if (!has_meta)
+        return TSDB_ERR_NOTFOUND;
+
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.read_only = 0; /* offline only: acquires exclusive writer LOCK, returns TSDB_ERR_LOCKED if busy */
+    o.merge_threads = 0;
+    o.create_volumes = 0;
+    o.stats = 0;
+    tsdb *t = NULL;
+    int rc = tsdb_open(dir, &o, &t);
+    if (rc != 0)
+        return rc;
+    /* Stop any tier settle workers immediately: merge_threads=0 does not stop settles (src/settle.h:5). */
+    tier_quiesce(t->tier);
+
+    bool dry_run = (flags & TSDB_REQUANT_DRY_RUN) != 0;
+    bool force = (flags & TSDB_REQUANT_FORCE) != 0;
+    if (!dry_run) {
+        rc = tsdb_flush(t);
+        if (rc != 0) {
+            tsdb_close(t);
+            return rc;
+        }
+    }
+
+    tsdb_requant_stats total = {0};
+    if (has_name) {
+        tsdb_sid sid;
+        rc = tsdb_series_lookup(t, series_name, &sid);
+        if (rc == 0) {
+            eng *e EREF = NULL;
+            uint32_t local = 0;
+            if (!route(t, sid, &e, &local))
+                rc = route_fail(TSDB_ERR_NOTFOUND);
+            else
+                rc = lossy_requantize_eng(e, local, false, spec, flags, cb, ctx, &total);
+        }
+    } else {
+        /* Two-phase across all volumes: scan & enforce D19 guard on every volume BEFORE modifying any. */
+        uint32_t nvols = tsdb_volume_count(t);
+        requant_plan *plans = nvols ? calloc(nvols, sizeof *plans) : NULL;
+        eng **vols = nvols ? calloc(nvols, sizeof *vols) : NULL;
+        if (nvols && (!plans || !vols)) {
+            free(plans);
+            free(vols);
+            tsdb_close(t);
+            return TSDB_ERR_NOMEM;
+        }
+        for (uint32_t v = 0; v < nvols && rc == 0; v++) {
+            pthread_rwlock_rdlock(&t->lock);
+            eng *e = (v < t->nvols && t->vols[v]) ? t->vols[v] : NULL;
+            if (e)
+                eng_ref(e);
+            pthread_rwlock_unlock(&t->lock);
+            vols[v] = e;
+            if (!e)
+                continue;
+            rc = lossy_requant_plan_build(e, 0, true, spec, flags, cb, ctx, &plans[v]);
+            if (rc == 0) {
+                total.series_considered += plans[v].stats.series_considered;
+                total.series_skipped += plans[v].stats.series_skipped;
+                total.series_guard_fail += plans[v].stats.series_guard_fail;
+                total.ec_parts_skipped += plans[v].stats.ec_parts_skipped;
+                if (dry_run) {
+                    total.series_rewritten += plans[v].stats.series_rewritten;
+                    total.parts_rewritten += plans[v].stats.parts_rewritten;
+                    total.rows_rewritten += plans[v].stats.rows_rewritten;
+                    total.bytes_before += plans[v].stats.bytes_before;
+                    total.bytes_after += plans[v].stats.bytes_after;
+                }
+            }
+        }
+        if (rc == 0 && total.series_guard_fail > 0 && !force)
+            rc = TSDB_ERR_INVALID;
+        if (rc == 0 && !dry_run) {
+            total.series_rewritten = 0;
+            total.parts_rewritten = 0;
+            total.rows_rewritten = 0;
+            total.bytes_before = 0;
+            total.bytes_after = 0;
+            total.ec_parts_skipped = 0;
+            for (uint32_t v = 0; v < nvols && rc == 0; v++) {
+                if (!vols[v])
+                    continue;
+                tsdb_requant_stats vst = {0};
+                rc = lossy_requant_plan_apply(vols[v], &plans[v], &vst);
+                total.series_rewritten += vst.series_rewritten;
+                total.parts_rewritten += vst.parts_rewritten;
+                total.ec_parts_skipped += vst.ec_parts_skipped;
+                total.rows_rewritten += vst.rows_rewritten;
+                total.bytes_before += vst.bytes_before;
+                total.bytes_after += vst.bytes_after;
+            }
+        }
+        for (uint32_t v = 0; v < nvols; v++) {
+            lossy_requant_plan_free(&plans[v]);
+            if (vols[v])
+                eng_unref(&vols[v]);
+        }
+        free(plans);
+        free(vols);
+    }
+    int crc = tsdb_close(t);
+    if (rc == 0 && crc != 0)
+        rc = crc;
+    if (out)
+        *out = total;
+    return rc;
+}
+
 uint32_t tsdb_volume_series_count(tsdb *t, uint32_t volume)
 {
     pthread_rwlock_rdlock(&t->lock);

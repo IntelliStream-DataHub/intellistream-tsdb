@@ -2899,10 +2899,12 @@ void db_release(part **parts, size_t n);
 
 /* merge.c */
 struct ecd_cut;
+struct requant_plan;
 void *merge_thread_main(void *arg);
 int merge_parts(struct eng *db, part **src, size_t k, part **out);
 int merge_parts_reencode(struct eng *db, part **src, size_t k, const struct ecd_cut *cuts, size_t ncuts,
                          bool keep_tombs, part **out);
+int merge_parts_requant(struct eng *db, part **src, size_t k, const struct requant_plan *rq, part **out);
 bool merge_commit_locked(struct eng *db, part **src, size_t k, part *out, int rc);
 
 /* insert.c: sorts (stably), keeps the last row per (series, ts), writes one

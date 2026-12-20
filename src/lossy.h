@@ -112,6 +112,31 @@ double lossy_bound_hint(struct eng *db, uint32_t sid, int64_t tmin, int64_t tmax
 int lossy_apply_marker(struct eng *db, const struct mk_lossy *ml);
 int lossy_apply_create_marker(struct eng *db, const struct mk_lossy *ml);
 
+/* Offline historical requantization helpers (Milestone 2c, docs/design-lossy.md D11). */
+typedef struct requant_lossy_upd {
+    uint32_t sid;
+    quant_cfg cfg;
+    uint32_t keep_from_idx; /* preserve existing history entries [keep_from_idx..n-1] after the new ALL entry */
+    bool replace_existing;
+} requant_lossy_upd;
+
+typedef struct requant_plan {
+    size_t cap;         /* == eng_series_count(db) */
+    uint8_t *active;    /* 1 if series sid has a lossless prefix to quantize */
+    int64_t *before_ts; /* quantize ONLY rows with ts < before_ts[sid] (INT64_MAX = all rows) */
+    quant_cfg *cfg;     /* lossy config applied once to rows < before_ts[sid] */
+    requant_lossy_upd *upds;
+    size_t nupds;
+    tsdb_requant_stats stats;
+} requant_plan;
+
+int lossy_requant_plan_build(struct eng *db, uint32_t single_sid, bool all, const tsdb_lossy *spec, uint32_t flags,
+                             tsdb_requant_cb cb, void *ctx, requant_plan *out_plan);
+int lossy_requant_plan_apply(struct eng *db, requant_plan *plan, tsdb_requant_stats *out);
+void lossy_requant_plan_free(requant_plan *plan);
+int lossy_requantize_eng(struct eng *db, uint32_t single_sid, bool all, const tsdb_lossy *spec, uint32_t flags,
+                         tsdb_requant_cb cb, void *ctx, tsdb_requant_stats *out);
+
 /* Planted mutants for make lossy-mutants (active only under TSDB_TEST_HOOKS). */
 enum {
     LOSSY_MUT_NONE = 0,

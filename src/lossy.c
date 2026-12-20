@@ -17,6 +17,7 @@
  */
 #include "internal.h"
 #include "busguard.h"
+#include "ecskip.h"
 #include "feed.h"
 #include "lossy.h"
 
@@ -1920,5 +1921,793 @@ int lossy_apply_marker(eng *db, const mk_lossy *ml)
     pthread_mutex_unlock(&db->lossy_lock);
     if (rc == 0)
         manifest_publish(db);
+    return rc;
+}
+
+/* ---- Offline historical requantization (Milestone 2c, docs/design-lossy.md D11/D19) ---- */
+
+/* Durably updates LOSSY so every series in `upd[0..nupd-1]` has entry (TSDB_LOSSY_TS_ALL, cfg)
+ * followed by its preserved existing entries [keep_from_idx .. old_n - 1].
+ * Must be called under exclusive offline writer lock BEFORE rewriting any parts. */
+static int lossy_requant_update_locked(eng *db, const requant_lossy_upd *upd, size_t nupd)
+{
+    if (nupd == 0)
+        return 0;
+    if (!atomic_load_explicit(&db->has_lossy, memory_order_acquire)) {
+        pthread_mutex_lock(&db->flush_lock);
+        atomic_store_explicit(&db->has_lossy, true, memory_order_release);
+        pthread_mutex_unlock(&db->flush_lock);
+    }
+    pthread_mutex_lock(&db->lossy_lock);
+    int rc = lossy_ensure_file_locked(db);
+    if (rc != 0) {
+        pthread_mutex_unlock(&db->lossy_lock);
+        return rc;
+    }
+    bool need_rewrite = false;
+    for (size_t i = 0; i < nupd; i++) {
+        if (upd[i].replace_existing) {
+            need_rewrite = true;
+            break;
+        }
+    }
+    if (!need_rewrite) {
+        /* Fast path: every update is a fresh lossless series (h->n == 0) getting TSDB_LOSSY_TS_ALL. */
+        for (size_t i = 0; i < nupd && rc == 0; i++)
+            rc = lossy_persist_and_push_locked(db, upd[i].sid, TSDB_LOSSY_TS_ALL, &upd[i].cfg, 0, 0);
+        pthread_mutex_unlock(&db->lossy_lock);
+        return rc;
+    }
+
+    /* General path: atomically rewrite LOSSY via LOSSY.tmp -> fdatasync -> renameat -> dir fsync. */
+    uint32_t nseries = eng_series_count(db);
+    uint8_t *replaced = calloc(nseries ? nseries : 1, 1);
+    if (!replaced) {
+        pthread_mutex_unlock(&db->lossy_lock);
+        return TSDB_ERR_NOMEM;
+    }
+    for (size_t i = 0; i < nupd; i++) {
+        if (upd[i].sid < nseries)
+            replaced[upd[i].sid] = 1;
+    }
+
+    uint64_t old_sz = db->lossy.size;
+    if (old_sz % LOSSY_REC_SIZE != 0) {
+        free(replaced);
+        pthread_mutex_unlock(&db->lossy_lock);
+        return TSDB_ERR_CORRUPT;
+    }
+    size_t extra_keep = 0;
+    pthread_rwlock_rdlock(&db->lossy_rw);
+    for (size_t i = 0; i < nupd; i++) {
+        uint32_t sid = upd[i].sid;
+        if (sid < db->lossy.cap && upd[i].keep_from_idx < db->lossy.h[sid].n)
+            extra_keep += (size_t)(db->lossy.h[sid].n - upd[i].keep_from_idx);
+    }
+    pthread_rwlock_unlock(&db->lossy_rw);
+
+    uint64_t old_nrecs = old_sz / LOSSY_REC_SIZE;
+    size_t max_out = (size_t)old_sz + (nupd + extra_keep) * LOSSY_REC_SIZE;
+    uint8_t *out_buf = malloc(max_out ? max_out : 1);
+    if (!out_buf) {
+        free(replaced);
+        pthread_mutex_unlock(&db->lossy_lock);
+        return TSDB_ERR_NOMEM;
+    }
+    uint64_t out_off = 0;
+    uint8_t rec[LOSSY_REC_SIZE];
+    for (uint64_t i = 0; i < old_nrecs; i++) {
+        uint64_t roff = i * LOSSY_REC_SIZE;
+        if (pread(db->lossy.fd, rec, LOSSY_REC_SIZE, (off_t)roff) != LOSSY_REC_SIZE) {
+            rc = TSDB_ERR_IO;
+            break;
+        }
+        uint32_t rsid;
+        int64_t rft;
+        quant_cfg rcfg;
+        uint16_t rfl;
+        if (!lossy_rec_unpack(rec, roff, &rsid, &rft, &rcfg, &rfl)) {
+            rc = TSDB_ERR_CORRUPT;
+            break;
+        }
+        if (rsid < nseries && replaced[rsid])
+            continue;
+        lossy_rec_pack(out_buf + out_off, out_off, rsid, rft, &rcfg, rfl);
+        out_off += LOSSY_REC_SIZE;
+    }
+    free(replaced);
+    if (rc == 0) {
+        pthread_rwlock_rdlock(&db->lossy_rw);
+        for (size_t i = 0; i < nupd; i++) {
+            uint32_t sid = upd[i].sid;
+            lossy_rec_pack(out_buf + out_off, out_off, sid, TSDB_LOSSY_TS_ALL, &upd[i].cfg, 0);
+            out_off += LOSSY_REC_SIZE;
+            if (sid < db->lossy.cap) {
+                const lossy_hist *h = &db->lossy.h[sid];
+                for (uint32_t j = upd[i].keep_from_idx; j < h->n; j++) {
+                    lossy_rec_pack(out_buf + out_off, out_off, sid, h->e[j].from_ts, &h->e[j].cfg, 0);
+                    out_off += LOSSY_REC_SIZE;
+                }
+            }
+        }
+        pthread_rwlock_unlock(&db->lossy_rw);
+    }
+    if (rc == 0) {
+        int tfd = openat(db->dirfd, "LOSSY.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (tfd < 0) {
+            rc = TSDB_ERR_IO;
+        } else {
+            size_t written = 0;
+            while (written < (size_t)out_off) {
+                ssize_t w = write(tfd, out_buf + written, (size_t)out_off - written);
+                if (w < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    rc = TSDB_ERR_IO;
+                    break;
+                }
+                written += (size_t)w;
+            }
+            if (rc == 0 && db->opt.fsync && tsdb_fdatasync(tfd) != 0)
+                rc = TSDB_ERR_IO;
+            if (close(tfd) != 0 && rc == 0)
+                rc = TSDB_ERR_IO;
+        }
+    }
+    free(out_buf);
+    if (rc == 0) {
+        pthread_rwlock_wrlock(&db->lossy_rw);
+        for (size_t i = 0; i < nupd && rc == 0; i++) {
+            uint32_t sid = upd[i].sid;
+            uint32_t nkeep =
+                (sid < db->lossy.cap && upd[i].keep_from_idx < db->lossy.h[sid].n)
+                    ? (db->lossy.h[sid].n - upd[i].keep_from_idx)
+                    : 0;
+            rc = hist_reserve_n_locked(&db->lossy, sid, 1 + nkeep);
+        }
+        pthread_rwlock_unlock(&db->lossy_rw);
+    }
+    if (rc == 0) {
+        if (renameat(db->dirfd, "LOSSY.tmp", db->dirfd, LOSSY_FILE) != 0) {
+            unlinkat(db->dirfd, "LOSSY.tmp", 0);
+            rc = TSDB_ERR_IO;
+        } else if (db->opt.fsync && eng_sync_dir(db, "rename LOSSY") != 0) {
+            db->lossy.broken = true;
+            rc = TSDB_ERR_IO;
+        }
+    } else {
+        unlinkat(db->dirfd, "LOSSY.tmp", 0);
+    }
+    if (rc == 0) {
+        int nfd = openat(db->dirfd, LOSSY_FILE, O_RDWR | O_CLOEXEC);
+        if (nfd < 0) {
+            db->lossy.broken = true;
+            rc = TSDB_ERR_IO;
+        } else {
+            if (db->lossy.fd >= 0)
+                close(db->lossy.fd);
+            db->lossy.fd = nfd;
+            db->lossy.size = out_off;
+            db->lossy.nonfiner_size = out_off;
+            pthread_rwlock_wrlock(&db->lossy_rw);
+            for (size_t i = 0; i < nupd && rc == 0; i++) {
+                uint32_t sid = upd[i].sid;
+                uint32_t old_n = sid < db->lossy.cap ? db->lossy.h[sid].n : 0;
+                uint32_t nkeep = upd[i].keep_from_idx < old_n ? (old_n - upd[i].keep_from_idx) : 0;
+                lossy_entry *keep = NULL;
+                if (nkeep > 0) {
+                    keep = malloc(nkeep * sizeof *keep);
+                    if (!keep) {
+                        db->lossy.broken = true;
+                        rc = TSDB_ERR_NOMEM;
+                        break;
+                    }
+                    memcpy(keep, db->lossy.h[sid].e + upd[i].keep_from_idx, nkeep * sizeof *keep);
+                }
+                int prc = hist_push_seq(&db->lossy, sid, TSDB_LOSSY_TS_ALL, &upd[i].cfg, true, 0);
+                for (uint32_t j = 0; prc == 0 && j < nkeep; j++)
+                    prc = hist_push_seq(&db->lossy, sid, keep[j].from_ts, &keep[j].cfg, false, keep[j].finer_seq);
+                free(keep);
+                if (prc != 0) {
+                    db->lossy.broken = true;
+                    rc = prc;
+                    break;
+                }
+            }
+            pthread_rwlock_unlock(&db->lossy_rw);
+        }
+    }
+    pthread_mutex_unlock(&db->lossy_lock);
+    return rc;
+}
+
+static void requant_track_minmax(int stype, const void *vbuf, size_t n, bool *has_val, double *vmin, double *vmax)
+{
+    if (stype == TSDB_FLOAT32) {
+        const float *fv = vbuf;
+        for (size_t i = 0; i < n; i++) {
+            float f = fv[i];
+            if (!isfinite(f))
+                continue;
+            double d = (double)f;
+            if (!*has_val) {
+                *vmin = *vmax = d;
+                *has_val = true;
+            } else {
+                if (d < *vmin)
+                    *vmin = d;
+                if (d > *vmax)
+                    *vmax = d;
+            }
+        }
+    } else {
+        const double *dv = vbuf;
+        for (size_t i = 0; i < n; i++) {
+            double d = dv[i];
+            if (!isfinite(d))
+                continue;
+            if (!*has_val) {
+                *vmin = *vmax = d;
+                *has_val = true;
+            } else {
+                if (d < *vmin)
+                    *vmin = d;
+                if (d > *vmax)
+                    *vmax = d;
+            }
+        }
+    }
+}
+
+/* Scans all eligible non-EC parts (snapshotted under db->lock with part_ref) for one target series'
+ * lossless prefix (ts < before_ts) to compute exact value range, granule byte estimate before/after,
+ * and D19 >10% range guard check. */
+static int requant_scan_series(eng *db, uint32_t sid, int stype, const quant_cfg *cfg, int64_t before_ts,
+                               part *const *parts, size_t nparts, codec_ctx *cc, int64_t *ts_buf, uint8_t *v_buf,
+                               uint8_t *q_buf, uint8_t *enc_buf, tsdb_requant_series_report *rep)
+{
+    bool has_val = false;
+    bool changed_any = false;
+    double vmin = 0.0, vmax = 0.0;
+    size_t wd = type_width(stype);
+    int rc = 0;
+
+    for (size_t a = 0, b; a < nparts && rc == 0; a = b) {
+        int64_t pk = parts[a]->partition;
+        bool skip_part = false;
+        for (b = a; b < nparts && parts[b]->partition == pk; b++) {
+            part *p = parts[b];
+            if (part_is_ec(p) || p->settling || atomic_load(&p->damaged))
+                skip_part = true;
+        }
+        if (skip_part)
+            continue;
+        for (size_t pi = a; pi < b && rc == 0; pi++) {
+            part *p = parts[pi];
+            uint32_t lo, hi;
+            gix_run(&p->ix, sid, &lo, &hi);
+            for (uint32_t gi = lo; gi < hi && rc == 0; gi++) {
+                granule g;
+                if ((rc = gx_load_g(p, "requantize", gi, GW_LOC, &g)) != 0)
+                    break;
+                if (g.count == 0)
+                    continue;
+                if ((rc = granule_read(cc, p, &g, stype, ts_buf, v_buf, db->granule_rows, true)) != 0)
+                    break;
+                size_t qlen = before_ts == INT64_MAX ? g.count : lower_bound_i64(ts_buf, g.count, before_ts);
+                if (qlen == 0)
+                    continue;
+                requant_track_minmax(stype, v_buf, qlen, &has_val, &vmin, &vmax);
+                quant_vals(stype, v_buf, q_buf, qlen, cfg);
+                if (memcmp(v_buf, q_buf, qlen * wd) != 0)
+                    changed_any = true;
+                if (qlen < g.count)
+                    memcpy(q_buf + qlen * wd, v_buf + qlen * wd, (g.count - qlen) * wd);
+                cc->effort = CODEC_MERGE;
+                cc->lossy_hint_e = cfg->mode == QUANT_BOUND ? cfg->band : 0.0;
+                size_t est_vl = block_encode_vals(cc, db->opt.zstd_level, db->opt.value_codec, stype, q_buf, g.count,
+                                                  enc_buf);
+                cc->lossy_hint_e = 0.0;
+                if (!est_vl) {
+                    rc = TSDB_ERR_NOMEM;
+                    break;
+                }
+                rep->rows += qlen;
+                rep->bytes_before += (uint64_t)g.ts_len + (uint64_t)g.val_len;
+                rep->bytes_after += (uint64_t)g.ts_len + (uint64_t)est_vl;
+            }
+        }
+    }
+
+    if (rc != 0)
+        return rc;
+    rep->val_min = has_val ? vmin : 0.0;
+    rep->val_max = has_val ? vmax : 0.0;
+    if (cfg->mode == QUANT_MANTISSA) {
+        rep->max_rel_error = quant_rel_error(cfg);
+        rep->step_or_bound = 0.0;
+    } else if (cfg->mode == QUANT_BOUND) {
+        rep->max_abs_error = cfg->band;
+        rep->step_or_bound = cfg->band;
+    } else {
+        rep->max_abs_error = quant_abs_error(stype, cfg);
+        rep->step_or_bound = quant_step_of(stype, cfg);
+    }
+    if (has_val && rep->step_or_bound > 0.0) {
+        double range = vmax - vmin;
+        if (isfinite(range) && range > 0.0) {
+            rep->range_pct = (rep->step_or_bound / range) * 100.0;
+            if (rep->step_or_bound > 0.10 * range)
+                rep->guard_exceeded = 1;
+        } else if (range == 0.0 && changed_any) {
+            rep->range_pct = 100.0;
+            rep->guard_exceeded = 1;
+        }
+    }
+    return 0;
+}
+
+void lossy_requant_plan_free(requant_plan *plan)
+{
+    if (!plan)
+        return;
+    free(plan->active);
+    free(plan->before_ts);
+    free(plan->cfg);
+    free(plan->upds);
+    memset(plan, 0, sizeof *plan);
+}
+
+int lossy_requant_plan_build(eng *db, uint32_t single_sid, bool all, const tsdb_lossy *spec, uint32_t flags,
+                             tsdb_requant_cb cb, void *ctx, requant_plan *out_plan)
+{
+    memset(out_plan, 0, sizeof *out_plan);
+    if (db->opt.read_only || db->rp)
+        return TSDB_ERR_READONLY;
+    if (db->replica_req || db->cluster_req) {
+        fprintf(stderr, "tsdb: %s: offline requantize is not allowed on a replicated cluster volume\n", db->dir);
+        return TSDB_ERR_INVALID;
+    }
+    bool dry_run = (flags & TSDB_REQUANT_DRY_RUN) != 0;
+    uint32_t nseries = eng_series_count(db);
+    if (!all && single_sid >= nseries)
+        return TSDB_ERR_NOTFOUND;
+    if (spec && (spec->mode <= TSDB_LOSSY_NONE || spec->mode > TSDB_LOSSY_BOUND))
+        return TSDB_ERR_INVALID;
+
+    out_plan->cap = nseries;
+    out_plan->active = calloc(nseries ? nseries : 1, 1);
+    out_plan->before_ts = calloc(nseries ? nseries : 1, sizeof *out_plan->before_ts);
+    out_plan->cfg = calloc(nseries ? nseries : 1, sizeof *out_plan->cfg);
+    if (!out_plan->active || !out_plan->before_ts || !out_plan->cfg) {
+        lossy_requant_plan_free(out_plan);
+        return TSDB_ERR_NOMEM;
+    }
+
+    /* Snapshot db->parts under db->lock with part_ref so concurrent tier settle workers cannot free a part mid-scan. */
+    pthread_mutex_lock(&db->lock);
+    size_t nparts = db->nparts;
+    part **parts = nparts ? malloc(nparts * sizeof *parts) : NULL;
+    if (nparts && !parts) {
+        pthread_mutex_unlock(&db->lock);
+        lossy_requant_plan_free(out_plan);
+        return TSDB_ERR_NOMEM;
+    }
+    for (size_t i = 0; i < nparts; i++) {
+        parts[i] = db->parts[i];
+        part_ref(parts[i]);
+        if (part_is_ec(parts[i]) || parts[i]->settling)
+            out_plan->stats.ec_parts_skipped++;
+    }
+    pthread_mutex_unlock(&db->lock);
+
+    size_t cap_upds = 0;
+    codec_ctx *cc = cc_get(db);
+    int64_t *ts_buf = malloc(db->granule_rows * sizeof *ts_buf);
+    uint8_t *v_buf = malloc(db->granule_rows * sizeof(uint64_t));
+    uint8_t *q_buf = malloc(db->granule_rows * sizeof(uint64_t));
+    uint8_t *enc_buf = malloc(block_bound(db->granule_rows) + 64);
+    int rc = 0;
+
+    if (!cc || !ts_buf || !v_buf || !q_buf || !enc_buf) {
+        rc = TSDB_ERR_NOMEM;
+        goto done;
+    }
+
+    uint32_t s_lo = all ? 0 : single_sid;
+    uint32_t s_hi = all ? nseries : single_sid + 1;
+    size_t n_targets = 0;
+
+    for (uint32_t sid = s_lo; sid < s_hi && rc == 0; sid++) {
+        int stype = series_type(&db->series, sid);
+        const char *sname = series_name(&db->series, sid);
+        if (stype != TSDB_FLOAT32 && stype != TSDB_FLOAT64) {
+            if (!all) {
+                rc = TSDB_ERR_INVALID;
+                break;
+            }
+            out_plan->stats.series_skipped++;
+            continue;
+        }
+        quant_cfg spec_cfg = {0};
+        if (spec && !lossy_from_api(stype, spec, &spec_cfg)) {
+            if (!all) {
+                rc = TSDB_ERR_INVALID;
+                break;
+            }
+            out_plan->stats.series_skipped++;
+            continue;
+        }
+
+        quant_cfg cfg = {0};
+        int64_t before_ts = INT64_MAX;
+        bool need_upd = false;
+        bool replace_existing = false;
+        uint32_t keep_from_idx = 0;
+        bool skip_series = false;
+
+        pthread_rwlock_rdlock(&db->lossy_rw);
+        const lossy_hist *h = (sid < db->lossy.cap && db->lossy.h[sid].n > 0) ? &db->lossy.h[sid] : NULL;
+        if (!h) {
+            if (!spec) {
+                skip_series = true;
+            } else {
+                cfg = spec_cfg;
+                before_ts = INT64_MAX;
+                need_upd = true;
+                replace_existing = false;
+            }
+        } else {
+            /* Find the first non-NONE entry: rows before it are lossless; rows from it onward are already lossy
+             * and must NEVER be re-quantized (avoids double rounding and BOUND PLA drift). */
+            uint32_t first_lossy = h->n;
+            for (uint32_t i = 0; i < h->n; i++) {
+                if (h->e[i].cfg.mode != QUANT_NONE) {
+                    first_lossy = i;
+                    break;
+                }
+            }
+            if (first_lossy == h->n) {
+                /* All history entries are QUANT_NONE (lossless). */
+                if (!spec) {
+                    skip_series = true;
+                } else {
+                    cfg = spec_cfg;
+                    before_ts = INT64_MAX;
+                    need_upd = true;
+                    replace_existing = true;
+                    keep_from_idx = h->n;
+                }
+            } else if (spec) {
+                /* With explicit --spec: refuse ANY conflicting non-NONE history entry even under --force,
+                 * so we never double-round or make LOSSY understate prior error. */
+                bool conflict = false;
+                for (uint32_t i = first_lossy; i < h->n; i++) {
+                    if (h->e[i].cfg.mode != QUANT_NONE && !quant_cfg_equal(&h->e[i].cfg, &spec_cfg)) {
+                        conflict = true;
+                        break;
+                    }
+                }
+                if (conflict) {
+                    pthread_rwlock_unlock(&db->lossy_rw);
+                    fprintf(stderr,
+                            "tsdb: %s: series %s already has a different lossy history; refusing conflicting --spec "
+                            "to avoid double rounding or understating stored error\n",
+                            db->dir, sname ? sname : "?");
+                    rc = TSDB_ERR_INVALID;
+                    break;
+                }
+                if (first_lossy == 0 && h->e[0].from_ts == TSDB_LOSSY_TS_ALL) {
+                    /* Every timestamp already covered by the exact same lossy config: idempotent no-op. */
+                    skip_series = true;
+                } else {
+                    cfg = spec_cfg;
+                    before_ts = h->e[first_lossy].from_ts;
+                    need_upd = true;
+                    replace_existing = true;
+                    keep_from_idx = first_lossy + 1;
+                }
+            } else {
+                /* Default (no --spec): use the series' ACTIVE (last) lossy setting.
+                 * Skip if the active setting is NONE (switched back to lossless) or already covers ALL. */
+                const quant_cfg *active_cfg = &h->e[h->n - 1].cfg;
+                if (active_cfg->mode == QUANT_NONE || (first_lossy == 0 && h->e[0].from_ts == TSDB_LOSSY_TS_ALL)) {
+                    skip_series = true;
+                } else {
+                    cfg = *active_cfg;
+                    before_ts = h->e[first_lossy].from_ts;
+                    need_upd = true;
+                    replace_existing = true;
+                    if (quant_cfg_equal(&h->e[first_lossy].cfg, active_cfg)) {
+                        keep_from_idx = first_lossy + 1;
+                    } else {
+                        if ((size_t)(h->n - first_lossy) + 1u > TSDB_LOSSY_HISTORY_MAX) {
+                            pthread_rwlock_unlock(&db->lossy_rw);
+                            fprintf(stderr,
+                                    "tsdb: %s: series %s lossy history is full; cannot prepend TSDB_LOSSY_TS_ALL entry\n",
+                                    db->dir, sname ? sname : "?");
+                            rc = TSDB_ERR_INVALID;
+                            break;
+                        }
+                        keep_from_idx = first_lossy;
+                    }
+                }
+            }
+        }
+        pthread_rwlock_unlock(&db->lossy_rw);
+
+        if (skip_series) {
+            out_plan->stats.series_skipped++;
+            if (cb) {
+                tsdb_requant_series_report rep = {0};
+                rep.name = sname;
+                rep.type = (tsdb_type)stype;
+                rep.skipped = 1;
+                cb(ctx, &rep);
+            }
+            continue;
+        }
+        out_plan->stats.series_considered++;
+
+        tsdb_requant_series_report rep = {0};
+        rep.name = sname;
+        rep.type = (tsdb_type)stype;
+        rep.setting.mode = (tsdb_lossy_mode)cfg.mode;
+        rep.setting.exp = cfg.exp;
+        rep.setting.band = cfg.band;
+        rep.setting.from_ts = TSDB_LOSSY_TS_ALL;
+        rc = requant_scan_series(db, sid, stype, &cfg, before_ts, parts, nparts, cc, ts_buf, v_buf, q_buf, enc_buf,
+                                 &rep);
+        if (rc != 0)
+            break;
+        if (rep.guard_exceeded)
+            out_plan->stats.series_guard_fail++;
+        if (rep.rows == 0) {
+            rep.skipped = !need_upd;
+            if (cb)
+                cb(ctx, &rep);
+            if (!need_upd)
+                continue;
+        } else {
+            if (cb)
+                cb(ctx, &rep);
+            out_plan->active[sid] = 1;
+            out_plan->before_ts[sid] = before_ts;
+            out_plan->cfg[sid] = cfg;
+            n_targets++;
+            if (dry_run) {
+                out_plan->stats.series_rewritten++;
+                out_plan->stats.rows_rewritten += rep.rows;
+                out_plan->stats.bytes_before += rep.bytes_before;
+                out_plan->stats.bytes_after += rep.bytes_after;
+            }
+        }
+        if (need_upd) {
+            if (out_plan->nupds == cap_upds) {
+                size_t nc = cap_upds ? cap_upds * 2 : 16;
+                requant_lossy_upd *nu = realloc(out_plan->upds, nc * sizeof *nu);
+                if (!nu) {
+                    rc = TSDB_ERR_NOMEM;
+                    break;
+                }
+                out_plan->upds = nu;
+                cap_upds = nc;
+            }
+            out_plan->upds[out_plan->nupds++] = (requant_lossy_upd){
+                .sid = sid,
+                .cfg = cfg,
+                .keep_from_idx = keep_from_idx,
+                .replace_existing = replace_existing,
+            };
+        }
+    }
+
+    if (rc == 0 && dry_run && n_targets > 0) {
+        for (size_t a = 0, b; a < nparts; a = b) {
+            int64_t pk = parts[a]->partition;
+            bool skip_part = false, hit = false;
+            for (b = a; b < nparts && parts[b]->partition == pk; b++) {
+                part *p = parts[b];
+                if (part_is_ec(p) || p->settling || atomic_load(&p->damaged))
+                    skip_part = true;
+                for (uint32_t r = 0; r < p->ix.nruns && !hit; r++) {
+                    uint32_t rs = p->ix.rser[r];
+                    if (rs < out_plan->cap && out_plan->active[rs])
+                        hit = true;
+                }
+            }
+            if (!skip_part && hit)
+                out_plan->stats.parts_rewritten += (b - a);
+        }
+    }
+
+done:
+    if (cc)
+        cc_put(db, cc);
+    free(ts_buf);
+    free(v_buf);
+    free(q_buf);
+    free(enc_buf);
+    for (size_t i = 0; i < nparts; i++)
+        part_unref(parts[i]);
+    free(parts);
+    if (rc != 0)
+        lossy_requant_plan_free(out_plan);
+    return rc;
+}
+
+int lossy_requant_plan_apply(eng *db, requant_plan *plan, tsdb_requant_stats *out)
+{
+    int rc = 0;
+    size_t n_targets = 0;
+    for (size_t s = 0; s < plan->cap; s++)
+        if (plan->active[s])
+            n_targets++;
+
+    /* Step 1: Durably update LOSSY BEFORE rewriting any part so a crash always leaves LOSSY >= stored error. */
+    if (plan->nupds > 0) {
+        rc = lossy_requant_update_locked(db, plan->upds, plan->nupds);
+        if (rc != 0)
+            goto done;
+    }
+
+    /* Step 2: Rewrite each eligible non-EC partition atomically via merge_parts_requant + merge_commit_locked. */
+    if (n_targets > 0) {
+        uint64_t rw_series_hit = 0;
+        uint8_t *seen_ser = calloc(plan->cap ? plan->cap : 1, 1);
+        if (!seen_ser) {
+            rc = TSDB_ERR_NOMEM;
+            goto done;
+        }
+        size_t nkeys = 0, cap_keys = 0;
+        int64_t *keys = NULL;
+        pthread_mutex_lock(&db->lock);
+        for (size_t a = 0, b; a < db->nparts; a = b) {
+            int64_t pk = db->parts[a]->partition;
+            bool skip_part = false, hit = false;
+            for (b = a; b < db->nparts && db->parts[b]->partition == pk; b++) {
+                part *p = db->parts[b];
+                if (p->merging || part_is_ec(p) || p->settling || atomic_load(&p->damaged))
+                    skip_part = true;
+                for (uint32_t r = 0; r < p->ix.nruns; r++) {
+                    uint32_t rs = p->ix.rser[r];
+                    if (rs < plan->cap && plan->active[rs])
+                        hit = true;
+                }
+            }
+            if (!skip_part && hit) {
+                for (size_t i = a; i < b; i++) {
+                    part *p = db->parts[i];
+                    for (uint32_t r = 0; r < p->ix.nruns; r++) {
+                        uint32_t rs = p->ix.rser[r];
+                        if (rs < plan->cap && plan->active[rs] && !seen_ser[rs]) {
+                            seen_ser[rs] = 1;
+                            rw_series_hit++;
+                        }
+                    }
+                }
+                if (nkeys == cap_keys) {
+                    size_t nc = cap_keys ? cap_keys * 2 : 16;
+                    int64_t *nk = realloc(keys, nc * sizeof *nk);
+                    if (!nk) {
+                        rc = TSDB_ERR_NOMEM;
+                        break;
+                    }
+                    keys = nk;
+                    cap_keys = nc;
+                }
+                keys[nkeys++] = pk;
+            }
+        }
+        pthread_mutex_unlock(&db->lock);
+        free(seen_ser);
+
+        for (size_t ki = 0; ki < nkeys && rc == 0; ki++) {
+            int64_t pk = keys[ki];
+            pthread_mutex_lock(&db->lock);
+            size_t k = 0;
+            for (size_t i = 0; i < db->nparts; i++)
+                if (db->parts[i]->partition == pk)
+                    k++;
+            if (k == 0) {
+                pthread_mutex_unlock(&db->lock);
+                continue;
+            }
+            part **src = malloc(k * sizeof *src);
+            if (!src) {
+                pthread_mutex_unlock(&db->lock);
+                rc = TSDB_ERR_NOMEM;
+                break;
+            }
+            size_t j = 0;
+            uint64_t pbytes_before = 0;
+            bool skip_now = false;
+            for (size_t i = 0; i < db->nparts; i++) {
+                if (db->parts[i]->partition == pk) {
+                    part *p = db->parts[i];
+                    if (p->merging || part_is_ec(p) || p->settling || atomic_load(&p->damaged))
+                        skip_now = true;
+                }
+            }
+            if (skip_now) {
+                pthread_mutex_unlock(&db->lock);
+                free(src);
+                continue;
+            }
+            for (size_t i = 0; i < db->nparts; i++) {
+                if (db->parts[i]->partition == pk) {
+                    part *p = db->parts[i];
+                    p->merging = true;
+                    p->merge_len_gen = atomic_load(&db->ret_len_gen);
+                    part_ref(p);
+                    src[j++] = p;
+                    pbytes_before += (uint64_t)p->map_len;
+                }
+            }
+            pthread_mutex_unlock(&db->lock);
+
+            part *out_p = NULL;
+            rc = merge_parts_requant(db, src, k, plan, &out_p);
+            uint64_t pbytes_after = out_p ? (uint64_t)out_p->map_len : 0;
+            uint64_t prows = out_p ? out_p->rows : 0;
+            pthread_mutex_lock(&db->lock);
+            bool listed = merge_commit_locked(db, src, k, out_p, rc);
+            pthread_mutex_unlock(&db->lock);
+            for (size_t i = 0; i < k; i++)
+                part_unref(src[i]);
+            free(src);
+
+            if (listed) {
+                if (db->opt.fsync)
+                    rc = eng_sync_dir(db, "fsync directory after requantize swap");
+                if (rc == 0)
+                    rc = manifest_publish(db);
+                plan->stats.parts_rewritten += k;
+                plan->stats.rows_rewritten += prows;
+                plan->stats.bytes_before += pbytes_before;
+                plan->stats.bytes_after += pbytes_after;
+            } else if (rc == 0) {
+                int erc = eng_check(db);
+                rc = erc ? erc : TSDB_ERR_STOPPED;
+            }
+        }
+        free(keys);
+        plan->stats.series_rewritten = rw_series_hit;
+    } else if (plan->nupds > 0) {
+        rc = manifest_publish(db);
+    }
+
+done:
+    if (out)
+        *out = plan->stats;
+    return rc;
+}
+
+int lossy_requantize_eng(eng *db, uint32_t single_sid, bool all, const tsdb_lossy *spec, uint32_t flags,
+                         tsdb_requant_cb cb, void *ctx, tsdb_requant_stats *out)
+{
+    requant_plan plan;
+    int rc = lossy_requant_plan_build(db, single_sid, all, spec, flags, cb, ctx, &plan);
+    if (rc != 0) {
+        if (out)
+            memset(out, 0, sizeof *out);
+        return rc;
+    }
+    bool force = (flags & TSDB_REQUANT_FORCE) != 0;
+    bool dry_run = (flags & TSDB_REQUANT_DRY_RUN) != 0;
+    if (plan.stats.series_guard_fail > 0 && !force) {
+        if (out)
+            *out = plan.stats;
+        lossy_requant_plan_free(&plan);
+        return TSDB_ERR_INVALID;
+    }
+    if (dry_run) {
+        if (out)
+            *out = plan.stats;
+        lossy_requant_plan_free(&plan);
+        return 0;
+    }
+    rc = lossy_requant_plan_apply(db, &plan, out);
+    lossy_requant_plan_free(&plan);
     return rc;
 }

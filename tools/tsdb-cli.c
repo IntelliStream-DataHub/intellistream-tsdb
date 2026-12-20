@@ -367,6 +367,9 @@ static void usage(void)
             "                                     state, counter), lossless by default; --lossy opts in\n"
             "                                     (step10:E, step2:E, mantissa:M, bound:E, none); also --server\n"
             "  lossy <series> [SPEC [--from TS]]  show or set a series' opt-in lossy compression; also --server\n"
+            "  requantize [SERIES | --all] [--spec SPEC] [--dry-run] [--force]\n"
+            "                                     offline rewrite of on-disk parts using active lossy setting\n"
+            "                                     (or --spec); --dry-run estimates bytes & checks >10%% guard\n"
             "  series                             list series (type, volume, partition class)\n"
             "  volume add <path>                  add a volume: a directory for series of their own\n"
             "                                     (e.g. one per disk or NFS mount); also while tsdbd runs\n"
@@ -3624,6 +3627,84 @@ static int cmd_tier_status(const char *dir, int argc, char **argv)
 #endif
 }
 
+static void requant_print_cb(void *ctx, const tsdb_requant_series_report *rep)
+{
+    (void)ctx;
+    if (rep->skipped && rep->rows == 0)
+        return;
+    char lb[96];
+    format_lossy_spec(&rep->setting, lb, sizeof lb);
+    double pct = rep->bytes_before ? (100.0 * (double)rep->bytes_after / (double)rep->bytes_before) : 100.0;
+    put_name(stdout, rep->name ? rep->name : "?");
+    printf("\t%s\t%s\trows=%" PRIu64 "\t%" PRIu64 " -> %" PRIu64 " (%.1f%%)", type_names[rep->type], lb, rep->rows,
+           rep->bytes_before, rep->bytes_after, pct);
+    if (rep->step_or_bound > 0.0 && rep->rows > 0)
+        printf("\trange=[%.6g,%.6g]\tstep/range=%.2f%%", rep->val_min, rep->val_max, rep->range_pct);
+    if (rep->guard_exceeded)
+        printf("\t[GUARD: >10%% of observed range]");
+    putchar('\n');
+}
+
+static int cmd_requantize(const char *dir, int n, char **a)
+{
+    const char *series_name = NULL;
+    bool all = false, dry_run = false, force = false, has_spec = false;
+    tsdb_lossy spec = {0};
+    for (int i = 0; i < n; i++) {
+        if (strcmp(a[i], "--all") == 0) {
+            all = true;
+        } else if (strcmp(a[i], "--dry-run") == 0) {
+            dry_run = true;
+        } else if (strcmp(a[i], "--force") == 0) {
+            force = true;
+        } else if (strcmp(a[i], "--spec") == 0 && i + 1 < n) {
+            if (!parse_lossy_spec(a[++i], &spec) || spec.mode == TSDB_LOSSY_NONE) {
+                fprintf(stderr, "tsdb: requantize: invalid --spec (expected step10:E, step2:E, mantissa:M, bound:E)\n");
+                return 1;
+            }
+            spec.from_ts = TSDB_LOSSY_TS_ALL;
+            has_spec = true;
+        } else if (a[i][0] == '-') {
+            usage();
+        } else if (!series_name) {
+            series_name = a[i];
+        } else {
+            usage();
+        }
+    }
+    if ((series_name != NULL) == all) {
+        fprintf(stderr, "tsdb: requantize: specify either a SERIES name or --all\n");
+        return 1;
+    }
+    uint32_t flags = 0;
+    if (all)
+        flags |= TSDB_REQUANT_ALL;
+    if (dry_run)
+        flags |= TSDB_REQUANT_DRY_RUN;
+    if (force)
+        flags |= TSDB_REQUANT_FORCE;
+
+    tsdb_requant_stats st = {0};
+    int rc = tsdb_requantize(dir, series_name, has_spec ? &spec : NULL, flags, requant_print_cb, NULL, &st);
+    if (rc == 0 || st.series_guard_fail > 0) {
+        printf("requantize%s: %" PRIu64 " series rewritten (%" PRIu64 " skipped), %" PRIu64 " parts rewritten"
+               " (%" PRIu64 " ec skipped), %" PRIu64 " rows, %" PRIu64 " -> %" PRIu64 " bytes\n",
+               dry_run ? " (dry-run)" : "", st.series_rewritten, st.series_skipped, st.parts_rewritten,
+               st.ec_parts_skipped, st.rows_rewritten, st.bytes_before, st.bytes_after);
+    }
+    if (rc != 0) {
+        if (st.series_guard_fail > 0 && !force)
+            fprintf(stderr,
+                    "tsdb: requantize: refused because %" PRIu64
+                    " series had step/bound > 10%% of observed value range (pass --force to override)\n",
+                    st.series_guard_fail);
+        else
+            fprintf(stderr, "tsdb: requantize: %s\n", tsdb_strerror(rc));
+        return 1;
+    }
+    return 0;
+}
+
 static int cmd_tier(const char *dir, int argc, char **argv)
 {
     if (argc < 1)
@@ -3923,6 +4004,8 @@ int main(int argc, char **argv)
     }
     if (strcmp(cmd, "volume") == 0 && (argc != 4 || strcmp(argv[3], "list") != 0))
         usage();
+    if (strcmp(cmd, "requantize") == 0)
+        return cmd_requantize(dir, argc - 3, argv + 3);
     if (strcmp(cmd, "tier") == 0)
         return cmd_tier(dir, argc - 3, argv + 3);
     if (strcmp(cmd, "user") == 0)

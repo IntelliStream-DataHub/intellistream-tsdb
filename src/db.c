@@ -1084,7 +1084,7 @@ static int load_parts(eng *db, bool read_only, uint64_t min_block)
         if (part_tmp_name(name) || ec_tmp_name(name) || meta_tmp_name(name) || sess_tmp_name(name) ||
             strcmp(name, FNO_FILE ".tmp") == 0 || strcmp(name, "MANIFEST.tmp") == 0 ||
             strcmp(name, "SERIES.tmp") == 0 || strcmp(name, FEED_FILE ".tmp") == 0 ||
-            strcmp(name, FEEDSLOTS_FILE ".tmp") == 0 ||
+            strcmp(name, FEEDSLOTS_FILE ".tmp") == 0 || strcmp(name, "LOSSY.tmp") == 0 ||
             strcmp(name, "CLOCK.tmp") == 0) { /* an interrupted fno_create, clk_create, `tsdb upgrade` or feed file */
             if (!read_only)
                 unlinkat(db->dirfd, name, 0);

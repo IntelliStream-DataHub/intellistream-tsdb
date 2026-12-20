@@ -339,6 +339,63 @@ int tsdb_series_lossy_history(tsdb *db, tsdb_sid id, tsdb_lossy *out, size_t cap
 int tsdb_series_lossy_bound(tsdb *db, tsdb_sid id, int64_t start, int64_t end, double *max_abs_error,
                             double *max_rel_error, uint32_t *flags);
 
+/* Offline historical requantization (tsdb_requantize flags). */
+enum {
+    TSDB_REQUANT_DRY_RUN = 1u << 0, /* estimate bytes & check D19 >10% range guard without modifying LOSSY/data */
+    TSDB_REQUANT_FORCE = 1u << 1,   /* allow step/bound > 10% of observed value range (D19) */
+    TSDB_REQUANT_ALL = 1u << 2,     /* target all float series with active lossy setting (or all floats with spec) */
+};
+
+typedef struct tsdb_requant_stats {
+    uint64_t series_considered; /* float series matching target selection */
+    uint64_t series_rewritten;  /* series with at least one lossless row requantized (or planned on dry-run) */
+    uint64_t series_skipped;    /* lossless (no spec), non-float, or already-lossy-from-all series skipped */
+    uint64_t series_guard_fail; /* series refused by D19 (>10% observed value range without TSDB_REQUANT_FORCE) */
+    uint64_t parts_rewritten;   /* on-disk non-EC parts rewritten (or planned on dry-run) */
+    uint64_t ec_parts_skipped;  /* settled .ec / settling parts skipped cleanly without touching EC metadata */
+    uint64_t rows_rewritten;    /* total rows processed into rewritten parts */
+    uint64_t bytes_before;      /* bytes before requantize (granule bytes on dry-run; part bytes on apply) */
+    uint64_t bytes_after;       /* bytes after requantize (estimated granule bytes on dry-run; part bytes on apply) */
+} tsdb_requant_stats;
+
+typedef struct tsdb_requant_series_report {
+    const char *name;
+    tsdb_type type;
+    tsdb_lossy setting;
+    uint64_t rows;
+    uint64_t bytes_before;
+    uint64_t bytes_after;
+    double val_min;
+    double val_max;
+    double max_abs_error;
+    double max_rel_error;
+    double step_or_bound; /* step for STEP10/STEP2, band for BOUND, 0 for MANTISSA */
+    double range_pct;     /* 100 * step_or_bound / (val_max - val_min), 0 if range == 0 or MANTISSA */
+    int guard_exceeded;   /* non-zero if D19 >10% range guard triggered */
+    int skipped;          /* non-zero if untouched (lossless, non-float, already-lossy, or no eligible rows) */
+} tsdb_requant_series_report;
+
+typedef void (*tsdb_requant_cb)(void *ctx, const tsdb_requant_series_report *rep);
+
+/* Offline, crash-safe requantization of historical lossless rows in `dir`.
+ * Opens `dir` with the exclusive writer lock (returns TSDB_ERR_LOCKED if a live writer owns it;
+ * writer open replays any pending WAL segments into parts) and quiesces any tier settle workers.
+ * Never touches lossless series (TSDB_LOSSY_NONE) unless `spec != NULL`.
+ * Never re-quantizes rows already covered by a lossy history entry (only the lossless prefix
+ * before the series' first lossy entry is quantized once, preventing double rounding and BOUND
+ * drift). Refuses a conflicting `spec` on an already-lossy series even with TSDB_REQUANT_FORCE.
+ * Enforces the D19 guard across all volumes before modifying any volume: refuses a step/bound
+ * exceeding 10% of a series' observed value range with TSDB_ERR_INVALID unless TSDB_REQUANT_FORCE
+ * is set. On TSDB_REQUANT_DRY_RUN, META, LOSSY, and series data are not modified.
+ * On a real run that updates a series (both `spec != NULL` and active-setting `FROM_NOW` runs),
+ * LOSSY history is durably updated from TSDB_LOSSY_TS_ALL before any part is rewritten so every
+ * stored row remains accurately documented by LOSSY. Live read-only followers must be reopened
+ * after an offline requantize because LOSSY may be atomically replaced at the same file size.
+ * Specify either `series_name` OR TSDB_REQUANT_ALL (not both, not neither).
+ * `cb` (optional) receives a per-series report; `out` (optional) receives totals. */
+int tsdb_requantize(const char *dir, const char *series_name, const tsdb_lossy *spec, uint32_t flags,
+                    tsdb_requant_cb cb, void *ctx, tsdb_requant_stats *out);
+
 /* Fast persistent counter helpers (for TSDB_COUNTER series; TSDB_ERR_INVALID for other types).
  * Same-millisecond increments coalesce by summing deltas (clamped to [INT64_MIN + 1, INT64_MAX]).
  * tsdb_counter_total returns the exact clamped sum of deltas in [start, end) (0 if empty). */

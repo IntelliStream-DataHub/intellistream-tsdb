@@ -36,6 +36,7 @@
 #include "internal.h"
 #include "eccold.h"
 #include "ecdigest.h"
+#include "lossy.h"
 #include "ppos.h"
 #include "settle.h"
 
@@ -307,7 +308,7 @@ static int64_t cut_of_frozen(const ecd_cut *cuts, size_t ncuts, uint32_t series)
 void (*_Atomic merge_hook)(int at);
 
 static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reencode, const ecd_cut *cuts,
-                          size_t ncuts, bool keep_tombs, part **out)
+                          size_t ncuts, bool keep_tombs, const requant_plan *rq, part **out)
 {
     *out = NULL;
     cursor *cur = calloc(k, sizeof *cur);
@@ -333,6 +334,11 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
         max_block = MAX(max_block, src[i]->max_block);
         level = MAX(level, src[i]->level);
     }
+    if (rq && k == 1) {
+        /* Strictly higher max_block ensures out deterministically sorts before and covers src[0] on crash recovery. */
+        uint64_t nb = atomic_fetch_add(&db->next_block, 1);
+        max_block = nb > max_block ? nb : max_block + 1;
+    }
     uint64_t wal_seq = 0, fno_lo = 0, fno_hi = 0;
     int64_t written_ms = 0;
     bool tombs = false;
@@ -348,7 +354,7 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
         min_ts = MIN(min_ts, src[i]->min_ts);
     }
     int64_t now = reencode ? 0 : eng_now_ms(db); /* one instant for the whole merge */
-    bool ttl = reencode ? (ncuts > 0) : atomic_load(&db->has_retention);
+    bool ttl = rq ? false : (reencode ? (ncuts > 0) : atomic_load(&db->has_retention));
     part_writer w;
     int rc = pw_begin(&w, db, src[0]->partition, wal_seq);
     if (rc) {
@@ -500,8 +506,10 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
              * once here, never copied, so that no merged part carries an insert's blocks. An .ec source has no granule
              * bytes in its map: never passed to pw_copy_fits or pw_copy_granule (R10 decodes its rows). */
             bool merged = c->p->level > 0 && !part_is_ec(c->p);
+            bool rq_hit = rq && g->series < rq->cap && rq->active[g->series] &&
+                          g->ts_min < rq->before_ts[g->series];
             int fit = 0;
-            if (!filter && before_rest && day && merged && pend_ok) {
+            if (!filter && !rq_hit && before_rest && day && merged && pend_ok) {
                 bool shrt = g->count < w.grows;
                 int64_t end, d;
                 if ((fit = pw_copy_fits(&w, c->p, c->gi, g, shrt, &end)) < 0) {
@@ -640,16 +648,35 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
             }
             continue;
         }
-        if (filter) {
+        bool rq_hit = rq && g->series < rq->cap && rq->active[g->series] &&
+                      (c->type == TSDB_FLOAT32 || c->type == TSDB_FLOAT64);
+        if (filter || rq_hit) {
             size_t wd = type_width(c->type), m = end - c->pos;
             if (!fts && (!(fts = malloc(MAX_GRANULE_ROWS * sizeof *fts)) || !(fv = malloc(MAX_GRANULE_ROWS * 8)))) {
                 rc = TSDB_ERR_NOMEM;
                 break;
             }
-            memcpy(fts, c->ts + c->pos, m * sizeof *fts);
-            memcpy(fv, c->v + c->pos * wd, m * wd);
-            m = tomb_set_filter(&c->hide, g->series, gcut, fts, fv, wd, m);
-            rc = m ? pw_add(&w, g->series, c->type, fts, fv, m) : 0;
+            const int64_t *ts_out = c->ts + c->pos;
+            if (filter) {
+                memcpy(fts, c->ts + c->pos, m * sizeof *fts);
+                memcpy(fv, c->v + c->pos * wd, m * wd);
+                m = tomb_set_filter(&c->hide, g->series, gcut, fts, fv, wd, m);
+                ts_out = fts;
+                if (rq_hit && m) {
+                    int64_t bt_lim = rq->before_ts[g->series];
+                    size_t qlen = bt_lim == INT64_MAX ? m : lower_bound_i64(fts, m, bt_lim);
+                    if (qlen > 0)
+                        quant_vals(c->type, fv, fv, qlen, &rq->cfg[g->series]);
+                }
+            } else {
+                int64_t bt_lim = rq->before_ts[g->series];
+                size_t qlen = bt_lim == INT64_MAX ? m : lower_bound_i64(ts_out, m, bt_lim);
+                if (qlen > 0)
+                    quant_vals(c->type, c->v + c->pos * wd, fv, qlen, &rq->cfg[g->series]);
+                if (qlen < m)
+                    memcpy(fv + qlen * wd, c->v + (c->pos + qlen) * wd, (m - qlen) * wd);
+            }
+            rc = m ? pw_add(&w, g->series, c->type, ts_out, fv, m) : 0;
             rows += m;
         } else {
             rc = pw_add(&w, g->series, c->type, c->ts + c->pos, c->v + c->pos * type_width(c->type), end - c->pos);
@@ -766,12 +793,17 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
 
 int merge_parts(eng *db, part **src, size_t k, part **out)
 {
-    return merge_parts_ex(db, src, k, false, false, NULL, 0, false, out);
+    return merge_parts_ex(db, src, k, false, false, NULL, 0, false, NULL, out);
 }
 
 int merge_parts_reencode(eng *db, part **src, size_t k, const ecd_cut *cuts, size_t ncuts, bool keep_tombs, part **out)
 {
-    return merge_parts_ex(db, src, k, true, true, cuts, ncuts, keep_tombs, out);
+    return merge_parts_ex(db, src, k, true, true, cuts, ncuts, keep_tombs, NULL, out);
+}
+
+int merge_parts_requant(eng *db, part **src, size_t k, const requant_plan *rq, part **out)
+{
+    return merge_parts_ex(db, src, k, false, false, NULL, 0, false, rq, out);
 }
 
 /* Replaces src with out in the parts list. Caller holds db->lock and still
