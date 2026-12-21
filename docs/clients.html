@@ -1,0 +1,1714 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Clients</title>
+<meta name="description" content="tsdb docs|Tutorials and local installation for the C, Rust, Python and Java (pure Java 17+, Java 22+ native FFM with RDMA, and embedded) clients.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate icon" href="../assets/favicon.png" type="image/png" sizes="32x32">
+<link rel="stylesheet" href="../assets/site.css?v=31478ed-7b03ff">
+<link rel="stylesheet" href="../assets/versions.css?v=31478ed-7b03ff">
+<script src="../assets/site.js?v=31478ed-7b03ff"></script>
+<script src="../assets/versions.js?v=31478ed-7b03ff"></script>
+</head>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>tsdb</span></a>
+<nav class="topnav" id="topnav" aria-label="Main"><a href="../index.html">Home</a><a href="../docs/index.html" aria-current="page">Docs</a><a href="../docs/benchmarks.html">Benchmarks</a><a class="gh" href="https://github.com/IntelliStream-DataHub/intellistream-tsdb"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a></nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+<div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
+<div class="doc-shell">
+<aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html" aria-current="page">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="sql.html">SQL server</a></li><li><a href="mcp.html">MCP server</a></li><li><a href="server.html">The server, tsdbd</a></li><li><a href="users.html">Users and roles</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html">Monitoring UI</a></li><li><a href="cluster.html">Cluster</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
+<main id="main" class="doc">
+<h1>Clients</h1>
+<p class="lead">tsdb has clients for C, Rust, Python and Java (including a pure-Java 17+ client and a Java 22+
+Panama FFM native client with RDMA verbs). Each language talks to tsdbd, and each can also run the database inside
+your program, with no server. Pick your language once; every page remembers it.</p>
+<p>Every runnable program on this page is built and run by our tests, and <code>make test</code> checks that every
+code block still matches its source in the repository.</p>
+<div class="note"><p><strong>Not yet on package registries:</strong> the tsdb client libraries are <strong>not yet
+published to Maven Central, crates.io, or PyPI</strong>. Install them locally from a source checkout (or unpack the C
+headers and static libraries from a
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/releases">GitHub Releases</a> tarball) as shown
+in <a href="#install">1. Get the client</a> below.</p></div>
+
+<h2 id="overview">Client libraries at a glance</h2>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Language</th><th scope="col">Artifact / library</th><th scope="col">Runtime</th><th scope="col">Transport / mode</th><th scope="col">License</th></tr></thead>
+<tbody>
+<tr><td>C</td><td><code>libtsdbclient.a</code> / <code>.so</code></td><td>C11</td><td>Plaintext TCP, RDMA verbs</td><td>Apache-2.0</td></tr>
+<tr><td>C (embedded)</td><td><code>libtsdb.a</code> / <code>.so</code></td><td>C11</td><td>In-process engine</td><td>AGPL-3.0-only</td></tr>
+<tr><td>Rust</td><td><code>intellistream-tsdb-client</code> (<code>tsdb_client</code>)</td><td>Rust 1.88+</td><td>TCP, TLS 1.2/1.3 (mTLS/SNI)</td><td>Apache-2.0</td></tr>
+<tr><td>Rust (embedded)</td><td><code>intellistream-tsdb-embedded</code> (<code>tsdb_embedded</code>)</td><td>Rust 1.88+</td><td>In-process engine</td><td>AGPL-3.0-only</td></tr>
+<tr><td>Python</td><td><code>intellistream-tsdb-client</code> (<code>tsdb_client</code>)</td><td>Python 3.9+</td><td>TCP, TLS 1.2/1.3 (mTLS/SNI)</td><td>Apache-2.0</td></tr>
+<tr><td>Python (embedded)</td><td><code>intellistream-tsdb-embedded</code> (<code>tsdb_embedded</code>)</td><td>Python 3.9+</td><td>In-process engine</td><td>AGPL-3.0-only</td></tr>
+<tr><td>Java</td><td><code>ai.intellistream:tsdb-client</code></td><td>Java 17+</td><td>TCP, TLS 1.2/1.3 (mTLS/SNI)</td><td>Apache-2.0</td></tr>
+<tr><td>Java (native FFM)</td><td><a href="#java-native"><code>ai.intellistream:tsdb-client-native</code></a></td><td>Java 22+ FFM</td><td>Plaintext TCP, RDMA verbs</td><td>Apache-2.0</td></tr>
+<tr><td>Java (embedded)</td><td><a href="#embedded"><code>ai.intellistream:tsdb-embedded</code></a></td><td>Java 22+ FFM</td><td>In-process engine</td><td>AGPL-3.0-only</td></tr>
+</tbody></table></div>
+
+<h2 id="install">1. Get the client</h2>
+<p>First build tsdb and start a server, in the top directory of the checkout. The server lets in only clients that
+log in, so first add a user, <code>admin</code>, who may do everything (a "superuser"). Its password goes in a file only
+you can read; every example on this page logs in with it:</p>
+<pre><code class="language-sh" data-src="client/rust/README.md#Quick start">make
+mkdir -p /tmp/tsdb-demo
+(umask 077 &amp;&amp; echo 'try-out-password-17' &gt; /tmp/tsdb-demo/password)
+./build/tsdb /tmp/tsdb-demo/db user add admin --superuser --password-file /tmp/tsdb-demo/password
+./build/tsdbd --dir /tmp/tsdb-demo/db</code></pre>
+<p>It listens on port 7070. Leave it running and open a second terminal.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<p><code>make</code> builds the static and shared C libraries into <code>build/</code> (or unpack <code>include/</code>
+and <code>lib/</code> from a portable Linux tarball built with <code>make dist</code> or downloaded from
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/releases">GitHub Releases</a>). Include
+<code>client/tsdb_client.h</code> (and <code>include/tsdb_calendar.h</code> for time zones) for the Apache-2.0 network
+client, or <code>include/tsdb.h</code> for the AGPL-3.0-only embedded engine:</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Local client install: C"># Build static and shared C libraries from a checkout into build/
+make
+
+# Link network client (Apache-2.0; -ldl is for optional runtime RDMA verbs):
+cc -O2 -Iinclude -Iclient app.c build/libtsdbclient.a -lzstd -lpthread -lm -ldl -o app
+
+# Or link the embedded engine (AGPL-3.0-only):
+cc -O2 -Iinclude app.c build/libtsdb.a -lzstd -lpthread -lm -o app</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<p>The Rust crates are not yet published to crates.io. Depend on a local checkout (<code>path</code>) or a GitHub tag
+(<code>git</code>) in your <code>Cargo.toml</code> (package <code>intellistream-tsdb-client</code>, imported as
+<code>tsdb_client</code>; optional embedded crate <code>intellistream-tsdb-embedded</code>, imported as
+<code>tsdb_embedded</code>):</p>
+<pre><code class="language-toml" data-src="docs/site-examples.md#Local client install: Rust">[dependencies]
+# Network client (Apache-2.0; import `tsdb_client`) from a local checkout:
+intellistream-tsdb-client = { path = "../tsdb/client/rust" }
+# Or directly from GitHub:
+# intellistream-tsdb-client = { git = "https://github.com/IntelliStream-DataHub/intellistream-tsdb", tag = "v0.13.0" }
+
+# Optional embedded engine (AGPL-3.0-only; import `tsdb_embedded`):
+# intellistream-tsdb-embedded = { path = "../tsdb/client/rust-embedded" }</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<p>The Python packages are not yet published to PyPI. You need Rust (<code>cargo</code>) and Python 3.9 or newer. Build
+and install from a local checkout into a virtual environment with <code>maturin</code> (or
+<code>pip install ./client/python</code> and, once that is installed,
+<code>pip install --no-deps ./client/python-embedded</code>):</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Local client install: Python"># Requires Rust (cargo) and Python 3.9+
+python3 -m venv /tmp/tsdb-venv
+/tmp/tsdb-venv/bin/pip install maturin
+
+# Network client (Apache-2.0; import tsdb_client):
+(cd client/python &amp;&amp; VIRTUAL_ENV=/tmp/tsdb-venv /tmp/tsdb-venv/bin/maturin develop --release)
+
+# Optional embedded engine (AGPL-3.0-only; import tsdb_embedded; requires tsdb_client too):
+(cd client/python-embedded &amp;&amp; VIRTUAL_ENV=/tmp/tsdb-venv /tmp/tsdb-venv/bin/maturin develop --release)</code></pre>
+<p>Then <code>import tsdb_client</code> (or <code>import tsdb_embedded</code> for embedded mode).</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<p>The Java artifacts are not yet published to Maven Central. Install them locally into <code>~/.m2</code> from a
+source checkout (Java 17+ and Maven for <code>tsdb-client</code>; Java 22+ for <code>tsdb-client-native</code> and
+<code>tsdb-embedded</code>):</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Local client install: Java"># 1. Pure-Java 17+ network client (Apache-2.0; TCP + TLS 1.2/1.3) -&gt; installs into ~/.m2
+mvn -f client/java/pom.xml install -DskipTests
+
+# 2. Java 22+ native FFM network client (Apache-2.0; TCP + RDMA verbs over libtsdbclient.so)
+make build/libtsdbclient.so
+mvn -f client/java-native/pom.xml install -DskipTests
+# Or portable Linux x86-64 JAR (x86-64-v2, glibc &gt;= 2.34, static libzstd):
+# make dist-java-native &amp;&amp; mvn -f client/java-native/pom.xml -Pdist install -DskipTests
+
+# 3. Java 22+ embedded engine (AGPL-3.0-only; in-process over libtsdb.so)
+make build/libtsdb.so
+mvn -f client/java-embedded/pom.xml install -DskipTests</code></pre>
+<p>Then add the pure-Java dependency to your project (or see <a href="#java-native">4. Java 22+ Native FFM client</a>
+for <code>tsdb-client-native</code> with lowest latency and RDMA verbs):</p>
+<pre><code class="language-xml" data-src="client/java/README.md#Quick start">&lt;dependency&gt;
+  &lt;groupId&gt;ai.intellistream&lt;/groupId&gt;
+  &lt;artifactId&gt;tsdb-client&lt;/artifactId&gt;
+  &lt;version&gt;0.13.0&lt;/version&gt;
+&lt;/dependency&gt;</code></pre>
+</div>
+</div>
+
+<h2 id="first">2. Write a day and read it back</h2>
+<p>This program connects to tsdbd and gets the id of the series <code>pump7.flow</code> (the first time, that creates
+it). It writes one reading a minute for a day, then reads it back three ways: the newest readings, a summary per hour,
+and the sum per day where days begin at midnight in Oslo.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="examples/client.c">/* tsdb as a server: write one day of readings through tsdbd and read them back.
+ *
+ *   build/tsdb /tmp/tsdb-qs/server user add admin --superuser --password-file /tmp/tsdb-qs/password
+ *   build/tsdbd --dir /tmp/tsdb-qs/server --port 17070 &amp;
+ *   build/client-example 127.0.0.1 17070 admin /tmp/tsdb-qs/password
+ *
+ * The last two arguments are the user and a file whose first line is the password. Leave them out for a
+ * tsdbd started with --no-auth. The C client does not link the storage engine; it only talks to the server.
+ * With TSDB_VOLUME=NAME in the environment the series goes into that volume (tsdbc_series_at): a volume an operator
+ * added, or on a cluster node a cluster volume, by its name (docs/cluster-preview.md, step 6). */
+#include &lt;inttypes.h&gt;
+#include &lt;math.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+
+#include "tsdb_calendar.h"
+#include "tsdb_client.h"
+
+#define N 1440 /* one reading a minute for a day */
+
+/* Called with blocks of rows. We only count them and remember the first one. */
+struct seen {
+    size_t rows;
+    int64_t first_ts;
+    float first_value;
+};
+
+static int on_rows(void *ctx, const int64_t *ts, const float *values, size_t n)
+{
+    struct seen *s = ctx;
+    if (s-&gt;rows == 0 &amp;&amp; n &gt; 0) {
+        s-&gt;first_ts = ts[0];
+        s-&gt;first_value = values[0];
+    }
+    s-&gt;rows += n;
+    return 0; /* non-zero would stop early */
+}
+
+#define CHECK(call)                                                         \
+    do {                                                                    \
+        int err_ = (call);                                                  \
+        if (err_ &lt; 0) {                                                     \
+            fprintf(stderr, "%s failed: %s\n", #call, tsdbc_strerror(err_)); \
+            rc = 1;                                                         \
+            goto done;                                                      \
+        }                                                                   \
+    } while (0)
+
+int main(int argc, char **argv)
+{
+    const char *host = argc &gt; 1 ? argv[1] : "127.0.0.1";
+    int port = argc &gt; 2 ? atoi(argv[2]) : 7070;
+    tsdbc_options login = {0};
+    login.user = argc &gt; 3 ? argv[3] : NULL;          /* NULL: no login */
+    login.password_file = argc &gt; 4 ? argv[4] : NULL; /* never the password itself: argv is visible in ps */
+    const int64_t start = 1717200000000; /* 2024-06-01 00:00:00 UTC, in milliseconds */
+    const int64_t end = start + TSDB_DAYS(1);
+
+    int rc = 0;
+    tsdbc *c = NULL;
+    tsdb_bucket *hours = NULL, *days = NULL;
+    CHECK(tsdbc_connect_opts(host, port, &amp;login, &amp;c)); /* on an error, CHECK prints it and jumps to done: below */
+
+    tsdb_sid flow;
+    const char *volume = getenv("TSDB_VOLUME");
+    if (volume &amp;&amp; volume[0])
+        CHECK(tsdbc_series_at(c, "pump7.flow", volume, &amp;flow)); /* the series in that volume, made if missing */
+    else
+        CHECK(tsdbc_series(c, "pump7.flow", 1, &amp;flow)); /* 1: create the series if it is missing */
+
+    static int64_t times[N];
+    static float values[N];
+    for (int i = 0; i &lt; N; i++) {
+        times[i] = start + (int64_t)i * TSDB_MINUTES(1);
+        values[i] = 50.0f + 10.0f * sinf((float)i / 229.0f);
+    }
+    CHECK(tsdbc_insert_series(c, flow, times, values, N)); /* the server has it on disk when this returns */
+    printf("wrote %d rows\n", N);
+
+    struct seen seen = {0};
+    CHECK(tsdbc_query_raw(c, flow, start, end, on_rows, &amp;seen));
+    printf("read %zu rows, the first: %" PRId64 " %.2f\n", seen.rows, seen.first_ts, seen.first_value);
+
+    size_t nhours;
+    tsdbc_agg_request hourly = {
+        .series = flow,
+        .start_ms = start,
+        .end_ms = end,
+        .every_ms = TSDB_HOURS(1),
+    };
+    CHECK(tsdbc_aggregate(c, &amp;hourly, &amp;hours, &amp;nhours)); /* one summary per hour */
+    if (nhours &gt; 0) /* an empty time range gives no buckets */
+        printf("%zu hours, the first average: %.2f\n", nhours, tsdb_bucket_avg(&amp;hours[0]));
+
+    size_t ndays;
+    tsdb_group day = {TSDB_DAY, 1, "Europe/Oslo"};
+    tsdbc_agg_request daily = {
+        .series = flow,
+        .start_ms = start,
+        .end_ms = end,
+        .calendar = &amp;day,
+    };
+    CHECK(tsdbc_aggregate(c, &amp;daily, &amp;days, &amp;ndays)); /* one summary per Oslo day */
+    for (size_t i = 0; i &lt; ndays; i++)
+        printf("Oslo day %zu: %" PRIu64 " rows, average %.2f\n", i + 1, days[i].count, tsdb_bucket_avg(&amp;days[i]));
+
+done:
+    free(hours);
+    free(days);
+    if (c)
+        tsdbc_close(c);
+    return rc;
+}</code></pre>
+<p class="code-source">examples/client.c. <code>make</code> builds it; run
+<code>build/client-example 127.0.0.1 7070 admin /tmp/tsdb-demo/password</code>.</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="client/rust/examples/quickstart.rs">use std::time::Duration;
+use tsdb_client::{Client, ConnectOptions, Group};
+
+fn main() -&gt; Result&lt;(), tsdb_client::Error&gt; {
+    // Connect to tsdbd and log in. The arguments, all optional: the address, the user and its password file.
+    let mut args = std::env::args().skip(1);
+    let addr = args.next().unwrap_or_else(|| "127.0.0.1:7070".to_string());
+    let user = args.next().unwrap_or_else(|| "admin".to_string());
+    let password_file = args.next().unwrap_or_else(|| "/tmp/tsdb-demo/password".to_string());
+    let login = ConnectOptions::new().user(user).password_file(password_file);
+    let mut client = Client::connect_opts(addr.as_str(), &amp;login)?;
+
+    // Get the id of a series (it is created the first time).
+    let id = client.series("pump7.flow")?;
+
+    // Insert one value per minute for a day. Times are ms since 1970-01-01 UTC.
+    let t0: i64 = 1_699_999_200_000; // 2023-11-14 22:00 UTC
+    let ts: Vec&lt;i64&gt; = (0..1440).map(|i| t0 + i * 60_000).collect();
+    let values: Vec&lt;f32&gt; = (0..1440).map(|i| (i % 60) as f32).collect();
+    client.insert_series(id, &amp;ts, &amp;values)?;
+
+    // Read the newest three values.
+    for (t, v) in client.points(id).all_time().newest_first().limit(3).execute()?.iter() {
+        println!("raw  {t} {v}");
+    }
+
+    // Count, average, min and max per hour, for the first six hours.
+    for b in client
+        .aggregate(id)
+        .between_ms(t0, t0 + 6 * 3_600_000)
+        .every(Duration::from_secs(3600))
+        .execute()?
+    {
+        println!("hour {} count {} avg {:.2} min {} max {}", b.start, b.sample_count(), b.average(), b.min, b.max);
+    }
+
+    // Sum per day, where days begin at midnight in Oslo.
+    let days = Group::days().in_time_zone("Europe/Oslo");
+    for b in client.aggregate(id).all_time().by_calendar(days).execute()? {
+        println!("day  {} count {} sum {}", b.start, b.sample_count(), b.sum);
+    }
+
+    client.close()
+}</code></pre>
+<p class="code-source">client/rust/examples/quickstart.rs. In <code>client/rust</code>, run
+<code>cargo run --example quickstart</code>. It prints:</p>
+<pre><code data-lang="text" data-src="client/rust/README.md#Quick start">raw  1700085540000 59
+raw  1700085480000 58
+raw  1700085420000 57
+hour 1699999200000 count 60 avg 29.50 min 0 max 59
+...
+day  1699916400000 count 60 sum 1770
+day  1700002800000 count 1380 sum 40710</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="client/python/README.md#Quick start">from datetime import timedelta
+from tsdb_client import Client
+
+# Connect and log in as admin, with the password from the file of step 1.
+# The connection closes at the end of the with block.
+with Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/password") as client:
+    # Get the id of a series (it is created the first time).
+    series = client.series("pump7.flow")
+
+    # Insert one value per minute for a day. Times are ms since 1970-01-01 UTC.
+    t0 = 1_699_999_200_000  # 2023-11-14 22:00 UTC
+    ts = [t0 + i * 60_000 for i in range(1440)]
+    values = [float(i % 60) for i in range(1440)]
+    client.insert_series(series, ts, values)
+
+    # Read the newest three values.
+    newest_ts, newest_values = client.points(series, newest_first=True, limit=3)
+    for t, v in zip(newest_ts, newest_values):
+        print("raw ", int(t), float(v))
+
+    # Count, average, min and max per hour, for the first six hours.
+    for b in client.aggregate(series, start=t0, end=t0 + 6 * 3_600_000, every=timedelta(hours=1)):
+        print("hour", b.start, b.sample_count, round(b.average, 2), b.min, b.max)
+
+    # Sum per day, where days begin at midnight in Oslo.
+    for b in client.aggregate(series, unit="day", timezone="Europe/Oslo"):
+        print("day ", b.start, b.sample_count, b.sum)</code></pre>
+<p class="code-source">The quick start of client/python/README.md. Save it as <code>quickstart.py</code> and run it with
+<code>/tmp/tsdb-venv/bin/python quickstart.py</code>.</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="client/java/src/main/java/ai/intellistream/tsdb/example/Example.java">package ai.intellistream.tsdb.example;
+
+import ai.intellistream.tsdb.Bucket;
+import ai.intellistream.tsdb.ConnectOptions;
+import ai.intellistream.tsdb.Group;
+import ai.intellistream.tsdb.Points;
+import ai.intellistream.tsdb.TsdbClient;
+
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+
+/**
+ * Quick start: {@code java -cp tsdb-client.jar ai.intellistream.tsdb.example.Example [host] [port] [user]
+ * [password-file]}.
+ */
+public final class Example {
+    private Example() {
+    }
+
+    /**
+     * Runs the example.
+     *
+     * @param args the host and port of a running tsdbd, the user to log in as and the file with its password;
+     *     default 127.0.0.1 7070 admin /tmp/tsdb-demo/password
+     * @throws Exception if the server cannot be reached, the login fails or a request fails
+     */
+    public static void main(String[] args) throws Exception {
+        String host = args.length &gt; 0 ? args[0] : "127.0.0.1";
+        int port = args.length &gt; 1 ? Integer.parseInt(args[1]) : TsdbClient.DEFAULT_PORT;
+        String user = args.length &gt; 2 ? args[2] : "admin";
+        Path passwordFile = Path.of(args.length &gt; 3 ? args[3] : "/tmp/tsdb-demo/password");
+
+        // Log in as user, with the password from the first line of passwordFile.
+        ConnectOptions login = ConnectOptions.defaults().user(user).passwordFile(passwordFile);
+        try (TsdbClient client = TsdbClient.connect(host, port, login)) {
+            long pump = client.series("pump7.flow_m3h"); // get or create
+
+            // One reading per minute for a day, from 2024-03-01T00:00Z, as a single batch.
+            Instant start = Instant.parse("2024-03-01T00:00:00Z");
+            Instant end = start.plus(Duration.ofDays(1));
+            int n = 24 * 60;
+            long[] ts = new long[n];
+            float[] values = new float[n];
+            for (int i = 0; i &lt; n; i++) {
+                ts[i] = start.plus(Duration.ofMinutes(i)).toEpochMilli();
+                values[i] = 40 + (i % 60) / 10f;
+            }
+            client.insert(pump, ts, values);
+
+            // Raw points: the three newest.
+            Points newest = client.points(pump).allTime().newestFirst().limit(3).execute();
+            for (int i = 0; i &lt; newest.size(); i++)
+                System.out.printf("%s %.1f%n", Instant.ofEpochMilli(newest.timestamp(i)), newest.value(i));
+
+            // Aggregates over fixed 6-hour intervals.
+            for (Bucket b : client.aggregate(pump).between(start, end).every(Duration.ofHours(6)).execute())
+                System.out.printf("%s count %d avg %.2f min %.1f max %.1f%n", b.windowStart(),
+                        b.sampleCount(), b.average(), b.min(), b.max());
+
+            // Calendar days in Oslo (UTC+1 in March): the UTC day spans two local days.
+            Group osloDays = Group.days().inTimeZone("Europe/Oslo");
+            for (Bucket b : client.aggregate(pump).allTime().byCalendar(osloDays).execute())
+                System.out.printf("Oslo day from %s: %d points%n", b.windowStart(), b.sampleCount());
+        }
+    }
+}</code></pre>
+<p class="code-source">client/java/src/main/java/ai/intellistream/tsdb/example/Example.java. Build and run it:</p>
+<pre><code class="language-sh" data-block="2" data-src="client/java/README.md#Quick start">cd client/java
+mvn -q package -DskipTests
+java -cp target/tsdb-client-0.13.0.jar \
+  ai.intellistream.tsdb.example.Example 127.0.0.1 7070 admin /tmp/tsdb-demo/password</code></pre>
+</div>
+</div>
+<p>Times are milliseconds since 1970 in UTC. The Oslo days are worked out by the client: the server knows only UTC
+(see <a href="concepts.html#time-zones">time zones</a>).</p>
+
+<h2 id="embedded">3. The database inside your program</h2>
+<p>The same work with no server and no network: the database is a directory, opened by your program.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="examples/embedded.c">/* tsdb as a library: write one day of readings and read them back.
+ *
+ *   build/embedded-example /tmp/tsdb-qs/embedded
+ *
+ * Needs no server. The database is a directory; it is created if it is missing. */
+#include &lt;inttypes.h&gt;
+#include &lt;math.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+
+#include "tsdb.h"
+#include "tsdb_calendar.h"
+
+#define N 1440 /* one reading a minute for a day */
+
+/* Called with blocks of rows. We only count them and remember the first one. */
+struct seen {
+    size_t rows;
+    int64_t first_ts;
+    float first_value;
+};
+
+static int on_rows(void *ctx, const int64_t *ts, const float *values, size_t n)
+{
+    struct seen *s = ctx;
+    if (s-&gt;rows == 0 &amp;&amp; n &gt; 0) {
+        s-&gt;first_ts = ts[0];
+        s-&gt;first_value = values[0];
+    }
+    s-&gt;rows += n;
+    return 0; /* non-zero would stop early */
+}
+
+#define CHECK(call)                                                         \
+    do {                                                                    \
+        int err_ = (call);                                                  \
+        if (err_ &lt; 0) {                                                     \
+            fprintf(stderr, "%s failed: %s\n", #call, tsdb_strerror(err_)); \
+            rc = 1;                                                         \
+            goto done;                                                      \
+        }                                                                   \
+    } while (0)
+
+int main(int argc, char **argv)
+{
+    const char *dir = argc &gt; 1 ? argv[1] : "/tmp/tsdb-qs/embedded";
+    const int64_t start = 1717200000000; /* 2024-06-01 00:00:00 UTC, in milliseconds */
+    const int64_t end = start + 86400000;
+
+    int rc = 0;
+    tsdb *db = NULL;
+    tsdb_bucket *hours = NULL, *days = NULL;
+    CHECK(tsdb_open(dir, NULL, &amp;db)); /* on an error, CHECK prints it and jumps to done: below */
+
+    tsdb_sid flow;
+    CHECK(tsdb_series(db, "pump7.flow", &amp;flow)); /* finds the series, or creates it */
+
+    static int64_t times[N];
+    static float values[N];
+    for (int i = 0; i &lt; N; i++) {
+        times[i] = start + (int64_t)i * 60000;
+        values[i] = 50.0f + 10.0f * sinf((float)i / 229.0f);
+    }
+    CHECK(tsdb_insert_series(db, flow, times, values, N)); /* on disk when it returns */
+    printf("wrote %d rows\n", N);
+
+    struct seen seen = {0};
+    CHECK(tsdb_query_raw(db, flow, start, end, on_rows, &amp;seen));
+    printf("read %zu rows, the first: %" PRId64 " %.2f\n", seen.rows, seen.first_ts, seen.first_value);
+
+    size_t nhours;
+    CHECK(tsdb_query_agg(db, flow, start, end, 3600000, &amp;hours, &amp;nhours)); /* one summary per hour */
+    if (nhours &gt; 0) /* an empty time range gives no buckets */
+        printf("%zu hours, the first average: %.2f\n", nhours, tsdb_bucket_avg(&amp;hours[0]));
+
+    size_t ndays;
+    tsdb_group day = {TSDB_DAY, 1, "Europe/Oslo"};
+    CHECK(tsdb_query_group_local(db, flow, start, end, &amp;day, NULL, &amp;days, &amp;ndays)); /* one summary per Oslo day */
+    for (size_t i = 0; i &lt; ndays; i++)
+        printf("Oslo day %zu: %" PRIu64 " rows, average %.2f\n", i + 1, days[i].count, tsdb_bucket_avg(&amp;days[i]));
+
+done:
+    free(hours);
+    free(days);
+    if (db)
+        tsdb_close(db);
+    return rc;
+}</code></pre>
+<p class="code-source">examples/embedded.c. <code>make</code> builds it; run
+<code>build/embedded-example /tmp/tsdb-embedded</code>.</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="client/rust-embedded/examples/embedded_quickstart.rs">use tsdb_client::{Group, QueryOpts, Unit};
+use tsdb_embedded::{Db, Options};
+
+fn main() -&gt; tsdb_client::Result&lt;()&gt; {
+    let dir = std::env::args().nth(1).unwrap_or_else(|| "/tmp/tsdb-embedded".into());
+    let db = Db::open(&amp;dir, &amp;Options::default())?; // the engine runs in this process
+
+    let s = db.series("pump7.flow")?;
+    let t0 = 1_700_000_000_000; // one row a minute for a day
+    let ts: Vec&lt;i64&gt; = (0..1440).map(|i| t0 + i * 60_000).collect();
+    let values: Vec&lt;f32&gt; = (0..1440).map(|i| (i % 60) as f32).collect();
+    db.insert_series(s, &amp;ts, &amp;values)?;
+
+    let p = db.query_points(s, t0..t0 + 180_000, QueryOpts::asc())?;
+    for (t, v) in p.ts.iter().zip(&amp;p.values) {
+        println!("raw  {t} {v}");
+    }
+    let days = Group::new(Unit::Day).timezone("Europe/Oslo");
+    for b in db.query_group(s, .., Some(&amp;days), QueryOpts::asc())? {
+        println!("day  {} {} {}", b.start, b.count, b.sum);
+    }
+    db.close()
+}</code></pre>
+<p class="code-source">client/rust-embedded/examples/embedded_quickstart.rs. The embedded Db is its own crate,
+<code>intellistream-tsdb-embedded</code> (AGPL-3.0), beside the Apache-2.0 network client:
+<code>cd client/rust-embedded &amp;&amp; cargo run --example embedded_quickstart -- /tmp/tsdb-embedded</code>.</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="client/python-embedded/README.md#Embedded">import tsdb_embedded
+
+with tsdb_embedded.Db("/tmp/tsdb-embedded") as db:
+    s = db.series("pump7.flow")
+    t0 = 1_700_000_000_000  # one row a minute for a day
+    db.insert_series(s, [t0 + i * 60_000 for i in range(1440)], [float(i % 60) for i in range(1440)])
+    ts, values = db.query_raw(s, t0, t0 + 180_000, numpy=False)
+    for t, v in zip(ts, values):
+        print("raw ", t, v)
+    for b in db.query_group(s, unit="day", timezone="Europe/Oslo"):
+        print("day ", b.start, b.count, b.sum)</code></pre>
+<p class="code-source">From client/python-embedded/README.md. <code>tsdb_embedded.Db</code> (the package
+<code>intellistream-tsdb-embedded</code>, AGPL-3.0) has the same methods as <code>tsdb_client.Client</code>, so code
+switches between the two by changing one line.</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<p>The embedded Java library is <code>ai.intellistream:tsdb-embedded:0.13.0</code> (AGPL-3.0-only) in
+<code>client/java-embedded</code>. It needs Java 22 or newer and calls <code>libtsdb.so</code> through the Panama FFM
+API. Install it locally into <code>~/.m2</code> after building <code>libtsdb.so</code> (<code>make build/libtsdb.so</code>,
+then <code>mvn -f client/java/pom.xml install -DskipTests</code> and
+<code>mvn -f client/java-embedded/pom.xml install -DskipTests</code>). Its <code>EmbeddedDb</code> has the same methods
+as <code>TsdbClient</code> and uses the same types, so only the line that opens the database changes. Start Java with
+<code>--enable-native-access=ALL-UNNAMED</code>.
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/java-embedded/README.md">Its
+README</a> has full build and runtime details.</p>
+</div>
+</div>
+
+<h2 id="java-native">4. Java 22+ Native FFM client (<code>tsdb-client-native</code>)</h2>
+<p>For Java 22+ workloads that need the lowest network latency or InfiniBand / RoCE <strong>RDMA verbs</strong>,
+<code>ai.intellistream:tsdb-client-native</code> (<code>client/java-native</code>, <strong>Apache-2.0</strong>) wraps
+the native C library <code>libtsdbclient.so</code> through the Panama Foreign Function &amp; Memory (FFM) API
+(<code>java.lang.foreign</code>). It shares all public value types (<code>Points</code>, <code>Column</code>,
+<code>Bucket</code>, <code>Group</code>, <code>Latest</code>, <code>ValuePoints</code>, <code>TsdbException</code>,
+<code>Status</code>) from <code>tsdb-client</code> while offloading wire framing, delta-varint packing, and ZSTD
+compression directly to C with reusable per-connection off-heap scratch buffers and zero-allocation
+<code>queryLatest(long)</code> / <code>ping()</code> paths.</p>
+
+<h3 id="java-artifacts">Choosing a Java artifact</h3>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Artifact</th><th scope="col">Min Java</th><th scope="col">Backing</th><th scope="col">Transport</th><th scope="col">License</th><th scope="col">Best for</th></tr></thead>
+<tbody>
+<tr><td><code>ai.intellistream:tsdb-client</code><br><small>(<code>client/java</code>)</small></td><td>Java 17+</td><td>Pure Java NIO + <code>zstd-jni</code></td><td>TCP, TLS 1.2/1.3 (mTLS/SNI)</td><td>Apache-2.0</td><td>Zero native tsdb deps, Java 17+, TLS connections</td></tr>
+<tr><td><code>ai.intellistream:tsdb-client-native</code><br><small>(<code>client/java-native</code>)</small></td><td>Java 22+ (FFM)</td><td><code>libtsdbclient.so</code> (bundled)</td><td>Plaintext TCP, RDMA verbs</td><td>Apache-2.0</td><td>Lowest network latency, RDMA verbs, trusted networks</td></tr>
+<tr><td><code>ai.intellistream:tsdb-embedded</code><br><small>(<code>client/java-embedded</code>)</small></td><td>Java 22+ (FFM)</td><td><code>libtsdb.so</code> (bundled)</td><td>In-process (no server)</td><td>AGPL-3.0-only</td><td>Embedded single-process storage without <code>tsdbd</code></td></tr>
+</tbody></table></div>
+<div class="note"><p><strong>TLS note:</strong> <code>libtsdbclient.so</code> currently supports plaintext TCP and RDMA
+verbs only. Passing a non-null <code>TlsOptions</code> to <code>NativeConnectOptions.tls(...)</code> fails
+<code>connect</code> with <code>Status.ERR_INVALID</code> rather than silently downgrading to cleartext. Use
+<code>tsdb-client</code> when TLS 1.2/1.3 is required.</p></div>
+
+<h3 id="java-native-install">Install locally and Maven dependency</h3>
+<p>Because <code>tsdb-client-native</code> is not yet published to Maven Central, install it (along with
+<code>tsdb-client</code>) into your local <code>~/.m2</code> repository from a source checkout:</p>
+<pre><code class="language-sh" data-src="client/java-native/README.md#Install locally from source"># Fast local build for this CPU (links system libzstd.so.1):
+make build/libtsdbclient.so
+mvn -f client/java/pom.xml install -DskipTests
+mvn -f client/java-native/pom.xml install -DskipTests</code></pre>
+<p>To build a <strong>portable Linux x86-64 JAR</strong> that runs on other machines (bundles
+<code>build-dist/libtsdbclient.so</code> compiled for x86-64-v2 and glibc &ge; 2.34, with <code>libzstd</code>
+statically linked and zero <code>libibverbs</code> / <code>liburing</code> link dependencies), use
+<code>make dist-java-native</code> and Maven's <code>-Pdist</code> profile:</p>
+<pre><code class="language-sh" data-block="2" data-src="client/java-native/README.md#Install locally from source">make dist-java-native
+mvn -f client/java/pom.xml install -DskipTests
+mvn -f client/java-native/pom.xml -Pdist install -DskipTests</code></pre>
+<p>Then add <code>tsdb-client-native</code> to your <code>pom.xml</code> (<code>tsdb-client</code> is pulled
+transitively for the shared value types):</p>
+<pre><code class="language-xml" data-src="client/java-native/README.md#Install locally from source">&lt;dependency&gt;
+  &lt;groupId&gt;ai.intellistream&lt;/groupId&gt;
+  &lt;artifactId&gt;tsdb-client-native&lt;/artifactId&gt;
+  &lt;version&gt;0.13.0&lt;/version&gt;
+&lt;/dependency&gt;</code></pre>
+
+<h3 id="java-native-runtime">JVM flag, library loading, <code>libzstd</code>, and RDMA</h3>
+<ul>
+<li><strong>Required JVM flag:</strong> pass <code>--enable-native-access=ALL-UNNAMED</code> when running on the
+classpath, or <code>--enable-native-access=ai.intellistream.tsdb.ffm</code> on the module path. For executable
+application JARs (<code>java -jar app.jar</code>), add <code>Enable-Native-Access: ALL-UNNAMED</code> to your
+application JAR manifest (the JVM reads that manifest attribute only from the main executable JAR).</li>
+<li><strong>Library lookup order (<code>NativeClientLib</code>):</strong> first match wins:
+<ol>
+<li>Explicit path via <code>-Dtsdb.client.library=/path/to/libtsdbclient.so</code> or env <code>TSDB_CLIENT_LIBRARY</code>.</li>
+<li>Bundled resource <code>ai/intellistream/tsdb/ffm/native/&lt;platform&gt;/libtsdbclient.&lt;so|dylib&gt;</code>
+inside the JAR (extracted to <code>java.io.tmpdir</code>, loaded, and deleted immediately; if <code>/tmp</code> is
+mounted <code>noexec</code>, set <code>-Djava.io.tmpdir=...</code> or <code>-Dtsdb.client.library=...</code>).</li>
+<li><code>java.library.path</code>.</li>
+<li>Dynamic linker default search path (<code>LD_LIBRARY_PATH</code> / <code>ld.so</code> cache).</li>
+</ol>
+</li>
+<li><strong><code>libzstd</code> and <code>libibverbs</code>:</strong> the portable <code>-Pdist</code> JAR bundles
+<code>libzstd</code> statically inside <code>libtsdbclient.so</code> (only <code>libc.so.6</code> is linked). Local
+<code>make</code> builds link dynamically against system <code>libzstd.so.1</code> (<code>apt install libzstd1</code> /
+<code>dnf install libzstd</code>). RDMA verbs (<code>libibverbs.so.1</code>) are loaded via <code>dlopen</code> at run
+time only when requested, so the same JAR runs on hosts without RDMA hardware.</li>
+<li><strong>RDMA options &amp; runtime checks:</strong> choose <code>NativeConnectOptions.defaults()</code>
+(<code>RdmaMode.OFF</code>, plain TCP), <code>NativeConnectOptions.rdmaAuto()</code> (<code>RdmaMode.AUTO</code>,
+upgrades if advertised and falls back cleanly to TCP), or <code>NativeConnectOptions.rdmaOn()</code>
+(<code>RdmaMode.ON</code>, requires RDMA), with optional <code>rdmaDev("DEV:PORT")</code> and
+<code>rdmaPollUs(int)</code>. Use <code>NativeTsdbClient.connectNodes("host1:7070,host2:7070", opts)</code> for
+cluster seed lists, and inspect status with <code>NativeClientLib.isAvailable()</code>,
+<code>NativeClientLib.librarySource()</code>, <code>NativeClientLib.isRdmaAvailable()</code>,
+<code>client.isRdma()</code>, and <code>client.transportName()</code>.</li>
+</ul>
+
+<h3 id="java-native-example">Complete example</h3>
+<p>This runnable program connects with <code>NativeConnectOptions.rdmaAuto()</code> and SCRAM-SHA-256 authentication,
+creates a regular float32 series, a <code>UNIQUE_TS</code> series, and a persistent <code>COUNTER</code> series,
+performs batch inserts and counter deltas, and runs range, aggregate, calendar, latest, and counter-total queries.
+Closing the client via <code>try-with-resources</code> drains any pipelined <code>insertAsync</code> calls, closes the
+native handle, and releases off-heap scratch memory safely (even if called re-entrantly or concurrently):</p>
+<pre><code class="language-java" data-src="client/java-native/src/main/java/ai/intellistream/tsdb/ffm/example/NativeExample.java">package ai.intellistream.tsdb.ffm.example;
+
+import ai.intellistream.tsdb.Bucket;
+import ai.intellistream.tsdb.Group;
+import ai.intellistream.tsdb.Latest;
+import ai.intellistream.tsdb.Points;
+import ai.intellistream.tsdb.TsdbClient;
+import ai.intellistream.tsdb.ValueType;
+import ai.intellistream.tsdb.ffm.NativeConnectOptions;
+import ai.intellistream.tsdb.ffm.NativeTsdbClient;
+
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+
+/**
+ * Quick start for the Java 22+ Panama FFM native client ({@code tsdb-client-native}).
+ *
+ * &lt;pre&gt;{@code
+ * java --enable-native-access=ALL-UNNAMED \
+ *   -cp target/tsdb-client-native-0.13.0.jar \
+ *   ai.intellistream.tsdb.ffm.example.NativeExample [host] [port] [user] [password-file]
+ * }&lt;/pre&gt;
+ */
+public final class NativeExample {
+    private NativeExample() {
+    }
+
+    /**
+     * Runs the native FFM client example.
+     *
+     * @param args host, port, user, and password file; default 127.0.0.1 7070 admin /tmp/tsdb-demo/password
+     * @throws Exception if connecting, authenticating, or querying fails
+     */
+    public static void main(String[] args) throws Exception {
+        String host = args.length &gt; 0 ? args[0] : "127.0.0.1";
+        int port = args.length &gt; 1 ? Integer.parseInt(args[1]) : NativeTsdbClient.DEFAULT_PORT;
+        String user = args.length &gt; 2 ? args[2] : "admin";
+        Path passwordFile = Path.of(args.length &gt; 3 ? args[3] : "/tmp/tsdb-demo/password");
+
+        // Upgrade to RDMA verbs if the server advertises it, else fall back cleanly to TCP.
+        // Use NativeConnectOptions.defaults() for plain TCP or rdmaOn().rdmaDev("mlx5_0:1") to require RDMA.
+        NativeConnectOptions opts = NativeConnectOptions.rdmaAuto()
+                .user(user)
+                .passwordFile(passwordFile)
+                .requestTimeout(Duration.ofSeconds(10));
+
+        // try-with-resources drains pipelined inserts, closes libtsdbclient, and frees off-heap scratch memory.
+        try (NativeTsdbClient client = NativeTsdbClient.connect(host, port, opts)) {
+            System.out.printf("Connected over %s (protocol v%d)%n",
+                    client.transportName(), client.serverVersion());
+
+            // 1. Regular float32 series (v0.12.0 default: duplicate same-ms timestamps kept in write order).
+            long flow = client.series("pump7.flow_m3h");
+
+            // 2. Opt-in last-write-wins unique timestamps (immutable flag set at creation time).
+            long setpoint = client.seriesCreate("pump7.setpoint", ValueType.FLOAT32, null, true);
+            boolean isUnique = (client.seriesFlags(setpoint) &amp; TsdbClient.SERIES_UNIQUE_TS) != 0;
+
+            // 3. Persistent signed int64 delta counter with fast granule-stats range totals.
+            long reqs = client.counterCreate("api.requests");
+
+            // Batch insert one reading per minute for a day.
+            Instant start = Instant.parse("2026-06-01T00:00:00Z");
+            Instant end = start.plus(Duration.ofDays(1));
+            long startMs = start.toEpochMilli();
+            int n = 24 * 60;
+            long[] ts = new long[n];
+            float[] values = new float[n];
+            for (int i = 0; i &lt; n; i++) {
+                ts[i] = startMs + i * 60_000L;
+                values[i] = 40.0f + (i % 60) / 10.0f;
+            }
+            client.insert(flow, ts, values);
+
+            // UNIQUE_TS overwrites the earlier reading at the same millisecond.
+            client.insert(setpoint, new long[] {startMs, startMs}, new float[] {42.0f, 45.0f});
+
+            // Single and batched counter deltas, then range total.
+            client.counterAdd(reqs, startMs, 1L);
+            client.counterAddBatch(reqs,
+                    new long[] {startMs, startMs + 60_000L},
+                    new long[] {4L, 10L});
+            long totalReqs = client.counterTotal(reqs, startMs, startMs + 120_000L);
+            System.out.printf("setpoint unique=%b, api.requests total=%d%n", isUnique, totalReqs);
+
+            // Range query: newest 3 raw points.
+            Points newest = client.points(flow).between(start, end).newestFirst().limit(3).execute();
+            for (int i = 0; i &lt; newest.size(); i++) {
+                System.out.printf("raw %s %.1f%n",
+                        Instant.ofEpochMilli(newest.timestamp(i)), newest.value(i));
+            }
+
+            // Fixed-interval aggregates (6-hour buckets) and calendar days in Oslo.
+            List&lt;Bucket&gt; sixHour = client.aggregate(flow)
+                    .between(start, end).every(Duration.ofHours(6)).execute();
+            for (Bucket b : sixHour) {
+                System.out.printf("6h  %s count=%d avg=%.2f min=%.1f max=%.1f%n",
+                        b.windowStart(), b.sampleCount(), b.average(), b.min(), b.max());
+            }
+            Group osloDays = Group.days().inTimeZone("Europe/Oslo");
+            for (Bucket b : client.aggregate(flow).between(start, end).byCalendar(osloDays).execute()) {
+                System.out.printf("day %s count=%d%n", b.windowStart(), b.sampleCount());
+            }
+
+            // Latest value lookup (zero off-heap allocation).
+            Latest latest = client.queryLatest(flow);
+            if (latest.kind() == Latest.Kind.VALUE) {
+                System.out.printf("latest %s %.1f%n",
+                        Instant.ofEpochMilli(latest.ts()), latest.asDouble());
+            }
+        }
+    }
+}</code></pre>
+<p class="code-source">client/java-native/src/main/java/ai/intellistream/tsdb/ffm/example/NativeExample.java. After
+building <code>tsdb-client-native</code>, run it with:</p>
+<pre><code class="language-sh" data-src="client/java-native/README.md#Quick start">java --enable-native-access=ALL-UNNAMED \
+  -cp client/java-native/target/tsdb-client-native-0.13.0.jar \
+  ai.intellistream.tsdb.ffm.example.NativeExample 127.0.0.1 7070 admin /tmp/tsdb-demo/password</code></pre>
+<p>To compare pure-Java <code>TsdbClient</code> against FFM <code>NativeTsdbClient</code> on your own machine (TCP or
+RDMA), run <code>ai.intellistream.tsdb.ffm.bench.NativeVsJavaBench</code> from
+<code>client/java-native/src/test/java</code>.</p>
+
+<h2 id="analytics">5. Spread, time-weighted averages and charts</h2>
+<p>Three questions that a plain average does not answer: how much do the values spread, what was the average over time
+for a sensor that reports only on change, and which few points draw the same line. <a href="concepts.html#spread">Concepts</a>
+explains each.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<p>The C client exposes designated-initializer request structs and duration macros (<code>TSDB_MINUTES</code>,
+<code>TSDB_HOURS</code>, <code>TSDB_DAYS</code>) in <code>client/tsdb_client.h</code> alongside the lower-level
+<code>tsdbc_query_*</code> and embedded <code>tsdb_query_*</code> functions.</p>
+<pre><code class="language-c" data-src="client/tsdb_client.h#@#ifndef TSDB_MS..typedef struct tsdbc_agg_request">#ifndef TSDB_MS
+#define TSDB_MS(n)      ((int64_t)(n))
+#define TSDB_SECONDS(n) ((int64_t)(n) * 1000LL)
+#define TSDB_MINUTES(n) ((int64_t)(n) * 60LL * 1000LL)
+#define TSDB_HOURS(n)   ((int64_t)(n) * 3600LL * 1000LL)
+#define TSDB_DAYS(n)    ((int64_t)(n) * 86400LL * 1000LL)
+#endif
+
+/*
+ * Self-describing request for time-weighted averages:
+ *
+ *   tsdbc_twa_request req = {
+ *       .series        = flow,
+ *       .start_ms      = start,
+ *       .end_ms        = end,
+ *       .every_ms      = TSDB_HOURS(1),
+ *       .interpolation = TSDB_TWA_LINEAR,
+ *       .max_gap_ms    = TSDB_MINUTES(10),
+ *   };
+ *   tsdbc_time_weighted_average(client, &amp;req, &amp;buckets, &amp;count);
+ */
+typedef struct tsdbc_twa_request {
+    tsdb_sid series;
+    int64_t start_ms;
+    int64_t end_ms;
+    int all_time;               /* nonzero: ignore start_ms/end_ms and query [INT64_MIN, INT64_MAX) */
+    int64_t every_ms;           /* fixed bucket width in ms (0: single bucket) */
+    const tsdb_group *calendar; /* optional calendar grouping (overrides every_ms) */
+    const int64_t *bounds;      /* optional explicit bucket start timestamps (overrides calendar/every_ms) */
+    size_t nbounds;
+    tsdb_twa_method interpolation; /* TSDB_TWA_STEP (default 0) or TSDB_TWA_LINEAR */
+    int64_t max_gap_ms;         /* gaps longer than this are stale/ignored (0: no limit) */
+    int newest_first;           /* nonzero: TSDB_DESC, 0: TSDB_ASC */
+    size_t limit;               /* 0: all buckets */
+} tsdbc_twa_request;</code></pre>
+<pre><code class="language-c" data-src="include/tsdb.h#@typedef struct tsdb_spread_bucket..int tsdb_query_spread_group">typedef struct tsdb_spread_bucket {
+    tsdb_bucket b;
+    double range;
+    double var_pop, var_samp;
+    double stddev_pop, stddev_samp;
+} tsdb_spread_bucket;
+
+int tsdb_query_spread(tsdb *db, tsdb_sid series, int64_t start, int64_t end, int64_t interval_ms,
+                      const tsdb_query_opts *opts, tsdb_spread_bucket **out, size_t *nout);</code></pre>
+<pre><code class="language-c" data-src="include/tsdb.h#@int tsdb_query_lttb(../* The same points newest first">int tsdb_query_lttb(tsdb *db, tsdb_sid series, int64_t start, int64_t end, size_t threshold, tsdb_values_fn fn,
+                    void *ctx);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="client/rust/examples/analytics.rs">use std::time::Duration;
+use tsdb_client::{Client, ConnectOptions, ValueType};
+
+fn main() -&gt; Result&lt;(), tsdb_client::Error&gt; {
+    // As in the quick start: the address, the user and its password file.
+    let mut args = std::env::args().skip(1);
+    let addr = args.next().unwrap_or_else(|| "127.0.0.1:7070".to_string());
+    let user = args.next().unwrap_or_else(|| "admin".to_string());
+    let password_file = args.next().unwrap_or_else(|| "/tmp/tsdb-demo/password".to_string());
+    let login = ConnectOptions::new().user(user).password_file(password_file);
+    let mut client = Client::connect_opts(addr.as_str(), &amp;login)?;
+    let t0: i64 = 1_699_999_200_000; // 2023-11-14 22:00 UTC
+    let hour = Duration::from_secs(3600);
+    let hour_ms = 3_600_000;
+
+    // A tank level, sent only when it changes: 10 until 22:45, then 70, then 40 at midnight.
+    let tank = client.series_create("tank3.level", ValueType::Float64, None)?;
+    let at = [t0, t0 + 45 * 60_000, t0 + hour_ms, t0 + 2 * hour_ms];
+    client.insert_series_values(tank, &amp;at, &amp;[10.0f64, 70.0, 70.0, 40.0])?;
+
+    // The plain average counts each reading once; the time-weighted one counts how long each value held.
+    let plain = client.aggregate(tank).between_ms(t0, t0 + 2 * hour_ms).every(hour).execute()?;
+    let twa = client
+        .time_weighted_average(tank)
+        .between_ms(t0, t0 + 2 * hour_ms)
+        .every(hour)
+        .step_forward()
+        .execute()?;
+    for (p, w) in plain.iter().zip(&amp;twa) {
+        println!("hour {} avg {:.1} twa {:.1}", p.start, p.average(), w.average());
+    }
+
+    // How far the readings spread: range and standard deviation of the whole series.
+    let s = &amp;client.spread(tank).all_time().single_bucket().execute()?[0];
+    println!("spread range {} stddev {:.2}", s.range, s.sample_std_dev());
+
+    // 10,000 vibration readings cut to 100 points that keep the shape of the line, for a chart.
+    let vib = client.series("pump7.vibration")?;
+    let ts: Vec&lt;i64&gt; = (0..10_000).map(|i| t0 + i * 1000).collect();
+    let values: Vec&lt;f32&gt; = (0..10_000).map(|i| (i as f32 / 300.0).sin()).collect();
+    client.insert_series(vib, &amp;ts, &amp;values)?;
+    let chart = client.downsample(vib).all_time().max_points(100).execute()?;
+    println!("chart {} of {} points", chart.len(), ts.len());
+
+    client.close()
+}</code></pre>
+<p class="code-source">client/rust/examples/analytics.rs: <code>cargo run --example analytics</code>. It prints:</p>
+<pre><code data-lang="text" data-src="client/rust/README.md#Time-weighted averages">hour 1699999200000 avg 40.0 twa 25.0
+hour 1700002800000 avg 70.0 twa 70.0
+spread range 60 stddev 28.72
+chart 100 of 10000 points</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="client/python/README.md#Spread, time-weighted">from datetime import timedelta
+from tsdb_client import Client
+
+with Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/password") as db:
+    s = db.series_create("tank1.level", "float64")
+    db.insert_series_values(s, [0, 1000, 3000, 4000], [10.0, 20.0, 30.0, 40.0])
+
+    (b,) = db.spread(s)                                          # count, sum, min, max and spread
+    print("spread", b.range, b.population_variance, b.population_std_dev)
+
+    (w,) = db.time_weighted_average(s, start=0, end=5000)        # each value weighted by how long it held
+    print("twa", w.average, int(w.covered_duration.total_seconds() * 1000))
+
+    ts, values = db.downsample(s, max_points=3, numpy=False)     # at most 3 points that keep the shape
+    print("chart", ts)
+
+    last = db.aggregate(s, every=timedelta(seconds=1), newest_first=True, limit=1)
+    print("last", last[0].start, last[0].sum)</code></pre>
+<p class="code-source">From client/python/README.md.</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="client/java/README.md#Spread, time-weighted">Instant start = Instant.ofEpochMilli(t0);
+Instant end = start.plus(Duration.ofDays(1));
+
+// Range, variance and standard deviation per hour, newest 24 hours
+List&lt;SpreadBucket&gt; spread = client.spread(energy)
+        .between(start, end)
+        .every(Duration.ofHours(1))
+        .newestFirst()
+        .limit(24)
+        .execute();
+double sd = spread.get(0).sampleStdDev();
+
+// Linear time-weighted average per hour, ignoring gaps longer than 10 minutes
+List&lt;TwaBucket&gt; hourly = client.timeWeightedAverage(energy)
+        .between(start, end)
+        .every(Duration.ofHours(1))
+        .interpolateLinearly()
+        .ignoreGapsLongerThan(Duration.ofMinutes(10))
+        .execute();
+for (TwaBucket b : hourly) {
+    System.out.printf("%s avg=%.2f covered=%s samples=%d%n",
+            b.windowStart(), b.average(), b.coveredDuration(), b.sampleCount());
+}
+
+// Visually-preserving chart downsampling (at most 500 points)
+ValuePoints chart = client.downsample(energy)
+        .between(start, end)
+        .maxPoints(500)
+        .execute();</code></pre>
+<p class="code-source">From client/java/README.md; <code>client</code> is a connected <code>TsdbClient</code> and
+<code>energy</code> a series id.</p>
+</div>
+</div>
+
+<h2 id="multi">6. Many series in one request</h2>
+<p>One request, one answer per series, in the order of your list, all read at the same instant.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<p><code>tsdb_query_multi</code> calls your function once per series as the answers come;
+<code>tsdb_query_multi_collect</code> returns them all at once. The C client has <code>tsdbc_query_multi</code> and
+<code>tsdbc_query_multi_collect</code>.</p>
+<pre><code class="language-c" data-src="include/tsdb.h#@int tsdb_query_multi(..void tsdb_series_results_free(">int tsdb_query_multi(tsdb *db, const tsdb_multi_query *q, const tsdb_sid *series, size_t n,
+                     const tsdb_multi_opts *mo, tsdb_multi_fn fn, void *ctx);
+/* The same into out[n] (index order, one result per series, rows of VALUES joined); free with
+ * tsdb_series_results_free. A per-series status is in out[i].status; the return value is the call's. */
+int tsdb_query_multi_collect(tsdb *db, const tsdb_multi_query *q, const tsdb_sid *series, size_t n,
+                             const tsdb_multi_opts *mo, tsdb_series_result **out);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="docs/concepts.md#Many series in one request">// Rust: hourly buckets across multiple series from one snapshot
+let pumps = [pump0, pump1, pump2];
+let hourly = client.query_buckets_multi(
+    &amp;pumps,
+    start..end,
+    Buckets::Every(3_600_000),
+    QueryOpts::asc(),
+    MultiOpts::default(),
+)?;
+for (id, res) in pumps.iter().zip(hourly) {
+    match res {
+        Ok(buckets) =&gt; println!("{id}: {} hours", buckets.len()),
+        Err(e) =&gt; println!("{id}: error {e}"),
+    }
+}</code></pre>
+<p class="code-source">See also <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/rust/README.md#many-series-in-one-request">client/rust/README.md</a>.</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="client/python/README.md#Many series in one request">import numpy as np
+import tsdb_client
+
+with tsdb_client.Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/password") as db:
+    t0 = 1_700_000_000_000
+    ts = t0 + np.arange(1440, dtype=np.int64) * 60_000  # one row a minute for a day
+    pumps = [db.series(f"pump{i}.flow") for i in range(3)]
+    for i, s in enumerate(pumps):
+        db.insert_series(s, ts, np.full(1440, i + 1.0, dtype=np.float32))
+
+    # hourly buckets of every pump in one call; numpy over all of them at once
+    r = db.query_buckets_multi(pumps, t0, t0 + 86_400_000, interval_ms=3_600_000)
+    print(len(r), r.offsets.tolist(), r.sum.sum())
+    print(len(r[1]), r[1].sum[0])  # pump 1 alone, as aggregate() gives it
+
+    # the newest row of every pump
+    last = db.query_values_multi(pumps, order="desc", limit=1)
+    print(last.values.tolist())</code></pre>
+<p class="code-source">From client/python/README.md.</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="client/java/README.md#Many series in one request">long[] pumps = new long[200];
+for (int i = 0; i &lt; pumps.length; i++) pumps[i] = client.series("pump" + i + ".flow");
+long day = 86_400_000L;
+// every pump by hour over one day
+List&lt;SeriesResult&lt;List&lt;Bucket&gt;&gt;&gt; hourly = client.queryBucketsMulti(
+        pumps, 0, day, Buckets.every(Duration.ofHours(1)), Order.ASC, 0, MultiOptions.defaults());
+for (int i = 0; i &lt; pumps.length; i++) {
+    SeriesResult&lt;List&lt;Bucket&gt;&gt; r = hourly.get(i);
+    if (r.ok()) System.out.println("pump " + pumps[i] + ": " + r.get().size() + " hours");
+    else System.out.println("pump " + pumps[i] + ": status " + r.status());
+}</code></pre>
+<p class="code-source">From client/java/README.md.</p>
+</div>
+</div>
+
+<h2 id="delete">7. Delete, replace and retention</h2>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="include/tsdb.h#@int tsdb_delete_range(../* ---- retention ----">int tsdb_delete_range(tsdb *db, tsdb_sid series, int64_t start, int64_t end);
+int tsdb_replace_range(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
+                       const tsdb_values *values, size_t n);
+int tsdb_replace_range_ex(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
+                          const tsdb_values *values, size_t n, uint32_t write_flags);</code></pre>
+<pre><code class="language-c" data-src="include/tsdb.h#@int tsdb_set_retention(../* State dictionary:">int tsdb_set_retention(tsdb *db, tsdb_sid series, int64_t limit_ms);
+int tsdb_set_retention_all(tsdb *db, int64_t limit_ms);
+int tsdb_set_retention_multi(tsdb *db, const tsdb_sid *series, size_t n, int64_t limit_ms);
+int tsdb_get_retention(tsdb *db, tsdb_sid series, int64_t *limit_ms);
+int tsdb_get_retention_default(tsdb *db, int64_t *limit_ms);</code></pre>
+<p>The C client has the same calls with the prefix <code>tsdbc_</code>.</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="docs/concepts.md#Deletes">// Rust: delete values in [t0, t0 + 1h)
+client.delete_range(flow, t0..t0 + 3_600_000)?;</code></pre>
+<pre><code class="language-rust" data-src="docs/concepts.md#Replace">// Rust: atomically replace [t0, t0 + 120s) with corrected readings
+client.replace_range(flow, t0..t0 + 120_000, &amp;[t0, t0 + 60_000], &amp;[41.8_f32, 42.0][..])?;</code></pre>
+<pre><code class="language-rust" data-src="docs/concepts.md#Retention">// Rust (intellistream-tsdb-client): requires `Rights::RETENTION`
+const DAY_MS: i64 = 86_400_000;
+
+// 1. Single series: keep 30 days (0 = keep forever)
+client.set_retention(pump1, 30 * DAY_MS)?;
+
+// 2. Specified list of series (validates all IDs before applying; idempotent to retry)
+client.set_retention_multi(&amp;[pump1, pump2], 90 * DAY_MS)?;
+
+// 3. Persistent default for all existing and future series (requires retention on Selector::All)
+client.set_retention_all(365 * DAY_MS)?;
+
+// Read back the effective limit of a series (ms; 0 = unlimited)
+let limit_ms = client.retention(pump1)?;</code></pre>
+<p class="code-source">See also <a href="concepts.html#retention">Concepts &rarr; Retention</a>.</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="docs/concepts.md#Deletes"># Python: delete values in [t0, t0 + 1h)
+client.delete_range(flow, t0, t0 + 3_600_000)</code></pre>
+<pre><code class="language-python" data-src="docs/concepts.md#Replace"># Python: atomically replace [t0, t0 + 120s) with corrected readings
+client.replace_range(flow, t0, t0 + 120_000, [t0, t0 + 60_000], [41.8, 42.0])</code></pre>
+<pre><code class="language-python" data-src="docs/concepts.md#Retention"># Python (intellistream-tsdb-client): requires RIGHT_RETENTION
+DAY_MS = 86_400_000
+
+# 1. Single series: keep 30 days (0 = keep forever)
+client.set_retention(pump1, 30 * DAY_MS)
+
+# 2. Specified list of series (validates all IDs before applying; idempotent to retry)
+client.set_retention_multi([pump1, pump2], 90 * DAY_MS)
+
+# 3. Persistent default for all existing and future series (requires retention on "all")
+client.set_retention_all(365 * DAY_MS)
+
+# Read back the effective limit of a series (ms; 0 = unlimited)
+limit_ms = client.retention(pump1)</code></pre>
+<p class="code-source">See also <a href="concepts.html#retention">Concepts &rarr; Retention</a>.</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="client/java/README.md#Delete, replace and retention">Instant start = Instant.ofEpochMilli(t0);
+client.deleteRange(energy, start, start.plus(Duration.ofHours(1)));
+client.replaceRange(energy, t0, t0 + 2000, new long[] {t0}, Column.ofLongs(7));
+client.setRetention(energy, Duration.ofDays(30));    // keep 30 days; Duration.ZERO keeps everything
+Duration limit = client.retentionDuration(energy);</code></pre>
+<pre><code class="language-java" data-src="docs/concepts.md#Retention">// Java (tsdb-client): requires Rights.RETENTION
+// 1. Single series: keep 30 days (Duration.ZERO = keep forever)
+client.setRetention(pump1, Duration.ofDays(30));
+
+// 2. Specified list of series (validates all IDs before applying; idempotent to retry)
+client.setRetentionMulti(new long[] {pump1, pump2}, Duration.ofDays(90).toMillis());
+
+// 3. Persistent default for all existing and future series (requires retention on Selector.all())
+client.setRetentionAll(Duration.ofDays(365).toMillis());
+
+// Read back the effective limit of a series (Duration.ZERO = unlimited)
+Duration limit = client.retentionDuration(pump1);</code></pre>
+<p class="code-source">From client/java/README.md and <a href="concepts.html#retention">Concepts &rarr; Retention</a>.</p>
+</div>
+</div>
+
+<h2 id="login">8. Logging in, users and rights</h2>
+<p>Every program on this page logs in with a user name and a password. The password never crosses the network:
+client and server prove to each other that they know it. A wrong user name and a wrong password give the same
+error. Keep passwords in a file only you can read, or wherever your program keeps secrets, never in the source.</p>
+<p>A superuser may do everything. Every other user has rights (<code>read</code>, <code>insert</code>,
+<code>delete</code>, <code>create</code>, <code>retention</code>, <code>admin</code>) on the series a selector matches:
+<code>all</code>, a name prefix such as <code>prefix:acme/</code>, one name, or a pattern such as
+<code>glob:acme/*/temp</code>. See <a href="users.html">Users and roles</a> for details. A series a user may not touch
+answers "permission denied", whether it exists or not. A superuser, or a user with <code>admin</code> on a prefix,
+adds users and gives them rights over the connection. Here a superuser adds a user for a collector that may create
+series and add rows under <code>acme/</code>, which then cannot read them back nor see another tenant's series. On the
+server's own machine an operator does the same with <a href="cli.html#users"><code>tsdb DIR user</code></a>.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<p>The login is part of the connect options:</p>
+<pre><code class="language-c" data-src="examples/client.c#L53-L55">tsdbc_options login = {0};
+login.user = argc &gt; 3 ? argv[3] : NULL;          /* NULL: no login */
+login.password_file = argc &gt; 4 ? argv[4] : NULL; /* never the password itself: argv is visible in ps */</code></pre>
+<p>and the calls for users are in <code>client/tsdb_client.h</code> (the kinds of selector are
+<code>TSDB_SEL_*</code>, the rights <code>TSDB_RIGHT_*</code> bits):</p>
+<pre><code class="language-c" data-src="client/tsdb_client.h#@int tsdbc_user_create(../* Keepalive probes">int tsdbc_user_create(tsdbc *c, const char *name, const char *password, uint32_t iterations, uint8_t flags);
+int tsdbc_user_drop(tsdbc *c, const char *name);
+int tsdbc_user_alter(tsdbc *c, const char *name, uint8_t flags);
+int tsdbc_user_password(tsdbc *c, const char *name, const char *password, uint32_t iterations);
+int tsdbc_grant(tsdbc *c, const char *name, uint8_t kind, const char *selector, uint8_t rights);
+int tsdbc_revoke(tsdbc *c, const char *name, uint8_t kind, const char *selector, uint8_t rights);</code></pre>
+<p class="code-source">From examples/client.c and client/tsdb_client.h.</p>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="client/rust/examples/users.rs">use tsdb_client::{Client, ConnectOptions, Rights, Selector};
+
+fn main() -&gt; Result&lt;(), tsdb_client::Error&gt; {
+    // Log in as the superuser of the quick start: the address, the user and its password file.
+    let mut args = std::env::args().skip(1);
+    let addr = args.next().unwrap_or_else(|| "127.0.0.1:7070".to_string());
+    let user = args.next().unwrap_or_else(|| "admin".to_string());
+    let password_file = args.next().unwrap_or_else(|| "/tmp/tsdb-demo/password".to_string());
+    let opts = ConnectOptions::new().user(user).password_file(password_file);
+    let mut admin = Client::connect_opts(addr.as_str(), &amp;opts)?;
+
+    // A user for a collector of the tenant "acme": it may create series and add rows whose names start with
+    // "acme/", and do nothing else.
+    admin.user_create("acme/ingest", "collector-password-5", false, None)?;
+    admin.grant("acme/ingest", &amp;Selector::Prefix("acme/".into()), Rights::INSERT | Rights::CREATE)?;
+    for u in admin.user_list()? {
+        let grants: Vec&lt;String&gt; = u.grants.iter().map(|g| format!("{} on {}", g.rights, g.selector)).collect();
+        println!("{}: {}", u.name, if u.superuser { "superuser".to_string() } else { grants.join(", ") });
+    }
+
+    // The collector logs in with its own password and writes a row.
+    let login = ConnectOptions::new().user("acme/ingest").password("collector-password-5");
+    let mut collector = Client::connect_opts(addr.as_str(), &amp;login)?;
+    let pump = collector.series("acme/pump1")?;
+    collector.insert_series(pump, &amp;[1_700_000_000_000], &amp;[1.5])?;
+
+    // It may not read the row back, nor see a series of another tenant.
+    if let Err(e) = collector.points(pump).all_time().execute() {
+        println!("read acme/pump1: {e}");
+    }
+    if let Err(e) = collector.series("globex/pump1") {
+        println!("globex/pump1: {e}");
+    }
+    collector.close()?;
+
+    // Drop the user again, so that the example can run once more.
+    admin.user_drop("acme/ingest")?;
+    admin.close()
+}</code></pre>
+<p class="code-source">client/rust/examples/users.rs. After the quick start, run
+<code>cargo run --example users</code>. It prints:</p>
+<pre><code data-lang="text" data-src="client/rust/README.md#Users and rights">admin: superuser
+acme/ingest: insert,create on prefix:acme/
+read acme/pump1: server error -16: permission denied
+globex/pump1: server error -16: permission denied</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="client/python/README.md#Users and rights">from tsdb_client import Client, TsdbError
+
+# Log in as the superuser of the quick start.
+with Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/password") as admin:
+    # A user for a collector of the tenant "acme": it may create series and add
+    # rows whose names start with "acme/", and do nothing else.
+    admin.user_create("acme/ingest", "collector-password-5")
+    admin.grant("acme/ingest", "prefix:acme/", "insert,create")
+    for u in admin.user_list():
+        print(f"{u.name}:", "superuser" if u.superuser else u.grants)
+
+    # The collector logs in with its own password and writes a row.
+    with Client("127.0.0.1", port=7070, user="acme/ingest", password="collector-password-5") as collector:
+        pump = collector.series("acme/pump1")
+        collector.insert_series(pump, [1_700_000_000_000], [1.5])
+
+        # It may not read the row back, nor see a series of another tenant.
+        try:
+            collector.points(pump)
+        except TsdbError as e:
+            print("read acme/pump1:", e)
+        try:
+            collector.series("globex/pump1")
+        except TsdbError as e:
+            print("globex/pump1:", e)
+
+    # Drop the user again, so that the program can run once more.
+    admin.user_drop("acme/ingest")</code></pre>
+<p class="code-source">From client/python/README.md. It prints:</p>
+<pre><code data-lang="text" data-src="client/python/README.md#Users and rights">admin: superuser
+acme/ingest: [('prefix:acme/', 'insert,create')]
+read acme/pump1: server error -16: permission denied
+globex/pump1: server error -16: permission denied</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="client/java/README.md#Users and rights">ConnectOptions login = ConnectOptions.defaults().user(user).passwordFile(passwordFile);
+try (TsdbClient admin = TsdbClient.connect(host, port, login)) {
+    // A user for a collector of the tenant "acme": it may create series and add rows whose names start
+    // with "acme/", and do nothing else.
+    admin.userCreate("acme/ingest", "collector-password-5".toCharArray(), false);
+    admin.grant("acme/ingest", Selector.prefix("acme/"), Rights.INSERT.or(Rights.CREATE));
+    for (User u : admin.userList()) {
+        StringJoiner grants = new StringJoiner(", ");
+        for (Grant g : u.grants())
+            grants.add(g.rights() + " on " + g.selector());
+        System.out.println(u.name() + ": " + (u.superuser() ? "superuser" : grants));
+    }
+
+    // The collector logs in with its own password and writes a row.
+    ConnectOptions collectorLogin = ConnectOptions.defaults().user("acme/ingest")
+            .password("collector-password-5");
+    try (TsdbClient collector = TsdbClient.connect(host, port, collectorLogin)) {
+        long pump = collector.series("acme/pump1");
+        collector.insert(pump, new long[] {1_700_000_000_000L}, new float[] {1.5f});
+
+        // It may not read the row back, nor see a series of another tenant.
+        try {
+            collector.points(pump).allTime().limit(10).execute();
+        } catch (TsdbException e) {
+            System.out.println("read acme/pump1: " + e.getMessage());
+        }
+        try {
+            collector.series("globex/pump1");
+        } catch (TsdbException e) {
+            System.out.println("globex/pump1: " + e.getMessage());
+        }
+    }
+
+    // Drop the user again, so that the example can run once more.
+    admin.userDrop("acme/ingest");
+}</code></pre>
+<p class="code-source">The heart of client/java/src/main/java/ai/intellistream/tsdb/example/UsersExample.java, which you
+can run as the quick start's <code>Example</code>. It prints:</p>
+<pre><code data-lang="text" data-src="client/java/README.md#Users and rights">admin: superuser
+acme/ingest: insert,create on prefix:acme/
+read acme/pump1: permission denied (-16)
+globex/pump1: permission denied (-16)</code></pre>
+</div>
+</div>
+
+<h2 id="v012">9. Unique timestamps, persistent counters and HA idempotency</h2>
+<p>As of v0.12.0, newly created series preserve multiple rows at the same millisecond timestamp in insertion order by
+default. Pass <code>TSDB_SERIES_UNIQUE_TS</code> / <code>unique_ts=True</code> / <code>uniqueTimestamps=true</code> at
+series creation time to opt into last-write-wins unique timestamps, or create a <code>counter</code> series
+(<code>TSDB_COUNTER</code>) for fast persistent delta accumulation with same-millisecond saturating coalescing and
+range totals answered from granule statistics.</p>
+<p>Every v0.12.0 client (wire protocol 16) automatically generates a random 128-bit <code>session</code> ID sent in
+<code>HELLO</code> and attaches a strictly increasing <code>seq</code> to every write, delete, and replace frame
+(bounded to 64 in-flight frames per session). When a client, <code>ClusterClient</code>, or disk <code>Spool</code>
+retries after a lost acknowledgement, reconnect, or leader failover, each volume deduplicates the retried
+<code>(session, seq)</code> within its bounded LRU session table (up to 4,096 active sessions per volume and 64
+in-flight sequence numbers per session), preventing duplicate rows and double-counted counters while the session remains
+active. See <a href="concepts.html#unique-ts">Concepts &rarr; Unique timestamps</a>,
+<a href="concepts.html#counters">Persistent counters</a>, and
+<a href="concepts.html#idempotency">HA idempotency</a> for full details.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="docs/concepts.md#Unique timestamps (UNIQUE_TS)">/* C (libtsdbclient): opt into last-write-wins unique timestamps and inspect flags */
+tsdb_sid setpoint;
+tsdbc_series_create_ex(c, "pump7.setpoint", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &amp;setpoint);
+
+uint32_t flags = 0;
+tsdbc_series_flags(c, setpoint, &amp;flags); /* (flags &amp; TSDB_SERIES_UNIQUE_TS) != 0 */</code></pre>
+<pre><code class="language-c" data-src="docs/concepts.md#Persistent counters">/* C (libtsdbclient): create a TSDB_COUNTER, add single/batch deltas, and read fast range total */
+tsdb_sid reqs;
+tsdbc_series_create(c, "api.requests", TSDB_COUNTER, NULL, &amp;reqs);
+
+tsdbc_counter_add(c, reqs, t0, 1);
+int64_t ts[2] = {t0, t0 + TSDB_MINUTES(1)};
+int64_t deltas[2] = {4, 10};
+tsdbc_counter_add_batch(c, reqs, ts, deltas, 2);
+
+int64_t total = 0;
+tsdbc_counter_total(c, reqs, t0, t0 + TSDB_MINUTES(2), &amp;total); /* 15 */</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="docs/concepts.md#Unique timestamps (UNIQUE_TS)">// Rust (intellistream-tsdb-client): opt into last-write-wins unique timestamps
+let setpoint = client.series_create_unique("pump7.setpoint", ValueType::Float32, None)?;
+// Equivalent: client.series_create_ex("pump7.setpoint", ValueType::Float32, None, SERIES_UNIQUE_TS)?;
+let is_unique = (client.series_flags(setpoint)? &amp; SERIES_UNIQUE_TS) != 0;</code></pre>
+<pre><code class="language-rust" data-src="docs/concepts.md#Persistent counters">// Rust (intellistream-tsdb-client): create counter, increment/add batch, and read fast range total
+let reqs = client.counter_create("api.requests", None)?;
+
+client.counter_increment(reqs, t0)?;
+client.counter_add(reqs, t0, 4)?;
+client.counter_add_batch(reqs, &amp;[t0 + 60_000, t0 + 120_000], &amp;[10, 5])?;
+
+let total = client.counter_total(reqs, t0..t0 + 180_000)?; // 20</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="docs/concepts.md#Unique timestamps (UNIQUE_TS)"># Python (intellistream-tsdb-client): opt into last-write-wins unique timestamps
+setpoint = client.series_create("pump7.setpoint", "float32", unique_ts=True)
+flags = client.series_flags(setpoint)  # bit 0 (1) = UNIQUE_TS</code></pre>
+<pre><code class="language-python" data-src="docs/concepts.md#Persistent counters"># Python (intellistream-tsdb-client): create counter, increment/add batch, and read fast range total
+reqs = client.counter_create("api.requests")
+
+client.counter_increment(reqs, t0)
+client.counter_add(reqs, t0, 4)
+client.counter_add_batch(reqs, [t0 + 60_000, t0 + 120_000], [10, 5])
+
+total = client.counter_total(reqs, t0, t0 + 180_000)  # 20</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="docs/concepts.md#Unique timestamps (UNIQUE_TS)">// Java (tsdb-client): opt into last-write-wins unique timestamps
+long setpoint = client.seriesCreate("pump7.setpoint", ValueType.FLOAT32, null, true);
+// Equivalent: client.seriesCreateEx("pump7.setpoint", ValueType.FLOAT32, null, TsdbClient.SERIES_UNIQUE_TS);
+boolean isUnique = (client.seriesFlags(setpoint) &amp; TsdbClient.SERIES_UNIQUE_TS) != 0;</code></pre>
+<pre><code class="language-java" data-src="docs/concepts.md#Persistent counters">// Java (tsdb-client): create counter, increment/add batch, and read fast range total
+long reqs = client.counterCreate("api.requests");
+
+client.counterIncrement(reqs, t0);
+client.counterAdd(reqs, t0, 4L);
+client.counterAddBatch(reqs, new long[] {t0 + 60_000, t0 + 120_000}, new long[] {10L, 5L});
+
+long total = client.counterTotal(reqs, t0, t0 + 180_000); // 20</code></pre>
+</div>
+</div>
+
+<h2 id="lossy">10. Opt-in lossy compression</h2>
+<p>Every standard create method stays <strong>100% lossless</strong>. When you want smaller storage on noisy
+<code>float32</code> or <code>float64</code> sensor streams, call the explicit lossy create or set methods to pick
+a strict worst-case error bound (such as <code>bound(0.05)</code> for ±0.05, or <code>step10(2)</code> for 0.01
+decimal steps). Every query returns conservative error bounds on its query statistics, and you can inspect the full
+setting history or switch back to exact lossless at any time. See <a href="compression.html#lossy">Compression &rarr;
+Opt-in error-bounded lossy compression</a> for how each mode works.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="docs/site-examples.md#Opt-in lossy compression">/* C (libtsdbclient): create a series with a ±0.05 bound (default create stays 100% lossless) */
+tsdb_lossy cfg = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+tsdb_sid temp = 0;
+tsdbc_series_create_lossy(c, "pump1.temp", TSDB_FLOAT32, NULL, 0, &amp;cfg, &amp;temp);
+
+/* Check the guaranteed error bound over a time range */
+double max_abs = 0, max_rel = 0;
+uint32_t flags = 0;
+tsdbc_series_lossy_bound(c, temp, t0, t1, &amp;max_abs, &amp;max_rel, &amp;flags); /* max_abs &lt;= 0.05 */
+
+/* Switch back to exact lossless for future timestamps */
+tsdb_lossy exact = {.mode = TSDB_LOSSY_NONE, .from_ts = TSDB_LOSSY_TS_NOW};
+int64_t eff_ts = 0;
+tsdbc_series_set_lossy(c, temp, &amp;exact, &amp;eff_ts);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="docs/site-examples.md#Opt-in lossy compression">// Rust (intellistream-tsdb-client): opt-in ±0.05 bound (series_create stays 100% lossless)
+let cfg = LossyConfig::bound(0.05);
+let temp = client.create_lossy_series("pump1.temp", ValueType::Float32, None, 0, &amp;cfg)?;
+
+// Inspect the guaranteed error bound for a time window
+let bound = client.series_lossy_bound(temp, t0..t1)?; // bound.max_abs_error &lt;= 0.05
+
+// Switch back to exact lossless for future readings
+let effective_from = client.set_lossy(temp, &amp;LossyConfig::lossless())?;</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="docs/site-examples.md#Opt-in lossy compression"># Python (intellistream-tsdb-client): opt-in ±0.05 bound (series_create stays 100% lossless)
+from tsdb_client import LossyConfig
+
+temp = client.create_lossy_series("pump1.temp", "float32", LossyConfig.bound(0.05))
+
+# Inspect the guaranteed error bound for a time window
+bound = client.series_lossy_bound(temp, t0, t1)  # bound.max_abs_error &lt;= 0.05
+
+# Switch back to exact lossless for future readings
+effective_from = client.set_lossy(temp, LossyConfig.lossless())</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="docs/site-examples.md#Opt-in lossy compression">// Java (tsdb-client): opt-in ±0.05 bound (seriesCreate stays 100% lossless)
+long temp = client.createLossySeries("pump1.temp", ValueType.FLOAT32, null, 0, LossyConfig.bound(0.05));
+
+// Inspect the guaranteed error bound for a time window
+LossyBound bound = client.seriesLossyBound(temp, t0, t1); // bound.maxAbsError() &lt;= 0.05
+
+// Switch back to exact lossless for future readings
+long effectiveFrom = client.setLossy(temp, LossyConfig.lossless());</code></pre>
+</div>
+</div>
+
+<h3 id="lossy-rules">Rule-based lossy defaults</h3>
+<p>To apply a lossy setting automatically to groups of future float series (for example, <code>prefix:sensors/temp/</code>)
+while keeping all other series 100% lossless, add a durable lossy rule. Passing the existing-series flag
+(<code>TSDB_LOSSY_RULE_EXISTING</code> / <code>LOSSY_RULE_EXISTING</code> / <code>existing=True</code> /
+<code>LossyRule.FLAG_EXISTING</code>) updates already-existing matching float series too. Pass volume
+<code>0</code> to capture a single-volume rule id you can later drop, or <code>ALL_VOLUMES</code> to target every
+volume. See <a href="compression.html#lossy-rules">Compression &rarr; Automatic rules</a> for details.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="docs/site-examples.md#Rule-based lossy defaults">/* C (libtsdbclient): automatically apply ±0.05 to future sensors/temp/ series on volume 0
+ * (use TSDB_LOSSY_RULE_ALL_VOLUMES to apply to every volume; add TSDB_LOSSY_RULE_EXISTING
+ * to update already-existing matching float series too). Unmatched series stay 100% lossless. */
+tsdb_lossy cfg = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+uint64_t rule_id = 0;
+tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "sensors/temp/", &amp;cfg, 0, &amp;rule_id);
+
+/* List active rules on volume 0 (or TSDB_LOSSY_RULE_ALL_VOLUMES for all volumes) */
+size_t count = 0;
+tsdbc_lossy_rule_list(c, 0, NULL, 0, &amp;count);
+tsdb_lossy_rule *rules = count ? malloc(count * sizeof *rules) : NULL;
+if (rules) {
+    size_t got = count;
+    tsdbc_lossy_rule_list(c, 0, rules, count, &amp;got);
+    free(rules);
+}
+
+/* Drop the rule so future series no longer match it */
+tsdbc_lossy_rule_drop(c, 0, rule_id);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="docs/site-examples.md#Rule-based lossy defaults">// Rust (intellistream-tsdb-client): automatically apply ±0.05 to future sensors/temp/* series
+// (pass LOSSY_RULE_ALL_VOLUMES for every volume; pass LOSSY_RULE_EXISTING to include existing series)
+let sel = LossySelector::Prefix("sensors/temp/".into());
+let cfg = LossyConfig::bound(0.05);
+let rule_id = client.lossy_rule_add(0, &amp;sel, &amp;cfg, 0)?;
+
+// List active rules (or LOSSY_RULE_ALL_VOLUMES for all volumes) and drop by id
+let rules = client.lossy_rule_list(0)?;
+for r in &amp;rules {
+    println!("rule {} vol={} {:?} {:?}", r.id, r.volume, r.selector, r.config);
+}
+client.lossy_rule_drop(0, rule_id)?;</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="docs/site-examples.md#Rule-based lossy defaults"># Python (intellistream-tsdb-client): automatically apply ±0.05 to future sensors/temp/* series
+# (omit volume= to target all volumes; pass existing=True to update existing matching series too)
+from tsdb_client import LossyConfig
+
+rule_id = client.lossy_rule_add("prefix:sensors/temp/", LossyConfig.bound(0.05), volume=0)
+
+# List active rules and drop a rule by id
+for rule in client.lossy_rule_list(volume=0):
+    print(rule.id, rule.volume, rule.selector, rule.config.mode, rule.existing)
+client.lossy_rule_drop(rule_id, volume=0)</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="docs/site-examples.md#Rule-based lossy defaults">// Java (tsdb-client): automatically apply ±0.05 to future sensors/temp/* series on volume 0
+// (pass LossyRule.ALL_VOLUMES for every volume; pass LossyRule.FLAG_EXISTING to include existing series)
+long ruleId = client.lossyRuleAdd(
+        0, LossyRule.SEL_PREFIX, "sensors/temp/", LossyConfig.bound(0.05), 0);
+
+// List active rules and drop a rule by id
+for (LossyRule r : client.lossyRuleList(0)) {
+    System.out.printf("rule %d vol=%d %s existing=%s%n",
+            r.id(), r.volume(), r.selector(), r.existing());
+}
+client.lossyRuleDrop(0, ruleId);</code></pre>
+</div>
+</div>
+
+<h3 id="client-filters">Client-side deadband and swinging-door filters</h3>
+<p>Drop redundant rows <em>before</em> they cross the network with store-on-change, deadband, or swinging-door
+filters in C, Rust, Python, Java (pure &amp; native FFM), or the Pulsar sink, and declare the filter on the
+server so queries warn callers to use <strong>TWA</strong>. The server itself never filters incoming rows, and
+every client shares identical keep/drop test vectors (<code>tests/data/lossy_filter_vectors.json</code>). See
+<a href="compression.html#client-filters">Compression &rarr; Client-side filters</a> for how each mode works.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+<button type="button" role="tab" data-key="pulsar">Pulsar</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="docs/site-examples.md#Client-side filters">/* C (libtsdbclient + tsdb_filter.h + tsdb_spool.h):
+ * filter redundant rows on the client and declare the filter on the server */
+tsdb_filter_cfg fcfg = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .max_gap_ms = 60000};
+tsdb_filter f;
+tsdb_filter_init(&amp;f, &amp;fcfg);
+
+tsdb_sid temp = 0;
+tsdbc_series_create_filtered(c, "pump1.temp", TSDB_FLOAT64, NULL, 0, &amp;fcfg, &amp;temp);
+
+tsdb_values vals = {.type = TSDB_FLOAT64, .values = v};
+tsdbc_insert_series_filtered(c, temp, &amp;f, ts, &amp;vals, n, false); /* rolls back f on error */
+
+/* Or attach directly to an offline store-and-forward spool */
+tsdbc_spool_set_filter(spool, "pump1.temp", &amp;fcfg);
+
+/* Print a plain warning when query stats span a filtered series */
+char warn[256];
+if (tsdb_filter_query_warning(&amp;st, warn, sizeof warn))
+    fprintf(stderr, "%s\n", warn);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="docs/site-examples.md#Client-side filters">// Rust (intellistream-tsdb-client): filter before sending and declare on the server
+// (also: FilterConfig::store_on_change(60_000)?, FilterConfig::swing_door(0.2, 300_000)?)
+let cfg = FilterConfig::deadband(0.5, 60_000)?;
+let mut filter = SeriesFilter::new(cfg);
+
+let temp = client.create_series_filtered("pump1.temp", ValueType::Float64, None, 0, &amp;cfg)?;
+client.insert_series_filtered(temp, &amp;mut filter, &amp;ts, &amp;values[..], false)?;
+
+// Or attach to an offline store-and-forward spool (None clears &amp; flushes pending point)
+spool.set_filter("pump1.temp", Some(cfg))?;
+
+// Warn when query stats cover a filtered series (advises TWA)
+if let Some(w) = stats.lossy_warning() {
+    eprintln!("{w}");
+}</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="docs/site-examples.md#Client-side filters"># Python (intellistream-tsdb-client): filter before sending and declare on the server
+# (also: SeriesFilter.store_on_change(60_000), SeriesFilter.swing_door(0.2, 300_000))
+from tsdb_client import LossyConfig, SeriesFilter
+
+cfg = LossyConfig.deadband(0.5, max_gap_ms=60_000)
+flt = SeriesFilter.deadband(0.5, max_gap_ms=60_000)
+
+temp = client.create_series_filtered("pump1.temp", "float64", cfg)
+client.insert_series_filtered(temp, flt, ts, values, flush=False)
+
+# Or attach to an offline store-and-forward spool
+spool.set_filter("pump1.temp", cfg)
+
+# Warn when query stats cover a filtered series (advises TWA)
+if (w := stats.lossy_warning()):
+    print(w)</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="docs/site-examples.md#Client-side filters">// Java (tsdb-client / tsdb-client-native): filter before sending and declare on the server
+// (also: SeriesFilter.storeOnChange(60_000L), SeriesFilter.swingDoor(0.2, 300_000L))
+LossyConfig cfg = LossyConfig.deadband(0.5, 60_000L);
+SeriesFilter filter = SeriesFilter.deadband(0.5, 60_000L);
+
+long temp = client.createSeriesFiltered("pump1.temp", ValueType.FLOAT64, null, 0, cfg);
+client.insertSeriesFiltered(temp, filter, ts, Column.ofDoubles(values), false);
+
+// Or attach to an offline store-and-forward spool
+spool.setFilter("pump1.temp", cfg);
+
+// Warn when query stats cover a filtered series (advises TWA)
+String w = stats.lossyWarning();
+if (w != null) System.err.println(w);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="pulsar">
+<pre><code class="language-json" data-src="docs/site-examples.md#Client-side filters">{
+  "filterMode": "swingdoor",
+  "filterBand": 0.2,
+  "filterMaxGapMs": 300000
+}</code></pre>
+</div>
+</div>
+
+<h3 id="age-summaries">Age-based downsampling</h3>
+<p>Keep recent readings at full precision and roll older history down to compact <code>GT_SUMMARY</code>
+granules automatically after an age horizon (minimum 3 days). Series stay 100% lossless with no downsampling
+unless you configure a policy or rule. Aligned buckets combine summaries directly; finer or unaligned buckets
+require opting in to approximate mode (<code>TSDB_QOPT_APPROXIMATE</code> / <code>approximate(true)</code> /
+<code>approximate=True</code> / <code>allowApproximate()</code>). See
+<a href="compression.html#age-summaries">Compression &rarr; Downsampling old data by age</a> for full details.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="docs/site-examples.md#Age-based downsampling">/* C (libtsdbclient): summarize readings older than 30 days into 1-hour summary granules
+ * (minimum horizon is TSDB_SUMMARY_MIN_HORIZON_MS = 3 days; interval 1m..1d must divide
+ * 1 day UTC and the volume's partition_ms). Unconfigured series stay 100% lossless. */
+tsdb_summary_policy pol = {
+    .summarize_after_ms = TSDB_DAYS(30),
+    .interval_ms = TSDB_HOURS(1),
+};
+tsdbc_series_set_summary(c, temp, &amp;pol);
+
+/* Add a rule for future (and existing) sensors/temp/ series on volume 0
+ * (use TSDB_LOSSY_RULE_ALL_VOLUMES to apply to every volume) */
+uint64_t rule_id = 0;
+tsdbc_summary_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "sensors/temp/",
+                       &amp;pol, TSDB_LOSSY_RULE_EXISTING, &amp;rule_id);
+
+/* Finer/unaligned queries over summarized ranges are refused unless TSDB_QOPT_APPROXIMATE is set */
+tsdb_query_opts opts = {.order = TSDB_ASC, .limit = 0, .flags = TSDB_QOPT_APPROXIMATE};
+tsdb_bucket *buckets = NULL;
+size_t nb = 0;
+tsdbc_query_agg_ex(c, temp, start, end, TSDB_MINUTES(15), &amp;opts, &amp;buckets, &amp;nb);
+free(buckets);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="docs/site-examples.md#Age-based downsampling">// Rust (intellistream-tsdb-client): summarize readings older than 30 days into 1-hour summaries
+let pol = SummaryPolicy::new(30 * 86_400_000, 3_600_000);
+client.series_set_summary(temp, &amp;pol)?;
+
+// Add a rule for future (and existing) sensors/temp/ series on volume 0
+// (pass LOSSY_RULE_ALL_VOLUMES for every volume)
+let sel = LossySelector::Prefix("sensors/temp/".into());
+let rule_id = client.summary_rule_add(0, &amp;sel, &amp;pol, LOSSY_RULE_EXISTING)?;
+
+// Opt in to approximate whole-interval answers when querying finer/unaligned buckets
+let opts = QueryOpts::asc().approximate(true);
+let buckets = client.query_agg_ex(temp, start..end, 900_000, opts)?;
+let _ = (rule_id, buckets);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="docs/site-examples.md#Age-based downsampling"># Python (intellistream-tsdb-client): summarize readings older than 30 days into 1-hour summaries
+from tsdb_client import SummaryPolicy
+
+pol = SummaryPolicy(summarize_after_ms=30 * 86_400_000, interval_ms=3_600_000)
+client.series_set_summary(temp, pol)
+
+# Add a rule for future (and existing) sensors/temp/ series on volume 0
+# (omit volume= to target all volumes)
+rule_id = client.summary_rule_add("prefix:sensors/temp/", pol, volume=0, existing=True)
+
+# Opt in to approximate whole-interval answers for finer/unaligned buckets
+buckets = client.query_agg(temp, start, end, 900_000, approximate=True)</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="docs/site-examples.md#Age-based downsampling">// Java (tsdb-client): summarize readings older than 30 days into 1-hour summary granules
+SummaryPolicy pol = new SummaryPolicy(30L * 86_400_000L, 3_600_000L);
+client.seriesSetSummary(temp, pol);
+
+// Add a rule for future (and existing) sensors/temp/ series on volume 0
+// (pass SummaryRule.ALL_VOLUMES for every volume)
+long ruleId = client.summaryRuleAdd(
+        0, SummaryRule.SEL_PREFIX, "sensors/temp/", pol, SummaryRule.FLAG_EXISTING);
+
+// Opt in to approximate whole-interval answers for finer/unaligned buckets
+List&lt;Bucket&gt; buckets = client.queryAgg(
+        temp, start, end, 900_000L, QueryOptions.defaults().allowApproximate());</code></pre>
+</div>
+</div>
+
+<h2 id="more">More</h2>
+<ul>
+<li>Each client's README has the whole API: <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/rust/README.md">Rust</a>,
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/python/README.md">Python</a>,
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/java/README.md">Java (pure Java 17+)</a>,
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/java-native/README.md">Java (22+ native FFM)</a>,
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/java-embedded/README.md">Java (22+ embedded)</a>,
+and for C the headers <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/tsdb_client.h">client/tsdb_client.h</a>
+and <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/include/tsdb.h">include/tsdb.h</a>.</li>
+<li>All four clients compress the data before they send it: an insert uses about 6 bytes per point on the network
+instead of 16.</li>
+</ul>
+
+<nav class="pager" aria-label="Previous and next page"><a class="prev" href="compression.html"><span>Previous</span>Compression</a><a class="next" href="cli.html"><span>Next</span>Command line</a></nav></main>
+</div>
+<footer class="site"><div class="footer-in"><p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> tsdb</p><p>Open source: the server and the engine under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSE">GNU AGPL-3.0</a> (a commercial licence is available), the client libraries under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSES/Apache-2.0.txt">Apache License 2.0</a>; <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSING.md">which is which</a>. Copyright 2026 IntelliStream AS. The code, the issues and the releases are on <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb">GitHub</a>.</p><p>tsdb is made for a trusted network: client connections support SCRAM-SHA-256 logins and optional TLS 1.2/1.3 (Rust, Python, Java clients), while peer and metrics ports are plaintext. Read <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a> before exposing it.</p></div></footer>
+</body>
+</html>
