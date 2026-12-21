@@ -2272,13 +2272,15 @@ static void case_install_summary(void)
     small_rows(db, 0);
     uint32_t s_sum = 0;
     CHECK(eng_series(db, "sum_s", TSDB_FLOAT64, &s_sum) == 0);
-    int64_t p0 = T0 / DAY_MS;
+    int64_t pms = db->partition_ms;
+    int64_t pday = floor_div(T0, pms);
+    int64_t p0 = pday * db->cls_kmul;
     granule sg;
     memset(&sg, 0, sizeof sg);
     sg.series = s_sum;
     sg.count = 40;
-    sg.ts_min = p0 * DAY_MS;
-    sg.ts_max = p0 * DAY_MS + 39000;
+    sg.ts_min = pday * pms;
+    sg.ts_max = pday * pms + 39000;
     sg.fmin = 1.0;
     sg.fmax = 40.0;
     sg.fsum = 820.0;
@@ -2305,8 +2307,7 @@ static void case_install_summary(void)
     CHECK(inst_do(root, 0, 2, NULL) == 0);
     eng *inst = NULL;
     tsdb_options o;
-    tsdb_options_init(&o);
-    o.partition_classes = 0;
+    opts_of(&o, 0, 480);
     CHECK(eng_open(vd, &o, &inst) == 0);
     if (inst) {
         bool found = false;

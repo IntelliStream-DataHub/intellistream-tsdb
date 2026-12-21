@@ -1597,7 +1597,7 @@ static int group_req(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, cons
         return TSDB_ERR_INVALID;
     /* local periods become UTC bounds here; an open range is cut to the rows there are */
     int64_t lo = INT64_MAX, hi = INT64_MIN;
-    tsdb_query_opts first = {TSDB_ASC, 1}, last = {TSDB_DESC, 1};
+    tsdb_query_opts first = {TSDB_ASC, 1, 0}, last = {TSDB_DESC, 1, 0};
     int rc = tsdbc_query_values(c, series, start, end, &first, first_ts, &lo);
     if (rc == 0)
         rc = tsdbc_query_values(c, series, start, end, &last, first_ts, &hi);
@@ -1741,12 +1741,12 @@ int tsdbc_query_twa_group(tsdbc *c, tsdb_sid series, int64_t start, int64_t end,
     int64_t lo = start, hi = end == INT64_MAX ? INT64_MIN : end - 1;
     int rc = 0;
     if (start == INT64_MIN) {
-        tsdb_query_opts first = {TSDB_ASC, 1};
+        tsdb_query_opts first = {TSDB_ASC, 1, 0};
         lo = INT64_MAX;
         rc = tsdbc_query_values(c, series, start, end, &first, first_ts, &lo);
     }
     if (rc == 0 && end == INT64_MAX) {
-        tsdb_query_opts last = {TSDB_DESC, 1};
+        tsdb_query_opts last = {TSDB_DESC, 1, 0};
         rc = tsdbc_query_values(c, series, start, end, &last, first_ts, &hi);
     }
     if (rc || lo > hi)

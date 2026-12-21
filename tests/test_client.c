@@ -1209,6 +1209,83 @@ static void test_latest_by_name_heap(void)
     fake_stop(&f);
 }
 
+static void readable_wrapper_server(int fd)
+{
+    uint8_t body[256], op;
+    uint32_t id;
+    size_t n;
+    while (read_req(fd, &id, &op, body, sizeof body, &n)) {
+        if (op == TSDB_OP_QUERY_BUCKETS || op == TSDB_OP_QUERY_TWA) {
+            uint32_t zero = 0;
+            reply(fd, id, 0, &zero, sizeof zero);
+        } else if (op == TSDB_OP_QUERY_LTTB || op == TSDB_OP_QUERY_VALUES) {
+            values_chunk(fd, id, NULL, true, TSDB_FLOAT64, 0, 0);
+        } else {
+            uint8_t end[5] = {1, 0, 0, 0, 0};
+            reply(fd, id, 0, end, sizeof end);
+        }
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void dirty_stack_frame(void)
+{
+    volatile uint8_t junk[512];
+    for (size_t i = 0; i < sizeof junk; i++)
+        junk[i] = 0xAA;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int call_twa_wrapper(tsdbc *c, const tsdbc_twa_request *req, tsdb_twa_bucket **out, size_t *nout)
+{
+    return tsdbc_time_weighted_average(c, req, out, nout);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int call_agg_wrapper(tsdbc *c, const tsdbc_agg_request *req, tsdb_bucket **out, size_t *nout)
+{
+    return tsdbc_aggregate(c, req, out, nout);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int call_spread_wrapper(tsdbc *c, const tsdbc_agg_request *req, tsdb_spread_bucket **out, size_t *nout)
+{
+    return tsdbc_spread(c, req, out, nout);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int call_downsample_wrapper(tsdbc *c, const tsdbc_downsample_request *req, tsdb_values_fn fn, void *ctx)
+{
+    return tsdbc_downsample(c, req, fn, ctx);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int call_points_wrapper(tsdbc *c, const tsdbc_points_request *req, tsdb_points *out)
+{
+    return tsdbc_read_points(c, req, out);
+}
+
+static int noop_values_cb(void *ctx, const int64_t *ts, const tsdb_values *values, size_t n)
+{
+    (void)ctx;
+    (void)ts;
+    (void)values;
+    (void)n;
+    return 0;
+}
+
 static void test_readable_api_wrappers(void)
 {
     CHECK(TSDB_MS(250) == 250);
@@ -1258,6 +1335,35 @@ static void test_readable_api_wrappers(void)
     CHECK(tr.every_ms == 3600000 && tr.max_gap_ms == 600000);
     CHECK(ar.every_ms == 300000 && ar.limit == 10);
     CHECK(dr.max_points == 500 && pr.limit == 20);
+
+    /* Regression: all 5 inline wrappers must zero-initialize opts.flags even on a dirty stack (noinline thunks ensure
+     * each wrapper's stack frame overlaps dirty_stack_frame() even at -O3). */
+    struct fake f;
+    fake_start(&f, readable_wrapper_server);
+    tsdbc *c = NULL;
+    CHECK(tsdbc_connect("127.0.0.1", f.port, &c) == 0);
+    if (c) {
+        dirty_stack_frame();
+        CHECK(call_twa_wrapper(c, &tr, &tb, &n) == 0 && n == 0);
+        free(tb);
+        tb = NULL;
+        dirty_stack_frame();
+        CHECK(call_agg_wrapper(c, &ar, &ab, &n) == 0 && n == 0);
+        free(ab);
+        ab = NULL;
+        dirty_stack_frame();
+        CHECK(call_spread_wrapper(c, &ar, &sb, &n) == 0 && n == 0);
+        free(sb);
+        sb = NULL;
+        dirty_stack_frame();
+        CHECK(call_downsample_wrapper(c, &dr, noop_values_cb, NULL) == 0);
+        dirty_stack_frame();
+        CHECK(call_points_wrapper(c, &pr, &pts) == 0 && pts.n == 0);
+        free(pts.ts);
+        free(pts.values);
+        tsdbc_close(c);
+    }
+    fake_stop(&f);
 }
 
 int main(void)

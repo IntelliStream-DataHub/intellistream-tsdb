@@ -541,6 +541,7 @@ static inline int tsdbc_time_weighted_average(tsdbc *c, const tsdbc_twa_request 
     int64_t s = req->all_time ? INT64_MIN : req->start_ms;
     int64_t e = req->all_time ? INT64_MAX : req->end_ms;
     tsdb_twa_opts opts;
+    memset(&opts, 0, sizeof opts);
     opts.method = req->interpolation;
     opts.max_gap_ms = req->max_gap_ms;
     opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
@@ -560,6 +561,7 @@ static inline int tsdbc_aggregate(tsdbc *c, const tsdbc_agg_request *req, tsdb_b
     int64_t s = req->all_time ? INT64_MIN : req->start_ms;
     int64_t e = req->all_time ? INT64_MAX : req->end_ms;
     tsdb_query_opts opts;
+    memset(&opts, 0, sizeof opts);
     opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
     opts.limit = req->limit;
     if (req->bounds)
@@ -576,6 +578,7 @@ static inline int tsdbc_spread(tsdbc *c, const tsdbc_agg_request *req, tsdb_spre
     int64_t s = req->all_time ? INT64_MIN : req->start_ms;
     int64_t e = req->all_time ? INT64_MAX : req->end_ms;
     tsdb_query_opts opts;
+    memset(&opts, 0, sizeof opts);
     opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
     opts.limit = req->limit;
     if (req->bounds)
@@ -592,6 +595,7 @@ static inline int tsdbc_downsample(tsdbc *c, const tsdbc_downsample_request *req
     int64_t s = req->all_time ? INT64_MIN : req->start_ms;
     int64_t e = req->all_time ? INT64_MAX : req->end_ms;
     tsdb_query_opts opts;
+    memset(&opts, 0, sizeof opts);
     opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
     opts.limit = req->limit;
     return tsdbc_query_lttb_ex(c, req->series, s, e, req->max_points, &opts, fn, ctx);
@@ -604,6 +608,7 @@ static inline int tsdbc_read_points(tsdbc *c, const tsdbc_points_request *req, t
     int64_t s = req->all_time ? INT64_MIN : req->start_ms;
     int64_t e = req->all_time ? INT64_MAX : req->end_ms;
     tsdb_query_opts opts;
+    memset(&opts, 0, sizeof opts);
     opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
     opts.limit = req->limit;
     return tsdbc_query_points_ex(c, req->series, s, e, &opts, out);

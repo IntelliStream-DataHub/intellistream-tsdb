@@ -109,7 +109,7 @@ static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
         query_run_begin(db, &qr, 0);
     /* bounds are listed one by one: cut an open range to the rows there are (A4d: probes run in an isolated sink) */
     int64_t lo = INT64_MAX, hi = INT64_MIN;
-    tsdb_query_opts first = {TSDB_ASC, 1}, last = {TSDB_DESC, 1};
+    tsdb_query_opts first = {TSDB_ASC, 1, 0}, last = {TSDB_DESC, 1, 0};
     int rc = probe_ts_query(db, series, start, end, &first, &lo);
     if (rc == 0 || rc == TSDB_ERR_STOPPED)
         rc = probe_ts_query(db, series, start, end, &last, &hi);
@@ -231,7 +231,7 @@ int tsdb_query_spread_group_local(tsdb *db, tsdb_sid series, int64_t start, int6
 static int edge_ts(tsdb *db, tsdb_sid series, int64_t start, int64_t end, tsdb_order order, int64_t *ts, bool *found)
 {
     int64_t t = INT64_MIN;
-    tsdb_query_opts o = {order, 1};
+    tsdb_query_opts o = {order, 1, 0};
     *found = false;
     if (start >= end)
         return 0;

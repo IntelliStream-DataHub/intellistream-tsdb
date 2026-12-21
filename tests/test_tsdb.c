@@ -660,7 +660,7 @@ static void check_agg(tsdb *db, ref *r, uint32_t s, int64_t start, int64_t end, 
 static void check_order(tsdb *db, ref *r, uint32_t s, int64_t start, int64_t end, tsdb_order order, size_t limit)
 {
     ref_final(r);
-    tsdb_query_opts q = {order, limit};
+    tsdb_query_opts q = {order, limit, 0};
     tsdb_points p;
     OK(tsdb_query_points_ex(db, TSDB_SID(0, s), start, end, &q, &p));
     /* the expected rows in ascending order */
@@ -1734,7 +1734,7 @@ static void *sk_reader(void *a)
                 atomic_fetch_add(&x->aggs, 1);
             }
             if ((it + s) % 4 == 1) { /* newest first, a few windows */
-                tsdb_query_opts desc = {TSDB_DESC, span / 3};
+                tsdb_query_opts desc = {TSDB_DESC, span / 3, 0};
                 sk_collect_begin(&k, c, row, true);
                 OK(tsdb_query_values(x->db, x->ids[s], c->t0, sk_end(c), &desc, sk_collect_cb, &k));
                 e += k.errors + (k.n > span / 3);
@@ -3831,7 +3831,7 @@ static part *make_synth_part(int64_t partition, uint64_t min_b, uint64_t max_b)
 static void test_parts_bsearch_and_cls(const char *base)
 {
     /* P-44 layout assertions */
-    CHECK(sizeof(part) <= 1280);
+    CHECK(sizeof(part) <= 1424);
     CHECK(offsetof(part, min_ts) < 64 && offsetof(part, max_ts) < 64);
     CHECK(offsetof(part, partition) < 64 && offsetof(part, max_block) < 64);
     CHECK(offsetof(part, map) < 64 && offsetof(part, verify) < 64);

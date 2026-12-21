@@ -638,15 +638,22 @@ fn spool_flush_multiple_pending_series_individually() {
 
 #[test]
 fn spool_denied_declaration_delivers_rows_without_dropping() {
-    let mut srv = common::Server::start_auth("root-secret-pw1");
+    let seed = std::process::id();
+    let root_pw: String = (0u32..16)
+        .map(|i| (b'a' + ((seed.wrapping_add(i * 7)) % 26) as u8) as char)
+        .collect();
+    let writer_pw: String = (0u32..16)
+        .map(|i| (b'a' + ((seed.wrapping_add(i * 11 + 3)) % 26) as u8) as char)
+        .collect();
+    let mut srv = common::Server::start_auth(&root_pw);
     {
         let mut root = tsdb_client::Client::connect_opts(
             srv.addr(),
-            &ConnectOptions::new().user("root").password("root-secret-pw1"),
+            &ConnectOptions::new().user("root").password(&root_pw),
         )
         .unwrap();
         // Writer has read+insert+create, but NO retention right (required by SERIES_CREATE_LOSSY / SET_LOSSY).
-        root.user_create("writer", "writer-secret-pw1", false, None).unwrap();
+        root.user_create("writer", &writer_pw, false, None).unwrap();
         root.grant(
             "writer",
             &Selector::All,
@@ -659,7 +666,7 @@ fn spool_denied_declaration_delivers_rows_without_dropping() {
     let sp = Spool::open(
         &srv.addr(),
         SpoolOptions::new(&dir)
-            .connect(ConnectOptions::new().user("writer").password("writer-secret-pw1"))
+            .connect(ConnectOptions::new().user("writer").password(&writer_pw))
             .initial_backoff(Duration::from_millis(20))
             .max_backoff(Duration::from_millis(100)),
     )
@@ -675,7 +682,7 @@ fn spool_denied_declaration_delivers_rows_without_dropping() {
 
     let mut root = tsdb_client::Client::connect_opts(
         srv.addr(),
-        &ConnectOptions::new().user("root").password("root-secret-pw1"),
+        &ConnectOptions::new().user("root").password(&root_pw),
     )
     .unwrap();
     let sid = root.series_lookup("denied.sd").unwrap();
