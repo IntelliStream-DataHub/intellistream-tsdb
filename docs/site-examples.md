@@ -312,7 +312,7 @@ cc -O2 -Iinclude app.c build/libtsdb.a -lzstd -lpthread -lm -o app
 # Network client (Apache-2.0; import `tsdb_client`) from a local checkout:
 intellistream-tsdb-client = { path = "../tsdb/client/rust" }
 # Or directly from GitHub:
-# intellistream-tsdb-client = { git = "https://github.com/IntelliStream-DataHub/intellistream-tsdb", tag = "v0.12.1" }
+# intellistream-tsdb-client = { git = "https://github.com/IntelliStream-DataHub/intellistream-tsdb", tag = "v0.13.0" }
 
 # Optional embedded engine (AGPL-3.0-only; import `tsdb_embedded`):
 # intellistream-tsdb-embedded = { path = "../tsdb/client/rust-embedded" }
@@ -829,4 +829,37 @@ long ruleId = client.summaryRuleAdd(
 // Opt in to approximate whole-interval answers for finer/unaligned buckets
 List<Bucket> buckets = client.queryAgg(
         temp, start, end, 900_000L, QueryOptions.defaults().allowApproximate());
+```
+
+## Upgrading from 0.12.x to 0.13.0
+
+```sh
+# Single-node (0.12.x disk format 11 -> 0.13.0 disk format 13, compat triple 13 14 14):
+# 1. With the 0.12.x binary, export the database (also works while tsdbd runs)
+tsdb-0.12 /data/sensors export -o sensors-012.tsdbdump
+
+# 2. Stop tsdbd, install 0.13.0, and import into a new directory
+tsdb /data/sensors-013 import sensors-012.tsdbdump
+
+# 3. Point tsdbd at /data/sensors-013, verify your queries, then retire /data/sensors
+```
+
+```sh
+# Cluster maintenance window (rolling upgrades across 11 14 13 -> 13 14 14 are refused):
+# 1. Take an online backup while serving with 0.12.x
+tsdb-0.12 cluster backup 192.0.2.11:7071 --to /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
+
+# 2. Stop every writer, take the final backup, and verify it
+#    (rows acknowledged after this final backup's position P are not carried over)
+tsdb-0.12 cluster backup 192.0.2.11:7071 --to /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
+tsdb-0.12 cluster backup verify /mnt/backup/tsdb
+
+# 3. Stop all tsdbd nodes, then export the final backup using 0.12.x's tsdb
+tsdb-0.12 cluster backup export /mnt/backup/tsdb --id FINAL_BACKUP_ID -o cluster-012.tsdbdump
+
+# 4. Install 0.13.0, start tsdbd on new empty directories, initialize the cluster/volumes/logins
+#    (tsdb cluster init, node add, volume add, user add, grant), then import and finish:
+tsdb import --server 192.0.2.11:7070 --login admin --password-file /etc/tsdb/admin.pw \
+    cluster-012.tsdbdump --volume sensors=sensors
+tsdb cluster upgrade finish 192.0.2.11:7071 --secret-file /etc/tsdb/cluster.secret
 ```

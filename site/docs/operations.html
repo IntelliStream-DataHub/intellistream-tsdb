@@ -211,7 +211,7 @@ A Prometheus scrape config:</p>
 <tr><td><code>tsdb_memtable_rows</code></td><td>rows in memory, not yet in parts; growing without end means writes to disk do not keep up</td></tr>
 <tr><td><code>tsdb_failed</code></td><td>1 once the disk failed and tsdbd stops: alert on it</td></tr>
 <tr><td><code>tsdb_follow_refresh_age_seconds</code></td><td>followers: time since the last good refresh</td></tr>
-<tr><td><code>tsdb_connections</code>, <code>tsdb_request_errors_total</code></td><td>open connections, and replies with an error, by code (<code>denied</code>: a request for series the user holds no right on)</td></tr>
+<tr><td><code>tsdb_connections</code>, <code>tsdb_request_errors_total</code></td><td>open connections, and replies with an error, by code (<code>denied</code>: a request for series the user holds no right on; <code>too_many_parts</code>: a partition hit the 3,000 non-EC part cap in 0.13.0 and clients retry until merges catch up)</td></tr>
 <tr><td><code>tsdb_logins_total</code></td><td>logins by result: <code>ok</code>, <code>failed</code>, <code>timeout</code>, <code>refused</code>; many failures mean a client with a wrong password, or someone guessing</td></tr>
 </tbody></table></div>
 <p><a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/metrics.md">docs/metrics.md</a>
@@ -226,7 +226,8 @@ tsdb cluster iostat 192.0.2.10:7071 -v -l --secret-file /etc/tsdb/cluster.secret
 <h2 id="backup">Backup, export and import</h2>
 <p><code>export</code> writes the whole database, or some series, into one file; <code>import</code> reads it into
 another database. Use it for backups, to move a database to another disk or machine, and when a new tsdb version
-cannot open the files of an older one (before 1.0 that can happen in a 0.9.x release; the release notes say so).</p>
+cannot open the files of an older one (before 1.0 that happens across format-changing minor releases such as
+<code>0.12.x</code> &rarr; <code>0.13.0</code>).</p>
 <pre><code class="language-sh" data-src="README.md#Backup and moving">build/tsdb /data/sensors export -o sensors.tsdbdump      # with the OLD tsdb; also while tsdbd is running
 build/tsdb /data/sensors-new import sensors.tsdbdump     # with the NEW tsdb, into a new directory
 build/tsdb /data/sensors export --series 'pump7.*' --from 2024-01-01 --to 2024-02-01 | ssh other \
@@ -255,6 +256,50 @@ build/tsdb /data/sensors-new import /backup/sensors.tsdbdump --create-volumes \
     --volume-root /mnt/tsdb/sensors=/mnt/tsdb/sensors-new</code></pre>
 <p>Then point tsdbd at the new directory, check your queries, and only then delete the old database and its volume
 directories.</p>
+
+<h3 id="upgrade-013">Upgrading from 0.12.x to 0.13.0 (maintenance window)</h3>
+<p><code>0.13.0</code> moves the disk format from <strong>11 &rarr; 13</strong>, the compat triple from
+<code>11 14 13</code> &rarr; <strong><code>13 14 14</code></strong> (<code>level 1</code>), wire protocol to
+<strong>17</strong> (floor <strong>16</strong>), and the embedded C ABI from <strong>8 &rarr; 9</strong>. Rolling
+upgrades across the triple mismatch are refused, so plan a short maintenance window. Note also that
+<code>0.13.0</code> removed the old format-8 in-place <code>tsdb DIR upgrade</code> command (finish any
+<code>0.9.x</code> format-8 upgrade on <code>0.12.x</code> first). Rows acknowledged after the final cluster
+backup's cut <code>P</code> are not carried over.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Deployment"><button type="button" role="tab" data-key="single">Single node</button><button type="button" role="tab" data-key="cluster">Cluster</button></div>
+<div class="tabpanel" role="tabpanel" data-key="single"><pre><code class="language-sh" data-src="docs/site-examples.md#Upgrading from 0.12.x to 0.13.0"># Single-node (0.12.x disk format 11 -&gt; 0.13.0 disk format 13, compat triple 13 14 14):
+# 1. With the 0.12.x binary, export the database (also works while tsdbd runs)
+tsdb-0.12 /data/sensors export -o sensors-012.tsdbdump
+
+# 2. Stop tsdbd, install 0.13.0, and import into a new directory
+tsdb /data/sensors-013 import sensors-012.tsdbdump
+
+# 3. Point tsdbd at /data/sensors-013, verify your queries, then retire /data/sensors</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="cluster"><pre><code class="language-sh" data-block="2" data-src="docs/site-examples.md#Upgrading from 0.12.x to 0.13.0"># Cluster maintenance window (rolling upgrades across 11 14 13 -&gt; 13 14 14 are refused):
+# 1. Take an online backup while serving with 0.12.x
+tsdb-0.12 cluster backup 192.0.2.11:7071 --to /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
+
+# 2. Stop every writer, take the final backup, and verify it
+#    (rows acknowledged after this final backup's position P are not carried over)
+tsdb-0.12 cluster backup 192.0.2.11:7071 --to /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
+tsdb-0.12 cluster backup verify /mnt/backup/tsdb
+
+# 3. Stop all tsdbd nodes, then export the final backup using 0.12.x's tsdb
+tsdb-0.12 cluster backup export /mnt/backup/tsdb --id FINAL_BACKUP_ID -o cluster-012.tsdbdump
+
+# 4. Install 0.13.0, start tsdbd on new empty directories, initialize the cluster/volumes/logins
+#    (tsdb cluster init, node add, volume add, user add, grant), then import and finish:
+tsdb import --server 192.0.2.11:7070 --login admin --password-file /etc/tsdb/admin.pw \
+    cluster-012.tsdbdump --volume sensors=sensors
+tsdb cluster upgrade finish 192.0.2.11:7071 --secret-file /etc/tsdb/cluster.secret</code></pre></div>
+</div>
+<p>Also note that <code>0.13.0</code> adds a per-partition cap of <strong>3,000 non-EC parts</strong>
+(<code>TSDB_WHY_TOO_MANY_PARTS</code> / <code>too_many_parts</code>): writes to an overloaded partition are
+refused cleanly as <code>UNAVAILABLE</code> until merges catch up, while deletes, retention, queries, and writes
+to other partitions continue normally. Exports containing age-summarized data emit a non-optional
+<code>REC_SUMMARY</code> record so older readers refuse the stream rather than silently dropping summaries (import
+streams containing <code>REC_SUMMARY</code> offline with <code>tsdb DIR import</code>; <code>--server</code> import of
+<code>REC_SUMMARY</code> is not yet supported).</p>
 
 <nav class="pager" aria-label="Previous and next page"><a class="prev" href="users.html"><span>Previous</span>Users and roles</a><a class="next" href="monitoring.html"><span>Next</span>Monitoring UI</a></nav></main>
 </div>

@@ -761,7 +761,8 @@ summaries directly. Finer or unaligned buckets (e.g. <code>15m</code>) are refus
 rows</strong> (first and last) of each summarized interval.</li>
 <li><strong>Protecting old summaries:</strong> late writes, replaces, and partial deletes below the summary
 horizon are refused with <code>TSDB_ERR_SUMMARIZED</code> (whole-interval deletes are still allowed). The Pulsar
-sink dead-letters those records with reason <code>below_summary_horizon</code>.</li>
+sink dead-letters those records with reason <code>below_summary_horizon</code> (metric
+<code>tsdb_dead_lettered_below_summary_horizon</code>).</li>
 <li><strong>Backups &amp; clusters:</strong> exports store summaries in a non-optional <code>REC_SUMMARY</code>
 record so older readers never silently drop them. In clusters, the leader produces the summaries and ships them
 via <code>MK_COLD_SUMMARY</code> so every replica stays bit-identical.</li>

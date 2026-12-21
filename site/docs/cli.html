@@ -34,7 +34,9 @@ look at data, take backups and change settings.</p>
 <p>Every command starts with the database directory: <code>tsdb DIR COMMAND ...</code>. Run <code>build/tsdb</code>
 without arguments for the full list, the time formats and the groups. The <a href="quickstart.html">quick start</a>
 uses <code>import</code> and <code>query</code>. <code>tsdb DIR user</code> manages the <a href="#users">users</a> who
-may log in to tsdbd.</p>
+may log in to tsdbd. <em>(Note: <code>0.13.0</code> removed the old format-8 in-place <code>tsdb DIR upgrade</code>
+command; finish any <code>0.9.x</code> upgrade on <code>0.12.x</code> first, and see
+<a href="operations.html#upgrade-013">upgrading from 0.12.x to 0.13.0</a>.)</em></p>
 
 <h2 id="commands">Commands</h2>
 <div class="table-wrap"><table>
