@@ -190,6 +190,13 @@ void fuzz_seeds(const char *dir)
     m.u.cold.nretired = 0;
     m.u.cold.nfiles = 0, m.u.cold.files_len = 0;
     seed(dir, "seed-cold-objs", &m);
+    fl = mk_file_put(files, &y1);
+    memset(&m, 0, sizeof m);
+    m.type = MK_COLD;
+    m.flags = MK_COLD_SUMMARY;
+    m.u.cold = (mk_cold){.z = 5000, .flush_through = 12, .stripe_version = 0, .key = 4 * 19700 + 1, .nobjs = 0,
+                         .nfiles = 1, .nretired = 0, .files = files, .files_len = fl};
+    seed(dir, "seed-cold-summary", &m);
     memset(&m, 0, sizeof m);
     m.type = MK_GC;
     m.u.gc = (mk_gc){.reason = MK_GC_RETIRED, .noids = 3, .oids = oids};

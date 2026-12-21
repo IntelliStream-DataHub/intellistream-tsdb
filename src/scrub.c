@@ -193,7 +193,7 @@ static int ec_scrub_pread(const eng *db, const part *p, const struct ecpart *e, 
     size_t ilen = (size_t)f.index_len, tlen = (size_t)(roff - FL - HL - f.index_len);
     if (rec.object_len < (uint64_t)ilen + tlen + FL || rec.object_len - ilen - tlen - FL != f.index_off)
         goto out;
-    if (f.ngranules > f.index_off - HL || f.min_ts > f.max_ts || f.index_hash != p->index_hash ||
+    if (f.min_ts > f.max_ts || f.index_hash != p->index_hash ||
         f.ngranules != p->ng || f.rows != p->rows || f.min_ts != p->min_ts || f.max_ts != p->max_ts)
         goto out;
     if (ec_src_hash(src, HL, src + HL, ilen, tlen, src + roff - FL) != f.index_hash)
@@ -217,14 +217,22 @@ static int ec_scrub_pread(const eng *db, const part *p, const struct ecpart *e, 
         uint64_t rows = 0, end = HL;
         int64_t lo = INT64_MAX, hi = INT64_MIN;
         for (uint32_t i = 0; i < f.ngranules; i++) {
+            uint64_t flags = gix_get(&ix, i, GF_FLAGS);
             uint64_t off = gix_get(&ix, i, GF_OFF);
-            uint64_t len = (uint64_t)(uint32_t)gix_get(&ix, i, GF_TSLEN) + (uint32_t)gix_get(&ix, i, GF_VALLEN);
-            if (off < end || off > f.index_off || len == 0 || len > f.index_off - off)
-                goto out;
-            end = off + len;
-            rows += (uint32_t)gix_get(&ix, i, GF_COUNT);
+            uint32_t ts_len = (uint32_t)gix_get(&ix, i, GF_TSLEN);
+            uint32_t val_len = (uint32_t)gix_get(&ix, i, GF_VALLEN);
+            uint64_t len = (uint64_t)ts_len + val_len;
             int64_t tmin = (int64_t)gix_get(&ix, i, GF_TSMIN);
             int64_t tmax = (int64_t)((uint64_t)tmin + gix_get(&ix, i, GF_SPAN));
+            if (flags & GT_SUMMARY) {
+                if (ts_len != 0 || val_len != 0 || off != 0 || (uint32_t)gix_get(&ix, i, GF_CRC) != 0)
+                    goto out;
+            } else {
+                if (off < end || off > f.index_off || len == 0 || len > f.index_off - off)
+                    goto out;
+                end = off + len;
+            }
+            rows += (uint32_t)gix_get(&ix, i, GF_COUNT);
             if (tmin < lo)
                 lo = tmin;
             if (tmax > hi)

@@ -414,11 +414,16 @@ static int part_walk_g(struct estats *es, const part *p, prec *r, unsigned flags
         if (type < 0)
             return -1;
         uint64_t cnt = 0, ts = 0, val = 0, nulls = 0, full = 0;
+        bool has_sum = false;
         for (uint32_t i = a; i < b; i++) {
             uint64_t c = gix_get(x, i, GF_COUNT);
             cnt += c;
-            full += c == p->grows;
             nulls += gix_get(x, i, GF_NULLS);
+            if (gix_get(x, i, GF_FLAGS) & GT_SUMMARY) {
+                has_sum = true;
+                continue;
+            }
+            full += c == p->grows;
             ts += gix_get(x, i, GF_TSLEN);
             val += gix_get(x, i, GF_VALLEN);
         }
@@ -431,7 +436,7 @@ static int part_walk_g(struct estats *es, const part *p, prec *r, unsigned flags
             es->runcnt[k] = cnt;
         if (flags & WALK_SPLIT)
             tenant_walk_run(es, x->rser[k], cnt, nulls, logical, ts, val, (uint64_t)(b - a) * x->stride + 8, b - a);
-        if ((flags & WALK_BPR) && p->level > 0 && full && cnt) { /* merges' output: where compression shows */
+        if ((flags & WALK_BPR) && p->level > 0 && !has_sum && full && cnt) { /* merges' output: where compression shows */
             bpr_buf[nbpr++] = (bpr_ent){x->rser[k], (ts + val) * 1000 / cnt};
             if (nbpr == sizeof bpr_buf / sizeof bpr_buf[0]) {
                 hot_bpr_batch(es, bpr_buf, nbpr);
@@ -1151,13 +1156,33 @@ static int sscx_part(void *v)
                 continue;
             tsdb_series_stat *o = &out[i];
             uint64_t cnt = 0, nl = 0, tl = 0, vl = 0, full = 0;
+            bool has_off = false;
+            uint64_t off0 = 0, off1 = 0;
             for (uint32_t e = a; e < b; e++) {
                 uint64_t c = gix_get(g, e, GF_COUNT);
                 cnt += c;
                 nl += gix_get(g, e, GF_NULLS);
-                tl += gix_get(g, e, GF_TSLEN);
-                vl += gix_get(g, e, GF_VALLEN);
+                if (gix_get(g, e, GF_FLAGS) & GT_SUMMARY)
+                    continue;
+                uint64_t etl = gix_get(g, e, GF_TSLEN);
+                uint64_t evl = gix_get(g, e, GF_VALLEN);
+                tl += etl;
+                vl += evl;
                 full += c == p->grows;
+                if (resident) {
+                    uint64_t eo = gix_get(g, e, GF_OFF);
+                    uint64_t e1 = eo + etl + evl;
+                    if (!has_off) {
+                        off0 = eo;
+                        off1 = e1;
+                        has_off = true;
+                    } else {
+                        if (eo < off0)
+                            off0 = eo;
+                        if (e1 > off1)
+                            off1 = e1;
+                    }
+                }
             }
             *probes += b - a;
             o->rows += cnt;
@@ -1168,9 +1193,7 @@ static int sscx_part(void *v)
             o->index_bytes += (uint64_t)(b - a) * g->stride + 8;
             o->granules += b - a;
             o->full_granules += full;
-            if (resident) { /* a series' granules are contiguous in a part: one mincore for the run */
-                uint64_t off0 = gix_get(g, a, GF_OFF);
-                uint64_t off1 = gix_get(g, b - 1, GF_OFF) + gix_get(g, b - 1, GF_TSLEN) + gix_get(g, b - 1, GF_VALLEN);
+            if (resident && has_off) { /* a series' non-summary granules are contiguous in a part: one mincore */
                 if (off1 > off0 && p->ec) { /* R7: in the tier's cache, asked after the guard (its mutex) */
                     pa->ec_off[i] = off0;
                     pa->ec_len[i] = off1 - off0;

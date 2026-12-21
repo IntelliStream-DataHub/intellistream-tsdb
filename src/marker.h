@@ -118,26 +118,34 @@ typedef struct mk_session {
 
 /* mk.flags for MK_LOSSY:
  *   0:                  single setting record for an existing series (32-byte body)
+ *   MK_LOSSY_FILTER:    single declared filter setting (40-byte body: + i64 max_gap_ms)
  *   MK_LOSSY_CREATE:    S5 atomic series creation carrying MK_SERIES's fields + full history
- *                       of 1..TSDB_LOSSY_HISTORY_MAX entries (24 bytes each, no separate MK_SERIES)
- *   MK_LOSSY_RULE:      rule-add record (first_id, sel_kind, rule_flags, rule_id, cfg, pattern)
- *   MK_LOSSY_RULE_DROP: rule-drop record (end_id, rule_id, record_off) */
+ *                       of 1..TSDB_LOSSY_HISTORY_MAX entries (24 bytes each, or 32 bytes each
+ *                       when OR'd with MK_LOSSY_FILTER; no separate MK_SERIES)
+ *   MK_LOSSY_RULE:      rule-add record (48-byte hdr, or 56-byte hdr when OR'd with MK_LOSSY_FILTER)
+ *   MK_LOSSY_RULE_DROP: rule-drop record (end_id, rule_id, record_off)
+ *   MK_LOSSY_SUMMARY:   per-series summary policy (32-byte body: sid, summarize_after_ms, interval_ms, record_off),
+ *                       summary rule-add (OR'd with MK_LOSSY_RULE), or summary rule-drop (OR'd with MK_LOSSY_RULE_DROP) */
 #define MK_LOSSY_CREATE 1u
 #define MK_LOSSY_RULE 2u
 #define MK_LOSSY_RULE_DROP 4u
+#define MK_LOSSY_FILTER 8u
+#define MK_LOSSY_SUMMARY 16u
 #define MK_LOSSY_HIST_ENTRY 24u
+#define MK_LOSSY_FILTER_HIST_ENTRY 32u
 #define MK_LOSSY_HIST_MAX 1024u
 #define MK_LOSSY_RULE_PAT_MAX 1024u
 
-/* LOSSY: single series record (flags==0), S5 atomic create (MK_LOSSY_CREATE), rule add (MK_LOSSY_RULE),
- * or rule drop (MK_LOSSY_RULE_DROP). */
+/* LOSSY: single series record (flags==0 or MK_LOSSY_FILTER), S5 atomic create (MK_LOSSY_CREATE[|MK_LOSSY_FILTER]),
+ * rule add (MK_LOSSY_RULE[|MK_LOSSY_FILTER]), or rule drop (MK_LOSSY_RULE_DROP). */
 typedef struct mk_lossy {
     uint32_t series;     /* local id (flags==0/CREATE), first_id (RULE), or end_id (RULE_DROP) */
-    uint8_t mode;        /* flags==0/RULE: QUANT_NONE .. QUANT_BOUND */
+    uint8_t mode;        /* flags==0/RULE: QUANT_NONE .. QUANT_SWINGDOOR */
     int8_t exp;          /* flags==0/RULE */
-    uint16_t rec_flags;  /* flags==0: bit 0 = create flag */
+    uint16_t rec_flags;  /* flags==0/FILTER: bit 0 = create flag */
     int64_t from_ts;     /* flags==0/RULE */
-    double band;         /* flags==0/RULE: QUANT_BOUND error bound e > 0; 0.0 for all other modes */
+    double band;         /* QUANT_BOUND: e > 0; DEADBAND/SWINGDOOR: e >= 0; 0.0 for all other modes */
+    int64_t max_gap_ms;  /* DEADBAND/SWINGDOOR: >= 0 (0 = unbounded); 0 for all other modes */
     uint64_t record_off; /* offset in LOSSY of the record (or first record of a create run) */
     /* MK_LOSSY_CREATE fields (valid when m->flags & MK_LOSSY_CREATE): */
     uint32_t vtype;      /* TSDB_FLOAT32 or TSDB_FLOAT64 */
@@ -145,11 +153,14 @@ typedef struct mk_lossy {
     const char *name;    /* not NUL terminated; CREATE: series name; RULE: pattern (may be empty for ALL) */
     uint32_t name_len;
     uint32_t nhist;      /* 1 .. MK_LOSSY_HIST_MAX */
-    const uint8_t *hist; /* nhist x MK_LOSSY_HIST_ENTRY bytes (mk_lossy_hist_put / mk_lossy_hist_get) */
+    const uint8_t *hist; /* nhist x (24 or 32 if MK_LOSSY_FILTER) bytes */
     /* MK_LOSSY_RULE / MK_LOSSY_RULE_DROP fields: */
     uint64_t rule_id;    /* monotonic per-volume rule id (>= 1) */
     uint16_t sel_kind;   /* RULE: TSDB_SEL_ALL .. TSDB_SEL_GLOB */
     uint16_t rule_flags; /* RULE: 0 or TSDB_LOSSY_RULE_EXISTING */
+    uint8_t is_filter;   /* 1 when marker carries MK_LOSSY_FILTER (set by mk_decode and callers) */
+    int64_t summarize_after_ms; /* MK_LOSSY_SUMMARY: horizon age in ms (0 = disabled) */
+    int64_t interval_ms;        /* MK_LOSSY_SUMMARY: interval width in ms (0 = disabled) */
 } mk_lossy;
 
 typedef struct mk_drop {
@@ -199,6 +210,11 @@ typedef struct mk_state {
 typedef struct mk_now {
     int64_t now_ms;
 } mk_now;
+
+/* mk.flags for MK_COLD: leader-made summary rewrite (D4, docs/design-lossy.md §7.2):
+ *   nobjs == 0, nretired == 0, stripe_version == 0, nfiles >= 1 (all kind MK_FILE_Y .part files).
+ *   Admitted on non-EC, non-tier replicated volumes too (via mk_type_admitted_ex). */
+#define MK_COLD_SUMMARY 1u
 
 /* COLD (R8/R10, design-cluster-data.md 2.3 steps 4-6, E6): the settle or re-encode of partition key `key` cut at log
  * position Z. The leader's memtable held no row of the key above `flush_through` (F, as a COMMIT's: the leader's
@@ -310,6 +326,8 @@ bool mk_type_known(uint16_t type);
  * next open would refuse is never logged): GC, DIGEST, UNSETTLE and DROP_OBJ only where META says requires=ec (`ec`),
  * COLD where it says ec or tier (`tier`); every other type, unknown ones included, as before (applied or skipped). */
 bool mk_type_admitted(uint16_t type, bool ec, bool tier);
+/* Like mk_type_admitted, also taking marker flags (MK_COLD_SUMMARY is admitted without requires=ec/tier). */
+bool mk_type_admitted_ex(uint16_t type, uint16_t flags, bool ec, bool tier);
 /* The span a marker of this type and content must have: events for COMMIT (at least 1), else 1. */
 uint32_t mk_span(const mk *m);
 
@@ -339,6 +357,10 @@ void mk_sess_put(uint8_t *buf, uint32_t i, const uint8_t session[16], uint64_t s
 void mk_sess_get(const uint8_t *buf, uint32_t i, uint8_t session[16], uint64_t *seq);
 void mk_lossy_hist_put(uint8_t *buf, uint32_t i, uint8_t mode, int8_t exp, int64_t from_ts, double band);
 void mk_lossy_hist_get(const uint8_t *buf, uint32_t i, uint8_t *mode, int8_t *exp, int64_t *from_ts, double *band);
+void mk_lossy_fhist_put(uint8_t *buf, uint32_t i, uint8_t mode, int8_t exp, int64_t from_ts, double band,
+                        int64_t max_gap_ms);
+void mk_lossy_fhist_get(const uint8_t *buf, uint32_t i, uint8_t *mode, int8_t *exp, int64_t *from_ts, double *band,
+                        int64_t *max_gap_ms);
 /* Planted bugs of the R8 bodies (tests/test_marker.c --mutant NAME; the Makefile requires each to fail it). */
 enum { MK_MUT_NONE = 0, MK_MUT_COLD_BOUNDS /* mkcoldbounds: R8's counts unbounded */,
        MK_MUT_ADMIT_ALL /* mkadmitall: an open without requires=ec admits GC and DIGEST */,

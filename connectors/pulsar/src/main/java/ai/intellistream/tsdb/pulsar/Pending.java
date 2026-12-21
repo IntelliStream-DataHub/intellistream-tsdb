@@ -28,6 +28,16 @@ final class Pending {
         parts.set(n);
     }
 
+    /** Holds this record unacknowledged for one additional owner (e.g. a pending swinging-door point). */
+    void hold() {
+        parts.incrementAndGet();
+    }
+
+    /** Undoes a {@link #hold()} taken during a rolled-back batch draft (never reaches 0 while the batch owns it). */
+    void unhold() {
+        parts.decrementAndGet();
+    }
+
     /** Longest reason kept: it travels as a message property of the dead letter and goes to the log. */
     static final int MAX_REASON = 1000;
 

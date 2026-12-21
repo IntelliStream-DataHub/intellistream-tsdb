@@ -30,6 +30,7 @@
 #include "internal.h"
 #include "fpmode.h"
 #include "eccache.h"
+#include "summary.h"
 
 #include <float.h>
 #include <math.h>
@@ -221,8 +222,8 @@ static int cut_get(qcuts *cs, eng *db, qcut **out)
 /* snapshot_take from a cut: the same memtable order (tails, flushing, active), each bounded by the cut's lsn.
  * The cut already pins every c->parts[i] for the lifetime of the request, so we borrow them without per-series
  * atomic part_ref/part_unref traffic. */
-static int snapshot_cut(eng *db, const qcut *c, uint32_t series, size_t w, int64_t start, int64_t end,
-                        snapshot *s)
+int snapshot_cut(eng *db, const qcut *c, uint32_t series, size_t w, int64_t start, int64_t end,
+                 snapshot *s)
 {
     int rc = 0;
     s->borrowed = true;
@@ -722,8 +723,24 @@ static int snapshot_prepare(eng *db, snapshot *s, uint32_t series, int64_t start
             rc = sb_part(&b, p, s->gi[i], s->gj[i], s->borrowed);
         } else {
             for (uint32_t k = s->gi[i], e; rc == 0 && k < s->gj[i]; k = e) {
+                if (gx_is_summary(p, k)) {
+                    int64_t tmin = gx_ts_min(p, k), tmax = gx_ts_max(p, k);
+                    bool hit = tomb_set_hits(&h, series, tmin, tmax);
+                    if (hit) {
+                        if (tomb_set_covers(&h, series, tmin, tmax)) {
+                            e = k + 1; /* whole-interval delete: skip summary cleanly */
+                            continue;
+                        }
+                        rc = TSDB_ERR_INVALID; /* partial tombstone cannot cut inside a summary granule */
+                        break;
+                    }
+                    rc = sb_part(&b, p, k, k + 1, s->borrowed);
+                    e = k + 1;
+                    continue;
+                }
                 bool dirty = tomb_set_hits(&h, series, gx_ts_min(p, k), gx_ts_max(p, k));
-                for (e = k + 1; e < s->gj[i] && tomb_set_hits(&h, series, gx_ts_min(p, e), gx_ts_max(p, e)) == dirty;)
+                for (e = k + 1; e < s->gj[i] && !gx_is_summary(p, e) &&
+                                tomb_set_hits(&h, series, gx_ts_min(p, e), gx_ts_max(p, e)) == dirty;)
                     e++;
                 if (!dirty) {
                     rc = sb_part(&b, p, k, e, s->borrowed);
@@ -2407,6 +2424,270 @@ static int bq_window(void *ctx, int64_t start, int64_t end, void **out, size_t *
     return 0;
 }
 
+/* Streams live non-summary rows of `sn` in [raw_lo, raw_hi) in canonical (ts, dup-order) order. */
+int sum_stream_non_summary_raw(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type,
+                               int64_t raw_lo, int64_t raw_hi, slot_fn fn, void *ctx)
+{
+    if (raw_lo >= raw_hi)
+        return 0;
+    sum_src_vec sv = {0};
+    mem_run *clipped = sn->nmem ? calloc(sn->nmem, sizeof *clipped) : NULL;
+    if (sn->nmem && !clipped)
+        return TSDB_ERR_NOMEM;
+    size_t w = type_width(type);
+    int rc = 0;
+    for (size_t i = 0; rc == 0 && i < sn->np; i++) {
+        const part *p = sn->parts[i];
+        uint32_t gi = sn->gi[i], gj = sn->gj[i];
+        bool may_sum = gix_may_have_summary(p);
+        uint32_t run_start = UINT32_MAX;
+        for (uint32_t k = gi; rc == 0 && k < gj; k++) {
+            bool is_sum = may_sum && gx_is_summary(p, k);
+            int64_t tmin, tmax;
+            gx_ts(p, k, &tmin, &tmax);
+            bool ov = !is_sum && tmax >= raw_lo && tmin < raw_hi;
+            if (ov) {
+                if (run_start == UINT32_MAX)
+                    run_start = k;
+            } else if (run_start != UINT32_MAX) {
+                rc = sum_src_push_part(&sv, p, run_start, k, type);
+                run_start = UINT32_MAX;
+            }
+        }
+        if (rc == 0 && run_start != UINT32_MAX)
+            rc = sum_src_push_part(&sv, p, run_start, gj, type);
+    }
+    for (size_t i = 0; rc == 0 && i < sn->nmem; i++) {
+        const mem_run *r = &sn->mem[i];
+        size_t lo = lower_bound_i64(r->ts, r->n, raw_lo);
+        size_t hi = lower_bound_i64(r->ts, r->n, raw_hi);
+        if (lo >= hi)
+            continue;
+        clipped[i] = (mem_run){r->ts + lo, r->v + lo * w, hi - lo};
+        rc = sum_src_push_mem(&sv, &clipped[i], mem_prio(sn, i), type);
+    }
+    if (rc == 0 && sv.n > 0) {
+        codec_ctx *own_cc = NULL;
+        codec_ctx *use_cc = cc;
+        if (!use_cc) {
+            own_cc = cc_get(db);
+            use_cc = own_cc;
+        }
+        if (!use_cc)
+            rc = TSDB_ERR_NOMEM;
+        else
+            rc = merge_stream(use_cc, sv.s, sv.n, eng_series_mode(db, series), raw_lo, raw_hi, fn, ctx);
+        if (own_cc)
+            cc_put(db, own_cc);
+    }
+    sum_src_vec_free(&sv);
+    free(clipped);
+    return rc;
+}
+
+typedef struct sum_bentry {
+    int64_t key;
+    agg_state a;
+    agg_dev x;
+} sum_bentry;
+
+typedef struct sum_bmap {
+    int type;
+    bool spread;
+    const bucketer *bk;
+    sum_bentry *e;
+    size_t n, cap;
+    int err;
+} sum_bmap;
+
+static sum_bentry *sum_bmap_get(sum_bmap *m, int64_t key)
+{
+    if (m->n > 0 && m->e[m->n - 1].key == key)
+        return &m->e[m->n - 1];
+    size_t lo = 0, hi = m->n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (m->e[mid].key < key)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo < m->n && m->e[lo].key == key)
+        return &m->e[lo];
+    if (m->n >= MAX_BUCKETS) {
+        m->err = TSDB_ERR_TOO_MANY_BUCKETS;
+        return NULL;
+    }
+    if (m->n == m->cap) {
+        size_t nc = m->cap ? m->cap * 2 : 16;
+        sum_bentry *ne = realloc(m->e, nc * sizeof *ne);
+        if (!ne) {
+            m->err = TSDB_ERR_NOMEM;
+            return NULL;
+        }
+        m->e = ne;
+        m->cap = nc;
+    }
+    if (lo < m->n)
+        memmove(&m->e[lo + 1], &m->e[lo], (m->n - lo) * sizeof *m->e);
+    m->n++;
+    sum_bentry *b = &m->e[lo];
+    b->key = key;
+    agg_init(&b->a, m->type);
+    agg_dev_init(&b->x);
+    return b;
+}
+
+static int sum_bmap_raw_cb(void *ctx, const int64_t *ts, const void *v, size_t n)
+{
+    sum_bmap *m = ctx;
+    const uint8_t *vb = v;
+    size_t w = type_width(m->type);
+    size_t i = 0;
+    while (i < n) {
+        int64_t key = m->bk->kind == BK_ONE ? 0 : bk_key(m->bk, ts[i]);
+        size_t j = i + 1;
+        while (j < n && (m->bk->kind == BK_ONE ? 0 : bk_key(m->bk, ts[j])) == key)
+            j++;
+        sum_bentry *b = sum_bmap_get(m, key);
+        if (!b)
+            return 1;
+        agg_fold(m->type, vb + i * w, j - i, &b->a, m->spread ? &b->x : NULL);
+        i = j;
+    }
+    return 0;
+}
+
+static int query_buckets_summary(eng *db, uint32_t series, int type, const snapshot *sn, const summary_list *sl,
+                                 int64_t start, int64_t end, int64_t raw_cutoff, int64_t sum_horizon, int64_t sum_iv,
+                                 const bucketer *bk, bool spread, bool desc, size_t limit, void **out, size_t *nout)
+{
+    bool approx = (cur_qopt_flags & TSDB_QOPT_APPROXIMATE) != 0;
+    const bucketer *chk_bk = bk->kind == BK_ONE ? NULL : bk;
+    int64_t dmin = INT64_MAX, dmax = INT64_MIN;
+    for (size_t i = 0; i < sl->n; i++) {
+        const summary_entry *se = &sl->e[i];
+        if (!summary_interval_aligned(chk_bk, start, end, se->iv_start, se->iv_end) && !approx)
+            return summary_refuse_unaligned(sum_iv, se);
+        int64_t anchor = sum_iv > 0 ? se->iv_start : se->g.ts_min;
+        if (anchor >= start && anchor < end) {
+            if (anchor < dmin)
+                dmin = anchor;
+            if (anchor > dmax)
+                dmax = anchor;
+        }
+    }
+    int64_t raw_lo = MAX(start, raw_cutoff);
+    if (sum_iv > 0 && sum_horizon > raw_lo)
+        raw_lo = sum_horizon;
+    if (bk->kind != BK_ONE && raw_lo < end) {
+        for (size_t i = 0; i < sn->np; i++) {
+            const part *p = sn->parts[i];
+            uint32_t gi = sn->gi[i], gj = sn->gj[i];
+            bool may_sum = gix_may_have_summary(p);
+            for (uint32_t k = gi; k < gj; k++) {
+                if (may_sum && gx_is_summary(p, k))
+                    continue;
+                int64_t tmin, tmax;
+                gx_ts(p, k, &tmin, &tmax);
+                if (tmax < raw_lo || tmin >= end)
+                    continue;
+                int64_t c0 = MAX(tmin, raw_lo), c1 = MIN(tmax, end - 1);
+                if (c0 < dmin)
+                    dmin = c0;
+                if (c1 > dmax)
+                    dmax = c1;
+            }
+        }
+        for (size_t i = 0; i < sn->nmem; i++) {
+            const mem_run *r = &sn->mem[i];
+            size_t lo = lower_bound_i64(r->ts, r->n, raw_lo);
+            size_t hi = lower_bound_i64(r->ts, r->n, end);
+            if (lo >= hi)
+                continue;
+            if (r->ts[lo] < dmin)
+                dmin = r->ts[lo];
+            if (r->ts[hi - 1] > dmax)
+                dmax = r->ts[hi - 1];
+        }
+    }
+    if (bk->kind != BK_ONE && dmin <= dmax) {
+        int64_t kfirst = bk_key(bk, dmin), klast = bk_key(bk, dmax);
+        uint64_t span = (uint64_t)klast - (uint64_t)kfirst + 1;
+        if (span > MAX_BUCKETS)
+            return TSDB_ERR_TOO_MANY_BUCKETS;
+        if (!qbudget_ok(span * (sizeof(agg_state) + (spread ? sizeof(agg_dev) + sizeof(tsdb_spread_bucket)
+                                                            : sizeof(tsdb_bucket)))))
+            return TSDB_ERR_DEFER;
+    }
+
+    sum_bmap bm = {.type = type, .spread = spread, .bk = bk};
+    int rc = 0;
+    for (size_t i = 0; rc == 0 && i < sl->n; i++) {
+        const summary_entry *se = &sl->e[i];
+        bool aligned = summary_interval_aligned(chk_bk, start, end, se->iv_start, se->iv_end);
+        int64_t anchor = sum_iv > 0 ? se->iv_start : se->g.ts_min;
+        if (!aligned && (anchor < start || anchor >= end))
+            continue;
+        int64_t key = 0;
+        if (bk->kind != BK_ONE) {
+            key = bk_key(bk, anchor);
+            if (bk->kind == BK_BOUNDS && key < 0)
+                key = 0;
+        }
+        sum_bentry *b = sum_bmap_get(&bm, key);
+        if (!b) {
+            rc = bm.err;
+            break;
+        }
+        agg_state ga;
+        agg_dev gx;
+        agg_from_granule(type, &se->g, &ga, spread ? &gx : NULL);
+        agg_combine(&b->a, spread ? &b->x : NULL, &ga, &gx, type);
+        summary_note_qstats(se, !aligned);
+    }
+
+    if (rc == 0 && raw_lo < end) {
+        rc = sum_stream_non_summary_raw(db, NULL, sn, series, type, raw_lo, end, sum_bmap_raw_cb, &bm);
+        if (rc == TSDB_ERR_STOPPED)
+            rc = bm.err;
+    }
+
+    if (rc == 0 && bm.n > 0) {
+        size_t want = (limit && limit < bm.n) ? limit : bm.n;
+        if (spread) {
+            tsdb_spread_bucket *res = malloc(want * sizeof *res);
+            if (!res) {
+                rc = TSDB_ERR_NOMEM;
+            } else {
+                for (size_t i = 0; i < want; i++) {
+                    const sum_bentry *b = &bm.e[desc ? (bm.n - 1 - i) : i];
+                    res[i].b.start = bk->kind == BK_ONE ? start : bk_start(bk, b->key);
+                    agg_to_bucket(type, &b->a, &res[i].b);
+                    agg_spread(type, &b->a, &b->x, &res[i]);
+                }
+                *out = res;
+                *nout = want;
+            }
+        } else {
+            tsdb_bucket *res = malloc(want * sizeof *res);
+            if (!res) {
+                rc = TSDB_ERR_NOMEM;
+            } else {
+                for (size_t i = 0; i < want; i++) {
+                    const sum_bentry *b = &bm.e[desc ? (bm.n - 1 - i) : i];
+                    res[i].start = bk->kind == BK_ONE ? start : bk_start(bk, b->key);
+                    agg_to_bucket(type, &b->a, &res[i]);
+                }
+                *out = res;
+                *nout = want;
+            }
+        }
+    }
+    free(bm.e);
+    return rc;
+}
+
 /* noinline: run between fp_nearest and fp_restore (fpmode.h), which the compiler does not order arithmetic against */
 static __attribute__((noinline)) int query_buckets(eng *db, uint32_t series, int64_t start, int64_t end,
                                                    const bucketer *bk, bool spread, bool desc, size_t limit,
@@ -2415,13 +2696,48 @@ static __attribute__((noinline)) int query_buckets(eng *db, uint32_t series, int
     *out = NULL;
     *nout = 0;
     int type = eng_series_type(db, series);
-    start = MAX(start, eng_cutoff(db, series)); /* expired rows are gone at once, merged away or not */
-    if (start >= end || type < 0)
+    int64_t raw_cutoff = eng_cutoff(db, series); /* expired rows are gone at once, merged away or not */
+    int64_t sum_iv = 0, sum_horizon = summary_horizon_ms(db, series, eng_now_ms(db), &sum_iv);
+    int64_t eff_cutoff, snap_lo, snap_hi;
+    summary_expand_bounds(raw_cutoff, sum_horizon, sum_iv, start, end, &eff_cutoff, &snap_lo, &snap_hi);
+    if (eff_cutoff >= end || type < 0)
+        return 0;
+    int64_t clamped_start = MAX(start, raw_cutoff);
+    if (sum_iv <= 0 && clamped_start >= end)
         return 0;
     snapshot sn;
-    int rc = snapshot_take(db, series, type_width(type), start, end, &sn);
+    int rc = snapshot_take(db, series, type_width(type), snap_lo, snap_hi, &sn);
     if (rc)
         return rc;
+    bool may_sum = (sum_iv > 0 && sum_horizon > INT64_MIN && snap_lo < sum_horizon) ||
+                   summary_snap_may_have_physical(&sn);
+    if (may_sum) {
+        summary_list sl;
+        rc = summary_list_build(db, NULL, series, type, &sn, raw_cutoff, sum_horizon, sum_iv, start, end, true, &sl);
+        if (rc != 0) {
+            snapshot_release(&sn);
+            return rc;
+        }
+        if (sl.n > 0) {
+            rc = query_buckets_summary(db, series, type, &sn, &sl, start, end, raw_cutoff, sum_horizon, sum_iv, bk,
+                                       spread, desc, limit, out, nout);
+            if (rc == 0) {
+                if (*nout > 0)
+                    lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
+                else
+                    lossy_note_qstats_filter(db, series, start, end, sn.lossy_finer_seq);
+            }
+            summary_list_free(&sl);
+            snapshot_release(&sn);
+            return rc;
+        }
+        summary_list_free(&sl);
+        if (clamped_start >= end) {
+            snapshot_release(&sn);
+            return 0;
+        }
+    }
+    start = clamped_start;
     bq q = {.db = db, .sn = &sn, .series = series, .type = type, .mode = eng_series_mode(db, series),
             .bk = bk, .spread = spread};
     rc = bq_items(&q, start, end);
@@ -2429,8 +2745,12 @@ static __attribute__((noinline)) int query_buckets(eng *db, uint32_t series, int
                     .row = spread ? sizeof(tsdb_spread_bucket) : sizeof(tsdb_bucket)};
     if (rc == 0)
         rc = bucket_windows(&w, start, end, out, nout);
-    if (rc == 0 && *nout > 0)
-        lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
+    if (rc == 0) {
+        if (*nout > 0)
+            lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
+        else
+            lossy_note_qstats_filter(db, series, start, end, sn.lossy_finer_seq);
+    }
     free(q.items);
     free(q.cl);
     snapshot_release(&sn);
@@ -2476,25 +2796,74 @@ static int cmp_src_first(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-/* Streams [start, end) of one series from a snapshot, in time order. */
-static int raw_range(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type, int64_t start,
-                     int64_t end, slot_fn fn, void *ctx)
+/* Streams [start, end) of one series from a snapshot, in time order. When skip_summary is true, GT_SUMMARY granules
+ * are omitted entirely (used by MK_DIGEST so summary granules are hashed via their full canonical fields). */
+static int raw_range_ex(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type, int64_t start,
+                        int64_t end, bool skip_summary, slot_fn fn, void *ctx)
 {
     size_t w = type_width(type);
     src cur_buf[64];
+    src *cur = cur_buf;
+    size_t cur_cap = sizeof cur_buf / sizeof cur_buf[0];
     size_t cur_need = sn->np + sn->nmem;
-    src *cur = cur_need <= sizeof cur_buf / sizeof cur_buf[0] ? cur_buf : calloc(cur_need + 1, sizeof *cur);
+    if (cur_need > cur_cap) {
+        cur = calloc(cur_need + 1, sizeof *cur);
+        cur_cap = cur ? cur_need + 1 : 0;
+    }
     size_t nc = 0;
     int rc = cur ? 0 : TSDB_ERR_NOMEM;
     (void)db;
     for (size_t i = 0; rc == 0 && i < sn->np; i++) {
         uint32_t gi, gj;
         snap_find(sn, i, series, start, end, &gi, &gj);
-        if (gi < gj) {
+        if (gi >= gj)
+            continue;
+        if (!skip_summary || !gix_may_have_summary(sn->parts[i])) {
+            if (nc == cur_cap) {
+                size_t ncap = cur_cap * 2;
+                src *nb = cur == cur_buf ? malloc(ncap * sizeof *nb) : realloc(cur, ncap * sizeof *nb);
+                if (!nb) {
+                    rc = TSDB_ERR_NOMEM;
+                    break;
+                }
+                if (cur == cur_buf)
+                    memcpy(nb, cur_buf, nc * sizeof *nb);
+                cur = nb;
+                cur_cap = ncap;
+            }
             src_init_part(&cur[nc++], sn->parts[i], gi, gj, type);
             QS_ADD(parts, 1);
             QS_ADD(granules, gj - gi);
+            continue;
         }
+        bool added_part = false;
+        uint32_t run_start = UINT32_MAX;
+        for (uint32_t k = gi; k <= gj; k++) {
+            bool is_raw = k < gj && !gx_is_summary(sn->parts[i], k);
+            if (is_raw) {
+                if (run_start == UINT32_MAX)
+                    run_start = k;
+            } else if (run_start != UINT32_MAX) {
+                if (nc == cur_cap) {
+                    size_t ncap = cur_cap * 2;
+                    src *nb = cur == cur_buf ? malloc(ncap * sizeof *nb) : realloc(cur, ncap * sizeof *nb);
+                    if (!nb) {
+                        rc = TSDB_ERR_NOMEM;
+                        break;
+                    }
+                    if (cur == cur_buf)
+                        memcpy(nb, cur_buf, nc * sizeof *nb);
+                    cur = nb;
+                    cur_cap = ncap;
+                }
+                src_init_part(&cur[nc++], sn->parts[i], run_start, k, type);
+                QS_ADD(granules, k - run_start);
+                added_part = true;
+                run_start = UINT32_MAX;
+            }
+        }
+        if (added_part)
+            QS_ADD(parts, 1);
     }
     /* memtable runs were cut to the snapshot's range: cut them to this one */
     mem_run clip_buf[16];
@@ -2506,6 +2875,18 @@ static int raw_range(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series
         size_t lo = lower_bound_i64(r->ts, r->n, start), hi = lower_bound_i64(r->ts, r->n, end);
         if (lo >= hi)
             continue;
+        if (nc == cur_cap) {
+            size_t ncap = cur_cap ? cur_cap * 2 : 16;
+            src *nb = cur == cur_buf ? malloc(ncap * sizeof *nb) : realloc(cur, ncap * sizeof *nb);
+            if (!nb) {
+                rc = TSDB_ERR_NOMEM;
+                break;
+            }
+            if (cur == cur_buf)
+                memcpy(nb, cur_buf, nc * sizeof *nb);
+            cur = nb;
+            cur_cap = ncap;
+        }
         clipped[i] = (mem_run){r->ts + lo, r->v + lo * w, hi - lo};
         if (mem_from_memtable(sn, i))
             QS_ADD(memtable_rows, hi - lo);
@@ -2578,6 +2959,12 @@ out:
     if (clipped != clip_buf)
         free(clipped);
     return rc;
+}
+
+static int raw_range(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type, int64_t start,
+                     int64_t end, slot_fn fn, void *ctx)
+{
+    return raw_range_ex(db, cc, sn, series, type, start, end, false, fn, ctx);
 }
 
 /* ascending with a limit: stop once enough rows went out */
@@ -2758,19 +3145,231 @@ static int raw_lossy_cb(void *arg, const int64_t *ts, const void *v, size_t n)
     return w->fn(w->ctx, ts, v, n);
 }
 
+typedef struct sum_row_vec {
+    int64_t *ts;
+    uint8_t *v;
+    size_t n, cap, w;
+    int err;
+} sum_row_vec;
+
+static int sum_row_vec_push(sum_row_vec *rv, int64_t ts, uint64_t slot)
+{
+    if (rv->n == rv->cap) {
+        size_t nc = rv->cap ? rv->cap * 2 : 64;
+        int64_t *nt = realloc(rv->ts, nc * sizeof *nt);
+        uint8_t *nv = realloc(rv->v, nc * rv->w);
+        if (!nt || !nv) {
+            if (nt)
+                rv->ts = nt;
+            if (nv)
+                rv->v = nv;
+            rv->err = TSDB_ERR_NOMEM;
+            return rv->err;
+        }
+        rv->ts = nt;
+        rv->v = nv;
+        rv->cap = nc;
+    }
+    rv->ts[rv->n] = ts;
+    slot_put(rv->v, rv->w, rv->n, slot);
+    rv->n++;
+    return 0;
+}
+
+static int sum_row_vec_cb(void *ctx, const int64_t *ts, const void *v, size_t n)
+{
+    sum_row_vec *rv = ctx;
+    const uint8_t *vb = v;
+    for (size_t i = 0; i < n; i++) {
+        if (sum_row_vec_push(rv, ts[i], slot_get(vb, rv->w, i)))
+            return 1;
+    }
+    return 0;
+}
+
+typedef struct sum_tv_pair {
+    int64_t ts;
+    uint64_t slot;
+    size_t seq;
+} sum_tv_pair;
+
+static int cmp_sum_tv_pair(const void *a, const void *b)
+{
+    const sum_tv_pair *x = a, *y = b;
+    if (x->ts != y->ts)
+        return x->ts < y->ts ? -1 : 1;
+    return (x->seq > y->seq) - (x->seq < y->seq);
+}
+
+typedef struct sum_desc_cnt {
+    slot_fn fn;
+    void *ctx;
+    size_t sent;
+    bool emitted;
+} sum_desc_cnt;
+
+static int sum_desc_cnt_cb(void *v, const int64_t *ts, const void *vals, size_t n)
+{
+    sum_desc_cnt *c = v;
+    if (n > 0) {
+        c->sent += n;
+        c->emitted = true;
+    }
+    return c->fn(c->ctx, ts, vals, n);
+}
+
+static int query_raw_summary(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type,
+                             const summary_list *sl, int64_t start, int64_t end, int64_t raw_cutoff,
+                             int64_t sum_horizon, int64_t sum_iv, bool descending, size_t limit, slot_fn fn,
+                             void *ctx, bool *emitted_out)
+{
+    size_t w = type_width(type);
+    sum_row_vec rv = {.w = w};
+    int rc = 0;
+
+    bool phys_mixed = false;
+    for (size_t i = 0; i < sl->n; i++) {
+        if ((sl->e[i].from_physical && (sum_iv <= 0 || sl->e[i].g.ts_max >= sum_horizon)) ||
+            (i > 0 && sl->e[i].g.ts_min <= sl->e[i - 1].g.ts_max)) {
+            phys_mixed = true;
+            break;
+        }
+    }
+
+    if (phys_mixed) {
+        for (size_t i = 0; rc == 0 && i < sl->n; i++) {
+            int64_t ets[2];
+            uint8_t ev[16];
+            size_t en = summary_end_rows(type, &sl->e[i].g, start, end, ets, ev);
+            summary_note_qstats(&sl->e[i], false);
+            for (size_t j = 0; rc == 0 && j < en; j++)
+                rc = sum_row_vec_push(&rv, ets[j], slot_get(ev, w, j));
+        }
+        if (rc == 0) {
+            int64_t raw_lo = MAX(start, raw_cutoff);
+            if (sum_iv > 0 && sum_horizon > raw_lo)
+                raw_lo = sum_horizon;
+            rc = sum_stream_non_summary_raw(db, cc, sn, series, type, raw_lo, end, sum_row_vec_cb, &rv);
+            if (rc == TSDB_ERR_STOPPED)
+                rc = rv.err;
+        }
+        if (rc == 0 && rv.n > 0) {
+            sum_tv_pair *ord = malloc(rv.n * sizeof *ord);
+            if (!ord) {
+                rc = TSDB_ERR_NOMEM;
+            } else {
+                for (size_t i = 0; i < rv.n; i++)
+                    ord[i] = (sum_tv_pair){rv.ts[i], slot_get(rv.v, w, i), i};
+                qsort(ord, rv.n, sizeof *ord, cmp_sum_tv_pair);
+                size_t want = (limit && limit < rv.n) ? limit : rv.n;
+                uint8_t *ov = malloc(want * w);
+                int64_t *ots = malloc(want * sizeof *ots);
+                if (!ov || !ots) {
+                    rc = TSDB_ERR_NOMEM;
+                } else {
+                    for (size_t i = 0; i < want; i++) {
+                        const sum_tv_pair *p = &ord[descending ? (rv.n - 1 - i) : i];
+                        ots[i] = p->ts;
+                        slot_put(ov, w, i, p->slot);
+                    }
+                    *emitted_out = want > 0;
+                    if (fn(ctx, ots, ov, want))
+                        rc = TSDB_ERR_STOPPED;
+                }
+                free(ov);
+                free(ots);
+                free(ord);
+            }
+        }
+        free(rv.ts);
+        free(rv.v);
+        return rc;
+    }
+
+    int64_t raw_lo = MAX(start, raw_cutoff);
+    if (sum_iv > 0 && sum_horizon > raw_lo)
+        raw_lo = sum_horizon;
+    size_t sent = 0;
+    if (!descending) {
+        for (size_t i = 0; rc == 0 && i < sl->n; i++) {
+            int64_t ets[2];
+            uint8_t ev[16];
+            size_t en = summary_end_rows(type, &sl->e[i].g, start, end, ets, ev);
+            summary_note_qstats(&sl->e[i], false);
+            for (size_t j = 0; rc == 0 && j < en; j++) {
+                if (limit && sent >= limit)
+                    break;
+                rc = sum_row_vec_push(&rv, ets[j], slot_get(ev, w, j));
+                sent++;
+            }
+            if (limit && sent >= limit)
+                break;
+        }
+        if (rc == 0 && rv.n > 0) {
+            *emitted_out = true;
+            if (fn(ctx, rv.ts, rv.v, rv.n))
+                rc = TSDB_ERR_STOPPED;
+        }
+        if (rc == 0 && (!limit || sent < limit) && raw_lo < end) {
+            size_t rem = limit ? (limit - sent) : 0;
+            if (rem) {
+                limit_ctx l = {fn, ctx, rem, false};
+                rc = raw_range(db, cc, sn, series, type, raw_lo, end, limit_cb, &l);
+                if (rc == TSDB_ERR_STOPPED && l.done)
+                    rc = 0;
+            } else {
+                rc = raw_range(db, cc, sn, series, type, raw_lo, end, fn, ctx);
+            }
+        }
+    } else {
+        if (raw_lo < end) {
+            sum_desc_cnt dc = {.fn = fn, .ctx = ctx, .sent = 0, .emitted = false};
+            rc = raw_desc(db, cc, sn, series, type, raw_lo, end, limit, sum_desc_cnt_cb, &dc);
+            if (dc.emitted)
+                *emitted_out = true;
+            sent += dc.sent;
+        }
+        for (size_t i = sl->n; rc == 0 && i > 0 && (!limit || sent < limit); i--) {
+            int64_t ets[2];
+            uint8_t ev[16];
+            size_t en = summary_end_rows(type, &sl->e[i - 1].g, start, end, ets, ev);
+            summary_note_qstats(&sl->e[i - 1], false);
+            for (size_t j = en; rc == 0 && j > 0 && (!limit || sent < limit); j--) {
+                rc = sum_row_vec_push(&rv, ets[j - 1], slot_get(ev, w, j - 1));
+                sent++;
+            }
+        }
+        if (rc == 0 && rv.n > 0) {
+            *emitted_out = true;
+            if (fn(ctx, rv.ts, rv.v, rv.n))
+                rc = TSDB_ERR_STOPPED;
+        }
+    }
+    free(rv.ts);
+    free(rv.v);
+    return rc;
+}
+
 int eng_query_raw_ex(eng *db, uint32_t series, int64_t start, int64_t end, bool descending, size_t limit,
                      slot_fn fn, void *ctx)
 {
     int type = eng_series_type(db, series);
-    start = MAX(start, eng_cutoff(db, series)); /* expired rows are gone at once, merged away or not */
-    if (start >= end || type < 0)
+    int64_t raw_cutoff = eng_cutoff(db, series); /* expired rows are gone at once, merged away or not */
+    int64_t sum_iv = 0, sum_horizon = summary_horizon_ms(db, series, eng_now_ms(db), &sum_iv);
+    int64_t eff_cutoff, snap_lo, snap_hi;
+    summary_expand_bounds(raw_cutoff, sum_horizon, sum_iv, start, end, &eff_cutoff, &snap_lo, &snap_hi);
+    if (eff_cutoff >= end || type < 0)
+        return 0;
+    int64_t clamped_start = MAX(start, raw_cutoff);
+    if (sum_iv <= 0 && clamped_start >= end)
         return 0;
     snapshot sn;
-    int rc = snapshot_take(db, series, type_width(type), start, end, &sn);
+    int rc = snapshot_take(db, series, type_width(type), snap_lo, snap_hi, &sn);
     if (rc)
         return rc;
     bool has_parts = snap_has_part_granules(&sn);
     if (!has_parts && sn.nmem == 0) {
+        lossy_note_qstats_filter(db, series, start, end, sn.lossy_finer_seq);
         snapshot_release(&sn);
         return 0;
     }
@@ -2783,6 +3382,42 @@ int eng_query_raw_ex(eng *db, uint32_t series, int64_t start, int64_t end, bool 
     raw_lossy_wrap lw = {fn, ctx, false};
     slot_fn eff_fn = track_lossy ? raw_lossy_cb : fn;
     void *eff_ctx = track_lossy ? &lw : ctx;
+    bool may_sum = (sum_iv > 0 && sum_horizon > INT64_MIN && snap_lo < sum_horizon) ||
+                   summary_snap_may_have_physical(&sn);
+    if (may_sum) {
+        summary_list sl;
+        rc = summary_list_build(db, cc, series, type, &sn, raw_cutoff, sum_horizon, sum_iv, start, end, true, &sl);
+        if (rc == 0 && sl.n > 0) {
+            bool emitted = false;
+            rc = query_raw_summary(db, cc, &sn, series, type, &sl, start, end, raw_cutoff, sum_horizon, sum_iv,
+                                   descending, limit, eff_fn, eff_ctx, &emitted);
+            if (track_lossy) {
+                if (emitted || lw.emitted)
+                    lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
+                else
+                    lossy_note_qstats_filter(db, series, start, end, sn.lossy_finer_seq);
+            }
+            summary_list_free(&sl);
+            if (cc)
+                cc_put(db, cc);
+            snapshot_release(&sn);
+            return rc;
+        }
+        summary_list_free(&sl);
+        if (rc != 0) {
+            if (cc)
+                cc_put(db, cc);
+            snapshot_release(&sn);
+            return rc;
+        }
+    }
+    start = clamped_start;
+    if (start >= end) {
+        if (cc)
+            cc_put(db, cc);
+        snapshot_release(&sn);
+        return 0;
+    }
     if (descending) {
         rc = raw_desc(db, cc, &sn, series, type, start, end, limit, eff_fn, eff_ctx);
     } else if (limit) {
@@ -2793,8 +3428,12 @@ int eng_query_raw_ex(eng *db, uint32_t series, int64_t start, int64_t end, bool 
     } else {
         rc = raw_range(db, cc, &sn, series, type, start, end, eff_fn, eff_ctx);
     }
-    if (track_lossy && lw.emitted)
-        lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
+    if (track_lossy) {
+        if (lw.emitted)
+            lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
+        else
+            lossy_note_qstats_filter(db, series, start, end, sn.lossy_finer_seq);
+    }
     if (cc)
         cc_put(db, cc);
     snapshot_release(&sn);
@@ -2805,8 +3444,8 @@ int eng_query_raw_ex(eng *db, uint32_t series, int64_t start, int64_t end, bool 
  * partition, sorted by min_block; .ec parts read through the seam like any other), with their own tombstones and last
  * write wins among them as every query applies them, and nothing else: no memtable, no other part, no retention clamp
  * (the caller passes its own cutoff as `start`). The parts are referenced by the caller. */
-int eng_query_raw_parts(eng *db, part **parts, size_t np, uint32_t series, int64_t start, int64_t end, slot_fn fn,
-                        void *ctx)
+static int query_raw_parts_ex(eng *db, part **parts, size_t np, uint32_t series, int64_t start, int64_t end,
+                              bool skip_summary, slot_fn fn, void *ctx)
 {
     int type = eng_series_type(db, series);
     if (start >= end || type < 0)
@@ -2827,11 +3466,23 @@ int eng_query_raw_parts(eng *db, part **parts, size_t np, uint32_t series, int64
         snapshot_release(&sn);
         return TSDB_ERR_NOMEM;
     }
-    rc = raw_range(db, cc, &sn, series, type, start, end, fn, ctx);
+    rc = raw_range_ex(db, cc, &sn, series, type, start, end, skip_summary, fn, ctx);
     if (cc)
         cc_put(db, cc);
     snapshot_release(&sn);
     return rc;
+}
+
+int eng_query_raw_parts(eng *db, part **parts, size_t np, uint32_t series, int64_t start, int64_t end, slot_fn fn,
+                        void *ctx)
+{
+    return query_raw_parts_ex(db, parts, np, series, start, end, false, fn, ctx);
+}
+
+int eng_query_raw_parts_nosum(eng *db, part **parts, size_t np, uint32_t series, int64_t start, int64_t end, slot_fn fn,
+                              void *ctx)
+{
+    return query_raw_parts_ex(db, parts, np, series, start, end, true, fn, ctx);
 }
 
 /* ------------------------------------------------------------------- lttb */
@@ -3298,6 +3949,154 @@ int eng_query_lttb(eng *db, uint32_t series, int64_t start, int64_t end, size_t 
     return rc;
 }
 
+static int query_lttb_summary(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type,
+                              const summary_list *sl, int64_t start, int64_t end, int64_t raw_cutoff,
+                              int64_t sum_horizon, int64_t sum_iv, size_t threshold, bool desc, size_t keep,
+                              slot_fn fn, void *ctx)
+{
+    size_t w = type_width(type);
+    sum_row_vec rv = {.w = w};
+    int rc = 0;
+    bool phys_mixed = false;
+    for (size_t i = 0; i < sl->n; i++) {
+        if ((sl->e[i].from_physical && (sum_iv <= 0 || sl->e[i].g.ts_max >= sum_horizon)) ||
+            (i > 0 && sl->e[i].g.ts_min <= sl->e[i - 1].g.ts_max)) {
+            phys_mixed = true;
+            break;
+        }
+    }
+    for (size_t i = 0; rc == 0 && i < sl->n; i++) {
+        int64_t pts_ts[4];
+        uint8_t pts_v[32];
+        size_t pn = summary_lttb_points(type, &sl->e[i].g, start, end, pts_ts, pts_v);
+        summary_note_qstats(&sl->e[i], false);
+        for (size_t j = 0; rc == 0 && j < pn; j++)
+            rc = sum_row_vec_push(&rv, pts_ts[j], slot_get(pts_v, w, j));
+    }
+    if (rc == 0) {
+        int64_t raw_lo = MAX(start, raw_cutoff);
+        if (sum_iv > 0 && sum_horizon > raw_lo)
+            raw_lo = sum_horizon;
+        if (raw_lo < end) {
+            rc = sum_stream_non_summary_raw(db, cc, sn, series, type, raw_lo, end, sum_row_vec_cb, &rv);
+            if (rc == TSDB_ERR_STOPPED)
+                rc = rv.err;
+        }
+    }
+    if (rc == 0 && rv.n > 0 && phys_mixed) {
+        sum_tv_pair *ord = malloc(rv.n * sizeof *ord);
+        if (!ord) {
+            rc = TSDB_ERR_NOMEM;
+        } else {
+            for (size_t i = 0; i < rv.n; i++)
+                ord[i] = (sum_tv_pair){rv.ts[i], slot_get(rv.v, w, i), i};
+            qsort(ord, rv.n, sizeof *ord, cmp_sum_tv_pair);
+            for (size_t i = 0; i < rv.n; i++) {
+                rv.ts[i] = ord[i].ts;
+                slot_put(rv.v, w, i, ord[i].slot);
+            }
+            free(ord);
+        }
+    }
+    if (rc != 0) {
+        free(rv.ts);
+        free(rv.v);
+        return rc;
+    }
+
+    sum_row_vec pts = {.w = w};
+    for (size_t i = 0; rc == 0 && i < rv.n; i++) {
+        double y;
+        if (lttb_value(type, slot_get(rv.v, w, i), &y))
+            rc = sum_row_vec_push(&pts, rv.ts[i], slot_get(rv.v, w, i));
+    }
+    free(rv.ts);
+    free(rv.v);
+    if (rc != 0 || pts.n == 0) {
+        free(pts.ts);
+        free(pts.v);
+        if (rc == 0)
+            lossy_note_qstats_filter(db, series, start, end, sn->lossy_finer_seq);
+        return rc;
+    }
+
+    lttb_ring ring = {0};
+    lttb_run *r = calloc(1, sizeof *r);
+    if (!r) {
+        free(pts.ts);
+        free(pts.v);
+        return TSDB_ERR_NOMEM;
+    }
+    r->type = type;
+    r->w = w;
+    r->fn = fn;
+    r->ctx = ctx;
+    r->n = pts.n;
+    if (r->n <= threshold) {
+        if (desc) {
+            int64_t *ots = malloc(r->n * sizeof *ots);
+            uint8_t *ov = malloc(r->n * w);
+            if (!ots || !ov) {
+                rc = TSDB_ERR_NOMEM;
+            } else {
+                for (size_t i = 0; i < r->n; i++) {
+                    ots[i] = pts.ts[r->n - 1 - i];
+                    slot_put(ov, w, i, slot_get(pts.v, w, r->n - 1 - i));
+                }
+                if (lttb_all_cb(r, ots, ov, r->n))
+                    rc = TSDB_ERR_STOPPED;
+            }
+            free(ots);
+            free(ov);
+        } else {
+            if (lttb_all_cb(r, pts.ts, pts.v, r->n))
+                rc = TSDB_ERR_STOPPED;
+        }
+    } else {
+        if (desc) {
+            ring = (lttb_ring){.w = w, .cap = keep ? MIN(keep, threshold) : threshold};
+            r->fn = lttb_ring_cb;
+            r->ctx = &ring;
+        }
+        r->nb = threshold - 2;
+        r->every = (double)(r->n - 2) / (double)r->nb;
+        uint64_t per = (r->n - 2) / r->nb + 2;
+        r->buffered = true;
+        r->cur.ts = malloc(per * sizeof(int64_t));
+        r->cur.v = malloc(per * sizeof(uint64_t));
+        r->nxt.ts = malloc(per * sizeof(int64_t));
+        r->nxt.v = malloc(per * sizeof(uint64_t));
+        if (!r->cur.ts || !r->cur.v || !r->nxt.ts || !r->nxt.v) {
+            rc = TSDB_ERR_NOMEM;
+        } else {
+            if (lttb_cb(r, pts.ts, pts.v, pts.n))
+                rc = TSDB_ERR_STOPPED;
+            if (rc == 0 && r->i == r->n && !lttb_finish_bucket(r) && !lttb_emit(r, r->lts, r->lv))
+                lttb_flush_out(r);
+        }
+    }
+    if (rc == TSDB_ERR_STOPPED || (rc == 0 && r->err))
+        rc = r->err ? r->err : TSDB_ERR_STOPPED;
+    if (rc == TSDB_ERR_STOPPED && ring.err)
+        rc = ring.err;
+    if (rc == 0 && r->fn == lttb_ring_cb)
+        rc = lttb_ring_send(&ring, fn, ctx);
+    if (rc == 0)
+        lossy_note_qstats(db, series, start, end, sn->lossy_finer_seq);
+    free(ring.ts);
+    free(ring.v);
+    free(r->cur.ts);
+    free(r->cur.v);
+    free(r->nxt.ts);
+    free(r->nxt.v);
+    free(r->mx);
+    free(r->my);
+    free(r);
+    free(pts.ts);
+    free(pts.v);
+    return rc;
+}
+
 static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_t start, int64_t end,
                                                 size_t threshold, bool desc, size_t keep, slot_fn fn, void *ctx)
 {
@@ -3306,15 +4105,22 @@ static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_
     int type = eng_series_type(db, series);
     if (type == TSDB_STATE)
         return TSDB_ERR_INVALID;
-    start = MAX(start, eng_cutoff(db, series)); /* expired rows are gone at once, merged away or not */
-    if (start >= end || type < 0)
+    int64_t raw_cutoff = eng_cutoff(db, series); /* expired rows are gone at once, merged away or not */
+    int64_t sum_iv = 0, sum_horizon = summary_horizon_ms(db, series, eng_now_ms(db), &sum_iv);
+    int64_t eff_cutoff, snap_lo, snap_hi;
+    summary_expand_bounds(raw_cutoff, sum_horizon, sum_iv, start, end, &eff_cutoff, &snap_lo, &snap_hi);
+    if (eff_cutoff >= end || type < 0)
+        return 0;
+    int64_t clamped_start = MAX(start, raw_cutoff);
+    if (sum_iv <= 0 && clamped_start >= end)
         return 0;
     snapshot sn;
-    int rc = snapshot_take(db, series, type_width(type), start, end, &sn);
+    int rc = snapshot_take(db, series, type_width(type), snap_lo, snap_hi, &sn);
     if (rc)
         return rc;
     bool has_parts = snap_has_part_granules(&sn);
     if (!has_parts && sn.nmem == 0) {
+        lossy_note_qstats_filter(db, series, start, end, sn.lossy_finer_seq);
         snapshot_release(&sn);
         return 0;
     }
@@ -3322,6 +4128,35 @@ static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_
     if (has_parts && !(cc = cc_get(db))) {
         snapshot_release(&sn);
         return TSDB_ERR_NOMEM;
+    }
+    bool may_sum = (sum_iv > 0 && sum_horizon > INT64_MIN && snap_lo < sum_horizon) ||
+                   summary_snap_may_have_physical(&sn);
+    if (may_sum) {
+        summary_list sl;
+        rc = summary_list_build(db, cc, series, type, &sn, raw_cutoff, sum_horizon, sum_iv, start, end, true, &sl);
+        if (rc == 0 && sl.n > 0) {
+            rc = query_lttb_summary(db, cc, &sn, series, type, &sl, start, end, raw_cutoff, sum_horizon, sum_iv,
+                                    threshold, desc, keep, fn, ctx);
+            summary_list_free(&sl);
+            if (cc)
+                cc_put(db, cc);
+            snapshot_release(&sn);
+            return rc;
+        }
+        summary_list_free(&sl);
+        if (rc != 0) {
+            if (cc)
+                cc_put(db, cc);
+            snapshot_release(&sn);
+            return rc;
+        }
+    }
+    start = clamped_start;
+    if (start >= end) {
+        if (cc)
+            cc_put(db, cc);
+        snapshot_release(&sn);
+        return 0;
     }
     lttb_ring ring = {0};
     lttb_run *r = calloc(1, sizeof *r);
@@ -3338,8 +4173,12 @@ static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_
     cur_qstats = NULL;
     rc = lttb_count(db, cc, &sn, series, r, start, end);
     cur_qstats = mine;
-    if (rc || r->n == 0)
+    if (rc)
         goto out;
+    if (r->n == 0) {
+        lossy_note_qstats_filter(db, series, start, end, sn.lossy_finer_seq);
+        goto out;
+    }
     if (r->n <= threshold) {
         /* every point: newest first is a backwards read, which stops early with the caller */
         rc = desc ? raw_desc(db, cc, &sn, series, type, start, end, 0, lttb_all_cb, r)
@@ -3402,8 +4241,12 @@ static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_
         rc = ring.err;
     if (rc == 0 && r->fn == lttb_ring_cb)
         rc = lttb_ring_send(&ring, fn, ctx);
-    if (rc == 0 && r->n > 0)
-        lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
+    if (rc == 0) {
+        if (r->n > 0)
+            lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
+        else
+            lossy_note_qstats_filter(db, series, start, end, sn.lossy_finer_seq);
+    }
 out:
     free(ring.ts);
     free(ring.v);

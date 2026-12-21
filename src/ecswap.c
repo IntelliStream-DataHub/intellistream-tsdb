@@ -1913,6 +1913,7 @@ static int v5_parse(char *buf, v5_line **out, size_t *nout, int64_t *key, int *k
         return TSDB_ERR_NOMEM;
     bool rank_mut = ecunsettle_mut() == ECUNSETTLE_MUT_RANK;
     int v5k = V5_COLD;
+    bool saw_n = false, saw_r_settled = false, saw_r_retired = false, saw_r_ec = false;
     size_t got = 0;
     for (line = next + 1; got < n; line = next + 1) {
         next = strchr(line, '\n');
@@ -1963,18 +1964,32 @@ static int v5_parse(char *buf, v5_line **out, size_t *nout, int64_t *key, int *k
             for (size_t j = 0; good && j < got; j++)
                 if (strcmp(s[j].from, x->from) == 0)
                     good = false;
-        } else if (good && x->kind == 'N')
-            good = ec_tmp_name(x->from) && ec_file_name(x->to) && name_key(x->to, &k);
-        else if (good && x->kind == 'Y')
+        } else if (good && x->kind == 'N') {
+            saw_n = true;
+            good = !saw_r_retired && ec_tmp_name(x->from) && ec_file_name(x->to) && name_key(x->to, &k);
+        } else if (good && x->kind == 'Y')
             good = part_tmp_name(x->from) && part_file_name(x->to) && name_key(x->to, &k);
         else if (good && x->kind == 'R') {
             char want[sizeof x->to];
             if (part_file_name(x->from)) {
                 settled_of(x->from, want, sizeof want);
-                good = strcmp(want, x->to) == 0 && name_key(x->from, &k);
+                if (!saw_r_retired && strcmp(want, x->to) == 0 && name_key(x->from, &k)) {
+                    saw_r_settled = true;
+                    good = true;
+                } else if (!saw_n && !saw_r_settled && !saw_r_ec) {
+                    /* Pure MK_COLD_SUMMARY intents (no N lines, no .ec, no settled_) retire .part to retired_. */
+                    retired_of(x->from, want, sizeof want);
+                    good = strcmp(want, x->to) == 0 && name_key(x->from, &k);
+                    if (good)
+                        saw_r_retired = true;
+                } else {
+                    good = false;
+                }
             } else if (ec_file_name(x->from)) {
                 retired_of(x->from, want, sizeof want);
-                good = strcmp(want, x->to) == 0 && name_key(x->from, &k);
+                good = !saw_r_retired && strcmp(want, x->to) == 0 && name_key(x->from, &k);
+                if (good)
+                    saw_r_ec = true;
             } else {
                 good = false;
             }

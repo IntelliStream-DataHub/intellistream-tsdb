@@ -14,6 +14,7 @@ import ai.intellistream.tsdb.LossyMode;
 import ai.intellistream.tsdb.MultiOptions;
 import ai.intellistream.tsdb.Order;
 import ai.intellistream.tsdb.Points;
+import ai.intellistream.tsdb.QueryOptions;
 import ai.intellistream.tsdb.QueryStats;
 import ai.intellistream.tsdb.RawConsumer;
 import ai.intellistream.tsdb.SeriesResult;
@@ -21,6 +22,8 @@ import ai.intellistream.tsdb.SeriesStat;
 import ai.intellistream.tsdb.Stats;
 import ai.intellistream.tsdb.SpreadBucket;
 import ai.intellistream.tsdb.Status;
+import ai.intellistream.tsdb.SummaryPolicy;
+import ai.intellistream.tsdb.SummaryRule;
 import ai.intellistream.tsdb.TenantOptions;
 import ai.intellistream.tsdb.TenantStats;
 import ai.intellistream.tsdb.TsdbClient;
@@ -1222,19 +1225,26 @@ public final class EmbeddedDb implements AutoCloseable {
             LAST.set(new QueryStats(s.get(JAVA_DOUBLE, 0), s.get(JAVA_LONG, 8), s.get(JAVA_LONG, 16),
                     s.get(JAVA_LONG, 24), s.get(JAVA_LONG, 32), s.get(JAVA_LONG, 40), s.get(JAVA_LONG, 48),
                     s.get(JAVA_LONG, 56), s.get(JAVA_LONG, 64), s.get(JAVA_LONG, 72), s.get(JAVA_LONG, 80),
-                    s.get(JAVA_DOUBLE, 88), s.get(JAVA_DOUBLE, 96), s.get(JAVA_INT, 104)));
+                    s.get(JAVA_DOUBLE, 88), s.get(JAVA_DOUBLE, 96), s.get(JAVA_INT, 104),
+                    s.get(JAVA_LONG, 112), s.get(JAVA_LONG, 120)));
         } catch (Throwable t) {
             throw rethrow(t);
         }
     }
 
     private static MemorySegment opts(Arena a, Order order, long limit) {
+        return opts(a, order, limit, false);
+    }
+
+    private static MemorySegment opts(Arena a, Order order, long limit, boolean approximate) {
         Objects.requireNonNull(order, "order");
         if (limit < 0)
             throw new IllegalArgumentException("negative limit");
         MemorySegment o = a.allocate(Native.QUERY_OPTS);
+        o.fill((byte) 0);
         o.set(JAVA_INT, 0, order == Order.DESC ? 1 : 0);
         o.set(SIZE_T, 8, limit);
+        o.set(JAVA_INT, 16, approximate ? QueryOptions.QOPT_APPROXIMATE : 0);
         return o;
     }
 
@@ -1718,9 +1728,26 @@ public final class EmbeddedDb implements AutoCloseable {
      */
     public List<Bucket> queryAgg(long series, long start, long end, long intervalMs, Order order, long limit)
             throws TsdbException {
-        checkOpts(order, limit);
+        return queryAgg(series, start, end, intervalMs, new QueryOptions(order, limit, false));
+    }
+
+    /**
+     * Aggregates a series over {@code [start, end)} in fixed intervals using {@link QueryOptions}.
+     *
+     * @param series the series id
+     * @param start the first timestamp included
+     * @param end the first timestamp excluded
+     * @param intervalMs the bucket length in ms, or 0 for one bucket starting at {@code start}
+     * @param queryOpts order, limit, and approximate summary options
+     * @return the buckets
+     * @throws TsdbException e.g. {@link Status#ERR_TOO_MANY_BUCKETS}
+     */
+    public List<Bucket> queryAgg(long series, long start, long end, long intervalMs, QueryOptions queryOpts)
+            throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
         return arrayQuery((d, a, out, nout) -> (int) Native.QUERY_AGG_EX.invokeExact(d, series, start, end,
-                intervalMs, opts(a, order, limit), out, nout), BUCKET.byteSize(), EmbeddedDb::bucket);
+                intervalMs, opts(a, queryOpts.order(), queryOpts.limit(), queryOpts.approximate()), out, nout),
+                BUCKET.byteSize(), EmbeddedDb::bucket);
     }
 
     /**
@@ -1754,17 +1781,31 @@ public final class EmbeddedDb implements AutoCloseable {
      */
     public List<Bucket> queryGroup(long series, long start, long end, Group group, Order order, long limit)
             throws TsdbException {
+        return queryGroup(series, start, end, group, new QueryOptions(order, limit, false));
+    }
+
+    /**
+     * Aggregates a series over {@code [start, end)} by calendar periods using {@link QueryOptions}.
+     *
+     * @param series the series id
+     * @param start the first timestamp included
+     * @param end the first timestamp excluded
+     * @param group the periods, or {@code null} for one bucket over the range
+     * @param queryOpts order, limit, and approximate summary options
+     * @return the buckets with rows
+     * @throws TsdbException e.g. {@link Status#ERR_TOO_MANY_BUCKETS}
+     */
+    public List<Bucket> queryGroup(long series, long start, long end, Group group, QueryOptions queryOpts)
+            throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
         if (group != null && group.zone() != null && !group.zone().normalized().equals(ZoneOffset.UTC)) {
-            Objects.requireNonNull(order, "order");
-            if (limit < 0)
-                throw new IllegalArgumentException("negative limit");
             long[] bounds = localBounds(series, start, end, group, false);
-            return bounds == null ? new ArrayList<>() : queryBounds(series, start, end, bounds, order, limit);
+            return bounds == null ? new ArrayList<>() : queryBounds(series, start, end, bounds, queryOpts);
         }
         MemorySegment d = enter();
         int rc;
         try (Arena a = Arena.ofConfined()) {
-            MemorySegment o = opts(a, order, limit);
+            MemorySegment o = opts(a, queryOpts.order(), queryOpts.limit(), queryOpts.approximate());
             MemorySegment g = MemorySegment.NULL;
             if (group != null) {
                 g = a.allocate(Native.GROUP);
@@ -1874,12 +1915,29 @@ public final class EmbeddedDb implements AutoCloseable {
      */
     public List<Bucket> queryBounds(long series, long start, long end, long[] bounds, Order order, long limit)
             throws TsdbException {
+        return queryBounds(series, start, end, bounds, new QueryOptions(order, limit, false));
+    }
+
+    /**
+     * Aggregates a series over {@code [start, end)} in buckets beginning at {@code bounds} using {@link QueryOptions}.
+     *
+     * @param series the series id
+     * @param start the first timestamp included
+     * @param end the first timestamp excluded
+     * @param bounds the bucket starts, strictly increasing; at least one
+     * @param queryOpts order, limit, and approximate summary options
+     * @return the buckets with rows
+     * @throws TsdbException with {@link Status#ERR_INVALID} if the bounds do not strictly increase
+     */
+    public List<Bucket> queryBounds(long series, long start, long end, long[] bounds, QueryOptions queryOpts)
+            throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
         if (bounds.length == 0)
             throw new IllegalArgumentException("no bounds");
         MemorySegment d = enter();
         int rc;
         try (Arena a = Arena.ofConfined()) {
-            MemorySegment o = opts(a, order, limit);
+            MemorySegment o = opts(a, queryOpts.order(), queryOpts.limit(), queryOpts.approximate());
             MemorySegment b = a.allocateFrom(JAVA_LONG, bounds);
             MemorySegment out = a.allocate(PTR);
             MemorySegment nout = a.allocate(SIZE_T);
@@ -2039,10 +2097,16 @@ public final class EmbeddedDb implements AutoCloseable {
      */
     public List<SpreadBucket> querySpread(long series, long start, long end, long intervalMs, Order order, long limit)
             throws TsdbException {
-        checkOpts(order, limit);
+        return querySpread(series, start, end, intervalMs, new QueryOptions(order, limit, false));
+    }
+
+    /** As {@link #querySpread(long, long, long, long)} using {@link QueryOptions}. */
+    public List<SpreadBucket> querySpread(long series, long start, long end, long intervalMs, QueryOptions queryOpts)
+            throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
         return arrayQuery((d, a, out, nout) -> (int) Native.QUERY_SPREAD.invokeExact(d, series, start, end,
-                intervalMs, opts(a, order, limit), out, nout), Native.SPREAD_BUCKET.byteSize(),
-                EmbeddedDb::spreadBucket);
+                intervalMs, opts(a, queryOpts.order(), queryOpts.limit(), queryOpts.approximate()), out, nout),
+                Native.SPREAD_BUCKET.byteSize(), EmbeddedDb::spreadBucket);
     }
 
     /**
@@ -2061,14 +2125,20 @@ public final class EmbeddedDb implements AutoCloseable {
      */
     public List<SpreadBucket> querySpreadGroup(long series, long start, long end, Group group, Order order,
                                                long limit) throws TsdbException {
-        checkOpts(order, limit);
+        return querySpreadGroup(series, start, end, group, new QueryOptions(order, limit, false));
+    }
+
+    /** The spread in calendar buckets using {@link QueryOptions}. */
+    public List<SpreadBucket> querySpreadGroup(long series, long start, long end, Group group, QueryOptions queryOpts)
+            throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
         if (local(group)) {
             long[] bounds = localBounds(series, start, end, group, false);
-            return bounds == null ? new ArrayList<>() : querySpreadBounds(series, start, end, bounds, order, limit);
+            return bounds == null ? new ArrayList<>() : querySpreadBounds(series, start, end, bounds, queryOpts);
         }
         return arrayQuery((d, a, out, nout) -> (int) Native.QUERY_SPREAD_GROUP.invokeExact(d, series, start, end,
-                group(a, group), opts(a, order, limit), out, nout), Native.SPREAD_BUCKET.byteSize(),
-                EmbeddedDb::spreadBucket);
+                group(a, group), opts(a, queryOpts.order(), queryOpts.limit(), queryOpts.approximate()), out, nout),
+                Native.SPREAD_BUCKET.byteSize(), EmbeddedDb::spreadBucket);
     }
 
     /**
@@ -2087,10 +2157,17 @@ public final class EmbeddedDb implements AutoCloseable {
      */
     public List<SpreadBucket> querySpreadBounds(long series, long start, long end, long[] bounds, Order order,
                                                 long limit) throws TsdbException {
+        return querySpreadBounds(series, start, end, bounds, new QueryOptions(order, limit, false));
+    }
+
+    /** The spread in buckets beginning at {@code bounds} using {@link QueryOptions}. */
+    public List<SpreadBucket> querySpreadBounds(long series, long start, long end, long[] bounds,
+                                                QueryOptions queryOpts) throws TsdbException {
         checkBounds(bounds);
-        checkOpts(order, limit);
+        Objects.requireNonNull(queryOpts, "queryOpts");
         return arrayQuery((d, a, out, nout) -> (int) Native.QUERY_SPREAD_BOUNDS.invokeExact(d, series, start, end,
-                a.allocateFrom(JAVA_LONG, bounds), (long) bounds.length, opts(a, order, limit), out, nout),
+                a.allocateFrom(JAVA_LONG, bounds), (long) bounds.length,
+                opts(a, queryOpts.order(), queryOpts.limit(), queryOpts.approximate()), out, nout),
                 Native.SPREAD_BUCKET.byteSize(), EmbeddedDb::spreadBucket);
     }
 
@@ -2102,6 +2179,7 @@ public final class EmbeddedDb implements AutoCloseable {
         s.set(JAVA_LONG, 8, o.maxGapMs());
         s.set(JAVA_INT, 16, o.order() == Order.DESC ? 1 : 0);
         s.set(SIZE_T, 24, o.limit());
+        s.set(JAVA_INT, 36, o.approximate() ? QueryOptions.QOPT_APPROXIMATE : 0);
         return s;
     }
 
@@ -2609,6 +2687,7 @@ public final class EmbeddedDb implements AutoCloseable {
         final long start, end;
         Order order = Order.ASC;
         long limit;
+        boolean approximate;
         long interval;
         long[] intervals;
         Group group; /* UTC only */
@@ -2646,8 +2725,8 @@ public final class EmbeddedDb implements AutoCloseable {
             qs.set(JAVA_LONG, Native.offset(Native.MULTI_QUERY, "end"), q.end);
             qs.set(PTR, Native.offset(Native.MULTI_QUERY, "starts"), longs(a, m.starts()));
             qs.set(PTR, Native.offset(Native.MULTI_QUERY, "ends"), longs(a, m.ends()));
-            MemorySegment.copy(opts(a, q.order, q.limit), 0, qs, Native.offset(Native.MULTI_QUERY, "opts"),
-                    Native.QUERY_OPTS.byteSize());
+            MemorySegment.copy(opts(a, q.order, q.limit, q.approximate), 0, qs,
+                    Native.offset(Native.MULTI_QUERY, "opts"), Native.QUERY_OPTS.byteSize());
             qs.set(JAVA_LONG, Native.offset(Native.MULTI_QUERY, "interval_ms"), q.interval);
             qs.set(PTR, Native.offset(Native.MULTI_QUERY, "intervals"), longs(a, q.intervals));
             qs.set(PTR, Native.offset(Native.MULTI_QUERY, "group"), group(a, q.group));
@@ -2883,11 +2962,20 @@ public final class EmbeddedDb implements AutoCloseable {
     public List<SeriesResult<List<Bucket>>> queryBucketsMulti(long[] series, long start, long end, Buckets b,
                                                               Order order, long limit, MultiOptions m)
             throws TsdbException {
+        return queryBucketsMulti(series, start, end, b, new QueryOptions(order, limit, false), m);
+    }
+
+    /** Buckets of every series in {@code series} using {@link QueryOptions} in one call. */
+    public List<SeriesResult<List<Bucket>>> queryBucketsMulti(long[] series, long start, long end, Buckets b,
+                                                              QueryOptions queryOpts, MultiOptions m)
+            throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
         MultiCall q = new MultiCall(Native.MULTI_BUCKETS, start, end);
-        q.order = order;
-        q.limit = limit;
+        q.order = queryOpts.order();
+        q.limit = queryOpts.limit();
+        q.approximate = queryOpts.approximate();
         return bucketMulti(q, b, series, m, bucketsOf(BUCKET.byteSize(), EmbeddedDb::bucket),
-                (s, lo, hi, g) -> queryGroup(s, lo, hi, g, order, limit));
+                (s, lo, hi, g) -> queryGroup(s, lo, hi, g, queryOpts));
     }
 
     /**
@@ -2907,11 +2995,20 @@ public final class EmbeddedDb implements AutoCloseable {
     public List<SeriesResult<List<SpreadBucket>>> querySpreadMulti(long[] series, long start, long end, Buckets b,
                                                                    Order order, long limit, MultiOptions m)
             throws TsdbException {
+        return querySpreadMulti(series, start, end, b, new QueryOptions(order, limit, false), m);
+    }
+
+    /** Buckets with the spread of every series in {@code series} using {@link QueryOptions} in one call. */
+    public List<SeriesResult<List<SpreadBucket>>> querySpreadMulti(long[] series, long start, long end, Buckets b,
+                                                                   QueryOptions queryOpts, MultiOptions m)
+            throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
         MultiCall q = new MultiCall(Native.MULTI_SPREAD, start, end);
-        q.order = order;
-        q.limit = limit;
+        q.order = queryOpts.order();
+        q.limit = queryOpts.limit();
+        q.approximate = queryOpts.approximate();
         return bucketMulti(q, b, series, m, bucketsOf(Native.SPREAD_BUCKET.byteSize(), EmbeddedDb::spreadBucket),
-                (s, lo, hi, g) -> querySpreadGroup(s, lo, hi, g, order, limit));
+                (s, lo, hi, g) -> querySpreadGroup(s, lo, hi, g, queryOpts));
     }
 
     /**
@@ -3214,11 +3311,12 @@ public final class EmbeddedDb implements AutoCloseable {
         seg.set(JAVA_INT, off + 4, cfg.exp());
         seg.set(JAVA_DOUBLE, off + 8, cfg.band());
         seg.set(JAVA_LONG, off + 16, cfg.fromTs());
+        seg.set(JAVA_LONG, off + 24, cfg.maxGapMs());
     }
 
     private static LossyConfig readLossy(MemorySegment seg, long off) {
         return new LossyConfig(LossyMode.fromCode(seg.get(JAVA_INT, off)), seg.get(JAVA_INT, off + 4),
-                seg.get(JAVA_DOUBLE, off + 8), seg.get(JAVA_LONG, off + 16));
+                seg.get(JAVA_DOUBLE, off + 8), seg.get(JAVA_LONG, off + 16), seg.get(JAVA_LONG, off + 24));
     }
 
     /** Creates a series with opt-in error-bounded lossy compression ({@code tsdb_series_create_lossy}). */
@@ -3450,7 +3548,7 @@ public final class EmbeddedDb implements AutoCloseable {
         }
     }
 
-    private static final long LOSSY_RULE_STRIDE = 8 + 4 + 4 + 4 + 4 + 24 + LossyRule.PAT_MAX;
+    private static final long LOSSY_RULE_STRIDE = 8 + 4 + 4 + 4 + 4 + 32 + LossyRule.PAT_MAX;
 
     /** Lists active lossy rules on {@code volume} (or {@link LossyRule#ALL_VOLUMES}) ({@code tsdb_lossy_rule_list}). */
     public List<LossyRule> lossyRuleList(int volume) throws TsdbException {
@@ -3484,8 +3582,139 @@ public final class EmbeddedDb implements AutoCloseable {
                 int selKind = arr.get(JAVA_INT, base + 16);
                 int firstId = arr.get(JAVA_INT, base + 20);
                 LossyConfig cfg = readLossy(arr, base + 24);
-                String pat = arr.asSlice(base + 48, LossyRule.PAT_MAX).getString(0, java.nio.charset.StandardCharsets.UTF_8);
+                String pat = arr.asSlice(base + 56, LossyRule.PAT_MAX).getString(0, java.nio.charset.StandardCharsets.UTF_8);
                 out.add(new LossyRule(id, vol, flags, selKind, firstId, cfg, pat));
+            }
+            return out;
+        } finally {
+            exit();
+        }
+    }
+
+    /** Sets or disables the age-based summary policy of {@code series} ({@code tsdb_series_set_summary}). */
+    public void seriesSetSummary(long series, SummaryPolicy policy) throws TsdbException {
+        Objects.requireNonNull(policy, "policy");
+        MemorySegment d = enter();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment p = a.allocate(Native.SUMMARY_POLICY);
+            p.set(JAVA_LONG, 0, policy.summarizeAfterMs());
+            p.set(JAVA_LONG, 8, policy.intervalMs());
+            int rc;
+            try {
+                rc = (int) Native.SERIES_SET_SUMMARY.invokeExact(d, series, p);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "seriesSetSummary");
+        } finally {
+            exit();
+        }
+    }
+
+    /** Reads the active age-based summary policy of {@code series} ({@code tsdb_series_summary}). */
+    public SummaryPolicy seriesSummary(long series) throws TsdbException {
+        MemorySegment d = enter();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment p = a.allocate(Native.SUMMARY_POLICY).fill((byte) 0);
+            int rc;
+            try {
+                rc = (int) Native.SERIES_SUMMARY.invokeExact(d, series, p);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "seriesSummary");
+            return new SummaryPolicy(p.get(JAVA_LONG, 0), p.get(JAVA_LONG, 8));
+        } finally {
+            exit();
+        }
+    }
+
+    /** Adds a rule-based age summarization default ({@code tsdb_summary_rule_add}). */
+    public long summaryRuleAdd(int volume, int selKind, String pattern, SummaryPolicy policy, int flags)
+            throws TsdbException {
+        Objects.requireNonNull(policy, "policy");
+        MemorySegment d = enter();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment cpat = (pattern == null || pattern.isEmpty()) ? MemorySegment.NULL : a.allocateFrom(pattern);
+            MemorySegment p = a.allocate(Native.SUMMARY_POLICY);
+            p.set(JAVA_LONG, 0, policy.summarizeAfterMs());
+            p.set(JAVA_LONG, 8, policy.intervalMs());
+            MemorySegment rid = a.allocate(JAVA_LONG);
+            int rc;
+            try {
+                rc = (int) Native.SUMMARY_RULE_ADD.invokeExact(d, volume, selKind, cpat, p, flags, rid);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "summaryRuleAdd");
+            return rid.get(JAVA_LONG, 0);
+        } finally {
+            exit();
+        }
+    }
+
+    /** Drops an active summary rule by id on {@code volume} ({@code tsdb_summary_rule_drop}). */
+    public void summaryRuleDrop(int volume, long ruleId) throws TsdbException {
+        MemorySegment d = enter();
+        try {
+            int rc;
+            try {
+                rc = (int) Native.SUMMARY_RULE_DROP.invokeExact(d, volume, ruleId);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "summaryRuleDrop");
+        } finally {
+            exit();
+        }
+    }
+
+    private static final long SUMMARY_RULE_STRIDE = Native.SUMMARY_RULE.byteSize();
+    private static final long OFF_SR_ID = Native.offset(Native.SUMMARY_RULE, "id");
+    private static final long OFF_SR_VOL = Native.offset(Native.SUMMARY_RULE, "volume");
+    private static final long OFF_SR_FLAGS = Native.offset(Native.SUMMARY_RULE, "flags");
+    private static final long OFF_SR_SEL = Native.offset(Native.SUMMARY_RULE, "sel_kind");
+    private static final long OFF_SR_FIRST = Native.offset(Native.SUMMARY_RULE, "first_id");
+    private static final long OFF_SR_POLICY = Native.offset(Native.SUMMARY_RULE, "policy");
+    private static final long OFF_SR_PAT = Native.offset(Native.SUMMARY_RULE, "pattern");
+
+    /** Lists active summary rules on {@code volume} (or {@link SummaryRule#ALL_VOLUMES}) ({@code tsdb_summary_rule_list}). */
+    public List<SummaryRule> summaryRuleList(int volume) throws TsdbException {
+        MemorySegment d = enter();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment cnt = a.allocate(JAVA_LONG);
+            int rc;
+            try {
+                rc = (int) Native.SUMMARY_RULE_LIST.invokeExact(d, volume, MemorySegment.NULL, 0L, cnt);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "summaryRuleList");
+            int n = (int) cnt.get(JAVA_LONG, 0);
+            if (n == 0)
+                return List.of();
+            MemorySegment arr = a.allocate((long) n * SUMMARY_RULE_STRIDE, 8);
+            try {
+                rc = (int) Native.SUMMARY_RULE_LIST.invokeExact(d, volume, arr, (long) n, cnt);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "summaryRuleList");
+            int got = Math.min(n, (int) cnt.get(JAVA_LONG, 0));
+            List<SummaryRule> out = new ArrayList<>(got);
+            for (int i = 0; i < got; i++) {
+                long base = (long) i * SUMMARY_RULE_STRIDE;
+                long id = arr.get(JAVA_LONG, base + OFF_SR_ID);
+                int vol = arr.get(JAVA_INT, base + OFF_SR_VOL);
+                int flags = arr.get(JAVA_INT, base + OFF_SR_FLAGS);
+                int selKind = arr.get(JAVA_INT, base + OFF_SR_SEL);
+                int firstId = arr.get(JAVA_INT, base + OFF_SR_FIRST);
+                SummaryPolicy pol = new SummaryPolicy(
+                        arr.get(JAVA_LONG, base + OFF_SR_POLICY),
+                        arr.get(JAVA_LONG, base + OFF_SR_POLICY + 8));
+                String pat = arr.asSlice(base + OFF_SR_PAT, SummaryRule.PAT_MAX)
+                        .getString(0, java.nio.charset.StandardCharsets.UTF_8);
+                out.add(new SummaryRule(id, vol, flags, selKind, firstId, pol, pat));
             }
             return out;
         } finally {

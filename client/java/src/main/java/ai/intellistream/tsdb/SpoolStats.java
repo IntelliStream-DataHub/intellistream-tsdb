@@ -13,8 +13,8 @@ package ai.intellistream.tsdb;
  * @param drainedBytes framed bytes successfully acknowledged by the server since open
  * @param droppedRecords records dropped due to {@link SpoolPolicy#DROP_OLDEST}
  * @param droppedBytes framed bytes dropped due to {@link SpoolPolicy#DROP_OLDEST}
- * @param rejectedRecords records permanently rejected by the server ({@link Status#ERR_DROPPED} or
- *     {@link Status#ERR_INVALID}); other server/network errors retry with backoff and appear in {@code lastError}
+ * @param rejectedRecords records permanently rejected by the server ({@link Status#ERR_DROPPED},
+ *     {@link Status#ERR_SUMMARIZED}, or {@link Status#ERR_INVALID}); other server/network errors retry with backoff and appear in {@code lastError}
  * @param corruptFrames corrupt or truncated tail frames recovered on open
  * @param reconnects successful connections established by the drainer
  * @param connected whether the drainer currently holds a live connection

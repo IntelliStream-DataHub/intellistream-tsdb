@@ -113,7 +113,7 @@ Build the client and the NAR (needs Maven):
 
 ```sh
 (cd client/java && mvn -q install -DskipTests)
-(cd connectors/pulsar && mvn -q package)          # target/tsdb-pulsar-sink-0.12.1.nar
+(cd connectors/pulsar && mvn -q package)          # target/tsdb-pulsar-sink-0.13.0.nar
 ```
 
 Create the topics and start the sink:
@@ -121,7 +121,7 @@ Create the topics and start the sink:
 ```sh
 bin/pulsar-admin scalable-topics create -s 4 public/default/points
 bin/pulsar-admin scalable-topics create public/default/points-dlq
-bin/pulsar-admin sinks create --archive tsdb-pulsar-sink-0.12.1.nar \
+bin/pulsar-admin sinks create --archive tsdb-pulsar-sink-0.13.0.nar \
     --tenant public --namespace default --name tsdb \
     --inputs topic://public/default/points --subs-name tsdb --retain-key-ordering \
     --sink-config '{"hosts": "tsdb1:7070", "connections": 4,
@@ -145,6 +145,10 @@ tsdb /var/lib/tsdb user add pulsar-sink --password-file sink.pw
 tsdb /var/lib/tsdb user grant pulsar-sink insert,create prefix:plant1/
 ```
 
+When `filterMode` is enabled (anything other than `none`), the sink also declares
+and checks filter metadata on float series, so grant `read,insert,create,retention`
+instead.
+
 Then give the sink the user in its config, and the password in one of the two
 ways below. The sink refuses a `password` in the config itself: Pulsar keeps the
 config as plain text and shows it to anyone who may read the sink's settings
@@ -158,7 +162,7 @@ sink, owned by the user the function worker runs as and readable by nobody else
 picked up without a restart.
 
 ```sh
-bin/pulsar-admin sinks create --archive tsdb-pulsar-sink-0.12.1.nar \
+bin/pulsar-admin sinks create --archive tsdb-pulsar-sink-0.13.0.nar \
     --tenant public --namespace default --name tsdb \
     --inputs topic://public/default/points --subs-name tsdb --retain-key-ordering \
     --sink-config '{"hosts": "tsdb1:7070", "connections": 4, "user": "pulsar-sink",
@@ -340,6 +344,9 @@ another sink for it, or it is gone.
 | `series`, `seriesPrefixes`, `seriesPattern` | all series | which series this instance takes; the rest are acknowledged and dropped (see above) |
 | `volumes` | empty | prefix or name to the absolute path of a volume for new series; longest prefix wins; the operator adds the volume first (see above) |
 | `permanentCodes`, `retryableCodes` | empty | tsdb status codes to treat as permanent or retryable, overriding the defaults below |
+| `filterMode` | `none` | optional client-side filter for float32/float64 series: `none` (default, 100% lossless), `store-on-change`, `deadband`, or `swingdoor`. Filtered series drop redundant points before writing and declare the filter on tsdbd (so counts, sums and plain means count kept rows only; use TWA). Requires `read,insert,create,retention` grants |
+| `filterBand` | `0.0` | error band (`>= 0.0`, finite, not `-0.0`) for `deadband` or `swingdoor`; must be `0.0` for `none` and `store-on-change` |
+| `filterMaxGapMs` | `0` | maximum gap in ms between kept points when `filterMode` is active; `0` is unbounded. The gap is checked only when a new sample arrives (with `swingdoor`, a silent series holds its latest pending record unacknowledged in memory until the next sample or `close()`, bounded by a sink-wide budget of half `maxInFlightRecords` and half `maxInFlightBytes`) |
 
 ## Errors
 

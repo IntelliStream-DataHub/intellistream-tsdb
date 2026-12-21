@@ -23,11 +23,15 @@ struct lossy_glob_prog;
 
 #define LOSSY_FILE "LOSSY"
 #define LOSSY_REC_SIZE 32
+#define LOSSY_FILTER_REC_SIZE 40
+#define LOSSY_SUMMARY_REC_SIZE 40
 #define LOSSY_RULE_HDR_SIZE 48
 #define LOSSY_REC_CREATE 1u
 #define LOSSY_REC_RULE 2u
 #define LOSSY_REC_RULE_DROP 4u
-#define LOSSY_REC_RULE_EXISTING 8u
+#define LOSSY_REC_RULE_EXISTING 8u /* rule-add record flag */
+#define LOSSY_REC_FILTER 8u        /* series record flag: 40-byte filter record (+ i64 max_gap_ms) */
+#define LOSSY_REC_SUMMARY 16u      /* summary policy record / summary rule-add / summary rule-drop */
 #define LOSSY_GLOB_MAX 256u
 
 typedef struct lossy_rule_entry {
@@ -58,7 +62,31 @@ typedef struct lossy_hist {
     uint64_t next_off; /* byte offset past the last applied LOSSY record for this series (follower reload) */
     bool deferred;     /* follower non-finer reload deferred a finer (or later) record for this series */
     bool has_explicit; /* true once an explicit LOSSY record (CREATE/SET) or EXISTING-rule append was applied */
+    bool has_quant;    /* true if any entry in e[0..n) is a quantization mode (STEP10/STEP2/MANTISSA/BOUND) */
 } lossy_hist;
+
+typedef struct lossy_sum_entry {
+    int64_t summarize_after_ms;
+    int64_t interval_ms;
+    int64_t locked_interval_ms; /* first non-zero interval_ms ever set; never cleared on disable */
+    int64_t phys_sum_max_ts;    /* highest ts_max seen in a physical GT_SUMMARY granule (INT64_MIN if none) */
+    bool has_explicit;
+    uint64_t next_off;
+} lossy_sum_entry;
+
+typedef struct lossy_sum_rule_entry {
+    uint64_t id;
+    uint32_t first_id;
+    uint32_t end_id; /* UINT32_MAX while active */
+    uint32_t sel_kind;
+    uint32_t flags;
+    tsdb_summary_policy policy;
+    uint16_t pat_len;
+    char *pattern;
+    struct lossy_glob_prog *glob_prog;
+    uint64_t next_off;
+    uint64_t drop_off;
+} lossy_sum_rule_entry;
 
 typedef struct lossy_state {
     lossy_hist *h;          /* indexed by local series id [0..cap) */
@@ -68,6 +96,13 @@ typedef struct lossy_state {
     _Atomic bool has_rules; /* true once any rule (including mode NONE) is loaded or added */
     uint64_t next_rule_id;  /* monotonic next rule id (>= 1) */
     uint32_t applied_nseries; /* series count last matched against active rules (follower reload F3) */
+    lossy_sum_entry *sum;   /* indexed by local series id [0..sum_cap) */
+    size_t sum_cap;
+    lossy_sum_rule_entry *sum_rules;
+    size_t nsum_rules, sum_rcap;
+    _Atomic bool has_sum_rules;
+    uint64_t next_sum_rule_id;
+    uint32_t sum_applied_nseries;
     int fd;                 /* LOSSY append fd (-1 until first record) */
     uint64_t size;          /* lowest durable byte offset of LOSSY not yet fully applied */
     uint64_t nonfiner_size; /* byte offset up to which lossy_reload_nonfiner has scanned */
@@ -92,14 +127,20 @@ int lossy_reload_nonfiner(struct eng *db);
 bool lossy_has_deferred(const struct eng *db);
 bool lossy_series_deferred(const struct eng *db, uint32_t sid);
 uint64_t lossy_file_size(struct eng *db);
-/* Fast check + engine-side META requires=lossy ensure (caller in volumes.c holds create_lock + VOLUMES WRLCK). */
+/* Fast check + engine-side META requires=lossy/lossyfilter ensure (caller in volumes.c holds create_lock + VOLUMES WRLCK). */
 bool eng_lossy_meta_ready(const struct eng *db);
 int eng_lossy_require_meta(struct eng *db);
+bool eng_lossy_filter_meta_ready(const struct eng *db);
+int eng_lossy_filter_require_meta(struct eng *db);
 int eng_series_set_lossy_preflight(struct eng *db, uint32_t sid, const tsdb_lossy *lossy, bool *need_write,
                                    int64_t *noop_from_ts);
-/* Record packer (exposed for tests/test_lossy.c S5 remnant verification; internal symbol, not exported). */
+/* Record packers (exposed for tests/test_lossy.c S5 remnant verification; internal symbols, not exported). */
 void lossy_rec_pack(uint8_t rec[LOSSY_REC_SIZE], uint64_t off, uint32_t sid, int64_t from_ts, const quant_cfg *cfg,
                     uint16_t flags);
+void lossy_filter_rec_pack(uint8_t rec[LOSSY_FILTER_REC_SIZE], uint64_t off, uint32_t sid, int64_t from_ts,
+                           const quant_cfg *cfg, uint16_t flags);
+void lossy_summary_rec_pack(uint8_t rec[LOSSY_SUMMARY_REC_SIZE], uint64_t off, uint32_t sid,
+                            const tsdb_summary_policy *pol);
 
 /* Conversion & validation helpers. */
 bool lossy_from_api(int type, const tsdb_lossy *in, quant_cfg *out);
@@ -121,6 +162,8 @@ int eng_series_lossy_bound(struct eng *db, uint32_t sid, int64_t start, int64_t 
                            double *max_rel, uint32_t *flags);
 /* Query approximate-answer stats propagation (A1-A3, W15). */
 void lossy_note_qstats(struct eng *db, uint32_t sid, int64_t start, int64_t end, uint64_t snap_finer_seq);
+void lossy_note_qstats_filter(struct eng *db, uint32_t sid, int64_t start, int64_t end, uint64_t snap_finer_seq);
+void lossy_note_qstats_sid_filter(tsdb *db, tsdb_sid series, int64_t start, int64_t end);
 /* Metrics helper: counts series on this volume whose active (newest) lossy setting is not NONE. */
 uint64_t eng_lossy_series_count(struct eng *db);
 
@@ -158,6 +201,25 @@ int lossy_apply_marker(struct eng *db, const struct mk_lossy *ml);
 int lossy_apply_create_marker(struct eng *db, const struct mk_lossy *ml);
 int lossy_apply_rule_marker(struct eng *db, const struct mk_lossy *ml);
 int lossy_apply_rule_drop_marker(struct eng *db, const struct mk_lossy *ml);
+
+/* Age-based summary policy API (Phase D D2, orthogonal to quantization/filter histories). */
+int64_t lossy_summary_min_horizon_ms(void);
+bool lossy_summary_type_ok(int type);
+bool lossy_summary_pol_valid(int type, const tsdb_summary_policy *pol, int64_t partition_ms);
+int eng_series_set_summary(struct eng *db, uint32_t sid, const tsdb_summary_policy *pol);
+int eng_series_summary_get(struct eng *db, uint32_t sid, tsdb_summary_policy *out);
+int eng_series_summary_lock_iv(struct eng *db, uint32_t sid, int64_t locked_iv);
+bool eng_series_has_summary(const struct eng *db, uint32_t sid);
+void summary_note_phys_batch(struct eng *db, const uint32_t *sids, const int64_t *ts_max, size_t n);
+int eng_summary_rule_validate(uint32_t sel_kind, const char *pattern, const tsdb_summary_policy *pol, uint32_t flags,
+                              int64_t partition_ms, uint32_t *norm_kind, char *norm_pat, size_t *norm_len);
+int eng_summary_rule_add(struct eng *db, uint32_t volume, uint32_t sel_kind, const char *pattern,
+                         const tsdb_summary_policy *pol, uint32_t flags, uint64_t *rule_id);
+int eng_summary_rule_drop(struct eng *db, uint64_t rule_id);
+int eng_summary_rule_list(struct eng *db, uint32_t volume, tsdb_summary_rule *out, size_t cap, size_t *count);
+int lossy_apply_summary_marker(struct eng *db, const struct mk_lossy *ml);
+int lossy_apply_summary_rule_marker(struct eng *db, const struct mk_lossy *ml);
+int lossy_apply_summary_rule_drop_marker(struct eng *db, const struct mk_lossy *ml);
 
 /* Offline historical requantization helpers (Milestone 2c, docs/design-lossy.md D11). */
 typedef struct requant_lossy_upd {
@@ -197,8 +259,15 @@ enum {
     LOSSY_MUT_QUANT_AFTER_WAL,     /* quantafterwal: log raw values to WAL and quantize only in memtable */
     LOSSY_MUT_REPLICA_QUANT,       /* replicaquant: re-quantize replicated rows on follower apply */
     LOSSY_MUT_GEN_NO_CHECK,        /* gennocheck: skip lossy generation recheck on racing writes */
+    LOSSY_MUT_FILTER_ROWS_ONLY,    /* filterrowsonly: restrict declared filter bounds to stored rows (A3) */
+    LOSSY_MUT_SUMMARY_CROSS_PART,  /* summarycrosspart: skip partition_ms % interval_ms == 0 validation (§7.3) */
+    LOSSY_MUT_SUM_OPEN,            /* sumopen: skip wtail/memtable close check during physical age rewrite (D3) */
+    LOSSY_MUT_SUM_LATE,            /* sumlate: skip write horizon guard (D3/D6) */
+    LOSSY_MUT_SUM_TWA,             /* sumtwa: corrupt TWA area/boundary across a summarized interval (D3) */
+    LOSSY_MUT_SUM_PARTIAL_DEL,     /* sumpartialdel: skip partial-delete horizon guard (D3/D6) */
 };
 #ifdef TSDB_TEST_HOOKS
+extern _Atomic int64_t eng_test_summary_min_horizon_ms;
 int lossy_mutant_parse(const char *name);
 void lossy_mutant_set(int mut);
 int lossy_mutant_get(void);

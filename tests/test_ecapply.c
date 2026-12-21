@@ -3298,6 +3298,298 @@ static void test_reencode(void)
            "mid-intent crash + empty output + digest outage gate + retired chunks gone + prebind/leader-reopen\n");
 }
 
+/* D4: leader-made MK_COLD_SUMMARY on young-only key (no .ec parts), replica apply, and mid-intent crash recovery. */
+static void test_cold_summary(void)
+{
+    lt L;
+    rt R;
+    rec_reset();
+    if (!start("cold_summary", &L))
+        return;
+    make_replica(&L, &R);
+    /* Write two separate raw batches covering 3 aligned 1-minute intervals (180 rows at 1 s) into KEY (9 days ago),
+     * THEN enable the summary policy (D6 refuses raw writes below the horizon once enabled). */
+    CHECK(rows(L.db, L.s[0], 0, 0, 120, 10.0f) == 0);
+    CHECK(rows(L.db, L.s[0], 0, 120, 60, 130.0f) == 0);
+    tsdb_summary_policy pol = {.summarize_after_ms = 3 * DAY_MS, .interval_ms = 60000};
+    CHECK(eng_series_set_summary(L.db, L.s[0], &pol) == 0);
+    CHECK(eng_summary_rewrite_leader(L.db, KEY) == 0);
+
+    uint64_t cold_pos = L.x.cold_fno;
+    uint64_t last = LAST;
+    CHECK(cold_pos > 0);
+    mk dm;
+    CHECK(L.x.cold && mk_decode(L.x.cold, L.x.ncold, &dm) == 0 && dm.type == MK_COLD &&
+          (dm.flags & MK_COLD_SUMMARY) != 0 && dm.u.cold.nobjs == 0 && dm.u.cold.nretired == 0 &&
+          dm.u.cold.nfiles == 1);
+
+    /* Leader has 1 part containing 3 GT_SUMMARY granules. */
+    part *lp[8];
+    size_t nl = parts_of(L.db, KEY, lp, 8, false);
+    CHECK(nl == 1 && lp[0]->ng == 3 && gix_may_have_summary(lp[0]));
+    uint64_t l_ihash = nl ? lp[0]->index_hash : 0;
+    ec_ldigest l_dig = {0};
+    CHECK(ec_logical_digest(L.db, lp, nl, KEY, CLK, &l_dig) == 0 && l_dig.rows == 180 && l_dig.series == 1);
+    unref_all(lp, nl);
+    lstop(&L);
+
+    /* Replica replays log up to just before MK_COLD_SUMMARY, merges its own parts into a different filename, then
+     * applies MK_COLD_SUMMARY. */
+    if (ropen(&L, &R, 0) != 0) {
+        CHECK(0);
+        lclose(&L);
+        return;
+    }
+    CHECK(feed(&R, cold_pos - 1) == 0);
+    CHECK(eng_optimize(R.db) == 0);
+    CHECK(replica_apply(R.db, last) == 0);
+    CHECK(!atomic_load(&R.db->diverged));
+    part *rp[8];
+    size_t nr = parts_of(R.db, KEY, rp, 8, false);
+    CHECK(nr == 1 && rp[0]->ng == 3 && gix_may_have_summary(rp[0]) && rp[0]->index_hash == l_ihash);
+    ec_ldigest r_dig = {0};
+    CHECK(ec_logical_digest(R.db, rp, nr, KEY, CLK, &r_dig) == 0 && r_dig.rows == l_dig.rows &&
+          r_dig.series == l_dig.series && r_dig.xxh64 == l_dig.xxh64);
+    unref_all(rp, nr);
+    rstop(&R);
+
+    /* Reopen replica idempotently: summary part and digest unchanged. */
+    if (ropen(&L, &R, 0) != 0) {
+        CHECK(0);
+        lclose(&L);
+        return;
+    }
+    CHECK(!atomic_load(&R.db->diverged));
+    nr = parts_of(R.db, KEY, rp, 8, false);
+    CHECK(nr == 1 && rp[0]->ng == 3 && rp[0]->index_hash == l_ihash);
+    unref_all(rp, nr);
+    rstop(&R);
+    lclose(&L);
+
+    /* Crash/power-loss tests for MK_COLD_SUMMARY apply (ECAPPLY_CRASH_MID_INTENT):
+     *   mode 0 = roll-forward (intent stays on disk, recovery finishes R -> retired_, decide returns 1)
+     *   mode 1 = rollback (Y renamed back to tmp_, intent removed, RSTATE stays doing, decide returns 0, re-apply) */
+    for (int mode = 0; mode < 2; mode++) {
+        lt L2;
+        rt R2;
+        rec_reset();
+        if (!start(mode == 0 ? "cold_sum_rf" : "cold_sum_rb", &L2))
+            return;
+        make_replica(&L2, &R2);
+        CHECK(rows(L2.db, L2.s[0], 0, 0, 120, 10.0f) == 0);
+        CHECK(rows(L2.db, L2.s[0], 0, 120, 60, 130.0f) == 0);
+        tsdb_summary_policy p2 = {.summarize_after_ms = 3 * DAY_MS, .interval_ms = 60000};
+        CHECK(eng_series_set_summary(L2.db, L2.s[0], &p2) == 0);
+        CHECK(eng_summary_rewrite_leader(L2.db, KEY) == 0);
+        uint64_t cp2 = L2.x.cold_fno;
+        uint64_t last2 = LAST;
+        size_t cold_len = L2.x.ncold;
+        uint8_t *cold_copy = L2.x.cold && cold_len ? malloc(cold_len) : NULL;
+        CHECK(cold_copy != NULL);
+        if (cold_copy)
+            memcpy(cold_copy, L2.x.cold, cold_len);
+        part *lp2[8];
+        size_t nl2 = parts_of(L2.db, KEY, lp2, 8, false);
+        CHECK(nl2 == 1 && lp2[0]->ng == 3 && gix_may_have_summary(lp2[0]));
+        uint64_t ih2 = nl2 ? lp2[0]->index_hash : 0;
+        ec_ldigest ld2 = {0};
+        CHECK(ec_logical_digest(L2.db, lp2, nl2, KEY, CLK, &ld2) == 0);
+        unref_all(lp2, nl2);
+        lstop(&L2);
+
+        if (ropen(&L2, &R2, 0) != 0) {
+            CHECK(0);
+            free(cold_copy);
+            lclose(&L2);
+            return;
+        }
+        CHECK(feed(&R2, cp2 - 1) == 0);
+        rstop(&R2);
+        fflush(NULL);
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (ropen(&L2, &R2, cp2 - 1) != 0)
+                _exit(2);
+            atomic_store(&ecapply_crash_hook, mid_exit);
+            (void)replica_apply(R2.db, last2);
+            _exit(5);
+        }
+        int st = child_status(pid);
+        CHECK(st == 99);
+        char rep[PATH_MAX + 8];
+        snprintf(rep, sizeof rep, "%s/rep", L2.root);
+        CHECK(count_names(rep, "txn_") == 1);
+        if (mode == 1) {
+            DIR *dd = opendir(rep);
+            struct dirent *de;
+            char in_path[PATH_MAX + 280] = "";
+            while (dd && (de = readdir(dd)) != NULL)
+                if (strncmp(de->d_name, "txn_", 4) == 0)
+                    snprintf(in_path, sizeof in_path, "%s/%s", rep, de->d_name);
+            if (dd)
+                closedir(dd);
+            FILE *inf = in_path[0] ? fopen(in_path, "r") : NULL;
+            CHECK(inf != NULL);
+            char line[512];
+            int undone = 0;
+            while (inf && fgets(line, sizeof line, inf)) {
+                char k, a[200], b[200], p[PATH_MAX + 300], q[PATH_MAX + 300];
+                if (sscanf(line, "%c %199s %199s", &k, a, b) == 3 && k == 'Y') {
+                    snprintf(p, sizeof p, "%s/%s", rep, a);
+                    snprintf(q, sizeof q, "%s/%s", rep, b);
+                    CHECK(rename(q, p) == 0);
+                    undone++;
+                }
+            }
+            if (inf)
+                fclose(inf);
+            CHECK(undone >= 1);
+            CHECK(in_path[0] && unlink(in_path) == 0);
+        }
+        if (ropen(&L2, &R2, cp2 - 1) != 0) {
+            CHECK(0);
+            free(cold_copy);
+            lclose(&L2);
+            return;
+        }
+        /* Check ecapply_cold_decide_summary directly on recovered state before replica_apply completes RSTATE. */
+        mk dm2;
+        CHECK(cold_copy && mk_decode(cold_copy, cold_len, &dm2) == 0);
+        CHECK(ecapply_cold_decide_summary(R2.db, &dm2.u.cold) == (mode == 0 ? 1 : 0));
+        free(cold_copy);
+        CHECK(replica_apply(R2.db, last2) == 0);
+        CHECK(!atomic_load(&R2.db->diverged));
+        CHECK(count_names(rep, "txn_") == 0 && count_names(rep, "settled_") == 0 &&
+              count_names(rep, "retired_") == 0);
+        part *rp2[8];
+        size_t nr2 = parts_of(R2.db, KEY, rp2, 8, false);
+        CHECK(nr2 == 1 && rp2[0]->ng == 3 && gix_may_have_summary(rp2[0]) && rp2[0]->index_hash == ih2);
+        ec_ldigest rd2 = {0};
+        CHECK(ec_logical_digest(R2.db, rp2, nr2, KEY, CLK, &rd2) == 0 && rd2.rows == ld2.rows &&
+              rd2.series == ld2.series && rd2.xxh64 == ld2.xxh64);
+        unref_all(rp2, nr2);
+        rstop(&R2);
+        lclose(&L2);
+    }
+    printf("  cold_summary: leader MK_COLD_SUMMARY + replica merge-before-apply + crash roll-forward/rollback + exact "
+           "GT_SUMMARY hash match\n");
+}
+
+/* D4: R10 re-encode with summaries: settled .ec part holding raw granules past sum_horizon gets picked by
+ * ecpolicy_pick_reencode Trigger 3, re-encoded into a GT_SUMMARY .ec object (zero payload bytes), verified through
+ * chunk stores, and replicated with MK_DIGEST matching replicas' retired raw copies. */
+static void test_reencode_summary(void)
+{
+    lt L;
+    rt R;
+    rec_reset();
+    if (!start("reencode_summary", &L))
+        return;
+    make_replica(&L, &R);
+    /* Write 180 raw rows (3 aligned 1-min intervals) and settle into 1 .ec part BEFORE enabling summary policy. */
+    CHECK(rows(L.db, L.s[0], 0, 0, 180, 5.0f) == 0);
+    CHECK(eng_optimize(L.db) == 0);
+    CHECK(settle_key(L.db, KEY) == 0);
+    part *ec[8];
+    size_t ne = parts_of(L.db, KEY, ec, 8, true);
+    CHECK(ne == 1 && !gix_may_have_summary(ec[0]));
+    unref_all(ec, ne);
+
+    /* Enable summary policy (KEY ended 9 days ago, so all 3 intervals are past 3d horizon). */
+    tsdb_summary_policy pol = {.summarize_after_ms = 3 * DAY_MS, .interval_ms = 60000};
+    CHECK(eng_series_set_summary(L.db, L.s[0], &pol) == 0);
+
+    /* Verify ecpolicy_pick_reencode Trigger 3 selects the single .ec part! */
+    int64_t pk = 0;
+    part *picked[8];
+    size_t np = ecpolicy_pick_reencode(L.db, CLK, &pk, picked, 8);
+    CHECK(np == 1 && pk == KEY && part_is_ec(picked[0]));
+    if (np == 0) {
+        unref_all(picked, np);
+        lstop(&L);
+        lclose(&L);
+        return;
+    }
+
+    size_t reenc = 0;
+    int rc = eng_reencode(L.db, pk, picked, np, &reenc);
+    unref_all(picked, np);
+    CHECK(rc == 0 && reenc == 1);
+
+    uint64_t cold_pos = L.x.cold_fno;
+    uint64_t last = LAST;
+    CHECK(cold_pos > 0 && last > cold_pos); /* MK_DIGEST appended after MK_COLD */
+
+    ne = parts_of(L.db, KEY, ec, 8, true);
+    CHECK(ne == 1 && ec[0]->ng == 3 && gix_may_have_summary(ec[0]));
+    ec_ldigest l_dig = {0};
+    CHECK(ec_logical_digest(L.db, ec, ne, KEY, CLK, &l_dig) == 0 && l_dig.rows == 180 && l_dig.series == 1);
+    unref_all(ec, ne);
+
+    /* Replica replays log (settle + summary policy + re-encode MK_COLD + MK_DIGEST) with zero divergence! */
+    lstop(&L);
+    if (ropen(&L, &R, 0) != 0) {
+        CHECK(0);
+        lclose(&L);
+        return;
+    }
+    CHECK(feed(&R, last) == 0);
+    CHECK(!atomic_load(&R.db->diverged));
+    ne = parts_of(R.db, KEY, ec, 8, true);
+    CHECK(ne == 1 && ec[0]->ng == 3 && gix_may_have_summary(ec[0]));
+    ec_ldigest r_dig = {0};
+    CHECK(ec_logical_digest(R.db, ec, ne, KEY, CLK, &r_dig) == 0 && r_dig.rows == l_dig.rows &&
+          r_dig.series == l_dig.series && r_dig.xxh64 == l_dig.xxh64);
+    unref_all(ec, ne);
+    rstop(&R);
+    lclose(&L);
+
+    /* Subset-window regression: a settled .ec part plus a young .part sharing the same aligned 1-min interval must
+     * NOT be summarized on a subset (Trigger 3 returns 0; explicit eng_reencode on the .ec alone keeps raw rows). */
+    {
+        lt L2;
+        rec_reset();
+        if (!start("reenc_sum_subset", &L2))
+            return;
+        CHECK(rows(L2.db, L2.s[0], 0, 0, 30, 1.0f) == 0);
+        CHECK(eng_optimize(L2.db) == 0);
+        CHECK(settle_key(L2.db, KEY) == 0);
+        CHECK(rows(L2.db, L2.s[0], 0, 30, 30, 31.0f) == 0);
+        CHECK(eng_flush(L2.db) == 0); /* materialize the young .part outside the .ec part */
+        tsdb_summary_policy p2 = {.summarize_after_ms = 3 * DAY_MS, .interval_ms = 60000};
+        CHECK(eng_series_set_summary(L2.db, L2.s[0], &p2) == 0);
+
+        int64_t pk2 = 0;
+        part *pick2[8];
+        size_t np2 = ecpolicy_pick_reencode(L2.db, CLK, &pk2, pick2, 8);
+        /* Trigger 3 may never pick a subset (np2 == 1); either 0 or the whole key (np2 == 2). */
+        CHECK(np2 == 0 || np2 == 2);
+        unref_all(pick2, np2);
+
+        part *ec_only[4];
+        size_t ne_only = parts_of(L2.db, KEY, ec_only, 4, true);
+        CHECK(ne_only == 1);
+        size_t reenc2 = 0;
+        CHECK(eng_reencode(L2.db, KEY, ec_only, ne_only, &reenc2) == 0 && reenc2 == 1);
+        unref_all(ec_only, ne_only);
+
+        part *allp[8];
+        size_t nec2 = parts_of(L2.db, KEY, allp, 4, true);
+        size_t ny2 = parts_of(L2.db, KEY, allp + nec2, 4, false);
+        size_t nall = nec2 + ny2;
+        CHECK(nec2 == 1 && ny2 == 1);
+        for (size_t i = 0; i < nec2; i++)
+            CHECK(!gix_may_have_summary(allp[i]));
+        ec_ldigest d_all = {0};
+        CHECK(ec_logical_digest(L2.db, allp, nall, KEY, CLK, &d_all) == 0 && d_all.rows == 60 && d_all.series == 1);
+        unref_all(allp, nall);
+        lstop(&L2);
+        lclose(&L2);
+    }
+    printf("  reencode_summary: Trigger 3 picked single .ec -> GT_SUMMARY .ec + MK_DIGEST + replica match (subset "
+           "preserved raw)\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *only = NULL, *power_root = NULL, *lpower_root = NULL, *recover_root = NULL, *dpower_root = NULL;
@@ -3370,7 +3662,8 @@ int main(int argc, char **argv)
                  {"badft", test_badft}, {"leaderpower", test_leaderpower}, {"power", test_power},
                  {"recover", test_recover}, {"recpower", test_recpower}, {"digest", test_digest},
                  {"digestpower", test_digestpower}, {"degraded", test_degraded}, {"unsettle", test_unsettle},
-                 {"reencode", test_reencode}};
+                 {"reencode", test_reencode}, {"cold_summary", test_cold_summary},
+                 {"reencode_summary", test_reencode_summary}};
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
         if (!only || !strcmp(only, cases[i].name))
             cases[i].fn();

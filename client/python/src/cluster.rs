@@ -15,11 +15,10 @@ use ::tsdb_client as tc;
 use tc::{ColumnRef, ValueType};
 
 use crate::{
-    Buckets, LossyBound, LossyConfig, LossyRule, TwaBuckets, buckets, closed, column_to_py, connect_options_full,
-    group, parse_lossy_selector,
-    numpy_module, opts, parse_duration_ms, parse_timestamp_ms, points_to_py, range, retry_budget, rows_to_py, seconds,
-    series_column, to_pyerr, topology_dict, ts_column, ts_to_py, twa_opts, validate_window_args, value_type,
-    values_column,
+    Buckets, LossyBound, LossyConfig, LossyRule, SeriesFilter, SummaryPolicy, SummaryRule, TwaBuckets, buckets, closed,
+    column_to_py, connect_options_full, group, numpy_module, opts, parse_duration_ms, parse_filter_config,
+    parse_lossy_selector, parse_timestamp_ms, points_to_py, range, retry_budget, rows_to_py, seconds, series_column,
+    to_pyerr, topology_dict, ts_column, ts_to_py, twa_opts, validate_window_args, value_type, values_column,
 };
 
 /// Thread-safe, cluster-aware smart-routing client with background topology refresh and automatic reconnect.
@@ -691,6 +690,66 @@ impl ClusterClient {
         self.with(py, |c| c.set_lossy(series, &cfg))
     }
 
+    /// Creates a float32/float64 series declaring a client-side deadband or swinging-door filter,
+    /// routed to `path`'s leader (protocol 17).
+    #[pyo3(signature = (name, value_type, filter, path=None, unique_ts=false))]
+    fn create_series_filtered(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        value_type: &str,
+        filter: &LossyConfig,
+        path: Option<&str>,
+        unique_ts: bool,
+    ) -> PyResult<u64> {
+        let ty = self::value_type(value_type)?;
+        let flags = if unique_ts { tc::SERIES_UNIQUE_TS } else { 0 };
+        let cfg = parse_filter_config(filter)?;
+        let id = self.with(py, |c| c.create_series_filtered(name, ty, path, flags, &cfg))?;
+        self.types.write().unwrap_or_else(|e| e.into_inner()).insert(id, ty);
+        Ok(id)
+    }
+
+    /// Declares a client-side deadband or swinging-door filter on an existing float series,
+    /// routed to its volume leader (protocol 17). Returns durable effective_from_ts.
+    fn declare_filter(&self, py: Python<'_>, series: u64, config: &LossyConfig) -> PyResult<i64> {
+        let cfg = parse_filter_config(config)?;
+        self.with(py, |c| c.declare_filter(series, &cfg))
+    }
+
+    /// Filters a float32/float64 sequence through `filter` (optionally flushing the pending
+    /// swinging-door sample at the end) and inserts the kept rows into `series`. Returns the row count sent.
+    #[pyo3(signature = (series, filter, ts, values, *, value_type = None, flush = false))]
+    fn insert_series_filtered(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        filter: &SeriesFilter,
+        ts: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+        value_type: Option<&str>,
+        flush: bool,
+    ) -> PyResult<usize> {
+        let ts = ts_column(ts)?;
+        let ty = match value_type {
+            Some(t) => self::value_type(t)?,
+            None => self.cached_type(py, series)?,
+        };
+        let col = values_column(values, ty)?;
+        let (ts_snap, col_snap) = (ts.snap(), col.snap());
+        filter
+            .with_staged(py, |staged| {
+                let (out_ts, out_col) = staged.filter_column(&ts_snap, ColumnRef::from(&col_snap), flush)?;
+                if !out_ts.is_empty() {
+                    let g = self.cluster.read().unwrap_or_else(|e| e.into_inner());
+                    let c = g.as_ref().ok_or_else(closed)?;
+                    c.insert_series_values(series, &out_ts, &out_col)?;
+                }
+                Ok(out_ts.len())
+            })
+            .map_err(|e| to_pyerr(py, e))
+    }
+
     /// Changes the lossy setting of multiple series across cluster volumes (protocol 17, W14).
     fn set_lossy_multi(&self, py: Python<'_>, series: Vec<u64>, lossy: &LossyConfig) -> PyResult<Vec<i64>> {
         let cfg = lossy.inner;
@@ -741,6 +800,46 @@ impl ClusterClient {
     fn lossy_rule_list(&self, py: Python<'_>, volume: u32) -> PyResult<Vec<LossyRule>> {
         self.with(py, |c| c.lossy_rule_list(volume))
             .map(|v| v.into_iter().map(LossyRule::from).collect())
+    }
+
+    /// Sets or disables the age-based summary policy of `series`, routed to its volume leader (protocol 17).
+    fn series_set_summary(&self, py: Python<'_>, series: u64, policy: &SummaryPolicy) -> PyResult<()> {
+        let p = policy.inner;
+        self.with(py, |c| c.series_set_summary(series, &p))
+    }
+
+    /// Returns the active age-based summary policy of `series`, routed to its volume leader (protocol 17).
+    fn series_summary(&self, py: Python<'_>, series: u64) -> PyResult<SummaryPolicy> {
+        self.with(py, |c| c.series_summary(series)).map(SummaryPolicy::from)
+    }
+
+    /// Adds a rule-based age summary policy (`all`, `prefix:...`, `name:...`, or `glob:...`) (protocol 17).
+    #[pyo3(signature = (selector, policy, *, volume=tc::LOSSY_RULE_ALL_VOLUMES, existing=false))]
+    fn summary_rule_add(
+        &self,
+        py: Python<'_>,
+        selector: &str,
+        policy: &SummaryPolicy,
+        volume: u32,
+        existing: bool,
+    ) -> PyResult<u64> {
+        let sel = parse_lossy_selector(selector)?;
+        let p = policy.inner;
+        let flags = if existing { tc::LOSSY_RULE_EXISTING } else { 0 };
+        self.with(py, |c| c.summary_rule_add(volume, &sel, &p, flags))
+    }
+
+    /// Drops an active summary rule by id on `volume` (protocol 17).
+    #[pyo3(signature = (rule_id, *, volume=0))]
+    fn summary_rule_drop(&self, py: Python<'_>, rule_id: u64, volume: u32) -> PyResult<()> {
+        self.with(py, |c| c.summary_rule_drop(volume, rule_id))
+    }
+
+    /// Lists active summary rules on `volume` (default: all volumes) (protocol 17).
+    #[pyo3(signature = (volume=tc::LOSSY_RULE_ALL_VOLUMES))]
+    fn summary_rule_list(&self, py: Python<'_>, volume: u32) -> PyResult<Vec<SummaryRule>> {
+        self.with(py, |c| c.summary_rule_list(volume))
+            .map(|v| v.into_iter().map(SummaryRule::from).collect())
     }
 
     /// Inserts typed values into one series bypassing lossy rounding (TSDB_WRITE_EXACT, protocol 17).

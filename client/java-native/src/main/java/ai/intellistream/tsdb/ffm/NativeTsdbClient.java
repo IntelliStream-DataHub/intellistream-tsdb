@@ -9,12 +9,16 @@ import ai.intellistream.tsdb.LatestOptions;
 import ai.intellistream.tsdb.LossyBound;
 import ai.intellistream.tsdb.LossyConfig;
 import ai.intellistream.tsdb.LossyMode;
+import ai.intellistream.tsdb.SeriesFilter;
 import ai.intellistream.tsdb.Order;
 import ai.intellistream.tsdb.Points;
+import ai.intellistream.tsdb.QueryOptions;
 import ai.intellistream.tsdb.QueryStats;
 import ai.intellistream.tsdb.SeriesResult;
 import ai.intellistream.tsdb.Stats;
 import ai.intellistream.tsdb.Status;
+import ai.intellistream.tsdb.SummaryPolicy;
+import ai.intellistream.tsdb.SummaryRule;
 import ai.intellistream.tsdb.TsdbClient;
 import ai.intellistream.tsdb.TsdbException;
 import ai.intellistream.tsdb.ValuePoints;
@@ -525,7 +529,9 @@ public final class NativeTsdbClient implements AutoCloseable {
                     queryStatsSlot.get(JAVA_LONG, 80),
                     queryStatsSlot.get(JAVA_DOUBLE, 88),
                     queryStatsSlot.get(JAVA_DOUBLE, 96),
-                    queryStatsSlot.get(JAVA_INT, 104));
+                    queryStatsSlot.get(JAVA_INT, 104),
+                    queryStatsSlot.get(JAVA_LONG, 112),
+                    queryStatsSlot.get(JAVA_LONG, 120));
         } finally {
             leaveHandle();
         }
@@ -1684,9 +1690,26 @@ public final class NativeTsdbClient implements AutoCloseable {
      */
     public List<Bucket> queryAgg(long seriesId, long start, long end, long stepMs, Order order, long limit)
             throws TsdbException {
+        return queryAgg(seriesId, start, end, stepMs, new QueryOptions(order, limit, false));
+    }
+
+    /**
+     * Queries fixed-interval aggregate buckets using {@link QueryOptions}.
+     *
+     * @param seriesId series id
+     * @param start inclusive start timestamp (ms)
+     * @param end exclusive end timestamp (ms)
+     * @param stepMs bucket width in ms ({@code 0} for one bucket over the whole range)
+     * @param queryOpts order, limit, and approximate summary options
+     * @return list of buckets
+     * @throws TsdbException on server or transport error
+     */
+    public List<Bucket> queryAgg(long seriesId, long start, long end, long stepMs, QueryOptions queryOpts)
+            throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
         MemorySegment h = enterHandle();
         try {
-            MemorySegment cOpts = fillQueryOpts(order, limit);
+            MemorySegment cOpts = fillQueryOpts(queryOpts.order(), queryOpts.limit(), queryOpts.flags());
             outPtr.set(PTR, 0, MemorySegment.NULL);
             outSize.set(SIZE_T, 0, 0L);
             int rc;
@@ -1730,10 +1753,27 @@ public final class NativeTsdbClient implements AutoCloseable {
      */
     public List<Bucket> queryGroup(long seriesId, long start, long end, Group group, Order order, long limit)
             throws TsdbException {
+        return queryGroup(seriesId, start, end, group, new QueryOptions(order, limit, false));
+    }
+
+    /**
+     * Queries calendar-grouped aggregate buckets using {@link QueryOptions}.
+     *
+     * @param seriesId series id
+     * @param start inclusive start timestamp (ms)
+     * @param end exclusive end timestamp (ms)
+     * @param group calendar grouping
+     * @param queryOpts order, limit, and approximate summary options
+     * @return list of buckets
+     * @throws TsdbException on server or transport error
+     */
+    public List<Bucket> queryGroup(long seriesId, long start, long end, Group group, QueryOptions queryOpts)
+            throws TsdbException {
         Objects.requireNonNull(group, "group");
+        Objects.requireNonNull(queryOpts, "queryOpts");
         MemorySegment h = enterHandle();
         try {
-            MemorySegment cOpts = fillQueryOpts(order, limit);
+            MemorySegment cOpts = fillQueryOpts(queryOpts.order(), queryOpts.limit(), queryOpts.flags());
             outPtr.set(PTR, 0, MemorySegment.NULL);
             outSize.set(SIZE_T, 0, 0L);
             int rc;
@@ -2112,11 +2152,12 @@ public final class NativeTsdbClient implements AutoCloseable {
         seg.set(JAVA_INT, off + 4, cfg.exp());
         seg.set(JAVA_DOUBLE, off + 8, cfg.band());
         seg.set(JAVA_LONG, off + 16, cfg.fromTs());
+        seg.set(JAVA_LONG, off + 24, cfg.maxGapMs());
     }
 
     private static LossyConfig readLossy(MemorySegment seg, long off) {
         return new LossyConfig(LossyMode.fromCode(seg.get(JAVA_INT, off)), seg.get(JAVA_INT, off + 4),
-                seg.get(JAVA_DOUBLE, off + 8), seg.get(JAVA_LONG, off + 16));
+                seg.get(JAVA_DOUBLE, off + 8), seg.get(JAVA_LONG, off + 16), seg.get(JAVA_LONG, off + 24));
     }
 
     /** Creates a series with opt-in lossy compression over the native C client (protocol 17). */
@@ -2142,6 +2183,53 @@ public final class NativeTsdbClient implements AutoCloseable {
             return id.get(JAVA_LONG, 0);
         } finally {
             leaveHandle();
+        }
+    }
+
+    /**
+     * Creates a float series with a declared client-side deadband or swinging-door filter over the native C client
+     * (protocol 17).
+     */
+    public long createSeriesFiltered(String name, ValueType type, String path, int flags, LossyConfig filterCfg)
+            throws TsdbException {
+        validateFilterConfig(filterCfg);
+        return createLossySeries(name, type, path, flags, filterCfg);
+    }
+
+    /**
+     * Declares a client-side deadband or swinging-door filter on an existing float series over the native C client
+     * (protocol 17). Returns effective {@code from_ts}.
+     */
+    public long declareFilter(long seriesId, LossyConfig filterCfg) throws TsdbException {
+        validateFilterConfig(filterCfg);
+        return setLossy(seriesId, filterCfg);
+    }
+
+    /**
+     * Filters {@code (timestamps, values)} through {@code filter} and inserts any kept points into {@code seriesId}.
+     * Returns the number of kept points sent.
+     */
+    public int insertSeriesFiltered(long seriesId, SeriesFilter filter, long[] timestamps, Column values, boolean flush)
+            throws TsdbException {
+        Objects.requireNonNull(filter, "filter");
+        SeriesFilter.State snap = filter.snapshot();
+        SeriesFilter.FilteredColumn kept = filter.filterColumn(timestamps, values, flush);
+        if (kept.size() > 0) {
+            try {
+                insertSeriesValues(seriesId, kept.timestamps(), kept.values());
+            } catch (TsdbException | RuntimeException e) {
+                filter.restore(snap);
+                throw e;
+            }
+        }
+        return kept.size();
+    }
+
+    private static void validateFilterConfig(LossyConfig cfg) throws TsdbException {
+        try {
+            SeriesFilter.of(cfg);
+        } catch (IllegalArgumentException e) {
+            throw new TsdbException(Status.ERR_INVALID, e.getMessage(), e);
         }
     }
 
@@ -2278,6 +2366,137 @@ public final class NativeTsdbClient implements AutoCloseable {
         }
     }
 
+    /** Sets or disables the age-based summary policy of {@code seriesId} (protocol 17). */
+    public void seriesSetSummary(long seriesId, SummaryPolicy policy) throws TsdbException {
+        Objects.requireNonNull(policy, "policy");
+        MemorySegment h = enterHandle();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment p = a.allocate(NativeClientLib.SUMMARY_POLICY);
+            p.set(JAVA_LONG, 0, policy.summarizeAfterMs());
+            p.set(JAVA_LONG, 8, policy.intervalMs());
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SERIES_SET_SUMMARY.invokeExact(h, seriesId, p);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "seriesSetSummary");
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /** Reads the active age-based summary policy of {@code seriesId} (protocol 17). */
+    public SummaryPolicy seriesSummary(long seriesId) throws TsdbException {
+        MemorySegment h = enterHandle();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment p = a.allocate(NativeClientLib.SUMMARY_POLICY).fill((byte) 0);
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SERIES_SUMMARY.invokeExact(h, seriesId, p);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "seriesSummary");
+            return new SummaryPolicy(p.get(JAVA_LONG, 0), p.get(JAVA_LONG, 8));
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /** Adds a rule-based age summarization default (protocol 17). */
+    public long summaryRuleAdd(int volume, int selKind, String pattern, SummaryPolicy policy, int flags)
+            throws TsdbException {
+        Objects.requireNonNull(policy, "policy");
+        MemorySegment h = enterHandle();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment cpat = (pattern == null || pattern.isEmpty()) ? MemorySegment.NULL : cString(a, pattern);
+            MemorySegment p = a.allocate(NativeClientLib.SUMMARY_POLICY);
+            p.set(JAVA_LONG, 0, policy.summarizeAfterMs());
+            p.set(JAVA_LONG, 8, policy.intervalMs());
+            MemorySegment rid = a.allocate(JAVA_LONG).fill((byte) 0);
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SUMMARY_RULE_ADD.invokeExact(h, volume, selKind, cpat, p, flags, rid);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "summaryRuleAdd");
+            return rid.get(JAVA_LONG, 0);
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /** Drops an active summary rule by id on {@code volume} (protocol 17). */
+    public void summaryRuleDrop(int volume, long ruleId) throws TsdbException {
+        MemorySegment h = enterHandle();
+        try {
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SUMMARY_RULE_DROP.invokeExact(h, volume, ruleId);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "summaryRuleDrop");
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    private static final long SUMMARY_RULE_STRIDE = NativeClientLib.SUMMARY_RULE.byteSize();
+    private static final long OFF_SR_ID = NativeClientLib.offset(NativeClientLib.SUMMARY_RULE, "id");
+    private static final long OFF_SR_VOL = NativeClientLib.offset(NativeClientLib.SUMMARY_RULE, "volume");
+    private static final long OFF_SR_FLAGS = NativeClientLib.offset(NativeClientLib.SUMMARY_RULE, "flags");
+    private static final long OFF_SR_SEL = NativeClientLib.offset(NativeClientLib.SUMMARY_RULE, "sel_kind");
+    private static final long OFF_SR_FIRST = NativeClientLib.offset(NativeClientLib.SUMMARY_RULE, "first_id");
+    private static final long OFF_SR_POLICY = NativeClientLib.offset(NativeClientLib.SUMMARY_RULE, "policy");
+    private static final long OFF_SR_PAT = NativeClientLib.offset(NativeClientLib.SUMMARY_RULE, "pattern");
+
+    /** Lists active summary rules on {@code volume} (or {@link SummaryRule#ALL_VOLUMES}) (protocol 17). */
+    public List<SummaryRule> summaryRuleList(int volume) throws TsdbException {
+        MemorySegment h = enterHandle();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment cnt = a.allocate(JAVA_LONG).fill((byte) 0);
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SUMMARY_RULE_LIST.invokeExact(h, volume, MemorySegment.NULL, 0L, cnt);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "summaryRuleList");
+            int n = (int) cnt.get(JAVA_LONG, 0);
+            if (n == 0)
+                return List.of();
+            MemorySegment arr = a.allocate((long) n * SUMMARY_RULE_STRIDE, 8);
+            try {
+                rc = (int) NativeClientLib.SUMMARY_RULE_LIST.invokeExact(h, volume, arr, (long) n, cnt);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "summaryRuleList");
+            int got = Math.min(n, (int) cnt.get(JAVA_LONG, 0));
+            List<SummaryRule> out = new ArrayList<>(got);
+            for (int i = 0; i < got; i++) {
+                long base = (long) i * SUMMARY_RULE_STRIDE;
+                long id = arr.get(JAVA_LONG, base + OFF_SR_ID);
+                int vol = arr.get(JAVA_INT, base + OFF_SR_VOL);
+                int flags = arr.get(JAVA_INT, base + OFF_SR_FLAGS);
+                int selKind = arr.get(JAVA_INT, base + OFF_SR_SEL);
+                int firstId = arr.get(JAVA_INT, base + OFF_SR_FIRST);
+                SummaryPolicy pol = new SummaryPolicy(
+                        arr.get(JAVA_LONG, base + OFF_SR_POLICY),
+                        arr.get(JAVA_LONG, base + OFF_SR_POLICY + 8));
+                String pat = arr.asSlice(base + OFF_SR_PAT, SummaryRule.PAT_MAX)
+                        .getString(0, StandardCharsets.UTF_8);
+                out.add(new SummaryRule(id, vol, flags, selKind, firstId, pol, pat));
+            }
+            return out;
+        } finally {
+            leaveHandle();
+        }
+    }
+
     /** Returns the active lossy setting of {@code seriesId} (protocol 17). */
     public LossyConfig seriesLossy(long seriesId) throws TsdbException {
         MemorySegment h = enterHandle();
@@ -2390,14 +2609,20 @@ public final class NativeTsdbClient implements AutoCloseable {
     }
 
     private MemorySegment fillQueryOpts(Order order, long limit) {
+        return fillQueryOpts(order, limit, 0);
+    }
+
+    private MemorySegment fillQueryOpts(Order order, long limit, int flags) {
         Objects.requireNonNull(order, "order");
         if (limit < 0)
             throw new IllegalArgumentException("negative limit: " + limit);
-        if (order == Order.ASC && limit == 0)
+        if (order == Order.ASC && limit == 0 && flags == 0)
             return MemorySegment.NULL;
         queryOpts.set(JAVA_INT, 0, order == Order.DESC ? 1 : 0);
         queryOpts.set(JAVA_INT, 4, 0);
         queryOpts.set(SIZE_T, 8, limit);
+        queryOpts.set(JAVA_INT, 16, flags);
+        queryOpts.set(JAVA_INT, 20, 0);
         return queryOpts;
     }
 

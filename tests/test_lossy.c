@@ -2239,12 +2239,317 @@ static void test_lossy_rules_regressions(const char *root)
     printf("  lossy rules regressions (MUST-FIX 2-5, NONE rule, 2-series EXISTING, torn tail, mid-file corrupt): ok\n");
 }
 
+/* Phase E1: declared filter modes (DEADBAND / SWINGDOOR), requires=lossyfilter, M1 refusal,
+ * volume_add stripping, lossy_is_finer, server never filters/rounds, A3 time-span bounds (filterrowsonly),
+ * rules with filter modes, and crashfs sweep for META requires=lossyfilter -> LOSSY filter record. */
+static int crashfs_filter_child(const char *dir)
+{
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.partition_ms = 3600000;
+    o.fsync = 1;
+    tsdb *db = NULL;
+    if (tsdb_open(dir, &o, &db) != 0)
+        return 1;
+    tsdb_lossy cfg = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 60000};
+    tsdb_sid id = 0;
+    if (tsdb_series_create_lossy(db, "flt.crash", TSDB_FLOAT64, NULL, 0, &cfg, &id) != 0)
+        return 2;
+    return tsdb_close(db) != 0 ? 3 : 0;
+}
+
+static void test_phase_e1_filters(const char *root)
+{
+    char d[640], v2[640];
+    snprintf(d, sizeof d, "%s/e1_filters", root);
+    snprintf(v2, sizeof v2, "%s/e1_filters_v2", root);
+    rm_rf(d);
+    rm_rf(v2);
+    mkdir(d, 0755);
+
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.partition_ms = 3600000;
+    o.fsync = 1;
+    tsdb *db = NULL;
+    CHECK(tsdb_open(d, &o, &db) == 0);
+
+    /* 1. Validation: reject negative max_gap_ms, non-zero exp, negative band, -0.0 band, non-zero max_gap on quant. */
+    tsdb_sid bad_id = 0;
+    tsdb_lossy bad[] = {
+        {.mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = -1},
+        {.mode = TSDB_LOSSY_DEADBAND, .exp = 1, .band = 0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 0},
+        {.mode = TSDB_LOSSY_DEADBAND, .band = -0.1, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 0},
+        {.mode = TSDB_LOSSY_SWINGDOOR, .band = NAN, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 0},
+        {.mode = TSDB_LOSSY_SWINGDOOR, .band = -0.0, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 0},
+        {.mode = TSDB_LOSSY_STEP10, .exp = 2, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 1000},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(tsdb_series_create_lossy(db, "e1.bad", TSDB_FLOAT64, NULL, 0, &bad[i], &bad_id) == TSDB_ERR_INVALID);
+
+    /* 2. lossy_is_finer matrix for filter modes */
+    quant_cfg q_none = {.mode = QUANT_NONE};
+    quant_cfg q_s10 = {.mode = QUANT_STEP10, .exp = 2};
+    quant_cfg q_db_u = {.mode = QUANT_DEADBAND, .band = 0.5, .max_gap_ms = 0};
+    quant_cfg q_db_60 = {.mode = QUANT_DEADBAND, .band = 0.5, .max_gap_ms = 60000};
+    quant_cfg q_db_30 = {.mode = QUANT_DEADBAND, .band = 0.5, .max_gap_ms = 30000};
+    quant_cfg q_db_t = {.mode = QUANT_DEADBAND, .band = 0.1, .max_gap_ms = 60000};
+    quant_cfg q_db_w = {.mode = QUANT_DEADBAND, .band = 1.0, .max_gap_ms = 60000};
+    quant_cfg q_sd = {.mode = QUANT_SWINGDOOR, .band = 0.5, .max_gap_ms = 0};
+    CHECK(!lossy_is_finer(TSDB_FLOAT64, &q_none, &q_db_u));
+    CHECK(lossy_is_finer(TSDB_FLOAT64, &q_db_u, &q_none));
+    CHECK(lossy_is_finer(TSDB_FLOAT64, &q_db_u, &q_db_60));   /* 0 (unbounded) -> positive = finer */
+    CHECK(lossy_is_finer(TSDB_FLOAT64, &q_db_60, &q_db_30));  /* shrinking gap = finer */
+    CHECK(!lossy_is_finer(TSDB_FLOAT64, &q_db_30, &q_db_60)); /* widening gap = coarser */
+    CHECK(!lossy_is_finer(TSDB_FLOAT64, &q_db_30, &q_db_u));  /* positive -> unbounded = coarser */
+    CHECK(lossy_is_finer(TSDB_FLOAT64, &q_db_60, &q_db_t));   /* shrinking band = finer */
+    CHECK(!lossy_is_finer(TSDB_FLOAT64, &q_db_60, &q_db_w));  /* widening band = coarser */
+    CHECK(lossy_is_finer(TSDB_FLOAT64, &q_db_u, &q_sd));      /* mode switch = finer */
+    CHECK(lossy_is_finer(TSDB_FLOAT64, &q_db_u, &q_s10));     /* filter -> quant = finer */
+    CHECK(lossy_is_finer(TSDB_FLOAT64, &q_s10, &q_db_u));     /* quant -> filter = finer */
+
+    /* 3. Create exact store-on-change (band=0.0) and deadband/swingdoor series; server NEVER rounds or filters. */
+    tsdb_lossy soc = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.0, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 60000};
+    tsdb_lossy sd = {.mode = TSDB_LOSSY_SWINGDOOR, .band = 0.25, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 5000};
+    tsdb_sid s_soc = 0, s_sd = 0, s_a3 = 0;
+    CHECK(tsdb_series_create_lossy(db, "e1.soc", TSDB_FLOAT64, NULL, 0, &soc, &s_soc) == 0);
+    CHECK(tsdb_series_create_lossy(db, "e1.sd", TSDB_FLOAT64, NULL, 0, &sd, &s_sd) == 0);
+    CHECK(file_contains(d, "META", "lossyfilter"));
+    CHECK(file_contains(d, "META", "lossy"));
+
+    /* volume_add drops per-volume lossy and lossyfilter words (M6). */
+    uint32_t v2_idx = 0;
+    CHECK(tsdb_volume_add(db, v2, &v2_idx) == 0 && v2_idx == 1);
+    CHECK(!file_contains(v2, "META", "lossyfilter"));
+    CHECK(!file_contains(v2, "META", "lossy"));
+
+    /* Server stores exact duplicate values without filtering or rounding. */
+    int64_t ts3[3] = {1000, 2000, 3000};
+    double v3[3] = {1.23456789, 1.23456789, 1.23456789};
+    tsdb_values cv3 = {.type = TSDB_FLOAT64, .values = v3, .valid = NULL};
+    CHECK(tsdb_insert_series_values(db, s_soc, ts3, &cv3, 3) == 0);
+    tsdb_bucket *bk = NULL;
+    size_t nb = 0;
+    CHECK(tsdb_query_agg(db, s_soc, 0, 10000, 0, &bk, &nb) == 0);
+    CHECK(nb == 1 && bk[0].count == 3 && bk[0].min == v3[0] && bk[0].max == v3[0]);
+    free(bk);
+    tsdb_query_stats qst = {0};
+    tsdb_last_query_stats(&qst);
+    CHECK((qst.lossy_flags & TSDB_LOSSY_F_DEADBAND) && qst.max_abs_error == 0.0);
+
+    /* 4. A3 regression (caught by filterrowsonly mutant!):
+     *    Write one row at ts=1000 to a plain series, then set DEADBAND ±0.5 starting at ts=5000 (AFTER last row!).
+     *    Then query latest(end=10000), group/count([5000, 10000)), raw([5000, 10000)), lttb([5000, 10000)),
+     *    and twa([5000, 10000)) — ALL MUST report TSDB_LOSSY_F_DEADBAND and max_abs_error == 0.5! */
+    CHECK(tsdb_series_create(db, "e1.a3", TSDB_FLOAT64, NULL, &s_a3) == 0);
+    int64_t t_old = 1000;
+    double v_old = 10.0;
+    tsdb_values cv_old = {.type = TSDB_FLOAT64, .values = &v_old, .valid = NULL};
+    CHECK(tsdb_insert_series_values(db, s_a3, &t_old, &cv_old, 1) == 0);
+    tsdb_lossy db_after = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .from_ts = 5000, .max_gap_ms = 60000};
+    CHECK(tsdb_series_set_lossy(db, s_a3, &db_after, NULL) == 0);
+
+    tsdb_latest_result lr;
+    tsdb_latest_opts lo = {.end = 10000};
+    CHECK(tsdb_latest(db, &s_a3, 1, &lo, &lr) == 0 && lr.kind == TSDB_LATEST_VALUE && lr.ts == 1000);
+    tsdb_last_query_stats(&qst);
+    CHECK((qst.lossy_flags & TSDB_LOSSY_F_DEADBAND) && fabs(qst.max_abs_error - 0.5) < 1e-12);
+
+    /* group / count over empty post-filter range [5000, 10000) */
+    CHECK(tsdb_query_agg(db, s_a3, 5000, 10000, 0, &bk, &nb) == 0 && nb == 0);
+    tsdb_last_query_stats(&qst);
+    CHECK((qst.lossy_flags & TSDB_LOSSY_F_DEADBAND) && fabs(qst.max_abs_error - 0.5) < 1e-12);
+
+    /* twa over [5000, 10000) with carried-in reading at 1000 (before deadband at 5000) */
+    tsdb_twa_bucket *tb = NULL;
+    size_t ntb = 0;
+    tsdb_twa_opts to = {.method = TSDB_TWA_STEP, .max_gap_ms = 0};
+    CHECK(tsdb_query_twa(db, s_a3, 5000, 10000, 0, &to, &tb, &ntb) == 0);
+    free(tb);
+    tsdb_last_query_stats(&qst);
+    CHECK((qst.lossy_flags & TSDB_LOSSY_F_DEADBAND) && fabs(qst.max_abs_error - 0.5) < 1e-12);
+
+    /* raw query over empty post-filter range [5000, 10000) */
+    size_t raw_n = 0;
+    CHECK(tsdb_query_values(db, s_a3, 5000, 10000, NULL, noop_vals_cb, &raw_n) == 0 && raw_n == 0);
+    tsdb_last_query_stats(&qst);
+    CHECK((qst.lossy_flags & TSDB_LOSSY_F_DEADBAND) && fabs(qst.max_abs_error - 0.5) < 1e-12);
+
+    /* LTTB query over empty post-filter range [5000, 10000) (both empty-snapshot and flushed-part paths) */
+    raw_n = 0;
+    CHECK(tsdb_query_lttb_ex(db, s_a3, 5000, 10000, 10, NULL, noop_vals_cb, &raw_n) == 0 && raw_n == 0);
+    tsdb_last_query_stats(&qst);
+    CHECK((qst.lossy_flags & TSDB_LOSSY_F_DEADBAND) && fabs(qst.max_abs_error - 0.5) < 1e-12);
+
+    /* trimmed multi-series query over empty post-filter range [5000, 10000) */
+    int64_t mbounds[3] = {5000, 7500, 10000};
+    tsdb_multi_query mq = {
+        .kind = TSDB_MULTI_BUCKETS,
+        .start = 5000,
+        .end = 10000,
+        .bounds = mbounds,
+        .nbounds = 3,
+        .trim = TSDB_MULTI_TRIM_LO | TSDB_MULTI_TRIM_HI,
+    };
+    tsdb_series_result *mres = NULL;
+    CHECK(tsdb_query_multi_collect(db, &mq, &s_a3, 1, NULL, &mres) == 0);
+    tsdb_series_results_free(mres, 1);
+    tsdb_last_query_stats(&qst);
+    CHECK((qst.lossy_flags & TSDB_LOSSY_F_DEADBAND) && fabs(qst.max_abs_error - 0.5) < 1e-12);
+
+    /* Flush to parts and re-check raw, LTTB, and trimmed multi on empty post-filter range [5000, 10000). */
+    CHECK(tsdb_flush(db) == 0);
+    raw_n = 0;
+    CHECK(tsdb_query_values(db, s_a3, 5000, 10000, NULL, noop_vals_cb, &raw_n) == 0 && raw_n == 0);
+    tsdb_last_query_stats(&qst);
+    CHECK((qst.lossy_flags & TSDB_LOSSY_F_DEADBAND) && fabs(qst.max_abs_error - 0.5) < 1e-12);
+    raw_n = 0;
+    CHECK(tsdb_query_lttb_ex(db, s_a3, 5000, 10000, 10, NULL, noop_vals_cb, &raw_n) == 0 && raw_n == 0);
+    tsdb_last_query_stats(&qst);
+    CHECK((qst.lossy_flags & TSDB_LOSSY_F_DEADBAND) && fabs(qst.max_abs_error - 0.5) < 1e-12);
+    mres = NULL;
+    CHECK(tsdb_query_multi_collect(db, &mq, &s_a3, 1, NULL, &mres) == 0);
+    tsdb_series_results_free(mres, 1);
+    tsdb_last_query_stats(&qst);
+    CHECK((qst.lossy_flags & TSDB_LOSSY_F_DEADBAND) && fabs(qst.max_abs_error - 0.5) < 1e-12);
+
+    /* latest returning NONE on a series with deadband below end */
+    tsdb_sid s_empty_db = 0;
+    CHECK(tsdb_series_create_lossy(db, "e1.empty_db", TSDB_FLOAT64, NULL, 0, &db_after, &s_empty_db) == 0);
+    CHECK(tsdb_latest(db, &s_empty_db, 1, &lo, &lr) == 0 && lr.kind == TSDB_LATEST_NONE);
+    tsdb_last_query_stats(&qst);
+    CHECK((qst.lossy_flags & TSDB_LOSSY_F_DEADBAND) && fabs(qst.max_abs_error - 0.5) < 1e-12);
+
+    /* SWINGDOOR rule + round-trip */
+    tsdb_lossy sd_rule = {.mode = TSDB_LOSSY_SWINGDOOR, .band = 0.125, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 12345};
+    uint64_t srid = 0;
+    CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "e1.sdrule/", &sd_rule, 0, &srid) == 0 && srid >= 1);
+    tsdb_sid s_from_rule = 0;
+    CHECK(tsdb_series_create(db, "e1.sdrule/a", TSDB_FLOAT64, NULL, &s_from_rule) == 0);
+    tsdb_lossy got = {0};
+    CHECK(tsdb_series_lossy(db, s_from_rule, &got) == 0);
+    CHECK(got.mode == TSDB_LOSSY_SWINGDOOR && got.band == 0.125 && got.max_gap_ms == 12345);
+    CHECK(tsdb_close(db) == 0);
+
+    /* Reopen verifies 40-byte filter records + rule max_gap_ms survive restart. */
+    db = NULL;
+    CHECK(tsdb_open(d, &o, &db) == 0);
+    tsdb_lossy_rule rlist[4];
+    size_t rn = 0;
+    CHECK(tsdb_lossy_rule_list(db, 0, rlist, 4, &rn) == 0 && rn == 1);
+    CHECK(rlist[0].cfg.mode == TSDB_LOSSY_SWINGDOOR && rlist[0].cfg.band == 0.125 &&
+          rlist[0].cfg.max_gap_ms == 12345);
+    CHECK(tsdb_series_lossy(db, s_soc, &got) == 0);
+    CHECK(got.mode == TSDB_LOSSY_DEADBAND && got.band == 0.0 && got.max_gap_ms == 60000);
+    CHECK(tsdb_close(db) == 0);
+
+    /* 5. M1: removing `lossyfilter` from META MUST refuse opening a volume with filter records (CORRUPT)! */
+    {
+        char mp[700];
+        snprintf(mp, sizeof mp, "%s/META", d);
+        FILE *f = fopen(mp, "r");
+        CHECK(f != NULL);
+        char buf[4096];
+        size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+        buf[n] = '\0';
+        if (f)
+            fclose(f);
+        char *p = strstr(buf, ",lossyfilter");
+        CHECK(p != NULL);
+        if (p)
+            memmove(p, p + strlen(",lossyfilter"), strlen(p + strlen(",lossyfilter")) + 1);
+        f = fopen(mp, "w");
+        CHECK(f != NULL);
+        if (f) {
+            fputs(buf, f);
+            fclose(f);
+        }
+        tsdb *bad_db = NULL;
+        CHECK(tsdb_open(d, &o, &bad_db) == TSDB_ERR_CORRUPT);
+    }
+
+    /* 6. M1 for filter RULES only (no series filter records): removing `lossyfilter` refuses open. */
+    {
+        char dr[640];
+        snprintf(dr, sizeof dr, "%s/e1_flt_rule_m1", root);
+        rm_rf(dr);
+        mkdir(dr, 0755);
+        CHECK(tsdb_open(dr, &o, &db) == 0);
+        uint64_t r2 = 0;
+        CHECK(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "fr/", &sd_rule, 0, &r2) == 0);
+        CHECK(file_contains(dr, "META", "lossyfilter"));
+        CHECK(tsdb_close(db) == 0);
+        char mp[700];
+        snprintf(mp, sizeof mp, "%s/META", dr);
+        FILE *f = fopen(mp, "r");
+        CHECK(f != NULL);
+        char buf[4096];
+        size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+        buf[n] = '\0';
+        if (f)
+            fclose(f);
+        char *p = strstr(buf, ",lossyfilter");
+        CHECK(p != NULL);
+        if (p)
+            memmove(p, p + strlen(",lossyfilter"), strlen(p + strlen(",lossyfilter")) + 1);
+        f = fopen(mp, "w");
+        CHECK(f != NULL);
+        if (f) {
+            fputs(buf, f);
+            fclose(f);
+        }
+        tsdb *bad_db = NULL;
+        CHECK(tsdb_open(dr, &o, &bad_db) == TSDB_ERR_CORRUPT);
+        rm_rf(dr);
+    }
+
+#ifndef __APPLE__
+    /* 7. crashfs sweep: META requires=lossyfilter -> LOSSY filter record */
+    if (CRASHFS_SHIM[0] && access(CRASHFS_SHIM, R_OK) == 0 && !getenv("TSDB_LOSSY_MUTANT")) {
+        char cf[640];
+        snprintf(cf, sizeof cf, "%s/e1_crashfs", root);
+        int seen_present = 0, consec_ok = 0;
+        for (int w = 0; w < 80; w++) {
+            rm_rf(cf);
+            mkdir(cf, 0755);
+            int st = run_crashfs_child_flag(cf, w, 400 + w, NULL, "--child-filter");
+            (void)st;
+            tsdb *rdb = NULL;
+            CHECK(tsdb_open(cf, &o, &rdb) == 0);
+            if (rdb) {
+                tsdb_sid cid = 0;
+                if (tsdb_series_lookup(rdb, "flt.crash", &cid) == 0) {
+                    tsdb_lossy cgot = {0};
+                    CHECK(tsdb_series_lossy(rdb, cid, &cgot) == 0);
+                    CHECK(cgot.mode == TSDB_LOSSY_DEADBAND && cgot.band == 0.5 && cgot.max_gap_ms == 60000);
+                    CHECK(file_contains(cf, "META", "lossyfilter"));
+                    seen_present++;
+                    consec_ok++;
+                } else {
+                    consec_ok = 0;
+                }
+                CHECK(tsdb_close(rdb) == 0);
+            }
+            rm_rf(cf);
+            if (seen_present >= 2 && consec_ok >= 4)
+                break;
+        }
+        CHECK(seen_present > 0);
+    }
+#endif
+
+    rm_rf(d);
+    rm_rf(v2);
+    printf("  phase E1 filters (deadband/swingdoor, M1, A3, rules, crashfs): ok\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *scratch = "/tmp";
     const char *mut_name = NULL;
     const char *child_dir = NULL;
     const char *child_rules_dir = NULL;
+    const char *child_filter_dir = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--mutant") == 0 && i + 1 < argc)
             mut_name = argv[++i];
@@ -2252,6 +2557,8 @@ int main(int argc, char **argv)
             child_dir = argv[++i];
         else if (strcmp(argv[i], "--child-rules") == 0 && i + 1 < argc)
             child_rules_dir = argv[++i];
+        else if (strcmp(argv[i], "--child-filter") == 0 && i + 1 < argc)
+            child_filter_dir = argv[++i];
         else
             scratch = argv[i];
     }
@@ -2273,6 +2580,8 @@ int main(int argc, char **argv)
         return crashfs_lossy_child(child_dir);
     if (child_rules_dir)
         return crashfs_rules_child(child_rules_dir);
+    if (child_filter_dir)
+        return crashfs_filter_child(child_filter_dir);
 
     if (!realpath(argv[0], SELF_EXE))
         snprintf(SELF_EXE, sizeof SELF_EXE, "%s", argv[0]);
@@ -2297,6 +2606,7 @@ int main(int argc, char **argv)
     test_l4a_bounds_history_multi_and_s5(root);
     test_lossy_rules(root);
     test_lossy_rules_regressions(root);
+    test_phase_e1_filters(root);
     test_wtail_no_class(root);
     test_exporthistonce(root);
     test_crashfs_create_sweep(root, mut_name);

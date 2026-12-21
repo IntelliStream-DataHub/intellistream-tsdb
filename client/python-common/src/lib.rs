@@ -316,22 +316,36 @@ pub fn range(start: Option<i64>, end: Option<i64>) -> (Range<i64>, Range<i64>) {
 }
 
 pub fn opts(order: &str, limit: Option<u64>) -> PyResult<tc::QueryOpts> {
+    opts_ex(order, limit, false)
+}
+
+pub fn opts_ex(order: &str, limit: Option<u64>, approximate: bool) -> PyResult<tc::QueryOpts> {
     let order = match order {
         "asc" => tc::Order::Asc,
         "desc" => tc::Order::Desc,
         o => return Err(PyValueError::new_err(format!("order must be 'asc' or 'desc', not {o:?}"))),
     };
-    Ok(tc::QueryOpts { order, limit })
+    Ok(tc::QueryOpts { order, limit, approximate })
 }
 
 pub fn twa_opts(method: &str, max_gap_ms: i64, order: &str, limit: Option<u64>) -> PyResult<tc::TwaOpts> {
+    twa_opts_ex(method, max_gap_ms, order, limit, false)
+}
+
+pub fn twa_opts_ex(
+    method: &str,
+    max_gap_ms: i64,
+    order: &str,
+    limit: Option<u64>,
+    approximate: bool,
+) -> PyResult<tc::TwaOpts> {
     let method = match method {
         "step" => tc::TwaMethod::Step,
         "linear" => tc::TwaMethod::Linear,
         m => return Err(PyValueError::new_err(format!("method must be 'step' or 'linear', not {m:?}"))),
     };
-    let o = opts(order, limit)?;
-    Ok(tc::TwaOpts { method, max_gap_ms, order: o.order, limit: o.limit })
+    let o = opts_ex(order, limit, approximate)?;
+    Ok(tc::TwaOpts { method, max_gap_ms, order: o.order, limit: o.limit, approximate: o.approximate })
 }
 
 /// The calendar grouping of query_group() and friends: None for one bucket over the range.
@@ -722,6 +736,8 @@ pub struct QueryStats {
     max_abs_error: f64,
     max_rel_error: f64,
     lossy_flags: u32,
+    rows_from_summary: u64,
+    granules_from_summary: u64,
 }
 
 #[pymethods]
@@ -804,10 +820,23 @@ impl QueryStats {
         self.max_rel_error
     }
 
-    /// Bitmask of LOSSY_F_ABS and LOSSY_F_REL (0 when every row in the answer is exact).
+    /// Bitmask of LOSSY_F_ABS, LOSSY_F_REL, LOSSY_F_DEADBAND, LOSSY_F_SWINGDOOR,
+    /// LOSSY_F_SUMMARY and LOSSY_F_SUMMARY_APPROX (0 when every row in the answer is exact).
     #[getter]
     fn lossy_flags(&self) -> u32 {
         self.lossy_flags
+    }
+
+    /// Rows represented by summary granules (canonical or physical GT_SUMMARY).
+    #[getter]
+    fn rows_from_summary(&self) -> u64 {
+        self.rows_from_summary
+    }
+
+    /// Summary granules read (canonical or physical GT_SUMMARY).
+    #[getter]
+    fn granules_from_summary(&self) -> u64 {
+        self.granules_from_summary
     }
 
     /// True if any lossy series contributed approximate values to the query answer.
@@ -816,11 +845,17 @@ impl QueryStats {
         self.lossy_flags != 0
     }
 
+    /// Returns a plain-text warning when the query spans a series with a declared client-side
+    /// deadband or swinging-door filter, or None otherwise.
+    fn lossy_warning(&self) -> Option<String> {
+        tc::QueryStats { lossy_flags: self.lossy_flags, ..Default::default() }.lossy_warning()
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "QueryStats(elapsed_s={:?}, rows={}, rows_decoded={}, rows_from_stats={}, memtable_rows={}, bytes={}, \
              bytes_read={}, parts={}, granules={}, granules_from_stats={}, result_rows={}, max_abs_error={:?}, \
-             max_rel_error={:?}, lossy_flags={})",
+             max_rel_error={:?}, lossy_flags={}, rows_from_summary={}, granules_from_summary={})",
             self.elapsed_s,
             self.rows,
             self.rows_decoded,
@@ -834,7 +869,9 @@ impl QueryStats {
             self.result_rows,
             self.max_abs_error,
             self.max_rel_error,
-            self.lossy_flags
+            self.lossy_flags,
+            self.rows_from_summary,
+            self.granules_from_summary
         )
     }
 }
@@ -856,6 +893,8 @@ impl From<tc::QueryStats> for QueryStats {
             max_abs_error: s.max_abs_error,
             max_rel_error: s.max_rel_error,
             lossy_flags: s.lossy_flags,
+            rows_from_summary: s.rows_from_summary,
+            granules_from_summary: s.granules_from_summary,
         }
     }
 }
@@ -875,6 +914,8 @@ fn parse_lossy_mode(s: &str) -> PyResult<tc::LossyMode> {
         "step2" => Ok(tc::LossyMode::Step2),
         "mantissa" => Ok(tc::LossyMode::Mantissa),
         "bound" => Ok(tc::LossyMode::Bound),
+        "deadband" => Ok(tc::LossyMode::Deadband),
+        "swingdoor" => Ok(tc::LossyMode::SwingDoor),
         _ => Err(PyValueError::new_err(format!("unknown lossy mode {s:?}"))),
     }
 }
@@ -886,15 +927,17 @@ fn lossy_mode_str(m: tc::LossyMode) -> &'static str {
         tc::LossyMode::Step2 => "step2",
         tc::LossyMode::Mantissa => "mantissa",
         tc::LossyMode::Bound => "bound",
+        tc::LossyMode::Deadband => "deadband",
+        tc::LossyMode::SwingDoor => "swingdoor",
     }
 }
 
 #[pymethods]
 impl LossyConfig {
     #[new]
-    #[pyo3(signature = (mode="none", exp=0, band=0.0, from_ts=tc::LOSSY_TS_ALL))]
-    fn new(mode: &str, exp: i32, band: f64, from_ts: i64) -> PyResult<Self> {
-        Ok(Self { inner: tc::LossyConfig { mode: parse_lossy_mode(mode)?, exp, band, from_ts } })
+    #[pyo3(signature = (mode="none", exp=0, band=0.0, from_ts=tc::LOSSY_TS_ALL, max_gap_ms=0))]
+    fn new(mode: &str, exp: i32, band: f64, from_ts: i64, max_gap_ms: i64) -> PyResult<Self> {
+        Ok(Self { inner: tc::LossyConfig { mode: parse_lossy_mode(mode)?, exp, band, from_ts, max_gap_ms } })
     }
 
     /// Creates an exact lossless configuration (mode="none").
@@ -932,19 +975,33 @@ impl LossyConfig {
         Self { inner: tc::LossyConfig::bound(band).from_ts(from_ts) }
     }
 
-    /// Quantization mode name ("none", "step10", "step2", "mantissa", or "bound").
+    /// Creates a declared client-side deadband / store-on-change filter (band >= 0, max_gap_ms >= 0).
+    #[staticmethod]
+    #[pyo3(signature = (band, max_gap_ms=0, from_ts=tc::LOSSY_TS_ALL))]
+    fn deadband(band: f64, max_gap_ms: i64, from_ts: i64) -> Self {
+        Self { inner: tc::LossyConfig::deadband(band, max_gap_ms).from_ts(from_ts) }
+    }
+
+    /// Creates a declared client-side swinging door filter (band >= 0, max_gap_ms >= 0).
+    #[staticmethod]
+    #[pyo3(signature = (band, max_gap_ms=0, from_ts=tc::LOSSY_TS_ALL))]
+    fn swingdoor(band: f64, max_gap_ms: i64, from_ts: i64) -> Self {
+        Self { inner: tc::LossyConfig::swingdoor(band, max_gap_ms).from_ts(from_ts) }
+    }
+
+    /// Quantization or declared filter mode name.
     #[getter]
     fn mode(&self) -> &'static str {
         lossy_mode_str(self.inner.mode)
     }
 
-    /// Mode exponent (0 for "none" and "bound").
+    /// Mode exponent (0 for "none", "bound", "deadband", and "swingdoor").
     #[getter]
     fn exp(&self) -> i32 {
         self.inner.exp
     }
 
-    /// Absolute error bound > 0 for "bound" mode (0.0 for all other modes).
+    /// Error bound (> 0 for "bound", >= 0 for "deadband"/"swingdoor", 0.0 for all other modes).
     #[getter]
     fn band(&self) -> f64 {
         self.inner.band
@@ -956,13 +1013,20 @@ impl LossyConfig {
         self.inner.from_ts
     }
 
+    /// Forced-write max gap in ms for declared filter modes (0 = unbounded).
+    #[getter]
+    fn max_gap_ms(&self) -> i64 {
+        self.inner.max_gap_ms
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "LossyConfig(mode={:?}, exp={}, band={:?}, from_ts={})",
+            "LossyConfig(mode={:?}, exp={}, band={:?}, from_ts={}, max_gap_ms={})",
             self.mode(),
             self.inner.exp,
             self.inner.band,
-            self.inner.from_ts
+            self.inner.from_ts,
+            self.inner.max_gap_ms
         )
     }
 }
@@ -1037,6 +1101,146 @@ pub fn parse_lossy_selector(s: &str) -> PyResult<tc::LossySelector> {
             "invalid lossy rule selector '{s}' (expected all, prefix:..., name:..., or glob:...)"
         )))
     }
+}
+
+/// Stateful client-side deadband (including store-on-change) or swinging-door filter.
+#[cfg_attr(not(feature = "embedded"), pyclass(module = "tsdb_client"))]
+#[cfg_attr(feature = "embedded", pyclass(module = "tsdb_embedded"))]
+pub struct SeriesFilter {
+    inner: std::sync::Mutex<tc::SeriesFilter>,
+}
+
+impl SeriesFilter {
+    /// Runs `f` with exclusive access to the underlying Rust [`tc::SeriesFilter`], releasing the GIL
+    /// while waiting for the mutex so concurrent Python threads never deadlock with `with_staged`.
+    pub fn with_inner<R, F>(&self, py: Python<'_>, f: F) -> R
+    where
+        R: Send,
+        F: FnOnce(&mut tc::SeriesFilter) -> R + Send,
+    {
+        py.detach(|| {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut guard)
+        })
+    }
+
+    /// Runs `f` against a cloned state while detached from the GIL and holding the filter lock,
+    /// committing the updated state only if `f` returns `Ok`. Prevents both GIL deadlocks and lost
+    /// concurrent updates during network inserts.
+    pub fn with_staged<T, E, F>(&self, py: Python<'_>, f: F) -> std::result::Result<T, E>
+    where
+        T: Send,
+        E: Send,
+        F: FnOnce(&mut tc::SeriesFilter) -> std::result::Result<T, E> + Send,
+    {
+        py.detach(|| {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut staged = guard.clone();
+            let res = f(&mut staged);
+            if res.is_ok() {
+                *guard = staged;
+            }
+            res
+        })
+    }
+}
+
+#[pymethods]
+impl SeriesFilter {
+    /// Creates a store-on-change filter (deadband with band = 0.0).
+    #[staticmethod]
+    #[pyo3(signature = (max_gap_ms = 0))]
+    fn store_on_change(max_gap_ms: i64) -> PyResult<Self> {
+        let cfg = tc::FilterConfig::store_on_change(max_gap_ms).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { inner: std::sync::Mutex::new(tc::SeriesFilter::new(cfg)) })
+    }
+
+    /// Creates a deadband filter (keeps samples when |val - anchor| > band or gap >= max_gap_ms).
+    #[staticmethod]
+    #[pyo3(signature = (band, max_gap_ms = 0))]
+    fn deadband(band: f64, max_gap_ms: i64) -> PyResult<Self> {
+        let cfg = tc::FilterConfig::deadband(band, max_gap_ms).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { inner: std::sync::Mutex::new(tc::SeriesFilter::new(cfg)) })
+    }
+
+    /// Creates a swinging-door trending (SDT) filter (band >= 0.0, max_gap_ms >= 0).
+    #[staticmethod]
+    #[pyo3(signature = (band, max_gap_ms = 0))]
+    fn swing_door(band: f64, max_gap_ms: i64) -> PyResult<Self> {
+        let cfg = tc::FilterConfig::swing_door(band, max_gap_ms).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { inner: std::sync::Mutex::new(tc::SeriesFilter::new(cfg)) })
+    }
+
+    /// Pushes one (ts, val) sample into the filter and returns 0, 1, or 2 emitted (ts, val) tuples.
+    fn push(&self, py: Python<'_>, ts: i64, val: Option<f64>) -> Vec<(i64, Option<f64>)> {
+        self.with_inner(py, |f| f.push(ts, val))
+    }
+
+    /// Filters parallel timestamp and float value sequences (supports None for nulls and numpy arrays).
+    fn filter(
+        &self,
+        py: Python<'_>,
+        ts: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+    ) -> PyResult<(Vec<i64>, Vec<Option<f64>>)> {
+        let ts_col = ts_column(ts)?;
+        let ts_snap = ts_col.snap();
+        let val_col = values_column(values, ValueType::Float64)?;
+        let val_snap = val_col.snap();
+        let col_ref = tc::ColumnRef::from(&val_snap);
+        let (out_ts, out_col) = self
+            .with_inner(py, |f| f.filter_column(&ts_snap, col_ref, false))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let out_vals = out_col
+            .to_options::<f64>()
+            .ok_or_else(|| PyValueError::new_err("unexpected non-float64 filter output"))?;
+        Ok((out_ts, out_vals))
+    }
+
+    /// Emits and clears the pending swinging-door sample (if any). Returns None for deadband filters.
+    fn flush(&self, py: Python<'_>) -> Option<(i64, f64)> {
+        self.with_inner(py, |f| f.flush())
+    }
+
+    /// Resets internal anchor/pending state and counters.
+    fn reset(&self, py: Python<'_>) {
+        self.with_inner(py, |f| f.reset());
+    }
+
+    /// The filter's LossyConfig representation.
+    #[getter]
+    fn config(&self, py: Python<'_>) -> LossyConfig {
+        LossyConfig::from(self.with_inner(py, |f| f.config().to_lossy_config()))
+    }
+
+    /// Dict of counters: {"input": int, "kept": int, "dropped": int}.
+    #[getter]
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let st = self.with_inner(py, |f| f.stats());
+        let d = PyDict::new(py);
+        d.set_item("input", st.input)?;
+        d.set_item("kept", st.kept)?;
+        d.set_item("dropped", st.dropped)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> String {
+        let (cfg, st) = self.with_inner(py, |f| (f.config(), f.stats()));
+        format!(
+            "SeriesFilter(mode={:?}, band={:?}, max_gap_ms={}, input={}, kept={}, dropped={})",
+            lossy_mode_str(cfg.mode()),
+            cfg.band(),
+            cfg.max_gap_ms(),
+            st.input,
+            st.kept,
+            st.dropped
+        )
+    }
+}
+
+/// Parses a `LossyConfig` as a validated `FilterConfig`.
+pub fn parse_filter_config(cfg: &LossyConfig) -> PyResult<tc::FilterConfig> {
+    tc::FilterConfig::from_lossy_config(&cfg.inner).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 /// Active rule-based lossy default.
@@ -1117,6 +1321,140 @@ impl LossyRule {
 impl From<tc::LossyBound> for LossyBound {
     fn from(inner: tc::LossyBound) -> Self {
         Self { inner }
+    }
+}
+
+/// Per-series age-based summary policy (`tsdb_summary_policy`).
+#[cfg_attr(not(feature = "embedded"), pyclass(frozen, skip_from_py_object, module = "tsdb_client"))]
+#[cfg_attr(feature = "embedded", pyclass(frozen, skip_from_py_object, module = "tsdb_embedded"))]
+#[derive(Clone, Copy)]
+pub struct SummaryPolicy {
+    pub inner: tc::SummaryPolicy,
+}
+
+#[pymethods]
+impl SummaryPolicy {
+    #[new]
+    #[pyo3(signature = (summarize_after_ms = 0, interval_ms = 0))]
+    fn new(summarize_after_ms: i64, interval_ms: i64) -> Self {
+        Self { inner: tc::SummaryPolicy { summarize_after_ms, interval_ms } }
+    }
+
+    /// Returns a disabled (lossless) summary policy.
+    #[staticmethod]
+    fn disabled() -> Self {
+        Self { inner: tc::SummaryPolicy::disabled() }
+    }
+
+    /// Age threshold in ms (`0` = disabled).
+    #[getter]
+    fn summarize_after_ms(&self) -> i64 {
+        self.inner.summarize_after_ms
+    }
+
+    /// Summary bucket interval in ms (`0` when disabled).
+    #[getter]
+    fn interval_ms(&self) -> i64 {
+        self.inner.interval_ms
+    }
+
+    /// True if summarization is enabled.
+    #[getter]
+    fn is_enabled(&self) -> bool {
+        self.inner.is_enabled()
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other.extract::<PyRef<'_, SummaryPolicy>>().is_ok_and(|o| o.inner == self.inner)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SummaryPolicy(summarize_after_ms={}, interval_ms={})",
+            self.inner.summarize_after_ms, self.inner.interval_ms
+        )
+    }
+}
+
+impl From<tc::SummaryPolicy> for SummaryPolicy {
+    fn from(inner: tc::SummaryPolicy) -> Self {
+        Self { inner }
+    }
+}
+
+/// Active rule-based age summary policy (`tsdb_summary_rule`).
+#[cfg_attr(not(feature = "embedded"), pyclass(frozen, module = "tsdb_client"))]
+#[cfg_attr(feature = "embedded", pyclass(frozen, module = "tsdb_embedded"))]
+pub struct SummaryRule {
+    inner: tc::SummaryRule,
+}
+
+impl From<tc::SummaryRule> for SummaryRule {
+    fn from(inner: tc::SummaryRule) -> Self {
+        Self { inner }
+    }
+}
+
+#[pymethods]
+impl SummaryRule {
+    /// Monotonic per-volume summary rule id (`>= 1`).
+    #[getter]
+    fn id(&self) -> u64 {
+        self.inner.id
+    }
+
+    /// Volume index (`0` = root).
+    #[getter]
+    fn volume(&self) -> u32 {
+        self.inner.volume
+    }
+
+    /// Rule flags (`0` = future-only, `LOSSY_RULE_EXISTING` = existing + future).
+    #[getter]
+    fn flags(&self) -> u32 {
+        self.inner.flags
+    }
+
+    /// True if the rule also applies to existing matching series.
+    #[getter]
+    fn existing(&self) -> bool {
+        (self.inner.flags & tc::LOSSY_RULE_EXISTING) != 0
+    }
+
+    /// Selector string (`all`, `prefix:...`, `name:...`, or `glob:...`).
+    #[getter]
+    fn selector(&self) -> String {
+        match &self.inner.selector {
+            tc::LossySelector::All => "all".to_owned(),
+            tc::LossySelector::Prefix(p) => format!("prefix:{p}"),
+            tc::LossySelector::Name(p) => format!("name:{p}"),
+            tc::LossySelector::Glob(p) => format!("glob:{p}"),
+        }
+    }
+
+    /// First local series id created after the rule was recorded (`0` over the network).
+    #[getter]
+    fn first_id(&self) -> u32 {
+        self.inner.first_id
+    }
+
+    /// Summary policy applied by the rule.
+    #[getter]
+    fn policy(&self) -> SummaryPolicy {
+        SummaryPolicy::from(self.inner.policy)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SummaryRule(id={}, volume={}, selector={:?}, existing={}, first_id={}, policy=SummaryPolicy(summarize_after_ms={}, interval_ms={}))",
+            self.inner.id,
+            self.inner.volume,
+            self.selector(),
+            self.existing(),
+            self.inner.first_id,
+            self.inner.policy.summarize_after_ms,
+            self.inner.policy.interval_ms
+        )
     }
 }
 
@@ -1257,8 +1595,18 @@ pub fn add_result_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LossyConfig>()?;
     m.add_class::<LossyBound>()?;
     m.add_class::<LossyRule>()?;
+    m.add_class::<SummaryPolicy>()?;
+    m.add_class::<SummaryRule>()?;
+    m.add_class::<SeriesFilter>()?;
     m.add("LOSSY_F_ABS", tc::LOSSY_F_ABS)?;
     m.add("LOSSY_F_REL", tc::LOSSY_F_REL)?;
+    m.add("LOSSY_F_DEADBAND", tc::LOSSY_F_DEADBAND)?;
+    m.add("LOSSY_F_SWINGDOOR", tc::LOSSY_F_SWINGDOOR)?;
+    m.add("LOSSY_F_SUMMARY", tc::LOSSY_F_SUMMARY)?;
+    m.add("LOSSY_F_SUMMARY_APPROX", tc::LOSSY_F_SUMMARY_APPROX)?;
+    m.add("SUMMARY_MIN_HORIZON_MS", tc::SUMMARY_MIN_HORIZON_MS)?;
+    m.add("SUMMARY_MIN_INTERVAL_MS", tc::SUMMARY_MIN_INTERVAL_MS)?;
+    m.add("SUMMARY_MAX_INTERVAL_MS", tc::SUMMARY_MAX_INTERVAL_MS)?;
     m.add("LOSSY_TS_NOW", tc::LOSSY_TS_NOW)?;
     m.add("LOSSY_TS_ALL", tc::LOSSY_TS_ALL)?;
     m.add("LOSSY_RULE_EXISTING", tc::LOSSY_RULE_EXISTING)?;

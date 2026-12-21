@@ -3037,6 +3037,8 @@ static void copy_publish(void)
         if (mem[i].ndisks)
             memcpy(mem[i].disks, m->disks, mem[i].ndisks * sizeof mem[i].disks[0]);
     }
+    uint32_t cur_triple[3];
+    meta_triple(&C.sm, cur_triple);
     s->pub = (struct cluster_copy){.applied = C.sm.applied, .applied_term = C.sm.applied_term,
                                    .restore_gen = C.sm.restore_gen, .settings_version = C.sm.settings_version,
                                    .self = self, .nmembers = nm, .nvolumes = nv,
@@ -3053,6 +3055,7 @@ static void copy_publish(void)
                                    .backup_id = C.sm.backup_id,
                                    .last_backup_id = C.sm.last_backup_id,
                                    .last_backup_ms = C.sm.last_backup_ms,
+                                   .triple = {cur_triple[0], cur_triple[1], cur_triple[2]},
                                    .members = mem, .volumes = vols};
     s->bytes = bytes;
     atomic_init(&s->refs, 1);

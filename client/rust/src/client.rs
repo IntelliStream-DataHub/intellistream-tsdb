@@ -24,21 +24,22 @@ use crate::SeriesId;
 use crate::auth::{self, PASSWORD_MAX, Rights, Scram, Selector, User};
 use crate::calendar;
 use crate::error::{Error, Result, Status};
+use crate::filter::{FilterConfig, SeriesFilter};
 use crate::ha::{self, DEFAULT_RETRY_BUDGET, ErrorInfo, MOVED_HANDOFF, Topology};
 use crate::keepalive::{self, KeepAlive};
 use crate::pack;
 use crate::protocol::extend_i64s;
 use crate::protocol::{
     BUCKET_ROW, Cursor, EXACT, FrameBuf, HELLO_AUTH, IDEMP, IDEMP_HEADER, LOSSY_HISTORY_MAX, LOSSY_MULTI_MAX,
-    LOSSY_WIRE_REC, MANY_SERIES, MAX_FRAME, MULTI_PREFIX, Op, PACKED, PROTOCOL_MIN, PROTOCOL_VERSION, REPLACE_HEADER,
-    REPLY_HEADER, SCRAM_SHA256, SCRAM_SHA256_PLUS, SERIES_LIST_MAX, SPREAD, SPREAD_ROW, TWA_HEADER, TWA_ROW,
-    USER_SUPERUSER, VALID, VALUES_CHUNK_HEADER,
+    LOSSY_WIRE_REC, MANY_SERIES, MAX_FRAME, MULTI_PREFIX, Op, PACKED, PROTOCOL_MIN, PROTOCOL_VERSION, QFIELDS_APPROX,
+    REPLACE_HEADER, REPLY_HEADER, SCRAM_SHA256, SCRAM_SHA256_PLUS, SERIES_LIST_MAX, SPREAD, SPREAD_ROW, TWA_F_APPROX,
+    TWA_HEADER, TWA_ROW, USER_SUPERUSER, VALID, VALUES_CHUNK_HEADER,
 };
 use crate::tls::{self, ReconnectOptions, TlsOptions, Transport};
 use crate::types::{
-    Bucket, Group, LOSSY_RULE_ALL_VOLUMES, LOSSY_RULE_EXISTING, LOSSY_RULE_PAT_MAX, LossyBound, LossyConfig,
-    LossyMode, LossyRule, LossySelector, Order, Points, QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS,
-    SeriesInfo, SeriesListPage, SpreadBucket, Stats, TwaBucket, TwaOpts, WRITE_EXACT,
+    Bucket, Group, LOSSY_RULE_ALL_VOLUMES, LOSSY_RULE_EXISTING, LOSSY_RULE_PAT_MAX, LOSSY_TS_NOW, LossyBound,
+    LossyConfig, LossyMode, LossyRule, LossySelector, Order, Points, QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS,
+    SeriesInfo, SeriesListPage, SpreadBucket, Stats, SummaryPolicy, SummaryRule, TwaBucket, TwaOpts, WRITE_EXACT,
 };
 use crate::value::{Bitmap, Column, ColumnRef, Native, Value, ValueType};
 
@@ -2059,7 +2060,7 @@ impl Client {
     /// The timestamp of the first (`Asc`) or last (`Desc`) row of `series` in `[start, end)`.
     fn edge_ts(&mut self, series: SeriesId, start: i64, end: i64, order: Order) -> Result<Option<i64>> {
         let mut ts = None;
-        self.values_stream(series, start, end, QueryOpts { order, limit: Some(1) }, |chunk| {
+        self.values_stream(series, start, end, QueryOpts { order, limit: Some(1), approximate: false }, |chunk| {
             if chunk.n > 0 {
                 ts = Some(i64::from_le_bytes(chunk.ts[..8].try_into().expect("8 bytes")));
                 return Ok(ControlFlow::Break(()));
@@ -2119,9 +2120,15 @@ impl Client {
         end: i64,
         b: &[i64],
         opts: QueryOpts,
-        fields: u8,
+        mut fields: u8,
     ) -> Result<bool> {
         check_bounds(b)?;
+        if opts.approximate {
+            if self.server_version() < 17 {
+                return Err(Error::Server(Status::Invalid));
+            }
+            fields |= QFIELDS_APPROX;
+        }
         let Some(limit) = opts.wire_limit() else {
             self.wait_inner()?;
             return Ok(false);
@@ -2170,8 +2177,14 @@ impl Client {
         interval: i64,
         group: Option<&Group>,
         opts: QueryOpts,
-        fields: u8,
+        mut fields: u8,
     ) -> Result<bool> {
+        if opts.approximate {
+            if self.server_version() < 17 {
+                return Err(Error::Server(Status::Invalid));
+            }
+            fields |= QFIELDS_APPROX;
+        }
         let tz = wire_str("time zone", group.and_then(|g| g.timezone.as_deref()).unwrap_or(""), true)?;
         let Some(limit) = opts.wire_limit() else {
             self.wait_inner()?;
@@ -2390,6 +2403,9 @@ impl Client {
         if b.len() > (MAX_FRAME - 64 - TWA_HEADER) / 8 {
             return Err(Error::InvalidArgument(format!("{} bucket bounds", b.len())));
         }
+        if opts.approximate && self.server_version() < 17 {
+            return Err(Error::Server(Status::Invalid));
+        }
         self.wait_inner()?;
         let Some(limit) = opts.query_opts().wire_limit() else {
             return Ok(Vec::new());
@@ -2401,7 +2417,7 @@ impl Client {
                 .u8(opts.method as u8)
                 .u8((opts.order == Order::Desc) as u8)
                 .u8(unit)
-                .u8(0)
+                .u8(if opts.approximate { TWA_F_APPROX } else { 0 })
                 .i64(opts.max_gap_ms)
                 .u64(limit)
                 .i64(interval)
@@ -2540,6 +2556,10 @@ impl Client {
 
     // ---------------------------------------------------------------- lossy (protocol 17)
 
+    pub(crate) fn server_version(&self) -> u32 {
+        self.server_version.unwrap_or(0)
+    }
+
     fn require_v17(&mut self) -> Result<()> {
         if self.server_version.unwrap_or(0) < 17 {
             return Err(Error::Server(Status::Invalid));
@@ -2551,16 +2571,29 @@ impl Client {
         if cfg.exp < i8::MIN as i32 || cfg.exp > i8::MAX as i32 {
             return Err(Error::Server(Status::Invalid));
         }
-        let band = if cfg.mode == LossyMode::Bound { cfg.band } else { 0.0 };
+        let is_flt = matches!(cfg.mode, LossyMode::Deadband | LossyMode::SwingDoor);
+        let band = if cfg.mode == LossyMode::Bound || is_flt { cfg.band } else { 0.0 };
         if cfg.mode == LossyMode::Bound && (!band.is_finite() || band <= 0.0) {
             return Err(Error::Server(Status::Invalid));
         }
+        if is_flt {
+            if cfg.exp != 0 || cfg.max_gap_ms < 0 || !band.is_finite() || band < 0.0 {
+                return Err(Error::Server(Status::Invalid));
+            }
+            if band == 0.0 && band.to_bits() != 0 {
+                return Err(Error::Server(Status::Invalid));
+            }
+        } else if cfg.max_gap_ms != 0 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let mg = if is_flt { cfg.max_gap_ms } else { 0 };
         f.u8(cfg.mode as u8)
             .u8(cfg.exp as i8 as u8)
             .u16(0)
             .u32(0)
             .i64(cfg.from_ts)
-            .u64(band.to_bits());
+            .u64(band.to_bits())
+            .i64(mg);
         Ok(())
     }
 
@@ -2571,12 +2604,20 @@ impl Client {
         let _r1 = r.u32()?;
         let from_ts = r.i64()?;
         let band = r.f64()?;
+        let max_gap_ms = r.i64()?;
         let mode = LossyMode::from_code(mode_b)
             .ok_or_else(|| Error::Protocol(format!("unknown lossy mode {mode_b}")))?;
+        let is_flt = matches!(mode, LossyMode::Deadband | LossyMode::SwingDoor);
         if mode == LossyMode::Bound && (!band.is_finite() || band <= 0.0) {
             return Err(Error::Protocol("invalid lossy bound band".into()));
         }
-        Ok(LossyConfig { mode, exp, band, from_ts })
+        if is_flt && (exp != 0 || max_gap_ms < 0 || !band.is_finite() || band < 0.0) {
+            return Err(Error::Protocol("invalid lossy filter params".into()));
+        }
+        if !is_flt && max_gap_ms != 0 {
+            return Err(Error::Protocol("nonzero max_gap_ms on non-filter lossy mode".into()));
+        }
+        Ok(LossyConfig { mode, exp, band, from_ts, max_gap_ms })
     }
 
     /// Creates a series with opt-in error-bounded lossy compression (`SERIES_CREATE_LOSSY`, protocol 17).
@@ -2656,6 +2697,48 @@ impl Client {
         })
     }
 
+    /// Creates a float32/float64 series declaring a client-side deadband or swinging-door filter
+    /// (`SERIES_CREATE_LOSSY`, protocol 17).
+    pub fn create_series_filtered(
+        &mut self,
+        name: &str,
+        value_type: ValueType,
+        path: Option<&str>,
+        flags: u32,
+        filter: &FilterConfig,
+    ) -> Result<SeriesId> {
+        self.create_lossy_series(name, value_type, path, flags, &filter.to_lossy_config())
+    }
+
+    /// Declares a client-side deadband or swinging-door filter on an existing float series
+    /// (`SERIES_LOSSY_SET` with `LOSSY_TS_NOW`, protocol 17). Returns the durable effective `from_ts`.
+    pub fn declare_filter(&mut self, series: SeriesId, filter: &FilterConfig) -> Result<i64> {
+        let cfg = filter.to_lossy_config().from_ts(LOSSY_TS_NOW);
+        self.set_lossy(series, &cfg)
+    }
+
+    /// Filters a float32/float64 column through `filter` (optionally flushing the pending swinging-door
+    /// sample at the end) and inserts the kept rows into `series`. Returns the number of kept rows sent.
+    ///
+    /// Filter state is only committed if the insert succeeds, so failed inserts can be retried cleanly
+    /// without losing pending or anchor samples.
+    pub fn insert_series_filtered<'a>(
+        &mut self,
+        series: SeriesId,
+        filter: &mut SeriesFilter,
+        ts: &[i64],
+        values: impl Into<ColumnRef<'a>>,
+        flush: bool,
+    ) -> Result<usize> {
+        let mut staged = filter.clone();
+        let (out_ts, out_col) = staged.filter_column(ts, values.into(), flush)?;
+        if !out_ts.is_empty() {
+            self.insert_series_values(series, &out_ts, &out_col)?;
+        }
+        *filter = staged;
+        Ok(out_ts.len())
+    }
+
     /// Sends one `SERIES_LOSSY_SET_MULTI` frame (`<= LOSSY_MULTI_MAX`, already duplicate-checked).
     pub(crate) fn set_lossy_multi_frame(&mut self, series: &[SeriesId], lossy: &LossyConfig) -> Result<Vec<i64>> {
         self.require_v17()?;
@@ -2664,7 +2747,9 @@ impl Client {
         }
         let mut rec = FrameBuf::default();
         Self::write_lossy_rec(&mut rec, lossy)?;
-        let band = if lossy.mode == LossyMode::Bound { lossy.band } else { 0.0 };
+        let is_flt = matches!(lossy.mode, LossyMode::Deadband | LossyMode::SwingDoor);
+        let band = if lossy.mode == LossyMode::Bound || is_flt { lossy.band } else { 0.0 };
+        let mg = if is_flt { lossy.max_gap_ms } else { 0 };
         self.run(|c| {
             c.request(Op::SeriesLossySetMulti, |f| {
                 f.u32(series.len() as u32)
@@ -2673,6 +2758,7 @@ impl Client {
                     .u16(0)
                     .i64(lossy.from_ts)
                     .u64(band.to_bits())
+                    .i64(mg)
                     .sids(series);
             })?;
             if c.body.len() != series.len() * 8 {
@@ -2804,6 +2890,8 @@ impl Client {
         }
         let kind = selector.kind();
         let cfg = *cfg;
+        let mut check = FrameBuf::default();
+        Self::write_lossy_rec(&mut check, &cfg)?;
         self.run(|c| {
             c.request(Op::LossyRuleAdd, |f| {
                 f.u32(volume).u32(kind).u32(flags).u16(pat.len() as u16).u16(0);
@@ -2864,6 +2952,135 @@ impl Client {
                 let selector = LossySelector::from_parts(sel_kind, pat)
                     .ok_or_else(|| Error::Protocol("LOSSY_RULE_LIST bad selector kind".into()))?;
                 out.push(LossyRule { id, volume: vol, flags, selector, first_id, config });
+            }
+            end(&r)?;
+            Ok(out)
+        })
+    }
+
+    // --------------------------------------------------------- age summaries (protocol 17)
+
+    /// Sets or disables (`summarize_after_ms == 0 && interval_ms == 0`) the age-based summary policy
+    /// of `series` (`SERIES_SUMMARY_SET`, protocol 17).
+    pub fn series_set_summary(&mut self, series: SeriesId, policy: &SummaryPolicy) -> Result<()> {
+        self.require_v17()?;
+        let policy = *policy;
+        self.run(|c| {
+            c.request(Op::SeriesSummarySet, |f| {
+                f.u64(series).i64(policy.summarize_after_ms).i64(policy.interval_ms);
+            })?;
+            end(&Cursor::new(&c.body))
+        })
+    }
+
+    /// Returns the active age-based summary policy of `series` (`SERIES_SUMMARY_GET`, protocol 17).
+    pub fn series_summary(&mut self, series: SeriesId) -> Result<SummaryPolicy> {
+        self.require_v17()?;
+        self.run_read(|c| {
+            c.request(Op::SeriesSummaryGet, |f| {
+                f.u64(series);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let summarize_after_ms = r.i64()?;
+            let interval_ms = r.i64()?;
+            end(&r)?;
+            Ok(SummaryPolicy { summarize_after_ms, interval_ms })
+        })
+    }
+
+    /// Adds a rule-based age summary policy (`SUMMARY_RULE_ADD`, protocol 17).
+    /// Pass `volume = LOSSY_RULE_ALL_VOLUMES` for all volumes (`0` targets the root volume).
+    /// Returns the created rule id when adding to a single volume, or `0` for `LOSSY_RULE_ALL_VOLUMES`.
+    pub fn summary_rule_add(
+        &mut self,
+        volume: u32,
+        selector: &LossySelector,
+        policy: &SummaryPolicy,
+        flags: u32,
+    ) -> Result<u64> {
+        self.require_v17()?;
+        if (flags & !LOSSY_RULE_EXISTING) != 0 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let pat = selector.pattern().as_bytes();
+        if pat.len() >= LOSSY_RULE_PAT_MAX || pat.contains(&0) {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let kind = selector.kind();
+        let policy = *policy;
+        self.run(|c| {
+            c.request(Op::SummaryRuleAdd, |f| {
+                f.u32(volume)
+                    .u32(kind)
+                    .u32(flags)
+                    .u32(pat.len() as u32)
+                    .i64(policy.summarize_after_ms)
+                    .i64(policy.interval_ms)
+                    .bytes(pat);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let cnt = r.u32()? as usize;
+            let mut rid = 0u64;
+            for i in 0..cnt {
+                let _vol = r.u32()?;
+                let id = r.u64()?;
+                if i == 0 && volume != LOSSY_RULE_ALL_VOLUMES && cnt == 1 {
+                    rid = id;
+                }
+            }
+            end(&r)?;
+            Ok(rid)
+        })
+    }
+
+    /// Drops an active summary rule by id on `volume` (`SUMMARY_RULE_DROP`, protocol 17).
+    pub fn summary_rule_drop(&mut self, volume: u32, rule_id: u64) -> Result<()> {
+        self.require_v17()?;
+        if rule_id == 0 || volume >= LOSSY_RULE_ALL_VOLUMES {
+            return Err(Error::Server(Status::Invalid));
+        }
+        self.run(|c| {
+            c.request(Op::SummaryRuleDrop, |f| {
+                f.u32(volume).u64(rule_id);
+            })?;
+            end(&Cursor::new(&c.body))
+        })
+    }
+
+    /// Lists active summary rules on `volume` (or `LOSSY_RULE_ALL_VOLUMES`) (`SUMMARY_RULE_LIST`, protocol 17).
+    pub fn summary_rule_list(&mut self, volume: u32) -> Result<Vec<SummaryRule>> {
+        self.require_v17()?;
+        self.run_read(|c| {
+            c.request(Op::SummaryRuleList, |f| {
+                f.u32(volume);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let cnt = r.u32()? as usize;
+            let mut out = Vec::with_capacity(cnt.min(4096));
+            for _ in 0..cnt {
+                let id = r.u64()?;
+                let vol = r.u32()?;
+                let sel_kind = r.u32()?;
+                let flags = r.u32()?;
+                let pat_len = r.u32()? as usize;
+                let summarize_after_ms = r.i64()?;
+                let interval_ms = r.i64()?;
+                if pat_len >= LOSSY_RULE_PAT_MAX {
+                    return Err(Error::Protocol("SUMMARY_RULE_LIST bad pattern length".into()));
+                }
+                let raw = r.take(pat_len)?;
+                let pat = String::from_utf8(raw.to_vec())
+                    .map_err(|_| Error::Protocol("SUMMARY_RULE_LIST non-UTF8 pattern".into()))?;
+                let selector = LossySelector::from_parts(sel_kind, pat)
+                    .ok_or_else(|| Error::Protocol("SUMMARY_RULE_LIST bad selector kind".into()))?;
+                out.push(SummaryRule {
+                    id,
+                    volume: vol,
+                    flags,
+                    selector,
+                    first_id: 0,
+                    policy: SummaryPolicy { summarize_after_ms, interval_ms },
+                });
             }
             end(&r)?;
             Ok(out)
@@ -3070,13 +3287,17 @@ impl Client {
                 max_abs_error: 0.0,
                 max_rel_error: 0.0,
                 lossy_flags: 0,
+                rows_from_summary: 0,
+                granules_from_summary: 0,
             };
-            // P7: protocol 17 servers return 112 bytes; protocol 16 servers return 88 bytes.
-            if c.body.len() == 112 {
+            // P7: protocol 17 servers return 128 bytes; protocol 16 servers return 88 bytes.
+            if c.body.len() == 128 {
                 st.max_abs_error = r.f64()?;
                 st.max_rel_error = r.f64()?;
                 st.lossy_flags = r.u32()?;
                 let _pad = r.u32()?;
+                st.rows_from_summary = r.u64()?;
+                st.granules_from_summary = r.u64()?;
             }
             end(&r)?;
             Ok(st)

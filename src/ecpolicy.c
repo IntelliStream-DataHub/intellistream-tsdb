@@ -1268,5 +1268,156 @@ size_t ecpolicy_pick_reencode(eng *db, int64_t now, int64_t *key, part **sel, si
             part_unref(cand_parts[i]);
     free(cand_parts);
     free(runs);
+    if (picked > 0 || !atomic_load_explicit(&db->has_summary, memory_order_acquire))
+        return picked;
+
+    /* Trigger 3 (D4, docs/design-lossy.md §7.3): settled .ec partitions holding raw (non-GT_SUMMARY) granules
+     * eligible for summarization past sum_horizon. Allows single-.ec-part keys (hi_i - lo_i >= 1).
+     * Throttled to once per second when nothing is due, and cached per part via (sum_gen, sum_next_ms).
+     * Lock order: flush_lock > db->lock > buf_lock > lossy_rw. */
+    struct timespec smono;
+    clock_gettime(CLOCK_MONOTONIC, &smono);
+    int64_t smono_ms = (int64_t)smono.tv_sec * 1000 + smono.tv_nsec / 1000000;
+    pthread_mutex_lock(&ps->pmu);
+    int64_t prev_scan = ps->last_sum_scan_ms;
+    pthread_mutex_unlock(&ps->pmu);
+    if (prev_scan != 0 && smono_ms >= prev_scan && smono_ms - prev_scan < 1000)
+        return 0;
+    uint32_t cur_gen = atomic_load_explicit(&db->sum_gen, memory_order_acquire);
+
+    pthread_mutex_lock(&db->flush_lock);
+    cls_wtail_sort_listed(db);
+    pthread_mutex_lock(&db->lock);
+    for (size_t a = 0; a < db->nparts && picked == 0;) {
+        size_t b = a + 1;
+        int64_t k = db->parts[a]->partition;
+        while (b < db->nparts && db->parts[b]->partition == k)
+            b++;
+        size_t lo_i = a, hi_i = b;
+        a = b;
+        if (partition_dropping(db, k) || rfailed_recently(&snap, k, now) || eckeep_key_pending(db, k))
+            continue;
+        if (cluster && expires_within(db, lo_i, hi_i, now, margin))
+            continue;
+        bool blocked = false, has_ec = false, any_due = false;
+        size_t first_young = hi_i, last_ec = lo_i;
+        for (size_t i = lo_i; i < hi_i; i++) {
+            const part *p = db->parts[i];
+            blocked |= p->settling || atomic_load(&p->damaged) || (cluster && p->merging);
+            if (p->sum_gen != cur_gen || now >= p->sum_next_ms)
+                any_due = true;
+            if (part_is_real_ec(p)) {
+                has_ec = true;
+                last_ec = i;
+            } else if (first_young == hi_i) {
+                first_young = i;
+            }
+        }
+        if (blocked || !has_ec || !any_due)
+            continue;
+        for (size_t r = lo_i; r < hi_i && picked == 0;) {
+            while (r < hi_i && !reencodeable(db->parts[r]))
+                r++;
+            size_t r_lo = r;
+            while (r < hi_i && reencodeable(db->parts[r]))
+                r++;
+            size_t r_hi = r;
+            if (r_lo == r_hi)
+                continue;
+            if (cluster && !(r_lo <= last_ec && last_ec < r_hi && r_lo <= first_young))
+                continue;
+            size_t wlo = SIZE_MAX, whi = 0;
+            sum_sel_plan sp = {0};
+            if (cluster) {
+                size_t start = r_lo;
+                size_t end = last_ec + 1;
+                if (end - start <= limit && span_fits(db->parts, start, end - 1, limit, max_bytes)) {
+                    uint64_t sum = 0;
+                    for (size_t j = start; j < end; j++)
+                        sum += part_data_bytes(db->parts[j]);
+                    while (end < r_hi && end - start < limit) {
+                        uint64_t sz = part_data_bytes(db->parts[end]);
+                        if (sz > max_bytes - sum)
+                            break;
+                        sum += sz;
+                        end++;
+                    }
+                    if (start == lo_i && end == hi_i && 1 + (hi_i - end) <= MK_FILES_MAX) {
+                        bool span_due = false;
+                        for (size_t j = start; j < end; j++)
+                            if (db->parts[j]->sum_gen != cur_gen || now >= db->parts[j]->sum_next_ms)
+                                span_due = true;
+                        if (span_due) {
+                            bool elig = false;
+                            if (sum_build_plan_for_parts_locked(db, db->parts + start, end - start, now, &sp, &elig) ==
+                                    0 &&
+                                elig) {
+                                bool sw = false;
+                                if (!sum_key_is_open_locked(db, db->parts + start, end - start, now, &sp, &sw)) {
+                                    wlo = start;
+                                    whi = end;
+                                }
+                            }
+                            sum_sel_plan_free(&sp);
+                        }
+                    }
+                }
+            } else {
+                for (size_t i = r_lo; i < r_hi && wlo == SIZE_MAX; i++) {
+                    if (!part_is_real_ec(db->parts[i]))
+                        continue;
+                    if (db->parts[i]->sum_gen == cur_gen && now < db->parts[i]->sum_next_ms)
+                        continue;
+                    bool elig = false;
+                    if (sum_build_plan_for_parts_locked(db, db->parts + i, 1, now, &sp, &elig) == 0 && elig) {
+                        size_t start = i, end = i + 1;
+                        uint64_t sum = part_data_bytes(db->parts[i]);
+                        if (sum <= max_bytes) {
+                            while (end < r_hi && end - start < limit) {
+                                uint64_t sz = part_data_bytes(db->parts[end]);
+                                if (sz > max_bytes - sum)
+                                    break;
+                                sum += sz;
+                                end++;
+                            }
+                            while (start > r_lo && end - start < limit) {
+                                uint64_t sz = part_data_bytes(db->parts[start - 1]);
+                                if (sz > max_bytes - sum)
+                                    break;
+                                sum += sz;
+                                start--;
+                            }
+                            sum_sel_plan_free(&sp);
+                            bool elig2 = false;
+                            if (start == lo_i && end == hi_i &&
+                                sum_build_plan_for_parts_locked(db, db->parts + start, end - start, now, &sp, &elig2) ==
+                                    0 &&
+                                elig2) {
+                                bool sw = false;
+                                if (!sum_key_is_open_locked(db, db->parts + start, end - start, now, &sp, &sw)) {
+                                    wlo = start;
+                                    whi = end;
+                                }
+                            }
+                        }
+                    }
+                    sum_sel_plan_free(&sp);
+                }
+            }
+            if (wlo != SIZE_MAX) {
+                picked = whi - wlo;
+                for (size_t i = 0; i < picked; i++) {
+                    sel[i] = db->parts[wlo + i];
+                    part_ref(sel[i]);
+                }
+                *key = k;
+            }
+        }
+    }
+    pthread_mutex_unlock(&db->lock);
+    pthread_mutex_unlock(&db->flush_lock);
+    pthread_mutex_lock(&ps->pmu);
+    ps->last_sum_scan_ms = picked > 0 ? 0 : smono_ms;
+    pthread_mutex_unlock(&ps->pmu);
     return picked;
 }

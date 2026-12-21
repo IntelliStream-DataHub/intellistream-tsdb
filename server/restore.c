@@ -939,7 +939,7 @@ static int validate_wal_segment(int dfd, const char *name, uint64_t p_bound, uin
             }
             if (last > *max_fno)
                 *max_fno = last;
-            if (wr.kind == WAL_KIND_MARKER && !mk_type_admitted(wr.mtype, false, false))
+            if (wr.kind == WAL_KIND_MARKER && !mk_type_admitted_ex(wr.mtype, wr.mflags, false, false))
                 *has_ec_mk = true;
             pos += sz;
         }
@@ -1127,7 +1127,8 @@ static int rewrite_staged_meta(int dfd, uint32_t volume, const struct snap_ident
     unsigned in_feats = 0;
     meta_requires_parse(in, &in_feats, NULL, 0);
     bool keep_lossy = (in_feats & META_REQ_LOSSY) != 0 || faccessat(dfd, "LOSSY", F_OK, 0) == 0;
-    if (keep_feed || want_ec || want_tier || keep_lossy) {
+    bool keep_lossyfilter = (in_feats & META_REQ_LOSSYFILTER) != 0;
+    if (keep_feed || want_ec || want_tier || keep_lossy || keep_lossyfilter) {
         char req[128] = "";
         if (keep_feed)
             strcat(req, "feed");
@@ -1145,6 +1146,11 @@ static int rewrite_staged_meta(int dfd, uint32_t volume, const struct snap_ident
             if (req[0])
                 strcat(req, ",");
             strcat(req, "lossy");
+        }
+        if (keep_lossyfilter) {
+            if (req[0])
+                strcat(req, ",");
+            strcat(req, "lossyfilter");
         }
         w = snprintf(out + o, sizeof out - o, "requires=%s\n", req);
         if (w < 0 || (size_t)w >= sizeof out - o)

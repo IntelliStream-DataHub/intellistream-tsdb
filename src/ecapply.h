@@ -32,6 +32,13 @@ int ecapply_cold(struct eng *db, uint64_t pos, const mk *m);
 int ecapply_cold_decide(struct eng *db, int64_t key, const uint8_t *oids, uint32_t n);
 int ecapply_cold_decide_ex(struct eng *db, int64_t key, const uint8_t *oids, uint32_t n, const uint8_t *retired,
                            uint32_t nretired);
+/* Recovery decision for MK_COLD_SUMMARY (nobjs == 0, nretired == 0, nfiles >= 1 of kind MK_FILE_Y):
+ * 1 done (key dropped or every summary part's index_hash is listed), 0 not done (re-apply). */
+int ecapply_cold_decide_summary(struct eng *db, const mk_cold *c);
+/* Retires old .part files already renamed to retired_<name> by an MK_COLD_SUMMARY swap. Caller holds db->lock:
+ * when obsolete_part_lifetime_s <= 0, marks each part retired+obsolete so the last part_unref unlinks it safely;
+ * otherwise adds retired_<name> to the graveyard for delayed deletion. */
+void ecapply_summary_retire(struct eng *db, struct part *const *own, size_t nown);
 /* Around a settle's swap (src/ecswap.c, ec_swap_commit: the inputs `in`, their .ec parts `ec`, n of each). */
 /* ecapply_swap_pre sets *logged (first, also when it fails) when a committed COLD marker names the swap's objects (every
  * swap of a cluster ec volume, leader or replica): ec_swap_commit then never hands them to r7-gc or back to its caller;

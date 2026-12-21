@@ -180,8 +180,23 @@ bool quant_cfg_valid(int type, const quant_cfg *cfg)
     if (!cfg)
         return false;
     if (cfg->mode == QUANT_NONE)
-        return cfg->exp == 0 && cfg->band == 0.0;
+        return cfg->exp == 0 && cfg->band == 0.0 && cfg->max_gap_ms == 0;
     if (type != TSDB_FLOAT32 && type != TSDB_FLOAT64)
+        return false;
+    if (quant_mode_is_filter(cfg->mode)) {
+        if (cfg->exp != 0 || cfg->max_gap_ms < 0)
+            return false;
+        if (!isfinite(cfg->band) || !(cfg->band >= 0.0))
+            return false;
+        if (cfg->band == 0.0) {
+            uint64_t bb;
+            memcpy(&bb, &cfg->band, 8);
+            if (bb != 0)
+                return false; /* reject -0.0 for canonical encoding */
+        }
+        return true;
+    }
+    if (cfg->max_gap_ms != 0)
         return false;
     if (cfg->mode == QUANT_STEP10 || cfg->mode == QUANT_STEP2) {
         if (cfg->band != 0.0)
@@ -222,7 +237,7 @@ double quant_abs_error(int type, const quant_cfg *cfg)
 {
     if (!cfg)
         return 0.0;
-    if (cfg->mode == QUANT_BOUND)
+    if (cfg->mode == QUANT_BOUND || quant_mode_is_filter(cfg->mode))
         return cfg->band;
     if (cfg->mode == QUANT_STEP10 || cfg->mode == QUANT_STEP2)
         return 0.5 * quant_step_of(type, cfg);
@@ -778,7 +793,7 @@ static void step_f64_vec(const double *in, double *out, size_t n, double scale, 
 static __attribute__((noinline)) void quant_f32_nearest(const float *in, float *out, size_t n, const quant_cfg *cfg,
                                                         int mut)
 {
-    if (!cfg || cfg->mode == QUANT_NONE) {
+    if (!cfg || cfg->mode == QUANT_NONE || quant_mode_is_filter(cfg->mode)) {
         if (out != in && n)
             memcpy(out, in, n * sizeof(float));
         return;
@@ -807,7 +822,7 @@ static __attribute__((noinline)) void quant_f32_nearest(const float *in, float *
 static __attribute__((noinline)) void quant_f64_nearest(const double *in, double *out, size_t n, const quant_cfg *cfg,
                                                         int mut)
 {
-    if (!cfg || cfg->mode == QUANT_NONE) {
+    if (!cfg || cfg->mode == QUANT_NONE || quant_mode_is_filter(cfg->mode)) {
         if (out != in && n)
             memcpy(out, in, n * sizeof(double));
         return;

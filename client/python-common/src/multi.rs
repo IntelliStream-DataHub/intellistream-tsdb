@@ -17,7 +17,7 @@ use ::tsdb_client as tc;
 use tc::{Bitmap, Column, ValueType, Values};
 
 use crate::arrays::{Buckets, Cols, TwaBuckets, use_numpy, vec_to_py};
-use crate::{TsdbError, column_to_py, group, opts, ts_column, twa_opts};
+use crate::{TsdbError, column_to_py, group, opts, ts_column, twa_opts_ex};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -164,13 +164,20 @@ impl Req {
     }
 
     pub fn twa(mut self, method: &str, max_gap_ms: i64) -> PyResult<Req> {
-        self.twa = twa_opts(
+        self.twa = twa_opts_ex(
             method,
             max_gap_ms,
             if self.opts.order == tc::Order::Desc { "desc" } else { "asc" },
             self.opts.limit,
+            self.opts.approximate,
         )?;
         Ok(self)
+    }
+
+    pub fn approximate(mut self, yes: bool) -> Req {
+        self.opts.approximate = yes;
+        self.twa.approximate = yes;
+        self
     }
 
     pub fn threshold(mut self, threshold: u64) -> Req {

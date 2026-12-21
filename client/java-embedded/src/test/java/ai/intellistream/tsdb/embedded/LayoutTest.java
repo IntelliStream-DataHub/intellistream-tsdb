@@ -82,7 +82,8 @@ class LayoutTest {
                 assertTrue(!(m instanceof GroupLayout) || m.equals(Native.BUCKET.withName(m.name().get()))
                         || m.equals(Native.QUERY_OPTS.withName(m.name().get()))
                         || m.equals(Native.TWA_OPTS.withName(m.name().get()))
-                        || m.equals(Native.VALUES.withName(m.name().get())), field + ": flat structs only");
+                        || m.equals(Native.VALUES.withName(m.name().get()))
+                        || m.equals(Native.SUMMARY_POLICY.withName(m.name().get())), field + ": flat structs only");
             }
         }
         for (String k : c.keySet())
@@ -104,6 +105,7 @@ class LayoutTest {
         assertEquals((long) Native.MULTI_TRIM_LO, c.get("multi.TRIM_LO"));
         assertEquals((long) Native.MULTI_TRIM_HI, c.get("multi.TRIM_HI"));
         assertEquals((long) Native.ABI_VERSION, c.get("abi.VERSION"), "TSDB_ABI_VERSION: the binding is out of date");
+        assertEquals((long) ai.intellistream.tsdb.QueryOptions.QOPT_APPROXIMATE, c.get("qopt.APPROXIMATE"));
         assertEquals(0L, c.get("order.ASC"));
         assertEquals(1L, c.get("order.DESC"));
         assertEquals(6, c.keySet().stream().filter(k -> k.startsWith("type.")).count(), "a C type Java lacks");
@@ -113,9 +115,12 @@ class LayoutTest {
                     "tsdb_struct_kind of " + Native.ALL_STRUCTS[i].name().orElseThrow());
     }
 
-    /** Every struct Native lays out; each has a tsdb_struct_kind. */
+    /** Every struct Native lays out (ABI structs plus Phase D summary structs). */
     private static List<StructLayout> structs() {
-        return List.of(Native.ALL_STRUCTS);
+        List<StructLayout> out = new ArrayList<>(List.of(Native.ALL_STRUCTS));
+        out.add(Native.SUMMARY_POLICY);
+        out.add(Native.SUMMARY_RULE);
+        return out;
     }
 
     private static String include() {

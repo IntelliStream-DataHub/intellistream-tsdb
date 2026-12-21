@@ -48,8 +48,9 @@ typedef struct eng eng;
  * instead). The files are otherwise those of 9; a part written by this release says FORMAT_VERSION in its header and
  * footer. Databases of older versions are refused: export with the release that wrote them and import here.
  * 11: BLK_INT_FOR, BLK_BOOL_PACK, BLK_TS_FOR_BP, dividing scales, and 6-bit codec kind; 12: BLK_QUANT_STEP (kind 21,
- * lossless arbitrary-step integer-grid / constant-slope-RLE float32/float64 block codec for Option B lossy). */
-#define FORMAT_VERSION 12
+ * lossless arbitrary-step integer-grid / constant-slope-RLE float32/float64 block codec for Option B lossy);
+ * 13: summary granules (GT_SUMMARY, exact 64-bit summary end-row and last-non-null index fields GF_SFIRST..GF_SLNNVAL). */
+#define FORMAT_VERSION 13
 #ifdef TSDB_TEST_BUMP_FORMAT_DISK
 #if !defined(TSDB_TEST_HOOKS) || defined(RELEASE) || defined(TSDB_RELEASE)
 #error "TSDB_TEST_BUMP_FORMAT_DISK must not be enabled in release builds"
@@ -230,11 +231,13 @@ static inline void slot_put(void *v, size_t w, size_t i, uint64_t x)
 typedef struct qstats {
     atomic_uint_fast64_t rows_decoded, rows_from_stats, memtable_rows, bytes_read, young_bytes_read;
     atomic_uint_fast64_t parts, granules, granules_from_stats;
+    atomic_uint_fast64_t rows_from_summary, granules_from_summary;
     atomic_uint_fast64_t lossy_abs_bits, lossy_rel_bits, lossy_flags;
     bool unshared; /* thread-private worker accumulator: avoids lock xadd on every granule */
 } qstats;
 extern __thread qstats *cur_qstats;
 extern __thread bool cur_qstats_probe; /* true during internal timestamp probes (A4d): never note lossy bounds */
+extern __thread uint32_t cur_qopt_flags; /* TSDB_QOPT_* for the calling thread's active query */
 static inline void qstats_max_double(atomic_uint_fast64_t *slot, double v, bool unshared)
 {
     if (!(v > 0.0))
@@ -305,6 +308,10 @@ static inline void qstats_fold(qstats *dst, const qstats *src)
         atomic_fetch_add_explicit(&dst->granules, v, memory_order_relaxed);
     if ((v = atomic_load_explicit(&src->granules_from_stats, memory_order_relaxed)))
         atomic_fetch_add_explicit(&dst->granules_from_stats, v, memory_order_relaxed);
+    if ((v = atomic_load_explicit(&src->rows_from_summary, memory_order_relaxed)))
+        atomic_fetch_add_explicit(&dst->rows_from_summary, v, memory_order_relaxed);
+    if ((v = atomic_load_explicit(&src->granules_from_summary, memory_order_relaxed)))
+        atomic_fetch_add_explicit(&dst->granules_from_summary, v, memory_order_relaxed);
     if ((v = atomic_load_explicit(&src->lossy_flags, memory_order_relaxed))) {
         double a = 0.0, r = 0.0;
         uint64_t ab = atomic_load_explicit(&src->lossy_abs_bits, memory_order_relaxed);
@@ -765,9 +772,39 @@ typedef struct granule {
     uint64_t tw_step_ms, tw_lin_ms;
     uint32_t tw_gap;
     uint32_t tw_flags;
+    /* Summary granule exact end-row and last-non-null fields (GT_SUMMARY only; 0 on normal granules). */
+    uint64_t sum_first_bits; /* exact 64-bit slot bits of first row (GT_SUMMARY only; 0 on normal) */
+    uint64_t sum_last_bits;  /* exact 64-bit slot bits of last row (GT_SUMMARY only; 0 on normal) */
+    uint64_t sum_lnn_delta;  /* ts_max - last_non_null_ts when (GT_LAST_NULL && nulls < count), else 0 */
+    uint64_t sum_lnn_bits;   /* exact 64-bit slot bits of last non-null row when (GT_LAST_NULL && nulls < count), else 0 */
 } granule;
-_Static_assert(sizeof(granule) == 160, "granule must be 160 bytes");
-enum { GT_FIRST_NULL = 1, GT_LAST_NULL = 2, GT_STRICT_TS = 4 };
+_Static_assert(sizeof(granule) == 192, "granule must be 192 bytes");
+enum { GT_FIRST_NULL = 1, GT_LAST_NULL = 2, GT_STRICT_TS = 4, GT_SUMMARY = 8 };
+#define GT_VALID_MASK (GT_FIRST_NULL | GT_LAST_NULL | GT_STRICT_TS | GT_SUMMARY)
+static inline bool granule_is_summary(const struct granule *g)
+{
+    return (g->tw_flags & GT_SUMMARY) != 0;
+}
+static inline bool granule_summary_valid(const struct granule *g)
+{
+    if (!(g->tw_flags & GT_SUMMARY) || (g->tw_flags & ~GT_VALID_MASK))
+        return false;
+    if (g->count == 0 || g->nulls > g->count || g->ts_min > g->ts_max)
+        return false;
+    if (g->nulls == g->count && (!(g->tw_flags & GT_FIRST_NULL) || !(g->tw_flags & GT_LAST_NULL)))
+        return false;
+    if (g->nulls == 0 && (g->tw_flags & (GT_FIRST_NULL | GT_LAST_NULL)))
+        return false;
+    if (g->ts_len != 0 || g->val_len != 0 || g->off != 0 || g->crc != 0)
+        return false;
+    uint64_t span = (uint64_t)g->ts_max - (uint64_t)g->ts_min;
+    if (g->sum_lnn_delta > span)
+        return false;
+    if ((!(g->tw_flags & GT_LAST_NULL) || g->nulls == g->count) &&
+        (g->sum_lnn_delta != 0 || g->sum_lnn_bits != 0))
+        return false;
+    return true;
+}
 /* The time-weighted statistics of a granule's rows (n >= 1, ts strictly increasing). */
 void granule_twa(int type, const int64_t *ts, const void *v, size_t n, struct granule *g);
 /* Granules of at most TWA_SEQ_MAX points add their segments' areas one after another (twa.c, compiled once: the
@@ -833,6 +870,8 @@ void tomb_set_free(tomb_set *s);
 size_t tomb_set_seek(const tomb_set *s, uint32_t series, int64_t ts);
 /* whether a range of `series` intersects [lo, hi] */
 bool tomb_set_hits(const tomb_set *s, uint32_t series, int64_t lo, int64_t hi);
+/* whether a coalesced range of `series` completely covers [lo, hi] */
+bool tomb_set_covers(const tomb_set *s, uint32_t series, int64_t lo, int64_t hi);
 /* Keeps the rows (ts ascending, slots of width w) at or after `cutoff` that no
  * range of `series` covers, in place; returns how many remain. */
 size_t tomb_set_filter(const tomb_set *s, uint32_t series, int64_t cutoff, int64_t *ts, uint8_t *v, size_t w,
@@ -846,11 +885,12 @@ size_t tomb_set_filter(const tomb_set *s, uint32_t series, int64_t cutoff, int64
  * heap, so the index pages stay shared page cache as before. */
 enum { GF_COUNT, GF_TSMIN, GF_SPAN, GF_OFF, GF_TSLEN, GF_VALLEN, GF_NULLS, GF_CRC, GF_MIN, GF_MAX, GF_SUM,
        GF_ISUMHI, GF_M2, GF_ISQ1, GF_ISQ2, GF_FIRST, GF_LAST, GF_STEP, GF_LIN, GF_STEPMS, GF_LINMS, GF_GAP,
-       GF_FLAGS, GF_N };
+       GF_FLAGS, GF_SFIRST, GF_SLAST, GF_SLNNDT, GF_SLNNVAL, GF_N };
 enum { GK_U64, GK_F32 };
 /* GF_FLAGS: tw_flags in the low 32 bits; these say tw_step / tw_lin are not stored but derived (gix_dstep) */
 #define GIX_STEP_DERIVED (1ull << 32)
 #define GIX_LIN_DERIVED (1ull << 33)
+#define GIX_VALID_FLAGS_MASK ((uint64_t)GT_VALID_MASK | GIX_STEP_DERIVED | GIX_LIN_DERIVED)
 typedef struct gix_field {
     uint64_t base, mask, slope;
     uint32_t byte;            /* of the 8 bytes loaded at entry + byte, bits [bit, bit + width) */
@@ -988,7 +1028,10 @@ typedef struct part {
     uint64_t fail_seq;      /* db->merge_fail_seq when a merge that took it as a source last failed (db->lock) */
     uint64_t merge_len_gen; /* db->ret_len_gen when a merge selected it (db->lock) */
     int64_t ttl_any, ttl_all; /* retention "now" after which some row / every row and tombstone has expired */
+    int64_t sum_next_ms;      /* summary "now" after which some raw granule may be eligible (INT64_MAX: none) */
     uint32_t ttl_gen;         /* retention generation ttl_any/ttl_all were computed for; 0: never */
+    uint32_t sum_gen;         /* summary generation sum_next_ms was computed for; 0: never */
+    uint32_t sum_fail_until_s;/* CLOCK_MONOTONIC seconds backoff after a failed summary rewrite (0: none) */
     bool merging;
     bool dropped;
     bool settling;   /* R7: a settle has taken it (db->lock, like merging): out of merges, rewrites and TTL selection until
@@ -998,6 +1041,7 @@ typedef struct part {
     bool retired;    /* set before obsolete: the file is retired_<name> (db_retire_locked), not <name> */
     bool t_owned;    /* t is a heap copy of the tombstones the part frees (part_own_tombs; a bool in the padding here,
                       * where a pointer would grow the struct past its bound) */
+    uint8_t sum_fail_shift; /* exponential backoff exponent (0..5 -> 30s..960s) after failed summary rewrite (db->lock) */
     /* the atomic flags, together in a word of their own (tests/check_atomic_words.py: a plain flag beside them can be
      * tested with one load of their word, which TSan takes for a race with their stores) */
     union {
@@ -1017,7 +1061,7 @@ typedef struct part {
         uint64_t flags_word_;
     };
 } part;
-_Static_assert(sizeof(part) <= 1280, "struct part layout regression");
+_Static_assert(sizeof(part) <= 1424, "struct part layout regression");
 _Static_assert(offsetof(part, verify) < 64, "query-hot part fields must sit in cache line 0");
 _Static_assert(offsetof(part, ix) == 64, "part.ix must start on cache line 1");
 _Static_assert(offsetof(part, refs) >= offsetof(part, name) + sizeof(((part *)0)->name) + 64,
@@ -1059,9 +1103,19 @@ enum {
     GW_TWLIN = 64,   /* nulls, tw_lin, tw_lin_ms (and sum, tw_gap when derived) */
     GW_SERIES = 128,
     GW_INT = 256,    /* the series is an integer type: the upper words of its sums matter */
+    GW_SUM = 512,    /* sum_first_bits, sum_last_bits, sum_lnn_delta, sum_lnn_bits */
     GW_TW = GW_TWEND | GW_TWSTEP | GW_TWLIN,
-    GW_ALL = 511,
+    GW_ALL = 1023,
 };
+static inline bool gx_is_summary(const part *p, uint32_t i)
+{
+    return (gix_get(&p->ix, i, GF_FLAGS) & GT_SUMMARY) != 0;
+}
+static inline bool gix_may_have_summary(const part *p)
+{
+    const gix_field *c = &p->ix.f[GF_FLAGS];
+    return c->width != 0 || c->slope != 0 || (c->base & GT_SUMMARY) != 0;
+}
 static inline uint32_t gx_count(const part *p, uint32_t i) { return (uint32_t)gix_get(&p->ix, i, GF_COUNT); }
 static inline int64_t gx_ts_min(const part *p, uint32_t i) { return (int64_t)gix_get(&p->ix, i, GF_TSMIN); }
 static inline int64_t gx_ts_max(const part *p, uint32_t i)
@@ -1137,6 +1191,12 @@ static inline void gx_load(const part *p, uint32_t i, unsigned want, granule *g)
         }
         if ((want & GW_TW) == GW_TW)
             g->tw_gap = (uint32_t)gix_get(x, i, GF_GAP);
+    }
+    if (want & GW_SUM) {
+        g->sum_first_bits = gix_get(x, i, GF_SFIRST);
+        g->sum_last_bits = gix_get(x, i, GF_SLAST);
+        g->sum_lnn_delta = gix_get(x, i, GF_SLNNDT);
+        g->sum_lnn_bits = gix_get(x, i, GF_SLNNVAL);
     }
     if (want & GW_SERIES)
         g->series = gx_series(p, i);
@@ -1273,6 +1333,8 @@ typedef struct part_writer {
 int pw_begin(part_writer *w, struct eng *db, int64_t partition, uint64_t wal_seq);
 /* Rows of one series of `type` (v in its slots); (series, ts) order across calls. */
 int pw_add(part_writer *w, uint32_t series, int type, const int64_t *ts, const void *v, size_t n);
+/* A summary granule (GT_SUMMARY, no payload bytes); flushes pending rows first. */
+int pw_add_summary(part_writer *w, const granule *sg);
 /* entry i of src, copied as it is */
 int pw_copy_granule(part_writer *w, const part *src, uint32_t i);
 /* Whether a merge may copy entry i of src next (g: its series, count and window) and keep the layout one writer
@@ -1712,6 +1774,7 @@ struct cls_wtail {
     struct cls_wtail *next;
     uint64_t seq;
     uint64_t fno_end; /* the end of its segment's positions: a leader keeps it while a replica may hold one below */
+    int64_t min_ts;   /* minimum row timestamp in this segment (INT64_MIN if empty/unknown/folded) */
     size_t n;
     size_t bytes; /* allocated (tsdb_free_big) */
     bool sorted;  /* ids sorted (with max): only once a fold or a switch needed it (wtail_sort, under flush_lock) */
@@ -2460,6 +2523,10 @@ struct eng {
         atomic_bool lossy_req; /* META said requires=lossy at open or after first LOSSY write */
         uint64_t lossy_req_word_;
     };
+    union {
+        atomic_bool lossy_filter_req; /* META said requires=lossyfilter at open or after first filter write */
+        uint64_t lossy_filter_req_word_;
+    };
     pthread_mutex_t meta_lock;  /* serializes META requires= edits */
     pthread_mutex_t lossy_lock; /* LOSSY file appends and setting changes */
     pthread_rwlock_t lossy_rw;  /* guards lossy.h histories (readers: write/part paths, writers: append/reload) */
@@ -2467,6 +2534,10 @@ struct eng {
     union {
         atomic_bool has_lossy;  /* fast path: false when no series in volume has active lossy mode */
         uint64_t has_lossy_word_;
+    };
+    union {
+        atomic_bool has_summary; /* fast path: false when no series in volume has an active summary policy */
+        uint64_t has_summary_word_;
     };
     atomic_uint_fast64_t lossy_gen;       /* even when quiescent, odd during a finer change (W5/W7) */
     atomic_uint_fast64_t lossy_finer_seq; /* monotonic finer-change counter for query view isolation (W15) */
@@ -2513,9 +2584,11 @@ struct eng {
     int clk_failing; /* the last store failed (logged once per run of failures; flusher and close only) */
     atomic_uint_fast64_t st_clk_syncs; /* stores that reached the disk (tests wait on it) */
     atomic_uint ret_gen;             /* bumped by every change of a limit (parts cache their expiry) */
+    atomic_uint sum_gen;             /* bumped by every change of a summary policy/rule (parts cache eligibility) */
     atomic_uint_fast64_t ret_len_gen; /* bumped (db->lock) when a change lowers a series' cutoff: a merge that spans one
                                        * lists across it in a latest_rw section, marking its entries (merge_commit_locked) */
     int64_t last_ttl_ms;             /* merge thread: last scan for expired rows, CLOCK_MONOTONIC (under lock) */
+    int64_t last_sum_ms;             /* merge thread: last scan for physical summary rewrites, CLOCK_MONOTONIC (under lock) */
     bool drop_pending;               /* eng_drop_before is waiting for merges/re-encodes, then retiring (under lock) */
     bool drop_settled;               /* drop_settle_locked done: standalone publishers of <= drop_pending_end wait */
     int64_t drop_pending_end;        /* ...every partition ending at or before this: no merge/re-encode is selected */
@@ -3160,6 +3233,7 @@ extern __thread route_cache *cur_route;
 void route_cache_release(route_cache *rc);
 /* One engine's cut on its own (latest.c): taken, then released, by the caller; the qcut is not heap-allocated. */
 int cut_take(struct eng *db, qcut *c);
+int snapshot_cut(struct eng *db, const qcut *c, uint32_t series, size_t w, int64_t start, int64_t end, snapshot *s);
 void cut_release(qcut *c);
 /* A request's cuts (qcuts) keep each engine they cut allocated, with its directory open, until the request ends;
  * a recovery does not wait for them (volumes.c: the engine it replaced is retired by the last cut's drop) */
@@ -3260,6 +3334,7 @@ void lt_drop_floor(eng *db, int64_t ts);
 /* the part writer's side: add the rows of one granule of `series` (strictly increasing ts, slots of type) */
 int lf_granule(struct lfold **lf, size_t *n, size_t *cap, uint32_t series, int type, const int64_t *ts,
                const void *v, size_t cnt, uint32_t nulls);
+int lf_summary(struct lfold **lf, size_t *n, size_t *cap, uint32_t series, int type, const struct granule *sg);
 /* LTTB downsampling to `threshold` points (>= 3) of the known, finite values; state series: TSDB_ERR_INVALID.
  * desc: the same points newest first; `keep` (0: all) is how many of them the caller takes at most, which bounds
  * what newest first holds in memory (fn still decides when to stop). */
@@ -3388,12 +3463,13 @@ int cls_flush_guard(eng *db, const memtable *m);
 int cls_observe(eng *db, part *p);
 /* A flushed memtable whose segment may still be replayed: its series' newest timestamps, built before the flush
  * takes its locks (NULL on ENOMEM), then added under db->lock (which also drops entries no longer replayable). */
-struct cls_wtail *cls_wal_tail_new(const memtable *m); /* unsorted (sorted lazily); built before any lock */
+struct cls_wtail *cls_wal_tail_new(const memtable *m, bool track_min_ts); /* unsorted (sorted lazily); built before any lock */
 /* db->lock held: lists e (NULL: out of memory) and unlists what can no longer be replayed into *dead, which the caller
  * hands to cls_wal_tail_fold once it has let go of its locks */
 void cls_wal_tail_locked(eng *db, struct cls_wtail *e, uint64_t seq, uint64_t fno_end, int64_t max_ts,
                          struct cls_wtail **dead);
 void cls_wal_tail_fold(eng *db, struct cls_wtail *dead); /* flush_lock held, no other engine lock */
+void cls_wtail_sort_listed(eng *db); /* flush_lock held, no other engine lock: sorts listed entries for O(log n) lookup */
 int64_t cls_wal_newest_locked(eng *db, uint32_t s);      /* db->lock held: newest ts for s in wtail */
 int64_t cls_test_wal_newest(eng *db, uint32_t s);      /* tests: the bound the WAL tail gives series s */
 /* Placements (large inserts, replaces, flushes) hold the class/lossy history frozen from their first lookup until
@@ -3505,6 +3581,8 @@ int64_t eng_cutoff_at(eng *db, uint32_t series, int64_t now);
 /* R8 (query.c): the rows of `series` in [start, end) of exactly parts[0 .. np), no clamp (src/ecdigest.c) */
 int eng_query_raw_parts(eng *db, part **parts, size_t np, uint32_t series, int64_t start, int64_t end, slot_fn fn,
                         void *ctx);
+int eng_query_raw_parts_nosum(eng *db, part **parts, size_t np, uint32_t series, int64_t start, int64_t end, slot_fn fn,
+                              void *ctx);
 int eng_set_retention(eng *db, uint32_t series, int64_t limit_ms);
 int eng_set_retention_all(eng *db, int64_t limit_ms);
 /* Replica only: the leader's RETENTION record for `series`, which has record_off in the leader's file (replica.c). */
@@ -3515,9 +3593,48 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
                       const void *v, size_t n);
 int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int64_t end, const int64_t *ts,
                          const void *v, size_t n, uint32_t write_flags);
-/* merge.c: drops partitions every series of which has expired (sets *dropped) and selects a part to rewrite
+/* merge.c */
+typedef struct sum_pol_snap {
+    uint32_t sid;
+    int64_t after;
+    int64_t iv;
+} sum_pol_snap;
+
+typedef struct sum_sel_plan {
+    int64_t now;
+    uint32_t gen;
+    sum_pol_snap *pols; /* sorted by sid, only series present in the selected partition */
+    size_t npols;
+} sum_sel_plan;
+
+static inline void sum_sel_plan_free(sum_sel_plan *sp)
+{
+    free(sp->pols);
+    sp->pols = NULL;
+    sp->npols = 0;
+}
+
+/* drops partitions every series of which has expired (sets *dropped) and selects a part to rewrite
  * without its expired rows (returns 1, sel[0] marked merging and referenced); caller holds db->lock */
 size_t ttl_select_locked(eng *db, part **sel, bool *dropped, bool *sync_wal, char drop_intent[64]);
+size_t summary_select_locked(eng *db, part **sel, bool *sync_wal, sum_sel_plan *plan_out);
+int merge_parts_summary(eng *db, part **src, size_t k, const sum_sel_plan *plan, part **out);
+int merge_parts_summary_pending(eng *db, part **src, size_t k, const sum_sel_plan *plan, part **out);
+int merge_parts_reencode_summary(struct eng *db, part **src, size_t k, const struct ecd_cut *cuts, size_t ncuts,
+                                 bool keep_tombs, const sum_sel_plan *plan, part **out);
+int sum_build_plan_for_parts(eng *db, part *const *pin, size_t np, int64_t now, sum_sel_plan *plan_out,
+                             bool *any_elig_out);
+int sum_build_plan_for_parts_locked(eng *db, part *const *pin, size_t np, int64_t now, sum_sel_plan *plan_out,
+                                    bool *any_elig_out);
+bool sum_plan_is_stale_pub(eng *db, const sum_sel_plan *plan);
+bool sum_key_is_open_locked(eng *db, part *const *parts, size_t np, int64_t now, const sum_sel_plan *plan,
+                            bool *sync_wal_out);
+/* Leader-made summary rewrite for replicated volumes (non-EC and cluster EC young-only keys; D4). */
+enum { SUM_LDR_PRE_MARKER = 1, SUM_LDR_POST_MARKER = 2, SUM_LDR_MID_INTENT = 3 };
+extern void (*_Atomic sum_leader_test_hook)(struct eng *db, int step);
+int eng_summary_rewrite_leader(eng *db, int64_t key);
+bool merge_commit_locked_summary(eng *db, part **src, size_t k, part *out, int rc, const sum_sel_plan *plan,
+                                 bool *stale_out);
 /* R13 r13-fill: test mutant getters (always false when TSDB_TEST_HOOKS is off). */
 bool eng_disk_fill_no_release(void);
 #ifdef TSDB_TEST_HOOKS

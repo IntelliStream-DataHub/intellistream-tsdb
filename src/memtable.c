@@ -39,6 +39,7 @@
  */
 #include "internal.h"
 #include "ppos.h"
+#include "summary.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1741,7 +1742,7 @@ static int wal_markers_locked(eng *db, const wal_mrec *r, size_t n, uint64_t *fn
             return TSDB_ERR_INVALID;
         /* E17: a marker the volume's own next open would refuse (GC without requires=ec, ...) is never logged; a
          * write that tried fails here, not the restart */
-        if (!mk_type_admitted(r[i].type, db->ec_req, db->tier_req) && mk_test_mutant != MK_MUT_WRITE_ANY)
+        if (!mk_type_admitted_ex(r[i].type, r[i].flags, db->ec_req, db->tier_req) && mk_test_mutant != MK_MUT_WRITE_ANY)
             return TSDB_ERR_INVALID;
         span += r[i].span;
         bytes += WAL_HDR + WAL_MARKER_HDR + r[i].body_len;
@@ -2494,6 +2495,7 @@ int mem_insert_ex(eng *db, const uint32_t *series, uint32_t cs, const int64_t *t
     }
     /* after the large write's publish this batch is the newer one, and wins as a memtable row (lw_fence) */
     bool announced = false;
+    bool sum_phys_checked = false;
     void (*hook)(void *, int) = NULL; /* the hook this wait counts with, from its first +1 to its -1 */
     void *hook_ctx = NULL;
     for (;;) {
@@ -2559,6 +2561,35 @@ int mem_insert_ex(eng *db, const uint32_t *series, uint32_t cs, const int64_t *t
             pre_owned = false;
             pre_len = 0;
             continue;
+        }
+        if (UNLIKELY(atomic_load_explicit(&db->has_summary, memory_order_acquire))) {
+            int sum_rc = summary_check_write_fast(db, series, cs, ts, n);
+            if (sum_rc == TSDB_ERR_SUMMARIZED || (sum_rc == 1 && !sum_phys_checked)) {
+                pthread_mutex_unlock(&db->buf_lock);
+                buf_held = false;
+                if (eslot) {
+                    wal_enc_release(eslot);
+                    eslot = NULL;
+                } else if (pre_owned) {
+                    free(pre_rec);
+                }
+                pre_rec = NULL;
+                pre_owned = false;
+                pre_len = 0;
+                if (sum_rc == 1) {
+                    sum_rc = summary_check_write(db, series, cs, ts, n);
+                    if (sum_rc == 0) {
+                        sum_phys_checked = true;
+                        continue;
+                    }
+                }
+                if (pin_reserved)
+                    sess_tab_pin_cancel(db->sess);
+                if (announced)
+                    hook(hook_ctx, -1);
+                free(qv_buf);
+                return sum_rc;
+            }
         }
         break;
     }
@@ -3014,7 +3045,9 @@ static int flush_waiting_collect(eng *db, memtable **retired, size_t *nretired, 
         rc = mt_write(db, m, &pl);
         bool keep_wt = db->cls_on || (atomic_load_explicit(&db->has_lossy, memory_order_relaxed) &&
                                       lossy_mutant_get() != LOSSY_MUT_WTAIL_NO_CLASS);
-        struct cls_wtail *wt = rc == 0 && keep_wt ? cls_wal_tail_new(m) : NULL;
+        struct cls_wtail *wt =
+            rc == 0 && keep_wt ? cls_wal_tail_new(m, atomic_load_explicit(&db->has_summary, memory_order_relaxed))
+                               : NULL;
         if (rc == 0) {
             pthread_mutex_lock(&db->publish_lock); /* numbered, named and listed in one step */
             db_pub_begin(db, pl.p, pl.n);
@@ -3779,7 +3812,7 @@ int wal_open(eng *db, int (*before_replay)(eng *))
             size_t n = wr.kind == WAL_KIND_ROWS ? wr.n : is_col ? cr.nrows : 0; /* a marker is skipped; its numbers are counted */
             if (eng_test_mutant == MUT_MARKER_ROWS && wr.kind == WAL_KIND_MARKER)
                 n = wr.n / WAL_ROW; /* planted: a marker's payload replayed as rows (tests/test_fno.c) */
-            if (wr.kind == WAL_KIND_MARKER && !mk_type_admitted(wr.mtype, db->ec_req, db->tier_req)) {
+            if (wr.kind == WAL_KIND_MARKER && !mk_type_admitted_ex(wr.mtype, wr.mflags, db->ec_req, db->tier_req)) {
                 /* E17: GC and DIGEST are an erasure-coded volume's (COLD a tier's too); without the word in META they
                  * are as unknown to this volume as to an older binary, which refuses the word: never skipped quietly.
                  * 14 and 15 are R10's, behind the same word, and this binary cannot apply them anywhere */

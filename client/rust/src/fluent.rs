@@ -203,6 +203,7 @@ impl<'a> TimeWeightedAverageQuery<'a> {
             max_gap_ms: self.max_gap_ms,
             order: self.order,
             limit: self.limit,
+            approximate: false,
         };
         let range = self.start_ms..self.end_ms;
         match (self.target, self.window) {
@@ -334,7 +335,7 @@ impl<'a> AggregateQuery<'a> {
 
     /// Execute the aggregate query.
     pub fn execute(self) -> Result<Vec<Bucket>> {
-        let opts = QueryOpts { order: self.order, limit: self.limit };
+        let opts = QueryOpts { order: self.order, limit: self.limit, approximate: false };
         let range = self.start_ms..self.end_ms;
         match (self.target, self.window) {
             (Target::Client(c), Window::FixedMs(ms)) => c.query_agg_ex(self.series, range, ms, opts),
@@ -465,7 +466,7 @@ impl<'a> SpreadQuery<'a> {
 
     /// Execute the spread query.
     pub fn execute(self) -> Result<Vec<SpreadBucket>> {
-        let opts = QueryOpts { order: self.order, limit: self.limit };
+        let opts = QueryOpts { order: self.order, limit: self.limit, approximate: false };
         let range = self.start_ms..self.end_ms;
         match (self.target, self.window) {
             (Target::Client(c), Window::FixedMs(ms)) => c.query_spread(self.series, range, ms, opts),
@@ -561,7 +562,7 @@ impl<'a> DownsampleQuery<'a> {
 
     /// Execute the LTTB downsampling query.
     pub fn execute(self) -> Result<Rows> {
-        let opts = QueryOpts { order: self.order, limit: self.limit };
+        let opts = QueryOpts { order: self.order, limit: self.limit, approximate: false };
         let range = self.start_ms..self.end_ms;
         match self.target {
             Target::Client(c) => c.query_lttb(self.series, range, self.max_points, opts),
@@ -644,7 +645,7 @@ impl<'a> PointsQuery<'a> {
 
     /// Fetch float32 points.
     pub fn execute(self) -> Result<Points> {
-        let opts = QueryOpts { order: self.order, limit: self.limit };
+        let opts = QueryOpts { order: self.order, limit: self.limit, approximate: false };
         let range = self.start_ms..self.end_ms;
         match self.target {
             Target::Client(c) => c.query_points(self.series, range, opts),
@@ -654,7 +655,7 @@ impl<'a> PointsQuery<'a> {
 
     /// Fetch typed rows (float32, float64, int64, bool, state, nullable).
     pub fn execute_rows(self) -> Result<Rows> {
-        let opts = QueryOpts { order: self.order, limit: self.limit };
+        let opts = QueryOpts { order: self.order, limit: self.limit, approximate: false };
         let range = self.start_ms..self.end_ms;
         match self.target {
             Target::Client(c) => c.query_rows(self.series, range, opts),

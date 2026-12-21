@@ -406,9 +406,10 @@ void meta_requires_parse(const char *txt, unsigned *feats, char *unknown, size_t
                            : wl == 7 && strncmp(w, "cluster", 7) == 0 ? META_REQ_CLUSTER
                            : wl == 7 && strncmp(w, "replica", 7) == 0 ? META_REQ_REPLICA
                            : wl == 4 && strncmp(w, "tier", 4) == 0    ? META_REQ_TIER
-                           : wl == 2 && strncmp(w, "ec", 2) == 0      ? META_REQ_EC
-                           : wl == 5 && strncmp(w, "lossy", 5) == 0   ? META_REQ_LOSSY
-                                                                      : 0;
+                           : wl == 2 && strncmp(w, "ec", 2) == 0           ? META_REQ_EC
+                           : wl == 5 && strncmp(w, "lossy", 5) == 0        ? META_REQ_LOSSY
+                           : wl == 11 && strncmp(w, "lossyfilter", 11) == 0 ? META_REQ_LOSSYFILTER
+                                                                            : 0;
             if (bit) {
                 if (feats)
                     *feats |= bit;
@@ -422,6 +423,41 @@ void meta_requires_parse(const char *txt, unsigned *feats, char *unknown, size_t
             w = we + (c ? 1 : 0);
         }
     }
+}
+
+static const struct { unsigned bit; const char *w; } meta_req_words[] = {
+    {META_REQ_FEED, "feed"},   {META_REQ_CLUSTER, "cluster"}, {META_REQ_REPLICA, "replica"},
+    {META_REQ_TIER, "tier"},   {META_REQ_EC, "ec"},           {META_REQ_LOSSY, "lossy"},
+    {META_REQ_LOSSYFILTER, "lossyfilter"}};
+
+size_t meta_requires_write(unsigned feats, const char *unknown, char *out, size_t cap)
+{
+    if (!out || cap == 0)
+        return 0;
+    bool has_unk = unknown && unknown[0];
+    if (!feats && !has_unk) {
+        out[0] = '\0';
+        return 0;
+    }
+    int r = snprintf(out, cap, "requires=%s", has_unk ? unknown : "");
+    if (r < 0 || (size_t)r >= cap)
+        return 0;
+    size_t n = (size_t)r;
+    bool first = !has_unk;
+    for (size_t i = 0; i < sizeof meta_req_words / sizeof meta_req_words[0]; i++) {
+        if (feats & meta_req_words[i].bit) {
+            r = snprintf(out + n, cap - n, "%s%s", first ? "" : ",", meta_req_words[i].w);
+            if (r < 0 || (size_t)r >= cap - n)
+                return 0;
+            n += (size_t)r;
+            first = false;
+        }
+    }
+    if (n + 2 > cap)
+        return 0;
+    out[n++] = '\n';
+    out[n] = '\0';
+    return n;
 }
 
 /* META with the words `add` set and `del` cleared (META_REQ_*), every other word kept (the unknown ones first, as
@@ -439,7 +475,7 @@ static int meta_edit(const feed_dir *d, const uint8_t *txt, size_t len, unsigned
         has_extra = strncmp(l, extra, klen) == 0;
     if (want == feats && has_extra)
         return 0;
-    char *out = malloc(len + 128 + sizeof unknown + (extra ? strlen(extra) : 0));
+    char *out = malloc(len + 160 + sizeof unknown + (extra ? strlen(extra) : 0));
     if (!out)
         return TSDB_ERR_NOMEM;
     size_t n = 0;
@@ -456,19 +492,7 @@ static int meta_edit(const feed_dir *d, const uint8_t *txt, size_t len, unsigned
     }
     if (!has_extra)
         n += (size_t)sprintf(out + n, "%s", extra);
-    static const struct { unsigned bit; const char *w; } words[] = {
-        {META_REQ_FEED, "feed"}, {META_REQ_CLUSTER, "cluster"}, {META_REQ_REPLICA, "replica"}, {META_REQ_TIER, "tier"},
-        {META_REQ_EC, "ec"},     {META_REQ_LOSSY, "lossy"}};
-    if (want || unknown[0]) {
-        n += (size_t)sprintf(out + n, "requires=%s", unknown);
-        bool first = !unknown[0];
-        for (size_t i = 0; i < sizeof words / sizeof words[0]; i++)
-            if (want & words[i].bit) {
-                n += (size_t)sprintf(out + n, "%s%s", first ? "" : ",", words[i].w);
-                first = false;
-            }
-        out[n++] = '\n';
-    }
+    n += meta_requires_write(want, unknown, out + n, 160 + sizeof unknown);
     char tmp[128];
     meta_tmp_make(tmp, sizeof tmp);
     int rc = put_file(d, tmp, "META", out, n);

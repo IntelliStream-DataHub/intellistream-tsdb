@@ -60,8 +60,9 @@ record  = u8  kind
 ```
 
 Records, in this order: for each series a SERIES record, an optional LOSSY record (when the series has a lossy
-compression history), then any number of STATES and CHUNK records, then an END record; after the last series a
-TRAILER record, and nothing after it.
+compression history), a non-optional SUMMARY policy record and zero or more SUMMARY granule records (when the series
+uses age-based downsampling or holds physical summary granules), then any number of STATES and CHUNK records, then an
+END record; after the last series a TRAILER record, and nothing after it.
 
 | kind | name | payload |
 |---:|---|---|
@@ -70,7 +71,8 @@ TRAILER record, and nothing after it.
 | 3 | CHUNK | `u32 rows` (1 to 1,048,576), `u32 raw length`, `u8 compression` (0: none, 1: zstd), then the chunk's raw bytes, compressed as one zstd frame or as they are |
 | 4 | END | `u64 rows`, `u64 nulls`, `u32 chunks`: the totals of the series, which the reader checks |
 | 5 | TRAILER | `u64 series`, `u64 rows`, `u64 records` (records before the trailer) |
-| 6 | LOSSY | Optional (`flags` bit 0 set), float32/float64 series only, emitted immediately after SERIES (before STATES and CHUNK) when the series has a non-empty lossy history. Payload: `u16 count` (1..64), `u16 reserved` (0), then `count` 24-byte entries sorted by strictly increasing `from_ts`: `i64 from_ts` (`< INT64_MAX`), `u8 mode` (0 none, 1 step10, 2 step2, 3 mantissa, 4 bound), `i8 exp`, `u16 0`, `u32 0`, `f64 band` (IEEE-754 LE; 0.0 except mode 4 where `band > 0`). Older binaries skip the optional record and import the rounded values into an unmarked series. |
+| 6 | LOSSY | Optional (`flags` bit 0 set), float32/float64 series only, emitted immediately after SERIES (before STATES, SUMMARY and CHUNK) when the series has a non-empty lossy history. Payload: `u16 count` (1..64), `u16 lflags` (bit 0 = `REC_LOSSY_F_MAXGAP`; other bits 0), then `count` entries sorted by strictly increasing `from_ts`. Without bit 0, each entry is 24 bytes: `i64 from_ts` (`< INT64_MAX`), `u8 mode` (0 none, 1 step10, 2 step2, 3 mantissa, 4 bound), `i8 exp`, `u16 0`, `u32 0`, `f64 band` (IEEE-754 LE; 0.0 except mode 4 where `band > 0`). With `REC_LOSSY_F_MAXGAP` (bit 0) set, each entry is 32 bytes (adding `i64 max_gap_ms` at bytes 24..31) and `mode` also accepts 5 (`deadband`) and 6 (`swingdoor`) with `exp == 0`, `band >= 0.0`, and `max_gap_ms >= 0` (must be 0 for modes 0..4). Older binaries skip the optional record and import the stored values into an unmarked series. |
+| 7 | SUMMARY | **Non-optional** (`flags` MUST be 0; older readers refuse the stream rather than silently dropping summaries), float32/float64/int64/counter series only, emitted after SERIES (and optional LOSSY) and before CHUNK. Byte 0 is `u8 subkind`, byte 1 is `u8 version` (1), bytes 2..3 are `u16 0`. **`subkind = 0` (policy, 28 bytes)**: `i64 summarize_after_ms`, `i64 interval_ms`, `i64 locked_interval_ms` (`locked_interval_ms` carries the locked interval when the policy was later disabled with existing physical `GT_SUMMARY` granules). **`subkind = 1` (granule batch, `8 + count * 168` bytes)**: `u32 count` (1..4096), followed by `count` canonical `GT_SUMMARY` granules in strictly non-overlapping increasing timestamp order, each 168 bytes: `i64 ts_min`, `i64 ts_max`, `u32 count`, `u32 nulls`, `u64 min_bits`, `u64 max_bits`, `u64 sum_lo`, `i64 sum_hi` (0 for float), `u64 m2_or_sq0`, `u64 isq1` (0 for float), `u64 isq2` (0 for float), `f64 tw_first`, `f64 tw_last`, `f64 tw_step`, `f64 tw_lin`, `u64 tw_step_ms`, `u64 tw_lin_ms`, `u32 tw_gap`, `u32 tw_flags`, `u64 sum_first_bits`, `u64 sum_last_bits`, `u64 sum_lnn_delta`, `u64 sum_lnn_bits`. Raw rows above the summary horizon follow in normal CHUNK records (strictly after the last summary granule's `ts_max`); END counts only the raw CHUNK rows. Importing SUMMARY into a new series creates the series, applies the exported policy, and writes the granules directly as physical `GT_SUMMARY` granules. Importing SUMMARY into an existing series (`--merge`/`--replace`) without a matching summary policy (missing or different interval) is refused with `TSDB_ERR_INVALID` before anything is modified. |
 
 The raw bytes of a chunk:
 

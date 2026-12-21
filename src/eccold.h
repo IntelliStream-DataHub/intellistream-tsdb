@@ -140,6 +140,7 @@ struct mk;
  * jr_cold_commit: RSTATE's `done` is a high-water mark, so a COMMIT or DROP whose `done` passed a COLD still in `doing`
  * would make a reopened replica skip that COLD. */
 int jr_cold(struct eng *db, struct mk *m, const char *const *src, size_t n, uint64_t *pos);
+int jr_cold_ex(struct eng *db, struct mk *m, const char *const *src, size_t n, uint64_t *pos, uint64_t *appended_fno);
 /* The leader's RSTATE record of the swap that carries the COLD at pos out (key: its partition key): `doing` before the
  * swap intent's commit point, `done` after its renames, both with publish_lock held (ecapply_swap_pre/post). A
  * deposed leader reopened as a replica skips a COLD at or below `done` and decides one in `doing` by what is listed

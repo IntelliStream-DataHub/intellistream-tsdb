@@ -62,6 +62,9 @@ pub struct QueryOpts {
     /// At most this many rows or buckets; `None` returns all of them.
     /// `Some(0)` returns nothing, without asking the server.
     pub limit: Option<u64>,
+    /// Allow finer/unaligned buckets over summarized ranges by counting whole summary intervals
+    /// (`TSDB_QOPT_APPROXIMATE`). Default `false`.
+    pub approximate: bool,
 }
 
 impl QueryOpts {
@@ -72,12 +75,18 @@ impl QueryOpts {
 
     /// Descending, no limit.
     pub fn desc() -> Self {
-        QueryOpts { order: Order::Desc, limit: None }
+        QueryOpts { order: Order::Desc, limit: None, approximate: false }
     }
 
     /// Sets the limit.
     pub fn limit(mut self, n: u64) -> Self {
         self.limit = Some(n);
+        self
+    }
+
+    /// Allow approximate whole-interval answers over summarized ranges (`TSDB_QOPT_APPROXIMATE`).
+    pub fn approximate(mut self, yes: bool) -> Self {
+        self.approximate = yes;
         self
     }
 
@@ -354,6 +363,9 @@ pub struct TwaOpts {
     pub order: Order,
     /// At most this many buckets; `None` returns all of them, `Some(0)` none.
     pub limit: Option<u64>,
+    /// Allow finer/unaligned buckets over summarized ranges by counting whole summary intervals
+    /// (`TSDB_QOPT_APPROXIMATE`). Default `false`.
+    pub approximate: bool,
 }
 
 impl TwaOpts {
@@ -407,10 +419,16 @@ impl TwaOpts {
         self
     }
 
-    /// The order and limit as [`QueryOpts`].
+    /// Allow approximate whole-interval answers over summarized ranges (`TSDB_QOPT_APPROXIMATE`).
+    pub fn approximate(mut self, yes: bool) -> Self {
+        self.approximate = yes;
+        self
+    }
+
+    /// The order, limit, and approximate flag as [`QueryOpts`].
     #[doc(hidden)]
     pub fn query_opts(&self) -> QueryOpts {
-        QueryOpts { order: self.order, limit: self.limit }
+        QueryOpts { order: self.order, limit: self.limit, approximate: self.approximate }
     }
 }
 
@@ -562,14 +580,35 @@ pub struct QueryStats {
     pub max_abs_error: f64,
     /// Upper bound on relative error across any relative-error (mantissa) lossy rows in the answer (0 if none).
     pub max_rel_error: f64,
-    /// Bitmask of [`LOSSY_F_ABS`] and [`LOSSY_F_REL`] (0 when every row in the answer is exact).
+    /// Bitmask of [`LOSSY_F_ABS`], [`LOSSY_F_REL`], [`LOSSY_F_DEADBAND`], [`LOSSY_F_SWINGDOOR`],
+    /// [`LOSSY_F_SUMMARY`], and [`LOSSY_F_SUMMARY_APPROX`] (0 when every row in the answer is exact).
     pub lossy_flags: u32,
+    /// Rows represented by summary granules (canonical or physical `GT_SUMMARY`).
+    pub rows_from_summary: u64,
+    /// Summary granules read (canonical or physical `GT_SUMMARY`).
+    pub granules_from_summary: u64,
 }
 
 impl QueryStats {
     /// True if any lossy series contributed approximate values to the query answer.
     pub const fn is_lossy(&self) -> bool {
         self.lossy_flags != 0
+    }
+
+    /// Returns a plain-text warning when the query spans a series with a declared client-side
+    /// deadband or swinging-door filter (`LOSSY_F_DEADBAND` / `LOSSY_F_SWINGDOOR`).
+    pub fn lossy_warning(&self) -> Option<String> {
+        let db = self.lossy_flags & LOSSY_F_DEADBAND != 0;
+        let sd = self.lossy_flags & LOSSY_F_SWINGDOOR != 0;
+        let kind = match (db, sd) {
+            (false, false) => return None,
+            (true, false) => "deadband",
+            (false, true) => "swinging-door",
+            (true, true) => "deadband and swinging-door",
+        };
+        Some(format!(
+            "Warning: series uses client-side {kind} filtering; row counts, sums, and plain means reflect stored points only — use time-weighted average (TWA) for unbiased means."
+        ))
     }
 }
 
@@ -659,6 +698,20 @@ pub const LOSSY_TS_ALL: i64 = i64::MIN;
 pub const LOSSY_F_ABS: u32 = 1 << 0;
 /// Lossy error-bound flag: range includes a relative-error lossy mode (`MANTISSA`).
 pub const LOSSY_F_REL: u32 = 1 << 1;
+/// Lossy error-bound flag: answer span includes a declared `DEADBAND` filter.
+pub const LOSSY_F_DEADBAND: u32 = 1 << 2;
+/// Lossy error-bound flag: answer span includes a declared `SWINGDOOR` filter.
+pub const LOSSY_F_SWINGDOOR: u32 = 1 << 3;
+/// Lossy error-bound flag: answer read canonical or physical `GT_SUMMARY` data (`TSDB_LOSSY_F_SUMMARY`).
+pub const LOSSY_F_SUMMARY: u32 = 1 << 4;
+/// Lossy error-bound flag: `approximate` counted a summary interval whole (`TSDB_LOSSY_F_SUMMARY_APPROX`).
+pub const LOSSY_F_SUMMARY_APPROX: u32 = 1 << 5;
+/// Minimum age-based summary horizon in ms (3 days, `TSDB_SUMMARY_MIN_HORIZON_MS`).
+pub const SUMMARY_MIN_HORIZON_MS: i64 = 3 * 86_400_000;
+/// Minimum summary bucket interval in ms (1 minute, `TSDB_SUMMARY_MIN_INTERVAL_MS`).
+pub const SUMMARY_MIN_INTERVAL_MS: i64 = 60_000;
+/// Maximum summary bucket interval in ms (1 day UTC, `TSDB_SUMMARY_MAX_INTERVAL_MS`).
+pub const SUMMARY_MAX_INTERVAL_MS: i64 = 86_400_000;
 /// Write flag bypassing lossy rounding on insert/replace (`TSDB_WRITE_EXACT`).
 pub const WRITE_EXACT: u32 = 1 << 0;
 
@@ -677,6 +730,10 @@ pub enum LossyMode {
     Mantissa = 3,
     /// Arbitrary error bound `±band > 0` (adaptive quantization + integer-slope PLA).
     Bound = 4,
+    /// Declared client-side deadband / store-on-change filter (`band >= 0`, `max_gap_ms >= 0`).
+    Deadband = 5,
+    /// Declared client-side swinging door filter (`band >= 0`, `max_gap_ms >= 0`).
+    SwingDoor = 6,
 }
 
 impl LossyMode {
@@ -687,6 +744,8 @@ impl LossyMode {
             2 => Some(Self::Step2),
             3 => Some(Self::Mantissa),
             4 => Some(Self::Bound),
+            5 => Some(Self::Deadband),
+            6 => Some(Self::SwingDoor),
             _ => None,
         }
     }
@@ -695,14 +754,16 @@ impl LossyMode {
 /// Per-series opt-in lossy compression configuration (`tsdb_lossy`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LossyConfig {
-    /// Quantization mode (`LossyMode::None` for exact lossless).
+    /// Quantization or declared filter mode (`LossyMode::None` for exact lossless).
     pub mode: LossyMode,
-    /// Exponent for `Step10` / `Step2` / `Mantissa`; 0 for `None` and `Bound`.
+    /// Exponent for `Step10` / `Step2` / `Mantissa`; 0 for `None`, `Bound`, `Deadband`, and `SwingDoor`.
     pub exp: i32,
-    /// Absolute error bound `> 0` for `Bound`; 0.0 for all other modes.
+    /// Error bound (`> 0` for `Bound`; `>= 0` for `Deadband`/`SwingDoor`; 0.0 for all other modes).
     pub band: f64,
     /// Inclusive effective timestamp (`LOSSY_TS_ALL` / `LOSSY_TS_NOW` = `i64::MIN`).
     pub from_ts: i64,
+    /// Forced-write max gap in ms for `Deadband` / `SwingDoor` (`>= 0`, `0` = unbounded); must be `0` otherwise.
+    pub max_gap_ms: i64,
 }
 
 impl Default for LossyConfig {
@@ -714,32 +775,48 @@ impl Default for LossyConfig {
 impl LossyConfig {
     /// Exact lossless configuration (`TSDB_LOSSY_NONE`).
     pub const fn lossless() -> Self {
-        Self { mode: LossyMode::None, exp: 0, band: 0.0, from_ts: LOSSY_TS_ALL }
+        Self { mode: LossyMode::None, exp: 0, band: 0.0, from_ts: LOSSY_TS_ALL, max_gap_ms: 0 }
     }
 
     /// Decimal step `10^-exp` (e.g. `exp = 2` -> step 0.01, max error ±0.005).
     pub const fn step10(exp: i32) -> Self {
-        Self { mode: LossyMode::Step10, exp, band: 0.0, from_ts: LOSSY_TS_ALL }
+        Self { mode: LossyMode::Step10, exp, band: 0.0, from_ts: LOSSY_TS_ALL, max_gap_ms: 0 }
     }
 
     /// Binary step `2^-exp`.
     pub const fn step2(exp: i32) -> Self {
-        Self { mode: LossyMode::Step2, exp, band: 0.0, from_ts: LOSSY_TS_ALL }
+        Self { mode: LossyMode::Step2, exp, band: 0.0, from_ts: LOSSY_TS_ALL, max_gap_ms: 0 }
     }
 
     /// Mantissa truncation keeping `bits` stored mantissa bits.
     pub const fn mantissa(bits: i32) -> Self {
-        Self { mode: LossyMode::Mantissa, exp: bits, band: 0.0, from_ts: LOSSY_TS_ALL }
+        Self { mode: LossyMode::Mantissa, exp: bits, band: 0.0, from_ts: LOSSY_TS_ALL, max_gap_ms: 0 }
     }
 
     /// Arbitrary absolute error bound `±band > 0` (Option B).
     pub const fn bound(band: f64) -> Self {
-        Self { mode: LossyMode::Bound, exp: 0, band, from_ts: LOSSY_TS_ALL }
+        Self { mode: LossyMode::Bound, exp: 0, band, from_ts: LOSSY_TS_ALL, max_gap_ms: 0 }
+    }
+
+    /// Declared client-side deadband / store-on-change filter (`band >= 0`, `max_gap_ms >= 0`).
+    pub const fn deadband(band: f64, max_gap_ms: i64) -> Self {
+        Self { mode: LossyMode::Deadband, exp: 0, band, from_ts: LOSSY_TS_ALL, max_gap_ms }
+    }
+
+    /// Declared client-side swinging door filter (`band >= 0`, `max_gap_ms >= 0`).
+    pub const fn swingdoor(band: f64, max_gap_ms: i64) -> Self {
+        Self { mode: LossyMode::SwingDoor, exp: 0, band, from_ts: LOSSY_TS_ALL, max_gap_ms }
     }
 
     /// Sets the inclusive `from_ts` timestamp for setting changes or history entries.
     pub const fn from_ts(mut self, ts: i64) -> Self {
         self.from_ts = ts;
+        self
+    }
+
+    /// Sets `max_gap_ms` (forced-write interval for declared filter modes; `0` = unbounded).
+    pub const fn max_gap_ms(mut self, ms: i64) -> Self {
+        self.max_gap_ms = ms;
         self
     }
 }
@@ -836,4 +913,47 @@ pub struct LossyRule {
     pub first_id: u32,
     /// Lossy configuration applied by the rule.
     pub config: LossyConfig,
+}
+
+/// Per-series age-based summary policy (`tsdb_summary_policy`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct SummaryPolicy {
+    /// Age threshold in ms; `0` disables summarization. Otherwise `>= SUMMARY_MIN_HORIZON_MS` and `>= interval_ms`.
+    pub summarize_after_ms: i64,
+    /// Summary bucket width in ms; `0` when disabled. Otherwise `1m..=1d`, dividing `86_400_000` and volume `partition_ms`.
+    pub interval_ms: i64,
+}
+
+impl SummaryPolicy {
+    /// Disabled (lossless) summary policy.
+    pub const fn disabled() -> Self {
+        Self { summarize_after_ms: 0, interval_ms: 0 }
+    }
+
+    /// Enabled summary policy with the given horizon and interval in ms.
+    pub const fn new(summarize_after_ms: i64, interval_ms: i64) -> Self {
+        Self { summarize_after_ms, interval_ms }
+    }
+
+    /// True if summarization is enabled.
+    pub const fn is_enabled(&self) -> bool {
+        self.summarize_after_ms > 0 && self.interval_ms > 0
+    }
+}
+
+/// Active rule-based age summary policy (`tsdb_summary_rule`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryRule {
+    /// Monotonic per-volume summary rule id (`>= 1`).
+    pub id: u64,
+    /// Volume index (`0` = root).
+    pub volume: u32,
+    /// Rule flags (`0` = future-only, [`LOSSY_RULE_EXISTING`] = existing + future).
+    pub flags: u32,
+    /// Series name selector.
+    pub selector: LossySelector,
+    /// First local series id created after the rule was recorded (`0` when retrieved over the network).
+    pub first_id: u32,
+    /// Summary policy applied by the rule.
+    pub policy: SummaryPolicy,
 }

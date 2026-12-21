@@ -41,6 +41,7 @@ pub const TSDB_ERR_TOO_MANY_BUCKETS: c_int = -7;
 /// A query callback returned non-zero, or the database is closing.
 pub const TSDB_ERR_STOPPED: c_int = -8;
 pub const TSDB_ERR_READONLY: c_int = -9;
+pub const TSDB_ERR_SUMMARIZED: c_int = -20;
 
 /// A series id (`tsdb_sid`): 64 bits, opaque, not dense.
 pub type tsdb_sid = u64;
@@ -166,6 +167,8 @@ pub struct tsdb_query_opts {
     pub order: tsdb_order,
     /// 0: no limit.
     pub limit: usize,
+    /// TSDB_QOPT_*.
+    pub flags: u32,
 }
 
 pub type tsdb_unit = c_int;
@@ -217,6 +220,8 @@ pub struct tsdb_twa_opts {
     pub limit: usize,
     /// Nonzero: decode every granule, never its statistics.
     pub no_stats: c_int,
+    /// TSDB_QOPT_*.
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -247,6 +252,8 @@ pub struct tsdb_query_stats {
     pub max_rel_error: f64,
     pub lossy_flags: u32,
     pub lossy_pad_: u32,
+    pub rows_from_summary: u64,
+    pub granules_from_summary: u64,
 }
 
 #[repr(C)]
@@ -862,6 +869,8 @@ pub const TSDB_LOSSY_STEP10: tsdb_lossy_mode = 1;
 pub const TSDB_LOSSY_STEP2: tsdb_lossy_mode = 2;
 pub const TSDB_LOSSY_MANTISSA: tsdb_lossy_mode = 3;
 pub const TSDB_LOSSY_BOUND: tsdb_lossy_mode = 4;
+pub const TSDB_LOSSY_DEADBAND: tsdb_lossy_mode = 5;
+pub const TSDB_LOSSY_SWINGDOOR: tsdb_lossy_mode = 6;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -870,6 +879,7 @@ pub struct tsdb_lossy {
     pub exp: i32,
     pub band: f64,
     pub from_ts: i64,
+    pub max_gap_ms: i64,
 }
 
 pub const TSDB_LOSSY_HISTORY_MAX: usize = 64;
@@ -878,6 +888,14 @@ pub const TSDB_LOSSY_TS_NOW: i64 = i64::MIN;
 pub const TSDB_LOSSY_TS_ALL: i64 = i64::MIN;
 pub const TSDB_LOSSY_F_ABS: u32 = 1 << 0;
 pub const TSDB_LOSSY_F_REL: u32 = 1 << 1;
+pub const TSDB_LOSSY_F_DEADBAND: u32 = 1 << 2;
+pub const TSDB_LOSSY_F_SWINGDOOR: u32 = 1 << 3;
+pub const TSDB_LOSSY_F_SUMMARY: u32 = 1 << 4;
+pub const TSDB_LOSSY_F_SUMMARY_APPROX: u32 = 1 << 5;
+pub const TSDB_SUMMARY_MIN_HORIZON_MS: i64 = 3 * 86_400_000;
+pub const TSDB_SUMMARY_MIN_INTERVAL_MS: i64 = 60_000;
+pub const TSDB_SUMMARY_MAX_INTERVAL_MS: i64 = 86_400_000;
+pub const TSDB_QOPT_APPROXIMATE: u32 = 1 << 0;
 pub const TSDB_WRITE_EXACT: u32 = 1 << 0;
 pub const TSDB_LOSSY_SEL_ALL: u32 = 0;
 pub const TSDB_LOSSY_SEL_PREFIX: u32 = 1;
@@ -900,6 +918,31 @@ pub struct tsdb_lossy_rule {
 }
 
 impl Default for tsdb_lossy_rule {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct tsdb_summary_policy {
+    pub summarize_after_ms: i64,
+    pub interval_ms: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct tsdb_summary_rule {
+    pub id: u64,
+    pub volume: u32,
+    pub flags: u32,
+    pub sel_kind: u32,
+    pub first_id: u32,
+    pub policy: tsdb_summary_policy,
+    pub pattern: [c_char; TSDB_LOSSY_RULE_PAT_MAX],
+}
+
+impl Default for tsdb_summary_rule {
     fn default() -> Self {
         unsafe { core::mem::zeroed() }
     }
@@ -970,6 +1013,25 @@ unsafe extern "C" {
         db: *mut tsdb,
         volume: u32,
         out: *mut tsdb_lossy_rule,
+        cap: usize,
+        count: *mut usize,
+    ) -> c_int;
+    pub fn tsdb_series_set_summary(db: *mut tsdb, id: tsdb_sid, policy: *const tsdb_summary_policy) -> c_int;
+    pub fn tsdb_series_summary(db: *mut tsdb, id: tsdb_sid, out: *mut tsdb_summary_policy) -> c_int;
+    pub fn tsdb_summary_rule_add(
+        db: *mut tsdb,
+        volume: u32,
+        sel_kind: u32,
+        pattern: *const c_char,
+        policy: *const tsdb_summary_policy,
+        flags: u32,
+        rule_id: *mut u64,
+    ) -> c_int;
+    pub fn tsdb_summary_rule_drop(db: *mut tsdb, volume: u32, rule_id: u64) -> c_int;
+    pub fn tsdb_summary_rule_list(
+        db: *mut tsdb,
+        volume: u32,
+        out: *mut tsdb_summary_rule,
         cap: usize,
         count: *mut usize,
     ) -> c_int;

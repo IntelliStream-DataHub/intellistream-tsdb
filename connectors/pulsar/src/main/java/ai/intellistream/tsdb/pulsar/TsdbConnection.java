@@ -3,6 +3,7 @@ package ai.intellistream.tsdb.pulsar;
 
 import ai.intellistream.tsdb.Column;
 import ai.intellistream.tsdb.ConnectOptions;
+import ai.intellistream.tsdb.LossyConfig;
 import ai.intellistream.tsdb.Status;
 import ai.intellistream.tsdb.TsdbClient;
 import ai.intellistream.tsdb.TsdbException;
@@ -31,6 +32,24 @@ interface TsdbConnection extends AutoCloseable {
      *     answers {@code NOTFOUND} for a path the operator has not added
      */
     SeriesCache.Entry create(String name, ValueType type, String volume) throws TsdbException;
+
+    /**
+     * Creates a float series with a declared client-side filter (or returns the existing one with that filter
+     * declared if it already exists with matching type).
+     */
+    default SeriesCache.Entry createFiltered(String name, ValueType type, String volume, LossyConfig filter)
+            throws TsdbException {
+        SeriesCache.Entry e = create(name, type, volume);
+        if (filter != null)
+            declareFilter(e.id, filter);
+        return e;
+    }
+
+    /**
+     * Declares a client-side filter on an existing float series if it does not already carry the exact same filter.
+     */
+    default void declareFilter(long series, LossyConfig filter) throws TsdbException {
+    }
 
     /** The code of a state name of a state series, created if new. */
     int state(long series, String name) throws TsdbException;
@@ -126,6 +145,32 @@ interface TsdbConnection extends AutoCloseable {
                 }
                 throw e;
             }
+        }
+
+        @Override
+        public SeriesCache.Entry createFiltered(String name, ValueType type, String volume, LossyConfig filter)
+                throws TsdbException {
+            boolean uniqueTs = type != ValueType.COUNTER;
+            int flags = uniqueTs ? TsdbClient.SERIES_UNIQUE_TS : 0;
+            try {
+                return new SeriesCache.Entry(c.createSeriesFiltered(name, type, volume, flags, filter), type);
+            } catch (TsdbException e) {
+                if (e.status() == Status.ERR_INVALID) {
+                    SeriesCache.Entry existing = lookup(name);
+                    if (existing != null && existing.type == type) {
+                        declareFilter(existing.id, filter);
+                        return existing;
+                    }
+                }
+                throw e;
+            }
+        }
+
+        @Override
+        public void declareFilter(long series, LossyConfig filter) throws TsdbException {
+            LossyConfig cur = c.seriesLossy(series);
+            if (cur.mode() != filter.mode() || cur.band() != filter.band() || cur.maxGapMs() != filter.maxGapMs())
+                c.declareFilter(series, filter);
         }
 
         @Override

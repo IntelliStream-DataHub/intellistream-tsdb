@@ -96,7 +96,7 @@ cc -O2 -Iinclude app.c build/libtsdb.a -lzstd -lpthread -lm -o app</code></pre>
 # Network client (Apache-2.0; import `tsdb_client`) from a local checkout:
 intellistream-tsdb-client = { path = "../tsdb/client/rust" }
 # Or directly from GitHub:
-# intellistream-tsdb-client = { git = "https://github.com/IntelliStream-DataHub/intellistream-tsdb", tag = "v0.12.1" }
+# intellistream-tsdb-client = { git = "https://github.com/IntelliStream-DataHub/intellistream-tsdb", tag = "v0.13.0" }
 
 # Optional embedded engine (AGPL-3.0-only; import `tsdb_embedded`):
 # intellistream-tsdb-embedded = { path = "../tsdb/client/rust-embedded" }</code></pre>
@@ -138,7 +138,7 @@ for <code>tsdb-client-native</code> with lowest latency and RDMA verbs):</p>
 <pre><code class="language-xml" data-src="client/java/README.md#Quick start">&lt;dependency&gt;
   &lt;groupId&gt;ai.intellistream&lt;/groupId&gt;
   &lt;artifactId&gt;tsdb-client&lt;/artifactId&gt;
-  &lt;version&gt;0.12.1&lt;/version&gt;
+  &lt;version&gt;0.13.0&lt;/version&gt;
 &lt;/dependency&gt;</code></pre>
 </div>
 </div>
@@ -428,7 +428,7 @@ public final class Example {
 <p class="code-source">client/java/src/main/java/ai/intellistream/tsdb/example/Example.java. Build and run it:</p>
 <pre><code class="language-sh" data-block="2" data-src="client/java/README.md#Quick start">cd client/java
 mvn -q package -DskipTests
-java -cp target/tsdb-client-0.12.1.jar \
+java -cp target/tsdb-client-0.13.0.jar \
   ai.intellistream.tsdb.example.Example 127.0.0.1 7070 admin /tmp/tsdb-demo/password</code></pre>
 </div>
 </div>
@@ -581,7 +581,7 @@ with tsdb_embedded.Db("/tmp/tsdb-embedded") as db:
 switches between the two by changing one line.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="java">
-<p>The embedded Java library is <code>ai.intellistream:tsdb-embedded:0.12.1</code> (AGPL-3.0-only) in
+<p>The embedded Java library is <code>ai.intellistream:tsdb-embedded:0.13.0</code> (AGPL-3.0-only) in
 <code>client/java-embedded</code>. It needs Java 22 or newer and calls <code>libtsdb.so</code> through the Panama FFM
 API. Install it locally into <code>~/.m2</code> after building <code>libtsdb.so</code> (<code>make build/libtsdb.so</code>,
 then <code>mvn -f client/java/pom.xml install -DskipTests</code> and
@@ -635,7 +635,7 @@ transitively for the shared value types):</p>
 <pre><code class="language-xml" data-src="client/java-native/README.md#Install locally from source">&lt;dependency&gt;
   &lt;groupId&gt;ai.intellistream&lt;/groupId&gt;
   &lt;artifactId&gt;tsdb-client-native&lt;/artifactId&gt;
-  &lt;version&gt;0.12.1&lt;/version&gt;
+  &lt;version&gt;0.13.0&lt;/version&gt;
 &lt;/dependency&gt;</code></pre>
 
 <h3 id="java-native-runtime">JVM flag, library loading, <code>libzstd</code>, and RDMA</h3>
@@ -696,7 +696,7 @@ import java.util.List;
  *
  * &lt;pre&gt;{@code
  * java --enable-native-access=ALL-UNNAMED \
- *   -cp target/tsdb-client-native-0.12.1.jar \
+ *   -cp target/tsdb-client-native-0.13.0.jar \
  *   ai.intellistream.tsdb.ffm.example.NativeExample [host] [port] [user] [password-file]
  * }&lt;/pre&gt;
  */
@@ -793,7 +793,7 @@ public final class NativeExample {
 <p class="code-source">client/java-native/src/main/java/ai/intellistream/tsdb/ffm/example/NativeExample.java. After
 building <code>tsdb-client-native</code>, run it with:</p>
 <pre><code class="language-sh" data-src="client/java-native/README.md#Quick start">java --enable-native-access=ALL-UNNAMED \
-  -cp client/java-native/target/tsdb-client-native-0.12.1.jar \
+  -cp client/java-native/target/tsdb-client-native-0.13.0.jar \
   ai.intellistream.tsdb.ffm.example.NativeExample 127.0.0.1 7070 admin /tmp/tsdb-demo/password</code></pre>
 <p>To compare pure-Java <code>TsdbClient</code> against FFM <code>NativeTsdbClient</code> on your own machine (TCP or
 RDMA), run <code>ai.intellistream.tsdb.ffm.bench.NativeVsJavaBench</code> from
@@ -1514,6 +1514,183 @@ for (LossyRule r : client.lossyRuleList(0)) {
             r.id(), r.volume(), r.selector(), r.existing());
 }
 client.lossyRuleDrop(0, ruleId);</code></pre>
+</div>
+</div>
+
+<h3 id="client-filters">Client-side deadband and swinging-door filters</h3>
+<p>Drop redundant rows <em>before</em> they cross the network with store-on-change, deadband, or swinging-door
+filters in C, Rust, Python, Java (pure &amp; native FFM), or the Pulsar sink, and declare the filter on the
+server so queries warn callers to use <strong>TWA</strong>. The server itself never filters incoming rows, and
+every client shares identical keep/drop test vectors (<code>tests/data/lossy_filter_vectors.json</code>). See
+<a href="compression.html#client-filters">Compression &rarr; Client-side filters</a> for how each mode works.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+<button type="button" role="tab" data-key="pulsar">Pulsar</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="docs/site-examples.md#Client-side filters">/* C (libtsdbclient + tsdb_filter.h + tsdb_spool.h):
+ * filter redundant rows on the client and declare the filter on the server */
+tsdb_filter_cfg fcfg = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .max_gap_ms = 60000};
+tsdb_filter f;
+tsdb_filter_init(&amp;f, &amp;fcfg);
+
+tsdb_sid temp = 0;
+tsdbc_series_create_filtered(c, "pump1.temp", TSDB_FLOAT64, NULL, 0, &amp;fcfg, &amp;temp);
+
+tsdb_values vals = {.type = TSDB_FLOAT64, .values = v};
+tsdbc_insert_series_filtered(c, temp, &amp;f, ts, &amp;vals, n, false); /* rolls back f on error */
+
+/* Or attach directly to an offline store-and-forward spool */
+tsdbc_spool_set_filter(spool, "pump1.temp", &amp;fcfg);
+
+/* Print a plain warning when query stats span a filtered series */
+char warn[256];
+if (tsdb_filter_query_warning(&amp;st, warn, sizeof warn))
+    fprintf(stderr, "%s\n", warn);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="docs/site-examples.md#Client-side filters">// Rust (intellistream-tsdb-client): filter before sending and declare on the server
+// (also: FilterConfig::store_on_change(60_000)?, FilterConfig::swing_door(0.2, 300_000)?)
+let cfg = FilterConfig::deadband(0.5, 60_000)?;
+let mut filter = SeriesFilter::new(cfg);
+
+let temp = client.create_series_filtered("pump1.temp", ValueType::Float64, None, 0, &amp;cfg)?;
+client.insert_series_filtered(temp, &amp;mut filter, &amp;ts, &amp;values[..], false)?;
+
+// Or attach to an offline store-and-forward spool (None clears &amp; flushes pending point)
+spool.set_filter("pump1.temp", Some(cfg))?;
+
+// Warn when query stats cover a filtered series (advises TWA)
+if let Some(w) = stats.lossy_warning() {
+    eprintln!("{w}");
+}</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="docs/site-examples.md#Client-side filters"># Python (intellistream-tsdb-client): filter before sending and declare on the server
+# (also: SeriesFilter.store_on_change(60_000), SeriesFilter.swing_door(0.2, 300_000))
+from tsdb_client import LossyConfig, SeriesFilter
+
+cfg = LossyConfig.deadband(0.5, max_gap_ms=60_000)
+flt = SeriesFilter.deadband(0.5, max_gap_ms=60_000)
+
+temp = client.create_series_filtered("pump1.temp", "float64", cfg)
+client.insert_series_filtered(temp, flt, ts, values, flush=False)
+
+# Or attach to an offline store-and-forward spool
+spool.set_filter("pump1.temp", cfg)
+
+# Warn when query stats cover a filtered series (advises TWA)
+if (w := stats.lossy_warning()):
+    print(w)</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="docs/site-examples.md#Client-side filters">// Java (tsdb-client / tsdb-client-native): filter before sending and declare on the server
+// (also: SeriesFilter.storeOnChange(60_000L), SeriesFilter.swingDoor(0.2, 300_000L))
+LossyConfig cfg = LossyConfig.deadband(0.5, 60_000L);
+SeriesFilter filter = SeriesFilter.deadband(0.5, 60_000L);
+
+long temp = client.createSeriesFiltered("pump1.temp", ValueType.FLOAT64, null, 0, cfg);
+client.insertSeriesFiltered(temp, filter, ts, Column.ofDoubles(values), false);
+
+// Or attach to an offline store-and-forward spool
+spool.setFilter("pump1.temp", cfg);
+
+// Warn when query stats cover a filtered series (advises TWA)
+String w = stats.lossyWarning();
+if (w != null) System.err.println(w);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="pulsar">
+<pre><code class="language-json" data-src="docs/site-examples.md#Client-side filters">{
+  "filterMode": "swingdoor",
+  "filterBand": 0.2,
+  "filterMaxGapMs": 300000
+}</code></pre>
+</div>
+</div>
+
+<h3 id="age-summaries">Age-based downsampling</h3>
+<p>Keep recent readings at full precision and roll older history down to compact <code>GT_SUMMARY</code>
+granules automatically after an age horizon (minimum 3 days). Series stay 100% lossless with no downsampling
+unless you configure a policy or rule. Aligned buckets combine summaries directly; finer or unaligned buckets
+require opting in to approximate mode (<code>TSDB_QOPT_APPROXIMATE</code> / <code>approximate(true)</code> /
+<code>approximate=True</code> / <code>allowApproximate()</code>). See
+<a href="compression.html#age-summaries">Compression &rarr; Downsampling old data by age</a> for full details.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language">
+<button type="button" role="tab" data-key="c">C</button>
+<button type="button" role="tab" data-key="rust">Rust</button>
+<button type="button" role="tab" data-key="python">Python</button>
+<button type="button" role="tab" data-key="java">Java</button>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="c">
+<pre><code class="language-c" data-src="docs/site-examples.md#Age-based downsampling">/* C (libtsdbclient): summarize readings older than 30 days into 1-hour summary granules
+ * (minimum horizon is TSDB_SUMMARY_MIN_HORIZON_MS = 3 days; interval 1m..1d must divide
+ * 1 day UTC and the volume's partition_ms). Unconfigured series stay 100% lossless. */
+tsdb_summary_policy pol = {
+    .summarize_after_ms = TSDB_DAYS(30),
+    .interval_ms = TSDB_HOURS(1),
+};
+tsdbc_series_set_summary(c, temp, &amp;pol);
+
+/* Add a rule for future (and existing) sensors/temp/ series on volume 0
+ * (use TSDB_LOSSY_RULE_ALL_VOLUMES to apply to every volume) */
+uint64_t rule_id = 0;
+tsdbc_summary_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "sensors/temp/",
+                       &amp;pol, TSDB_LOSSY_RULE_EXISTING, &amp;rule_id);
+
+/* Finer/unaligned queries over summarized ranges are refused unless TSDB_QOPT_APPROXIMATE is set */
+tsdb_query_opts opts = {.order = TSDB_ASC, .limit = 0, .flags = TSDB_QOPT_APPROXIMATE};
+tsdb_bucket *buckets = NULL;
+size_t nb = 0;
+tsdbc_query_agg_ex(c, temp, start, end, TSDB_MINUTES(15), &amp;opts, &amp;buckets, &amp;nb);
+free(buckets);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="rust">
+<pre><code class="language-rust" data-src="docs/site-examples.md#Age-based downsampling">// Rust (intellistream-tsdb-client): summarize readings older than 30 days into 1-hour summaries
+let pol = SummaryPolicy::new(30 * 86_400_000, 3_600_000);
+client.series_set_summary(temp, &amp;pol)?;
+
+// Add a rule for future (and existing) sensors/temp/ series on volume 0
+// (pass LOSSY_RULE_ALL_VOLUMES for every volume)
+let sel = LossySelector::Prefix("sensors/temp/".into());
+let rule_id = client.summary_rule_add(0, &amp;sel, &amp;pol, LOSSY_RULE_EXISTING)?;
+
+// Opt in to approximate whole-interval answers when querying finer/unaligned buckets
+let opts = QueryOpts::asc().approximate(true);
+let buckets = client.query_agg_ex(temp, start..end, 900_000, opts)?;
+let _ = (rule_id, buckets);</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="python">
+<pre><code class="language-python" data-src="docs/site-examples.md#Age-based downsampling"># Python (intellistream-tsdb-client): summarize readings older than 30 days into 1-hour summaries
+from tsdb_client import SummaryPolicy
+
+pol = SummaryPolicy(summarize_after_ms=30 * 86_400_000, interval_ms=3_600_000)
+client.series_set_summary(temp, pol)
+
+# Add a rule for future (and existing) sensors/temp/ series on volume 0
+# (omit volume= to target all volumes)
+rule_id = client.summary_rule_add("prefix:sensors/temp/", pol, volume=0, existing=True)
+
+# Opt in to approximate whole-interval answers for finer/unaligned buckets
+buckets = client.query_agg(temp, start, end, 900_000, approximate=True)</code></pre>
+</div>
+<div class="tabpanel" role="tabpanel" data-key="java">
+<pre><code class="language-java" data-src="docs/site-examples.md#Age-based downsampling">// Java (tsdb-client): summarize readings older than 30 days into 1-hour summary granules
+SummaryPolicy pol = new SummaryPolicy(30L * 86_400_000L, 3_600_000L);
+client.seriesSetSummary(temp, pol);
+
+// Add a rule for future (and existing) sensors/temp/ series on volume 0
+// (pass SummaryRule.ALL_VOLUMES for every volume)
+long ruleId = client.summaryRuleAdd(
+        0, SummaryRule.SEL_PREFIX, "sensors/temp/", pol, SummaryRule.FLAG_EXISTING);
+
+// Opt in to approximate whole-interval answers for finer/unaligned buckets
+List&lt;Bucket&gt; buckets = client.queryAgg(
+        temp, start, end, 900_000L, QueryOptions.defaults().allowApproximate());</code></pre>
 </div>
 </div>
 

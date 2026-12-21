@@ -62,6 +62,8 @@ void fwdr_tail_encode(uint8_t o[FWDR_TAIL], const struct fwdr_tail *t)
     memcpy(o + 104, &s->max_rel_error, 8);
     p32(o + 112, s->lossy_flags);
     p32(o + 116, 0);
+    memcpy(o + 120, &s->rows_from_summary, 8);
+    memcpy(o + 128, &s->granules_from_summary, 8);
 }
 
 int fwdr_tail_decode(const uint8_t *p, size_t n, struct fwdr_tail *t)
@@ -82,6 +84,8 @@ int fwdr_tail_decode(const uint8_t *p, size_t n, struct fwdr_tail *t)
     memcpy(&t->st.max_rel_error, o + 104, 8);
     t->st.lossy_flags = g32(o + 112);
     t->st.lossy_pad_ = 0;
+    memcpy(&t->st.rows_from_summary, o + 120, 8);
+    memcpy(&t->st.granules_from_summary, o + 128, 8);
     return 0;
 }
 

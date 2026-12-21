@@ -2,6 +2,7 @@
 package ai.intellistream.tsdb.pulsar;
 
 import ai.intellistream.tsdb.Column;
+import ai.intellistream.tsdb.LossyConfig;
 import ai.intellistream.tsdb.Status;
 import ai.intellistream.tsdb.TsdbException;
 import ai.intellistream.tsdb.ValueType;
@@ -42,6 +43,8 @@ final class FakeTsdb implements TsdbConnection.Factory {
     final Set<String> volumes = new HashSet<>();
     /** The volume path each series was created with (null: the database directory). */
     final Map<String, String> volumeOf = new HashMap<>();
+    /** Declared filter configs set via createFiltered/declareFilter. */
+    final Map<String, LossyConfig> declaredFilters = new HashMap<>();
     /** STATE_NAME requests, to tell cache hits from lookups. */
     final java.util.concurrent.atomic.AtomicInteger stateCalls = new java.util.concurrent.atomic.AtomicInteger();
     final List<Row> rows = new ArrayList<>();
@@ -51,6 +54,7 @@ final class FakeTsdb implements TsdbConnection.Factory {
     final Set<String> refused = new HashSet<>();
     /** Series the sink's user has no right on: their rows are refused with ERR_DENIED. */
     final Set<String> denied = new HashSet<>();
+    final Set<String> summarized = new HashSet<>();
     /** While true, connect() and every call fail with ERR_IO. */
     volatile boolean down;
     /** While true, connect() fails with ERR_AUTH, as a refused login does. */
@@ -131,6 +135,26 @@ final class FakeTsdb implements TsdbConnection.Factory {
         }
 
         @Override
+        public SeriesCache.Entry createFiltered(String name, ValueType type, String volume, LossyConfig filter)
+                throws TsdbException {
+            SeriesCache.Entry e = create(name, type, volume);
+            synchronized (FakeTsdb.this) {
+                declaredFilters.put(name, filter);
+            }
+            return e;
+        }
+
+        @Override
+        public void declareFilter(long s, LossyConfig filter) throws TsdbException {
+            check();
+            synchronized (FakeTsdb.this) {
+                String name = names.get(s);
+                if (name != null)
+                    declaredFilters.put(name, filter);
+            }
+        }
+
+        @Override
         public int state(long s, String name) throws TsdbException {
             check();
             stateCalls.incrementAndGet();
@@ -148,6 +172,8 @@ final class FakeTsdb implements TsdbConnection.Factory {
                         failed = failed != null ? failed : new TsdbException(Status.ERR_INVALID);
                     if (denied.contains(name)) /* tsdbd refuses the whole frame for one foreign id */
                         failed = failed != null ? failed : new TsdbException(Status.ERR_DENIED);
+                    if (summarized.contains(name))
+                        failed = failed != null ? failed : new TsdbException(Status.ERR_SUMMARIZED);
                     if (failed == null)
                         pending.add(new Row(name, ts[i], values.getDouble(i), values.type()));
                 }

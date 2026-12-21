@@ -51,6 +51,7 @@ int main(void)
     S(tsdb_query_opts);
     F(tsdb_query_opts, order);
     F(tsdb_query_opts, limit);
+    F(tsdb_query_opts, flags);
 
     S(tsdb_query_stats);
     F(tsdb_query_stats, elapsed_s);
@@ -68,6 +69,8 @@ int main(void)
     F(tsdb_query_stats, max_rel_error);
     F(tsdb_query_stats, lossy_flags);
     F(tsdb_query_stats, lossy_pad_);
+    F(tsdb_query_stats, rows_from_summary);
+    F(tsdb_query_stats, granules_from_summary);
 
     S(tsdb_stats);
     F(tsdb_stats, parts);
@@ -94,6 +97,19 @@ int main(void)
     F(tsdb_latest_opts, with_nulls);
     F(tsdb_latest_opts, threads);
 
+    S(tsdb_summary_policy);
+    F(tsdb_summary_policy, summarize_after_ms);
+    F(tsdb_summary_policy, interval_ms);
+
+    S(tsdb_summary_rule);
+    F(tsdb_summary_rule, id);
+    F(tsdb_summary_rule, volume);
+    F(tsdb_summary_rule, flags);
+    F(tsdb_summary_rule, sel_kind);
+    F(tsdb_summary_rule, first_id);
+    F(tsdb_summary_rule, policy);
+    F(tsdb_summary_rule, pattern);
+
     printf("rdma.OFF %d\n", TSDBC_RDMA_OFF);
     printf("rdma.AUTO %d\n", TSDBC_RDMA_AUTO);
     printf("rdma.ON %d\n", TSDBC_RDMA_ON);
@@ -105,5 +121,6 @@ int main(void)
     printf("type.BOOL %d\n", TSDB_BOOL);
     printf("type.STATE %d\n", TSDB_STATE);
     printf("type.COUNTER %d\n", TSDB_COUNTER);
+    printf("qopt.APPROXIMATE %d\n", TSDB_QOPT_APPROXIMATE);
     return 0;
 }

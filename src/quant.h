@@ -28,12 +28,20 @@ enum {
     QUANT_STEP2 = 2,
     QUANT_MANTISSA = 3,
     QUANT_BOUND = 4,
+    QUANT_DEADBAND = 5,
+    QUANT_SWINGDOOR = 6,
 };
+
+static inline bool quant_mode_is_filter(uint8_t mode)
+{
+    return mode == QUANT_DEADBAND || mode == QUANT_SWINGDOOR;
+}
 
 typedef struct quant_cfg {
     uint8_t mode;
     int8_t exp;
-    double band; /* QUANT_BOUND: error bound e > 0; 0 for all other modes */
+    double band;        /* QUANT_BOUND: e > 0; QUANT_DEADBAND/SWINGDOOR: e >= 0; 0 otherwise */
+    int64_t max_gap_ms; /* QUANT_DEADBAND/SWINGDOOR: >= 0 (0 = unbounded); 0 otherwise */
 } quant_cfg;
 
 /* Scale index limits (exact match with src/codec.c and src/codec_typed.c) */

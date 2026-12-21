@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* Database lifecycle, the active parts list, buffered appends and maintenance. */
 #include "internal.h"
+#include "summary.h"
 #include "snapshot.h"
 #include "ppos.h"
 #include "eccache.h"
@@ -48,6 +49,7 @@ const char *tsdb_strerror(int err)
     case TSDB_ERR_ABANDONED: return "request abandoned";
     case TSDB_ERR_DENIED: return "permission denied";
     case TSDB_ERR_AUTH: return "login failed";
+    case TSDB_ERR_SUMMARIZED: return "below the series' summary horizon; never applied";
     default: return "unknown error";
     }
 }
@@ -219,6 +221,8 @@ void db_parts_insert_locked(eng *db, part *p)
     memmove(db->parts + lo + 1, db->parts + lo, (db->nparts - lo) * sizeof *db->parts);
     db->parts[lo] = p;
     db->nparts++;
+    if (UNLIKELY(atomic_load_explicit(&db->has_summary, memory_order_acquire)) && p->ng > 0 && gix_may_have_summary(p))
+        summary_note_phys_part_locked(db, p);
     /* O(log nparts) upper bound on this partition's non-EC count; exact count is recomputed lazily by
      * partcap_refresh_cache when max_part_parts reaches parts_to_throw_insert. */
     if (!part_is_ec(p)) {
@@ -914,6 +918,7 @@ static int meta_load_or_create(eng *db, bool read_only)
             db->ec_req = feats & META_REQ_EC;
             db->ec_cluster = db->ec_req && db->cluster_req; /* R8: ppos and stripe_version in .ec records */
             atomic_store_explicit(&db->lossy_req, (feats & META_REQ_LOSSY) != 0, memory_order_release);
+            atomic_store_explicit(&db->lossy_filter_req, (feats & META_REQ_LOSSYFILTER) != 0, memory_order_release);
             if (feat[0]) {
                 fprintf(stderr,
                         "tsdb: META requires the feature(s) \"%s\", which tsdb %s does not know: the open "
@@ -1187,6 +1192,12 @@ static int load_parts(eng *db, bool read_only, uint64_t min_block)
         max_block = MAX(max_block, p->max_block);
     }
     db->nparts = kept;
+    if (db->lossy.fd >= 0 || atomic_load_explicit(&db->has_summary, memory_order_acquire)) {
+        for (size_t i = 0; i < kept; i++) {
+            if (db->parts[i]->ng > 0 && gix_may_have_summary(db->parts[i]))
+                summary_note_phys_part_locked(db, db->parts[i]);
+        }
+    }
     db_recompute_max_parts_locked(db);
     uint64_t next_blk = max_block + 1;
     if (min_block > next_blk)
@@ -1375,6 +1386,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     pthread_rwlock_init(&db->lossy_rw, NULL);
     pthread_cond_init(&db->lossy_cv, NULL);
     atomic_init(&db->has_lossy, false);
+    atomic_init(&db->has_summary, false);
+    atomic_init(&db->sum_gen, 1);
     atomic_init(&db->lossy_gen, 0);
     atomic_init(&db->lossy_finer_seq, 0);
     atomic_init(&db->lead_lossy_pin, 0);
@@ -2111,6 +2124,13 @@ static int write_rows_inner(eng *db, int type, const uint32_t *series, uint32_t 
                     (n < atomic_load_explicit(&wal_rec_max_rows, memory_order_relaxed) &&
                      (uint64_t)n * ((series ? 4u : 0u) + 8u + type_width(type)) <= WAL_COL_MAX_UNCOMP);
     bool small = n < db->opt.wal_max_batch_rows && (!eng_jr(db) || n < atomic_load(&jr_rec_max_rows)) && col_fits;
+    /* Small writes check the summary horizon atomically under buf_lock inside mem_insert_ex (zero double-check).
+     * Large writes fast-reject here before flushing/fencing, then re-check under lw_fence below. */
+    if (!small) {
+        int sum_rc = summary_check_write(db, series, cs, ts, n);
+        if (sum_rc)
+            return sum_rc;
+    }
     /* For a large insert with fresh undecided series (ucls == -2), cls_classify_insert decides their real class
      * below before any rows are written; check the cap after classification so a new slow series is not falsely
      * refused against a capped class 0 partition. */
@@ -2137,6 +2157,8 @@ static int write_rows_inner(eng *db, int type, const uint32_t *series, uint32_t 
     if ((rc = lw_fence_rows(&f, series, cs, ts, n)) != 0)
         return rc;
     rc = lw_enter(db, &f) ? leader_unappended(mt_flush(db)) : 0; /* nothing of this insert is appended yet */
+    if (rc == 0)
+        rc = summary_check_write(db, series, cs, ts, n); /* re-check under lw_fence (summary_select_locked skips while lw_head != NULL) */
     if (rc == 0 && ucls == -2) { /* fresh series: their class comes from these rows */
         rc = cls_classify_insert(db, series, cs, ts, n);
         ucls = -1;

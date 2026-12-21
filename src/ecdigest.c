@@ -9,7 +9,9 @@
 #include "ecdiverge.h"
 #include "ecgc.h"
 #include "eckeep.h"
+#include "busguard.h"
 #include "ecpart.h"
+#include "summary.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -192,6 +194,144 @@ static int digest_bytes(part **set, size_t n, ec_ldigest *out)
     return 0;
 }
 
+/* Tag distinguishing GT_SUMMARY records from raw rows (series < UINT32_MAX - 1) and tombstones (UINT32_MAX). */
+#define ECDIGEST_SUM_TAG (UINT32_MAX - 1u)
+
+typedef struct dsum_arg {
+    const part *p;
+    uint32_t g;
+    int type;
+    granule *out;
+} dsum_arg;
+
+static int dsum_load_cb(void *ctx)
+{
+    dsum_arg *a = ctx;
+    uint32_t mask = GW_TIME | GW_STAT | GW_SPREAD | GW_TW | GW_SUM | (type_is_int(a->type) ? GW_INT : 0);
+    gx_load(a->p, a->g, mask, a->out);
+    return 0;
+}
+
+static int cmp_sum_gran(const void *a, const void *b)
+{
+    const granule *x = a, *y = b;
+    if (x->ts_min != y->ts_min)
+        return x->ts_min < y->ts_min ? -1 : 1;
+    if (x->ts_max != y->ts_max)
+        return x->ts_max < y->ts_max ? -1 : 1;
+    return 0;
+}
+
+static void dh_put_summary_gran(dh *d, const granule *g)
+{
+    uint8_t rec[168];
+    size_t off = 0;
+    memcpy(rec + off, &g->ts_min, 8), off += 8;
+    memcpy(rec + off, &g->ts_max, 8), off += 8;
+    memcpy(rec + off, &g->count, 4), off += 4;
+    memcpy(rec + off, &g->nulls, 4), off += 4;
+    memcpy(rec + off, &g->imin, 8), off += 8;   /* same 8 bytes as fmin */
+    memcpy(rec + off, &g->imax, 8), off += 8;   /* same 8 bytes as fmax */
+    memcpy(rec + off, &g->isum_lo, 8), off += 8;/* same 8 bytes as fsum */
+    memcpy(rec + off, &g->isum_hi, 8), off += 8;
+    memcpy(rec + off, &g->isq0, 8), off += 8;   /* same 8 bytes as fm2 */
+    memcpy(rec + off, &g->isq1, 8), off += 8;
+    memcpy(rec + off, &g->isq2, 8), off += 8;
+    memcpy(rec + off, &g->tw_first, 8), off += 8;
+    memcpy(rec + off, &g->tw_last, 8), off += 8;
+    memcpy(rec + off, &g->tw_step, 8), off += 8;
+    memcpy(rec + off, &g->tw_lin, 8), off += 8;
+    memcpy(rec + off, &g->tw_step_ms, 8), off += 8;
+    memcpy(rec + off, &g->tw_lin_ms, 8), off += 8;
+    memcpy(rec + off, &g->tw_gap, 4), off += 4;
+    memcpy(rec + off, &g->tw_flags, 4), off += 4;
+    memcpy(rec + off, &g->sum_first_bits, 8), off += 8;
+    memcpy(rec + off, &g->sum_last_bits, 8), off += 8;
+    memcpy(rec + off, &g->sum_lnn_delta, 8), off += 8;
+    memcpy(rec + off, &g->sum_lnn_bits, 8), off += 8;
+    dh_put(d, rec, off);
+}
+
+static int collect_series_summaries(eng *db, part **set, size_t n, uint32_t series, int type, int64_t raw_cut,
+                                    granule **out, size_t *nout)
+{
+    *out = NULL;
+    *nout = 0;
+    int64_t sum_iv = 0;
+    int64_t gcut = raw_cut;
+    if (gcut > INT64_MIN && atomic_load_explicit(&db->has_summary, memory_order_acquire)) {
+        /* Use immutable locked_interval_ms so a later policy disable inside the keep window never alters the
+         * retention-aligned summary digest cutoff between leader and replica. */
+        int64_t liv = summary_locked_iv_ms(db, series);
+        if (liv > 0) {
+            sum_iv = liv;
+            gcut = summary_iv_start(gcut, sum_iv);
+        }
+    }
+    granule *list = NULL;
+    size_t len = 0, cap = 0;
+    int rc = 0;
+    for (size_t i = 0; rc == 0 && i < n; i++) {
+        part *p = set[i];
+        if (!p->ng || !gix_may_have_summary(p))
+            continue;
+        uint32_t gi = 0, gj = 0;
+        gix_run(&p->ix, series, &gi, &gj);
+        if (gi >= gj)
+            continue;
+        tomb_set hide = {0};
+        for (size_t j = 0; rc == 0 && j < n; j++) {
+            if (set[j]->min_block > p->max_block && set[j]->nt)
+                rc = tomb_set_add(&hide, set[j]->t, set[j]->nt);
+        }
+        tomb_set_finish(&hide);
+        for (uint32_t g = gi; rc == 0 && g < gj; g++) {
+            if (!gx_is_summary(p, g))
+                continue;
+            granule gb;
+            memset(&gb, 0, sizeof gb);
+            dsum_arg da = {.p = p, .g = g, .type = type, .out = &gb};
+            if (bg_run(p, "digest summary granule", dsum_load_cb, &da) != 0) {
+                rc = TSDB_ERR_IO;
+                break;
+            }
+            if (!granule_summary_valid(&gb)) {
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
+            int64_t iv_end = sum_iv > 0 ? summary_iv_end(gb.ts_min, sum_iv) : sat_add(gb.ts_max, 1);
+            int64_t row_end = sat_add(gb.ts_max, 1);
+            if (row_end > iv_end)
+                iv_end = row_end;
+            if (iv_end <= gcut)
+                continue;
+            if (hide.n && tomb_set_covers(&hide, series, gb.ts_min, gb.ts_max))
+                continue;
+            if (len == cap) {
+                size_t ncap = cap ? cap * 2 : 16;
+                granule *ng = realloc(list, ncap * sizeof *ng);
+                if (!ng) {
+                    rc = TSDB_ERR_NOMEM;
+                    break;
+                }
+                list = ng;
+                cap = ncap;
+            }
+            list[len++] = gb;
+        }
+        tomb_set_free(&hide);
+    }
+    if (rc != 0) {
+        free(list);
+        return rc;
+    }
+    if (len > 1)
+        qsort(list, len, sizeof *list, cmp_sum_gran);
+    *out = list;
+    *nout = len;
+    return 0;
+}
+
 /* tombs: hash the tombstone term (1) or not (0); -1: when a listed part of the key lies below the set now */
 static int digest_run(eng *db, part **in, size_t n, int64_t key, const cutsrc *cs, int tombs, ec_ldigest *out)
 {
@@ -211,6 +351,9 @@ static int digest_run(eng *db, part **in, size_t n, int64_t key, const cutsrc *c
         free(set);
         return rc;
     }
+    bool any_sum = false;
+    for (size_t i = 0; i < n && !any_sum; i++)
+        any_sum = gix_may_have_summary(set[i]);
     uint32_t *ser = NULL;
     size_t ns = 0;
     dh d = {.buf = malloc(PIECE)};
@@ -221,16 +364,38 @@ static int digest_run(eng *db, part **in, size_t n, int64_t key, const cutsrc *c
             rc = TSDB_ERR_CORRUPT; /* a part names a series SERIES does not know */
             break;
         }
+        int64_t cut = cut_of(cs, ser[i]);
         rowctx r = {.d = &d, .series = ser[i], .w = type_width(type)};
-        rc = eng_query_raw_parts(db, set, n, ser[i], cut_of(cs, ser[i]), INT64_MAX, row_cb, &r);
+        rc = any_sum ? eng_query_raw_parts_nosum(db, set, n, ser[i], cut, INT64_MAX, row_cb, &r)
+                     : eng_query_raw_parts(db, set, n, ser[i], cut, INT64_MAX, row_cb, &r);
         if (rc == 0 && r.rows) {
             uint8_t tail[12];
             memcpy(tail, &ser[i], 4);
             memcpy(tail + 4, &r.rows, 8);
             dh_put(&d, tail, sizeof tail);
             out->rows += r.rows;
-            out->series++;
         }
+        size_t nsum = 0;
+        if (rc == 0 && any_sum) {
+            granule *sg = NULL;
+            rc = collect_series_summaries(db, set, n, ser[i], type, cut, &sg, &nsum);
+            if (rc == 0 && nsum > 0) {
+                uint8_t hdr[16];
+                uint32_t tag = ECDIGEST_SUM_TAG;
+                uint64_t cnt = (uint64_t)nsum;
+                memcpy(hdr, &tag, 4);
+                memcpy(hdr + 4, &ser[i], 4);
+                memcpy(hdr + 8, &cnt, 8);
+                dh_put(&d, hdr, sizeof hdr);
+                for (size_t j = 0; j < nsum; j++) {
+                    dh_put_summary_gran(&d, &sg[j]);
+                    out->rows += sg[j].count;
+                }
+            }
+            free(sg);
+        }
+        if (rc == 0 && (r.rows || nsum))
+            out->series++;
     }
     out->tombs = tombs < 0 ? (ecdigest_mutant == ECDIGEST_MUT_BELOWTRUE || below_listed(db, set, n, key)) : tombs;
     if (rc == 0 && ecdigest_mutant != ECDIGEST_MUT_NOTOMB && out->tombs) {
@@ -325,7 +490,8 @@ static int64_t dig_mono_us(void)
 }
 
 static int leader_digest_ex(eng *db, int64_t key, uint64_t z, part **set, size_t n, part **out_set, size_t nout,
-                            const uint8_t *oids, size_t noids, uint64_t *pos_out, int64_t *compute_us_out)
+                            const ec_ldigest *expect_out, const uint8_t *oids, size_t noids, uint64_t *pos_out,
+                            int64_t *compute_us_out)
 {
     if (pos_out)
         *pos_out = 0;
@@ -369,8 +535,9 @@ static int leader_digest_ex(eng *db, int64_t key, uint64_t z, part **set, size_t
             pthread_mutex_unlock(&db->ret_lock);
             continue;
         }
+        const ec_ldigest *cmp_ref = expect_out ? expect_out : &d_in;
         if (rc == 0 && out_set &&
-            (d_in.rows != d_out.rows || d_in.series != d_out.series || d_in.xxh64 != d_out.xxh64)) {
+            (cmp_ref->rows != d_out.rows || cmp_ref->series != d_out.series || cmp_ref->xxh64 != d_out.xxh64)) {
             mismatch = true;
             rc = TSDB_ERR_CORRUPT;
             pthread_mutex_unlock(&db->ret_lock);
@@ -414,19 +581,26 @@ static int leader_digest_ex(eng *db, int64_t key, uint64_t z, part **set, size_t
 
 int ecdigest_leader(eng *db, int64_t key, uint64_t z, part **set, size_t n, const uint8_t *oids, size_t noids)
 {
-    return leader_digest_ex(db, key, z, set, n, NULL, 0, oids, noids, NULL, NULL);
+    return leader_digest_ex(db, key, z, set, n, NULL, 0, NULL, oids, noids, NULL, NULL);
 }
 
 int ecdigest_leader_timed(eng *db, int64_t key, uint64_t z, part **set, size_t n, const uint8_t *oids, size_t noids,
                           int64_t *compute_us_out)
 {
-    return leader_digest_ex(db, key, z, set, n, NULL, 0, oids, noids, NULL, compute_us_out);
+    return leader_digest_ex(db, key, z, set, n, NULL, 0, NULL, oids, noids, NULL, compute_us_out);
 }
 
 int ecdigest_leader_reencode(eng *db, int64_t key, uint64_t z, part **in_set, size_t nin, part **out_set, size_t nout,
                              const uint8_t *oids, size_t noids, uint64_t *pos_out)
 {
-    return leader_digest_ex(db, key, z, in_set, nin, out_set, nout, oids, noids, pos_out, NULL);
+    return leader_digest_ex(db, key, z, in_set, nin, out_set, nout, NULL, oids, noids, pos_out, NULL);
+}
+
+int ecdigest_leader_reencode_expect(eng *db, int64_t key, uint64_t z, part **in_set, size_t nin, part **out_set,
+                                    size_t nout, const ec_ldigest *expect_out, const uint8_t *oids, size_t noids,
+                                    uint64_t *pos_out)
+{
+    return leader_digest_ex(db, key, z, in_set, nin, out_set, nout, expect_out, oids, noids, pos_out, NULL);
 }
 
 /* ------------------------------------------------------------ a replica's jobs */
@@ -1076,7 +1250,11 @@ int ecdigest_job_check(eng *db, const ecd_job *j, ec_ldigest *got, size_t *bad)
                            * leave */
         for (uint32_t g = 0; g < set[i]->ng && !rot && ecdigest_mutant != ECDIGEST_MUT_NOCRCWALK; g++) {
             granule gr;
-            gx_load(set[i], g, GW_LOC, &gr);
+            gx_load(set[i], g, GW_LOC | GW_SUM, &gr);
+            if (granule_is_summary(&gr)) {
+                rot = !granule_summary_valid(&gr);
+                continue;
+            }
             uint64_t len = (uint64_t)gr.ts_len + gr.val_len;
             rot = gr.off < sizeof(part_header) || gr.off > set[i]->index_off || len > set[i]->index_off - gr.off ||
                   (uint32_t)xxh64(set[i]->map + gr.off, len, 0) != gr.crc;
@@ -1160,7 +1338,11 @@ bool ecdigest_copy_rotted(eng *db, const char *name)
     bool rot = false;
     for (uint32_t g = 0; g < p->ng && !rot; g++) {
         granule gr;
-        gx_load(p, g, GW_LOC, &gr);
+        gx_load(p, g, GW_LOC | GW_SUM, &gr);
+        if (granule_is_summary(&gr)) {
+            rot = !granule_summary_valid(&gr);
+            continue;
+        }
         uint64_t len = (uint64_t)gr.ts_len + gr.val_len;
         rot = gr.off < sizeof(part_header) || gr.off > p->index_off || len > p->index_off - gr.off ||
               (uint32_t)xxh64(p->map + gr.off, len, 0) != gr.crc;

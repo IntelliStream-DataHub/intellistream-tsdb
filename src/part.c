@@ -370,6 +370,8 @@ int granule_read_at(codec_ctx *c, const part *p, uint32_t i, int type, int64_t *
                     granule *g)
 {
     gx_load(p, i, GW_LOC, g);
+    if (granule_is_summary(g) || g->ts_len == 0 || g->val_len == 0)
+        return TSDB_ERR_CORRUPT;
     if (p->ec)
         return ec_granule_read_at(c, p, g, i, type, ts, v, cap, verify); /* R7: the bytes come from the chunk store */
     return granule_read_map(c, p, g, type, ts, v, cap, verify);
@@ -378,6 +380,8 @@ int granule_read_at(codec_ctx *c, const part *p, uint32_t i, int type, int64_t *
 int granule_read(codec_ctx *c, const part *p, const granule *g, int type, int64_t *ts, void *v, size_t cap,
                  bool verify)
 {
+    if (granule_is_summary(g) || g->ts_len == 0 || g->val_len == 0)
+        return TSDB_ERR_CORRUPT;
     if (p->ec)
         return ec_granule_read(c, p, g, type, ts, v, cap, verify); /* R7: the bytes come from the chunk store */
     return granule_read_map(c, p, g, type, ts, v, cap, verify);
@@ -406,6 +410,8 @@ static int gdec_g(void *arg)
 int granule_read_map(codec_ctx *c, const part *p, const granule *g, int type, int64_t *ts, void *v, size_t cap,
                      bool verify)
 {
+    if (granule_is_summary(g) || g->ts_len == 0 || g->val_len == 0)
+        return TSDB_ERR_CORRUPT;
     uint64_t len = (uint64_t)g->ts_len + g->val_len;
     if (g->off < sizeof(part_header) || g->off > p->index_off || len > p->index_off - g->off)
         return TSDB_ERR_CORRUPT;
@@ -417,6 +423,8 @@ int granule_read_map(codec_ctx *c, const part *p, const granule *g, int type, in
 int granule_decode(codec_ctx *c, const part *p, const granule *g, const uint8_t *blk, int type, int64_t *ts, void *v,
                    size_t cap, bool verify)
 {
+    if (granule_is_summary(g) || g->ts_len == 0 || (v && g->val_len == 0))
+        return TSDB_ERR_CORRUPT;
     uint64_t len = (uint64_t)g->ts_len + g->val_len;
     if (g->count == 0 || g->count > p->grows || g->count > cap)
         return TSDB_ERR_CORRUPT;
@@ -573,13 +581,20 @@ int part_scrub_pread(const part *p, uint32_t g_start, uint64_t bytes_budget, uin
     uint64_t step_bytes = 0;
     for (uint32_t i = g_start; i < limit; i++) {
         uint32_t cnt = (uint32_t)gix_get(&ix, i, GF_COUNT);
+        uint32_t nulls = (uint32_t)gix_get(&ix, i, GF_NULLS);
         uint64_t goff = gix_get(&ix, i, GF_OFF);
         uint32_t ts_len = (uint32_t)gix_get(&ix, i, GF_TSLEN);
         uint32_t val_len = (uint32_t)gix_get(&ix, i, GF_VALLEN);
         uint32_t crc = (uint32_t)gix_get(&ix, i, GF_CRC);
+        uint64_t flags = gix_get(&ix, i, GF_FLAGS);
         uint64_t glen = (uint64_t)ts_len + val_len;
-        if (cnt == 0 || cnt > h.granule_rows || glen == 0 || goff < sizeof(part_header) || goff > f.index_off ||
-            glen > f.index_off - goff)
+        if (flags & GT_SUMMARY) {
+            if (cnt == 0 || nulls > cnt || ts_len != 0 || val_len != 0 || goff != 0 || crc != 0)
+                goto out;
+            continue;
+        }
+        if (cnt == 0 || cnt > h.granule_rows || nulls > cnt || ts_len == 0 || val_len == 0 ||
+            goff < sizeof(part_header) || goff > f.index_off || glen > f.index_off - goff)
             goto out;
 
         const uint8_t *gptr;
@@ -918,6 +933,8 @@ int pw_copy_fits(part_writer *w, part *src, uint32_t i, const granule *g, bool w
 {
     *end = INT64_MAX;
     w->hk_dsrc = NULL;
+    if (granule_is_summary(g) || gx_is_summary(src, i))
+        return 1;
     if (!w->hc_min)
         return 1;
     uint64_t gap = hc_gap(src, i, g->count), lo, hi, c = g->count;
@@ -1070,6 +1087,24 @@ int pw_add(part_writer *w, uint32_t series, int type, const int64_t *ts, const v
     return 0;
 }
 
+int pw_add_summary(part_writer *w, const granule *sg)
+{
+    if (!sg || !granule_summary_valid(sg))
+        return TSDB_ERR_CORRUPT;
+    int rc = pw_emit_pending(w);
+    if (rc)
+        return rc;
+    if (w->lf_on) {
+        int type = eng_series_type(w->db, sg->series);
+        if (type < 0)
+            return TSDB_ERR_CORRUPT;
+        if ((rc = lf_summary(&w->lf, &w->nlf, &w->lfcap, sg->series, type, sg)) != 0)
+            return rc;
+    }
+    w->hk_dsrc = NULL;
+    return pw_push_index(w, sg);
+}
+
 /* Copies an already encoded granule verbatim. Any pending rows are emitted
  * first, so callers only do this when the pending rows belong to an earlier series. */
 typedef struct copy_load_arg {
@@ -1089,10 +1124,6 @@ static int copy_load_g(void *arg)
 
 int pw_copy_granule(part_writer *w, const part *src, uint32_t i)
 {
-    if (src->ec) { /* R7: merges never take an .ec part (r7-skip's barriers); its map has no granule bytes to copy */
-        fprintf(stderr, "tsdb: bug: a merge was given the erasure-coded part %s as a source\n", src->name);
-        return TSDB_ERR_INVALID;
-    }
     int rc = pw_emit_pending(w);
     if (rc)
         return rc;
@@ -1102,6 +1133,21 @@ int pw_copy_granule(part_writer *w, const part *src, uint32_t i)
     copy_load_arg la = {src, i, &gb, 0};
     if ((rc = bg_run(src, "merge copy", copy_load_g, &la)) != 0)
         return rc;
+    if (granule_is_summary(&gb)) {
+        if (!granule_summary_valid(&gb))
+            return TSDB_ERR_CORRUPT;
+        granule ng = gb;
+        ng.off = 0;
+        ng.ts_len = 0;
+        ng.val_len = 0;
+        ng.crc = 0;
+        w->hk_dsrc = NULL;
+        return pw_push_index(w, &ng);
+    }
+    if (src->ec) { /* R7: merges never take an .ec part (r7-skip's barriers); its map has no granule bytes to copy */
+        fprintf(stderr, "tsdb: bug: a merge was given the erasure-coded part %s as a source\n", src->name);
+        return TSDB_ERR_INVALID;
+    }
     const granule *g = &gb;
     size_t len = (size_t)g->ts_len + g->val_len;
     if (g->off < sizeof(part_header) || g->off > src->index_off || len > src->index_off - g->off)
@@ -1166,7 +1212,7 @@ void pw_abort(part_writer *w)
     }
     if (w->cc)
         cc_put(w->db, w->cc);
-    /* a flush of a million series has an index of 160 MB here: handed back in slices (compat.h) */
+    /* a flush of a million series has an index of 192 MB here: handed back in slices (compat.h) */
     tsdb_free_big(w->buf, w->cap);
     tsdb_free_big(w->idx, w->idx_cap * sizeof *w->idx);
     free(w->pend_ts);

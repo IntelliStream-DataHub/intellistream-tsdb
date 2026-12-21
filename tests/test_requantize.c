@@ -1279,6 +1279,92 @@ static void test_rules_preserved_across_requantize(const char *root)
     printf("  rules preserved across requantize & reopen: ok\n");
 }
 
+/* Phase E1: declared filter series are skipped cleanly during requantize, and 40-byte filter records +
+ * filter rules (with max_gap_ms) are preserved verbatim when rewriting LOSSY. */
+static void test_filter_series_skipped_and_preserved(const char *root)
+{
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s/flt_skip", root);
+    rm_rf(dir);
+    mkdir(dir, 0755);
+
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.partition_ms = 3600000;
+    o.fsync = 1;
+    tsdb *db = NULL;
+    CHECK_EQ_I(tsdb_open(dir, &o, &db), 0);
+
+    tsdb_lossy fcfg = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 60000};
+    tsdb_lossy qcfg = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_NOW};
+    tsdb_lossy rcfg = {.mode = TSDB_LOSSY_SWINGDOOR, .band = 0.2, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 5000};
+    tsdb_sid s_flt = 0, s_q = 0;
+    uint64_t r_flt = 0;
+    CHECK_EQ_I(tsdb_series_create_lossy(db, "flt.s1", TSDB_FLOAT64, NULL, 0, &fcfg, &s_flt), 0);
+    CHECK_EQ_I(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "sdrule/", &rcfg, 0, &r_flt), 0);
+    CHECK_EQ_I(tsdb_series_create(db, "q.s1", TSDB_FLOAT64, NULL, &s_q), 0);
+
+    int64_t ts[4] = {1000, 2000, 3000, 4000};
+    double vs[4] = {1.23456, 2.34567, 3.45678, 4.56789};
+    tsdb_values cv = {.type = TSDB_FLOAT64, .values = vs, .valid = NULL};
+    CHECK_EQ_I(tsdb_insert_series_values(db, s_flt, ts, &cv, 4), 0);
+    CHECK_EQ_I(tsdb_insert_series_values(db, s_q, ts, &cv, 4), 0);
+    CHECK_EQ_I(tsdb_flush(db), 0);
+    CHECK_EQ_I(tsdb_series_set_lossy(db, s_q, &qcfg, NULL), 0);
+    CHECK_EQ_I(tsdb_close(db), 0);
+
+    tsdb_requant_stats st = {0};
+    CHECK_EQ_I(tsdb_requantize(dir, NULL, NULL, TSDB_REQUANT_ALL, NULL, NULL, &st), 0);
+    CHECK_EQ_I((int)st.series_rewritten, 1);
+    CHECK_EQ_I((int)st.series_skipped, 1);
+
+    db = NULL;
+    CHECK_EQ_I(tsdb_open(dir, &o, &db), 0);
+    tsdb_lossy got = {0};
+    CHECK_EQ_I(tsdb_series_lossy(db, s_flt, &got), 0);
+    CHECK(got.mode == TSDB_LOSSY_DEADBAND && got.band == 0.5 && got.max_gap_ms == 60000);
+    tsdb_lossy_rule rl[4];
+    size_t rn = 0;
+    CHECK_EQ_I(tsdb_lossy_rule_list(db, 0, rl, 4, &rn), 0);
+    CHECK_EQ_I((int)rn, 1);
+    CHECK(rl[0].cfg.mode == TSDB_LOSSY_SWINGDOOR && rl[0].cfg.band == 0.2 && rl[0].cfg.max_gap_ms == 5000);
+    CHECK_EQ_I(tsdb_close(db), 0);
+
+    /* Regression: future-only DEADBAND rule with explicit from_ts T -> matching series inherits rule-derived e[0]
+     * -> later set to STEP10 -> requantize --all must emit a valid 40-byte filter record for e[0] and reopen cleanly! */
+    char dir2[1024];
+    snprintf(dir2, sizeof dir2, "%s/filter_rule_then_step", root);
+    db = NULL;
+    CHECK_EQ_I(tsdb_open(dir2, &o, &db), 0);
+    tsdb_lossy db_rcfg = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.25, .from_ts = 2500, .max_gap_ms = 15000};
+    uint64_t r_db = 0;
+    CHECK_EQ_I(tsdb_lossy_rule_add(db, 0, TSDB_LOSSY_SEL_PREFIX, "dbrule/", &db_rcfg, 0, &r_db), 0);
+    tsdb_sid s_db = 0;
+    CHECK_EQ_I(tsdb_series_create(db, "dbrule/s1", TSDB_FLOAT64, NULL, &s_db), 0);
+    CHECK_EQ_I(tsdb_insert_series_values(db, s_db, ts, &cv, 4), 0);
+    CHECK_EQ_I(tsdb_flush(db), 0);
+    tsdb_lossy later_step = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = 5000};
+    CHECK_EQ_I(tsdb_series_set_lossy(db, s_db, &later_step, NULL), 0);
+    CHECK_EQ_I(tsdb_close(db), 0);
+
+    tsdb_requant_stats st2 = {0};
+    CHECK_EQ_I(tsdb_requantize(dir2, NULL, NULL, TSDB_REQUANT_ALL, NULL, NULL, &st2), 0);
+    CHECK_EQ_I((int)st2.series_rewritten, 1);
+
+    db = NULL;
+    CHECK_EQ_I(tsdb_open(dir2, &o, &db), 0);
+    tsdb_lossy hist2[8];
+    size_t nh2 = 0;
+    CHECK_EQ_I(tsdb_series_lossy_history(db, s_db, hist2, 8, &nh2), 0);
+    CHECK_EQ_I((int)nh2, 3);
+    CHECK(hist2[0].mode == TSDB_LOSSY_STEP10 && hist2[0].exp == 1 && hist2[0].from_ts == TSDB_LOSSY_TS_ALL);
+    CHECK(hist2[1].mode == TSDB_LOSSY_DEADBAND && fabs(hist2[1].band - 0.25) < 1e-12 && hist2[1].from_ts == 2500 &&
+          hist2[1].max_gap_ms == 15000);
+    CHECK(hist2[2].mode == TSDB_LOSSY_STEP10 && hist2[2].exp == 1 && hist2[2].from_ts >= 5000);
+    CHECK_EQ_I(tsdb_close(db), 0);
+    printf("  filter series skipped & preserved across requantize: ok\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && (strcmp(argv[1], "--child0") == 0 || strcmp(argv[1], "--child1") == 0))
@@ -1313,6 +1399,7 @@ int main(int argc, char **argv)
     test_crashfs_sweep_one(root, 1);
     test_cli_end_to_end(root);
     test_rules_preserved_across_requantize(root);
+    test_filter_series_skipped_and_preserved(root);
 
     rm_rf(root);
     if (g_fails) {

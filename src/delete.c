@@ -18,6 +18,7 @@
  * range or the new one, never a mix.
  */
 #include "internal.h"
+#include "summary.h"
 
 #include <stdlib.h>
 
@@ -154,9 +155,13 @@ static int partition_has_row(eng *db, int64_t partition, uint32_t series, int64_
         } else {
             for (size_t i = 0; res == 0 && i < nchk; i++) {
                 granule gl;
-                int rc = gx_load_g(chk[i].p, "delete", chk[i].g, GW_LOC, &gl);
+                int rc = gx_load_g(chk[i].p, "delete", chk[i].g, GW_LOC | GW_TWEND, &gl);
                 if (rc != 0) {
                     res = rc;
+                    break;
+                }
+                if (granule_is_summary(&gl)) {
+                    res = 1;
                     break;
                 }
                 rc = granule_read_map(cc, chk[i].p, &gl, 0, ts, NULL, chk[i].p->grows, true);
@@ -220,6 +225,10 @@ int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int6
     int rc = eng_check(db);
     if (rc)
         return rc;
+    if ((rc = summary_check_delete(db, series, start, end)) != 0)
+        return rc;
+    if (n && (rc = summary_check_write(db, NULL, series, ts, n)) != 0)
+        return rc;
 
     const tsdb_write_idemp *idemp = (cur_write_idemp && cur_write_idemp->seq && db->sess) ? cur_write_idemp : NULL;
     struct sess_guard sg;
@@ -242,6 +251,14 @@ int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int6
     lw_fence f;
     lw_fence_range(&f, series, start, end);
     if (lw_enter(db, &f) && (rc = leader_unappended(mt_flush(db))) != 0) { /* nothing of this call appended yet */
+        lw_leave(db, &f);
+        if (idemp)
+            sess_tab_unlock_session(db->sess, &sg);
+        return rc;
+    }
+    /* Re-check summary horizon guards under lw_fence so concurrent summary_select_locked cannot race past us. */
+    if ((rc = summary_check_delete(db, series, start, end)) != 0 ||
+        (n && (rc = summary_check_write(db, NULL, series, ts, n)) != 0)) {
         lw_leave(db, &f);
         if (idemp)
             sess_tab_unlock_session(db->sess, &sg);

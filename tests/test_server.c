@@ -5065,7 +5065,7 @@ static void test_lossy_proto17(const char *base)
     raw_send(fd, 8, TSDB_OP_SERIES_LOSSY_SET, sreq, sizeof sreq);
     CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0 && n == 8);
 
-    /* Query via tsdbc client (proto 17) + check 112-byte LAST_STATS after agg AND after QUERY_LATEST */
+    /* Query via tsdbc client (proto 17) + check 128-byte LAST_STATS after agg AND after QUERY_LATEST */
     tsdbc *c = NULL;
     OK(tsdbc_connect("127.0.0.1", port, &c));
     CHECK(tsdbc_server_version(c) == 17);
@@ -5104,21 +5104,21 @@ static void test_lossy_proto17(const char *base)
     /* SERIES_LOSSY_SET_MULTI on two series */
     tsdb_sid s2 = 0;
     OK(tsdbc_series_create(c, "p17.s2", TSDB_FLOAT64, NULL, &s2));
-    uint8_t mreq[24 + 16] = {0};
+    uint8_t mreq[32 + 16] = {0};
     uint32_t mc = 2;
     memcpy(mreq, &mc, 4);
     mreq[4] = TSDB_LOSSY_STEP10;
     mreq[5] = (uint8_t)(int8_t)-1; /* coarser than step 1.0: step 10.0 */
     int64_t ftm = T0 + 90000;
     memcpy(mreq + 8, &ftm, 8);
-    memcpy(mreq + 24, &sid, 8);
-    memcpy(mreq + 32, &s2, 8);
+    memcpy(mreq + 32, &sid, 8);
+    memcpy(mreq + 40, &s2, 8);
     raw_send(fd, 9, TSDB_OP_SERIES_LOSSY_SET_MULTI, mreq, sizeof mreq);
     CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0 && n == 16);
 
     /* SERIES_LOSSY_SET_MULTI with malformed id 0 is refused INVALID with nothing mutated */
     tsdb_sid zero_id = 0;
-    memcpy(mreq + 32, &zero_id, 8);
+    memcpy(mreq + 40, &zero_id, 8);
     raw_send(fd, 10, TSDB_OP_SERIES_LOSSY_SET_MULTI, mreq, sizeof mreq);
     CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
 
@@ -5131,8 +5131,8 @@ static void test_lossy_proto17(const char *base)
     mreq[5] = (uint8_t)(int8_t)-2; /* step 100.0 (coarser) */
     int64_t ftm2 = T0 + 95000;
     memcpy(mreq + 8, &ftm2, 8);
-    memcpy(mreq + 24, &s2, 8);
-    memcpy(mreq + 32, &s_v2_missing, 8);
+    memcpy(mreq + 32, &s2, 8);
+    memcpy(mreq + 40, &s_v2_missing, 8);
     raw_send(fd, 11, TSDB_OP_SERIES_LOSSY_SET_MULTI, mreq, sizeof mreq);
     CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == TSDB_ERR_PARTIAL);
     unsigned pnv = 0, pne = 0;
@@ -5252,6 +5252,85 @@ static void test_lossy_proto17(const char *base)
         CHECK(run_cli_count(cli_bin, av_list, false, "prefix:cli.rule/", &nmatch) == 0 && nmatch >= 1);
     }
 
+    /* Phase E1: declared filter modes (deadband / swingdoor) over wire protocol 17 + C client + CLI warnings */
+    {
+        tsdb_lossy dcfg = {
+            .mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 60000};
+        tsdb_sid df = 0;
+        OK(tsdbc_series_create_lossy(c, "e1.deadband", TSDB_FLOAT64, NULL, 0, &dcfg, &df));
+        tsdb_lossy got = {0};
+        OK(tsdbc_series_lossy(c, df, &got));
+        CHECK(got.mode == TSDB_LOSSY_DEADBAND && got.band == 0.5 && got.max_gap_ms == 60000);
+
+        /* Rule with swinging door + max_gap_ms */
+        tsdb_lossy scfg = {
+            .mode = TSDB_LOSSY_SWINGDOOR, .band = 0.1, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 300000};
+        uint64_t srid = 0;
+        OK(tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "e1.sd/", &scfg, 0, &srid));
+        tsdb_lossy_rule rlist[16];
+        size_t rn = 0;
+        OK(tsdbc_lossy_rule_list(c, 0, rlist, 16, &rn));
+        bool found_sd = false;
+        for (size_t i = 0; i < rn; i++) {
+            if (rlist[i].id == srid && rlist[i].cfg.mode == TSDB_LOSSY_SWINGDOOR && rlist[i].cfg.band == 0.1 &&
+                rlist[i].cfg.max_gap_ms == 300000)
+                found_sd = true;
+        }
+        CHECK(found_sd);
+
+        /* Invalid filter / max_gap_ms rule configs MUST be rejected client-side without adding a NONE rule. */
+        size_t rn_before = rn;
+        uint64_t bad_rid = 999;
+        tsdb_lossy bad_neg_band = {
+            .mode = TSDB_LOSSY_DEADBAND, .band = -0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 0};
+        CHECK(tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "e1.bad/", &bad_neg_band, 0, &bad_rid) ==
+              TSDB_ERR_INVALID);
+        tsdb_lossy bad_neg_gap = {
+            .mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = -1};
+        CHECK(tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "e1.bad/", &bad_neg_gap, 0, &bad_rid) ==
+              TSDB_ERR_INVALID);
+        tsdb_lossy bad_q_gap = {
+            .mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 1000};
+        CHECK(tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "e1.bad/", &bad_q_gap, 0, &bad_rid) ==
+              TSDB_ERR_INVALID);
+        size_t rn_after = 0;
+        OK(tsdbc_lossy_rule_list(c, 0, rlist, 16, &rn_after));
+        CHECK(rn_after == rn_before);
+
+        /* Insert one exact row (never rounded/filtered by server) and verify CLI warnings on query & latest */
+        int64_t t_db = T0 + 1000;
+        double v_db = 42.1234567;
+        tsdb_values dv = {.type = TSDB_FLOAT64, .values = &v_db, .valid = NULL};
+        OK(tsdbc_insert_series_values(c, df, &t_db, &dv, 1));
+        tsdb_latest_result dlr;
+        OK(tsdbc_latest(c, &df, 1, NULL, &dlr));
+        CHECK(dlr.kind == TSDB_LATEST_VALUE && dlr.v.f64 == v_db);
+        tsdb_query_stats dst;
+        OK(tsdbc_last_query_stats(c, &dst));
+        CHECK((dst.lossy_flags & TSDB_LOSSY_F_DEADBAND) && fabs(dst.max_abs_error - 0.5) < 1e-12);
+
+        char *av_q[] = {cli_bin, "--no-config", "query", "e1.deadband", "0", "9999999999999", "raw", "--server",
+                        srv_addr, NULL};
+        CHECK(run_cli_count(cli_bin, av_q, true,
+                            "rows filtered (deadband ±0.5): counts, sums and plain means count kept rows only; use "
+                            "the TWA",
+                            &nmatch) == 0 &&
+              nmatch >= 1);
+        char *av_l[] = {cli_bin, "--no-config", "latest", "e1.deadband", "--server", srv_addr, NULL};
+        CHECK(run_cli_count(cli_bin, av_l, true,
+                            "rows filtered (deadband ±0.5): counts, sums and plain means count kept rows only; use "
+                            "the TWA",
+                            &nmatch) == 0 &&
+              nmatch >= 1);
+        /* CLI create/set with deadband:E[:MAX_GAP] and swingdoor:E[:MAX_GAP] */
+        char *av_c1[] = {cli_bin, "--no-config", "create", "e1.cli.db", "--type", "float64", "--lossy",
+                         "deadband:0:60s", "--server", srv_addr, NULL};
+        CHECK(run_cli_count(cli_bin, av_c1, false, "deadband:0:60000ms", &nmatch) == 0 && nmatch >= 1);
+        char *av_c2[] = {cli_bin, "--no-config", "create", "e1.cli.sd", "--type", "float64", "--lossy",
+                         "swingdoor:0.1:5m", "--server", srv_addr, NULL};
+        CHECK(run_cli_count(cli_bin, av_c2, false, "swingdoor:0.1:300000ms", &nmatch) == 0 && nmatch >= 1);
+    }
+
     /* MUST-FIX 1 regression: remote `tsdb query ... raw --server` on a TSDB_STATE series with a long state name
      * (>15 bytes) must not call tsdbc_state_name() inside the streaming callback (small AND >16384 rows). */
     tsdb_sid st_sid = 0;
@@ -5288,6 +5367,197 @@ static void test_lossy_proto17(const char *base)
     tsdbc_close(c);
     stop_server(srv);
     snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s'", base, v2dir);
+    if (system(cmd) != 0)
+        failures++;
+}
+
+static void test_summary_proto17(const char *base)
+{
+    char cmd[2048];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", base);
+    if (system(cmd) != 0)
+        failures++;
+    pid_t srv = start_server(base);
+    int fd = raw_connect();
+    CHECK(fd >= 0);
+
+    /* HELLO with protocol 17 */
+    uint8_t hreq[20] = {0};
+    uint32_t v17 = 17;
+    memcpy(hreq, &v17, 4);
+    hreq[4] = 1;
+    uint8_t body[4096];
+    uint32_t rid = 0;
+    size_t n = 0;
+    raw_send(fd, 1, TSDB_OP_HELLO, hreq, sizeof hreq);
+    CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0 && rid == 1 && n >= 4);
+
+    /* Connect via C client too */
+    tsdbc *c = NULL;
+    OK(tsdbc_connect("127.0.0.1", port, &c));
+
+    /* Create float64 series and insert old rows (well below 3-day horizon) + recent rows */
+    tsdb_sid s = 0;
+    OK(tsdbc_series_create(c, "sum.p17", TSDB_FLOAT64, NULL, &s));
+    int64_t t_old = 1704067200000LL; /* 2024-01-01T00:00:00Z, well below 3d horizon */
+    int64_t iv = 300000LL;           /* 5 minutes */
+    int64_t ts[10];
+    double vals[10];
+    for (int i = 0; i < 10; i++) {
+        ts[i] = t_old + (int64_t)i * 60000LL;
+        vals[i] = 10.0 + (double)i;
+    }
+    tsdb_values tv = {TSDB_FLOAT64, vals, NULL};
+    OK(tsdbc_insert_series_values(c, s, ts, &tv, 10));
+
+    /* SERIES_SUMMARY_SET (64) & SERIES_SUMMARY_GET (65) via C client */
+    tsdb_summary_policy pol = {TSDB_SUMMARY_MIN_HORIZON_MS, iv};
+    OK(tsdbc_series_set_summary(c, s, &pol));
+    tsdb_summary_policy got = {0, 0};
+    OK(tsdbc_series_summary(c, s, &got));
+    CHECK(got.summarize_after_ms == pol.summarize_after_ms && got.interval_ms == pol.interval_ms);
+
+    /* D6: write below summary horizon returns TSDB_ERR_SUMMARIZED (-20) over wire */
+    int64_t t_late = t_old + 123000LL;
+    double v_late = 99.0;
+    tsdb_values tv_late = {TSDB_FLOAT64, &v_late, NULL};
+    CHECK(tsdbc_insert_series_values(c, s, &t_late, &tv_late, 1) == TSDB_ERR_SUMMARIZED);
+
+    /* Aligned QUERY_BUCKETS (5m) succeeds and reports summary stats in LAST_STATS */
+    tsdb_bucket *bk = NULL;
+    size_t nb = 0;
+    OK(tsdbc_query_agg_ex(c, s, t_old, t_old + 2 * iv, iv, NULL, &bk, &nb));
+    CHECK(nb == 2 && bk[0].count == 5 && bk[1].count == 5);
+    tsdb_query_stats qs = {0};
+    OK(tsdbc_last_query_stats(c, &qs));
+    CHECK((qs.lossy_flags & TSDB_LOSSY_F_SUMMARY) != 0);
+    CHECK((qs.lossy_flags & TSDB_LOSSY_F_SUMMARY_APPROX) == 0);
+    CHECK(qs.rows_from_summary == 10 && qs.granules_from_summary == 2);
+    free(bk);
+    bk = NULL;
+
+    /* Finer QUERY_BUCKETS (1m) refused without TSDB_QOPT_APPROXIMATE */
+    CHECK(tsdbc_query_agg_ex(c, s, t_old, t_old + 2 * iv, 60000LL, NULL, &bk, &nb) == TSDB_ERR_INVALID);
+
+    /* Finer QUERY_BUCKETS (1m) succeeds WITH TSDB_QOPT_APPROXIMATE and sets TSDB_LOSSY_F_SUMMARY_APPROX */
+    tsdb_query_opts aq = {TSDB_ASC, 0, TSDB_QOPT_APPROXIMATE};
+    OK(tsdbc_query_agg_ex(c, s, t_old, t_old + 2 * iv, 60000LL, &aq, &bk, &nb));
+    CHECK(nb >= 2);
+    memset(&qs, 0, sizeof qs);
+    OK(tsdbc_last_query_stats(c, &qs));
+    CHECK((qs.lossy_flags & (TSDB_LOSSY_F_SUMMARY | TSDB_LOSSY_F_SUMMARY_APPROX)) ==
+          (TSDB_LOSSY_F_SUMMARY | TSDB_LOSSY_F_SUMMARY_APPROX));
+    CHECK(qs.rows_from_summary == 10);
+    free(bk);
+    bk = NULL;
+
+    /* QUERY_BOUNDS: refused unaligned, succeeds with TSDB_QOPT_APPROXIMATE */
+    int64_t bnds[2] = {t_old + 60000LL, t_old + 240000LL};
+    CHECK(tsdbc_query_bounds(c, s, t_old, t_old + iv, bnds, 2, NULL, &bk, &nb) == TSDB_ERR_INVALID);
+    OK(tsdbc_query_bounds(c, s, t_old, t_old + iv, bnds, 2, &aq, &bk, &nb));
+    free(bk);
+    bk = NULL;
+
+    /* QUERY_TWA: refused finer without approximate, succeeds with TSDB_QOPT_APPROXIMATE */
+    tsdb_twa_bucket *tb = NULL;
+    tsdb_twa_opts tw_strict = {.method = TSDB_TWA_STEP, .order = TSDB_ASC, .flags = 0};
+    tsdb_twa_opts tw_approx = {.method = TSDB_TWA_STEP, .order = TSDB_ASC, .flags = TSDB_QOPT_APPROXIMATE};
+    CHECK(tsdbc_query_twa(c, s, t_old, t_old + 2 * iv, 60000LL, &tw_strict, &tb, &nb) == TSDB_ERR_INVALID);
+    OK(tsdbc_query_twa(c, s, t_old, t_old + 2 * iv, 60000LL, &tw_approx, &tb, &nb));
+    memset(&qs, 0, sizeof qs);
+    OK(tsdbc_last_query_stats(c, &qs));
+    CHECK((qs.lossy_flags & TSDB_LOSSY_F_SUMMARY_APPROX) != 0);
+    free(tb);
+
+    /* QUERY_MULTI with TSDB_QOPT_APPROXIMATE */
+    tsdb_multi_query mq = {.kind = TSDB_MULTI_BUCKETS,
+                           .start = t_old,
+                           .end = t_old + 2 * iv,
+                           .interval_ms = 60000LL,
+                           .opts = aq};
+    tsdb_series_result *mr = NULL;
+    OK(tsdbc_query_multi_collect(c, &mq, &s, 1, NULL, &mr));
+    CHECK(mr != NULL && mr[0].status == 0);
+    tsdbc_series_results_free(mr, 1);
+
+    /* SUMMARY_RULE_ADD (66), SUMMARY_RULE_LIST (68), SUMMARY_RULE_DROP (67) */
+    uint64_t rule_id = 0;
+    OK(tsdbc_summary_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "auto.sum.", &pol, 0, &rule_id));
+    CHECK(rule_id > 0);
+    tsdb_summary_rule rules[8];
+    size_t rcnt = 0;
+    OK(tsdbc_summary_rule_list(c, 0, rules, 8, &rcnt));
+    CHECK(rcnt == 1 && rules[0].id == rule_id && rules[0].volume == 0 &&
+          rules[0].sel_kind == TSDB_LOSSY_SEL_PREFIX && strcmp(rules[0].pattern, "auto.sum.") == 0 &&
+          rules[0].policy.interval_ms == iv);
+    tsdb_sid s2 = 0;
+    OK(tsdbc_series_create(c, "auto.sum.temp", TSDB_FLOAT64, NULL, &s2));
+    tsdb_summary_policy p2 = {0, 0};
+    OK(tsdbc_series_summary(c, s2, &p2));
+    CHECK(p2.summarize_after_ms == pol.summarize_after_ms && p2.interval_ms == pol.interval_ms);
+    OK(tsdbc_summary_rule_drop(c, 0, rule_id));
+    OK(tsdbc_summary_rule_list(c, 0, rules, 8, &rcnt));
+    CHECK(rcnt == 0);
+
+    /* Protocol-16 client MUST have ops 64..68 and approximate flag bits rejected with TSDB_ERR_INVALID */
+    int fd16 = raw_connect();
+    CHECK(fd16 >= 0);
+    uint8_t h16[20] = {0};
+    uint32_t v16 = 16, sv = 0;
+    memcpy(h16, &v16, 4);
+    h16[4] = 1;
+    raw_send(fd16, 1, TSDB_OP_HELLO, h16, sizeof h16);
+    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == 0 && n >= 4);
+    memcpy(&sv, body, 4);
+    CHECK(sv == 16);
+
+    uint8_t req_set[24] = {0};
+    memcpy(req_set, &s, 8);
+    raw_send(fd16, 2, TSDB_OP_SERIES_SUMMARY_SET, req_set, sizeof req_set);
+    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
+    raw_send(fd16, 3, TSDB_OP_SERIES_SUMMARY_GET, &s, 8);
+    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
+    uint8_t req_radd[TSDB_SUMMARY_RULE_ADD_HDR] = {0};
+    memcpy(req_radd + 16, &pol.summarize_after_ms, 8);
+    memcpy(req_radd + 24, &pol.interval_ms, 8);
+    raw_send(fd16, 4, TSDB_OP_SUMMARY_RULE_ADD, req_radd, sizeof req_radd);
+    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
+    uint8_t req_rdrop[12] = {0};
+    uint64_t one64 = 1;
+    memcpy(req_rdrop + 4, &one64, 8);
+    raw_send(fd16, 5, TSDB_OP_SUMMARY_RULE_DROP, req_rdrop, sizeof req_rdrop);
+    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
+    uint32_t zero32 = 0;
+    raw_send(fd16, 6, TSDB_OP_SUMMARY_RULE_LIST, &zero32, 4);
+    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
+
+    /* Proto-16 QUERY_BUCKETS with TSDB_QFIELDS_APPROX rejected */
+    uint8_t qb[49] = {0};
+    memcpy(qb, &s, 8);
+    memcpy(qb + 8, &t_old, 8);
+    int64_t tend = t_old + 2 * iv;
+    memcpy(qb + 16, &tend, 8);
+    memcpy(qb + 24, &iv, 8);
+    qb[48] = TSDB_QFIELDS_APPROX;
+    raw_send(fd16, 7, TSDB_OP_QUERY_BUCKETS, qb, sizeof qb);
+    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
+
+    /* Proto-16 QUERY_MULTI with TSDB_MULTI_WIRE_APPROX rejected */
+    uint8_t qm[TSDB_MULTI_HEADER + 8 + 48] = {0};
+    qm[0] = TSDB_OP_QUERY_BUCKETS;
+    qm[1] = TSDB_MULTI_WIRE_APPROX;
+    uint32_t one32 = 1, tlen32 = 48;
+    memcpy(qm + 4, &one32, 4);
+    memcpy(qm + 16, &tlen32, 4);
+    memcpy(qm + TSDB_MULTI_HEADER, &s, 8);
+    memcpy(qm + TSDB_MULTI_HEADER + 8, qb, 48);
+    raw_send(fd16, 8, TSDB_OP_QUERY_MULTI, qm, sizeof qm);
+    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
+
+    close(fd16);
+    close(fd);
+    tsdbc_close(c);
+    stop_server(srv);
     if (system(cmd) != 0)
         failures++;
 }
@@ -5575,6 +5845,9 @@ int main(int argc, char **argv)
     printf("protocol 17 lossy ops, TSDB_EXACT & LAST_STATS P7\n");
     snprintf(dir, sizeof dir, "%s/tsdbd-lossy17-%d", argc > 1 ? argv[1] : "/tmp", (int)getpid());
     test_lossy_proto17(dir);
+    printf("protocol 17 summary ops, TSDB_QOPT_APPROXIMATE & proto-16 rejection\n");
+    snprintf(dir, sizeof dir, "%s/tsdbd-sum17-%d", argc > 1 ? argv[1] : "/tmp", (int)getpid());
+    test_summary_proto17(dir);
     if (failures) {
         printf("FAILED: %d checks\n", failures);
         return 1;

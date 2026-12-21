@@ -203,10 +203,9 @@ have to be unpacked are unpacked in parallel.
 
 More detail: [docs/design.md](docs/design.md).
 
-**Version 0.12.x** ([CHANGELOG.md](CHANGELOG.md)) speaks wire protocol 16 (floor 16, protocol 16 only) and writes disk format 11; the unreleased development tree writes disk format 12 (earlier formats, including
+**Version 0.13.0** ([CHANGELOG.md](CHANGELOG.md)) speaks wire protocol 17 (floor 16: protocol 16 and 17 clients) and writes disk format 13 (compat triple `13 14 14`, embedded C ABI 9; earlier formats, including
 0.12.x's format 11, carry over by export with the release that wrote them and import here; see
-[docs/compatibility.md](docs/compatibility.md)). Building on 0.10.x's latest-value cache, statistics and metadata group,
-0.11.0 adds replicated and erasure-coded cluster volumes with failover, leadership transfers, copy moves and snapshot
+[docs/compatibility.md](docs/compatibility.md)). It adds strictly opt-in lossy compression (quantization, rules, offline `tsdb requantize`, client-side deadband/store-on-change/swinging-door filters, and age-based summary granules — default series remain 100% lossless), building on replicated and erasure-coded cluster volumes with failover, leadership transfers, copy moves and snapshot
 rebuilds ([docs/cluster-preview.md](docs/cluster-preview.md), [docs/design-cluster-data.md](docs/design-cluster-data.md)),
 RDMA peer links ([docs/design-rdma.md](docs/design-rdma.md)), and per-series and per-tenant statistics over the wire
 (`STATS_SERIES` and `STATS_TENANTS`, [docs/design-stats.md](docs/design-stats.md)). The disk format and wire protocol

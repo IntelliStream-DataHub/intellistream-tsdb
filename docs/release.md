@@ -28,11 +28,11 @@ Edit `VERSION`, then the other places that must say the same:
 
 - `include/tsdb.h`: `TSDB_VERSION_MAJOR`, `_MINOR`, `_PATCH` and `TSDB_VERSION`
 - `client/rust/Cargo.toml`, `client/rust-sys/Cargo.toml`, `client/rust-embedded/Cargo.toml`, `client/python/Cargo.toml`,
-  `client/python-common/Cargo.toml`, `client/python-embedded/Cargo.toml` (`version =`), the exact pins between them
+  `client/python-common/Cargo.toml`, `client/python-embedded/Cargo.toml`, `mcp/Cargo.toml`, `sql/Cargo.toml` (`version =`), the exact pins between them
   (`version = "=X.Y.Z"` of `intellistream-tsdb-client` and `intellistream-tsdb-embedded`, and
   `intellistream-tsdb-client==X.Y.Z` in `client/python-embedded/pyproject.toml`), and the
   matching entries in the `Cargo.lock` files (`cargo update -p intellistream-tsdb-client --offline` or edit the
-  lines): every `client/*/Cargo.lock` and `tests/integration/rust/Cargo.lock` (a test crate
+  lines): every `client/*/Cargo.lock`, `mcp/Cargo.lock`, `sql/Cargo.lock`, and `tests/integration/rust/Cargo.lock` (a test crate
   that depends on the client; `cargo build --locked` there fails when it still names the old version)
 - `client/java/pom.xml`, `client/java-embedded/pom.xml`, `client/java-native/pom.xml` (their versions and dependency on `tsdb-client`; build the portable `tsdb-client-native` release JAR with `make dist-java-native` / `-Pdist` so it bundles `build-dist/libtsdbclient.so`),
   `connectors/pulsar/pom.xml` (its version and `tsdb-client.version`)
@@ -51,9 +51,11 @@ and `build/tsdb --version` print; `make test` runs it too.
   paragraph under the release heading stating which member(s) changed, that rolling upgrades are refused across the
   mismatch (`upgrade check`, `node prepare`, and peer `HELLO` name both triples), and the exact carry-over procedure
   (full `tsdb cluster backup` while serving -> stop every writer -> final `tsdb cluster backup` + `backup verify` ->
-  stop all `tsdbd` -> install -> carry data over / converter or `backup export --id` of the final backup + `import`
-  -> start -> `tsdb cluster upgrade finish`; the paragraph must say that rows acknowledged after the final backup's
-  `P` are not carried over).
+  stop all `tsdbd` -> export the final backup with the old release's `tsdb` via `tsdb cluster backup export DIR --id ID -o FILE` ->
+  install the new release and start `tsdbd` on new, empty directories (`cluster init`, `node add`, `volume add`) ->
+  `tsdb import --server ...` -> `tsdb cluster upgrade finish`, or run the shipped converter before starting; the
+  paragraph must link `docs/cluster-operations.md#format-change` and say that rows acknowledged after the final
+  backup's `P` are not carried over).
 - Check every line of the changelog entry against the code, not against plans: e.g. each client's protocol
   version (`include/tsdb_protocol.h`, `client/rust/src/protocol.rs`, `client/java/.../Protocol.java`), and
   features the roadmap still lists as to do.

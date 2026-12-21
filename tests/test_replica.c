@@ -10005,6 +10005,30 @@ static void case_lossy_s5_w12(void)
     CHECK_EQ(eng_lossy_rule_drop(x.ld, rid56), 0);
     xp_step(&x, "lossy rule 56B drop");
 
+    /* 3b2. Phase E1: replicated filter create, set, and rule (DEADBAND / SWINGDOOR + max_gap_ms) */
+    uint32_t flt_c = 0, rflt_c = 0, flt_r = 0, rflt_r = 0;
+    tsdb_lossy flt_db = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 60000};
+    CHECK_EQ(eng_series_create_lossy(x.ld, "flt/c1", TSDB_FLOAT64, 0, &flt_db, &flt_c), 0);
+    xp_step(&x, "lossy filter create");
+    CHECK_EQ(eng_series_lookup(x.rep, "flt/c1", &rflt_c), 0);
+    CHECK_EQ(eng_series_lossy_get(x.rep, rflt_c, &rcur), 0);
+    CHECK(rcur.mode == TSDB_LOSSY_DEADBAND && rcur.band == 0.5 && rcur.max_gap_ms == 60000);
+    tsdb_lossy flt_w = {.mode = TSDB_LOSSY_DEADBAND, .band = 1.0, .from_ts = 9000, .max_gap_ms = 120000};
+    CHECK_EQ(eng_series_set_lossy(x.ld, flt_c, &flt_w, NULL), 0);
+    xp_step(&x, "lossy filter set coarser");
+    CHECK_EQ(eng_series_lossy_get(x.rep, rflt_c, &rcur), 0);
+    CHECK(rcur.mode == TSDB_LOSSY_DEADBAND && rcur.band == 1.0 && rcur.max_gap_ms == 120000 && rcur.from_ts == 9000);
+    tsdb_lossy flt_rule = {
+        .mode = TSDB_LOSSY_SWINGDOOR, .band = 0.25, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 5000};
+    uint64_t rid_flt = 0;
+    CHECK_EQ(eng_lossy_rule_add(x.ld, 1, TSDB_LOSSY_SEL_PREFIX, "fltr/", &flt_rule, 0, &rid_flt), 0);
+    xp_step(&x, "lossy filter rule add");
+    CHECK_EQ(eng_series_ex(x.ld, "fltr/s1", TSDB_FLOAT64, 0, &flt_r), 0);
+    xp_step(&x, "lossy filter rule create");
+    CHECK_EQ(eng_series_lookup(x.rep, "fltr/s1", &rflt_r), 0);
+    CHECK_EQ(eng_series_lossy_get(x.rep, rflt_r, &rcur), 0);
+    CHECK(rcur.mode == TSDB_LOSSY_SWINGDOOR && rcur.band == 0.25 && rcur.max_gap_ms == 5000);
+
     /* 3c. Replicated TSDB_LOSSY_RULE_EXISTING rule: applies to matching older series, skips non-matching,
      * and agrees between leader, live replica, and reopened replica. */
     uint32_t ex_m = 0, ex_nm = 0, rex_m = 0, rex_nm = 0;
@@ -10042,6 +10066,79 @@ static void case_lossy_s5_w12(void)
         eng_close(re);
     }
 
+    /* 3d. Phase D2: replicated summary policy, rules (future, EXISTING, drop), and lossy/NONE creates under an
+     * active summary rule (verifies live leader, live replica, and reopened replica agree on policy and lock). */
+    {
+        tsdb_summary_policy p5m = {.summarize_after_ms = 3LL * 86400000LL, .interval_ms = 5LL * 60000LL};
+        tsdb_summary_policy p4d5m = {.summarize_after_ms = 4LL * 86400000LL, .interval_ms = 5LL * 60000LL};
+        tsdb_summary_policy p5d5m = {.summarize_after_ms = 5LL * 86400000LL, .interval_ms = 5LL * 60000LL};
+        tsdb_summary_policy p1h = {.summarize_after_ms = 3LL * 86400000LL, .interval_ms = 3600000LL};
+        uint64_t srid1 = 0, srid2 = 0;
+        CHECK_EQ(eng_summary_rule_add(x.ld, 1, TSDB_LOSSY_SEL_PREFIX, "sumr/", &p5m, 0, &srid1), 0);
+        xp_step(&x, "summary rule add");
+
+        uint32_t s_l = 0, s_n = 0, s_p = 0, rs_l = 0, rs_n = 0, rs_p = 0;
+        tsdb_lossy lc_s10 = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL};
+        tsdb_lossy lc_none = {.mode = TSDB_LOSSY_NONE, .from_ts = TSDB_LOSSY_TS_ALL};
+        CHECK_EQ(eng_series_create_lossy(x.ld, "sumr/lossy", TSDB_FLOAT64, 0, &lc_s10, &s_l), 0);
+        CHECK_EQ(eng_series_create_lossy(x.ld, "sumr/none", TSDB_FLOAT64, 0, &lc_none, &s_n), 0);
+        CHECK_EQ(eng_series_ex(x.ld, "sumr/plain", TSDB_FLOAT64, 0, &s_p), 0);
+        xp_step(&x, "summary rule creates");
+
+        CHECK_EQ(eng_series_lookup(x.rep, "sumr/lossy", &rs_l), 0);
+        CHECK_EQ(eng_series_lookup(x.rep, "sumr/none", &rs_n), 0);
+        CHECK_EQ(eng_series_lookup(x.rep, "sumr/plain", &rs_p), 0);
+        tsdb_summary_policy got_l = {0}, got_r = {0};
+        uint32_t lsids[3] = {s_l, s_n, s_p}, rsids[3] = {rs_l, rs_n, rs_p};
+        for (int k = 0; k < 3; k++) {
+            CHECK_EQ(eng_series_summary_get(x.ld, lsids[k], &got_l), 0);
+            CHECK_EQ(eng_series_summary_get(x.rep, rsids[k], &got_r), 0);
+            CHECK(got_l.summarize_after_ms == p5m.summarize_after_ms && got_l.interval_ms == p5m.interval_ms);
+            CHECK(got_r.summarize_after_ms == p5m.summarize_after_ms && got_r.interval_ms == p5m.interval_ms);
+            /* Interval is already locked to 5m live on leader for lossy, NONE, and plain creates alike. */
+            CHECK_EQ(eng_series_set_summary(x.ld, lsids[k], &p1h), TSDB_ERR_INVALID);
+        }
+
+        /* Explicit set_summary + EXISTING rule + rule drop replicate cleanly without diverging or failing replica. */
+        CHECK_EQ(eng_series_set_summary(x.ld, s_l, &p4d5m), 0);
+        xp_step(&x, "summary set_summary");
+        CHECK_EQ(eng_series_summary_get(x.rep, rs_l, &got_r), 0);
+        CHECK(got_r.summarize_after_ms == p4d5m.summarize_after_ms && got_r.interval_ms == p4d5m.interval_ms);
+
+        CHECK_EQ(eng_summary_rule_add(x.ld, 1, TSDB_LOSSY_SEL_PREFIX, "sumr/", &p5d5m, TSDB_LOSSY_RULE_EXISTING, &srid2),
+                 0);
+        xp_step(&x, "summary rule EXISTING");
+        CHECK_EQ(eng_series_summary_get(x.rep, rs_n, &got_r), 0);
+        CHECK(got_r.summarize_after_ms == p5d5m.summarize_after_ms && got_r.interval_ms == p5d5m.interval_ms);
+        CHECK_EQ(eng_series_summary_get(x.rep, rs_p, &got_r), 0);
+        CHECK(got_r.summarize_after_ms == p5d5m.summarize_after_ms && got_r.interval_ms == p5d5m.interval_ms);
+
+        CHECK_EQ(eng_summary_rule_drop(x.ld, srid1), 0);
+        xp_step(&x, "summary rule drop");
+        tsdb_summary_rule srl[8];
+        size_t nsr = 0;
+        CHECK_EQ(eng_summary_rule_list(x.rep, 1, srl, 8, &nsr), 0);
+        CHECK_EQ(nsr, 1u);
+        CHECK_EQ(srl[0].id, srid2);
+
+        /* Reopen replica read-only and verify identical policies and rule list. */
+        char rd[PATH_MAX];
+        rdir(rd, sizeof rd, &x);
+        tsdb_options ro_o;
+        tsdb_options_init(&ro_o);
+        ro_o.read_only = 1;
+        eng *re = NULL;
+        CHECK_EQ(eng_open(rd, &ro_o, &re), 0);
+        CHECK_EQ(eng_series_summary_get(re, rs_l, &got_r), 0);
+        CHECK(got_r.summarize_after_ms == p5d5m.summarize_after_ms && got_r.interval_ms == p5d5m.interval_ms);
+        CHECK_EQ(eng_series_summary_get(re, rs_n, &got_r), 0);
+        CHECK(got_r.summarize_after_ms == p5d5m.summarize_after_ms && got_r.interval_ms == p5d5m.interval_ms);
+        CHECK_EQ(eng_summary_rule_list(re, 1, srl, 8, &nsr), 0);
+        CHECK_EQ(nsr, 1u);
+        CHECK_EQ(srl[0].id, srid2);
+        eng_close(re);
+    }
+
     /* 4. Real C1 WAL pin: drive lossy_pin_begin/end through a coarser eng_series_set_lossy on a leader deposed
      * mid-commit (TSDB_ERR_INDETERMINATE); verify pin stays sticky and prevents segment unlinking until close. */
     xp_rows(&x, 0, 50, 5, 100);
@@ -10073,6 +10170,421 @@ static void case_lossy_s5_w12(void)
     CHECK_EQ(atomic_load_explicit(&x.ld->lead_lossy_pin, memory_order_acquire), active_pin);
 
     xp_stop(&x);
+}
+
+/* ---- D4: leader-made summary rewrite on non-EC replicated volumes + failover mid-rewrite ---- */
+
+static size_t sum_part_count(eng *db, int64_t key, size_t *out_ng, bool *out_has_sum, uint64_t *out_ihash)
+{
+    size_t n = 0, ng = 0;
+    bool hs = false;
+    uint64_t ih = 0;
+    pthread_mutex_lock(&db->lock);
+    for (size_t i = 0; i < db->nparts; i++) {
+        part *p = db->parts[i];
+        if (p->partition != key)
+            continue;
+        n++;
+        ng += p->ng;
+        hs |= gix_may_have_summary(p);
+        ih = p->index_hash;
+    }
+    pthread_mutex_unlock(&db->lock);
+    if (out_ng)
+        *out_ng = ng;
+    if (out_has_sum)
+        *out_has_sum = hs;
+    if (out_ihash)
+        *out_ihash = ih;
+    return n;
+}
+
+static bool sum_bkt_eq(eng *a, eng *b, uint32_t s, int64_t lo, int64_t hi, int64_t step)
+{
+    tsdb_bucket *ba = NULL, *bb = NULL;
+    size_t na = 0, nb = 0;
+    bucketer bk = {.kind = BK_FIXED, .interval = step};
+    int ra = eng_query_group(a, s, lo, hi, &bk, false, 0, &ba, &na);
+    int rb = eng_query_group(b, s, lo, hi, &bk, false, 0, &bb, &nb);
+    bool ok = (ra == 0 && rb == 0 && na == nb);
+    for (size_t i = 0; ok && i < na; i++) {
+        ok = ba[i].start == bb[i].start && ba[i].count == bb[i].count &&
+             memcmp(&ba[i].min, &bb[i].min, 8) == 0 && memcmp(&ba[i].max, &bb[i].max, 8) == 0 &&
+             memcmp(&ba[i].sum, &bb[i].sum, 8) == 0;
+    }
+    free(ba);
+    free(bb);
+    if (!ok)
+        return false;
+    tsdb_spread_bucket *sa = NULL, *sb = NULL;
+    size_t nsa = 0, nsb = 0;
+    ra = eng_query_spread(a, s, lo, hi, &bk, false, 0, &sa, &nsa);
+    rb = eng_query_spread(b, s, lo, hi, &bk, false, 0, &sb, &nsb);
+    ok = (ra == 0 && rb == 0 && nsa == nsb);
+    for (size_t i = 0; ok && i < nsa; i++) {
+        ok = sa[i].b.start == sb[i].b.start && sa[i].b.count == sb[i].b.count &&
+             memcmp(&sa[i].var_pop, &sb[i].var_pop, 8) == 0 &&
+             memcmp(&sa[i].stddev_samp, &sb[i].stddev_samp, 8) == 0;
+    }
+    free(sa);
+    free(sb);
+    return ok;
+}
+
+struct sum_dep_arg {
+    eng *db;
+    int64_t key;
+    int rc;
+    union {
+        atomic_bool done;
+        uint64_t done_word_;
+    };
+};
+
+static void *sum_dep_main(void *arg)
+{
+    struct sum_dep_arg *a = arg;
+    a->rc = eng_summary_rewrite_leader(a->db, a->key);
+    atomic_store(&a->done, true);
+    return NULL;
+}
+
+static void sum_pre_marker_depose(eng *db, int step)
+{
+    if (step == SUM_LDR_PRE_MARKER)
+        eng_leader_depose(db);
+}
+
+static int sum_exit_step;
+static void sum_step_exit(eng *db, int step)
+{
+    (void)db;
+    if (step == sum_exit_step) {
+        uint64_t hp = eng_unsettle_hold_pos(db);
+        uint64_t dur = eng_wal_durable_fno(db);
+        int ok = (step == SUM_LDR_POST_MARKER || step == SUM_LDR_MID_INTENT) ? (hp > 0 && hp <= dur) : 1;
+        fflush(NULL);
+        _exit(ok ? 99 : 98);
+    }
+}
+
+static int sum_count_prefix(const char *dir, const char *pref)
+{
+    DIR *dd = opendir(dir);
+    if (!dd)
+        return -1;
+    int n = 0;
+    size_t pl = strlen(pref);
+    struct dirent *de;
+    while ((de = readdir(dd)) != NULL)
+        if (strncmp(de->d_name, pref, pl) == 0)
+            n++;
+    closedir(dd);
+    return n;
+}
+
+static void sum_depose_on_marker(eng *db, uint64_t fno)
+{
+    (void)fno;
+    eng_leader_depose(db);
+}
+
+static void case_lossy_summary_leader(void)
+{
+    /* 1. Happy path: non-EC replicated volume (db->ppos == NULL), leader-made summary rewrite ships MK_COLD_SUMMARY
+     *    to a follower that merged its own raw parts into a different filename before applying the marker. */
+    {
+        xport x;
+        xp_start(&x, "lossy_sum_ldr");
+        int64_t t_base = (T0 / 60000LL) * 60000LL; /* aligned to UTC 1-min edge, years before eng_now_ms */
+        int64_t key = floor_div(t_base, x.ld->partition_ms) * x.ld->cls_kmul;
+        uint32_t sid = 0;
+        CHECK_EQ(eng_series_ex(x.ld, "rep.sum.s0", TSDB_FLOAT64, 0, &sid), 0);
+
+        /* Write 2 raw batches covering 3 aligned 1-min intervals (180 rows at 1 s), THEN enable summary policy. */
+        int64_t ts1[120], ts2[60];
+        double v1[120], v2[60];
+        for (int i = 0; i < 120; i++) {
+            ts1[i] = t_base + 1000LL * i;
+            v1[i] = 10.0 + (double)i * 0.25;
+        }
+        for (int i = 0; i < 60; i++) {
+            ts2[i] = t_base + 1000LL * (120 + i);
+            v2[i] = 40.0 + (double)i * 0.5;
+        }
+        CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT64, sid, ts1, v1, 120), 0);
+        CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT64, sid, ts2, v2, 60), 0);
+        tsdb_summary_policy pol = {.summarize_after_ms = 3LL * DAY_MS, .interval_ms = 60000LL};
+        CHECK_EQ(eng_series_set_summary(x.ld, sid, &pol), 0);
+        uint64_t pre_pos = ld_last(&x);
+        CHECK_EQ(xp_pump(&x, pre_pos), 0);
+        /* Replica merges its own raw parts into a different filename before leader runs summary rewrite. */
+        CHECK_EQ(eng_optimize(x.rep), 0);
+
+        /* Hold a ref on one of the leader's old raw parts to prove sum_leader_rewrite drops its list+sel refs
+         * (no ref leak!) and marks retired+obsolete when obsolete_part_lifetime_s == 0. */
+        int64_t saved_life = x.ld->opt.obsolete_part_lifetime_s;
+        x.ld->opt.obsolete_part_lifetime_s = 0;
+        part *old_p = NULL;
+        pthread_mutex_lock(&x.ld->lock);
+        for (size_t i = 0; i < x.ld->nparts; i++) {
+            if (x.ld->parts[i]->partition == key) {
+                old_p = x.ld->parts[i];
+                part_ref(old_p);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&x.ld->lock);
+        CHECK(old_p != NULL);
+
+        CHECK_EQ(eng_summary_rewrite_leader(x.ld, key), 0);
+        CHECK_EQ(eng_unsettle_hold_pos(x.ld), 0u);
+        if (old_p) {
+            CHECK(atomic_load(&old_p->obsolete) && old_p->retired);
+            CHECK_EQ(atomic_load(&old_p->refs), 1); /* only our test ref remains */
+            part_unref(old_p);
+            old_p = NULL;
+        }
+        x.ld->opt.obsolete_part_lifetime_s = saved_life;
+        CHECK_EQ(sum_count_prefix(x.ldir, "retired_"), 0);
+        size_t l_ng = 0, r_ng = 0;
+        bool l_hs = false, r_hs = false;
+        uint64_t l_ih = 0, r_ih = 0;
+        CHECK_EQ(sum_part_count(x.ld, key, &l_ng, &l_hs, &l_ih), 1u);
+        CHECK(l_ng == 3 && l_hs);
+
+        uint64_t post_pos = ld_last(&x);
+        CHECK(post_pos > pre_pos);
+        CHECK_EQ(xp_pump(&x, post_pos), 0);
+        CHECK_EQ(sum_part_count(x.rep, key, &r_ng, &r_hs, &r_ih), 1u);
+        CHECK(r_ng == 3 && r_hs && r_ih == l_ih);
+
+        /* Verify bit-exact bucket aggregates and raw end rows on both leader and replica. */
+        CHECK(sum_bkt_eq(x.ld, x.rep, sid, t_base, t_base + 180000LL, 60000LL));
+        CHECK(eq_range(x.ld, x.rep, sid, t_base, t_base + 180000LL, "lossy_sum_ldr end rows"));
+        xp_stop(&x);
+    }
+
+    /* 2. Failover mid-rewrite (deposed BEFORE MK_COLD_SUMMARY commit): nothing swapped on leader; promoted replica
+     *    serves identical answers via D2's logical view! */
+    {
+        xport x;
+        xp_start(&x, "lossy_sum_fo_pre");
+        int64_t t_base = (T0 / 60000LL) * 60000LL;
+        int64_t key = floor_div(t_base, x.ld->partition_ms) * x.ld->cls_kmul;
+        uint32_t sid = 0;
+        CHECK_EQ(eng_series_ex(x.ld, "rep.sum.fo1", TSDB_FLOAT64, 0, &sid), 0);
+        int64_t ts[120];
+        double v[120];
+        for (int i = 0; i < 120; i++) {
+            ts[i] = t_base + 1000LL * i;
+            v[i] = 1.0 + (double)i * 0.125;
+        }
+        CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT64, sid, ts, v, 120), 0);
+        tsdb_summary_policy pol = {.summarize_after_ms = 3LL * DAY_MS, .interval_ms = 60000LL};
+        CHECK_EQ(eng_series_set_summary(x.ld, sid, &pol), 0);
+        uint64_t cpos = ld_last(&x);
+        CHECK_EQ(xp_pump(&x, cpos), 0);
+
+        atomic_store(&sum_leader_test_hook, sum_pre_marker_depose);
+        int rc = eng_summary_rewrite_leader(x.ld, key);
+        atomic_store(&sum_leader_test_hook, NULL);
+        CHECK(rc != 0);
+        bool l_hs = false;
+        size_t l_ng = 0;
+        CHECK(sum_part_count(x.ld, key, &l_ng, &l_hs, NULL) >= 1u && !l_hs);
+
+        /* Promote replica and verify bit-exact bucket query matches leader's logical view. */
+        eng *prom = NULL;
+        CHECK_EQ(replica_promote(&x.rep, cpos, &prom), 0);
+        if (prom) {
+            CHECK(sum_bkt_eq(x.ld, prom, sid, t_base, t_base + 120000LL, 60000LL));
+            eng_close(prom);
+        }
+        xp_stop(&x);
+    }
+
+    /* 3. Failover mid-rewrite (deposed AFTER MK_COLD_SUMMARY appended, before commit ack): leader returns
+     *    TSDB_ERR_INDETERMINATE and does NOT swap; committed marker replays onto replica, replica promoted cleanly
+     *    with exact GT_SUMMARY granules! */
+    {
+        xport x;
+        xp_start(&x, "lossy_sum_fo_indet");
+        int64_t t_base = (T0 / 60000LL) * 60000LL;
+        int64_t key = floor_div(t_base, x.ld->partition_ms) * x.ld->cls_kmul;
+        uint32_t sid = 0;
+        CHECK_EQ(eng_series_ex(x.ld, "rep.sum.fo2", TSDB_FLOAT64, 0, &sid), 0);
+        int64_t ts[120];
+        double v[120];
+        for (int i = 0; i < 120; i++) {
+            ts[i] = t_base + 1000LL * i;
+            v[i] = 2.0 + (double)i * 0.5;
+        }
+        CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT64, sid, ts, v, 120), 0);
+        tsdb_summary_policy pol = {.summarize_after_ms = 3LL * DAY_MS, .interval_ms = 60000LL};
+        CHECK_EQ(eng_series_set_summary(x.ld, sid, &pol), 0);
+        uint64_t cpos = ld_last(&x);
+        CHECK_EQ(xp_pump(&x, cpos), 0);
+
+        /* Hold commits at cpos so jr_cold blocks waiting for commit after appending MK_COLD_SUMMARY. */
+        x.manual = true;
+        eng_leader_commit(x.ld, cpos);
+        struct sum_dep_arg sda = {.db = x.ld, .key = key, .rc = 0, .done = false};
+        pthread_t th;
+        pthread_create(&th, NULL, sum_dep_main, &sda);
+        for (int i = 0; i < 2500 && eng_wal_durable_fno(x.ld) == cpos; i++)
+            usleep(2000);
+        CHECK(eng_wal_durable_fno(x.ld) > cpos);
+        eng_leader_depose(x.ld);
+        join_within(th, &sda.done, "lossy summary deposed wait");
+        CHECK_EQ(sda.rc, TSDB_ERR_INDETERMINATE);
+        bool l_hs = false;
+        CHECK(sum_part_count(x.ld, key, NULL, &l_hs, NULL) >= 1u && !l_hs);
+
+        /* Committed marker replays onto replica, then promote replica. */
+        uint64_t post = ld_last(&x);
+        x.manual = false;
+        CHECK_EQ(xp_pump(&x, post), 0);
+        bool r_hs = false;
+        size_t r_ng = 0;
+        CHECK_EQ(sum_part_count(x.rep, key, &r_ng, &r_hs, NULL), 1u);
+        CHECK(r_ng == 2 && r_hs);
+        eng *prom = NULL;
+        CHECK_EQ(replica_promote(&x.rep, post, &prom), 0);
+        if (prom) {
+            CHECK(sum_bkt_eq(x.ld, prom, sid, t_base, t_base + 120000LL, 60000LL));
+            eng_close(prom);
+        }
+        xp_stop(&x);
+    }
+
+    /* 4. Leader crash-point tests: SUM_LDR_POST_MARKER (after marker commit, before intent/renames) and
+     *    SUM_LDR_MID_INTENT (after intent written and new part renamed, before old-part renames / jr_cold_commit). */
+    static const int crash_steps[2] = {SUM_LDR_POST_MARKER, SUM_LDR_MID_INTENT};
+    static const char *const crash_names[2] = {"lossy_sum_crash_post", "lossy_sum_crash_mid"};
+    for (int ci = 0; ci < 2; ci++) {
+        xport x;
+        char rd[PATH_MAX];
+        xp_start(&x, crash_names[ci]);
+        rdir(rd, sizeof rd, &x);
+        int64_t t_base = (T0 / 60000LL) * 60000LL;
+        int64_t key = floor_div(t_base, x.ld->partition_ms) * x.ld->cls_kmul;
+        uint32_t sid = 0;
+        CHECK_EQ(eng_series_ex(x.ld, "rep.sum.crash", TSDB_FLOAT64, 0, &sid), 0);
+        int64_t ts1[120], ts2[60];
+        double v1[120], v2[60];
+        for (int i = 0; i < 120; i++) {
+            ts1[i] = t_base + 1000LL * i;
+            v1[i] = 5.0 + (double)i * 0.25;
+        }
+        for (int i = 0; i < 60; i++) {
+            ts2[i] = t_base + 1000LL * (120 + i);
+            v2[i] = 35.0 + (double)i * 0.5;
+        }
+        CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT64, sid, ts1, v1, 120), 0);
+        CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT64, sid, ts2, v2, 60), 0);
+        tsdb_summary_policy pol = {.summarize_after_ms = 3LL * DAY_MS, .interval_ms = 60000LL};
+        CHECK_EQ(eng_series_set_summary(x.ld, sid, &pol), 0);
+        uint64_t pre_pos = ld_last(&x);
+        CHECK_EQ(xp_pump(&x, pre_pos), 0);
+        /* Close both engines before fork() so no background threads survive across fork(). */
+        eng_close(x.rep);
+        x.rep = NULL;
+        eng_close(x.ld);
+        x.ld = NULL;
+
+        pid_t pid = fork();
+        if (pid == 0) {
+            alarm(60);
+            if (open_replica(rd, 0, &x.rep) != 0)
+                _exit(2);
+            xp_open_leader(&x);
+            eng_leader_commit(x.ld, pre_pos);
+            sum_exit_step = crash_steps[ci];
+            atomic_store(&sum_leader_test_hook, sum_step_exit);
+            int crc = eng_summary_rewrite_leader(x.ld, key);
+            fprintf(stderr, "sum crash child %s: eng_summary_rewrite_leader rc=%d\n", crash_names[ci], crc);
+            _exit(5);
+        }
+        int wst = 0;
+        CHECK(waitpid(pid, &wst, 0) == pid && WIFEXITED(wst) && WEXITSTATUS(wst) == 99);
+        if (!WIFEXITED(wst) || WEXITSTATUS(wst) != 99)
+            fprintf(stderr, "sum crash parent %s: child wst=0x%x exited=%d code=%d sig=%d\n", crash_names[ci], wst,
+                    WIFEXITED(wst), WIFEXITED(wst) ? WEXITSTATUS(wst) : -1, WIFSIGNALED(wst) ? WTERMSIG(wst) : 0);
+        if (crash_steps[ci] == SUM_LDR_MID_INTENT)
+            CHECK_EQ(sum_count_prefix(x.ldir, "txn_"), 1);
+
+        /* Reopen leader (recovers intent v5 on MID_INTENT and unlinks/graveyards retired_ files) and replica. */
+        xp_open_leader(&x);
+        if (crash_steps[ci] == SUM_LDR_POST_MARKER) {
+            pthread_mutex_lock(&x.ld->lock);
+            uint64_t l_wf = x.ld->wal_flushed;
+            pthread_mutex_unlock(&x.ld->lock);
+            CHECK(l_wf <= pre_pos);
+        }
+        CHECK_EQ(sum_count_prefix(x.ldir, "txn_"), 0);
+        CHECK_EQ(sum_count_prefix(x.ldir, "settled_"), 0);
+        if (x.ld->opt.obsolete_part_lifetime_s <= 0)
+            CHECK_EQ(sum_count_prefix(x.ldir, "retired_"), 0);
+        else if (crash_steps[ci] == SUM_LDR_MID_INTENT)
+            CHECK(x.ld->ngraveyard >= 2);
+        CHECK_EQ(open_replica(rd, 0, &x.rep), 0);
+        uint64_t post_pos = ld_last(&x);
+        CHECK(post_pos > pre_pos);
+        CHECK_EQ(xp_pump(&x, post_pos), 0);
+        CHECK_EQ(sum_count_prefix(rd, "txn_"), 0);
+        CHECK_EQ(sum_count_prefix(rd, "settled_"), 0);
+        if (x.rep->opt.obsolete_part_lifetime_s <= 0)
+            CHECK_EQ(sum_count_prefix(rd, "retired_"), 0);
+
+        size_t r_ng = 0, l_ng = 0;
+        bool r_hs = false, l_hs = false;
+        uint64_t r_ih = 0, l_ih = 0;
+        CHECK_EQ(sum_part_count(x.rep, key, &r_ng, &r_hs, &r_ih), 1u);
+        CHECK(r_ng == 3 && r_hs);
+        if (crash_steps[ci] == SUM_LDR_MID_INTENT) {
+            CHECK_EQ(sum_part_count(x.ld, key, &l_ng, &l_hs, &l_ih), 1u);
+            CHECK(l_ng == 3 && l_hs && l_ih == r_ih);
+        } else {
+            CHECK(sum_part_count(x.ld, key, &l_ng, &l_hs, &l_ih) >= 1u);
+        }
+        CHECK(sum_bkt_eq(x.ld, x.rep, sid, t_base, t_base + 180000LL, 60000LL));
+        CHECK(eq_range(x.ld, x.rep, sid, t_base, t_base + 180000LL, crash_names[ci]));
+        xp_stop(&x);
+    }
+
+    /* 4. Deposed between MK_COLD_SUMMARY WAL append and commit: jr_cold_ex returns TSDB_ERR_INDETERMINATE with
+     *    appended_fno != 0, so unsettle_hold_pos MUST remain armed (clamping REPL.floor and snap_make). */
+    {
+        xport x;
+        xp_start(&x, "lossy_sum_depose_app");
+        int64_t t_base = (T0 / 60000LL) * 60000LL;
+        int64_t key = floor_div(t_base, x.ld->partition_ms) * x.ld->cls_kmul;
+        uint32_t sid = 0;
+        CHECK_EQ(eng_series_ex(x.ld, "rep.sum.dep", TSDB_FLOAT64, 0, &sid), 0);
+        int64_t ts[60];
+        double v[60];
+        for (int i = 0; i < 60; i++) {
+            ts[i] = t_base + 1000LL * i;
+            v[i] = 1.0 + (double)i;
+        }
+        CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT64, sid, ts, v, 60), 0);
+        CHECK_EQ(eng_flush(x.ld), 0);
+        tsdb_summary_policy pol = {.summarize_after_ms = 3LL * DAY_MS, .interval_ms = 60000LL};
+        CHECK_EQ(eng_series_set_summary(x.ld, sid, &pol), 0);
+        xp_step(&x, "sum depose setup");
+
+        x.manual = true;
+        eng_leader_commit(x.ld, eng_wal_durable_fno(x.ld));
+        leader_test_marker_hook = sum_depose_on_marker;
+        int rc = eng_summary_rewrite_leader(x.ld, key);
+        leader_test_marker_hook = NULL;
+        CHECK_EQ(rc, TSDB_ERR_INDETERMINATE);
+        uint64_t hold = eng_unsettle_hold_pos(x.ld);
+        CHECK(hold > 0 && hold <= eng_wal_durable_fno(x.ld));
+        xp_stop(&x);
+    }
+    printf("  lossy_summary_leader: ok\n");
 }
 
 int main(int argc, char **argv)
@@ -10424,6 +10936,7 @@ int main(int argc, char **argv)
     case_link_sweep();
     case_keep_files();
     case_lossy_s5_w12();
+    case_lossy_summary_leader();
     case_promote_refused();
     for (int v = 0; v < 3; v++)
         case_promote(v);

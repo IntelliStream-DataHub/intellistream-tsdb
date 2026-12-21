@@ -154,4 +154,31 @@ void fuzz_seeds(const char *dir)
             fuzz_put(dir, seed, b, 8 + (size_t)f.index_len);
             free(b);
         }
+    /* A summary granule index seed (GT_SUMMARY with GT_LAST_NULL + lnn and count > MAX_GRANULE_ROWS) */
+    {
+        granule sg;
+        memset(&sg, 0, sizeof sg);
+        sg.series = 0;
+        sg.count = MAX_GRANULE_ROWS + 100;
+        sg.nulls = 3;
+        sg.ts_min = 1700000000000LL;
+        sg.ts_max = 1700003599000LL;
+        sg.tw_flags = GT_SUMMARY | GT_LAST_NULL | GT_STRICT_TS;
+        sg.sum_first_bits = 12345ULL;
+        sg.sum_last_bits = (uint64_t)NULL_I64;
+        sg.sum_lnn_delta = 1000;
+        sg.sum_lnn_bits = (1ULL << 58) + 99;
+        uint8_t *enc = NULL;
+        size_t elen = 0;
+        if (gix_encode(&sg, 1, &enc, &elen) == 0) {
+            uint8_t *b = malloc(8 + elen);
+            uint32_t one = 1;
+            memcpy(b, GIX_TAG, 4);
+            memcpy(b + 4, &one, 4);
+            memcpy(b + 8, enc, elen);
+            fuzz_put(dir, "seed-summary-index", b, 8 + elen);
+            free(b);
+            free(enc);
+        }
+    }
 }

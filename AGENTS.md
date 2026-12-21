@@ -1101,7 +1101,7 @@ cgroup, so `nice` does not keep your work out of its way.
   (`--tier`) and `storage.tier.cache` in R15.
 - `src/compat_triple.h`, `server/statever.h`, `server/cupgrade.[ch]`, `server/cprepare.[ch]`, `tools/check-compat.sh`
   (`tests/data/compat.txt`, `tests/test_statever.c`, `tests/test_check_compat.sh`; P1): folded compat triple
-  `(FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION)` (`12 14 13`, `tsdbd --compat`), `HELLO` v12 + `F_HELLO_REJECT`,
+  `(FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION)` (`13 14 14`, `tsdbd --compat`), `HELLO` v12 + `F_HELLO_REJECT`,
   `HBS_BUILD` (section `13`), `CLUSTER_VERSION` (`META_LEVEL` via `upgrade finish`), `tsdb_cluster_builds_mixed_seconds`,
   resumable `node prepare` Raft-leader duty (margin and voter-majority check, re-checked for READY with `prepared_unsafe` in `UPGRADE_STATUS` byte 3, hold, leadership/Raft hand-off, `balance.c` exclusion; mutants `preparenoquorum`, `make prepare-mutants`), `META_OP_COMPAT` (`upgrade finish` records the triple every member runs after an in-place window: the recorded triple changes by nothing else, and the op clears any prepare; `tests/upgrade/inplace.sh`, peer and level+peer builds; `make upgrade-window-mutants`: `finishnounheard finishnocompat`),
   read-only per-server state-file version preflight (`STATEVER_WINDOW_MSG`), and `tests/data/meta-snap-v14.bin`.
@@ -1355,7 +1355,7 @@ cgroup, so `nice` does not keep your work out of its way.
   write and encode paths pay only a relaxed atomic load. Float32/float64 series may opt into `TSDB_LOSSY_STEP10`
   (`step = 10^-exp`), `TSDB_LOSSY_STEP2` (`step = 2^-exp`), `TSDB_LOSSY_MANTISSA` (keep `exp` stored mantissa bits,
   rel error `2^-(exp+1)`), or Option B `TSDB_LOSSY_BOUND` (arbitrary `±band` using adaptive `arb-q` + integer-slope
-  PLA, encoded losslessly via `BLK_QUANT_STEP`, block kind 21, `FORMAT_VERSION` 12). Values are rounded/smoothed once
+  PLA, encoded losslessly via `BLK_QUANT_STEP`, block kind 21, `FORMAT_VERSION` 13). Values are rounded/smoothed once
   on write before the WAL (never on flush/merge; `TSDB_WRITE_EXACT` bypasses rounding for repair/exact import).
   Per-volume append-only `LOSSY` (32-byte checksummed records) stores per-series monotonic timestamp histories; `META`
   records `requires=lossy` before `LOSSY` is created (M1) and `META` -> `LOSSY` -> `SERIES` ordering ensures a crash
@@ -1370,17 +1370,46 @@ cgroup, so `nice` does not keep your work out of its way.
   55–60 plus rule-based lossy defaults `LOSSY_RULE_ADD|DROP|LIST` ops 61–63, stored in `LOSSY` as
   `LOSSY_REC_RULE`/`LOSSY_REC_RULE_DROP`, replicated via `MK_LOSSY_RULE`/`MK_LOSSY_RULE_DROP`, exposed via
   `tsdb_lossy_rule_*`, `tsdbc_lossy_rule_*`, CLI `lossy rule add|drop|list`, and Rust/Python/Java bindings),
-  `TSDB_WRITE_EXACT` (requiring write + `TSDB_RIGHT_RETENTION`), and 112-byte `LAST_STATS`; `PL_CL_VERSION` 14 widens
-  `FWDR_TAIL` to 120 bytes; export/import emits optional `REC_LOSSY` (kind 6, X2–X6) while keeping stream version 1.
+  `TSDB_WRITE_EXACT` (requiring write + `TSDB_RIGHT_RETENTION`), and 128-byte `LAST_STATS`; `PL_CL_VERSION` 14 widens
+  `FWDR_TAIL` to 136 bytes; export/import emits optional `REC_LOSSY` (kind 6, X2–X6) while keeping stream version 1.
   Offline crash-safe historical requantization is provided by `tsdb_requantize()` and `tsdb DIR requantize
   [SERIES | --all] [--spec SPEC] [--dry-run] [--force]` (exclusive writer lock, D19 >10% guard unless `--force`,
   never double-rounds, preserves rules in causal order, skips settled `.ec` parts).
+  Phase E adds declared client-side filters (`TSDB_LOSSY_DEADBAND`, `TSDB_LOSSY_SWINGDOOR`, `max_gap_ms`,
+  `TSDB_LOSSY_F_DEADBAND`, `TSDB_LOSSY_F_SWINGDOOR`, `requires=lossyfilter` in `META`, 40-byte
+  `LOSSY_FILTER_REC_SIZE` records on disk, 32-byte `TSDB_LOSSY_WIRE_REC` on the wire, A3 time-span bounds incl.
+  empty trailing ranges, X5 export/import). The server never filters rows itself; Apache-2.0 client/spool/sink
+  filters live in `client/tsdb_filter.[ch]` + `client/tsdb_spool.c`, `client/rust/src/filter.rs`,
+  `client/python-common`, `client/java/.../SeriesFilter.java`, `client/java-native`, and `connectors/pulsar`
+  (`filterMode`, `filterBand`, `filterMaxGapMs`), sharing `tests/data/lossy_filter_vectors.json`.
+  Phase D adds age-based downsampling via `GT_SUMMARY` summary granules (`FORMAT_VERSION` 13; zero-length row blocks,
+  canonical summary stats, and the interval's 2 real end rows, D7), policies/rules stored in `LOSSY`
+  (`LOSSY_REC_SUMMARY`), instant logical view + background physical age rewrite, D6 horizon guards
+  (`TSDB_ERR_SUMMARIZED`, Pulsar dead-letter reason `"below_summary_horizon"` /
+  `tsdb_dead_lettered_below_summary_horizon`), leader-made summary replication (`MK_COLD` with `MK_COLD_SUMMARY`),
+  `MK_DIGEST` and R10 re-encode coverage, non-optional `REC_SUMMARY` export/import (record kind 7, `REC_F_OPTIONAL == 0`;
+  `tools/dump.c` includes `src/summary.h` and `src/lossy.h`), Protocol 17 ops 64–68 (`SERIES_SUMMARY_SET|GET`,
+  `SUMMARY_RULE_ADD|DROP|LIST`), `TSDB_QOPT_APPROXIMATE` (wire `TSDB_QFIELDS_APPROX`, `TSDB_TWA_F_APPROX`,
+  `TSDB_MULTI_WIRE_APPROX`), `rows_from_summary`/`granules_from_summary` on 128B `LAST_STATS`, CLI `summarize` +
+  `query --approximate`, and C/Rust/Python/Java bindings.
+  Phase D adds age-based downsampling via `GT_SUMMARY` granules (`FORMAT_VERSION` 13, `GF_SFIRST..GF_SLNNVAL`),
+  orthogonal summary policies & rules in `LOSSY` (`LOSSY_REC_SUMMARY`, 40B per-series + rule add/drop, replicated via
+  `MK_LOSSY`, with per-series `locked_interval_ms` immutable once set to a non-zero interval across disables/reloads),
+  and the canonical streaming summary function + logical view in `src/summary.[ch]` (`tests/test_summary.c`,
+  `summarycrosspart` mutant). Milestone D3 adds `TSDB_ERR_SUMMARIZED` (`-20`, final/non-retryable across C/Rust/Python/Java
+  and Pulsar sink dead-letter reason `"below_summary_horizon"` + metric `tsdb_dead_lettered_below_summary_horizon`), D6
+  write/replace/partial-delete horizon guards (allowing whole-interval deletes), and standalone physical age rewrite
+  alongside `ttl_select_locked` (`summary_select_locked` taking `flush_lock` > `db->lock` > `buf_lock`, with `lossy_rw`
+  remaining a pure leaf under `buf_lock` and `db->lock`; planted mutants `sumopen`, `sumlate`, `sumtwa`, `sumpartialdel`
+  in `make lossy-mutants`).
   Tests: `tests/test_quant.c` (`make quant-mutants`), `tests/test_lossy.c` (incl. `crashfs` `META -> LOSSY -> SERIES`
   sweep and rule persistence/requantize interaction), `tests/test_requantize.c` (incl. `crashfs` sweeps and CLI e2e),
-  `make lossy-mutants`, `tests/jepsen/lossy_workload.h` (`jepsen --workload lossy`), `tests/jepsen/cluster_lossy.h`
-  (`jepsen_cluster --workload meta,lossy`), `tests/jepsen/mutant-lossy.sh` (`quantafterwal`, `gennocheck`,
-  `replicaquant`), `tests/test_export.c`, `tests/test_bkexport.c`, `tests/test_replica.c`, `tests/test_server.c`,
-  `tests/test_auth_ops.c`, and C/Rust/Python/Java client suites.
+  `make lossy-mutants` (incl. `filterrowsonly`), `tests/test_filter.c`, `client/rust/tests/filter.rs`,
+  `client/python/tests/test_filter.py`, `SeriesFilterTest`, `FilterSinkTest`, `tests/jepsen/lossy_workload.h`
+  (`jepsen --workload lossy`), `tests/jepsen/cluster_lossy.h` (`jepsen_cluster --workload meta,lossy`),
+  `tests/jepsen/mutant-lossy.sh` (`quantafterwal`, `gennocheck`, `replicaquant`), `tests/test_export.c`,
+  `tests/test_bkexport.c`, `tests/test_replica.c`, `tests/test_server.c`, `tests/test_auth_ops.c`, and
+  C/Rust/Python/Java client suites.
 - **Snapshots** (R4; `src/snapshot.c`, `server/rsnap.c`, `server/snapinst_run.c`; design-cluster.md 8.1). A leader's
   snapshot is its **crash image at the cut P** (its commit point): what a restart of the leader at P would find, taken
   without stopping writes. The cut reads memory only, under `flush_lock` then `publish_lock`, and lets go of both before it
@@ -1723,7 +1752,7 @@ cgroup, so `nice` does not keep your work out of its way.
   host may still have them mapped.
 - **The granule index** is read in place from the part's mapping: readers use `gx_count`, `gx_ts`,
   `gx_series`, `gx_load(p, i, GW_*, &g)` (only the groups they need) or `granule_read_at`, never a
-  `struct granule` array on disk (that 160-byte struct is the decoded form; there is no `p->g`). A new
+  `struct granule` array on disk (that 192-byte struct is the decoded form; there is no `p->g`). A new
   statistic needs a `GF_` field, its `field_value` in gindex.c and a `GW_` group in `gx_load`, and cases in
   `tests/test_gindex.c`. The encoding is integer and compiled once: every CPU decodes the same bits.
 - **Granules** never span series, and in class 1-3 partitions never a base partition (day) edge either
@@ -2052,7 +2081,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `include/tsdb.h`, the binaries and the manifests of the clients and the connector. A release is cut by
   `docs/release.md`; what 0.9.x and 1.0 promise is `docs/compatibility.md`; the notes are `CHANGELOG.md`.
   `make dist` names the tarball `tsdb-VERSION-x86_64-linux.tar.gz`.
-- The on-disk format is version 12 (`FORMAT_VERSION`; earlier versions including 8, 9, 10, and 11 are refused at open
+- The on-disk format is version 13 (`FORMAT_VERSION`; earlier versions including 8, 9, 10, 11, and 12 are refused at open
   with a message naming both versions, export with the release that wrote the database and import here;
   `EXPORT_ONLY_FORMAT_VERSION` = 9 names 0.10.x; `test_damage` `test_format_version` tests format refusal, refusal of
   legacy 24-byte format-8 part headers naming 0.12.x / `optimize` / export-import, and `TSDB_V010_CLI`

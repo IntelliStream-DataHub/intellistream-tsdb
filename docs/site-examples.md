@@ -312,7 +312,7 @@ cc -O2 -Iinclude app.c build/libtsdb.a -lzstd -lpthread -lm -o app
 # Network client (Apache-2.0; import `tsdb_client`) from a local checkout:
 intellistream-tsdb-client = { path = "../tsdb/client/rust" }
 # Or directly from GitHub:
-# intellistream-tsdb-client = { git = "https://github.com/IntelliStream-DataHub/intellistream-tsdb", tag = "v0.12.1" }
+# intellistream-tsdb-client = { git = "https://github.com/IntelliStream-DataHub/intellistream-tsdb", tag = "v0.13.0" }
 
 # Optional embedded engine (AGPL-3.0-only; import `tsdb_embedded`):
 # intellistream-tsdb-embedded = { path = "../tsdb/client/rust-embedded" }
@@ -640,4 +640,226 @@ if (rc == 0) {
 
 /* Apply offline using each series' active lossy setting (lossless series stay untouched) */
 rc = tsdb_requantize("/data/sensors", NULL, NULL, TSDB_REQUANT_ALL, NULL, NULL, &st);
+```
+
+## Client-side filters
+
+```sh
+# Declare store-on-change (deadband:0 with a 60 s heartbeat) on a new float series
+# (tsdbd never drops rows itself — clients filter before sending and declare the mode)
+tsdb /data/sensors create valve.pos --type float64 --lossy deadband:0:60s
+
+# Or declare ±0.5 deadband or ±0.2 swinging door (on create, lossy, or lossy rule add)
+tsdb /data/sensors create pump1.temp --type float64 --lossy deadband:0.5:5m
+tsdb /data/sensors create boiler.temp --type float64 --lossy swingdoor:0.2:5m
+
+# Queries on filtered series automatically warn on stderr — use TWA for unbiased means
+tsdb /data/sensors query pump1.temp now-1h now twa 5m
+tsdb /data/sensors query boiler.temp now-1h now twa 5m --linear
+```
+
+```c
+/* C (libtsdbclient + tsdb_filter.h + tsdb_spool.h):
+ * filter redundant rows on the client and declare the filter on the server */
+tsdb_filter_cfg fcfg = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .max_gap_ms = 60000};
+tsdb_filter f;
+tsdb_filter_init(&f, &fcfg);
+
+tsdb_sid temp = 0;
+tsdbc_series_create_filtered(c, "pump1.temp", TSDB_FLOAT64, NULL, 0, &fcfg, &temp);
+
+tsdb_values vals = {.type = TSDB_FLOAT64, .values = v};
+tsdbc_insert_series_filtered(c, temp, &f, ts, &vals, n, false); /* rolls back f on error */
+
+/* Or attach directly to an offline store-and-forward spool */
+tsdbc_spool_set_filter(spool, "pump1.temp", &fcfg);
+
+/* Print a plain warning when query stats span a filtered series */
+char warn[256];
+if (tsdb_filter_query_warning(&st, warn, sizeof warn))
+    fprintf(stderr, "%s\n", warn);
+```
+
+```rust
+// Rust (intellistream-tsdb-client): filter before sending and declare on the server
+// (also: FilterConfig::store_on_change(60_000)?, FilterConfig::swing_door(0.2, 300_000)?)
+let cfg = FilterConfig::deadband(0.5, 60_000)?;
+let mut filter = SeriesFilter::new(cfg);
+
+let temp = client.create_series_filtered("pump1.temp", ValueType::Float64, None, 0, &cfg)?;
+client.insert_series_filtered(temp, &mut filter, &ts, &values[..], false)?;
+
+// Or attach to an offline store-and-forward spool (None clears & flushes pending point)
+spool.set_filter("pump1.temp", Some(cfg))?;
+
+// Warn when query stats cover a filtered series (advises TWA)
+if let Some(w) = stats.lossy_warning() {
+    eprintln!("{w}");
+}
+```
+
+```python
+# Python (intellistream-tsdb-client): filter before sending and declare on the server
+# (also: SeriesFilter.store_on_change(60_000), SeriesFilter.swing_door(0.2, 300_000))
+from tsdb_client import LossyConfig, SeriesFilter
+
+cfg = LossyConfig.deadband(0.5, max_gap_ms=60_000)
+flt = SeriesFilter.deadband(0.5, max_gap_ms=60_000)
+
+temp = client.create_series_filtered("pump1.temp", "float64", cfg)
+client.insert_series_filtered(temp, flt, ts, values, flush=False)
+
+# Or attach to an offline store-and-forward spool
+spool.set_filter("pump1.temp", cfg)
+
+# Warn when query stats cover a filtered series (advises TWA)
+if (w := stats.lossy_warning()):
+    print(w)
+```
+
+```java
+// Java (tsdb-client / tsdb-client-native): filter before sending and declare on the server
+// (also: SeriesFilter.storeOnChange(60_000L), SeriesFilter.swingDoor(0.2, 300_000L))
+LossyConfig cfg = LossyConfig.deadband(0.5, 60_000L);
+SeriesFilter filter = SeriesFilter.deadband(0.5, 60_000L);
+
+long temp = client.createSeriesFiltered("pump1.temp", ValueType.FLOAT64, null, 0, cfg);
+client.insertSeriesFiltered(temp, filter, ts, Column.ofDoubles(values), false);
+
+// Or attach to an offline store-and-forward spool
+spool.setFilter("pump1.temp", cfg);
+
+// Warn when query stats cover a filtered series (advises TWA)
+String w = stats.lossyWarning();
+if (w != null) System.err.println(w);
+```
+
+```json
+{
+  "filterMode": "swingdoor",
+  "filterBand": 0.2,
+  "filterMaxGapMs": 300000
+}
+```
+
+## Age-based downsampling
+
+```sh
+# Summarize pump1.temp readings older than 30 days into 1-hour summary granules
+# (default series stay 100% lossless with no downsampling; works online with --server)
+tsdb /data/sensors summarize set pump1.temp --after 30d --interval 1h
+tsdb /data/sensors summarize get pump1.temp
+
+# Apply the same policy automatically to future (and existing) sensors/temp/ series
+tsdb /data/sensors summarize rule add --prefix sensors/temp/ --after 30d --interval 1h --volume 0 --existing
+tsdb /data/sensors summarize rule list
+tsdb /data/sensors summarize rule drop 1 --volume 0
+
+# Aligned buckets (1h, 1d) combine summaries directly; finer/unaligned buckets (e.g. 15m)
+# are refused unless you opt in with --approximate (counts each summary interval whole)
+tsdb /data/sensors query pump1.temp now-60d now avg 1h
+tsdb /data/sensors query pump1.temp now-60d now avg 15m --approximate
+```
+
+```c
+/* C (libtsdbclient): summarize readings older than 30 days into 1-hour summary granules
+ * (minimum horizon is TSDB_SUMMARY_MIN_HORIZON_MS = 3 days; interval 1m..1d must divide
+ * 1 day UTC and the volume's partition_ms). Unconfigured series stay 100% lossless. */
+tsdb_summary_policy pol = {
+    .summarize_after_ms = TSDB_DAYS(30),
+    .interval_ms = TSDB_HOURS(1),
+};
+tsdbc_series_set_summary(c, temp, &pol);
+
+/* Add a rule for future (and existing) sensors/temp/ series on volume 0
+ * (use TSDB_LOSSY_RULE_ALL_VOLUMES to apply to every volume) */
+uint64_t rule_id = 0;
+tsdbc_summary_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "sensors/temp/",
+                       &pol, TSDB_LOSSY_RULE_EXISTING, &rule_id);
+
+/* Finer/unaligned queries over summarized ranges are refused unless TSDB_QOPT_APPROXIMATE is set */
+tsdb_query_opts opts = {.order = TSDB_ASC, .limit = 0, .flags = TSDB_QOPT_APPROXIMATE};
+tsdb_bucket *buckets = NULL;
+size_t nb = 0;
+tsdbc_query_agg_ex(c, temp, start, end, TSDB_MINUTES(15), &opts, &buckets, &nb);
+free(buckets);
+```
+
+```rust
+// Rust (intellistream-tsdb-client): summarize readings older than 30 days into 1-hour summaries
+let pol = SummaryPolicy::new(30 * 86_400_000, 3_600_000);
+client.series_set_summary(temp, &pol)?;
+
+// Add a rule for future (and existing) sensors/temp/ series on volume 0
+// (pass LOSSY_RULE_ALL_VOLUMES for every volume)
+let sel = LossySelector::Prefix("sensors/temp/".into());
+let rule_id = client.summary_rule_add(0, &sel, &pol, LOSSY_RULE_EXISTING)?;
+
+// Opt in to approximate whole-interval answers when querying finer/unaligned buckets
+let opts = QueryOpts::asc().approximate(true);
+let buckets = client.query_agg_ex(temp, start..end, 900_000, opts)?;
+let _ = (rule_id, buckets);
+```
+
+```python
+# Python (intellistream-tsdb-client): summarize readings older than 30 days into 1-hour summaries
+from tsdb_client import SummaryPolicy
+
+pol = SummaryPolicy(summarize_after_ms=30 * 86_400_000, interval_ms=3_600_000)
+client.series_set_summary(temp, pol)
+
+# Add a rule for future (and existing) sensors/temp/ series on volume 0
+# (omit volume= to target all volumes)
+rule_id = client.summary_rule_add("prefix:sensors/temp/", pol, volume=0, existing=True)
+
+# Opt in to approximate whole-interval answers for finer/unaligned buckets
+buckets = client.query_agg(temp, start, end, 900_000, approximate=True)
+```
+
+```java
+// Java (tsdb-client): summarize readings older than 30 days into 1-hour summary granules
+SummaryPolicy pol = new SummaryPolicy(30L * 86_400_000L, 3_600_000L);
+client.seriesSetSummary(temp, pol);
+
+// Add a rule for future (and existing) sensors/temp/ series on volume 0
+// (pass SummaryRule.ALL_VOLUMES for every volume)
+long ruleId = client.summaryRuleAdd(
+        0, SummaryRule.SEL_PREFIX, "sensors/temp/", pol, SummaryRule.FLAG_EXISTING);
+
+// Opt in to approximate whole-interval answers for finer/unaligned buckets
+List<Bucket> buckets = client.queryAgg(
+        temp, start, end, 900_000L, QueryOptions.defaults().allowApproximate());
+```
+
+## Upgrading from 0.12.x to 0.13.0
+
+```sh
+# Single-node (0.12.x disk format 11 -> 0.13.0 disk format 13, compat triple 13 14 14):
+# 1. With the 0.12.x binary, export the database (also works while tsdbd runs)
+tsdb-0.12 /data/sensors export -o sensors-012.tsdbdump
+
+# 2. Stop tsdbd, install 0.13.0, and import into a new directory
+tsdb /data/sensors-013 import sensors-012.tsdbdump
+
+# 3. Point tsdbd at /data/sensors-013, verify your queries, then retire /data/sensors
+```
+
+```sh
+# Cluster maintenance window (rolling upgrades across 11 14 13 -> 13 14 14 are refused):
+# 1. Take an online backup while serving with 0.12.x
+tsdb-0.12 cluster backup 192.0.2.11:7071 --to /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
+
+# 2. Stop every writer, take the final backup, and verify it
+#    (rows acknowledged after this final backup's position P are not carried over)
+tsdb-0.12 cluster backup 192.0.2.11:7071 --to /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
+tsdb-0.12 cluster backup verify /mnt/backup/tsdb
+
+# 3. Stop all tsdbd nodes, then export the final backup using 0.12.x's tsdb
+tsdb-0.12 cluster backup export /mnt/backup/tsdb --id FINAL_BACKUP_ID -o cluster-012.tsdbdump
+
+# 4. Install 0.13.0, start tsdbd on new empty directories, initialize the cluster/volumes/logins
+#    (tsdb cluster init, node add, volume add, user add, grant), then import and finish:
+tsdb import --server 192.0.2.11:7070 --login admin --password-file /etc/tsdb/admin.pw \
+    cluster-012.tsdbdump --volume sensors=sensors
+tsdb cluster upgrade finish 192.0.2.11:7071 --secret-file /etc/tsdb/cluster.secret
 ```

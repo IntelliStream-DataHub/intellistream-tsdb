@@ -16,6 +16,9 @@
  */
 #define _GNU_SOURCE
 #include "internal.h"
+#include "bkstore.h"
+#include "ecdigest.h"
+#include "scrub.h"
 #include "ecpart.h"
 #include "tsdb.h"
 
@@ -3807,6 +3810,480 @@ static void test_follower_series_rewritten(const char *scratch)
     rm_rf(dir);
 }
 
+static uint64_t dmg_reseal_part(uint8_t *b, size_t size)
+{
+    part_footer f;
+    memcpy(&f, b + size - sizeof f, sizeof f);
+    uint64_t index_end = f.index_off + f.index_len;
+    uint64_t x = xxh64(b, sizeof(part_header), 0);
+    x = xxh64(b + f.index_off, (size_t)f.index_len, x);
+    size_t tlen = (size_t)((uint64_t)size - sizeof f - index_end);
+    if (tlen)
+        x = xxh64(b + index_end, tlen, x);
+    f.index_hash = xxh64(&f, offsetof(part_footer, index_hash), x);
+    memcpy(b + size - sizeof f, &f, sizeof f);
+    return f.index_hash;
+}
+
+static size_t dmg_put_varint(uint8_t *b, uint64_t v)
+{
+    size_t n = 0;
+    while (v >= 0x80) {
+        b[n++] = (uint8_t)(v | 0x80);
+        v >>= 7;
+    }
+    b[n++] = (uint8_t)v;
+    return n;
+}
+
+/* Rewrites a part file with a mutated GF_FLAGS base varint (assuming width=0, slope=0 on GF_FLAGS) and reseals it. */
+static bool dmg_rewrite_flags(const char *dir, const char *name, uint64_t new_flags)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *fp = fopen(path, "rb");
+    if (!fp)
+        return false;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    uint8_t *buf = malloc((size_t)sz);
+    bool ok = buf && fread(buf, 1, (size_t)sz, fp) == (size_t)sz;
+    fclose(fp);
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    part_footer f;
+    memcpy(&f, buf + sz - sizeof f, sizeof f);
+    const uint8_t *ix = buf + f.index_off;
+    size_t ilen = (size_t)f.index_len;
+    /* Find GF_FLAGS descriptor start and end */
+    size_t pos = 0;
+    while (ix[pos++] & 0x80)
+        ;
+    size_t fl_start = 0, fl_end = 0;
+    for (int k = 0; k < GF_N; k++) {
+        if (k == GF_FLAGS)
+            fl_start = pos;
+        uint8_t sk = ix[pos + 1];
+        pos += 2;
+        while (ix[pos++] & 0x80)
+            ;
+        if (sk & 128)
+            while (ix[pos++] & 0x80)
+                ;
+        if (k == GF_FLAGS)
+            fl_end = pos;
+    }
+    size_t old_rpos = (pos + 3) & ~(size_t)3;
+    size_t tail_len = ilen - old_rpos;
+    uint8_t vbuf[10];
+    size_t vlen = dmg_put_varint(vbuf, new_flags);
+    size_t rem_desc = pos - fl_end;
+    size_t new_rpos = (fl_start + 2 + vlen + rem_desc + 3) & ~(size_t)3;
+    size_t new_ilen = (new_rpos + tail_len + 7) & ~(size_t)7;
+    size_t tlen = (size_t)((uint64_t)sz - sizeof f - f.index_off - f.index_len);
+    size_t new_sz = (size_t)f.index_off + new_ilen + tlen + sizeof f;
+    uint8_t *out = calloc(1, new_sz);
+    memcpy(out, buf, (size_t)f.index_off);
+    memcpy(out + f.index_off, ix, fl_start + 2);
+    memcpy(out + f.index_off + fl_start + 2, vbuf, vlen);
+    memcpy(out + f.index_off + fl_start + 2 + vlen, ix + fl_end, rem_desc);
+    memcpy(out + f.index_off + new_rpos, ix + old_rpos, tail_len);
+    memcpy(out + f.index_off + new_ilen, buf + f.index_off + f.index_len, tlen);
+    f.index_len = new_ilen;
+    memcpy(out + new_sz - sizeof f, &f, sizeof f);
+    dmg_reseal_part(out, new_sz);
+    fp = fopen(path, "wb");
+    ok = fp && fwrite(out, 1, new_sz, fp) == new_sz && fclose(fp) == 0;
+    free(out);
+    free(buf);
+    return ok;
+}
+
+static void test_summary_granule_damage(const char *base)
+{
+    char dir[700];
+    tsdb_options o = opts();
+    o.partition_classes = 0;
+
+    /* (a) GT_SUMMARY set on a normal granule (non-zero payload) -> TSDB_ERR_CORRUPT */
+    snprintf(dir, sizeof dir, "%s/sum_bad_flag", base);
+    rm_rf(dir);
+    {
+        tsdb *db;
+        tsdb_sid id;
+        OK(tsdb_open(dir, &o, &db));
+        OK(tsdb_series(db, "s", &id));
+        int64_t ts[16];
+        float v[16];
+        for (int i = 0; i < 16; i++)
+            ts[i] = T0 + i * 1000, v[i] = (float)i;
+        tsdb_sid ids[16];
+        for (int i = 0; i < 16; i++)
+            ids[i] = id;
+        OK(tsdb_insert(db, ids, ts, v, 16));
+        OK(tsdb_flush(db));
+        tsdb_close(db);
+
+        char pname[256];
+        CHECK(find_file(dir, "p", "_0.part", pname, sizeof pname));
+        int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        part *p = NULL;
+        OK(part_open(dfd, pname, true, &p));
+        uint64_t old_fl = gix_get(&p->ix, 0, GF_FLAGS);
+        part_unref(p);
+        CHECK(dmg_rewrite_flags(dir, pname, old_fl | GT_SUMMARY));
+        RC(part_open(dfd, pname, true, &p), TSDB_ERR_CORRUPT);
+        close(dfd);
+    }
+    rm_rf(dir);
+
+    /* (b) Valid summary granule part: open, read refused, scrub OK, merge verbatim, stats OK,
+     *     and clearing GT_SUMMARY (leaving ts_len == 0, val_len == 0) -> TSDB_ERR_CORRUPT */
+    snprintf(dir, sizeof dir, "%s/sum_ok", base);
+    rm_rf(dir);
+    {
+        tsdb *db;
+        tsdb_sid s_i64, s_f64;
+        OK(tsdb_open(dir, &o, &db));
+        OK(tsdb_series_create(db, "sum.i64", TSDB_INT64, NULL, &s_i64));
+        OK(tsdb_series_create(db, "sum.f64", TSDB_FLOAT64, NULL, &s_f64));
+        eng *e = tsdb_test_engine(db, 0);
+        uint32_t li64 = (uint32_t)s_i64;
+        int64_t part0 = T0 / o.partition_ms;
+
+        int64_t big_first = (1LL << 60) + 12345;
+        int64_t big_lnn = -(1LL << 59) - 67890;
+        granule sg_i64;
+        memset(&sg_i64, 0, sizeof sg_i64);
+        sg_i64.series = li64;
+        sg_i64.count = e->granule_rows + 500; /* > granule_rows */
+        sg_i64.nulls = 4;
+        sg_i64.ts_min = part0 * o.partition_ms;
+        sg_i64.ts_max = sg_i64.ts_min + 3599000LL;
+        sg_i64.imin = big_lnn;
+        sg_i64.imax = big_first;
+        sg_i64.isum_lo = 123456;
+        sg_i64.tw_flags = GT_SUMMARY | GT_LAST_NULL | GT_STRICT_TS;
+        sg_i64.sum_first_bits = (uint64_t)big_first;
+        sg_i64.sum_last_bits = (uint64_t)NULL_I64;
+        sg_i64.sum_lnn_delta = 2000;
+        sg_i64.sum_lnn_bits = (uint64_t)big_lnn;
+
+        /* Write a summary-only part via pw_add_summary */
+        part_writer w;
+        part *sp = NULL;
+        OK(pw_begin(&w, e, part0, 1));
+        /* Invalid summary (non-zero ts_len) rejected by pw_add_summary */
+        granule bad_sg = sg_i64;
+        bad_sg.ts_len = 1;
+        RC(pw_add_summary(&w, &bad_sg), TSDB_ERR_CORRUPT);
+        OK(pw_add_summary(&w, &sg_i64));
+        OK(pw_finish_pending(&w, 0, 0, 0, &sp));
+        CHECK(sp != NULL && sp->ng == 1 && gx_is_summary(sp, 0));
+
+        /* Publish the summary part via parts_publish so it has its final file name */
+        part_ref(sp);
+        OK(parts_publish(e, &sp, 1));
+        CHECK(sp != NULL && sp->ng == 1 && gx_is_summary(sp, 0));
+
+        /* Verify scrub and granule_read refusal on the published summary part */
+        uint32_t g_next = 0;
+        uint64_t bytes_out = 0;
+        OK(part_scrub_pread(sp, 0, 0, &g_next, &bytes_out));
+        CHECK(g_next == 1);
+        codec_ctx *cc = codec_new();
+        int64_t rts[8];
+        int64_t rvals[8];
+        granule gl;
+        memset(&gl, 0, sizeof gl);
+        RC(granule_read_at(cc, sp, 0, TSDB_INT64, rts, rvals, 8, true, &gl), TSDB_ERR_CORRUPT);
+        RC(granule_read(cc, sp, &gl, TSDB_INT64, rts, rvals, 8, true), TSDB_ERR_CORRUPT);
+        codec_free(cc);
+
+        /* Also save a standalone copy to test clearing GT_SUMMARY after optimize deletes the source */
+        const char *bak_name = "sum_copy.part";
+        {
+            char psrc[1024], pdst[1024];
+            snprintf(psrc, sizeof psrc, "%s/%s", dir, sp->name);
+            snprintf(pdst, sizeof pdst, "%s/%s", dir, bak_name);
+            FILE *fi = fopen(psrc, "rb");
+            FILE *fo = fopen(pdst, "wb");
+            CHECK(fi && fo);
+            uint8_t tmp[4096];
+            size_t r;
+            while (fi && fo && (r = fread(tmp, 1, sizeof tmp, fi)) > 0)
+                CHECK(fwrite(tmp, 1, r, fo) == r);
+            if (fi)
+                fclose(fi);
+            if (fo)
+                fclose(fo);
+        }
+        part_unref(sp);
+
+        /* Also write a normal part for s_f64 in the SAME partition so tsdb_optimize merges them together */
+        int64_t ts_n[32];
+        double v_n[32];
+        tsdb_sid fids[32];
+        for (int i = 0; i < 32; i++)
+            fids[i] = s_f64, ts_n[i] = part0 * o.partition_ms + 7200000LL + i * 1000, v_n[i] = (double)i;
+        tsdb_values vals = {.type = TSDB_FLOAT64, .values = v_n};
+        OK(tsdb_insert_values(db, fids, ts_n, &vals, 32));
+        OK(tsdb_flush(db));
+
+        /* Merge via tsdb_optimize: summary granule must be copied verbatim */
+        OK(tsdb_optimize(db));
+
+        /* Check tsdb_series_stats for sum.i64 (summary only) and sum.f64 (normal only) */
+        tsdb_series_stat st[2];
+        tsdb_sid qids[2] = {s_i64, s_f64};
+        size_t done = 0;
+        OK(tsdb_series_stats(db, qids, 2, 0, st, &done));
+        CHECK(done == 2 && st[0].status == 0 && st[0].rows == sg_i64.count && st[0].nulls == sg_i64.nulls &&
+              st[0].granules == 1 && st[0].full_granules == 0 && st[0].ts_bytes == 0 && st[0].value_bytes == 0);
+        CHECK(st[1].status == 0 && st[1].rows == 32 && st[1].ts_bytes > 0 && st[1].value_bytes > 0);
+
+        /* Reopen and verify the merged part kept the exact summary granule bits */
+        tsdb_close(db);
+        OK(tsdb_open(dir, &o, &db));
+        e = tsdb_test_engine(db, 0);
+        bool found_sum = false;
+        for (size_t i = 0; i < e->nparts; i++) {
+            const part *mp = e->parts[i];
+            for (uint32_t g = 0; g < mp->ng; g++) {
+                if (gx_is_summary(mp, g)) {
+                    granule d;
+                    memset(&d, 0, sizeof d);
+                    gx_load(mp, g, GW_ALL, &d);
+                    CHECK(d.series == li64 && d.count == sg_i64.count && d.nulls == sg_i64.nulls &&
+                          d.ts_min == sg_i64.ts_min && d.ts_max == sg_i64.ts_max &&
+                          d.sum_first_bits == sg_i64.sum_first_bits && d.sum_last_bits == sg_i64.sum_last_bits &&
+                          d.sum_lnn_delta == sg_i64.sum_lnn_delta && d.sum_lnn_bits == sg_i64.sum_lnn_bits &&
+                          d.ts_len == 0 && d.val_len == 0 && d.off == 0 && d.crc == 0);
+                    uint32_t gn = 0;
+                    uint64_t bo = 0;
+                    OK(part_scrub_pread(mp, 0, 0, &gn, &bo));
+                    CHECK(gn == mp->ng);
+                    found_sum = true;
+                }
+            }
+        }
+        CHECK(found_sum);
+
+        /* Backup part verifier (bks_verify_part_fd) and ecdigest_copy_rotted must accept the merged summary+normal part */
+        {
+            for (size_t i = 0; i < e->nparts; i++) {
+                char ppath[1024];
+                snprintf(ppath, sizeof ppath, "%s/%s", dir, e->parts[i]->name);
+                int pfd = open(ppath, O_RDONLY | O_CLOEXEC);
+                CHECK(pfd >= 0);
+                if (pfd >= 0) {
+                    struct stat pst;
+                    CHECK(fstat(pfd, &pst) == 0);
+                    OK(bks_verify_part_fd(pfd, (uint64_t)pst.st_size));
+                    close(pfd);
+                }
+                /* Copy to retired_<name> and verify ecdigest_copy_rotted does not misclassify healthy summary as rot */
+                char rname[128], rpath[1024];
+                snprintf(rname, sizeof rname, "retired_%s", e->parts[i]->name);
+                snprintf(rpath, sizeof rpath, "%s/%s", dir, rname);
+                CHECK(link(ppath, rpath) == 0);
+                CHECK(!ecdigest_copy_rotted(e, rname));
+                unlink(rpath);
+            }
+        }
+
+        /* tsdb_latest on reopened trailing-null summary (exact 64-bit lnn_bits > 2^53 via src_decode, with_nulls 0 & 1) */
+        {
+            tsdb_latest_result lr = {0};
+            OK(tsdb_latest(db, &s_i64, 1, NULL, &lr));
+            CHECK(lr.status == 0 && lr.kind == TSDB_LATEST_VALUE &&
+                  lr.ts == (int64_t)((uint64_t)sg_i64.ts_max - sg_i64.sum_lnn_delta) && lr.v.i64 == big_lnn);
+            tsdb_latest_opts lo = {.end = TSDB_TS_MAX, .with_nulls = 1};
+            memset(&lr, 0, sizeof lr);
+            OK(tsdb_latest(db, &s_i64, 1, &lo, &lr));
+            CHECK(lr.status == 0 && lr.kind == TSDB_LATEST_NULL && lr.ts == sg_i64.ts_max);
+        }
+
+        /* Delete strictly inside a summary granule must not report TSDB_ERR_CORRUPT */
+        OK(tsdb_delete_range(db, s_i64, sg_i64.ts_min + 1000, sg_i64.ts_max - 1000));
+
+        /* Partial tombstone overlapping a summary granule must refuse optimize cleanly without marking any part
+         * damaged, while a whole-range tombstone covering [ts_min, ts_max + 1) drops the summary cleanly — even
+         * when a newer part has a row at exactly ts_min (replace at ts_min, both linear and >8-part heap paths). */
+        {
+            OK(tsdb_delete_range(db, s_i64, sg_i64.ts_min, sg_i64.ts_min + 1000));
+            OK(tsdb_flush(db));
+            RC(tsdb_optimize(db), TSDB_ERR_INVALID);
+            tsdb_stats dst;
+            OK(tsdb_get_stats(db, &dst));
+            CHECK(dst.broken_parts == 0);
+
+            /* Replace over [ts_min, ts_max + 1) with a new row at exact ts_min (linear path) */
+            int64_t rep_ts = sg_i64.ts_min;
+            int64_t rep_v = 777;
+            tsdb_values rv = {.type = TSDB_INT64, .values = &rep_v};
+            OK(tsdb_replace_range(db, s_i64, sg_i64.ts_min, sg_i64.ts_max + 1, &rep_ts, &rv, 1));
+            OK(tsdb_flush(db));
+            OK(tsdb_optimize(db));
+            OK(tsdb_get_stats(db, &dst));
+            CHECK(dst.broken_parts == 0);
+            tsdb_latest_result lr = {0};
+            OK(tsdb_latest(db, &s_i64, 1, NULL, &lr));
+            CHECK(lr.status == 0 && lr.kind == TSDB_LATEST_VALUE && lr.ts == rep_ts && lr.v.i64 == 777);
+
+            /* Same replace-at-ts_min with >8 source parts so merge takes the heap path */
+            tsdb_sid s_hp;
+            OK(tsdb_series_create(db, "sum.heap", TSDB_INT64, NULL, &s_hp));
+            granule sg_hp = sg_i64;
+            sg_hp.series = (uint32_t)s_hp;
+            sg_hp.tw_flags = GT_SUMMARY | GT_STRICT_TS;
+            sg_hp.nulls = 0;
+            sg_hp.sum_last_bits = (uint64_t)big_first;
+            sg_hp.sum_lnn_delta = 0;
+            sg_hp.sum_lnn_bits = 0;
+            part_writer wh;
+            part *hp = NULL;
+            OK(pw_begin(&wh, e, part0, 1));
+            OK(pw_add_summary(&wh, &sg_hp));
+            OK(pw_finish_pending(&wh, 0, 0, 0, &hp));
+            part_ref(hp);
+            OK(parts_publish(e, &hp, 1));
+            part_unref(hp);
+            /* Last-non-null summary: verify exact >2^53 tsdb_latest directly from ltab */
+            memset(&lr, 0, sizeof lr);
+            OK(tsdb_latest(db, &s_hp, 1, NULL, &lr));
+            CHECK(lr.status == 0 && lr.kind == TSDB_LATEST_VALUE && lr.ts == sg_hp.ts_max && lr.v.i64 == big_first);
+            /* Create 9 extra small flushed parts on s_f64 plus a replace-at-ts_min on s_hp (>8 cursors -> heap) */
+            for (int k = 0; k < 9; k++) {
+                int64_t xt = part0 * o.partition_ms + 10000000LL + k * 1000;
+                double xv = (double)k;
+                tsdb_values xvv = {.type = TSDB_FLOAT64, .values = &xv};
+                OK(tsdb_insert_values(db, &s_f64, &xt, &xvv, 1));
+                OK(tsdb_flush(db));
+            }
+            int64_t hrep_ts = sg_hp.ts_min;
+            int64_t hrep_v = 888;
+            tsdb_values hrv = {.type = TSDB_INT64, .values = &hrep_v};
+            OK(tsdb_replace_range(db, s_hp, sg_hp.ts_min, sg_hp.ts_max + 1, &hrep_ts, &hrv, 1));
+            OK(tsdb_flush(db));
+            OK(tsdb_optimize(db));
+            OK(tsdb_get_stats(db, &dst));
+            CHECK(dst.broken_parts == 0);
+            memset(&lr, 0, sizeof lr);
+            OK(tsdb_latest(db, &s_hp, 1, NULL, &lr));
+            CHECK(lr.status == 0 && lr.kind == TSDB_LATEST_VALUE && lr.ts == hrep_ts && lr.v.i64 == 888);
+        }
+
+        /* All-null summary overlapping a normal part + older memtable row (ltab open-time bound regression):
+         * Part A has non-null row at base+50, Part B has all-null summary over [base+10, base+100].
+         * After reopen, an older memtable row at base+20 must NOT shadow base+50, and a retention cutoff at base+30
+         * must still return base+50 (never NONE). */
+        {
+            tsdb_sid s_ov;
+            OK(tsdb_series_create(db, "sum.allnull_ov", TSDB_INT64, NULL, &s_ov));
+            int64_t base_t = part0 * o.partition_ms + 20000000LL;
+            int64_t t50 = base_t + 50;
+            int64_t v50 = 5050;
+            tsdb_values vv50 = {.type = TSDB_INT64, .values = &v50};
+            OK(tsdb_insert_values(db, &s_ov, &t50, &vv50, 1));
+            OK(tsdb_flush(db));
+
+            granule sg_an;
+            memset(&sg_an, 0, sizeof sg_an);
+            sg_an.series = (uint32_t)s_ov;
+            sg_an.count = 5;
+            sg_an.nulls = 5;
+            sg_an.ts_min = base_t + 10;
+            sg_an.ts_max = base_t + 100;
+            sg_an.tw_flags = GT_SUMMARY | GT_FIRST_NULL | GT_LAST_NULL;
+            sg_an.sum_first_bits = (uint64_t)NULL_I64;
+            sg_an.sum_last_bits = (uint64_t)NULL_I64;
+            part_writer wa;
+            part *ap = NULL;
+            OK(pw_begin(&wa, e, part0, 1));
+            OK(pw_add_summary(&wa, &sg_an));
+            OK(pw_finish_pending(&wa, 0, 0, 0, &ap));
+            part_ref(ap);
+            OK(parts_publish(e, &ap, 1));
+            part_unref(ap);
+
+            /* Reopen so build_block computes ltab from parts on disk */
+            tsdb_close(db);
+            OK(tsdb_open(dir, &o, &db));
+            e = tsdb_test_engine(db, 0);
+
+            /* Write older memtable row at base+20 without flushing */
+            int64_t t20 = base_t + 20;
+            int64_t v20 = 2020;
+            tsdb_values vv20 = {.type = TSDB_INT64, .values = &v20};
+            OK(tsdb_insert_values(db, &s_ov, &t20, &vv20, 1));
+            tsdb_latest_result lr = {0};
+            OK(tsdb_latest(db, &s_ov, 1, NULL, &lr));
+            CHECK(lr.status == 0 && lr.kind == TSDB_LATEST_VALUE && lr.ts == t50 && lr.v.i64 == 5050);
+
+            /* Verify with_nulls=1 still returns base+100 NULL */
+            tsdb_latest_opts lo = {.end = TSDB_TS_MAX, .with_nulls = 1};
+            memset(&lr, 0, sizeof lr);
+            OK(tsdb_latest(db, &s_ov, 1, &lo, &lr));
+            CHECK(lr.status == 0 && lr.kind == TSDB_LATEST_NULL && lr.ts == base_t + 100);
+        }
+
+        /* Overlapping row (equal-timestamp tie, including TSDB_COUNTER) against a summary granule must fail optimize
+         * with TSDB_ERR_INVALID without marking any healthy part damaged. */
+        {
+            tsdb_sid s_ctr;
+            OK(tsdb_series_create(db, "sum.ctr", TSDB_COUNTER, NULL, &s_ctr));
+            uint32_t lctr = (uint32_t)s_ctr;
+            granule sg_ctr;
+            memset(&sg_ctr, 0, sizeof sg_ctr);
+            sg_ctr.series = lctr;
+            sg_ctr.count = 10;
+            sg_ctr.ts_min = part0 * o.partition_ms + 1000;
+            sg_ctr.ts_max = part0 * o.partition_ms + 10000;
+            sg_ctr.imin = 1;
+            sg_ctr.imax = 10;
+            sg_ctr.isum_lo = 55;
+            sg_ctr.tw_flags = GT_SUMMARY | GT_STRICT_TS;
+            sg_ctr.sum_first_bits = 1;
+            sg_ctr.sum_last_bits = 10;
+            part_writer wc;
+            part *scp = NULL;
+            OK(pw_begin(&wc, e, part0, 1));
+            OK(pw_add_summary(&wc, &sg_ctr));
+            OK(pw_finish_pending(&wc, 0, 0, 0, &scp));
+            part_ref(scp);
+            OK(parts_publish(e, &scp, 1));
+            part_unref(scp);
+
+            /* Insert a counter delta at the summary's exact ts_min (tie) and inside its window */
+            int64_t ct = sg_ctr.ts_min;
+            int64_t cv = 5;
+            OK(tsdb_counter_add(db, s_ctr, ct, cv));
+            OK(tsdb_flush(db));
+            RC(tsdb_optimize(db), TSDB_ERR_INVALID);
+            tsdb_stats dst;
+            OK(tsdb_get_stats(db, &dst));
+            CHECK(dst.broken_parts == 0);
+        }
+        tsdb_close(db);
+
+        /* Clearing GT_SUMMARY on a summary-only part (leaving ts_len == 0, val_len == 0) -> TSDB_ERR_CORRUPT */
+        int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        part *p2 = NULL;
+        OK(part_open_as(dfd, bak_name, "p0_1_1_0.part", true, &p2));
+        uint64_t sfl = gix_get(&p2->ix, 0, GF_FLAGS);
+        part_unref(p2);
+        CHECK(dmg_rewrite_flags(dir, bak_name, sfl & ~(uint64_t)GT_SUMMARY));
+        RC(part_open_as(dfd, bak_name, "p0_1_1_0.part", true, &p2), TSDB_ERR_CORRUPT);
+        close(dfd);
+    }
+    printf("  summary granules: bad flag/zero payload refused, valid scrub/merge/stats ok\n");
+    rm_rf(dir);
+}
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_damage", 1200);
@@ -3853,6 +4330,7 @@ int main(int argc, char **argv)
     test_manifest(base);
     test_codecs();
     test_format_version(base);
+    test_summary_granule_damage(base);
     rm_rf(base);
     if (failures) {
         fprintf(stderr, "%d damage checks FAILED\n", failures);

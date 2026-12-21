@@ -13,11 +13,13 @@ public final class Metrics {
     final AtomicLong written = new AtomicLong();
     final AtomicLong retries = new AtomicLong();
     final AtomicLong deadLettered = new AtomicLong();
+    final AtomicLong deadLetteredBelowSummaryHorizon = new AtomicLong();
     final AtomicLong batches = new AtomicLong();
     final AtomicLong backoffMs = new AtomicLong();
     final AtomicLong deadLetterFailures = new AtomicLong();
     final AtomicLong skippedRecords = new AtomicLong();
     final AtomicLong skippedPoints = new AtomicLong();
+    final AtomicLong filteredDropped = new AtomicLong();
 
     Metrics(SinkContext ctx) {
         this.ctx = ctx;
@@ -56,6 +58,12 @@ public final class Metrics {
         record("dead_lettered", 1);
     }
 
+    /** A record dead-lettered because its timestamp fell below the series' summary horizon. */
+    void deadLetteredBelowSummaryHorizon() {
+        deadLetteredBelowSummaryHorizon.incrementAndGet();
+        record("dead_lettered_below_summary_horizon", 1);
+    }
+
     /** A record none of whose points is selected, or one point of a message that has some that are. */
     void skipped(boolean wholeRecord, long points) {
         if (wholeRecord) {
@@ -69,6 +77,23 @@ public final class Metrics {
     void deadLetterFailure() {
         deadLetterFailures.incrementAndGet();
         record("dead_letter_failures", 1);
+    }
+
+    /** Points dropped by the configured client-side deadband / swinging-door filter. */
+    void filteredDropped(long points) {
+        if (points > 0) {
+            filteredDropped.addAndGet(points);
+            record("filtered_dropped", points);
+        }
+    }
+
+    /**
+     * Points dropped by the configured client-side deadband / swinging-door filter.
+     *
+     * @return the count since open
+     */
+    public long filteredDropped() {
+        return filteredDropped.get();
     }
 
     /**
@@ -123,6 +148,15 @@ public final class Metrics {
      */
     public long deadLetteredCount() {
         return deadLettered.get();
+    }
+
+    /**
+     * Records dead-lettered with {@link ai.intellistream.tsdb.Status#ERR_SUMMARIZED}.
+     *
+     * @return the count since open
+     */
+    public long deadLetteredBelowSummaryHorizonCount() {
+        return deadLetteredBelowSummaryHorizon.get();
     }
 
     /**

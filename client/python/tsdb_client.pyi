@@ -41,6 +41,20 @@ LOSSY_F_ABS: int
 """Lossy error-bound flag: range includes an absolute-error lossy mode."""
 LOSSY_F_REL: int
 """Lossy error-bound flag: range includes a relative-error (mantissa) lossy mode."""
+LOSSY_F_DEADBAND: int
+"""Lossy error-bound flag: answer span includes a declared deadband filter."""
+LOSSY_F_SWINGDOOR: int
+"""Lossy error-bound flag: answer span includes a declared swinging door filter."""
+LOSSY_F_SUMMARY: int
+"""Lossy error-bound flag: answer read canonical or physical GT_SUMMARY data."""
+LOSSY_F_SUMMARY_APPROX: int
+"""Lossy error-bound flag: approximate counted a summary interval whole."""
+SUMMARY_MIN_HORIZON_MS: int
+"""Minimum age-based summary horizon in ms (3 days)."""
+SUMMARY_MIN_INTERVAL_MS: int
+"""Minimum summary bucket interval in ms (1 minute)."""
+SUMMARY_MAX_INTERVAL_MS: int
+"""Maximum summary bucket interval in ms (1 day UTC)."""
 LOSSY_TS_NOW: int
 """Sentinel timestamp for set_lossy meaning effective from now (or past newest row if finer)."""
 LOSSY_TS_ALL: int
@@ -74,6 +88,8 @@ ERR_DENIED: int
 """The user may not do this (no grant covers the series, or not its admin)."""
 ERR_AUTH: int
 """The login failed or is required (an unknown user and a wrong password look alike)."""
+ERR_SUMMARIZED: int
+"""Below the series' summary horizon (-20): never applied, never resend (final)."""
 RIGHT_READ: int
 """Reading the series' rows, aggregates and metadata (1)."""
 RIGHT_INSERT: int
@@ -795,16 +811,28 @@ class QueryStats:
         """Upper bound on relative error across any relative-error (mantissa) lossy rows in the answer (0.0 if none)."""
     @property
     def lossy_flags(self) -> int:
-        """Bitmask of LOSSY_F_ABS and LOSSY_F_REL (0 when every row in the answer is exact)."""
+        """Bitmask of LOSSY_F_ABS, LOSSY_F_REL, LOSSY_F_DEADBAND, LOSSY_F_SWINGDOOR,
+        LOSSY_F_SUMMARY and LOSSY_F_SUMMARY_APPROX (0 when every row in the answer is exact)."""
+    @property
+    def rows_from_summary(self) -> int:
+        """Rows represented by summary granules (canonical or physical GT_SUMMARY)."""
+    @property
+    def granules_from_summary(self) -> int:
+        """Summary granules read (canonical or physical GT_SUMMARY)."""
     @property
     def is_lossy(self) -> bool:
         """True if any lossy series contributed approximate values to the query answer."""
+    def lossy_warning(self) -> str | None:
+        """Returns a plain-text warning when the query spans a series with a declared client-side
+        deadband or swinging-door filter, or None otherwise."""
 
 @final
 class LossyConfig:
     """Opt-in per-series error-bounded lossy compression configuration."""
 
-    def __new__(cls, mode: str = "none", exp: int = 0, band: float = 0.0, from_ts: int = ...) -> LossyConfig: ...
+    def __new__(
+        cls, mode: str = "none", exp: int = 0, band: float = 0.0, from_ts: int = ..., max_gap_ms: int = 0
+    ) -> LossyConfig: ...
     @staticmethod
     def lossless(from_ts: int = ...) -> LossyConfig:
         """Creates an exact lossless configuration (mode="none")."""
@@ -820,18 +848,55 @@ class LossyConfig:
     @staticmethod
     def bound(band: float, from_ts: int = ...) -> LossyConfig:
         """Creates an arbitrary error-bound configuration (±band > 0, Option B)."""
+    @staticmethod
+    def deadband(band: float, max_gap_ms: int = 0, from_ts: int = ...) -> LossyConfig:
+        """Creates a declared client-side deadband / store-on-change filter (band >= 0, max_gap_ms >= 0)."""
+    @staticmethod
+    def swingdoor(band: float, max_gap_ms: int = 0, from_ts: int = ...) -> LossyConfig:
+        """Creates a declared client-side swinging door filter (band >= 0, max_gap_ms >= 0)."""
     @property
     def mode(self) -> str:
-        """Quantization mode name ("none", "step10", "step2", "mantissa", or "bound")."""
+        """Quantization or declared filter mode name."""
     @property
     def exp(self) -> int:
-        """Mode exponent (0 for "none" and "bound")."""
+        """Mode exponent (0 for "none", "bound", "deadband", and "swingdoor")."""
     @property
     def band(self) -> float:
-        """Absolute error bound > 0 for "bound" mode (0.0 for all other modes)."""
+        """Error bound (> 0 for "bound", >= 0 for "deadband"/"swingdoor", 0.0 for all other modes)."""
     @property
     def from_ts(self) -> int:
         """Inclusive effective timestamp (LOSSY_TS_ALL / LOSSY_TS_NOW for sentinel)."""
+    @property
+    def max_gap_ms(self) -> int:
+        """Forced-write max gap in ms for declared filter modes (0 = unbounded)."""
+
+@final
+class SeriesFilter:
+    """Stateful client-side deadband (including store-on-change) or swinging-door filter."""
+
+    @staticmethod
+    def store_on_change(max_gap_ms: int = 0) -> SeriesFilter:
+        """Creates a store-on-change filter (deadband with band = 0.0)."""
+    @staticmethod
+    def deadband(band: float, max_gap_ms: int = 0) -> SeriesFilter:
+        """Creates a deadband filter (keeps samples when |val - anchor| > band or gap >= max_gap_ms)."""
+    @staticmethod
+    def swing_door(band: float, max_gap_ms: int = 0) -> SeriesFilter:
+        """Creates a swinging-door trending (SDT) filter (band >= 0.0, max_gap_ms >= 0)."""
+    def push(self, ts: int, val: float | None) -> list[tuple[int, float | None]]:
+        """Pushes one (ts, val) sample into the filter and returns 0, 1, or 2 emitted (ts, val) tuples."""
+    def filter(self, ts: _Timestamps, values: _TypedValues) -> tuple[list[int], list[float | None]]:
+        """Filters parallel timestamp and float value sequences (supports None for nulls and numpy arrays)."""
+    def flush(self) -> tuple[int, float] | None:
+        """Emits and clears the pending swinging-door sample (if any). Returns None for deadband filters."""
+    def reset(self) -> None:
+        """Resets internal anchor/pending state and counters."""
+    @property
+    def config(self) -> LossyConfig:
+        """The filter's LossyConfig representation."""
+    @property
+    def stats(self) -> dict[str, int]:
+        """Dict of counters: {"input": int, "kept": int, "dropped": int}."""
 
 @final
 class LossyRule:
@@ -857,6 +922,48 @@ class LossyRule:
     @property
     def config(self) -> LossyConfig:
         """Lossy configuration applied by the rule."""
+
+@final
+class SummaryPolicy:
+    """Per-series age-based summary policy (`tsdb_summary_policy`)."""
+    def __new__(cls, summarize_after_ms: int = 0, interval_ms: int = 0) -> SummaryPolicy: ...
+    @staticmethod
+    def disabled() -> SummaryPolicy:
+        """Returns a disabled (lossless) summary policy."""
+    @property
+    def summarize_after_ms(self) -> int:
+        """Age threshold in ms (`0` = disabled)."""
+    @property
+    def interval_ms(self) -> int:
+        """Summary bucket interval in ms (`0` when disabled)."""
+    @property
+    def is_enabled(self) -> bool:
+        """True if summarization is enabled."""
+
+@final
+class SummaryRule:
+    """Active rule-based age summary policy (`tsdb_summary_rule`)."""
+    @property
+    def id(self) -> int:
+        """Monotonic per-volume summary rule id (`>= 1`)."""
+    @property
+    def volume(self) -> int:
+        """Volume index (`0` = root)."""
+    @property
+    def flags(self) -> int:
+        """Rule flags (`0` = future-only, `LOSSY_RULE_EXISTING` = existing + future)."""
+    @property
+    def existing(self) -> bool:
+        """True if the rule also applies to existing matching series."""
+    @property
+    def selector(self) -> str:
+        """Selector string (`all`, `prefix:...`, `name:...`, or `glob:...`)."""
+    @property
+    def first_id(self) -> int:
+        """First local series id created after the rule was recorded (`0` over the network)."""
+    @property
+    def policy(self) -> SummaryPolicy:
+        """Summary policy applied by the rule."""
 
 @final
 class LossyBound:
@@ -1338,6 +1445,7 @@ class Client:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> Buckets:
         """Aggregates a series into buckets of a fixed length.
 
@@ -1369,6 +1477,7 @@ class Client:
         timezone: _TimeZone | None = None,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> Buckets:
         """Aggregates a series by calendar periods, such as days in a time zone.
 
@@ -1409,6 +1518,7 @@ class Client:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> Buckets:
         """Aggregates a series into buckets that start at the given times.
 
@@ -1442,6 +1552,7 @@ class Client:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> Buckets:
         """Count, sum, min and max like query_agg(), and the spread of the values
         in each bucket: range (max - min), population and sample variance and
@@ -1471,6 +1582,7 @@ class Client:
         timezone: _TimeZone | None = None,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> Buckets:
         """The spread by calendar periods: query_group() with the columns of
         query_spread(). Takes the arguments of query_group().
@@ -1484,6 +1596,7 @@ class Client:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> Buckets:
         """The spread in buckets that start at the given times: query_bounds()
         with the columns of query_spread(). Takes the arguments of query_bounds().
@@ -1499,6 +1612,7 @@ class Client:
         max_gap_ms: int = 0,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> TwaBuckets:
         """Time-weighted averages: each reading weighted by how long it held
         (order and limit as in query_agg()).
@@ -1539,6 +1653,7 @@ class Client:
         max_gap_ms: int = 0,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> TwaBuckets:
         """Time-weighted averages by calendar periods (days in a time zone, ...).
         Takes the arguments of query_group() and method and max_gap_ms of query_twa().
@@ -1554,6 +1669,7 @@ class Client:
         max_gap_ms: int = 0,
         order: _Order = "asc",
         limit: int | None = None,
+        approximate: bool = False,
     ) -> TwaBuckets:
         """Time-weighted averages in buckets that start at the given times.
         Takes the arguments of query_bounds() and method and max_gap_ms of query_twa().
@@ -1742,6 +1858,30 @@ class Client:
         """Creates a series atomically with a full timestamp-ordered lossy history (protocol 17)."""
     def set_lossy(self, series: int, lossy: LossyConfig) -> int:
         """Changes an existing float series' lossy setting (protocol 17). Returns durable effective_from_ts."""
+    def create_series_filtered(
+        self,
+        name: str,
+        value_type: _ValueType,
+        filter: LossyConfig,
+        path: str | None = None,
+        unique_ts: bool = False,
+    ) -> int:
+        """Creates a float32/float64 series declaring a client-side deadband or swinging-door filter (protocol 17)."""
+    def declare_filter(self, series: int, config: LossyConfig) -> int:
+        """Declares a client-side deadband or swinging-door filter on an existing float series (protocol 17).
+        Returns the durable effective_from_ts."""
+    def insert_series_filtered(
+        self,
+        series: int,
+        filter: SeriesFilter,
+        ts: _Timestamps,
+        values: _TypedValues,
+        *,
+        value_type: _ValueType | None = None,
+        flush: bool = False,
+    ) -> int:
+        """Filters a float32/float64 sequence through `filter` (optionally flushing the pending
+        swinging-door sample at the end) and inserts the kept rows into `series`. Returns the row count sent."""
     def set_lossy_multi(self, series: Sequence[int], lossy: LossyConfig) -> list[int]:
         """Changes the lossy setting of multiple series in list order (protocol 17, W14)."""
     def series_lossy(self, series: int) -> LossyConfig:
@@ -1763,6 +1903,23 @@ class Client:
         """Drops an active lossy rule by id on `volume` (protocol 17)."""
     def lossy_rule_list(self, volume: int = ...) -> list[LossyRule]:
         """Lists active lossy rules on `volume` (default: all volumes) (protocol 17)."""
+    def series_set_summary(self, series: int, policy: SummaryPolicy) -> None:
+        """Sets or disables the age-based summary policy of `series` (protocol 17)."""
+    def series_summary(self, series: int) -> SummaryPolicy:
+        """Returns the active age-based summary policy of `series` (protocol 17)."""
+    def summary_rule_add(
+        self,
+        selector: str,
+        policy: SummaryPolicy,
+        *,
+        volume: int = ...,
+        existing: bool = False,
+    ) -> int:
+        """Adds a rule-based age summary policy (`all`, `prefix:...`, `name:...`, or `glob:...`) (protocol 17)."""
+    def summary_rule_drop(self, rule_id: int, *, volume: int = 0) -> None:
+        """Drops an active summary rule by id on `volume` (protocol 17)."""
+    def summary_rule_list(self, volume: int = ...) -> list[SummaryRule]:
+        """Lists active summary rules on `volume` (default: all volumes) (protocol 17)."""
     def insert_series_exact(
         self,
         series: int,
@@ -2049,6 +2206,7 @@ class Client:
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
+        approximate: bool = False,
     ) -> Many:
         """Aggregates many series in one request.
 
@@ -2089,6 +2247,7 @@ class Client:
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
+        approximate: bool = False,
     ) -> Many:
         """The spread aggregates (query_spread()) of many series in one request.
 
@@ -2113,6 +2272,7 @@ class Client:
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
+        approximate: bool = False,
     ) -> Many:
         """Time-weighted averages (query_twa()) of many series in one request.
 
@@ -2342,6 +2502,7 @@ class Pool:
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
+        approximate: bool = False,
     ) -> Many:
         """As Client.query_buckets_multi() (on one of the connections)."""
     def query_spread_multi(
@@ -2360,6 +2521,7 @@ class Pool:
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
+        approximate: bool = False,
     ) -> Many:
         """As Client.query_spread_multi() (on one of the connections)."""
     def query_twa_multi(
@@ -2380,6 +2542,7 @@ class Pool:
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
+        approximate: bool = False,
     ) -> Many:
         """As Client.query_twa_multi() (on one of the connections)."""
     def query_lttb_multi(
@@ -2599,6 +2762,31 @@ class ClusterClient:
         """Creates a series atomically with a full timestamp-ordered lossy history, routed to `path`'s leader (protocol 17)."""
     def set_lossy(self, series: int, lossy: LossyConfig) -> int:
         """Changes an existing float series' lossy setting, routed to its volume leader (protocol 17)."""
+    def create_series_filtered(
+        self,
+        name: str,
+        value_type: _ValueType,
+        filter: LossyConfig,
+        path: str | None = None,
+        unique_ts: bool = False,
+    ) -> int:
+        """Creates a float32/float64 series declaring a client-side deadband or swinging-door filter,
+        routed to `path`'s leader (protocol 17)."""
+    def declare_filter(self, series: int, config: LossyConfig) -> int:
+        """Declares a client-side deadband or swinging-door filter on an existing float series,
+        routed to its volume leader (protocol 17). Returns durable effective_from_ts."""
+    def insert_series_filtered(
+        self,
+        series: int,
+        filter: SeriesFilter,
+        ts: _Timestamps,
+        values: _TypedValues,
+        *,
+        value_type: _ValueType | None = None,
+        flush: bool = False,
+    ) -> int:
+        """Filters a float32/float64 sequence through `filter` (optionally flushing the pending
+        swinging-door sample at the end) and inserts the kept rows into `series`. Returns the row count sent."""
     def set_lossy_multi(self, series: Sequence[int], lossy: LossyConfig) -> list[int]:
         """Changes the lossy setting of multiple series across cluster volumes (protocol 17, W14)."""
     def series_lossy(self, series: int) -> LossyConfig:
@@ -2620,6 +2808,23 @@ class ClusterClient:
         """Drops an active lossy rule by id on `volume` (protocol 17)."""
     def lossy_rule_list(self, volume: int = ...) -> list[LossyRule]:
         """Lists active lossy rules on `volume` (default: all volumes) (protocol 17)."""
+    def series_set_summary(self, series: int, policy: SummaryPolicy) -> None:
+        """Sets or disables the age-based summary policy of `series`, routed to its volume leader (protocol 17)."""
+    def series_summary(self, series: int) -> SummaryPolicy:
+        """Returns the active age-based summary policy of `series`, routed to its volume leader (protocol 17)."""
+    def summary_rule_add(
+        self,
+        selector: str,
+        policy: SummaryPolicy,
+        *,
+        volume: int = ...,
+        existing: bool = False,
+    ) -> int:
+        """Adds a rule-based age summary policy (`all`, `prefix:...`, `name:...`, or `glob:...`) (protocol 17)."""
+    def summary_rule_drop(self, rule_id: int, *, volume: int = 0) -> None:
+        """Drops an active summary rule by id on `volume` (protocol 17)."""
+    def summary_rule_list(self, volume: int = ...) -> list[SummaryRule]:
+        """Lists active summary rules on `volume` (default: all volumes) (protocol 17)."""
     def insert_series_exact(
         self,
         series: int,
@@ -2679,6 +2884,14 @@ class Spool:
         tls_verify: bool = True,
         tls_insecure: bool = False,
     ) -> Spool: ...
+    def set_filter(self, series: str, config: LossyConfig | None) -> None:
+        """Configures (or clears with None) a client-side deadband or swinging-door filter for `series`.
+
+        Filter state and declarations live in memory per Spool instance; pending swinging-door points
+        are held in memory until flush() or close() (so fsync=True with mem_bytes=0 only guarantees
+        emitted points are crash-durable). Declaring on the server requires the retention right and
+        protocol >= 17; if declaration fails, the error is recorded in stats()["last_error"] without
+        discarding rows. Clearing with None retains the last declaration for queued frames."""
     def write(
         self,
         series: str,

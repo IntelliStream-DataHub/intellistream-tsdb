@@ -153,33 +153,38 @@ struct Client {
 }
 
 impl Client {
+    /// Runs `f` on the connection state while already detached from the GIL.
+    fn with_inner_detached<T, F>(&self, f: F) -> std::result::Result<T, (tc::Error, Option<tc::ErrorInfo>)>
+    where
+        F: FnOnce(&mut Inner) -> tc::Result<T>,
+    {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| {
+            // a panic left the connection possibly in the middle of a reply: drop it
+            self.inner.clear_poison();
+            let mut g = e.into_inner();
+            g.conn = None;
+            g
+        });
+        let r = f(&mut inner);
+        // the body of an UNAVAILABLE, MOVED, PARTIAL or DROPPED reply, for the exception
+        let info = match &r {
+            Err(e) if matches!(e.code(), -13..=-10) => inner.conn.as_ref().map(|c| c.last_error().clone()),
+            _ => None,
+        };
+        // after an I/O error (a timeout included) the stream is out of step: close it unless auto_reconnect is on
+        if !self.auto_reconnect && inner.conn.as_ref().is_some_and(tc::Client::is_broken) {
+            inner.conn = None;
+        }
+        r.map_err(|e| (e, info))
+    }
+
     /// Runs `f` on the connection state with the GIL released.
     fn with_inner<T, F>(&self, py: Python<'_>, f: F) -> PyResult<T>
     where
         T: Send,
         F: FnOnce(&mut Inner) -> tc::Result<T> + Send,
     {
-        py.detach(|| {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| {
-                // a panic left the connection possibly in the middle of a reply: drop it
-                self.inner.clear_poison();
-                let mut g = e.into_inner();
-                g.conn = None;
-                g
-            });
-            let r = f(&mut inner);
-            // the body of an UNAVAILABLE, MOVED, PARTIAL or DROPPED reply, for the exception
-            let info = match &r {
-                Err(e) if matches!(e.code(), -13..=-10) => inner.conn.as_ref().map(|c| c.last_error().clone()),
-                _ => None,
-            };
-            // after an I/O error (a timeout included) the stream is out of step: close it unless auto_reconnect is on
-            if !self.auto_reconnect && inner.conn.as_ref().is_some_and(tc::Client::is_broken) {
-                inner.conn = None;
-            }
-            r.map_err(|e| (e, info))
-        })
-        .map_err(|(e, info)| to_pyerr_info(py, e, info.as_ref()))
+        py.detach(|| self.with_inner_detached(f)).map_err(|(e, info)| to_pyerr_info(py, e, info.as_ref()))
     }
 
     /// Runs `f` on the connection with the GIL released.
@@ -1241,7 +1246,7 @@ impl Client {
     /// Raises:
     ///     TsdbError: ERR_INVALID for a negative interval, ERR_TOO_MANY_BUCKETS
     ///         if the range holds too many buckets.
-    #[pyo3(signature = (series, start = None, end = None, interval_ms = 0, *, order = "asc", limit = None))]
+    #[pyo3(signature = (series, start = None, end = None, interval_ms = 0, *, order = "asc", limit = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_agg(
         &self,
@@ -1252,8 +1257,9 @@ impl Client {
         interval_ms: i64,
         order: &str,
         limit: Option<u64>,
+        approximate: bool,
     ) -> PyResult<Buckets> {
-        let o = opts(order, limit)?;
+        let o = opts_ex(order, limit, approximate)?;
         self.with(py, |c| c.query_agg_ex(series, range(start, end), interval_ms, o).map(buckets))
     }
 
@@ -1287,7 +1293,7 @@ impl Client {
     ///     TsdbError: ERR_INVALID for an unknown time zone.
     ///     ValueError: Unknown unit or order.
     #[pyo3(signature = (series, start = None, end = None, *, unit = None, count = 1, timezone = None,
-                        order = "asc", limit = None))]
+                        order = "asc", limit = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_group(
         &self,
@@ -1300,8 +1306,9 @@ impl Client {
         timezone: Option<&Bound<'_, PyAny>>,
         order: &str,
         limit: Option<u64>,
+        approximate: bool,
     ) -> PyResult<Buckets> {
-        let o = opts(order, limit)?;
+        let o = opts_ex(order, limit, approximate)?;
         let group = group(unit, count, timezone)?;
         self.with(py, |c| c.query_group(series, range(start, end), group.as_ref(), o).map(buckets))
     }
@@ -1328,7 +1335,7 @@ impl Client {
     ///
     /// Raises:
     ///     TsdbError: ERR_INVALID if bounds is empty or does not increase.
-    #[pyo3(signature = (series, bounds, start = None, end = None, *, order = "asc", limit = None))]
+    #[pyo3(signature = (series, bounds, start = None, end = None, *, order = "asc", limit = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_bounds(
         &self,
@@ -1339,8 +1346,9 @@ impl Client {
         end: Option<i64>,
         order: &str,
         limit: Option<u64>,
+        approximate: bool,
     ) -> PyResult<Buckets> {
-        let o = opts(order, limit)?;
+        let o = opts_ex(order, limit, approximate)?;
         let bounds = ts_column(bounds)?;
         self.with(py, |c| c.query_bounds(series, range(start, end), &bounds.snap(), o).map(buckets))
     }
@@ -1361,7 +1369,7 @@ impl Client {
     ///
     /// Raises:
     ///     TsdbError: ERR_INVALID for a negative interval.
-    #[pyo3(signature = (series, start = None, end = None, interval_ms = 0, *, order = "asc", limit = None))]
+    #[pyo3(signature = (series, start = None, end = None, interval_ms = 0, *, order = "asc", limit = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_spread(
         &self,
@@ -1372,15 +1380,16 @@ impl Client {
         interval_ms: i64,
         order: &str,
         limit: Option<u64>,
+        approximate: bool,
     ) -> PyResult<Buckets> {
-        let o = opts(order, limit)?;
+        let o = opts_ex(order, limit, approximate)?;
         self.with(py, |c| c.query_spread(series, range(start, end), interval_ms, o).map(Buckets::from))
     }
 
     /// The spread by calendar periods: query_group() with the columns of
     /// query_spread(). Takes the arguments of query_group().
     #[pyo3(signature = (series, start = None, end = None, *, unit = None, count = 1, timezone = None,
-                        order = "asc", limit = None))]
+                        order = "asc", limit = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_spread_group(
         &self,
@@ -1393,15 +1402,16 @@ impl Client {
         timezone: Option<&Bound<'_, PyAny>>,
         order: &str,
         limit: Option<u64>,
+        approximate: bool,
     ) -> PyResult<Buckets> {
-        let o = opts(order, limit)?;
+        let o = opts_ex(order, limit, approximate)?;
         let group = group(unit, count, timezone)?;
         self.with(py, |c| c.query_spread_group(series, range(start, end), group.as_ref(), o).map(Buckets::from))
     }
 
     /// The spread in buckets that start at the given times: query_bounds()
     /// with the columns of query_spread(). Takes the arguments of query_bounds().
-    #[pyo3(signature = (series, bounds, start = None, end = None, *, order = "asc", limit = None))]
+    #[pyo3(signature = (series, bounds, start = None, end = None, *, order = "asc", limit = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_spread_bounds(
         &self,
@@ -1412,8 +1422,9 @@ impl Client {
         end: Option<i64>,
         order: &str,
         limit: Option<u64>,
+        approximate: bool,
     ) -> PyResult<Buckets> {
-        let o = opts(order, limit)?;
+        let o = opts_ex(order, limit, approximate)?;
         let bounds = ts_column(bounds)?;
         self.with(py, |c| c.query_spread_bounds(series, range(start, end), &bounds.snap(), o).map(Buckets::from))
     }
@@ -1444,7 +1455,7 @@ impl Client {
     ///     TsdbError: ERR_INVALID for a negative interval.
     ///     ValueError: Unknown method or order.
     #[pyo3(signature = (series, start = None, end = None, interval_ms = 0, *, method = "step", max_gap_ms = 0,
-                        order = "asc", limit = None))]
+                        order = "asc", limit = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_twa(
         &self,
@@ -1457,15 +1468,16 @@ impl Client {
         max_gap_ms: i64,
         order: &str,
         limit: Option<u64>,
+        approximate: bool,
     ) -> PyResult<TwaBuckets> {
-        let o = twa_opts(method, max_gap_ms, order, limit)?;
+        let o = twa_opts_ex(method, max_gap_ms, order, limit, approximate)?;
         self.with(py, |c| c.query_twa(series, range(start, end), interval_ms, o).map(TwaBuckets::from))
     }
 
     /// Time-weighted averages by calendar periods (days in a time zone, ...).
     /// Takes the arguments of query_group() and method and max_gap_ms of query_twa().
     #[pyo3(signature = (series, start = None, end = None, *, unit = None, count = 1, timezone = None,
-                        method = "step", max_gap_ms = 0, order = "asc", limit = None))]
+                        method = "step", max_gap_ms = 0, order = "asc", limit = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_twa_group(
         &self,
@@ -1480,8 +1492,9 @@ impl Client {
         max_gap_ms: i64,
         order: &str,
         limit: Option<u64>,
+        approximate: bool,
     ) -> PyResult<TwaBuckets> {
-        let o = twa_opts(method, max_gap_ms, order, limit)?;
+        let o = twa_opts_ex(method, max_gap_ms, order, limit, approximate)?;
         let group = group(unit, count, timezone)?;
         self.with(py, |c| c.query_twa_group(series, range(start, end), group.as_ref(), o).map(TwaBuckets::from))
     }
@@ -1489,7 +1502,7 @@ impl Client {
     /// Time-weighted averages in buckets that start at the given times.
     /// Takes the arguments of query_bounds() and method and max_gap_ms of query_twa().
     #[pyo3(signature = (series, bounds, start = None, end = None, *, method = "step", max_gap_ms = 0,
-                        order = "asc", limit = None))]
+                        order = "asc", limit = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_twa_bounds(
         &self,
@@ -1502,8 +1515,9 @@ impl Client {
         max_gap_ms: i64,
         order: &str,
         limit: Option<u64>,
+        approximate: bool,
     ) -> PyResult<TwaBuckets> {
-        let o = twa_opts(method, max_gap_ms, order, limit)?;
+        let o = twa_opts_ex(method, max_gap_ms, order, limit, approximate)?;
         let bounds = ts_column(bounds)?;
         self.with(py, |c| c.query_twa_bounds(series, range(start, end), &bounds.snap(), o).map(TwaBuckets::from))
     }
@@ -1882,6 +1896,67 @@ impl Client {
         self.with(py, |c| c.set_lossy(series, &cfg))
     }
 
+    /// Creates a float32/float64 series declaring a client-side deadband or swinging-door filter (protocol 17).
+    #[pyo3(signature = (name, value_type, filter, path=None, unique_ts=false))]
+    fn create_series_filtered(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        value_type: &str,
+        filter: &LossyConfig,
+        path: Option<&str>,
+        unique_ts: bool,
+    ) -> PyResult<u64> {
+        let ty = self::value_type(value_type)?;
+        let flags = if unique_ts { tc::SERIES_UNIQUE_TS } else { 0 };
+        let cfg = parse_filter_config(filter)?;
+        self.with_inner(py, |i| {
+            let id = i.conn()?.create_series_filtered(name, ty, path, flags, &cfg)?;
+            i.types.insert(id, ty);
+            Ok(id)
+        })
+    }
+
+    /// Declares a client-side deadband or swinging-door filter on an existing float series (protocol 17).
+    /// Returns the durable effective_from_ts.
+    fn declare_filter(&self, py: Python<'_>, series: u64, config: &LossyConfig) -> PyResult<i64> {
+        let cfg = parse_filter_config(config)?;
+        self.with(py, |c| c.declare_filter(series, &cfg))
+    }
+
+    /// Filters a float32/float64 sequence through `filter` (optionally flushing the pending
+    /// swinging-door sample at the end) and inserts the kept rows into `series`. Returns the row count sent.
+    #[pyo3(signature = (series, filter, ts, values, *, value_type = None, flush = false))]
+    fn insert_series_filtered(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        filter: &SeriesFilter,
+        ts: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+        value_type: Option<&str>,
+        flush: bool,
+    ) -> PyResult<usize> {
+        let ts = ts_column(ts)?;
+        let ty = match value_type {
+            Some(t) => self::value_type(t)?,
+            None => self.with_inner(py, |i| i.series_type(series))?,
+        };
+        let col = values_column(values, ty)?;
+        let (ts_snap, col_snap) = (ts.snap(), col.snap());
+        filter
+            .with_staged(py, |staged| {
+                let (out_ts, out_col) = staged.filter_column(&ts_snap, ColumnRef::from(&col_snap), flush).map_err(
+                    |e| (e, None),
+                )?;
+                if !out_ts.is_empty() {
+                    self.with_inner_detached(|i| i.conn()?.insert_series_values(series, &out_ts, &out_col))?;
+                }
+                Ok(out_ts.len())
+            })
+            .map_err(|(e, info)| to_pyerr_info(py, e, info.as_ref()))
+    }
+
     /// Changes the lossy setting of multiple series in list order (protocol 17, W14).
     fn set_lossy_multi(&self, py: Python<'_>, series: Vec<u64>, lossy: &LossyConfig) -> PyResult<Vec<i64>> {
         let cfg = lossy.inner;
@@ -1932,6 +2007,46 @@ impl Client {
     fn lossy_rule_list(&self, py: Python<'_>, volume: u32) -> PyResult<Vec<LossyRule>> {
         self.with(py, |c| c.lossy_rule_list(volume))
             .map(|v| v.into_iter().map(LossyRule::from).collect())
+    }
+
+    /// Sets or disables the age-based summary policy of `series` (protocol 17).
+    fn series_set_summary(&self, py: Python<'_>, series: u64, policy: &SummaryPolicy) -> PyResult<()> {
+        let p = policy.inner;
+        self.with(py, |c| c.series_set_summary(series, &p))
+    }
+
+    /// Returns the active age-based summary policy of `series` (protocol 17).
+    fn series_summary(&self, py: Python<'_>, series: u64) -> PyResult<SummaryPolicy> {
+        self.with(py, |c| c.series_summary(series)).map(SummaryPolicy::from)
+    }
+
+    /// Adds a rule-based age summary policy (`all`, `prefix:...`, `name:...`, or `glob:...`) (protocol 17).
+    #[pyo3(signature = (selector, policy, *, volume=tc::LOSSY_RULE_ALL_VOLUMES, existing=false))]
+    fn summary_rule_add(
+        &self,
+        py: Python<'_>,
+        selector: &str,
+        policy: &SummaryPolicy,
+        volume: u32,
+        existing: bool,
+    ) -> PyResult<u64> {
+        let sel = parse_lossy_selector(selector)?;
+        let p = policy.inner;
+        let flags = if existing { tc::LOSSY_RULE_EXISTING } else { 0 };
+        self.with(py, |c| c.summary_rule_add(volume, &sel, &p, flags))
+    }
+
+    /// Drops an active summary rule by id on `volume` (protocol 17).
+    #[pyo3(signature = (rule_id, *, volume=0))]
+    fn summary_rule_drop(&self, py: Python<'_>, rule_id: u64, volume: u32) -> PyResult<()> {
+        self.with(py, |c| c.summary_rule_drop(volume, rule_id))
+    }
+
+    /// Lists active summary rules on `volume` (default: all volumes) (protocol 17).
+    #[pyo3(signature = (volume=tc::LOSSY_RULE_ALL_VOLUMES))]
+    fn summary_rule_list(&self, py: Python<'_>, volume: u32) -> PyResult<Vec<SummaryRule>> {
+        self.with(py, |c| c.summary_rule_list(volume))
+            .map(|v| v.into_iter().map(SummaryRule::from).collect())
     }
 
     /// Inserts typed values into one series bypassing lossy rounding (TSDB_WRITE_EXACT, protocol 17).
@@ -2342,7 +2457,7 @@ impl Client {
     ///     TsdbError: As for query_values_multi().
     ///     ValueError: More than one of interval_ms, unit and bounds.
     #[pyo3(signature = (series, start = None, end = None, interval_ms = None, *, unit = None, count = 1,
-                        timezone = None, bounds = None, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise"))]
+                        timezone = None, bounds = None, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_buckets_multi(
         &self,
@@ -2360,8 +2475,10 @@ impl Client {
         threads: u16,
         max_rows: u64,
         errors: &str,
+        approximate: bool,
     ) -> PyResult<Py<multi::Many>> {
-        let q = multi::Req::new(multi::Kind::Buckets, series, start, end, order, limit, threads, max_rows, errors)?;
+        let q = multi::Req::new(multi::Kind::Buckets, series, start, end, order, limit, threads, max_rows, errors)?
+            .approximate(approximate);
         self.multi(py, q.buckets(interval_ms, unit, count, timezone, bounds)?)
     }
 
@@ -2370,7 +2487,7 @@ impl Client {
     /// Arguments and result as for query_buckets_multi(); the buckets have the
     /// spread columns (range, var_pop, ...).
     #[pyo3(signature = (series, start = None, end = None, interval_ms = None, *, unit = None, count = 1,
-                        timezone = None, bounds = None, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise"))]
+                        timezone = None, bounds = None, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_spread_multi(
         &self,
@@ -2388,8 +2505,10 @@ impl Client {
         threads: u16,
         max_rows: u64,
         errors: &str,
+        approximate: bool,
     ) -> PyResult<Py<multi::Many>> {
-        let q = multi::Req::new(multi::Kind::Spread, series, start, end, order, limit, threads, max_rows, errors)?;
+        let q = multi::Req::new(multi::Kind::Spread, series, start, end, order, limit, threads, max_rows, errors)?
+            .approximate(approximate);
         self.multi(py, q.buckets(interval_ms, unit, count, timezone, bounds)?)
     }
 
@@ -2398,7 +2517,7 @@ impl Client {
     /// Arguments as for query_buckets_multi(), with method and max_gap_ms as
     /// for query_twa(). r.buckets is a TwaBuckets; r[i] is series i's.
     #[pyo3(signature = (series, start = None, end = None, interval_ms = None, *, unit = None, count = 1,
-                        timezone = None, bounds = None, method = "step", max_gap_ms = 0, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise"))]
+                        timezone = None, bounds = None, method = "step", max_gap_ms = 0, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_twa_multi(
         &self,
@@ -2418,8 +2537,10 @@ impl Client {
         threads: u16,
         max_rows: u64,
         errors: &str,
+        approximate: bool,
     ) -> PyResult<Py<multi::Many>> {
-        let q = multi::Req::new(multi::Kind::Twa, series, start, end, order, limit, threads, max_rows, errors)?;
+        let q = multi::Req::new(multi::Kind::Twa, series, start, end, order, limit, threads, max_rows, errors)?
+            .approximate(approximate);
         self.multi(py, q.buckets(interval_ms, unit, count, timezone, bounds)?.twa(method, max_gap_ms)?)
     }
 }
@@ -2559,6 +2680,7 @@ fn tsdb_client(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("ERR_DROPPED", tc::Status::Dropped),
         ("ERR_DENIED", tc::Status::Denied),
         ("ERR_AUTH", tc::Status::Auth),
+        ("ERR_SUMMARIZED", tc::Status::Summarized),
     ] {
         m.add(name, s.code())?;
     }

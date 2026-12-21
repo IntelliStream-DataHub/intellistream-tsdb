@@ -76,5 +76,6 @@ class LayoutTest {
         assertEquals(1L, c.get("order.DESC"));
         for (ValueType t : ValueType.values())
             assertEquals(c.get("type." + t.name()), (long) t.code(), "tsdb_type " + t);
+        assertEquals((long) ai.intellistream.tsdb.QueryOptions.QOPT_APPROXIMATE, c.get("qopt.APPROXIMATE"));
     }
 }

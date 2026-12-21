@@ -21,6 +21,8 @@ preserved unchanged; `-0.0` is normalized to `+0.0`.
 | `step2:d` | `TSDB_LOSSY_STEP2` | `±0.5 × 2^-d` (absolute) | `f32: -10..24`, `f64: -10..30` | Binary fixed-point steps (exact IEEE-754 powers of two) |
 | `mantissa:m` | `TSDB_LOSSY_MANTISSA` | `±2^-(m+1) × max(\|v\|, min_normal)` (relative) | `f32: 1..22`, `f64: 1..51` | Signals spanning many orders of magnitude |
 | `bound:e` | `TSDB_LOSSY_BOUND` | `±e` (absolute, `e > 0`) | `f32: 1e-30..1e35`, `f64: 1e-290..1e300` | **Highest compression** on smooth/noisy sensors (adaptive `arb-q` + integer-slope PLA, encoded via `BLK_QUANT_STEP`) |
+| `deadband:e[:gap]` | `TSDB_LOSSY_DEADBAND` | `±e` step-hold (`e >= 0`; `0` = store-on-change) | Client-side only | Slow or flat sensors (valves, setpoints, temperatures); drops redundant rows before sending |
+| `swingdoor:e[:gap]` | `TSDB_LOSSY_SWINGDOOR` | `±e` linear corridor (`e >= 0`) | Client-side only | Smooth drifting signals (ramps, tank levels, boilers); keeps only corner points |
 
 > **Sign convention for `step10` and `step2`**: positive `d` means finer fractional steps (`step10:1` -> step `0.1`,
 > `±0.05`; `step10:2` -> step `0.01`, `±0.005`); `d = 0` means integer rounding (`step = 1.0`, `±0.5`); negative `d`
@@ -107,6 +109,134 @@ All four language bindings expose opt-in lossy creation, setting changes, histor
   `seriesLossyHistory`, `seriesLossyBound`, `lossyRuleAdd`, `lossyRuleDrop`, `lossyRuleList`,
   `insertSeriesValuesExact` / `insertSeriesValuesEx(..., LossyConfig.WRITE_EXACT)`,
   `replaceRangeExact` / `replaceRangeEx(..., LossyConfig.WRITE_EXACT)`.
+
+Client-side filter helpers (Apache-2.0, identical keep/drop decisions across every client via
+`tests/data/lossy_filter_vectors.json`):
+
+- **C (`client/tsdb_filter.h`, `client/tsdb_client.h`, `client/tsdb_spool.h`)**: `tsdb_filter_cfg`,
+  `tsdb_filter_init`, `tsdb_filter_push_f64` / `_f32` / `_null`, `tsdb_filter_flush`, `tsdb_filter_batch_*`,
+  `tsdb_filter_query_warning`, `tsdbc_series_create_filtered`, `tsdbc_filter_declare`,
+  `tsdbc_insert_series_filtered`, `tsdbc_spool_set_filter`.
+- **Rust (`tsdb_client`)**: `FilterConfig::{store_on_change, deadband, swing_door}`, `SeriesFilter`,
+  `create_series_filtered`, `declare_filter`, `insert_series_filtered`, `Spool::set_filter`,
+  `QueryStats::lossy_warning`.
+- **Python (`tsdb_client`)**: `LossyConfig.{deadband, swingdoor}`,
+  `SeriesFilter.{store_on_change, deadband, swing_door}`, `Client.create_series_filtered`,
+  `Client.declare_filter`, `Client.insert_series_filtered`, `Spool.set_filter`, `QueryStats.lossy_warning()`.
+- **Java (`tsdb-client`, `tsdb-client-native`)**: `LossyConfig.{deadband, swingdoor}`,
+  `SeriesFilter.{storeOnChange, deadband, swingDoor}`, `createSeriesFiltered`, `declareFilter`,
+  `insertSeriesFiltered`, `TsdbSpool.setFilter`, `QueryStats.lossyWarning()`.
+- **Pulsar sink (`connectors/pulsar`)**: `filterMode` (`none` default, `store-on-change`, `deadband`,
+  `swingdoor`), `filterBand`, `filterMaxGapMs`.
+
+Age-based summary policy APIs (Phase D, Protocol 17 ops 64–68):
+
+- **C (`include/tsdb.h`, `client/tsdb_client.h`)**: `tsdb_summary_policy`, `tsdb_summary_rule`,
+  `TSDB_SUMMARY_MIN_HORIZON_MS`, `TSDB_SUMMARY_MIN_INTERVAL_MS`, `TSDB_SUMMARY_MAX_INTERVAL_MS`,
+  `TSDB_QOPT_APPROXIMATE`, `TSDB_ERR_SUMMARIZED`, `TSDB_LOSSY_F_SUMMARY`, `TSDB_LOSSY_F_SUMMARY_APPROX`,
+  `tsdb_series_set_summary`, `tsdb_series_summary`, `tsdb_summary_rule_add`, `tsdb_summary_rule_drop`,
+  `tsdb_summary_rule_list` (and `tsdbc_*` equivalents over Protocol 17).
+- **Rust (`tsdb_client`, `tsdb-embedded`)**: `SummaryPolicy`, `SummaryRule`, `QueryOpts::approximate`,
+  `TwaOpts::approximate`, `series_set_summary`, `series_summary`, `summary_rule_add`, `summary_rule_drop`,
+  `summary_rule_list`.
+- **Python (`tsdb_client`, `tsdb_embedded`)**: `SummaryPolicy`, `SummaryRule`, `approximate=True` on
+  bucketed/group/bounds/spread/twa/multi queries, `series_set_summary`, `series_summary`, `summary_rule_add`,
+  `summary_rule_drop`, `summary_rule_list`.
+- **Java (`tsdb-client`, `tsdb-client-native`, `tsdb-embedded`)**: `SummaryPolicy`, `SummaryRule`,
+  `QueryOptions.allowApproximate()`, `TwaOptions.allowApproximate()`, `seriesSetSummary`, `seriesSummary`,
+  `summaryRuleAdd`, `summaryRuleDrop`, `summaryRuleList`.
+- **Pulsar sink (`connectors/pulsar`)**: dead-letters writes rejected with `TSDB_ERR_SUMMARIZED` using reason
+  `"below_summary_horizon"` and increments `tsdb_dead_lettered_below_summary_horizon`.
+
+## Downsampling by Age (Summary Granules)
+
+By default, **tsdb never downsamples old data** (`summarize_after_ms == 0, interval_ms == 0`: 100% lossless).
+When you want to keep recent readings at full resolution and roll older history down to compact summaries,
+configure an **age-based summary policy** on a series or via a summary rule:
+
+- **How it works (`FORMAT_VERSION` 13):** once you set `summarize_after_ms` (at least 3 days,
+  `TSDB_SUMMARY_MIN_HORIZON_MS`) and `interval_ms` (1 minute to 1 day, dividing both 1 day UTC and the volume's
+  `partition_ms`), readings older than the horizon are **immediately** served through a canonical logical view and
+  rewritten in the background into compact **`GT_SUMMARY`** granules. Supported types: `float32`, `float64`,
+  `int64`, and `counter` (`bool` and `state` are refused; once set, a non-zero `interval_ms` cannot be changed to
+  a different non-zero interval).
+- **What queries return:**
+  - **Aligned buckets** (multiples of `interval_ms`) combine canonical summaries directly and stay fast.
+  - **Finer or unaligned buckets** are refused by default (`TSDB_ERR_INVALID` naming the summary interval) so
+    you never get misleading precision silently. Pass `--approximate` (`TSDB_QOPT_APPROXIMATE` /
+    `approximate=True` / `allowApproximate()`) to count each summary interval whole in its start bucket.
+  - **Raw reads** return the interval's **2 real end rows** (the first and last row of each summarized interval).
+  - **`latest`** stays exact, and **retention** expires a summary interval only once the whole interval is past
+    the cutoff. `tsdb_query_stats` reports `rows_from_summary`, `granules_from_summary`, `TSDB_LOSSY_F_SUMMARY`,
+    and `TSDB_LOSSY_F_SUMMARY_APPROX`.
+- **Late writes and deletes (`TSDB_ERR_SUMMARIZED`):** inserts, replaces, and partial deletes below the summary
+  horizon are refused with `TSDB_ERR_SUMMARIZED` (`-20`), while **whole-interval deletes** are allowed. The Pulsar
+  sink dead-letters records refused for this reason with property `tsdb-error=below_summary_horizon` and counts
+  them in `tsdb_dead_lettered_below_summary_horizon`.
+- **Backups and export/import:** `tsdb export` writes a **non-optional** `REC_SUMMARY` record (kind 7,
+  `REC_F_OPTIONAL == 0`), so older readers refuse the stream instead of silently dropping summary data.
+- **Clusters and EC:** on replicated volumes, the leader builds the canonical summary granules and ships them
+  via `MK_COLD` (`MK_COLD_SUMMARY`), keeping every replica bit-identical across failovers (covered by
+  `MK_DIGEST` and R10 re-encode).
+
+```sh
+# Summarize readings older than 30 days into 1-hour summary granules (works online with --server)
+tsdb /var/lib/tsdb summarize set pump1.temp --after 30d --interval 1h
+tsdb /var/lib/tsdb summarize rule add --prefix sensors/temp/ --after 30d --interval 1h --volume 0 --existing
+
+# Aligned queries work normally; finer/unaligned buckets require --approximate
+tsdb /var/lib/tsdb query pump1.temp now-60d now avg 1h
+tsdb /var/lib/tsdb query pump1.temp now-60d now avg 15m --approximate
+```
+
+## Client-Side Filtering (Deadband, Store-on-Change, and Swinging Door)
+
+**The server never drops or filters incoming rows itself.** Every series created through standard APIs stays
+100% lossless (`TSDB_LOSSY_NONE`). When you want to reduce row count *before* data crosses the network, enable
+a **client-side filter** in your application, store-and-forward spool, or Pulsar sink and declare it on the
+series (`requires=lossyfilter` in `META`, 40-byte `LOSSY` record on disk, 32-byte wire record carrying `max_gap_ms`):
+
+- **Store-on-change (`deadband:0[:max_gap]`):** drops consecutive equal readings (for example, a valve position
+  that holds `100.0` for hours). Exact equality — zero error on step reconstruction.
+- **Deadband (`deadband:e[:max_gap]`):** keeps a reading only when it differs from the last kept anchor by
+  strictly more than `±e`. Best for slow or noisy sensors that hover near a flat value.
+- **Swinging door (`swingdoor:e[:max_gap]`):** fits straight-line corridors of half-width `±e` and emits only
+  corner points when a new sample closes the slope corridor. Best for ramps, tank levels, and boiler curves.
+  *(Note: swinging door holds its latest pending point in memory until the next sample arrives or you call
+  `flush` / `close`.)*
+- **Forced heartbeat (`max_gap_ms`):** if `max_gap_ms > 0`, a sample arriving at least `max_gap_ms` after the
+  last kept point is always emitted even if the value stayed inside the band. `0` means unbounded.
+- **When to use filters vs quantization:** quantization (`bound:e`, `step10:d`) keeps *every* timestamp and shrinks
+  bytes on disk (especially good for high-rate vibration or regular-grid analytics). Client-side filters drop
+  redundant *rows* and cut network traffic, WAL writes, and memory on slow or smooth telemetry.
+
+### Important: Always Use TWA on Filtered Series
+
+Because client-side filters drop rows while a signal stays flat or linear, **row `count`, `sum`, and plain
+`mean` reflect kept rows only** — a steady signal held for 10 hours might appear as just 2 rows. Use
+time-weighted average instead:
+
+- **Deadband / store-on-change:** `twa` (step-forward hold) stays within `±e` (`0` for store-on-change).
+- **Swinging door:** `twa --linear` (linear interpolation between corner points) stays within `±e`.
+
+Queries spanning a declared filter (including **empty ranges** where samples were dropped after the last stored
+row) set `TSDB_LOSSY_F_DEADBAND` / `TSDB_LOSSY_F_SWINGDOOR` in `tsdb_query_stats.lossy_flags`, print a warning on
+stderr after `query` and `latest`, and expose `lossy_warning()` / `lossyWarning()` / `tsdb_filter_query_warning()`.
+Over the network, declaring a filter requires `TSDB_RIGHT_RETENTION` (plus create/write rights as needed).
+
+All five client implementations (C, Rust, Python, Java, and Pulsar) are tested against the same canonical test
+vectors in `tests/data/lossy_filter_vectors.json`, guaranteeing bit-for-bit identical keep/drop decisions across
+languages.
+
+```sh
+# Declare store-on-change (60 s heartbeat) or ±0.2 swinging door (5 m heartbeat)
+tsdb /var/lib/tsdb create valve.pos --type float64 --lossy deadband:0:60s
+tsdb /var/lib/tsdb create boiler.temp --type float64 --lossy swingdoor:0.2:5m
+
+# Query with TWA (step for deadband, --linear for swinging door)
+tsdb /var/lib/tsdb query valve.pos now-1h now twa 5m
+tsdb /var/lib/tsdb query boiler.temp now-1h now twa 5m --linear
+```
 
 ## Rule-Based Lossy Defaults
 

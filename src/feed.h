@@ -81,6 +81,7 @@ enum {
     META_REQ_TIER = 8,
     META_REQ_EC = 16,
     META_REQ_LOSSY = 32,
+    META_REQ_LOSSYFILTER = 64,
 };
 /* "ec" (R8, E17): an erasure-coded cluster volume (requires=cluster,tier,ec; written only by the attach of a cluster
  * volume with redundancy EC): its WAL may hold the markers GC and DIGEST (marker.h), which the open of a volume without
@@ -97,6 +98,8 @@ int meta_require(int dirfd, bool sync, unsigned add);
 /* Same on a running engine: serializes under db->meta_lock and syncs dir via eng_sync_dir (fail-stop safe). */
 int meta_require_eng(struct eng *db, unsigned add);
 void meta_requires_parse(const char *meta_text, unsigned *feats, char *unknown, size_t cap);
+/* Formats a `requires=...\n` line (or empty string if none) into `out[0..cap)`. Returns bytes written. */
+size_t meta_requires_write(unsigned feats, const char *unknown, char *out, size_t cap);
 /* The cluster path's leave to open a directory whose META says requires=cluster: per thread, set around the open
  * (tsdbd's cluster volumes, and checkers that open a replica directory in-process, read-only). Without it such an
  * open is refused (TSDB_ERR_INVALID) with a line naming the word. */

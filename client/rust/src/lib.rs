@@ -80,6 +80,7 @@ mod client;
 mod cluster;
 mod database;
 mod error;
+mod filter;
 mod fluent;
 mod ha;
 mod keepalive;
@@ -104,6 +105,7 @@ pub use cluster::{
 };
 pub use database::Database;
 pub use error::{Error, Result, Status, strerror};
+pub use filter::{FilterConfig, FilterStats, SeriesFilter};
 pub use fluent::{AggregateQuery, DownsampleQuery, PointsQuery, SpreadQuery, TimeWeightedAverageQuery};
 pub use ha::{
     DEFAULT_RETRY_BUDGET, ErrorInfo, MOVED_HANDOFF, Moved, PartialVol, TopoNode, TopoVol, Topology, Unavailable,
@@ -122,11 +124,12 @@ pub use stats::{
 };
 pub use tls::{ReconnectOptions, TlsOptions};
 pub use types::{
-    Bucket, Buckets, Group, LOSSY_F_ABS, LOSSY_F_REL, LOSSY_HISTORY_MAX, LOSSY_MULTI_MAX, LOSSY_TS_ALL, LOSSY_TS_NOW,
-    LossyBound, LossyConfig, LossyMode, LossyRule, LossySelector, LOSSY_RULE_ALL_VOLUMES, LOSSY_RULE_EXISTING,
-    LOSSY_RULE_PAT_MAX, LOSSY_SEL_ALL, LOSSY_SEL_GLOB, LOSSY_SEL_NAME, LOSSY_SEL_PREFIX, MultiOpts, Order, Points,
-    QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS,
-    SeriesInfo, SeriesListPage, SpreadBucket, Stats, TwaBucket, TwaMethod, TwaOpts, Unit, WRITE_EXACT,
+    Bucket, Buckets, Group, LOSSY_F_ABS, LOSSY_F_DEADBAND, LOSSY_F_REL, LOSSY_F_SUMMARY, LOSSY_F_SUMMARY_APPROX,
+    LOSSY_F_SWINGDOOR, LOSSY_HISTORY_MAX, LOSSY_MULTI_MAX, LOSSY_RULE_ALL_VOLUMES, LOSSY_RULE_EXISTING,
+    LOSSY_RULE_PAT_MAX, LOSSY_SEL_ALL, LOSSY_SEL_GLOB, LOSSY_SEL_NAME, LOSSY_SEL_PREFIX, LOSSY_TS_ALL, LOSSY_TS_NOW,
+    LossyBound, LossyConfig, LossyMode, LossyRule, LossySelector, MultiOpts, Order, Points, QueryOpts, QueryStats,
+    Rows, SERIES_UNIQUE_TS, SUMMARY_MAX_INTERVAL_MS, SUMMARY_MIN_HORIZON_MS, SUMMARY_MIN_INTERVAL_MS, SeriesInfo,
+    SeriesListPage, SpreadBucket, Stats, SummaryPolicy, SummaryRule, TwaBucket, TwaMethod, TwaOpts, Unit, WRITE_EXACT,
 };
 /// A series id: 64 bits, handed out by the database, valid for its life. Ids are not dense.
 pub type SeriesId = u64;

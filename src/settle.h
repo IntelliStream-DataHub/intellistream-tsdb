@@ -179,6 +179,7 @@ typedef struct ecpolicy_state {
     int eager_n, eager_inflight;
     int64_t eager_rwin_ms; /* eager: the minute being counted for re-encodes */
     int eager_rn, eager_rinflight;
+    int64_t last_sum_scan_ms; /* Trigger 3 (D4): monotonic ms of last full summary-eligibility scan (pmu) */
     /* ecpolicy_backlog: the keys found waiting by the last pass, sorted by key, with the monotonic time (ms) each was
      * first seen waiting (a backfill into an old day is "waiting" by the partition's age at once, never by its wait). */
     struct ecpolicy_seen { int64_t key, first_ms; } *seen;

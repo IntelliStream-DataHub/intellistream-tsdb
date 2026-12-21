@@ -602,9 +602,30 @@ class TsdbSinkTest {
     void droppedIsFinalAndTheOtherHaStatusesAreRetried() {
         ErrorClassifier k = new ErrorClassifier(Set.of(), Set.of());
         assertEquals(ErrorClassifier.Kind.PERMANENT, k.classify(Status.ERR_DROPPED)); /* never applied, never will be */
+        assertEquals(ErrorClassifier.Kind.PERMANENT, k.classify(Status.ERR_SUMMARIZED)); /* below summary horizon */
         assertEquals(ErrorClassifier.Kind.RETRYABLE, k.classify(Status.ERR_UNAVAILABLE));
         assertEquals(ErrorClassifier.Kind.RETRYABLE, k.classify(Status.ERR_MOVED));
         assertEquals(ErrorClassifier.Kind.RETRYABLE, k.classify(Status.ERR_PARTIAL));
+    }
+
+    /** Records rejected with ERR_SUMMARIZED are dead-lettered with reason "below_summary_horizon" and counted. */
+    @Test
+    void summarizedRecordsAreDeadLetteredWithDistinctReasonAndMetric() throws Exception {
+        tsdb.summarized.add("old/s");
+        TsdbSinkConfig c = config();
+        c.lingerMs = 200;
+        open(c);
+        List<FakeRecord> rs = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            rs.add(FakeRecord.point(i, i == 7 || i == 13 ? "old/s" : "live/s" + (i % 3), i, i));
+            sink.write(rs.get(i));
+        }
+        eventually(() -> allSettled(rs), "all settled");
+        assertEquals(2, dlq.records.size());
+        assertEquals(List.of("below_summary_horizon", "below_summary_horizon"), dlq.reasons);
+        assertEquals(2, sink.metrics().deadLetteredCount());
+        assertEquals(2, sink.metrics().deadLetteredBelowSummaryHorizonCount());
+        assertEquals(18, tsdb.last().size());
     }
 
     /** One foreign series in a batch: tsdbd refuses the frame, the sink finds the records by halving. */

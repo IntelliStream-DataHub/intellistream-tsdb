@@ -676,6 +676,7 @@ struct parsed_meta {
     int64_t partition_ms;
     unsigned granule_rows;
     int partition_classes;
+    unsigned req_feats;
 };
 
 static int parse_and_check_meta(const char *txt, uint64_t backup_id, int64_t volume, const char *vol_name,
@@ -705,6 +706,7 @@ static int parse_and_check_meta(const char *txt, uint64_t backup_id, int64_t vol
     char unknown[96];
     unsigned feats = 0;
     meta_requires_parse(txt, &feats, unknown, sizeof unknown);
+    out->req_feats = feats;
     if (unknown[0]) {
         fprintf(stderr,
                 "tsdb cluster backup export: backup %" PRIu64 " volume %" PRId64 " (%s) META requires unknown "
@@ -987,11 +989,18 @@ static int materialize_wal_upto_p(int root_fd, int sfd, const struct bks_file_en
 static int write_scratch_meta(int sfd, const struct parsed_meta *pm)
 {
     bool has_lossy = faccessat(sfd, "LOSSY", F_OK, 0) == 0;
+    unsigned feats = 0;
+    if (has_lossy || (pm->req_feats & META_REQ_LOSSY))
+        feats |= META_REQ_LOSSY;
+    if (pm->req_feats & META_REQ_LOSSYFILTER)
+        feats |= META_REQ_LOSSYFILTER;
+    char req_line[128];
+    req_line[0] = '\0';
+    meta_requires_write(feats, NULL, req_line, sizeof req_line);
     char buf[512];
     int n = snprintf(buf, sizeof buf,
                      "version=%d\npartition_ms=%" PRId64 "\ngranule_rows=%u\npartition_classes=%d\nvolume=0\n%s",
-                     FORMAT_VERSION, pm->partition_ms, pm->granule_rows, pm->partition_classes,
-                     has_lossy ? "requires=lossy\n" : "");
+                     FORMAT_VERSION, pm->partition_ms, pm->granule_rows, pm->partition_classes, req_line);
     if (n <= 0 || (size_t)n >= sizeof buf)
         return TSDB_ERR_INVALID;
     return write_new_file_at(sfd, "META", buf, (size_t)n);

@@ -755,7 +755,132 @@ static void test_lossy_marker(void)
     p[WAL_MARKER_HDR + 7] = 1; /* bad rec_flags high byte */
     CHECK(mk_decode(p, n, &d) == TSDB_ERR_CORRUPT);
     free(p);
-    printf("  lossy marker: round-trip, truncations, admission\n");
+
+    /* Phase E1: MK_LOSSY_FILTER single record, create with history, and rule add */
+    memset(&m, 0, sizeof m);
+    m.type = MK_LOSSY;
+    m.flags = MK_LOSSY_FILTER;
+    m.u.lossy = (mk_lossy){
+        .series = 7,
+        .mode = TSDB_LOSSY_DEADBAND,
+        .exp = 0,
+        .rec_flags = 0,
+        .from_ts = 12345,
+        .band = 0.5,
+        .max_gap_ms = 60000,
+        .record_off = 128,
+        .is_filter = 1,
+    };
+    CHECK(mk_encode(&m, &p, &n) == 0);
+    CHECK(n == WAL_MARKER_HDR + 40);
+    CHECK(mk_decode(p, n, &d) == 0);
+    CHECK(d.u.lossy.is_filter == 1 && d.u.lossy.mode == TSDB_LOSSY_DEADBAND && d.u.lossy.band == 0.5 &&
+          d.u.lossy.max_gap_ms == 60000 && d.u.lossy.from_ts == 12345 && d.u.lossy.record_off == 128);
+    truncations(p, n, "LOSSY_FILTER");
+    free(p);
+
+    uint8_t fhist[2 * MK_LOSSY_FILTER_HIST_ENTRY];
+    mk_lossy_fhist_put(fhist, 0, TSDB_LOSSY_DEADBAND, 0, INT64_MIN, 0.0, 30000);
+    mk_lossy_fhist_put(fhist, 1, TSDB_LOSSY_SWINGDOOR, 0, 5000, 0.25, 0);
+    memset(&m, 0, sizeof m);
+    m.type = MK_LOSSY;
+    m.flags = MK_LOSSY_CREATE | MK_LOSSY_FILTER;
+    m.u.lossy = (mk_lossy){
+        .series = 9,
+        .vtype = TSDB_FLOAT64,
+        .sflags = 0,
+        .record_off = 256,
+        .name = "flt.s1",
+        .name_len = 6,
+        .nhist = 2,
+        .hist = fhist,
+        .is_filter = 1,
+    };
+    CHECK(mk_encode(&m, &p, &n) == 0);
+    CHECK(mk_decode(p, n, &d) == 0);
+    CHECK(d.u.lossy.is_filter == 1 && d.u.lossy.nhist == 2 && d.u.lossy.vtype == TSDB_FLOAT64);
+    uint8_t em;
+    int8_t ee;
+    int64_t eft, emg;
+    double eb;
+    mk_lossy_fhist_get(d.u.lossy.hist, 0, &em, &ee, &eft, &eb, &emg);
+    CHECK(em == TSDB_LOSSY_DEADBAND && eb == 0.0 && emg == 30000);
+    mk_lossy_fhist_get(d.u.lossy.hist, 1, &em, &ee, &eft, &eb, &emg);
+    CHECK(em == TSDB_LOSSY_SWINGDOOR && eb == 0.25 && emg == 0 && eft == 5000);
+    truncations(p, n, "LOSSY_CREATE_FILTER");
+    free(p);
+
+    memset(&m, 0, sizeof m);
+    m.type = MK_LOSSY;
+    m.flags = MK_LOSSY_RULE | MK_LOSSY_FILTER;
+    m.u.lossy = (mk_lossy){
+        .series = 3,
+        .mode = TSDB_LOSSY_SWINGDOOR,
+        .from_ts = INT64_MIN,
+        .band = 0.1,
+        .max_gap_ms = 5000,
+        .rule_id = 4,
+        .record_off = 512,
+        .sel_kind = TSDB_LOSSY_SEL_PREFIX,
+        .name = "sd/",
+        .name_len = 3,
+        .is_filter = 1,
+    };
+    CHECK(mk_encode(&m, &p, &n) == 0);
+    CHECK(mk_decode(p, n, &d) == 0);
+    CHECK(d.u.lossy.is_filter == 1 && d.u.lossy.mode == TSDB_LOSSY_SWINGDOOR && d.u.lossy.band == 0.1 &&
+          d.u.lossy.max_gap_ms == 5000 && d.u.lossy.rule_id == 4);
+    truncations(p, n, "LOSSY_RULE_FILTER");
+    free(p);
+
+    /* Reject negative max_gap_ms on filter marker and non-filter mode under MK_LOSSY_FILTER */
+    m.u.lossy.max_gap_ms = -1;
+    CHECK(mk_encode(&m, &p, &n) == TSDB_ERR_INVALID);
+    m.flags = MK_LOSSY_FILTER;
+    m.u.lossy.mode = TSDB_LOSSY_STEP10;
+    m.u.lossy.exp = 1;
+    m.u.lossy.band = 0.0;
+    m.u.lossy.max_gap_ms = 100;
+    m.u.lossy.is_filter = 1;
+    CHECK(mk_encode(&m, &p, &n) == TSDB_ERR_INVALID);
+
+    printf("  lossy marker: round-trip, truncations, admission, filter modes\n");
+}
+
+static void test_cold_summary(void)
+{
+    uint8_t files[256];
+    mk_file y1 = {"p5_1_4_1.part", 13, 1024, 0x1122334455667788ull, 0x8877665544332211ull, MK_FILE_Y};
+    size_t fl = mk_file_put(files, &y1);
+    mk m, d;
+    memset(&m, 0, sizeof m);
+    m.type = MK_COLD;
+    m.flags = MK_COLD_SUMMARY;
+    m.u.cold = (mk_cold){.z = 5000, .flush_through = 12, .stripe_version = 0, .key = 5,
+                         .nobjs = 0, .nfiles = 1, .nretired = 0, .files = files, .files_len = fl};
+    uint8_t *p = NULL;
+    size_t n = 0;
+    CHECK(mk_encode(&m, &p, &n) == 0);
+    CHECK(mk_decode(p, n, &d) == 0);
+    CHECK(d.type == MK_COLD && d.flags == MK_COLD_SUMMARY && d.u.cold.nobjs == 0 && d.u.cold.nretired == 0 &&
+          d.u.cold.nfiles == 1 && d.u.cold.key == 5 && d.u.cold.z == 5000 && d.u.cold.flush_through == 12);
+    truncations(p, n, "COLD_SUMMARY");
+    CHECK(mk_type_admitted_ex(MK_COLD, MK_COLD_SUMMARY, false, false));
+    CHECK(!mk_type_admitted(MK_COLD, false, false));
+    /* Reject unknown MK_COLD flags */
+    p[2] = 0x02;
+    CHECK(mk_decode(p, n, &d) == TSDB_ERR_CORRUPT);
+    free(p);
+
+    /* Reject MK_COLD_SUMMARY with stripe_version != 0 or EC file kind */
+    m.u.cold.stripe_version = 1;
+    CHECK(mk_encode(&m, &p, &n) == TSDB_ERR_INVALID);
+    m.u.cold.stripe_version = 0;
+    y1.kind = MK_FILE_EC;
+    fl = mk_file_put(files, &y1);
+    m.u.cold.files_len = fl;
+    CHECK(mk_encode(&m, &p, &n) == TSDB_ERR_INVALID);
+    printf("  cold_summary ok\n");
 }
 
 int main(int argc, char **argv)
@@ -777,6 +902,7 @@ int main(int argc, char **argv)
     const char *scratch = a < argc ? argv[a] : "/tmp";
     printf("test_marker%s%s\n", mk_test_mutant ? ": mutant " : "", mk_test_mutant ? argv[2] : "");
     test_cold();
+    test_cold_summary();
     test_gc_digest();
     test_lossy_marker();
     test_bounds();

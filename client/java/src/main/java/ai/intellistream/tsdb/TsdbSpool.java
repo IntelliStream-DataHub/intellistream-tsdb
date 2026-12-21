@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -128,6 +129,32 @@ public final class TsdbSpool implements AutoCloseable {
     private String lastError;
 
     private final Thread drainerThread;
+
+    private static final class FilterState {
+        final SeriesFilter filter;
+        String lastPath = "";
+        ValueType lastType = ValueType.FLOAT64;
+        long version;
+
+        FilterState(SeriesFilter filter) {
+            this.filter = filter;
+        }
+    }
+
+    private record CachedSeries(long id, LossyConfig declared) {
+    }
+
+    private record FilterConfigEntry(LossyConfig config, long retainUntilSeq) {
+    }
+
+    private final Map<String, FilterState> filters = new HashMap<>();
+    private final ConcurrentHashMap<String, FilterConfigEntry> filterConfigs = new ConcurrentHashMap<>();
+    private volatile boolean hasFilters;
+
+    private static boolean sameFilter(LossyConfig a, LossyConfig b) {
+        return a != null && b != null && a.mode() == b.mode() && a.band() == b.band()
+                && a.maxGapMs() == b.maxGapMs();
+    }
 
     private static final class MemRec {
         final long seq;
@@ -245,6 +272,12 @@ public final class TsdbSpool implements AutoCloseable {
             throw new TsdbException(Status.ERR_IO, "failed to open spool directory: " + spoolDir, e);
         }
 
+        for (Map.Entry<String, LossyConfig> fe : opts.filters().entrySet()) {
+            this.filters.put(fe.getKey(), new FilterState(SeriesFilter.of(fe.getValue())));
+            this.filterConfigs.put(fe.getKey(), new FilterConfigEntry(fe.getValue(), Long.MAX_VALUE));
+        }
+        this.hasFilters = !this.filters.isEmpty();
+
         this.drainerThread = new Thread(this::drainerLoop, "tsdb-spool-drainer");
         this.drainerThread.setDaemon(true);
         this.drainerThread.start();
@@ -298,6 +331,118 @@ public final class TsdbSpool implements AutoCloseable {
     }
 
     /**
+     * Registers (or clears when {@code filterCfg} is {@code null}) a client-side deadband or swinging-door filter for
+     * {@code series}. Filtered float32/float64 writes are reduced before entering the spool, pending swinging-door
+     * points are flushed on {@link #flush()} and {@link #close()}, and the drainer declares the filter metadata on
+     * the server when creating or resolving the series (including when a series was already cached before this call,
+     * and retaining the declaration until already-queued filtered frames drain after clearing).
+     *
+     * <p><b>Durability note.</b> With a {@link LossyMode#SWINGDOOR} filter active, the latest pending point stays in
+     * memory until the next corner, {@code maxGapMs}, {@link #flush()}, or {@link #close()}, even when
+     * {@link SpoolOptions#fsync(boolean) fsync(true)} and {@link SpoolOptions#memBytes(long) memBytes(0)} are set.
+     * Registrations are in memory per spool instance; pass filters via {@link SpoolOptions#filter(String, LossyConfig)}
+     * when reopening a spool with queued filtered frames so the drainer declares them before draining. When changing
+     * between two different filter configs on the same series, call {@link #flush()} first so earlier queued frames
+     * drain under their original filter declaration.
+     *
+     * @param series series name (non-empty UTF-8 without NUL, up to 65535 bytes)
+     * @param filterCfg declared filter config ({@link LossyMode#DEADBAND} or {@link LossyMode#SWINGDOOR}), or
+     *     {@code null} to clear
+     * @throws TsdbException if the spool is closed or flushing a replaced filter fails
+     */
+    public void setFilter(String series, LossyConfig filterCfg) throws TsdbException {
+        Objects.requireNonNull(series, "series");
+        byte[] nameBytes = series.getBytes(StandardCharsets.UTF_8);
+        if (nameBytes.length == 0 || nameBytes.length > 65_535 || containsZero(nameBytes))
+            throw new IllegalArgumentException("invalid series name");
+        SeriesFilter next = filterCfg != null ? SeriesFilter.of(filterCfg) : null;
+        lock.lock();
+        try {
+            if (closed)
+                throw new TsdbException(Status.ERR_STOPPED, "spool is closed", null);
+            FilterState prev = filters.get(series);
+            if (prev != null && prev.filter.hasPending() && !failed)
+                flushFilterLocked(series, prev);
+            if (next != null) {
+                filters.put(series, new FilterState(next));
+                filterConfigs.put(series, new FilterConfigEntry(filterCfg, Long.MAX_VALUE));
+            } else {
+                filters.remove(series);
+                FilterConfigEntry old = filterConfigs.get(series);
+                if (old != null) {
+                    long lastQueued = nextSeq > 1 ? nextSeq - 1 : 0;
+                    if (queuedRecords > 0 && ackedSeq < lastQueued)
+                        filterConfigs.put(series, new FilterConfigEntry(old.config(), lastQueued));
+                    else
+                        filterConfigs.remove(series);
+                }
+            }
+            hasFilters = !filters.isEmpty();
+        } catch (IOException e) {
+            throw new TsdbException(Status.ERR_IO, "spool disk write failed", e);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void flushFilterLocked(String series, FilterState fs) throws IOException {
+        if (!fs.filter.hasPending())
+            return;
+        long[] tsOut = new long[1];
+        double[] valOut = new double[1];
+        boolean[] kept = new boolean[1];
+        fs.filter.flush((t, v, isNull) -> {
+            tsOut[0] = t;
+            valOut[0] = v;
+            kept[0] = true;
+        });
+        fs.version++;
+        if (!kept[0])
+            return;
+        Column col = fs.lastType == ValueType.FLOAT32
+                ? Column.ofFloats((float) valOut[0])
+                : Column.ofDoubles(valOut[0]);
+        byte[] nameBytes = series.getBytes(StandardCharsets.UTF_8);
+        byte[] pathBytes = fs.lastPath.getBytes(StandardCharsets.UTF_8);
+        byte[] frame = encodeFrameUnseq(nameBytes, pathBytes, tsOut, col, compression);
+        enqueueFrameImmediateLocked(frame);
+    }
+
+    private void flushAllFiltersLocked() throws IOException {
+        if (filters.isEmpty())
+            return;
+        for (Map.Entry<String, FilterState> e : filters.entrySet()) {
+            flushFilterLocked(e.getKey(), e.getValue());
+        }
+    }
+
+    private void enqueueFrameImmediateLocked(byte[] frame) throws IOException {
+        long flen = frame.length;
+        if (flen > maxBytes) {
+            droppedRecords++;
+            droppedBytes += flen;
+            return;
+        }
+        long cur = memBytes + diskBytes;
+        if (cur + flen > maxBytes && fullPolicy != SpoolPolicy.BLOCK)
+            evictOldestLocked(cur + flen - maxBytes);
+        long seq = nextSeq++;
+        stampFrameSeq(frame, seq);
+        boolean wasEmpty = (queuedRecords == 0);
+        if (memLimit > 0 && memBytes + flen <= memLimit) {
+            ring.addLast(new MemRec(seq, frame));
+            memBytes += flen;
+        } else {
+            if (!ring.isEmpty())
+                spillRingToDiskLocked(false);
+            appendFrameToDiskLocked(frame, 1L);
+        }
+        queuedRecords++;
+        if (wasEmpty)
+            drainCv.signal();
+    }
+
+    /**
      * Enqueues typed samples for {@code series} in volume {@code path} ({@code null} for the default volume).
      *
      * @param series series name
@@ -329,9 +474,11 @@ public final class TsdbSpool implements AutoCloseable {
                 throw new IllegalArgumentException("timestamp Long.MAX_VALUE is reserved");
         }
 
-        byte[] frame = encodeFrameUnseq(nameBytes, pathBytes, timestamps, values, compression);
-        long flen = frame.length;
-        if (flen > maxBytes) {
+        boolean needFilter = hasFilters
+                && (values.type() == ValueType.FLOAT32 || values.type() == ValueType.FLOAT64);
+        byte[] frame = needFilter ? null : encodeFrameUnseq(nameBytes, pathBytes, timestamps, values, compression);
+        long flen = frame != null ? frame.length : 0L;
+        if (frame != null && flen > maxBytes) {
             throw new TsdbException(Status.ERR_INVALID,
                     "encoded record (" + flen + " bytes) exceeds maxBytes (" + maxBytes + ")", null);
         }
@@ -343,28 +490,68 @@ public final class TsdbSpool implements AutoCloseable {
             if (failed)
                 throw failedException();
 
-            if (!ring.isEmpty() && (memBytes + flen > memLimit || memBytes + diskBytes + flen > maxBytes)) {
-                spillRingToDiskLocked(false);
-            }
+            FilterState committedFs = null;
+            SeriesFilter.State committedState = null;
+            long draftVer = -1L;
 
-            if (fullPolicy == SpoolPolicy.BLOCK) {
-                while (!closed && !failed && memBytes + diskBytes + flen > maxBytes) {
-                    try {
-                        spaceCv.await();
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new TsdbException(Status.ERR_STOPPED, "interrupted waiting for spool space", e);
+            while (true) {
+                if (frame == null) {
+                    FilterState fs = filters.get(series);
+                    if (fs != null) {
+                        SeriesFilter draft = fs.filter.copy();
+                        SeriesFilter.FilteredColumn kept = draft.filterColumn(timestamps, values, false);
+                        draftVer = fs.version;
+                        committedFs = fs;
+                        committedState = draft.snapshot();
+                        if (kept.size() == 0) {
+                            fs.filter.restore(committedState);
+                            fs.lastPath = path != null ? path : "";
+                            fs.lastType = values.type();
+                            fs.version++;
+                            return;
+                        }
+                        frame = encodeFrameUnseq(nameBytes, pathBytes, kept.timestamps(), kept.values(), compression);
+                    } else {
+                        committedFs = null;
+                        committedState = null;
+                        frame = encodeFrameUnseq(nameBytes, pathBytes, timestamps, values, compression);
+                    }
+                    flen = frame.length;
+                    if (flen > maxBytes) {
+                        throw new TsdbException(Status.ERR_INVALID,
+                                "encoded record (" + flen + " bytes) exceeds maxBytes (" + maxBytes + ")", null);
                     }
                 }
-                if (closed)
-                    throw new TsdbException(Status.ERR_STOPPED, "spool is closed", null);
-                if (failed)
-                    throw failedException();
-            } else {
-                long cur = memBytes + diskBytes;
-                if (cur + flen > maxBytes) {
-                    evictOldestLocked(cur + flen - maxBytes);
+
+                if (!ring.isEmpty() && (memBytes + flen > memLimit || memBytes + diskBytes + flen > maxBytes)) {
+                    spillRingToDiskLocked(false);
                 }
+
+                if (fullPolicy == SpoolPolicy.BLOCK && memBytes + diskBytes + flen > maxBytes) {
+                    while (!closed && !failed && memBytes + diskBytes + flen > maxBytes) {
+                        try {
+                            spaceCv.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new TsdbException(Status.ERR_STOPPED, "interrupted waiting for spool space", e);
+                        }
+                    }
+                    if (closed)
+                        throw new TsdbException(Status.ERR_STOPPED, "spool is closed", null);
+                    if (failed)
+                        throw failedException();
+                    // If another thread mutated this series' filter while we waited, re-filter against the latest state.
+                    if (committedFs != null && (filters.get(series) != committedFs || committedFs.version != draftVer)) {
+                        frame = null;
+                        continue;
+                    }
+                } else if (fullPolicy != SpoolPolicy.BLOCK) {
+                    long cur = memBytes + diskBytes;
+                    if (cur + flen > maxBytes) {
+                        evictOldestLocked(cur + flen - maxBytes);
+                    }
+                }
+                break;
             }
 
             long seq = nextSeq++;
@@ -378,6 +565,13 @@ public final class TsdbSpool implements AutoCloseable {
                 if (!ring.isEmpty())
                     spillRingToDiskLocked(false);
                 appendFrameToDiskLocked(frame, 1L);
+            }
+
+            if (committedFs != null) {
+                committedFs.filter.restore(committedState);
+                committedFs.lastPath = path != null ? path : "";
+                committedFs.lastType = values.type();
+                committedFs.version++;
             }
 
             queuedRecords++;
@@ -417,6 +611,13 @@ public final class TsdbSpool implements AutoCloseable {
 
         lock.lock();
         try {
+            if (!closed && !failed && hasFilters) {
+                try {
+                    flushAllFiltersLocked();
+                } catch (IOException e) {
+                    throw new TsdbException(Status.ERR_IO, "spool disk write failed", e);
+                }
+            }
             long targetSeq = nextSeq > 1 ? nextSeq - 1 : 0;
             if (queuedRecords > 0 && ackedSeq < targetSeq) {
                 flushNudge = true;
@@ -497,6 +698,14 @@ public final class TsdbSpool implements AutoCloseable {
         try {
             first = !closed;
             if (!closed) {
+                if (!failed && hasFilters) {
+                    try {
+                        flushAllFiltersLocked();
+                    } catch (IOException e) {
+                        if (!failed)
+                            failLocked("flush filters on close", e);
+                    }
+                }
                 closed = true;
                 // the promise of close(): every record still queued is on disk, durable (syncSegmentsLocked); a
                 // failed spool writes nothing more, its reopen recovers from what is on disk
@@ -1942,6 +2151,9 @@ public final class TsdbSpool implements AutoCloseable {
             long batchRejected) {
         if (upToSeq > ackedSeq)
             ackedSeq = upToSeq;
+        if (!filterConfigs.isEmpty()) {
+            filterConfigs.entrySet().removeIf(e -> ackedSeq >= e.getValue().retainUntilSeq());
+        }
         boolean unlinked = false;
         long diskPopped = 0;
         long popped = 0;
@@ -2130,17 +2342,28 @@ public final class TsdbSpool implements AutoCloseable {
 
     // ------------------------------------------------------------------ drainer network send
 
-    private static void sendRows(TsdbClient conn, Map<SeriesKey, Long> cache, String name, String path, ValueType vt,
+    private void sendRows(TsdbClient conn, Map<SeriesKey, CachedSeries> cache, String name, String path, ValueType vt,
             long[] ts, byte[] valsLe, byte[] valid) throws TsdbException {
         SeriesKey key = new SeriesKey(name, vt, path);
-        Long sidObj = cache.get(key);
+        FilterConfigEntry fe = (vt == ValueType.FLOAT32 || vt == ValueType.FLOAT64)
+                ? filterConfigs.get(name) : null;
+        LossyConfig fcfg = fe != null ? fe.config() : null;
+        CachedSeries cached = cache.get(key);
         long sid;
-        if (sidObj != null) {
-            sid = sidObj;
+        if (cached != null) {
+            sid = cached.id();
+            if (fcfg != null && !sameFilter(cached.declared(), fcfg)) {
+                LossyConfig cur = conn.seriesLossy(sid);
+                if (!sameFilter(cur, fcfg))
+                    conn.declareFilter(sid, fcfg);
+                cache.put(key, new CachedSeries(sid, fcfg));
+            }
         } else {
             String pathArg = path.isEmpty() ? null : path;
             try {
-                sid = conn.seriesCreate(name, vt, pathArg);
+                sid = fcfg != null
+                        ? conn.createSeriesFiltered(name, vt, pathArg, 0, fcfg)
+                        : conn.seriesCreate(name, vt, pathArg);
             } catch (TsdbException e) {
                 if (e.status() == Status.ERR_INVALID) {
                     /* Existing series may carry flags (e.g. SERIES_UNIQUE_TS); accept if type matches.
@@ -2150,6 +2373,11 @@ public final class TsdbSpool implements AutoCloseable {
                         long existing = conn.series(name, false);
                         if (conn.seriesType(existing) == vt) {
                             sid = existing;
+                            if (fcfg != null) {
+                                LossyConfig cur = conn.seriesLossy(existing);
+                                if (!sameFilter(cur, fcfg))
+                                    conn.declareFilter(existing, fcfg);
+                            }
                         } else {
                             throw e;
                         }
@@ -2162,7 +2390,7 @@ public final class TsdbSpool implements AutoCloseable {
                     throw e;
                 }
             }
-            cache.put(key, sid);
+            cache.put(key, new CachedSeries(sid, fcfg));
         }
 
         int n = ts.length;
@@ -2229,7 +2457,7 @@ public final class TsdbSpool implements AutoCloseable {
         conn.insertSeriesValues(sid, ts, col);
     }
 
-    private static void sendSingleFrames(TsdbClient conn, Map<SeriesKey, Long> cache, List<ParsedHeader> batch)
+    private void sendSingleFrames(TsdbClient conn, Map<SeriesKey, CachedSeries> cache, List<ParsedHeader> batch)
             throws TsdbException, LocalCorruptException, Compressor.UnavailableException {
         ParsedHeader first = batch.get(0);
         int totalRows = 0;
@@ -2276,7 +2504,7 @@ public final class TsdbSpool implements AutoCloseable {
         }
     }
 
-    private static BatchDrainResult sendBatchFrame(TsdbClient conn, Map<SeriesKey, Long> cache, ParsedHeader frame)
+    private BatchDrainResult sendBatchFrame(TsdbClient conn, Map<SeriesKey, CachedSeries> cache, ParsedHeader frame)
             throws TsdbException, LocalCorruptException, Compressor.UnavailableException {
         byte[] p = frame.payload;
         int rawLen = getIntLe(p, frame.bodyOff);
@@ -2364,7 +2592,7 @@ public final class TsdbSpool implements AutoCloseable {
 
     private static boolean isPermanentRecordError(TsdbException e) {
         int s = e.status();
-        return s == Status.ERR_DROPPED || s == Status.ERR_INVALID;
+        return s == Status.ERR_DROPPED || s == Status.ERR_SUMMARIZED || s == Status.ERR_INVALID;
     }
 
     private long jitterBackoffMs(long baseMs, long[] rng) {
@@ -2407,7 +2635,7 @@ public final class TsdbSpool implements AutoCloseable {
 
     private void drainerLoop() {
         TsdbClient conn = null;
-        Map<SeriesKey, Long> cache = new HashMap<>();
+        Map<SeriesKey, CachedSeries> cache = new HashMap<>();
         long backoffMs = initialBackoffMs;
         long[] rng = new long[] { System.nanoTime() ^ 0x9e3779b97f4a7c15L };
         if (rng[0] == 0)

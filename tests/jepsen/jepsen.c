@@ -4901,10 +4901,18 @@ static void *nemesis_thread(void *arg)
         } else if (wal_sync_ms > 0 && (!strcmp(nemesis, "power") || !strcmp(nemesis, "kill")) && !mnap &&
                    !idle_mutant_long) {
             /* Hold back deletes/replaces/large-inserts for the tail of the nap so mt_flush does not sync the WAL
-             * out from under flusher_main's periodic sync timer right before the cut lands. */
+             * out from under flusher_main's periodic sync timer right before the cut lands. Keep at least the
+             * periodic loss window (wal_sync_ms + slack_ms) plus 200 ms of quiet small-only writes so a late sync
+             * is always exposed past the window. */
+            int slack_ms = wal_sync_ms / 2;
+            if (slack_ms < 150)
+                slack_ms = 150;
+            if (slack_ms > 250)
+                slack_ms = 250;
+            useconds_t min_quiet_us = (useconds_t)(wal_sync_ms + slack_ms + 200) * 1000u;
             useconds_t quiet_us = total_us / 2;
-            if (quiet_us < 200000)
-                quiet_us = total_us > 200000 ? 200000 : total_us;
+            if (quiet_us < min_quiet_us)
+                quiet_us = total_us > min_quiet_us ? min_quiet_us : total_us;
             useconds_t first_us = total_us - quiet_us;
             if (first_us > 0)
                 nap(first_us, watch);
@@ -6018,9 +6026,12 @@ static int check(const uint32_t *final)
     uint64_t durable_before_cut = 0, window_acked = 0;
     if (wal_sync_ms > 0) {
         load_cuts(&cuts, &ncuts);
+        /* Scheduling and fsync jitter under crashfs on shared CI runners has been observed to reach 60.3 ms before a
+         * cut with wal_sync_ms=10 (just over the previous 50 ms floor). A 150 ms floor absorbs virtualized fsync
+         * spikes while still leaving >800 ms margin to catch the 100x-late (1000 ms) selftest. */
         slack_ms = wal_sync_ms / 2;
-        if (slack_ms < 50)
-            slack_ms = 50;
+        if (slack_ms < 150)
+            slack_ms = 150;
         if (slack_ms > 250)
             slack_ms = 250;
         int64_t win_ns = (int64_t)(wal_sync_ms + slack_ms) * 1000000LL;

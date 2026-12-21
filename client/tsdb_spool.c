@@ -1066,6 +1066,34 @@ typedef struct sid_cache {
     sid_entry *buckets[SID_BUCKETS];
 } sid_cache;
 
+#define FILTER_BUCKETS 128
+
+typedef struct spool_filter_entry {
+    char *series;
+    size_t series_len;
+    char *last_path;
+    tsdb_type last_type;
+    bool has_last_type;
+    bool busy;
+    tsdb_filter_cfg cfg;
+    tsdb_filter filter;
+    struct spool_filter_entry *next;
+} spool_filter_entry;
+
+typedef struct spool_pending_rec {
+    char *series;
+    char *path;
+    tsdb_type type;
+    int64_t ts;
+    double val;
+} spool_pending_rec;
+
+enum {
+    SPOOL_ENQ_DEFAULT = 0,
+    SPOOL_ENQ_DEADLINE = 1,
+    SPOOL_ENQ_CLOSE_FORCE = 2,
+};
+
 struct tsdbc_spool {
     /* immutable configuration (set on open) */
     char *nodes;
@@ -1143,7 +1171,98 @@ struct tsdbc_spool {
     /* background drainer */
     pthread_t drainer;
     bool drainer_started;
+
+    /* per-series client-side deadband / swinging-door filters (guarded by mu) */
+    pthread_cond_t filter_cv;
+    spool_filter_entry *filter_buckets[FILTER_BUCKETS];
+    size_t filter_count;
+    uint64_t filter_gen;
 };
+
+static size_t filter_hash(const char *series, size_t nlen)
+{
+    uint64_t h = 14695981039346656037ull;
+    const uint8_t *b = (const uint8_t *)series;
+    for (size_t i = 0; i < nlen; i++) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return (size_t)(h & (FILTER_BUCKETS - 1));
+}
+
+static spool_filter_entry *find_filter_locked(tsdbc_spool *s, const char *series, size_t nlen)
+{
+    if (s->filter_count == 0)
+        return NULL;
+    size_t b = filter_hash(series, nlen);
+    for (spool_filter_entry *e = s->filter_buckets[b]; e; e = e->next) {
+        if (e->series_len == nlen && memcmp(e->series, series, nlen) == 0)
+            return e;
+    }
+    return NULL;
+}
+
+static bool any_filter_busy_locked(const tsdbc_spool *s)
+{
+    if (s->filter_count == 0)
+        return false;
+    for (size_t b = 0; b < FILTER_BUCKETS; b++) {
+        for (const spool_filter_entry *e = s->filter_buckets[b]; e; e = e->next) {
+            if (e->busy)
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool get_filter_cfg(tsdbc_spool *s, const char *series, size_t nlen, tsdb_filter_cfg *out)
+{
+    bool found = false;
+    pthread_mutex_lock(&s->mu);
+    spool_filter_entry *e = find_filter_locked(s, series, nlen);
+    if (e) {
+        *out = e->cfg;
+        found = true;
+    }
+    pthread_mutex_unlock(&s->mu);
+    return found;
+}
+
+static void free_filter_entry(spool_filter_entry *e)
+{
+    if (!e)
+        return;
+    free(e->series);
+    free(e->last_path);
+    free(e);
+}
+
+static void unlink_filter_locked(tsdbc_spool *s, size_t b, spool_filter_entry *e)
+{
+    spool_filter_entry **pp = &s->filter_buckets[b];
+    while (*pp && *pp != e)
+        pp = &(*pp)->next;
+    if (*pp == e) {
+        *pp = e->next;
+        s->filter_count--;
+        free_filter_entry(e);
+        s->filter_gen++;
+    }
+}
+
+static void free_filters_locked(tsdbc_spool *s)
+{
+    for (size_t b = 0; b < FILTER_BUCKETS; b++) {
+        spool_filter_entry *e = s->filter_buckets[b];
+        while (e) {
+            spool_filter_entry *nx = e->next;
+            free_filter_entry(e);
+            e = nx;
+        }
+        s->filter_buckets[b] = NULL;
+    }
+    s->filter_count = 0;
+}
 
 /* ------------------------------------------------------------------ sid_cache */
 
@@ -2171,9 +2290,9 @@ static void ack_up_to_locked(tsdbc_spool *s, uint64_t up_to_seq, bool rejected, 
 
 /* ------------------------------------------------------------------ drainer network send */
 
-static int send_rows_to_conn(tsdbc *conn, sid_cache *cache, const uint8_t *name_bytes, uint16_t name_len,
-                             const uint8_t *path_bytes, uint16_t path_len, tsdb_type type, const int64_t *ts,
-                             const uint8_t *vals_le, const uint8_t *valid, size_t n)
+static int send_rows_to_conn(tsdbc_spool *s, tsdbc *conn, sid_cache *cache, const uint8_t *name_bytes,
+                             uint16_t name_len, const uint8_t *path_bytes, uint16_t path_len, tsdb_type type,
+                             const int64_t *ts, const uint8_t *vals_le, const uint8_t *valid, size_t n)
 {
     char *name = malloc((size_t)name_len + 1);
     if (!name)
@@ -2194,24 +2313,96 @@ static int send_rows_to_conn(tsdbc *conn, sid_cache *cache, const uint8_t *name_
 
     tsdb_sid sid = TSDB_SID_NONE;
     if (!sid_cache_get(cache, name, name_len, type, path ? path : "", path_len, &sid)) {
-        int rc = tsdbc_series_create(conn, name, type, path, &sid);
-        if (rc == TSDB_ERR_INVALID) {
-            /* Existing series may carry flags (e.g. TSDB_SERIES_UNIQUE_TS); accept if type matches.
-             * Preserve the original TSDB_ERR_INVALID on NOTFOUND/INVALID so permanent rejections
-             * (e.g. invalid volume path on a non-existent series) never turn into endless retries,
-             * while propagating transient lookup errors (e.g. IO/UNAVAILABLE) so the drainer retries. */
-            int lrc = tsdbc_series(conn, name, 0, &sid);
-            if (lrc == 0) {
-                tsdb_type actual = TSDB_FLOAT32;
-                int trc = tsdbc_series_type(conn, sid, &actual);
-                if (trc == 0) {
-                    if (actual == type)
-                        rc = 0;
-                } else if (trc != TSDB_ERR_NOTFOUND && trc != TSDB_ERR_INVALID) {
-                    rc = trc;
+        tsdb_filter_cfg fcfg;
+        bool has_filter =
+            (type == TSDB_FLOAT32 || type == TSDB_FLOAT64) && get_filter_cfg(s, name, name_len, &fcfg);
+        if (has_filter && tsdbc_server_version(conn) < 17) {
+            fprintf(stderr,
+                    "tsdb_spool: server speaks protocol %u (< 17); inserting filtered series %s without "
+                    "server-side filter declaration\n",
+                    tsdbc_server_version(conn), name);
+            has_filter = false;
+        }
+        int rc;
+        if (has_filter) {
+            tsdb_lossy lossy;
+            (void)tsdb_filter_cfg_to_lossy(&fcfg, TSDB_LOSSY_TS_ALL, &lossy);
+            rc = tsdbc_series_create_lossy(conn, name, type, path, 0, &lossy, &sid);
+            if (rc == TSDB_ERR_INVALID) {
+                /* Existing series (lossless, different flags, or different lossy history).
+                 * Look it up; if type matches, declare the filter from the earliest timestamp in this
+                 * batch so spooled backlog rows are properly flagged by queries. */
+                int64_t first_ts = TSDB_LOSSY_TS_NOW;
+                if (n > 0) {
+                    first_ts = ts[0];
+                    for (size_t ti = 1; ti < n; ti++) {
+                        if (ts[ti] < first_ts)
+                            first_ts = ts[ti];
+                    }
                 }
-            } else if (lrc != TSDB_ERR_NOTFOUND && lrc != TSDB_ERR_INVALID) {
-                rc = lrc;
+                int lrc = tsdbc_series(conn, name, 0, &sid);
+                if (lrc == 0) {
+                    tsdb_type actual = TSDB_FLOAT32;
+                    int trc = tsdbc_series_type(conn, sid, &actual);
+                    if (trc == 0) {
+                        if (actual == type) {
+                            tsdb_lossy cur;
+                            int grc = tsdbc_series_lossy(conn, sid, &cur);
+                            if (grc == 0) {
+                                if (cur.mode == lossy.mode && cur.band == lossy.band &&
+                                    cur.max_gap_ms == lossy.max_gap_ms) {
+                                    rc = 0;
+                                } else {
+                                    tsdb_lossy eff_lossy = lossy;
+                                    eff_lossy.from_ts = first_ts;
+                                    int64_t eff = 0;
+                                    rc = tsdbc_series_set_lossy(conn, sid, &eff_lossy, &eff);
+                                    if (rc == TSDB_ERR_INVALID && first_ts != TSDB_LOSSY_TS_NOW) {
+                                        /* History already has a later entry (even if reset to NONE); fall back to NOW. */
+                                        eff_lossy.from_ts = TSDB_LOSSY_TS_NOW;
+                                        rc = tsdbc_series_set_lossy(conn, sid, &eff_lossy, &eff);
+                                    }
+                                    if (rc == TSDB_ERR_INVALID) {
+                                        /* History full or server refused declaration; type already matched,
+                                         * so insert rows rather than silently discarding user data. */
+                                        fprintf(stderr,
+                                                "tsdb_spool: could not declare filter on existing series %s: %s "
+                                                "(inserting rows)\n",
+                                                name, tsdbc_strerror(rc));
+                                        rc = 0;
+                                    }
+                                }
+                            } else if (grc != TSDB_ERR_NOTFOUND && grc != TSDB_ERR_INVALID) {
+                                rc = grc;
+                            }
+                        }
+                    } else if (trc != TSDB_ERR_NOTFOUND && trc != TSDB_ERR_INVALID) {
+                        rc = trc;
+                    }
+                } else if (lrc != TSDB_ERR_NOTFOUND && lrc != TSDB_ERR_INVALID) {
+                    rc = lrc;
+                }
+            }
+        } else {
+            rc = tsdbc_series_create(conn, name, type, path, &sid);
+            if (rc == TSDB_ERR_INVALID) {
+                /* Existing series may carry flags (e.g. TSDB_SERIES_UNIQUE_TS); accept if type matches.
+                 * Preserve the original TSDB_ERR_INVALID on NOTFOUND/INVALID so permanent rejections
+                 * (e.g. invalid volume path on a non-existent series) never turn into endless retries,
+                 * while propagating transient lookup errors (e.g. IO/UNAVAILABLE) so the drainer retries. */
+                int lrc = tsdbc_series(conn, name, 0, &sid);
+                if (lrc == 0) {
+                    tsdb_type actual = TSDB_FLOAT32;
+                    int trc = tsdbc_series_type(conn, sid, &actual);
+                    if (trc == 0) {
+                        if (actual == type)
+                            rc = 0;
+                    } else if (trc != TSDB_ERR_NOTFOUND && trc != TSDB_ERR_INVALID) {
+                        rc = trc;
+                    }
+                } else if (lrc != TSDB_ERR_NOTFOUND && lrc != TSDB_ERR_INVALID) {
+                    rc = lrc;
+                }
             }
         }
         if (rc != 0) {
@@ -2275,7 +2466,7 @@ static int send_rows_to_conn(tsdbc *conn, sid_cache *cache, const uint8_t *name_
     return rc;
 }
 
-static int send_single_frames(tsdbc *conn, sid_cache *cache, const peek_frame *frames, size_t nframes)
+static int send_single_frames(tsdbc_spool *s, tsdbc *conn, sid_cache *cache, const peek_frame *frames, size_t nframes)
 {
     const parsed_hdr *head = &frames[0].hdr;
     size_t total_rows = 0;
@@ -2323,8 +2514,8 @@ static int send_single_frames(tsdbc *conn, sid_cache *cache, const peek_frame *f
     }
 
     if (rc == 0) {
-        rc = send_rows_to_conn(conn, cache, head->name, head->name_len, head->path, head->path_len, head->type, ts_all,
-                               vals_all, valid_all, total_rows);
+        rc = send_rows_to_conn(s, conn, cache, head->name, head->name_len, head->path, head->path_len, head->type,
+                               ts_all, vals_all, valid_all, total_rows);
     }
 
     free(ts_all);
@@ -2335,7 +2526,7 @@ static int send_single_frames(tsdbc *conn, sid_cache *cache, const peek_frame *f
 
 static bool is_permanent_record_error(int rc)
 {
-    return rc == TSDB_ERR_DROPPED || rc == TSDB_ERR_INVALID;
+    return rc == TSDB_ERR_DROPPED || rc == TSDB_ERR_SUMMARIZED || rc == TSDB_ERR_INVALID;
 }
 
 /* Decompresses and drains a FLAG_BATCH frame series by series (permanent errors reject at
@@ -2343,8 +2534,8 @@ static bool is_permanent_record_error(int rc)
  * succeeded or was permanently rejected, setting *drained_out, *rejected_out, and *last_perm_err.
  * Returns SPOOL_ERR_LOCAL_CORRUPT on corrupt batch payload, or a transient/wire error code if the
  * connection or server failed mid-batch. */
-static int send_batch_frame(tsdbc *conn, sid_cache *cache, const peek_frame *frame, uint64_t *drained_out,
-                            uint64_t *rejected_out, int *last_perm_err)
+static int send_batch_frame(tsdbc_spool *sp, tsdbc *conn, sid_cache *cache, const peek_frame *frame,
+                            uint64_t *drained_out, uint64_t *rejected_out, int *last_perm_err)
 {
     *drained_out = 0;
     *rejected_out = 0;
@@ -2452,7 +2643,7 @@ static int send_batch_frame(tsdbc *conn, sid_cache *cache, const peek_frame *fra
             return SPOOL_ERR_LOCAL_CORRUPT;
         }
 
-        int rc = send_rows_to_conn(conn, cache, nm, nlen, pt, plen, vt, ts, vals, valid, nrows);
+        int rc = send_rows_to_conn(sp, conn, cache, nm, nlen, pt, plen, vt, ts, vals, valid, nrows);
         free(ts);
         free(vals);
         free(valid);
@@ -2618,6 +2809,7 @@ static void *drainer_main(void *arg)
     uint64_t next_idemp_seq = 0;
     uint64_t retry_base_seq = 0;
     uint32_t retry_attempt = 0;
+    uint64_t cached_filter_gen = 0;
     uint8_t spool_session[16];
     tsdbc_spool_random_session(spool_session);
     int backoff_ms = s->initial_backoff_ms;
@@ -2677,6 +2869,7 @@ static void *drainer_main(void *arg)
             (void)tsdbc_set_retry(conn, s->retry_budget_ms);
             (void)tsdbc_set_compression(conn, s->compression);
             sid_cache_clear(&cache);
+            cached_filter_gen = 0;
             backoff_ms = s->initial_backoff_ms;
             pthread_mutex_lock(&s->mu);
             s->connected = 1;
@@ -2699,6 +2892,10 @@ static void *drainer_main(void *arg)
             cur_base_seq = next_idemp_seq;
             cur_attempt = 0;
         }
+        if (s->filter_gen != cached_filter_gen) {
+            sid_cache_clear(&cache);
+            cached_filter_gen = s->filter_gen;
+        }
         s->in_flight_seq = (peek_rc == 0 && nbatch > 0) ? batch[nbatch - 1].seq : 0;
         pthread_mutex_unlock(&s->mu);
 
@@ -2713,7 +2910,7 @@ static void *drainer_main(void *arg)
         if (nbatch == 1 && (batch[0].hdr.flags & SPOOL_FLAG_BATCH)) {
             uint64_t b_drained = 0, b_rejected = 0;
             int perm_err = 0;
-            int rc = send_batch_frame(conn, &cache, &batch[0], &b_drained, &b_rejected, &perm_err);
+            int rc = send_batch_frame(s, conn, &cache, &batch[0], &b_drained, &b_rejected, &perm_err);
             uint64_t bseq = batch[0].seq;
             if (rc == 0) {
                 next_idemp_seq = tsdbc_spool_get_seq(conn);
@@ -2753,7 +2950,7 @@ static void *drainer_main(void *arg)
             continue;
         }
 
-        int rc = send_single_frames(conn, &cache, batch, nbatch);
+        int rc = send_single_frames(s, conn, &cache, batch, nbatch);
         if (rc == 0) {
             next_idemp_seq = tsdbc_spool_get_seq(conn);
             uint64_t last_seq = batch[nbatch - 1].seq;
@@ -2789,7 +2986,7 @@ static void *drainer_main(void *arg)
             for (size_t i = 0; i < nbatch; i++) {
                 uint64_t ibase = next_idemp_seq;
                 tsdbc_spool_set_seq(conn, ibase, 0);
-                int irc = send_single_frames(conn, &cache, &batch[i], 1);
+                int irc = send_single_frames(s, conn, &cache, &batch[i], 1);
                 if (irc == 0) {
                     next_idemp_seq = tsdbc_spool_get_seq(conn);
                     pthread_mutex_lock(&s->mu);
@@ -3094,6 +3291,7 @@ static void free_spool_struct(tsdbc_spool *s)
     free(s->opt_user);
     free(s->opt_password_file);
     free(s->opt_rdma_dev);
+    free_filters_locked(s);
     free(s->nodes);
     free(s->spool_dir);
     free(s);
@@ -3221,12 +3419,14 @@ int tsdbc_spool_open(const char *nodes, const tsdbc_spool_options *o, tsdbc_spoo
 
     pthread_mutex_init(&s->mu, NULL);
     init_timed_cond(&s->drain_cv);
-    pthread_cond_init(&s->space_cv, NULL);
+    init_timed_cond(&s->space_cv);
     init_timed_cond(&s->flush_cv);
     pthread_cond_init(&s->waiters_cv, NULL);
+    init_timed_cond(&s->filter_cv);
 
     rc = recover_directory(s);
     if (rc != 0) {
+        pthread_cond_destroy(&s->filter_cv);
         pthread_cond_destroy(&s->waiters_cv);
         pthread_cond_destroy(&s->flush_cv);
         pthread_cond_destroy(&s->space_cv);
@@ -3237,6 +3437,7 @@ int tsdbc_spool_open(const char *nodes, const tsdbc_spool_options *o, tsdbc_spoo
     }
 
     if (pthread_create(&s->drainer, NULL, drainer_main, s) != 0) {
+        pthread_cond_destroy(&s->filter_cv);
         pthread_cond_destroy(&s->waiters_cv);
         pthread_cond_destroy(&s->flush_cv);
         pthread_cond_destroy(&s->space_cv);
@@ -3250,8 +3451,9 @@ int tsdbc_spool_open(const char *nodes, const tsdbc_spool_options *o, tsdbc_spoo
     return 0;
 }
 
-int tsdbc_spool_write_values(tsdbc_spool *s, const char *series, const char *path, const int64_t *ts,
-                             const tsdb_values *values, size_t n)
+static int spool_write_values_raw_ex(tsdbc_spool *s, const char *series, const char *path, const int64_t *ts,
+                                     const tsdb_values *values, size_t n, int enq_mode, bool has_deadline,
+                                     int64_t deadline_ms)
 {
     if (!s || !series || !values)
         return TSDB_ERR_INVALID;
@@ -3283,9 +3485,10 @@ int tsdbc_spool_write_values(tsdbc_spool *s, const char *series, const char *pat
         return TSDB_ERR_INVALID;
     }
 
+    bool allow_closed = (enq_mode == SPOOL_ENQ_CLOSE_FORCE);
     pthread_mutex_lock(&s->mu);
-    if (s->closed || (s->failed && !SPOOL_MUT("wfailok"))) {
-        int crc = s->closed ? TSDB_ERR_STOPPED : TSDB_ERR_IO;
+    if ((!allow_closed && s->closed) || (s->failed && !SPOOL_MUT("wfailok"))) {
+        int crc = (!allow_closed && s->closed) ? TSDB_ERR_STOPPED : TSDB_ERR_IO;
         pthread_mutex_unlock(&s->mu);
         free(frame);
         return crc;
@@ -3303,13 +3506,33 @@ int tsdbc_spool_write_values(tsdbc_spool *s, const char *series, const char *pat
         }
     }
 
-    if (s->full_policy == TSDBC_SPOOL_BLOCK) {
+    if (enq_mode == SPOOL_ENQ_CLOSE_FORCE) {
+        /* Close flush bypasses max_bytes wait so tsdbc_spool_close() never hangs under
+         * TSDBC_SPOOL_BLOCK while still preserving the final pending point on disk. */
+    } else if (s->full_policy == TSDBC_SPOOL_BLOCK) {
         s->active_waiters++;
-        while (!s->closed && !s->failed && queued_bytes_locked(s) + frame_len > s->max_bytes)
-            pthread_cond_wait(&s->space_cv, &s->mu);
+        while (!s->closed && !s->failed && queued_bytes_locked(s) + frame_len > s->max_bytes) {
+            if (enq_mode == SPOOL_ENQ_DEADLINE && has_deadline) {
+                int64_t rem = deadline_ms - mono_ms();
+                if (rem <= 0) {
+                    rc = TSDB_ERR_IO;
+                    break;
+                }
+                struct timespec wts;
+                add_ms_cond(&wts, rem);
+                int wrc = pthread_cond_timedwait(&s->space_cv, &s->mu, &wts);
+                if (wrc == ETIMEDOUT && !s->closed && !s->failed &&
+                    queued_bytes_locked(s) + frame_len > s->max_bytes) {
+                    rc = TSDB_ERR_IO;
+                    break;
+                }
+            } else {
+                pthread_cond_wait(&s->space_cv, &s->mu);
+            }
+        }
         s->active_waiters--;
-        if (s->closed || (s->failed && !SPOOL_MUT("wfailok"))) {
-            int crc = s->closed ? TSDB_ERR_STOPPED : TSDB_ERR_IO;
+        if (rc != 0 || s->closed || (s->failed && !SPOOL_MUT("wfailok"))) {
+            int crc = rc != 0 ? rc : (s->closed ? TSDB_ERR_STOPPED : TSDB_ERR_IO);
             if (s->active_waiters == 0)
                 pthread_cond_signal(&s->waiters_cv);
             pthread_mutex_unlock(&s->mu);
@@ -3365,6 +3588,443 @@ int tsdbc_spool_write_values(tsdbc_spool *s, const char *series, const char *pat
     return 0;
 }
 
+static int flush_pending_record_ex(tsdbc_spool *s, spool_pending_rec *r, int enq_mode, bool has_deadline,
+                                   int64_t deadline_ms)
+{
+    int rc = 0;
+    if (r->type == TSDB_FLOAT32) {
+        float v = (float)r->val;
+        tsdb_values tv = {.type = TSDB_FLOAT32, .values = &v, .valid = NULL};
+        rc = spool_write_values_raw_ex(s, r->series, r->path, &r->ts, &tv, 1, enq_mode, has_deadline, deadline_ms);
+    } else if (r->type == TSDB_FLOAT64) {
+        double v = r->val;
+        tsdb_values tv = {.type = TSDB_FLOAT64, .values = &v, .valid = NULL};
+        rc = spool_write_values_raw_ex(s, r->series, r->path, &r->ts, &tv, 1, enq_mode, has_deadline, deadline_ms);
+    }
+    return rc;
+}
+
+static void free_pending_record(spool_pending_rec *r)
+{
+    free(r->series);
+    free(r->path);
+    r->series = NULL;
+    r->path = NULL;
+}
+
+/* Allocates metadata BEFORE flushing e->filter so OOM never drops a pending point.
+ * Returns 0 if no pending point, 1 if extracted into *out, or TSDB_ERR_NOMEM. */
+static int extract_pending_locked(spool_filter_entry *e, spool_pending_rec *out)
+{
+    memset(out, 0, sizeof *out);
+    if (!e->filter.has_pend || !e->has_last_type)
+        return 0;
+    char *sname = strdup(e->series);
+    char *spath = e->last_path ? strdup(e->last_path) : NULL;
+    if (!sname || (e->last_path && !spath)) {
+        free(sname);
+        free(spath);
+        return TSDB_ERR_NOMEM;
+    }
+    tsdb_filter_point pt;
+    if (tsdb_filter_flush(&e->filter, &pt, 1) != 1) {
+        free(sname);
+        free(spath);
+        return 0;
+    }
+    out->series = sname;
+    out->path = spath;
+    out->type = e->last_type;
+    out->ts = pt.ts;
+    out->val = pt.val;
+    return 1;
+}
+
+/* Called with s->mu held and s->active_waiters already incremented by tsdbc_spool_flush.
+ * Visits each registered filter series at most once, waiting only on that series' own busy flag. */
+static int flush_all_filters_locked(tsdbc_spool *s, bool has_deadline, int64_t deadline_ms)
+{
+    if (s->closed || s->failed)
+        return s->closed ? TSDB_ERR_STOPPED : TSDB_ERR_IO;
+    if (s->filter_count == 0)
+        return 0;
+
+    size_t nnames = s->filter_count;
+    char **names = calloc(nnames, sizeof *names);
+    if (!names)
+        return TSDB_ERR_NOMEM;
+    size_t idx = 0;
+    for (size_t b = 0; b < FILTER_BUCKETS && idx < nnames; b++) {
+        for (spool_filter_entry *e = s->filter_buckets[b]; e && idx < nnames; e = e->next) {
+            names[idx] = strdup(e->series);
+            if (!names[idx]) {
+                for (size_t j = 0; j < idx; j++)
+                    free(names[j]);
+                free(names);
+                return TSDB_ERR_NOMEM;
+            }
+            idx++;
+        }
+    }
+    nnames = idx;
+
+    int rc = 0;
+    for (size_t i = 0; i < nnames; i++) {
+        size_t slen = strlen(names[i]);
+        spool_filter_entry *e = find_filter_locked(s, names[i], slen);
+        while (e && e->busy && !s->closed && !s->failed) {
+            if (has_deadline) {
+                int64_t rem = deadline_ms - mono_ms();
+                if (rem <= 0) {
+                    rc = TSDB_ERR_IO;
+                    break;
+                }
+                struct timespec wts;
+                add_ms_cond(&wts, rem);
+                int wrc = pthread_cond_timedwait(&s->filter_cv, &s->mu, &wts);
+                if (wrc == ETIMEDOUT && !s->closed && !s->failed) {
+                    e = find_filter_locked(s, names[i], slen);
+                    if (e && e->busy) {
+                        rc = TSDB_ERR_IO;
+                        break;
+                    }
+                    continue;
+                }
+            } else {
+                pthread_cond_wait(&s->filter_cv, &s->mu);
+            }
+            e = find_filter_locked(s, names[i], slen);
+        }
+        if (rc != 0 || s->closed || s->failed) {
+            if (rc == 0)
+                rc = s->closed ? TSDB_ERR_STOPPED : TSDB_ERR_IO;
+            break;
+        }
+        if (!e || !e->filter.has_pend || !e->has_last_type)
+            continue;
+
+        tsdb_filter saved = e->filter;
+        spool_pending_rec rec;
+        int erc = extract_pending_locked(e, &rec);
+        if (erc < 0) {
+            rc = erc;
+            break;
+        }
+        if (erc == 0)
+            continue;
+        e->busy = true;
+        pthread_mutex_unlock(&s->mu);
+
+        int wrc = flush_pending_record_ex(s, &rec, SPOOL_ENQ_DEADLINE, has_deadline, deadline_ms);
+        free_pending_record(&rec);
+
+        pthread_mutex_lock(&s->mu);
+        e->busy = false;
+        if (wrc != 0)
+            e->filter = saved;
+        pthread_cond_broadcast(&s->filter_cv);
+        if (wrc != 0) {
+            rc = wrc;
+            break;
+        }
+        if (s->closed || s->failed) {
+            rc = s->closed ? TSDB_ERR_STOPPED : TSDB_ERR_IO;
+            break;
+        }
+    }
+
+    for (size_t i = 0; i < nnames; i++)
+        free(names[i]);
+    free(names);
+    return rc;
+}
+
+int tsdbc_spool_set_filter(tsdbc_spool *s, const char *series, const tsdb_filter_cfg *cfg)
+{
+    if (!s || !series)
+        return TSDB_ERR_INVALID;
+    size_t nlen = strlen(series);
+    if (nlen == 0 || nlen > 65535)
+        return TSDB_ERR_INVALID;
+    if (cfg) {
+        int vrc = tsdb_filter_cfg_validate(cfg);
+        if (vrc != 0)
+            return vrc;
+    }
+
+    size_t b = filter_hash(series, nlen);
+    pthread_mutex_lock(&s->mu);
+    if (s->closed) {
+        pthread_mutex_unlock(&s->mu);
+        return TSDB_ERR_STOPPED;
+    }
+
+    spool_filter_entry *e = find_filter_locked(s, series, nlen);
+    if (e && e->busy && !s->closed) {
+        s->active_waiters++;
+        while (e && e->busy && !s->closed) {
+            pthread_cond_wait(&s->filter_cv, &s->mu);
+            e = find_filter_locked(s, series, nlen);
+        }
+        s->active_waiters--;
+        if (s->closed && s->active_waiters == 0)
+            pthread_cond_signal(&s->waiters_cv);
+    }
+    if (s->closed) {
+        pthread_mutex_unlock(&s->mu);
+        return TSDB_ERR_STOPPED;
+    }
+
+    if (!cfg) {
+        if (!e) {
+            pthread_mutex_unlock(&s->mu);
+            return 0;
+        }
+        spool_pending_rec pending = {0};
+        int erc = 0;
+        tsdb_filter saved = e->filter;
+        if (!s->failed)
+            erc = extract_pending_locked(e, &pending);
+        if (erc < 0) {
+            pthread_mutex_unlock(&s->mu);
+            return erc;
+        }
+        if (erc == 1) {
+            e->busy = true;
+            s->active_waiters++;
+            pthread_mutex_unlock(&s->mu);
+            int wrc = flush_pending_record_ex(s, &pending, SPOOL_ENQ_DEFAULT, false, 0);
+            free_pending_record(&pending);
+            pthread_mutex_lock(&s->mu);
+            e->busy = false;
+            if (wrc != 0) {
+                e->filter = saved;
+                s->active_waiters--;
+                pthread_cond_broadcast(&s->filter_cv);
+                if (s->closed && s->active_waiters == 0)
+                    pthread_cond_signal(&s->waiters_cv);
+                pthread_mutex_unlock(&s->mu);
+                return wrc;
+            }
+            unlink_filter_locked(s, b, e);
+            s->active_waiters--;
+            pthread_cond_broadcast(&s->filter_cv);
+            if (s->closed && s->active_waiters == 0)
+                pthread_cond_signal(&s->waiters_cv);
+            pthread_mutex_unlock(&s->mu);
+            return 0;
+        }
+        unlink_filter_locked(s, b, e);
+        pthread_mutex_unlock(&s->mu);
+        return 0;
+    }
+
+    tsdb_filter_cfg norm = *cfg;
+    if (norm.band == 0.0)
+        norm.band = 0.0;
+
+    if (e) {
+        if (e->cfg.mode == norm.mode && e->cfg.band == norm.band && e->cfg.max_gap_ms == norm.max_gap_ms) {
+            pthread_mutex_unlock(&s->mu);
+            return 0;
+        }
+        spool_pending_rec pending = {0};
+        int erc = 0;
+        tsdb_filter saved = e->filter;
+        if (!s->failed)
+            erc = extract_pending_locked(e, &pending);
+        if (erc < 0) {
+            pthread_mutex_unlock(&s->mu);
+            return erc;
+        }
+        if (erc == 1) {
+            e->busy = true;
+            s->active_waiters++;
+            pthread_mutex_unlock(&s->mu);
+            int wrc = flush_pending_record_ex(s, &pending, SPOOL_ENQ_DEFAULT, false, 0);
+            free_pending_record(&pending);
+            pthread_mutex_lock(&s->mu);
+            e->busy = false;
+            if (wrc != 0) {
+                e->filter = saved;
+                s->active_waiters--;
+                pthread_cond_broadcast(&s->filter_cv);
+                if (s->closed && s->active_waiters == 0)
+                    pthread_cond_signal(&s->waiters_cv);
+                pthread_mutex_unlock(&s->mu);
+                return wrc;
+            }
+            e->cfg = norm;
+            (void)tsdb_filter_init(&e->filter, &norm);
+            s->filter_gen++;
+            s->active_waiters--;
+            pthread_cond_broadcast(&s->filter_cv);
+            if (s->closed && s->active_waiters == 0)
+                pthread_cond_signal(&s->waiters_cv);
+            pthread_mutex_unlock(&s->mu);
+            return 0;
+        }
+        e->cfg = norm;
+        (void)tsdb_filter_init(&e->filter, &norm);
+        s->filter_gen++;
+        pthread_mutex_unlock(&s->mu);
+        return 0;
+    }
+
+    e = calloc(1, sizeof *e);
+    if (!e) {
+        pthread_mutex_unlock(&s->mu);
+        return TSDB_ERR_NOMEM;
+    }
+    e->series = malloc(nlen + 1);
+    if (!e->series) {
+        free(e);
+        pthread_mutex_unlock(&s->mu);
+        return TSDB_ERR_NOMEM;
+    }
+    memcpy(e->series, series, nlen + 1);
+    e->series_len = nlen;
+    e->cfg = norm;
+    (void)tsdb_filter_init(&e->filter, &norm);
+    e->next = s->filter_buckets[b];
+    s->filter_buckets[b] = e;
+    s->filter_count++;
+    s->filter_gen++;
+    pthread_mutex_unlock(&s->mu);
+    return 0;
+}
+
+int tsdbc_spool_write_values(tsdbc_spool *s, const char *series, const char *path, const int64_t *ts,
+                             const tsdb_values *values, size_t n)
+{
+    if (!s || !series || !values)
+        return TSDB_ERR_INVALID;
+    size_t name_len = strlen(series);
+    if (name_len == 0 || name_len > 65535)
+        return TSDB_ERR_INVALID;
+    size_t path_len = path ? strlen(path) : 0;
+    if (path_len > 65535)
+        return TSDB_ERR_INVALID;
+    if (n == 0)
+        return 0;
+    if (!ts || !values->values)
+        return TSDB_ERR_INVALID;
+    if (!valid_value_type((uint8_t)values->type))
+        return TSDB_ERR_INVALID;
+    if (values->type == TSDB_FLOAT32 || values->type == TSDB_FLOAT64) {
+        for (size_t i = 0; i < n; i++) {
+            if (ts[i] == TSDB_TS_MAX)
+                return TSDB_ERR_INVALID;
+        }
+        pthread_mutex_lock(&s->mu);
+        spool_filter_entry *e = find_filter_locked(s, series, name_len);
+        if (e && e->busy && !s->closed && !s->failed) {
+            s->active_waiters++;
+            while (e && e->busy && !s->closed && !s->failed) {
+                pthread_cond_wait(&s->filter_cv, &s->mu);
+                e = find_filter_locked(s, series, name_len);
+            }
+            s->active_waiters--;
+            if (s->closed && s->active_waiters == 0)
+                pthread_cond_signal(&s->waiters_cv);
+        }
+        if (s->closed || (s->failed && !SPOOL_MUT("wfailok"))) {
+            int crc = s->closed ? TSDB_ERR_STOPPED : TSDB_ERR_IO;
+            pthread_mutex_unlock(&s->mu);
+            return crc;
+        }
+        if (e) {
+            if (n == SIZE_MAX) {
+                pthread_mutex_unlock(&s->mu);
+                return TSDB_ERR_INVALID;
+            }
+            size_t cap = n + 1;
+            bool need_valid = (values->valid != NULL);
+            size_t vbytes = need_valid ? ((cap + 7u) / 8u) : 0u;
+            int64_t *out_ts = malloc(cap * sizeof *out_ts);
+            uint8_t *out_valid = need_valid ? calloc(vbytes, 1) : NULL;
+            size_t w = (values->type == TSDB_FLOAT64) ? sizeof(double) : sizeof(float);
+            uint8_t *out_vals = malloc(cap * w);
+            bool same_path = (!path && !e->last_path) || (path && e->last_path && strcmp(path, e->last_path) == 0);
+            char *new_path = (!same_path && path) ? strdup(path) : NULL;
+            if (!out_ts || !out_vals || (need_valid && !out_valid) || (!same_path && path && !new_path)) {
+                pthread_mutex_unlock(&s->mu);
+                free(out_ts);
+                free(out_vals);
+                free(out_valid);
+                free(new_path);
+                return TSDB_ERR_NOMEM;
+            }
+            tsdb_filter saved = e->filter;
+            tsdb_type saved_type = e->last_type;
+            bool saved_has_type = e->has_last_type;
+            char *saved_path = e->last_path;
+            size_t nout = 0;
+            int frc;
+            if (values->type == TSDB_FLOAT64) {
+                frc = tsdb_filter_batch_f64(&e->filter, ts, (const double *)values->values, values->valid, n, false,
+                                            out_ts, (double *)out_vals, out_valid, cap, &nout);
+            } else {
+                frc = tsdb_filter_batch_f32(&e->filter, ts, (const float *)values->values, values->valid, n, false,
+                                            out_ts, (float *)out_vals, out_valid, cap, &nout);
+            }
+            if (frc != 0) {
+                e->filter = saved;
+                pthread_mutex_unlock(&s->mu);
+                free(out_ts);
+                free(out_vals);
+                free(out_valid);
+                free(new_path);
+                return frc;
+            }
+            e->last_type = values->type;
+            e->has_last_type = true;
+            if (!same_path)
+                e->last_path = new_path;
+            if (nout == 0) {
+                if (!same_path)
+                    free(saved_path);
+                pthread_mutex_unlock(&s->mu);
+                free(out_ts);
+                free(out_vals);
+                free(out_valid);
+                return 0;
+            }
+            e->busy = true;
+            s->active_waiters++;
+            pthread_mutex_unlock(&s->mu);
+
+            tsdb_values ov = {.type = values->type, .values = out_vals, .valid = out_valid};
+            int rc = spool_write_values_raw_ex(s, series, path, out_ts, &ov, nout, SPOOL_ENQ_DEFAULT, false, 0);
+
+            pthread_mutex_lock(&s->mu);
+            e->busy = false;
+            if (rc != 0) {
+                e->filter = saved;
+                e->last_type = saved_type;
+                e->has_last_type = saved_has_type;
+                if (!same_path) {
+                    e->last_path = saved_path;
+                    free(new_path);
+                }
+            } else if (!same_path) {
+                free(saved_path);
+            }
+            s->active_waiters--;
+            pthread_cond_broadcast(&s->filter_cv);
+            if (s->closed && s->active_waiters == 0)
+                pthread_cond_signal(&s->waiters_cv);
+            pthread_mutex_unlock(&s->mu);
+            free(out_ts);
+            free(out_vals);
+            free(out_valid);
+            return rc;
+        }
+        pthread_mutex_unlock(&s->mu);
+    }
+    return spool_write_values_raw_ex(s, series, path, ts, values, n, SPOOL_ENQ_DEFAULT, false, 0);
+}
+
 int tsdbc_spool_write(tsdbc_spool *s, const char *series, const int64_t *ts, const float *values, size_t n)
 {
     tsdb_values v = {.type = TSDB_FLOAT32, .values = values, .valid = NULL};
@@ -3378,13 +4038,27 @@ int tsdbc_spool_flush(tsdbc_spool *s, int timeout_ms)
     int64_t deadline = timeout_ms >= 0 ? mono_ms() + timeout_ms : 0;
 
     pthread_mutex_lock(&s->mu);
+    s->active_waiters++;
+    /* Wake the drainer before flushing filters so a BLOCK flush waiting on space_cv
+     * triggers an immediate reconnect instead of sleeping the drainer's full backoff. */
+    if (s->queued_records > 0) {
+        s->flush_nudge = true;
+        pthread_cond_signal(&s->drain_cv);
+    }
+    int frc = flush_all_filters_locked(s, timeout_ms >= 0, deadline);
+    if (frc == TSDB_ERR_IO || frc == TSDB_ERR_STOPPED) {
+        s->active_waiters--;
+        if (s->closed && s->active_waiters == 0)
+            pthread_cond_signal(&s->waiters_cv);
+        pthread_mutex_unlock(&s->mu);
+        return frc;
+    }
     uint64_t target_seq = s->next_seq > 1 ? s->next_seq - 1 : 0;
     if (s->queued_records > 0 && s->acked_seq < target_seq) {
         s->flush_nudge = true;
         pthread_cond_signal(&s->drain_cv);
     }
     int rc = 0;
-    s->active_waiters++;
 #ifdef TSDBC_TEST_HOOKS
     if (tsdbc_test_spool_flush_hook) {
         pthread_mutex_unlock(&s->mu);
@@ -3437,7 +4111,7 @@ int tsdbc_spool_flush(tsdbc_spool *s, int timeout_ms)
     if (s->closed && s->active_waiters == 0)
         pthread_cond_signal(&s->waiters_cv);
     pthread_mutex_unlock(&s->mu);
-    return rc;
+    return rc ? rc : frc;
 }
 
 #ifdef TSDBC_TEST_HOOKS
@@ -3483,13 +4157,62 @@ int tsdbc_spool_close(tsdbc_spool *s)
     pthread_mutex_lock(&s->mu);
     if (!s->closed) {
         s->closed = true;
+        /* Wake any writers/flushers blocked on space_cv or filter_cv before flushing pending
+         * swinging-door points so close() can never hang under TSDBC_SPOOL_BLOCK. */
+        pthread_cond_broadcast(&s->space_cv);
+        pthread_cond_broadcast(&s->filter_cv);
+        pthread_cond_broadcast(&s->flush_cv);
+        while (any_filter_busy_locked(s))
+            pthread_cond_wait(&s->filter_cv, &s->mu);
+
+        int frc = 0;
+        if (!s->failed && s->filter_count > 0) {
+            spool_pending_rec *recs = NULL;
+            size_t nrecs = 0, cap = 0;
+            for (size_t b = 0; b < FILTER_BUCKETS; b++) {
+                for (spool_filter_entry *e = s->filter_buckets[b]; e; e = e->next) {
+                    if (!e->filter.has_pend || !e->has_last_type)
+                        continue;
+                    if (nrecs == cap) {
+                        size_t ncap = cap ? cap * 2 : 8;
+                        spool_pending_rec *nr = realloc(recs, ncap * sizeof *nr);
+                        if (!nr) {
+                            if (frc == 0)
+                                frc = TSDB_ERR_NOMEM;
+                            break;
+                        }
+                        recs = nr;
+                        cap = ncap;
+                    }
+                    int erc = extract_pending_locked(e, &recs[nrecs]);
+                    if (erc == 1)
+                        nrecs++;
+                    else if (erc < 0 && frc == 0)
+                        frc = erc;
+                }
+            }
+            if (nrecs > 0) {
+                pthread_mutex_unlock(&s->mu);
+                for (size_t i = 0; i < nrecs; i++) {
+                    int wrc = flush_pending_record_ex(s, &recs[i], SPOOL_ENQ_CLOSE_FORCE, false, 0);
+                    free_pending_record(&recs[i]);
+                    if (wrc != 0 && frc == 0)
+                        frc = wrc;
+                }
+                free(recs);
+                pthread_mutex_lock(&s->mu);
+            } else {
+                free(recs);
+            }
+        }
+
         /* the promise of close(): every record still queued is on disk, durable (sync_segments_locked); a failed
          * spool writes nothing more, its reopen recovers from what is on disk */
         int src = s->failed ? TSDB_ERR_IO
                   : s->ring_count > 0 ? spill_ring_to_disk_locked(s, true)
                   : SPOOL_MUT("closenosync") ? 0
                                       : sync_segments_locked(s);
-        rc = src;
+        rc = src ? src : frc;
         if (src != 0 || s->failed) {
             if (s->ring_count > 0)
                 fprintf(stderr, "tsdb_spool: failed to spill %zu queued record(s) to %s on close: %s\n",
@@ -3537,6 +4260,7 @@ int tsdbc_spool_close(tsdbc_spool *s)
     if (SPOOL_MUT("closehidesfail"))
         rc = 0;
 
+    pthread_cond_destroy(&s->filter_cv);
     pthread_cond_destroy(&s->waiters_cv);
     pthread_cond_destroy(&s->flush_cv);
     pthread_cond_destroy(&s->space_cv);

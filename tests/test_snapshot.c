@@ -2262,6 +2262,66 @@ static bool meta_requires_both(const char *vd)
     return ok;
 }
 
+/* Snapshot make + install on a part containing both summary and normal granules. */
+static void case_install_summary(void)
+{
+    char dir[PATH_MAX], root[PATH_MAX + 16], st[PATH_MAX + 32], vd[PATH_MAX + 32];
+    eng *db = small_leader(dir, "isum");
+    snprintf(root, sizeof root, "%s_root", dir);
+    sh("rm -rf '%s'", root);
+    small_rows(db, 0);
+    uint32_t s_sum = 0;
+    CHECK(eng_series(db, "sum_s", TSDB_FLOAT64, &s_sum) == 0);
+    int64_t pms = db->partition_ms;
+    int64_t pday = floor_div(T0, pms);
+    int64_t p0 = pday * db->cls_kmul;
+    granule sg;
+    memset(&sg, 0, sizeof sg);
+    sg.series = s_sum;
+    sg.count = 40;
+    sg.ts_min = pday * pms;
+    sg.ts_max = pday * pms + 39000;
+    sg.fmin = 1.0;
+    sg.fmax = 40.0;
+    sg.fsum = 820.0;
+    sg.tw_first = 1.0;
+    sg.tw_last = 40.0;
+    sg.tw_flags = GT_SUMMARY | GT_STRICT_TS;
+    memcpy(&sg.sum_first_bits, &sg.tw_first, 8);
+    memcpy(&sg.sum_last_bits, &sg.tw_last, 8);
+    part_writer pw;
+    part *sp = NULL;
+    CHECK(pw_begin(&pw, db, p0, 1) == 0);
+    CHECK(pw_add_summary(&pw, &sg) == 0);
+    CHECK(pw_finish_pending(&pw, 0, 0, 0, &sp) == 0);
+    part_ref(sp);
+    CHECK(parts_publish(db, &sp, 1) == 0);
+    part_unref(sp);
+    struct snap_info si = {0};
+    CHECK(make(db, "snap_sum", &si, NULL) == 0);
+    eng_close(db);
+    PJ(st, "%s/v0.snap", root);
+    PJ(vd, "%s/v0", root);
+    mkdir(root, 0755);
+    sh("cp -a '%s' '%s'", si.path, st);
+    CHECK(inst_do(root, 0, 2, NULL) == 0);
+    eng *inst = NULL;
+    tsdb_options o;
+    opts_of(&o, 0, 480);
+    CHECK(eng_open(vd, &o, &inst) == 0);
+    if (inst) {
+        bool found = false;
+        for (size_t i = 0; i < inst->nparts; i++)
+            for (uint32_t g = 0; g < inst->parts[i]->ng; g++)
+                if (gx_is_summary(inst->parts[i], g))
+                    found = true;
+        CHECK(found);
+        eng_close(inst);
+    }
+    sh("rm -rf '%s'", root);
+    printf("  install summary: snap_make + snap_install with summary granule ok\n");
+}
+
 /* The install's verify one check at a time: a received copy damaged or foreign in one way is refused, nothing is swapped
  * in; then what a good install writes (FNO = P + 1, REPL's log start and fence, META's requires=), a keep of another
  * identity, a keep whose fence is below P's epoch, and v<N>.old without v<N> */
@@ -3474,6 +3534,7 @@ int main(int argc, char **argv)
         case_install();
         case_install_keep();
         case_install_verify();
+        case_install_summary();
         case_install_power();
         goto out;
     }
@@ -3493,6 +3554,7 @@ int main(int argc, char **argv)
     case_install();
     case_install_keep();
     case_install_verify();
+    case_install_summary();
     case_install_power();
     case_ec();
     case_ec_power();

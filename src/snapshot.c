@@ -1455,7 +1455,14 @@ static int inst_verify_parts(int sdfd, const struct snap_man *m, bool ec, const 
         }
         for (uint32_t k = 0; k < p->ng && rc == 0; k++) {
             granule g;
-            gx_load(p, k, GW_LOC, &g);
+            gx_load(p, k, GW_LOC | GW_SUM, &g);
+            if (granule_is_summary(&g)) {
+                if (!granule_summary_valid(&g)) {
+                    fprintf(stderr, "tsdb: %s: summary granule %" PRIu32 " of part %s is corrupt\n", staged, k, f->name);
+                    rc = TSDB_ERR_CORRUPT;
+                }
+                continue;
+            }
             uint64_t len = (uint64_t)g.ts_len + g.val_len;
             if (g.off > p->map_len || len > p->map_len - g.off ||
                 (uint32_t)xxh64(p->map + g.off, (size_t)len, 0) != g.crc) {

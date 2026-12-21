@@ -384,6 +384,8 @@ static void test_nan_ends(void)
                 e->count = 100;
                 e->ts_min = 1000;
                 e->ts_max = 1000 + 99 * 60000;
+                e->ts_len = 16;
+                e->val_len = 32;
                 e->fsum = 123.5; /* finite: the areas are derivable but for the NaN ends */
                 e->tw_first = nans[a];
                 e->tw_last = nans[b];
@@ -420,6 +422,7 @@ static void test_random_fields(void)
         uint32_t series = (uint32_t)(rnd() % 50);
         for (size_t i = 0; i < n; i++) {
             granule *e = &g[i];
+            memset(e, 0, sizeof *e);
             uint64_t u[16];
             for (int k = 0; k < 16; k++)
                 u[k] = field_rand(reg[k + 4], base[k + 4], i);
@@ -427,12 +430,14 @@ static void test_random_fields(void)
                 series += 1 + (uint32_t)(rnd() % (iter % 2 ? 3 : 100000));
             e->series = series;
             e->count = (uint32_t)field_rand(reg[0], base[0], i);
+            if (e->count == 0)
+                e->count = 1;
             e->ts_min = (int64_t)field_rand(reg[1], base[1], i);
             e->ts_max = (int64_t)((uint64_t)e->ts_min + field_rand(reg[2] % 3, base[2] & 0xffff, i));
             e->off = field_rand(reg[3], base[3], i);
-            e->ts_len = (uint32_t)u[0];
-            e->val_len = (uint32_t)u[1];
-            e->nulls = (uint32_t)u[2];
+            e->ts_len = (uint32_t)u[0] ? (uint32_t)u[0] : 1;
+            e->val_len = (uint32_t)u[1] ? (uint32_t)u[1] : 1;
+            e->nulls = (uint32_t)(u[2] % ((uint64_t)e->count + 1));
             e->crc = (uint32_t)u[3];
             e->imin = (int64_t)u[4];
             e->imax = (int64_t)u[5];
@@ -907,6 +912,274 @@ static void test_pw_verify_corrupt(const char *base)
     }
 }
 
+static void test_summary_granules(void)
+{
+    /* All 4 summary types, |v| > 2^53, GT_LAST_NULL with lnn, all-null, count > MAX_GRANULE_ROWS, mixed */
+    granule gs[6];
+    memset(gs, 0, sizeof gs);
+    /* 0: float32 summary */
+    gs[0].series = 0;
+    gs[0].count = 100000; /* > MAX_GRANULE_ROWS */
+    gs[0].nulls = 5;
+    gs[0].ts_min = 1700000000000LL;
+    gs[0].ts_max = 1700003599000LL;
+    gs[0].fmin = -1.5;
+    gs[0].fmax = 42.25;
+    gs[0].fsum = 12345.5;
+    gs[0].fm2 = 99.125;
+    gs[0].tw_first = 1.5;
+    gs[0].tw_last = 2.5;
+    gs[0].tw_step = 5000.0;
+    gs[0].tw_lin = 5010.0;
+    gs[0].tw_step_ms = 3599000ULL;
+    gs[0].tw_lin_ms = 3599000ULL;
+    gs[0].tw_gap = 1000;
+    gs[0].tw_flags = GT_SUMMARY | GT_STRICT_TS;
+    gs[0].sum_first_bits = f32b(1.5f);
+    gs[0].sum_last_bits = f32b(2.5f);
+
+    /* 1: float64 summary with GT_LAST_NULL and lnn */
+    gs[1].series = 1;
+    gs[1].count = 500;
+    gs[1].nulls = 20;
+    gs[1].ts_min = 1700000000000LL;
+    gs[1].ts_max = 1700003599000LL;
+    gs[1].fmin = -100.0;
+    gs[1].fmax = 200.0;
+    gs[1].fsum = 5000.0;
+    gs[1].fm2 = 250.0;
+    gs[1].tw_first = 10.0;
+    gs[1].tw_last = NAN;
+    gs[1].tw_flags = GT_SUMMARY | GT_LAST_NULL | GT_STRICT_TS;
+    gs[1].sum_first_bits = f64b(10.0);
+    gs[1].sum_last_bits = TSDB_NULL_F64_BITS;
+    gs[1].sum_lnn_delta = 5000;
+    gs[1].sum_lnn_bits = f64b(199.75);
+
+    /* 2: int64 summary with |v| > 2^53 */
+    int64_t big1 = (1LL << 60) + 123456789LL;
+    int64_t big2 = -(1LL << 60) - 987654321LL;
+    gs[2].series = 2;
+    gs[2].count = 200000;
+    gs[2].ts_min = 1700000000000LL;
+    gs[2].ts_max = 1700003599000LL;
+    gs[2].imin = big2;
+    gs[2].imax = big1;
+    gs[2].isum_lo = 42;
+    gs[2].isum_hi = 1;
+    gs[2].tw_flags = GT_SUMMARY | GT_STRICT_TS;
+    gs[2].sum_first_bits = (uint64_t)big1;
+    gs[2].sum_last_bits = (uint64_t)big2;
+
+    /* 3: counter summary with |v| > 2^53 and GT_LAST_NULL + lnn */
+    int64_t c_lnn = (1LL << 58) + 777;
+    gs[3].series = 3;
+    gs[3].count = 7200;
+    gs[3].nulls = 3;
+    gs[3].ts_min = 1700000000000LL;
+    gs[3].ts_max = 1700003599000LL;
+    gs[3].imin = 100;
+    gs[3].imax = c_lnn;
+    gs[3].tw_flags = GT_SUMMARY | GT_LAST_NULL | GT_STRICT_TS;
+    gs[3].sum_first_bits = 100ULL;
+    gs[3].sum_last_bits = (uint64_t)NULL_I64;
+    gs[3].sum_lnn_delta = 1000;
+    gs[3].sum_lnn_bits = (uint64_t)c_lnn;
+
+    /* 4: all-null summary granule */
+    gs[4].series = 4;
+    gs[4].count = 60;
+    gs[4].nulls = 60;
+    gs[4].ts_min = 1700000000000LL;
+    gs[4].ts_max = 1700003599000LL;
+    gs[4].tw_flags = GT_SUMMARY | GT_FIRST_NULL | GT_LAST_NULL | GT_STRICT_TS;
+    gs[4].sum_first_bits = TSDB_NULL_F64_BITS;
+    gs[4].sum_last_bits = TSDB_NULL_F64_BITS;
+
+    /* 5: normal granule mixed with summaries */
+    gs[5].series = 5;
+    gs[5].count = 64;
+    gs[5].ts_min = 1700003600000LL;
+    gs[5].ts_max = 1700003663000LL;
+    gs[5].off = sizeof(part_header);
+    gs[5].ts_len = 24;
+    gs[5].val_len = 48;
+    gs[5].crc = 0x12345678u;
+    gs[5].fmin = 1.0;
+    gs[5].fmax = 2.0;
+    gs[5].fsum = 96.0;
+    gs[5].tw_flags = GT_STRICT_TS;
+
+    roundtrip(gs, 6, "summary mixed (all 4 types + all-null + normal)", NULL);
+    for (size_t i = 0; i < 6; i++) {
+        char label[64];
+        snprintf(label, sizeof label, "summary entry %zu alone", i);
+        roundtrip(&gs[i], 1, label, NULL);
+    }
+
+    /* Normal-only index uses 0 bits per entry for all 4 GF_S* fields */
+    {
+        uint8_t *enc = NULL;
+        size_t len = 0;
+        CHECK(gix_encode(&gs[5], 1, &enc, &len) == 0);
+        uint8_t *b = calloc(1, len + 8);
+        memcpy(b, enc, len);
+        gix y;
+        CHECK(gix_parse(b, len, 1, &y) == 0);
+        CHECK(y.f[GF_SFIRST].width == 0 && y.f[GF_SLAST].width == 0 &&
+              y.f[GF_SLNNDT].width == 0 && y.f[GF_SLNNVAL].width == 0);
+        free(b);
+        free(enc);
+    }
+
+    /* Negative tests: invalid entries must be rejected with TSDB_ERR_CORRUPT */
+    struct {
+        const char *name;
+        granule g;
+    } bad[] = {
+        {"summary ts_len != 0", {.count = 10, .ts_min = 0, .ts_max = 100, .ts_len = 1, .tw_flags = GT_SUMMARY}},
+        {"summary val_len != 0", {.count = 10, .ts_min = 0, .ts_max = 100, .val_len = 1, .tw_flags = GT_SUMMARY}},
+        {"summary off != 0", {.count = 10, .ts_min = 0, .ts_max = 100, .off = 48, .tw_flags = GT_SUMMARY}},
+        {"summary crc != 0", {.count = 10, .ts_min = 0, .ts_max = 100, .crc = 1, .tw_flags = GT_SUMMARY}},
+        {"normal ts_len == 0", {.count = 10, .ts_min = 0, .ts_max = 100, .ts_len = 0, .val_len = 10}},
+        {"normal val_len == 0", {.count = 10, .ts_min = 0, .ts_max = 100, .ts_len = 10, .val_len = 0}},
+        {"unknown low flag bit", {.count = 10, .ts_min = 0, .ts_max = 100, .ts_len = 10, .val_len = 10, .tw_flags = 16}},
+        {"normal sum_first_bits != 0",
+         {.count = 10, .ts_min = 0, .ts_max = 100, .ts_len = 10, .val_len = 10, .sum_first_bits = 1}},
+        {"normal sum_last_bits != 0",
+         {.count = 10, .ts_min = 0, .ts_max = 100, .ts_len = 10, .val_len = 10, .sum_last_bits = 1}},
+        {"normal sum_lnn_delta != 0",
+         {.count = 10, .ts_min = 0, .ts_max = 100, .ts_len = 10, .val_len = 10, .sum_lnn_delta = 1}},
+        {"normal sum_lnn_bits != 0",
+         {.count = 10, .ts_min = 0, .ts_max = 100, .ts_len = 10, .val_len = 10, .sum_lnn_bits = 1}},
+        {"summary sum_lnn_delta > span",
+         {.count = 10, .nulls = 1, .ts_min = 0, .ts_max = 100, .tw_flags = GT_SUMMARY | GT_LAST_NULL, .sum_lnn_delta = 101}},
+        {"summary lnn without GT_LAST_NULL",
+         {.count = 10, .nulls = 1, .ts_min = 0, .ts_max = 100, .tw_flags = GT_SUMMARY, .sum_lnn_delta = 1}},
+        {"summary lnn_bits without GT_LAST_NULL",
+         {.count = 10, .nulls = 1, .ts_min = 0, .ts_max = 100, .tw_flags = GT_SUMMARY, .sum_lnn_bits = 1}},
+        {"summary lnn with all nulls",
+         {.count = 10, .nulls = 10, .ts_min = 0, .ts_max = 100, .tw_flags = GT_SUMMARY | GT_FIRST_NULL | GT_LAST_NULL, .sum_lnn_delta = 1}},
+        {"summary all nulls missing GT_FIRST_NULL",
+         {.count = 10, .nulls = 10, .ts_min = 0, .ts_max = 100, .tw_flags = GT_SUMMARY | GT_LAST_NULL}},
+        {"summary all nulls missing GT_LAST_NULL",
+         {.count = 10, .nulls = 10, .ts_min = 0, .ts_max = 100, .tw_flags = GT_SUMMARY | GT_FIRST_NULL}},
+        {"summary zero nulls with GT_FIRST_NULL",
+         {.count = 10, .nulls = 0, .ts_min = 0, .ts_max = 100, .tw_flags = GT_SUMMARY | GT_FIRST_NULL}},
+        {"count == 0", {.count = 0, .ts_min = 0, .ts_max = 100, .ts_len = 10, .val_len = 10}},
+        {"nulls > count", {.count = 5, .nulls = 6, .ts_min = 0, .ts_max = 100, .ts_len = 10, .val_len = 10}},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        uint8_t *enc = NULL;
+        size_t len = 0;
+        int rc = gix_encode(&bad[i].g, 1, &enc, &len);
+        if (rc != TSDB_ERR_CORRUPT || enc != NULL) {
+            fprintf(stderr, "negative gindex test '%s': expected TSDB_ERR_CORRUPT, got %d\n", bad[i].name, rc);
+            failures++;
+        }
+        free(enc);
+    }
+
+    /* Unknown high flag bit (1ULL << 34) in a parsed index must be refused by gix_parse */
+    {
+        uint8_t *enc = NULL;
+        size_t len = 0;
+        CHECK(gix_encode(&gs[5], 1, &enc, &len) == 0);
+        uint8_t *b = calloc(1, len + 8);
+        memcpy(b, enc, len);
+        gix y;
+        CHECK(gix_parse(b, len, 1, &y) == 0);
+        size_t pos = 1;
+        for (int f = 0; f < GF_FLAGS; f++) {
+            uint8_t sk = b[pos + 1];
+            pos += 2;
+            while (b[pos++] & 0x80)
+                ;
+            if (sk & 128)
+                while (b[pos++] & 0x80)
+                    ;
+        }
+        uint64_t badfl = GT_STRICT_TS | (1ull << 34);
+        uint8_t vbuf[10];
+        size_t vlen = 0;
+        while (badfl >= 0x80) {
+            vbuf[vlen++] = (uint8_t)(badfl | 0x80);
+            badfl >>= 7;
+        }
+        vbuf[vlen++] = (uint8_t)badfl;
+        size_t after_old = pos + 3;
+        size_t rem_descs = (GF_N - 1 - GF_FLAGS) * 3;
+        size_t old_rpos = (after_old + rem_descs + 3) & ~(size_t)3;
+        size_t new_rpos = (pos + 2 + vlen + rem_descs + 3) & ~(size_t)3;
+        size_t exact_len = (new_rpos + 8 + (size_t)y.stride + 7) & ~(size_t)7;
+        uint8_t *b2 = calloc(1, exact_len + 8);
+        memcpy(b2, b, pos + 2);
+        memcpy(b2 + pos + 2, vbuf, vlen);
+        memcpy(b2 + pos + 2 + vlen, b + after_old, rem_descs);
+        memcpy(b2 + new_rpos, b + old_rpos, 8 + (size_t)y.stride);
+        CHECK(gix_parse(b2, exact_len, 1, &y) == TSDB_ERR_CORRUPT);
+        free(b2);
+        free(b);
+        free(enc);
+    }
+
+    /* Crafted stride-0 index with sloped GF_TSMIN, constant GT_SUMMARY, and n = 100000 (> 65536) must be refused
+     * immediately by gix_parse; also check count = 2^32 and ts_min + span signed int64 overflow. */
+    {
+        uint8_t raw[512];
+        size_t p = 0;
+        /* Helper lambda-style build: nruns = 1, 27 field descriptors, aligned run table (ser=0, start=0). */
+        for (int tc = 0; tc < 3; tc++) {
+            memset(raw, 0, sizeof raw);
+            p = 0;
+            raw[p++] = 1; /* nruns = 1 */
+            for (int f = 0; f < GF_N; f++) {
+                uint8_t w = 0, sk = 0;
+                uint64_t base = 0, slope = 0;
+                if (f == GF_COUNT)
+                    base = (tc == 1) ? (1ull << 32) : 1;
+                else if (f == GF_FLAGS)
+                    base = GT_SUMMARY;
+                else if (f == GF_TSMIN) {
+                    if (tc == 0) {
+                        base = 1000;
+                        sk = 128; /* has_slope */
+                        slope = 2; /* zigzag(+1) */
+                    } else if (tc == 2) {
+                        base = (uint64_t)(INT64_MAX - 5);
+                    }
+                } else if (f == GF_SPAN && tc == 2) {
+                    base = 10; /* ts_min + span wraps past INT64_MAX */
+                }
+                raw[p++] = w;
+                raw[p++] = sk;
+                uint64_t v = base;
+                while (v >= 0x80) {
+                    raw[p++] = (uint8_t)(v | 0x80);
+                    v >>= 7;
+                }
+                raw[p++] = (uint8_t)v;
+                if (sk & 128) {
+                    uint64_t s = slope;
+                    while (s >= 0x80) {
+                        raw[p++] = (uint8_t)(s | 0x80);
+                        s >>= 7;
+                    }
+                    raw[p++] = (uint8_t)s;
+                }
+            }
+            while (p % 4)
+                raw[p++] = 0;
+            p += 8; /* rser[0]=0, rstart[0]=0 */
+            while (p % 8)
+                raw[p++] = 0;
+            gix y;
+            uint32_t nn = (tc == 0) ? 100000u : 1u;
+            CHECK(gix_parse(raw, p, nn, &y) == TSDB_ERR_CORRUPT);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_gindex", 1200);
@@ -920,6 +1193,7 @@ int main(int argc, char **argv)
     test_rows();
     test_random_fields();
     test_nan_ends();
+    test_summary_granules();
     test_engine(base);
     test_pw_direct_open(base);
     test_pw_verify_corrupt(base);

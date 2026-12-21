@@ -20,6 +20,7 @@
  */
 #define _GNU_SOURCE
 #include "internal.h"
+#include "eccache.h"
 #include "chunk.h"
 #include "ecdiverge.h"
 #include "ecgc.h"
@@ -1521,6 +1522,113 @@ static void case_cli_diverged(void)
     printf("  CLI volume diverged --clear: settled_ restore, fail-keeps-DIVERGED, decode & non-root volume ok\n");
 }
 
+/* Mixed summary + normal part (with summaries both before and after normal granules):
+ * settle -> eccache read & eccache_resident (gix_seek_off over non-monotonic GF_OFF) -> unsettle fast path. */
+static void case_summary_part(void)
+{
+    char base[PATH_MAX], dbdir[PATH_MAX], stores[3][PATH_MAX];
+    snprintf(base, sizeof base, "%s/sum_part", S);
+    CHECK(mkdir(base, 0755) == 0);
+    thandle h;
+    make_tiered_db(base, dbdir, sizeof dbdir, stores, &h);
+    eng *db = h.db;
+    int64_t key = T0 / DAY;
+
+    uint32_t s0 = 0, s1 = 0, s2 = 0;
+    CHECK(eng_series(db, "sum0", TSDB_FLOAT64, &s0) == 0);
+    CHECK(eng_series(db, "norm1", TSDB_FLOAT32, &s1) == 0);
+    CHECK(eng_series(db, "sum2", TSDB_INT64, &s2) == 0);
+
+    /* Build a single mixed part directly: summary for s0, normal granules for s1, summary for s2. */
+    granule g0, g2;
+    memset(&g0, 0, sizeof g0);
+    g0.series = s0;
+    g0.count = 100;
+    g0.ts_min = key * DAY;
+    g0.ts_max = key * DAY + 59000;
+    g0.fmin = 1.0;
+    g0.fmax = 100.0;
+    g0.fsum = 5050.0;
+    g0.tw_first = 1.0;
+    g0.tw_last = 100.0;
+    g0.tw_flags = GT_SUMMARY | GT_STRICT_TS;
+    memcpy(&g0.sum_first_bits, &g0.tw_first, 8);
+    memcpy(&g0.sum_last_bits, &g0.tw_last, 8);
+
+    memset(&g2, 0, sizeof g2);
+    g2.series = s2;
+    g2.count = 50;
+    g2.ts_min = key * DAY;
+    g2.ts_max = key * DAY + 49000;
+    g2.imin = 10;
+    g2.imax = 59;
+    g2.isum_lo = 1725;
+    g2.tw_first = 10.0;
+    g2.tw_last = 59.0;
+    g2.tw_flags = GT_SUMMARY | GT_STRICT_TS;
+    g2.sum_first_bits = 10;
+    g2.sum_last_bits = 59;
+
+    int64_t ts1[300];
+    float v1[300];
+    for (int i = 0; i < 300; i++) {
+        ts1[i] = key * DAY + (int64_t)i * 1000;
+        v1[i] = 10.0f + (float)i * 0.25f;
+    }
+
+    part_writer pw;
+    part *mp = NULL;
+    CHECK(pw_begin(&pw, db, key, 1) == 0);
+    CHECK(pw_add_summary(&pw, &g0) == 0);
+    CHECK(pw_add(&pw, s1, TSDB_FLOAT32, ts1, v1, 300) == 0);
+    CHECK(pw_add_summary(&pw, &g2) == 0);
+    CHECK(pw_finish_pending(&pw, 0, 0, 0, &mp) == 0);
+    CHECK(mp != NULL && mp->ng >= 3 && gx_is_summary(mp, 0) && !gx_is_summary(mp, 1) && gx_is_summary(mp, mp->ng - 1));
+    part_ref(mp);
+    CHECK(parts_publish(db, &mp, 1) == 0);
+    part_unref(mp);
+
+    acc oracle = read_f32(db, s1, INT64_MIN, INT64_MAX);
+    CHECK(oracle.n == 300);
+
+    /* Settle the mixed summary + normal part to EC */
+    CHECK(settle_key(db, key) == 0);
+    part *ecp = NULL;
+    pthread_mutex_lock(&db->lock);
+    for (size_t i = 0; i < db->nparts; i++) {
+        if (db->parts[i]->partition == key && atomic_load(&db->parts[i]->ec)) {
+            ecp = db->parts[i];
+            part_ref(ecp);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&db->lock);
+    CHECK(ecp != NULL);
+    if (ecp) {
+        /* Read normal series through eccache and verify eccache_resident locates the normal granules past s0's
+         * offset-0 summary granule (gix_seek_off). */
+        acc got = read_f32(db, s1, INT64_MIN, INT64_MAX);
+        CHECK(got.n == oracle.n && got.sum == oracle.sum && got.hash == oracle.hash);
+        uint32_t a = 0, b = 0;
+        gix_run(&ecp->ix, s1, &a, &b);
+        CHECK(b > a);
+        uint64_t off0 = gix_get(&ecp->ix, a, GF_OFF);
+        uint64_t off1 = gix_get(&ecp->ix, b - 1, GF_OFF) + gix_get(&ecp->ix, b - 1, GF_TSLEN) +
+                        gix_get(&ecp->ix, b - 1, GF_VALLEN);
+        CHECK(off1 > off0);
+        uint64_t res = eccache_resident(ecp, off0, off1 - off0);
+        CHECK(res > 0);
+        part_unref(ecp);
+    }
+
+    /* Unsettle via fast settled_ path (verify_part_full must accept summary granules) */
+    CHECK(eng_unsettle(db, key) == 0);
+    acc after = read_f32(db, s1, INT64_MIN, INT64_MAX);
+    CHECK(after.n == oracle.n && after.sum == oracle.sum && after.hash == oracle.hash);
+    close_tiered(&h);
+    printf("  summary+normal mixed part: settle, eccache read/resident, unsettle fast-path ok\n");
+}
+
 #endif /* TSDB_EC */
 
 int main(int argc, char **argv)
@@ -1582,6 +1690,7 @@ int main(int argc, char **argv)
     case_ttl_drop_race();
     case_power_loss();
     case_cli_diverged();
+    case_summary_part();
 
     if (failures == 0)
         sh("rm -rf '%s'", S);

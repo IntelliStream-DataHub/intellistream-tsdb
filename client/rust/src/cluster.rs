@@ -19,12 +19,13 @@ use std::time::{Duration, Instant};
 use crate::SeriesId;
 use crate::client::{Client, ConnectOptions, DEFAULT_COMPRESSION};
 use crate::error::{Error, Result, Status};
+use crate::filter::{FilterConfig, SeriesFilter};
 use crate::ha::{self, DEFAULT_RETRY_BUDGET, ErrorInfo, MOVED_HANDOFF, Topology};
 use crate::latest::{Latest, LatestOpts};
 use crate::tls::ReconnectOptions;
 use crate::types::{
     Bucket, Group, LOSSY_MULTI_MAX, LOSSY_RULE_ALL_VOLUMES, LossyBound, LossyConfig, LossyRule, LossySelector,
-    Points, QueryOpts, Rows, TwaBucket, TwaOpts,
+    Points, QueryOpts, Rows, SummaryPolicy, SummaryRule, TwaBucket, TwaOpts,
 };
 use crate::value::{Bitmap, ColumnRef, Value, ValueType, ValuesRef};
 
@@ -779,6 +780,47 @@ impl ClusterClient {
         self.exec(|| self.shared.addr_for_volume(vol), false, |c| c.set_lossy(series, lossy))
     }
 
+    /// Creates a float32/float64 series declaring a client-side deadband or swinging-door filter,
+    /// routed to `path`'s leader (protocol 17).
+    pub fn create_series_filtered(
+        &self,
+        name: &str,
+        value_type: ValueType,
+        path: Option<&str>,
+        flags: u32,
+        filter: &FilterConfig,
+    ) -> Result<SeriesId> {
+        self.create_lossy_series(name, value_type, path, flags, &filter.to_lossy_config())
+    }
+
+    /// Declares a client-side deadband or swinging-door filter on an existing float series,
+    /// routed to its volume leader (protocol 17). Returns the durable effective `from_ts`.
+    pub fn declare_filter(&self, series: SeriesId, filter: &FilterConfig) -> Result<i64> {
+        self.exec(|| self.shared.addr_for_volume(volume_of(series)), false, |c| c.declare_filter(series, filter))
+    }
+
+    /// Filters a float32/float64 column through `filter` (optionally flushing the pending swinging-door
+    /// sample at the end) and inserts the kept rows into `series`. Returns the number of kept rows sent.
+    ///
+    /// Filter state is only committed if the insert succeeds, so failed inserts can be retried cleanly
+    /// without losing pending or anchor samples.
+    pub fn insert_series_filtered<'a>(
+        &self,
+        series: SeriesId,
+        filter: &mut SeriesFilter,
+        ts: &[i64],
+        values: impl Into<ColumnRef<'a>>,
+        flush: bool,
+    ) -> Result<usize> {
+        let mut staged = filter.clone();
+        let (out_ts, out_col) = staged.filter_column(ts, values.into(), flush)?;
+        if !out_ts.is_empty() {
+            self.insert_series_values(series, &out_ts, &out_col)?;
+        }
+        *filter = staged;
+        Ok(out_ts.len())
+    }
+
     /// Changes the lossy setting of `series` across one or more cluster volumes (W14).
     /// Rejects duplicate IDs across the full list before sending; groups by volume while preserving caller
     /// indices; executes **one frame of one volume per `exec`** so retries never replay an already-applied
@@ -875,6 +917,51 @@ impl ClusterClient {
             self.exec(|| self.shared.addr_for_volume(volume as u16), true, |c| c.lossy_rule_list(volume))
         } else {
             self.exec(|| self.shared.pick_any_addr(), true, |c| c.lossy_rule_list(volume))
+        }
+    }
+
+    /// Sets or disables the age-based summary policy of `series`, routed to its volume leader (protocol 17).
+    pub fn series_set_summary(&self, series: SeriesId, policy: &SummaryPolicy) -> Result<()> {
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), false, |c| c.series_set_summary(series, policy))
+    }
+
+    /// Returns the active age-based summary policy of `series`, routed to its volume leader (protocol 17).
+    pub fn series_summary(&self, series: SeriesId) -> Result<SummaryPolicy> {
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), true, |c| c.series_summary(series))
+    }
+
+    /// Adds a rule-based age summary policy on `volume` (or `LOSSY_RULE_ALL_VOLUMES`).
+    pub fn summary_rule_add(
+        &self,
+        volume: u32,
+        selector: &LossySelector,
+        policy: &SummaryPolicy,
+        flags: u32,
+    ) -> Result<u64> {
+        if volume < LOSSY_RULE_ALL_VOLUMES {
+            self.exec(
+                || self.shared.addr_for_volume(volume as u16),
+                false,
+                |c| c.summary_rule_add(volume, selector, policy, flags),
+            )
+        } else {
+            self.exec(|| self.shared.pick_any_addr(), false, |c| c.summary_rule_add(volume, selector, policy, flags))
+        }
+    }
+
+    /// Drops an active summary rule by id on `volume`.
+    pub fn summary_rule_drop(&self, volume: u32, rule_id: u64) -> Result<()> {
+        self.exec(|| self.shared.addr_for_volume(volume as u16), false, |c| c.summary_rule_drop(volume, rule_id))
+    }
+
+    /// Lists active summary rules on `volume` (or `LOSSY_RULE_ALL_VOLUMES`).
+    pub fn summary_rule_list(&self, volume: u32) -> Result<Vec<SummaryRule>> {
+        if volume < LOSSY_RULE_ALL_VOLUMES {
+            self.exec(|| self.shared.addr_for_volume(volume as u16), true, |c| c.summary_rule_list(volume))
+        } else {
+            self.exec(|| self.shared.pick_any_addr(), true, |c| c.summary_rule_list(volume))
         }
     }
 

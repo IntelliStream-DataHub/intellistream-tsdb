@@ -72,7 +72,8 @@ and pure-Java <code>tsdb-client</code>; the C client, CLI, and <code>tsdb-client
 RDMA only). Cluster peer and metrics ports remain intended for a trusted
 network. See <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a>.</li>
 <li>It is still pre-1.0. Until 1.0, a new 0.x minor version may not open the files of an older one; you then move your
-data with <a href="operations.html#backup">export and import</a>.</li>
+data with <a href="operations.html#backup">export and import</a> (see
+<a href="operations.html#upgrade-013">upgrading from 0.12.x to 0.13.0</a>).</li>
 </ul>
 
 <h2 id="features">What it can do</h2>
@@ -85,6 +86,10 @@ last-write-wins overwrite semantics opt into <a href="concepts.html#unique-ts"><
 time, and <a href="concepts.html#idempotency">HA <code>(session, seq)</code> retry idempotency</a> deduplicates retried
 writes and counter increments across reconnects and failovers within each volume's bounded session table (up to 4,096
 active sessions per volume, 64 in-flight sequence numbers per session).</li>
+<li>100% lossless by default, with strictly opt-in <a href="compression.html#lossy">lossy compression (0.13.0)</a>:
+error-bounded quantization and automatic rules, offline <code>tsdb requantize</code>, client-side deadband,
+store-on-change, and swinging-door filters (C, Rust, Python, Java, Pulsar), and age-based downsampling with
+<code>GT_SUMMARY</code> granules.</li>
 <li>Read raw points, or summaries per time bucket: fixed buckets (every 5 minutes) or calendar ones (day, week, month,
 quarter, year) in your time zone.</li>
 <li>Downsample a series for a chart (LTTB), get the spread of each bucket, and time-weighted averages.</li>

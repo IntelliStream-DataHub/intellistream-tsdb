@@ -121,8 +121,8 @@ mut("M11", "worker send: a large send is accounted one byte short (a corrupt rep
     ["c"], "matrix")
 mut("M12", "Python client sends limit - 1 (off by one in limits, in the PyO3 layer)",
     "client/python-common/src/lib.rs",
-    "    Ok(tc::QueryOpts { order, limit })",
-    "    Ok(tc::QueryOpts { order, limit: limit.map(|l| if l > 1 { l - 1 } else { l }) })",
+    "    Ok(tc::QueryOpts { order, limit, approximate })",
+    "    Ok(tc::QueryOpts { order, limit: limit.map(|l| if l > 1 { l - 1 } else { l }), approximate })",
     ["python"], "matrix")
 
 # found by review: these four survived the first version of the suite

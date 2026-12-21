@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package ai.intellistream.tsdb.pulsar;
 
+import ai.intellistream.tsdb.Status;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Locale;
@@ -20,12 +21,19 @@ import org.apache.pulsar.functions.api.Record;
 interface DeadLetter extends AutoCloseable {
     /** Property naming why the record was refused. */
     String REASON = "tsdb-error";
+    /** Distinct dead-letter reason for records rejected with {@link Status#ERR_SUMMARIZED}. */
+    String REASON_BELOW_SUMMARY_HORIZON = "below_summary_horizon";
     /** Property with the tsdb status code (0 when the sink refused the record itself). */
     String STATUS = "tsdb-status";
     /** Property with the topic the record came from. */
     String SOURCE_TOPIC = "tsdb-source-topic";
     /** Property with the message id the record had there. */
     String SOURCE_ID = "tsdb-source-message-id";
+
+    /** Returns the dead-letter reason for {@code status}, or {@code fallback} if not specialized. */
+    static String reasonFor(int status, String fallback) {
+        return status == Status.ERR_SUMMARIZED ? REASON_BELOW_SUMMARY_HORIZON : fallback;
+    }
 
     /** True if {@link #send} settles the record itself (fail), so the sink must not acknowledge it. */
     boolean settles();

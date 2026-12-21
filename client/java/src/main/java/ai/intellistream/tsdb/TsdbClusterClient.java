@@ -794,8 +794,14 @@ public final class TsdbClusterClient implements AutoCloseable {
      */
     public List<Bucket> queryGroup(long seriesId, long start, long end, Group group, Order order, long limit)
             throws TsdbException {
+        return queryGroup(seriesId, start, end, group, new QueryOptions(order, limit, false));
+    }
+
+    /** Runs a calendar-grouped aggregate query with {@link QueryOptions}, routed to the volume leader. */
+    public List<Bucket> queryGroup(long seriesId, long start, long end, Group group, QueryOptions queryOpts)
+            throws TsdbException {
         int vol = volumeOf(seriesId);
-        return exec(() -> addrForVolume(vol), true, c -> c.queryGroup(seriesId, start, end, group, order, limit));
+        return exec(() -> addrForVolume(vol), true, c -> c.queryGroup(seriesId, start, end, group, queryOpts));
     }
 
     /**
@@ -812,9 +818,14 @@ public final class TsdbClusterClient implements AutoCloseable {
      */
     public List<Bucket> queryAgg(long seriesId, long start, long end, long intervalMs, Order order, long limit)
             throws TsdbException {
+        return queryAgg(seriesId, start, end, intervalMs, new QueryOptions(order, limit, false));
+    }
+
+    /** Runs a fixed-interval aggregate query with {@link QueryOptions}, routed to the volume leader. */
+    public List<Bucket> queryAgg(long seriesId, long start, long end, long intervalMs, QueryOptions queryOpts)
+            throws TsdbException {
         int vol = volumeOf(seriesId);
-        return exec(() -> addrForVolume(vol), true,
-                c -> c.queryAgg(seriesId, start, end, intervalMs, order, limit));
+        return exec(() -> addrForVolume(vol), true, c -> c.queryAgg(seriesId, start, end, intervalMs, queryOpts));
     }
 
     /**
@@ -831,9 +842,14 @@ public final class TsdbClusterClient implements AutoCloseable {
      */
     public List<Bucket> queryBounds(long seriesId, long start, long end, long[] bounds, Order order, long limit)
             throws TsdbException {
+        return queryBounds(seriesId, start, end, bounds, new QueryOptions(order, limit, false));
+    }
+
+    /** Runs an explicit-bounds aggregate query with {@link QueryOptions}, routed to the volume leader. */
+    public List<Bucket> queryBounds(long seriesId, long start, long end, long[] bounds, QueryOptions queryOpts)
+            throws TsdbException {
         int vol = volumeOf(seriesId);
-        return exec(() -> addrForVolume(vol), true,
-                c -> c.queryBounds(seriesId, start, end, bounds, order, limit));
+        return exec(() -> addrForVolume(vol), true, c -> c.queryBounds(seriesId, start, end, bounds, queryOpts));
     }
 
     /**
@@ -850,9 +866,14 @@ public final class TsdbClusterClient implements AutoCloseable {
      */
     public List<SpreadBucket> querySpread(long seriesId, long start, long end, long intervalMs, Order order,
             long limit) throws TsdbException {
+        return querySpread(seriesId, start, end, intervalMs, new QueryOptions(order, limit, false));
+    }
+
+    /** Runs a fixed-interval spread query with {@link QueryOptions}, routed to the volume leader. */
+    public List<SpreadBucket> querySpread(long seriesId, long start, long end, long intervalMs, QueryOptions queryOpts)
+            throws TsdbException {
         int vol = volumeOf(seriesId);
-        return exec(() -> addrForVolume(vol), true,
-                c -> c.querySpread(seriesId, start, end, intervalMs, order, limit));
+        return exec(() -> addrForVolume(vol), true, c -> c.querySpread(seriesId, start, end, intervalMs, queryOpts));
     }
 
     /**
@@ -869,9 +890,14 @@ public final class TsdbClusterClient implements AutoCloseable {
      */
     public List<SpreadBucket> querySpreadGroup(long seriesId, long start, long end, Group group, Order order,
             long limit) throws TsdbException {
+        return querySpreadGroup(seriesId, start, end, group, new QueryOptions(order, limit, false));
+    }
+
+    /** Runs a calendar-grouped spread query with {@link QueryOptions}, routed to the volume leader. */
+    public List<SpreadBucket> querySpreadGroup(long seriesId, long start, long end, Group group, QueryOptions queryOpts)
+            throws TsdbException {
         int vol = volumeOf(seriesId);
-        return exec(() -> addrForVolume(vol), true,
-                c -> c.querySpreadGroup(seriesId, start, end, group, order, limit));
+        return exec(() -> addrForVolume(vol), true, c -> c.querySpreadGroup(seriesId, start, end, group, queryOpts));
     }
 
     /**
@@ -888,9 +914,15 @@ public final class TsdbClusterClient implements AutoCloseable {
      */
     public List<SpreadBucket> querySpreadBounds(long seriesId, long start, long end, long[] bounds, Order order,
             long limit) throws TsdbException {
+        return querySpreadBounds(seriesId, start, end, bounds, new QueryOptions(order, limit, false));
+    }
+
+    /** Runs an explicit-bounds spread query with {@link QueryOptions}, routed to the volume leader. */
+    public List<SpreadBucket> querySpreadBounds(long seriesId, long start, long end, long[] bounds,
+            QueryOptions queryOpts) throws TsdbException {
         int vol = volumeOf(seriesId);
         return exec(() -> addrForVolume(vol), true,
-                c -> c.querySpreadBounds(seriesId, start, end, bounds, order, limit));
+                c -> c.querySpreadBounds(seriesId, start, end, bounds, queryOpts));
     }
 
     /**
@@ -1159,6 +1191,73 @@ public final class TsdbClusterClient implements AutoCloseable {
         return exec(() -> addrForPath(path), false, c -> c.createLossySeries(name, type, path, flags, lossy));
     }
 
+    /**
+     * Creates a float series with a declared deadband or swinging-door filter, routed to {@code path}'s leader.
+     *
+     * @param name series name
+     * @param type must be {@link ValueType#FLOAT32} or {@link ValueType#FLOAT64}
+     * @param path volume directory on the server, or {@code null} for the default volume
+     * @param flags immutable series flags bitmask (0 or {@link TsdbClient#SERIES_UNIQUE_TS})
+     * @param filterCfg declared filter config ({@link LossyMode#DEADBAND} or {@link LossyMode#SWINGDOOR})
+     * @return series id
+     * @throws TsdbException on validation, server, or transport error
+     */
+    public long createSeriesFiltered(String name, ValueType type, String path, int flags, LossyConfig filterCfg)
+            throws TsdbException {
+        try {
+            SeriesFilter.validateConfig(filterCfg);
+        } catch (IllegalArgumentException e) {
+            throw new TsdbException(Status.ERR_INVALID, e.getMessage(), e);
+        }
+        return exec(() -> addrForPath(path), false, c -> c.createSeriesFiltered(name, type, path, flags, filterCfg));
+    }
+
+    /**
+     * Declares a deadband or swinging-door filter on an existing float series, routed to its volume leader.
+     *
+     * @param seriesId series id
+     * @param filterCfg declared filter config ({@link LossyMode#DEADBAND} or {@link LossyMode#SWINGDOOR})
+     * @return effective {@code from_ts}
+     * @throws TsdbException on validation, server, or transport error
+     */
+    public long declareFilter(long seriesId, LossyConfig filterCfg) throws TsdbException {
+        try {
+            SeriesFilter.validateConfig(filterCfg);
+        } catch (IllegalArgumentException e) {
+            throw new TsdbException(Status.ERR_INVALID, e.getMessage(), e);
+        }
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), false, c -> c.declareFilter(seriesId, filterCfg));
+    }
+
+    /**
+     * Filters {@code (timestamps, values)} through {@code filter} and inserts any kept points into {@code seriesId},
+     * routed to its volume leader.
+     *
+     * @param seriesId series id
+     * @param filter client-side filter state for {@code seriesId}
+     * @param timestamps sample timestamps in ms since the epoch
+     * @param values float32 or float64 column matching {@code timestamps.length}
+     * @param flush if {@code true}, flush any pending swinging-door point after the batch
+     * @return number of kept points sent to the server
+     * @throws TsdbException on server or transport error
+     */
+    public int insertSeriesFiltered(long seriesId, SeriesFilter filter, long[] timestamps, Column values, boolean flush)
+            throws TsdbException {
+        java.util.Objects.requireNonNull(filter, "filter");
+        SeriesFilter.State snap = filter.snapshot();
+        SeriesFilter.FilteredColumn kept = filter.filterColumn(timestamps, values, flush);
+        if (kept.size() > 0) {
+            try {
+                insertSeriesValues(seriesId, kept.timestamps(), kept.values());
+            } catch (TsdbException | RuntimeException e) {
+                filter.restore(snap);
+                throw e;
+            }
+        }
+        return kept.size();
+    }
+
     /** Creates a series atomically with a full lossy history, routed to {@code path}'s leader. */
     public long createLossySeriesHistory(String name, ValueType type, String path, int flags, List<LossyConfig> history)
             throws TsdbException {
@@ -1252,6 +1351,45 @@ public final class TsdbClusterClient implements AutoCloseable {
         if (volume != LossyRule.ALL_VOLUMES)
             return exec(() -> addrForVolume(volume), true, c -> c.lossyRuleList(volume));
         return exec(this::pickAnyAddr, true, c -> c.lossyRuleList(volume));
+    }
+
+    /** Sets or disables the age-based summary policy of {@code seriesId}, routed to its volume leader. */
+    public void seriesSetSummary(long seriesId, SummaryPolicy policy) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        exec(() -> addrForVolume(vol), false, c -> {
+            c.seriesSetSummary(seriesId, policy);
+            return null;
+        });
+    }
+
+    /** Reads the active age-based summary policy of {@code seriesId}, routed to its volume leader. */
+    public SummaryPolicy seriesSummary(long seriesId) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.seriesSummary(seriesId));
+    }
+
+    /** Adds a rule-based age summarization default on {@code volume} (or {@link SummaryRule#ALL_VOLUMES}). */
+    public long summaryRuleAdd(int volume, int selKind, String pattern, SummaryPolicy policy, int flags)
+            throws TsdbException {
+        if (volume != SummaryRule.ALL_VOLUMES)
+            return exec(() -> addrForVolume(volume), false,
+                    c -> c.summaryRuleAdd(volume, selKind, pattern, policy, flags));
+        return exec(this::pickAnyAddr, false, c -> c.summaryRuleAdd(volume, selKind, pattern, policy, flags));
+    }
+
+    /** Drops an active summary rule by id on {@code volume}. */
+    public void summaryRuleDrop(int volume, long ruleId) throws TsdbException {
+        exec(() -> addrForVolume(volume), false, c -> {
+            c.summaryRuleDrop(volume, ruleId);
+            return null;
+        });
+    }
+
+    /** Lists active summary rules on {@code volume} (or {@link SummaryRule#ALL_VOLUMES}). */
+    public List<SummaryRule> summaryRuleList(int volume) throws TsdbException {
+        if (volume != SummaryRule.ALL_VOLUMES)
+            return exec(() -> addrForVolume(volume), true, c -> c.summaryRuleList(volume));
+        return exec(this::pickAnyAddr, true, c -> c.summaryRuleList(volume));
     }
 
     /** Inserts typed values into {@code seriesId} bypassing lossy rounding ({@link LossyConfig#WRITE_EXACT}). */

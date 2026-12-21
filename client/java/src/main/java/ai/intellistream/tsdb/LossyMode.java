@@ -12,7 +12,11 @@ public enum LossyMode {
     /** Mantissa truncation keeping {@code exp} stored bits, max relative error {@code 2^-(exp + 1)}. */
     MANTISSA(3),
     /** Arbitrary absolute error bound {@code ±band > 0} (adaptive quantization + integer-slope PLA). */
-    BOUND(4);
+    BOUND(4),
+    /** Declared client-side deadband / store-on-change filter ({@code band >= 0, max_gap_ms >= 0}). */
+    DEADBAND(5),
+    /** Declared client-side swinging door filter ({@code band >= 0, max_gap_ms >= 0}). */
+    SWINGDOOR(6);
 
     public final int code;
 
@@ -27,6 +31,8 @@ public enum LossyMode {
             case 2 -> STEP2;
             case 3 -> MANTISSA;
             case 4 -> BOUND;
+            case 5 -> DEADBAND;
+            case 6 -> SWINGDOOR;
             default -> throw new IllegalArgumentException("unknown lossy mode: " + code);
         };
     }

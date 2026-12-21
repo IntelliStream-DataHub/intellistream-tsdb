@@ -114,7 +114,9 @@ public final class NativeClientLib {
     static final StructLayout QUERY_OPTS = MemoryLayout.structLayout(
             JAVA_INT.withName("order"),
             MemoryLayout.paddingLayout(4),
-            SIZE_T.withName("limit")).withName("tsdb_query_opts");
+            SIZE_T.withName("limit"),
+            JAVA_INT.withName("flags"),
+            MemoryLayout.paddingLayout(4)).withName("tsdb_query_opts");
 
     /** {@code tsdb_query_stats} from {@code include/tsdb.h}. */
     static final StructLayout QUERY_STATS = MemoryLayout.structLayout(
@@ -132,7 +134,9 @@ public final class NativeClientLib {
             JAVA_DOUBLE.withName("max_abs_error"),
             JAVA_DOUBLE.withName("max_rel_error"),
             JAVA_INT.withName("lossy_flags"),
-            JAVA_INT.withName("lossy_pad_")).withName("tsdb_query_stats");
+            JAVA_INT.withName("lossy_pad_"),
+            JAVA_LONG.withName("rows_from_summary"),
+            JAVA_LONG.withName("granules_from_summary")).withName("tsdb_query_stats");
 
     /** {@code tsdb_stats} from {@code include/tsdb.h}. */
     static final StructLayout STATS = MemoryLayout.structLayout(
@@ -163,9 +167,26 @@ public final class NativeClientLib {
             JAVA_INT.withName("with_nulls"),
             JAVA_INT.withName("threads")).withName("tsdb_latest_opts");
 
+    /** {@code tsdb_summary_policy} from {@code include/tsdb.h}. */
+    static final StructLayout SUMMARY_POLICY = MemoryLayout.structLayout(
+            JAVA_LONG.withName("summarize_after_ms"),
+            JAVA_LONG.withName("interval_ms")).withName("tsdb_summary_policy");
+
+    /** {@code tsdb_summary_rule} from {@code include/tsdb.h}. */
+    static final StructLayout SUMMARY_RULE = MemoryLayout.structLayout(
+            JAVA_LONG.withName("id"),
+            JAVA_INT.withName("volume"),
+            JAVA_INT.withName("flags"),
+            JAVA_INT.withName("sel_kind"),
+            JAVA_INT.withName("first_id"),
+            SUMMARY_POLICY.withName("policy"),
+            MemoryLayout.sequenceLayout(ai.intellistream.tsdb.SummaryRule.PAT_MAX, JAVA_BYTE).withName("pattern"))
+            .withName("tsdb_summary_rule");
+
     /** Every struct verified by {@code LayoutTest}. */
     static final StructLayout[] ALL_STRUCTS = {
-        TSDBC_OPTIONS, VALUES, BUCKET, POINTS, GROUP, QUERY_OPTS, QUERY_STATS, STATS, LATEST, LATEST_OPTS
+        TSDBC_OPTIONS, VALUES, BUCKET, POINTS, GROUP, QUERY_OPTS, QUERY_STATS, STATS, LATEST, LATEST_OPTS,
+        SUMMARY_POLICY, SUMMARY_RULE
     };
 
     static long offset(StructLayout s, String field) {
@@ -266,10 +287,16 @@ public final class NativeClientLib {
     static final MethodHandle SERIES_LOSSY_BOUND;
     static final MethodHandle INSERT_SERIES_VALUES_EX;
     static final MethodHandle REPLACE_RANGE_EX;
+    static final MethodHandle SERIES_SET_SUMMARY;
+    static final MethodHandle SERIES_SUMMARY;
+    static final MethodHandle SUMMARY_RULE_ADD;
+    static final MethodHandle SUMMARY_RULE_DROP;
+    static final MethodHandle SUMMARY_RULE_LIST;
 
     static final StructLayout LOSSY = MemoryLayout.structLayout(
             JAVA_INT.withName("mode"), JAVA_INT.withName("exp"),
-            JAVA_DOUBLE.withName("band"), JAVA_LONG.withName("from_ts"))
+            JAVA_DOUBLE.withName("band"), JAVA_LONG.withName("from_ts"),
+            JAVA_LONG.withName("max_gap_ms"))
             .withName("tsdb_lossy");
 
     static final FunctionDescriptor VALUES_FN = i(PTR, PTR, PTR, SIZE_T);
@@ -298,6 +325,8 @@ public final class NativeClientLib {
         MethodHandle seriesCreateLossy = null, seriesCreateLossyHistory = null, seriesSetLossy = null;
         MethodHandle seriesSetLossyMulti = null, seriesLossy = null, seriesLossyHistory = null;
         MethodHandle seriesLossyBound = null, insertSeriesValuesEx = null, replaceRangeEx = null;
+        MethodHandle seriesSetSummary = null, seriesSummary = null;
+        MethodHandle summaryRuleAdd = null, summaryRuleDrop = null, summaryRuleList = null;
 
         try {
             if (ADDRESS.byteSize() != 8)
@@ -380,6 +409,11 @@ public final class NativeClientLib {
                     i(PTR, JAVA_LONG, PTR, PTR, SIZE_T, JAVA_INT));
             replaceRangeEx = fn(lib, "tsdbc_replace_range_ex",
                     i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR, PTR, SIZE_T, JAVA_INT));
+            seriesSetSummary = fn(lib, "tsdbc_series_set_summary", i(PTR, JAVA_LONG, PTR));
+            seriesSummary = fn(lib, "tsdbc_series_summary", i(PTR, JAVA_LONG, PTR));
+            summaryRuleAdd = fn(lib, "tsdbc_summary_rule_add", i(PTR, JAVA_INT, JAVA_INT, PTR, PTR, JAVA_INT, PTR));
+            summaryRuleDrop = fn(lib, "tsdbc_summary_rule_drop", i(PTR, JAVA_INT, JAVA_LONG));
+            summaryRuleList = fn(lib, "tsdbc_summary_rule_list", i(PTR, JAVA_INT, PTR, SIZE_T, PTR));
 
             avail = true;
             rdmaAvail = probeRdmaVerbs();
@@ -452,6 +486,11 @@ public final class NativeClientLib {
         SERIES_LOSSY_BOUND = seriesLossyBound;
         INSERT_SERIES_VALUES_EX = insertSeriesValuesEx;
         REPLACE_RANGE_EX = replaceRangeEx;
+        SERIES_SET_SUMMARY = seriesSetSummary;
+        SERIES_SUMMARY = seriesSummary;
+        SUMMARY_RULE_ADD = summaryRuleAdd;
+        SUMMARY_RULE_DROP = summaryRuleDrop;
+        SUMMARY_RULE_LIST = summaryRuleList;
     }
 
     /**

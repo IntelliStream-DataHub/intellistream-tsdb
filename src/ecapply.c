@@ -23,7 +23,8 @@
  *      drops its output), released, the directory synced, the intent unlinked, MANIFEST published.
  * apply_cold writes RSTATE's `done` once this returns 0. A replay finds `doing` and asks ecapply_cold_decide.
  *
- * Builds with and without TSDB_EC (the embedded crates copy every .c file of src/): without it a COLD is refused. */
+ * Builds with and without TSDB_EC (the embedded crates copy every .c file of src/): MK_COLD_SUMMARY works both ways;
+ * object-bearing EC MK_COLD markers require TSDB_EC. */
 #include "internal.h"
 #include "ecapply.h"
 #include "ecdiverge.h"
@@ -49,19 +50,11 @@ void (*_Atomic ecapply_crash_hook)(struct eng *db, int which);
 void (*_Atomic ecapply_test_hook)(struct eng *db, int step);
 _Atomic uint64_t ecapply_test_ft;
 
-#ifdef TSDB_EC
 static void crash_at(struct eng *db, int which)
 {
     void (*h)(struct eng *, int) = atomic_load(&ecapply_crash_hook);
     if (h)
         h(db, which);
-}
-
-static void crash_mid(struct eng *db, const struct mk_cold *c)
-{
-    crash_at(db, ECAPPLY_CRASH_MID_INTENT);
-    if (c->nretired)
-        crash_at(db, ECAPPLY_CRASH_MID_REENCODE);
 }
 
 /* one file of the marker */
@@ -73,31 +66,25 @@ typedef struct {
     uint8_t *buf;    /* .ec: the staged bytes, rewritten in place */
     size_t len;
     uint64_t roff, rlen;
+#ifdef TSDB_EC
     ec_record rec;
+#endif
     bool rec_ok;
     part *p;
     char tmp[64];  /* the name the part was opened from (tmp_0_*.part, tmp_*.ec) */
     char fin[96];  /* its new name */
 } cfile;
 
-static uint64_t le64(const uint8_t *b)
-{
-    uint64_t v = 0;
-    for (int i = 7; i >= 0; i--)
-        v = v << 8 | b[i];
-    return v;
-}
-
-static void st64(uint8_t *b, uint64_t v)
-{
-    for (int i = 0; i < 8; i++)
-        b[i] = (uint8_t)(v >> (8 * i));
-}
-
 static int by_lblock(const void *a, const void *b)
 {
     const cfile *x = *(cfile *const *)a, *y = *(cfile *const *)b;
     return x->lblock < y->lblock ? -1 : x->lblock > y->lblock;
+}
+
+static inline void sn_add(size_t *len, size_t cap, int r)
+{
+    if (r > 0 && *len < cap)
+        *len += (size_t)r < cap - *len ? (size_t)r : cap - *len - 1;
 }
 
 /* keep: an intent names the temporaries (written, its apply cut by a failed engine): the next open decides, and a tmp
@@ -113,10 +100,401 @@ static void cf_free(struct eng *db, cfile *f, size_t n, bool keep)
             unlinkat(db->dirfd, f[i].tmp, 0);
         }
         free(f[i].buf);
+#ifdef TSDB_EC
         if (f[i].rec_ok)
             ec_record_free(&f[i].rec);
+#endif
     }
     free(f);
+}
+
+/* the intent v5 (src/ecswap.c): N and Y lines in listing order, then R (settled_ for own .part unless ret_part,
+ * retired_ for .ec and summary-retired .part); written and synced (db->lock held, as a drop's) */
+static int cold_intent(struct eng *db, const char *intent, cfile **ord, size_t n, part **own, size_t nown,
+                       part **ret_ec, size_t nret_ec, bool ret_part)
+{
+    size_t cap = 64, len = 0;
+    for (size_t i = 0; i < n; i++)
+        cap += 8 + strlen(ord[i]->tmp) + strlen(ord[i]->fin);
+    for (size_t i = 0; i < nown; i++)
+        cap += 16 + 2 * strlen(own[i]->name);
+    for (size_t i = 0; i < nret_ec; i++)
+        cap += 16 + 2 * strlen(ret_ec[i]->name);
+    char *buf = malloc(cap);
+    if (!buf)
+        return TSDB_ERR_NOMEM;
+    sn_add(&len, cap, snprintf(buf + len, cap - len, INTENT_V5_HEAD "%zu\n", n + nown + nret_ec));
+    for (size_t i = 0; i < n; i++)
+        sn_add(&len, cap, snprintf(buf + len, cap - len, "%c %s %s\n", ord[i]->kind == MK_FILE_EC ? 'N' : 'Y',
+                                   ord[i]->tmp, ord[i]->fin));
+    for (size_t i = 0; i < nown; i++)
+        sn_add(&len, cap, snprintf(buf + len, cap - len, "R %s %s%s\n", own[i]->name,
+                                   ret_part ? "retired_" : "settled_", own[i]->name));
+    for (size_t i = 0; i < nret_ec; i++)
+        sn_add(&len, cap, snprintf(buf + len, cap - len, "R %s retired_%s\n", ret_ec[i]->name, ret_ec[i]->name));
+    sn_add(&len, cap, snprintf(buf + len, cap - len, "end %016" PRIx64 "\n", xxh64(buf, len, 0)));
+    int fd = openat(db->dirfd, intent, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int rc = fd < 0 || write_full(fd, buf, len) != 0 || (db->opt.fsync && tsdb_fdatasync(fd) != 0) ? TSDB_ERR_IO : 0;
+    if (fd >= 0 && close(fd) != 0 && rc == 0)
+        rc = TSDB_ERR_IO;
+    free(buf);
+    if (rc)
+        unlinkat(db->dirfd, intent, 0);
+    return rc;
+}
+
+void ecapply_summary_retire(struct eng *db, struct part *const *own, size_t nown)
+{
+    bool immediate = db->opt.obsolete_part_lifetime_s <= 0;
+    int64_t deadline = immediate ? 0 : eng_mono_ms() + (int64_t)db->opt.obsolete_part_lifetime_s * 1000;
+    for (size_t i = 0; i < nown; i++) {
+        if (immediate) {
+            own[i]->retired = true;
+            atomic_store(&own[i]->obsolete, true);
+        } else {
+            char rt[160];
+            snprintf(rt, sizeof rt, "retired_%s", own[i]->name);
+            (void)graveyard_add(db, rt, GY_PART, deadline);
+        }
+    }
+}
+
+enum { CS_APPLY, CS_DROPPED, CS_ABOVE };
+
+static int cold_summary_stage_y(struct eng *db, uint64_t pos, const mk_cold *c, cfile *x)
+{
+    char sp[64];
+    int rc = replica_stage_path(db, x->name, sp, sizeof sp);
+    if (rc) {
+        fprintf(stderr, "tsdb: %s: file %s of the summary COLD at position %" PRIu64 " is not staged\n", db->dir,
+                x->name, pos);
+        return rc;
+    }
+    if ((rc = read_file(db->dirfd, sp, &x->buf, &x->len)) != 0)
+        return rc;
+    if (x->len != x->size || xxh64(x->buf, x->len, 0) != x->xxh) {
+        fprintf(stderr, "tsdb: %s: staged file %s does not match the summary COLD at position %" PRIu64 "\n", db->dir,
+                sp, pos);
+        return TSDB_ERR_CORRUPT;
+    }
+    free(x->buf);
+    x->buf = NULL;
+    uint64_t key;
+    if (sscanf(sp, "stage_%16" SCNx64 ".part", &key) != 1)
+        return TSDB_ERR_CORRUPT;
+    snprintf(x->tmp, sizeof x->tmp, "tmp_0_%" PRIu64 ".part", key);
+    unlinkat(db->dirfd, x->tmp, 0);
+    if (linkat(db->dirfd, sp, db->dirfd, x->tmp, 0) != 0) {
+        x->tmp[0] = '\0';
+        return TSDB_ERR_IO;
+    }
+    if ((rc = part_open_as(db->dirfd, x->tmp, x->name, db->opt.pin_index, &x->p)) != 0)
+        return rc;
+    if ((x->p->index_hash != x->hc || x->p->grows != db->granule_rows || x->p->partition != c->key) &&
+        ecapply_mutant != ECAPPLY_MUT_NOYHCHECK) {
+        fprintf(stderr, "tsdb: %s: staged file %s does not have the header the summary COLD at position %" PRIu64
+                        " names\n",
+                db->dir, sp, pos);
+        return TSDB_ERR_CORRUPT;
+    }
+    x->p->verify = db->opt.verify_checksums;
+    x->lblock = x->p->min_block;
+    return 0;
+}
+
+static int cold_apply_summary(struct eng *db, uint64_t pos, const mk_cold *c)
+{
+    if (c->nobjs != 0 || c->nretired != 0 || c->nfiles == 0 || c->stripe_version != 0)
+        return TSDB_ERR_CORRUPT;
+    cfile *f = calloc(c->nfiles, sizeof *f);
+    if (!f)
+        return TSDB_ERR_NOMEM;
+    size_t n = 0, at = 0;
+    mk_file mf;
+    int rc = 0;
+    while (rc == 0 && n < c->nfiles && mk_cold_file_next(c, &at, &mf)) {
+        cfile *x = &f[n];
+        int64_t k = 0;
+        if (mf.name_len >= sizeof x->name || mf.kind != MK_FILE_Y) {
+            rc = TSDB_ERR_CORRUPT;
+            break;
+        }
+        memcpy(x->name, mf.name, mf.name_len);
+        x->name[mf.name_len] = '\0';
+        x->size = mf.size, x->xxh = mf.xxh64, x->hc = mf.header_check, x->kind = mf.kind;
+        if (sscanf(x->name, "p%" SCNd64 "_", &k) != 1 || k != c->key || !part_file_name(x->name))
+            rc = TSDB_ERR_CORRUPT;
+        n++;
+    }
+    if (rc == 0 && n != c->nfiles)
+        rc = TSDB_ERR_CORRUPT;
+    if (rc) {
+        free(f);
+        return rc;
+    }
+    crash_at(db, ECAPPLY_CRASH_BEFORE_APPLY);
+    uint64_t gen = replica_mu_drop(db);
+    const uint64_t tft = atomic_load(&ecapply_test_ft);
+    rc = replica_flush_through(db, tft ? tft : c->flush_through);
+    replica_stage_hold(db);
+    for (size_t i = 0; i < n && rc == 0; i++)
+        rc = cold_summary_stage_y(db, pos, c, &f[i]);
+    replica_stage_release(db);
+    void (*th)(struct eng *, int) = atomic_load(&ecapply_test_hook);
+    if (th && rc == 0)
+        th(db, ECAPPLY_STEP_STAGED);
+    if (replica_mu_retake(db, gen)) {
+        cf_free(db, f, n, false);
+        return RP_AGAIN;
+    }
+    cfile **ord = malloc(n * sizeof *ord);
+    if (!ord && rc == 0)
+        rc = TSDB_ERR_NOMEM;
+    if (rc) {
+        free(ord);
+        cf_free(db, f, n, false);
+        return rc;
+    }
+    for (size_t i = 0; i < n; i++)
+        ord[i] = &f[i];
+    if (ecapply_mutant != ECAPPLY_MUT_NOORDER)
+        qsort(ord, n, sizeof *ord, by_lblock);
+
+    pthread_mutex_lock(&db->publish_lock);
+    rc = eng_check(db) ? TSDB_ERR_IO : 0;
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        cfile *x = ord[i];
+        uint64_t b = atomic_fetch_add(&db->next_block, 1);
+        x->p->min_block = x->p->max_block = b;
+        snprintf(x->fin, sizeof x->fin, "p%" PRId64 "_%" PRIu64 "_%" PRIu64 "_%u.part", x->p->partition, b, b,
+                 x->p->level);
+        snprintf(x->p->name, sizeof x->p->name, "%s", x->fin);
+        rc = part_set_pending(x->p, x->tmp);
+    }
+    if (rc == 0 && db->ppos) {
+        size_t pre_listed = 0;
+        pthread_mutex_lock(&db->lock);
+        for (size_t i = 0; i < db->nparts; i++)
+            pre_listed += db->parts[i]->partition == c->key;
+        pthread_mutex_unlock(&db->lock);
+        if (pre_listed) {
+            const char **nm = malloc(n * sizeof *nm);
+            if (!nm)
+                rc = TSDB_ERR_NOMEM;
+            for (size_t i = 0; rc == 0 && i < n; i++)
+                nm[i] = ord[i]->fin;
+            if (rc == 0)
+                rc = ppos_record(db, nm, n, c->z ? c->z : PPOS_UNKNOWN);
+            free(nm);
+        }
+    }
+    if (rc == 0)
+        rc = rs_cold_begin(db, pos, c->key);
+    if (rc) {
+        pthread_mutex_unlock(&db->publish_lock);
+        free(ord);
+        cf_free(db, f, n, false);
+        return rc;
+    }
+
+    char intent[64];
+    snprintf(intent, sizeof intent, "txn_%d_%u.intent", (int)getpid(), atomic_fetch_add(&db->tmp_counter, 1));
+    part **own = NULL;
+    size_t nown = 0, above = 0;
+    const char *above_name = NULL;
+    int state = CS_APPLY;
+    bool renamed = false, written = false;
+    lt_sec lsec;
+    lt_begin(db, &lsec);
+    pthread_mutex_lock(&db->lock);
+    rc = eng_check(db) ? TSDB_ERR_IO : 0;
+    size_t listed = 0;
+    for (size_t i = 0; i < db->nparts; i++)
+        listed += db->parts[i]->partition == c->key;
+    if (rc == 0 && !listed)
+        state = CS_DROPPED;
+    if (rc == 0 && state == CS_APPLY) {
+        own = malloc(listed * sizeof *own);
+        if (!own)
+            rc = TSDB_ERR_NOMEM;
+    }
+    for (size_t i = 0; rc == 0 && state == CS_APPLY && i < db->nparts; i++) {
+        part *p = db->parts[i];
+        if (p->partition != c->key)
+            continue;
+#ifdef TSDB_EC
+        {
+            struct ecpart *e = atomic_load(&p->ec);
+            if (e && !e->test_mark) {
+                above++;
+                above_name = above_name ? above_name : p->name;
+                continue;
+            }
+        }
+#endif
+        if (db->ppos) {
+            uint64_t pp = PPOS_UNKNOWN;
+            if (ppos_of(db, p->name, &pp) != 0 && ecapply_mutant != ECAPPLY_MUT_NOTFOUNDZERO)
+                pp = PPOS_UNKNOWN;
+            if (pp > c->z && ecapply_mutant != ECAPPLY_MUT_PPOSIGNORED) {
+                above++;
+                above_name = above_name ? above_name : p->name;
+                continue;
+            }
+        }
+        own[nown++] = p;
+    }
+    if (rc == 0 && state == CS_APPLY && above) {
+        fprintf(stderr, "tsdb: %s: the summary COLD at position %" PRIu64 " of key %" PRId64 " (Z %" PRIu64
+                        ") finds %zu parts above Z or .ec (%s): nothing is retired\n",
+                db->dir, pos, c->key, c->z, above, above_name);
+        state = CS_ABOVE;
+    }
+    if (rc == 0 && state == CS_APPLY) {
+        size_t ntot = n + nown;
+        rc = cold_intent(db, intent, ord, n, own, nown, NULL, 0, true);
+        written = rc == 0;
+        if (rc == 0 && ecapply_mutant != ECAPPLY_MUT_V5NODIRSYNC &&
+            eng_sync_dir(db, "fsync of the directory after writing a summary apply's intent") != 0)
+            rc = TSDB_ERR_IO;
+        renamed = rc == 0;
+        for (size_t i = 0; renamed && i < ntot; i++) {
+            if (i == n)
+                crash_at(db, ECAPPLY_CRASH_MID_INTENT);
+            const char *from, *to;
+            char rt[160];
+            if (i < n) {
+                from = ord[i]->tmp, to = ord[i]->fin;
+            } else {
+                from = own[i - n]->name;
+                snprintf(rt, sizeof rt, "retired_%s", from);
+                to = rt;
+            }
+            if (renameat(db->dirfd, from, db->dirfd, to) != 0) {
+                eng_fail(db, "rename of a summary apply's part", errno);
+                renamed = false;
+                rc = TSDB_ERR_IO;
+            }
+        }
+        if (renamed && nown == 0)
+            crash_at(db, ECAPPLY_CRASH_MID_INTENT);
+        if (renamed) {
+            ecapply_summary_retire(db, own, nown);
+            for (size_t i = 0; i < nown; i++) {
+                part_ref(own[i]);
+                own[i]->dropped = ecapply_mutant != ECAPPLY_MUT_MERGEKEPT;
+                db_parts_remove_locked(db, own[i]);
+            }
+            for (size_t i = 0; i < n; i++) {
+                part *p = ord[i]->p;
+                ord[i]->p = NULL;
+                part_clear_pending(p);
+                db_parts_insert_locked(db, p);
+                ord[i]->tmp[0] = '\0';
+            }
+            pthread_cond_signal(&db->merge_cv);
+        } else {
+            nown = 0;
+        }
+    } else {
+        nown = 0;
+    }
+    pthread_mutex_unlock(&db->lock);
+    lt_end(db, &lsec);
+    if (renamed) {
+        if ((rc = eng_sync_dir(db, "fsync of the directory after a summary apply's renames")) == 0 &&
+            unlinkat(db->dirfd, intent, 0) != 0)
+            fprintf(stderr, "tsdb: unlink of summary apply intent %s: %s (the next open rolls it forward)\n", intent,
+                    strerror(errno));
+    }
+    pthread_mutex_unlock(&db->publish_lock);
+    free(ord);
+    cf_free(db, f, n, written && !renamed);
+    for (size_t i = 0; i < nown; i++)
+        part_unref(own[i]);
+    free(own);
+    if (rc)
+        return rc;
+    if (state == CS_ABOVE) {
+#ifdef TSDB_EC
+        ec_diverge(db, c->key, NULL, EC_DIV_PPOS);
+#endif
+        return TSDB_ERR_CORRUPT;
+    }
+    if (renamed)
+        (void)manifest_publish(db);
+    return 0;
+}
+
+int ecapply_cold_decide_summary(struct eng *db, const mk_cold *c)
+{
+    if (!c || c->nfiles == 0)
+        return 0;
+    uint64_t *hcs = calloc(c->nfiles, sizeof *hcs);
+    if (!hcs)
+        return TSDB_ERR_NOMEM;
+    size_t at = 0, nh = 0;
+    mk_file mf;
+    while (nh < c->nfiles && mk_cold_file_next(c, &at, &mf))
+        hcs[nh++] = mf.header_check;
+    if (nh != c->nfiles) {
+        free(hcs);
+        return TSDB_ERR_CORRUPT;
+    }
+    uint8_t *seen = calloc(nh, 1);
+    if (!seen) {
+        free(hcs);
+        return TSDB_ERR_NOMEM;
+    }
+    uint64_t want_z = c->z ? c->z : PPOS_UNKNOWN;
+    size_t listed = 0, matched = 0;
+    pthread_mutex_lock(&db->lock);
+    for (size_t i = 0; i < db->nparts; i++) {
+        part *p = db->parts[i];
+        if (p->partition != c->key)
+            continue;
+        listed++;
+        for (size_t k = 0; k < nh; k++) {
+            if (seen[k] || p->index_hash != hcs[k])
+                continue;
+            if (db->ppos) {
+                uint64_t pp = PPOS_UNKNOWN;
+                if (ppos_of(db, p->name, &pp) != 0 || pp != want_z)
+                    continue;
+            }
+            seen[k] = 1;
+            matched++;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&db->lock);
+    free(seen);
+    free(hcs);
+    if (listed == 0 || matched == nh)
+        return 1;
+    return 0;
+}
+
+#ifdef TSDB_EC
+static void crash_mid(struct eng *db, const struct mk_cold *c)
+{
+    crash_at(db, ECAPPLY_CRASH_MID_INTENT);
+    if (c->nretired)
+        crash_at(db, ECAPPLY_CRASH_MID_REENCODE);
+}
+
+static uint64_t le64(const uint8_t *b)
+{
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--)
+        v = v << 8 | b[i];
+    return v;
+}
+
+static void st64(uint8_t *b, uint64_t v)
+{
+    for (int i = 0; i < 8; i++)
+        b[i] = (uint8_t)(v >> (8 * i));
 }
 
 /* step 1: the marker's lists, checked (rp->mu held, no I/O) */
@@ -308,46 +686,6 @@ static int cold_ec_write(struct eng *db, cfile *x, uint64_t b)
     return cold_ec_write_at(db, x, b, b, x->rec.level);
 }
 
-static inline void sn_add(size_t *len, size_t cap, int r)
-{
-    if (r > 0 && *len < cap)
-        *len += (size_t)r < cap - *len ? (size_t)r : cap - *len - 1;
-}
-
-/* the intent v5 (src/ecswap.c): N and Y lines in listing order, then R (settled_ for own .part, retired_ for .ec);
- * written and synced (db->lock held, as a drop's) */
-static int cold_intent(struct eng *db, const char *intent, cfile **ord, size_t n, part **own, size_t nown,
-                       part **ret_ec, size_t nret_ec)
-{
-    size_t cap = 64, len = 0;
-    for (size_t i = 0; i < n; i++)
-        cap += 8 + strlen(ord[i]->tmp) + strlen(ord[i]->fin);
-    for (size_t i = 0; i < nown; i++)
-        cap += 16 + 2 * strlen(own[i]->name);
-    for (size_t i = 0; i < nret_ec; i++)
-        cap += 16 + 2 * strlen(ret_ec[i]->name);
-    char *buf = malloc(cap);
-    if (!buf)
-        return TSDB_ERR_NOMEM;
-    sn_add(&len, cap, snprintf(buf + len, cap - len, INTENT_V5_HEAD "%zu\n", n + nown + nret_ec));
-    for (size_t i = 0; i < n; i++)
-        sn_add(&len, cap, snprintf(buf + len, cap - len, "%c %s %s\n", ord[i]->kind == MK_FILE_EC ? 'N' : 'Y',
-                                   ord[i]->tmp, ord[i]->fin));
-    for (size_t i = 0; i < nown; i++)
-        sn_add(&len, cap, snprintf(buf + len, cap - len, "R %s settled_%s\n", own[i]->name, own[i]->name));
-    for (size_t i = 0; i < nret_ec; i++)
-        sn_add(&len, cap, snprintf(buf + len, cap - len, "R %s retired_%s\n", ret_ec[i]->name, ret_ec[i]->name));
-    sn_add(&len, cap, snprintf(buf + len, cap - len, "end %016" PRIx64 "\n", xxh64(buf, len, 0)));
-    int fd = openat(db->dirfd, intent, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    int rc = fd < 0 || write_full(fd, buf, len) != 0 || (db->opt.fsync && tsdb_fdatasync(fd) != 0) ? TSDB_ERR_IO : 0;
-    if (fd >= 0 && close(fd) != 0 && rc == 0)
-        rc = TSDB_ERR_IO;
-    free(buf);
-    if (rc)
-        unlinkat(db->dirfd, intent, 0);
-    return rc;
-}
-
 static bool oid_in_retired(const mk_cold *c, const uint8_t oid[MK_OID])
 {
     for (uint32_t i = 0; i < c->nretired; i++)
@@ -355,8 +693,6 @@ static bool oid_in_retired(const mk_cold *c, const uint8_t oid[MK_OID])
             return true;
     return false;
 }
-
-enum { CS_APPLY, CS_DROPPED, CS_ABOVE };
 
 static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
 {
@@ -552,7 +888,7 @@ static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
             job_written = rc == 0 && jfile[0] != '\0';
         }
         if (rc == 0) {
-            rc = cold_intent(db, intent, ord, n, own, nown, ret_ec, nret_ec);
+            rc = cold_intent(db, intent, ord, n, own, nown, ret_ec, nret_ec, false);
             written = rc == 0;
         }
         if (rc == 0 && ecapply_mutant != ECAPPLY_MUT_V5NODIRSYNC &&
@@ -675,6 +1011,11 @@ static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
 
 int ecapply_cold(struct eng *db, uint64_t pos, const mk *m)
 {
+    if (m->flags & MK_COLD_SUMMARY) {
+        if (!db->rp)
+            return TSDB_ERR_INVALID;
+        return cold_apply_summary(db, pos, &m->u.cold);
+    }
 #ifdef TSDB_EC
     if (!db->rp)
         return TSDB_ERR_INVALID;

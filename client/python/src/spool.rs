@@ -13,7 +13,10 @@ use pyo3::types::PyDict;
 use ::tsdb_client as tc;
 use tc::ColumnRef;
 
-use crate::{closed, connect_options_full, retry_budget, seconds, to_pyerr, ts_column, value_type, values_column};
+use crate::{
+    LossyConfig, closed, connect_options_full, parse_filter_config, retry_budget, seconds, to_pyerr, ts_column,
+    value_type, values_column,
+};
 
 /// Opt-in store-and-forward offline write queue (`spool`) backed by a bounded in-memory ring and a
 /// CRC32C-framed local disk spool directory.
@@ -165,6 +168,19 @@ impl Spool {
         let nodes_owned = nodes.to_owned();
         let sp = py.detach(|| tc::Spool::open(&nodes_owned, opts)).map_err(|e| to_pyerr(py, e))?;
         Ok(Spool { spool: Mutex::new(Some(Arc::new(sp))), nodes: nodes_owned, spool_dir })
+    }
+
+    /// Configures (or clears with None) a client-side deadband or swinging-door filter for `series`.
+    ///
+    /// Filter state and declarations live in memory per Spool instance; pending swinging-door points
+    /// are held in memory until flush() or close() (so fsync=True with mem_bytes=0 only guarantees
+    /// emitted points are crash-durable). Declaring on the server requires the retention right and
+    /// protocol >= 17; if declaration fails, the error is recorded in stats()["last_error"] without
+    /// discarding rows. Clearing with None retains the last declaration for queued frames.
+    fn set_filter(&self, py: Python<'_>, series: &str, config: Option<&LossyConfig>) -> PyResult<()> {
+        let cfg = config.map(parse_filter_config).transpose()?;
+        let series_owned = series.to_owned();
+        self.with(py, |sp| sp.set_filter(&series_owned, cfg))
     }
 
     /// Enqueues rows for `series` into the spool without blocking on the network.

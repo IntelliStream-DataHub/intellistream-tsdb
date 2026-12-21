@@ -96,7 +96,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (im_pass(&im, false) == 0 && (ctl & 1))
         applied_ok++;
     fclose(in);
-    free(im.ts), free(im.val), free(im.sid), free(im.valid), free(im.codes), free(im.names), free(im.spans);
+    free(im.ts), free(im.val), free(im.sid), free(im.valid), free(im.codes), free(im.names), free(im.spans),
+        free(im.sum_spans);
     free(im.rec.p), free(im.raw.p), free(im.name), free(im.path), free(im.src_version);
     for (int i = 0; i < im.nvols_ok; i++)
         free(im.vols_ok[i]);
@@ -121,7 +122,7 @@ static void seed_db(const char *root, const char *vol)
         fprintf(stderr, "fuzz: cannot create the seed database in %s\n", root);
         exit(1);
     }
-    tsdb_sid id[5];
+    tsdb_sid id[6];
     tsdb_series_create(db, "a", TSDB_FLOAT32, NULL, &id[0]);
     tsdb_series_create(db, "b", TSDB_FLOAT64, vol, &id[1]);
     tsdb_series_create(db, "c", TSDB_INT64, NULL, &id[2]);
@@ -132,6 +133,7 @@ static void seed_db(const char *root, const char *vol)
         {.from_ts = 1704067200000 + 200 * 600000, .mode = TSDB_LOSSY_MANTISSA, .exp = 12},
     };
     tsdb_series_create_lossy_history(db, "e", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, lh, 3, &id[4]);
+    tsdb_series_create(db, "f", TSDB_FLOAT64, NULL, &id[5]);
     enum { N = 300 };
     int64_t ts[N], iv[N];
     float f[N];
@@ -146,10 +148,12 @@ static void seed_db(const char *root, const char *vol)
         bv[i] = (uint32_t)(i / 40 & 1);
         valid[i] = i % 17 != 3;
     }
-    tsdb_values v[5] = {{TSDB_FLOAT32, f, NULL}, {TSDB_FLOAT64, d, valid}, {TSDB_INT64, iv, NULL},
-                        {TSDB_BOOL, bv, valid}, {TSDB_FLOAT64, d, valid}};
-    for (int s = 0; s < 5; s++)
+    tsdb_values v[6] = {{TSDB_FLOAT32, f, NULL}, {TSDB_FLOAT64, d, valid}, {TSDB_INT64, iv, NULL},
+                        {TSDB_BOOL, bv, valid}, {TSDB_FLOAT64, d, valid}, {TSDB_FLOAT64, d, valid}};
+    for (int s = 0; s < 6; s++)
         tsdb_insert_series_values(db, id[s], ts, &v[s], N);
+    tsdb_summary_policy spol = {TSDB_SUMMARY_MIN_HORIZON_MS, 3600000LL};
+    tsdb_series_set_summary(db, id[5], &spol);
     tsdb_delete_range(db, id[0], ts[50], ts[70]);
     tsdb_close(db);
 }

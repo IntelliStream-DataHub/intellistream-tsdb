@@ -8,8 +8,8 @@
  * new connection (never relying on stale session state), and drains queued
  * writes in order (safe under tsdb's last-write-wins semantics).
  *
- * Thread safe: multiple threads may call tsdbc_spool_write*(), tsdbc_spool_flush()
- * and tsdbc_spool_stats_get() concurrently on one tsdbc_spool.
+ * Thread safe: multiple threads may call tsdbc_spool_write*(), tsdbc_spool_set_filter(),
+ * tsdbc_spool_flush() and tsdbc_spool_stats_get() concurrently on one tsdbc_spool.
  */
 #ifndef TSDB_SPOOL_H
 #define TSDB_SPOOL_H
@@ -65,7 +65,7 @@ typedef struct tsdbc_spool_stats {
     uint64_t drained_bytes;    /* framed bytes acknowledged by the server since open */
     uint64_t dropped_records;  /* records dropped by TSDBC_SPOOL_DROP_OLDEST */
     uint64_t dropped_bytes;    /* framed bytes dropped by TSDBC_SPOOL_DROP_OLDEST */
-    uint64_t rejected_records; /* records permanently rejected by server (TSDB_ERR_DROPPED or TSDB_ERR_INVALID);
+    uint64_t rejected_records; /* records permanently rejected by server (TSDB_ERR_DROPPED, TSDB_ERR_SUMMARIZED, or TSDB_ERR_INVALID);
                                 * other server/network errors retry with backoff and appear in last_error */
     uint64_t corrupt_frames;   /* corrupt or truncated tail frames recovered on open */
     uint64_t reconnects;       /* successful connections established by the drainer */
@@ -93,6 +93,23 @@ int tsdbc_spool_write(tsdbc_spool *s, const char *series, const int64_t *ts, con
  * for `series`. */
 int tsdbc_spool_write_values(tsdbc_spool *s, const char *series, const char *path, const int64_t *ts,
                              const tsdb_values *values, size_t n);
+
+/* Registers (or updates) a per-series client-side deadband / swinging-door filter on the spool.
+ * - Filters live on the open spool handle (re-register before the server becomes reachable after
+ *   reopening if offline records remain, and call tsdbc_spool_flush() before changing or clearing a
+ *   filter with queued records so older rows drain under the filter that produced them).
+ * - Float32 and float64 writes to `series` are filtered BEFORE enqueueing; pending swinging-door
+ *   points remain in memory until emitted, tsdbc_spool_flush(), or tsdbc_spool_close() (even with
+ *   fsync=1 and no_mem=1).
+ * - On connect (protocol 17+), the drainer automatically declares the filter on the server via
+ *   tsdbc_series_create_lossy() (TSDB_LOSSY_TS_ALL for new series) or tsdbc_series_set_lossy()
+ *   (from the first filtered timestamp for an existing lossless/coarser series; finer/different mode
+ *   changes take effect from server now or later). Against a protocol < 17 server, rows are still
+ *   inserted without declaring the filter (warning logged to stderr). Auth users need
+ *   TSDB_RIGHT_RETENTION (plus create/write, and read for existing series); missing rights fail with
+ *   TSDB_ERR_DENIED and are retried as transient errors.
+ * - Passing cfg == NULL clears and flushes any existing filter for `series`. */
+int tsdbc_spool_set_filter(tsdbc_spool *s, const char *series, const tsdb_filter_cfg *cfg);
 
 /* Waits until all records enqueued before this call have been acknowledged by the server (or dropped/rejected).
  * timeout_ms < 0 waits without a time limit; timeout_ms >= 0 bounds the wait and returns TSDB_ERR_IO on timeout.

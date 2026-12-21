@@ -26,13 +26,14 @@ fn structs_match_the_c_header() {
         tsdb_values { type_, values, valid }
         tsdb_points { ts, values, n, cap }
         tsdb_bucket { start, count, sum, min, max, isum, imin, imax }
-        tsdb_query_opts { order, limit }
+        tsdb_query_opts { order, limit, flags }
         tsdb_group { unit, count, timezone }
         tsdb_spread_bucket { b, range, var_pop, var_samp, stddev_pop, stddev_samp }
-        tsdb_twa_opts { method, max_gap_ms, order, limit, no_stats }
+        tsdb_twa_opts { method, max_gap_ms, order, limit, no_stats, flags }
         tsdb_twa_bucket { start, twa, area, covered_ms, count }
         tsdb_query_stats { elapsed_s, rows, rows_decoded, rows_from_stats, memtable_rows, bytes, bytes_read, parts,
-            granules, granules_from_stats, result_rows, max_abs_error, max_rel_error, lossy_flags, lossy_pad_ }
+            granules, granules_from_stats, result_rows, max_abs_error, max_rel_error, lossy_flags, lossy_pad_,
+            rows_from_summary, granules_from_summary }
         tsdb_stats { parts, partitions, rows, bytes, merges, merged_rows, passthrough_granules, memtable_rows,
             broken_parts, follow_errors }
         tsdb_part_info { name, partition, min_ts, max_ts, rows, bytes, granules, level, created_s, written_s, cls,
@@ -54,7 +55,9 @@ fn structs_match_the_c_header() {
         tsdb_hot { id, estimate, error }
         tsdb_latest_stats { table, searched, floor_reads, fills_stored, fills_refused, unknown, table_bytes, capped,
             enabled }
-        tsdb_lossy { mode, exp, band, from_ts }
+        tsdb_lossy { mode, exp, band, from_ts, max_gap_ms }
+        tsdb_summary_policy { summarize_after_ms, interval_ms }
+        tsdb_summary_rule { id, volume, flags, sel_kind, first_id, policy, pattern }
     };
     rust.push(("tsdb_type", "sizeof", size_of::<tsdb_type>()));
     rust.push(("tsdb_order", "sizeof", size_of::<tsdb_order>()));

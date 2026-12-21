@@ -31,8 +31,11 @@
 #include "internal.h"
 #include "fpmode.h"
 #include "eccache.h"
+#include "lossy.h"
+#include "summary.h"
 #include "tsdb_protocol.h"
 
+#include <inttypes.h>
 #include <math.h>
 #include <stdlib.h>
 
@@ -913,6 +916,375 @@ static __attribute__((noinline)) int query_twa(eng *db, uint32_t series, int64_t
                                                const bucketer *bk, const tsdb_twa_opts *opts, tsdb_twa_bucket **out,
                                                size_t *nout);
 
+typedef struct twa_bentry {
+    int64_t key;
+    twa_acc a;
+} twa_bentry;
+
+typedef struct twa_bmap {
+    twa_bentry *e;
+    size_t n, cap;
+    int err;
+} twa_bmap;
+
+static twa_bentry *twa_bmap_get(twa_bmap *m, int64_t key)
+{
+    if (m->n > 0 && m->e[m->n - 1].key == key)
+        return &m->e[m->n - 1];
+    size_t lo = 0, hi = m->n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (m->e[mid].key < key)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo < m->n && m->e[lo].key == key)
+        return &m->e[lo];
+    if (m->n >= TWA_MAX_BUCKETS) {
+        m->err = TSDB_ERR_TOO_MANY_BUCKETS;
+        return NULL;
+    }
+    if (m->n == m->cap) {
+        size_t nc = m->cap ? m->cap * 2 : 16;
+        twa_bentry *ne = realloc(m->e, nc * sizeof *ne);
+        if (!ne) {
+            m->err = TSDB_ERR_NOMEM;
+            return NULL;
+        }
+        m->e = ne;
+        m->cap = nc;
+    }
+    if (lo < m->n)
+        memmove(&m->e[lo + 1], &m->e[lo], (m->n - lo) * sizeof *m->e);
+    m->n++;
+    twa_bentry *b = &m->e[lo];
+    b->key = key;
+    b->a = (twa_acc){0};
+    return b;
+}
+
+static int twa_bmap_flush(twa_bmap *m, twa_cur *c)
+{
+    cur_seal(c);
+    if (c->err)
+        return c->err;
+    for (size_t i = 0; i < c->n; i++) {
+        twa_bentry *b = twa_bmap_get(m, c->v[i].k);
+        if (!b)
+            return m->err;
+        b->a.area += c->v[i].area;
+        b->a.ms += c->v[i].ms;
+        b->a.count += c->v[i].count;
+    }
+    c->n = 0;
+    return 0;
+}
+
+typedef struct twa_sum_ctx {
+    const summary_list *sl;
+    size_t si;
+    twa_q q;
+    twa_cur c;
+    twa_bmap bm;
+    const bucketer *bk;
+    const bucketer *chk_bk;
+    int64_t start, end, sum_iv;
+    size_t w;
+    bool done;
+    int rc;
+} twa_sum_ctx;
+
+static int twa_sum_feed_entry(twa_sum_ctx *st, const summary_entry *se)
+{
+    const granule *g = &se->g;
+    twa_pt first = {g->ts_min, g->tw_first, !(g->tw_flags & GT_FIRST_NULL)};
+    twa_pt last = {g->ts_max, g->tw_last, !(g->tw_flags & GT_LAST_NULL)};
+    if (g->ts_max < st->start) {
+        /* Carried-in summary before [start, end): only its ending point feeds seg(). */
+        if (st->c.have)
+            seg(&st->q, &st->c, st->c.p, first);
+        st->c.p = last;
+        st->c.have = true;
+        return twa_bmap_flush(&st->bm, &st->c);
+    }
+    if (g->ts_min >= st->end) {
+        /* Closing summary at/after [start, end): only its starting point feeds seg(). */
+        if (st->c.have)
+            seg(&st->q, &st->c, st->c.p, first);
+        st->c.p = last;
+        st->c.have = true;
+        st->done = true;
+        return twa_bmap_flush(&st->bm, &st->c);
+    }
+    bool aligned = summary_interval_aligned(st->chk_bk, st->start, st->end, se->iv_start, se->iv_end);
+    int64_t anchor = st->sum_iv > 0 ? se->iv_start : g->ts_min;
+    if (!aligned && (anchor < st->start || anchor >= st->end)) {
+        if (st->c.have)
+            seg(&st->q, &st->c, st->c.p, first);
+        st->c.p = last;
+        st->c.have = true;
+        return twa_bmap_flush(&st->bm, &st->c);
+    }
+    if (st->c.have)
+        seg(&st->q, &st->c, st->c.p, first);
+    int rc = twa_bmap_flush(&st->bm, &st->c);
+    if (rc != 0)
+        return rc;
+    int64_t bkey = st->bk->kind == BK_ONE ? 0 : bucketer_key(st->bk, anchor);
+    if (st->bk->kind == BK_BOUNDS && bkey < 0)
+        bkey = 0;
+    twa_bentry *b = twa_bmap_get(&st->bm, bkey);
+    if (!b)
+        return st->bm.err;
+    double area = st->q.linear ? g->tw_lin : g->tw_step;
+    uint64_t ms = st->q.linear ? g->tw_lin_ms : g->tw_step_ms;
+    uint64_t cnt = g->count - g->nulls;
+#ifdef TSDB_TEST_HOOKS
+    if (UNLIKELY(lossy_mutant_get() == LOSSY_MUT_SUM_TWA))
+        area += (st->c.have ? st->c.p.v : g->tw_first) * 1000.0;
+#endif
+    b->a.area += area;
+    b->a.ms += ms;
+    b->a.count += cnt;
+    if (cnt > 0) {
+        if (g->ts_min < st->c.val_lo)
+            st->c.val_lo = g->ts_min;
+        if (g->ts_max > st->c.val_hi)
+            st->c.val_hi = g->ts_max;
+    }
+    summary_note_qstats(se, !aligned);
+    st->c.p = last;
+    st->c.have = true;
+    return 0;
+}
+
+static int twa_sum_stream_cb(void *ctx, const int64_t *ts, const void *v, size_t n)
+{
+    twa_sum_ctx *st = ctx;
+    const uint8_t *vb = v;
+    size_t i = 0;
+    while (i < n && st->rc == 0 && !st->done) {
+        while (st->si < st->sl->n && st->sl->e[st->si].g.ts_min <= ts[i]) {
+            st->rc = twa_sum_feed_entry(st, &st->sl->e[st->si++]);
+            if (st->rc != 0 || st->done)
+                return 1;
+        }
+        /* Refuse any raw row falling inside an already-fed summary interval [ts_min, ts_max]:
+         * feeding it would move c.p backward and double-count area/covered_ms. */
+        if (st->si > 0 && ts[i] <= st->sl->e[st->si - 1].g.ts_max) {
+            fprintf(stderr,
+                    "tsdb: TWA encountered a raw row (ts %" PRId64 ") overlapping a summarized interval [%" PRId64
+                    ", %" PRId64 "]\n",
+                    ts[i], st->sl->e[st->si - 1].g.ts_min, st->sl->e[st->si - 1].g.ts_max);
+            st->rc = TSDB_ERR_INVALID;
+            return 1;
+        }
+        int64_t next_sum = st->si < st->sl->n ? st->sl->e[st->si].g.ts_min : INT64_MAX;
+        size_t j = i;
+        while (j < n && ts[j] < next_sum)
+            j++;
+        bool hit_end = false;
+        if (j > i && ts[j - 1] >= st->end) {
+            size_t pos = i + lower_bound_i64(ts + i, j - i, st->end);
+            j = pos < j ? pos + 1 : j; /* include the first row >= end to close the final segment */
+            hit_end = true;
+        }
+        feed_rows(&st->q, &st->c, ts + i, vb + i * st->w, j - i);
+        st->rc = twa_bmap_flush(&st->bm, &st->c);
+        if (st->rc != 0)
+            return 1;
+        if (hit_end) {
+            st->done = true;
+            return 1;
+        }
+        i = j;
+    }
+    return (st->rc != 0 || st->done) ? 1 : 0;
+}
+
+static int query_twa_summary(twa_run *R, const summary_list *sl, int64_t start, int64_t end, int64_t raw_cutoff,
+                             int64_t sum_lo, int64_t sum_horizon, int64_t sum_iv, const bucketer *bk,
+                             const tsdb_twa_opts *opts, tsdb_twa_bucket **out, size_t *nout)
+{
+    eng *db = R->db;
+    const snapshot *sn = &R->sn;
+    uint32_t series = R->series;
+    int type = R->q.type;
+    size_t w = R->q.w;
+    bool approx = (opts->flags & TSDB_QOPT_APPROXIMATE) != 0;
+    const bucketer *chk_bk = bk->kind == BK_ONE ? NULL : bk;
+    int64_t max_gap = R->max_gap;
+
+    int64_t dmin = INT64_MAX, dmax = INT64_MIN;
+    for (size_t i = 0; i < sl->n; i++) {
+        const summary_entry *se = &sl->e[i];
+        if (i > 0 && se->g.ts_min <= sl->e[i - 1].g.ts_max) {
+            fprintf(stderr, "tsdb: TWA encountered overlapping summary intervals (ts_min %" PRId64 " <= prev ts_max %" PRId64 ")\n",
+                    se->g.ts_min, sl->e[i - 1].g.ts_max);
+            return TSDB_ERR_INVALID;
+        }
+        if (se->g.ts_min < dmin)
+            dmin = se->g.ts_min;
+        if (se->g.ts_max > dmax)
+            dmax = se->g.ts_max;
+        if (se->iv_end <= start || se->iv_start >= end)
+            continue;
+        if (!summary_interval_aligned(chk_bk, start, end, se->iv_start, se->iv_end) && !approx)
+            return summary_refuse_unaligned(sum_iv, se);
+        if (max_gap > 0 && se->g.tw_gap > (uint64_t)max_gap) {
+            fprintf(stderr, "tsdb: TWA max_gap_ms cannot split a summarized interval whose max gap exceeds it\n");
+            return TSDB_ERR_INVALID;
+        }
+    }
+
+    int64_t raw_lo = MAX(sum_lo, raw_cutoff);
+    if (sum_iv > 0 && sum_horizon > raw_lo)
+        raw_lo = sum_horizon;
+    int rc = 0;
+    sum_src_vec sv = {0};
+    mem_run *clipped = NULL;
+    if (raw_lo < R->hi) {
+        clipped = sn->nmem ? calloc(sn->nmem, sizeof *clipped) : NULL;
+        if (sn->nmem && !clipped) {
+            rc = TSDB_ERR_NOMEM;
+        } else {
+            for (size_t i = 0; rc == 0 && i < sn->np; i++) {
+                const part *p = sn->parts[i];
+                uint32_t gi = sn->gi[i], gj = sn->gj[i];
+                bool may_sum = gix_may_have_summary(p);
+                uint32_t run_start = UINT32_MAX;
+                for (uint32_t k = gi; rc == 0 && k < gj; k++) {
+                    bool is_sum = may_sum && gx_is_summary(p, k);
+                    int64_t tmin, tmax;
+                    gx_ts(p, k, &tmin, &tmax);
+                    bool ov = !is_sum && tmax >= raw_lo && tmin < R->hi;
+                    if (ov) {
+                        if (tmin < dmin)
+                            dmin = tmin;
+                        if (tmax > dmax)
+                            dmax = tmax;
+                        if (run_start == UINT32_MAX)
+                            run_start = k;
+                    } else if (run_start != UINT32_MAX) {
+                        rc = sum_src_push_part(&sv, p, run_start, k, type);
+                        run_start = UINT32_MAX;
+                    }
+                }
+                if (rc == 0 && run_start != UINT32_MAX)
+                    rc = sum_src_push_part(&sv, p, run_start, gj, type);
+            }
+            for (size_t i = 0; rc == 0 && i < sn->nmem; i++) {
+                const mem_run *r = &sn->mem[i];
+                size_t lo = lower_bound_i64(r->ts, r->n, raw_lo);
+                size_t hi = lower_bound_i64(r->ts, r->n, R->hi);
+                if (lo >= hi)
+                    continue;
+                if (r->ts[lo] < dmin)
+                    dmin = r->ts[lo];
+                if (r->ts[hi - 1] > dmax)
+                    dmax = r->ts[hi - 1];
+                clipped[i] = (mem_run){r->ts + lo, r->v + lo * w, hi - lo};
+                rc = sum_src_push_mem(&sv, &clipped[i], mem_prio(sn, i), type);
+            }
+        }
+    }
+
+    /* Enforce TWA_MAX_BUCKETS and multi-query budget before streaming (matching normal twa_query_run). */
+    if (rc == 0 && bk->kind != BK_ONE && dmin <= dmax) {
+        int64_t cmin = MAX(dmin, start);
+        int64_t cmax = MIN(dmax, end - 1);
+        if (cmin <= cmax) {
+            int64_t b0 = bucketer_key(bk, cmin);
+            uint64_t span = (uint64_t)bucketer_key(bk, cmax) - (uint64_t)b0 + 1;
+            if (span > TWA_MAX_BUCKETS)
+                rc = TSDB_ERR_TOO_MANY_BUCKETS;
+            else if (!qbudget_ok(span * (sizeof(twa_acc) + sizeof(tsdb_twa_bucket))))
+                rc = TSDB_ERR_DEFER;
+        }
+    }
+
+    twa_sum_ctx st = {
+        .sl = sl,
+        .si = 0,
+        .q = R->q,
+        .bk = bk,
+        .chk_bk = chk_bk,
+        .start = start,
+        .end = end,
+        .sum_iv = sum_iv,
+        .w = w,
+    };
+    st.q.start = start;
+    st.q.end = end;
+    cur_init(&st.c);
+
+    if (rc == 0 && sv.n > 0) {
+        codec_ctx *cc = cc_get(db);
+        if (!cc) {
+            rc = TSDB_ERR_NOMEM;
+        } else {
+            rc = merge_stream(cc, sv.s, sv.n, eng_series_mode(db, series), raw_lo, R->hi, twa_sum_stream_cb, &st);
+            if (rc == TSDB_ERR_STOPPED)
+                rc = st.rc;
+            cc_put(db, cc);
+        }
+    }
+    sum_src_vec_free(&sv);
+    free(clipped);
+
+    while (rc == 0 && !st.done && st.si < sl->n)
+        rc = twa_sum_feed_entry(&st, &sl->e[st.si++]);
+    if (rc == 0)
+        rc = twa_bmap_flush(&st.bm, &st.c);
+
+    if (rc == 0 && st.bm.n > 0) {
+        size_t nonempty = 0;
+        for (size_t i = 0; i < st.bm.n; i++)
+            nonempty += (st.bm.e[i].a.ms || st.bm.e[i].a.count);
+        if (nonempty > 0) {
+            bool desc = opts->order == TSDB_DESC;
+            size_t want = (opts->limit && opts->limit < nonempty) ? opts->limit : nonempty;
+            tsdb_twa_bucket *res = malloc(want * sizeof *res);
+            if (!res) {
+                rc = TSDB_ERR_NOMEM;
+            } else {
+                size_t *idx = malloc(nonempty * sizeof *idx);
+                if (!idx) {
+                    free(res);
+                    rc = TSDB_ERR_NOMEM;
+                } else {
+                    size_t m = 0;
+                    for (size_t i = 0; i < st.bm.n; i++)
+                        if (st.bm.e[i].a.ms || st.bm.e[i].a.count)
+                            idx[m++] = i;
+                    for (size_t k = 0; k < want; k++) {
+                        const twa_bentry *b = &st.bm.e[idx[desc ? (nonempty - 1 - k) : k]];
+                        tsdb_twa_bucket *r = &res[k];
+                        r->start = bucketer_start(bk, b->key);
+                        r->area = isnan(b->a.area) ? __builtin_nan("") : b->a.area;
+                        r->covered_ms = b->a.ms > INT64_MAX ? INT64_MAX : (int64_t)b->a.ms;
+                        r->count = b->a.count;
+                        r->twa = b->a.ms ? b->a.area / (double)b->a.ms : __builtin_nan("");
+                        if (isnan(r->twa))
+                            r->twa = __builtin_nan("");
+                    }
+                    free(idx);
+                    *out = res;
+                    *nout = want;
+                    if (st.c.val_lo <= st.c.val_hi) {
+                        R->val_lo = MIN(R->val_lo, st.c.val_lo);
+                        R->val_hi = MAX(R->val_hi, st.c.val_hi);
+                    }
+                }
+            }
+        }
+    }
+    free(st.c.v);
+    free(st.bm.e);
+    return rc;
+}
+
 /* areas and averages at round-to-nearest whatever the caller's mode, the caller's mode put back (fpmode.h) */
 int eng_query_twa(eng *db, uint32_t series, int64_t start, int64_t end, const bucketer *bk,
                   const tsdb_twa_opts *opts, tsdb_twa_bucket **out, size_t *nout)
@@ -936,20 +1308,143 @@ static __attribute__((noinline)) int query_twa(eng *db, uint32_t series, int64_t
     int type = eng_series_type(db, series);
     if (type == TSDB_STATE || max_gap < 0 || (method != TSDB_TWA_STEP && method != TSDB_TWA_LINEAR))
         return TSDB_ERR_INVALID;
-    int64_t cutoff = eng_cutoff(db, series); /* expired rows are gone at once, merged away or not */
-    start = MAX(start, cutoff);
-    if (start >= end || type < 0)
+    int64_t raw_cutoff = eng_cutoff(db, series); /* expired rows are gone at once, merged away or not */
+    int64_t sum_iv = 0, sum_horizon = summary_horizon_ms(db, series, eng_now_ms(db), &sum_iv);
+    int64_t eff_cutoff, snap_lo, snap_hi;
+    summary_expand_bounds(raw_cutoff, sum_horizon, sum_iv, start, end, &eff_cutoff, &snap_lo, &snap_hi);
+    int64_t clamped_start = MAX(start, raw_cutoff);
+    if (eff_cutoff >= end || type < 0)
         return 0;
+    if (sum_iv <= 0 && clamped_start >= end)
+        return 0;
+    int64_t orig_start = start;
     twa_run R = {.db = db, .series = series, .max_gap = max_gap, .force_decode = opts->no_stats,
                  .first = INT64_MAX, .last = INT64_MIN, .val_lo = INT64_MAX, .val_hi = INT64_MIN};
-    R.q = (twa_q){.bk = bk, .linear = method == TSDB_TWA_LINEAR, .max_gap = (uint64_t)max_gap, .start = start,
-                  .end = end, .floor = cutoff, .type = type, .w = type_width(type)};
+    R.q = (twa_q){.bk = bk, .linear = method == TSDB_TWA_LINEAR, .max_gap = (uint64_t)max_gap, .start = clamped_start,
+                  .end = end, .floor = eff_cutoff, .type = type, .w = type_width(type)};
     /* the readings around the range that bound its first and last segments; none expired */
-    R.lo = MAX(max_gap ? sat_add(start, -max_gap) : INT64_MIN, cutoff);
+    R.lo = MAX(max_gap ? sat_add(orig_start, -max_gap) : INT64_MIN, eff_cutoff);
+    if (sum_iv > 0 && sum_horizon > INT64_MIN && R.lo > INT64_MIN && R.lo < sum_horizon)
+        R.lo = summary_iv_start(R.lo, sum_iv);
     R.hi = max_gap ? sat_add(sat_add(end, max_gap), 1) : INT64_MAX;
+    if (sum_iv > 0 && sum_horizon > INT64_MIN && R.hi > INT64_MIN && R.hi - 1 < sum_horizon) {
+        int64_t ive = summary_iv_end(R.hi - 1, sum_iv);
+        if (ive > R.hi)
+            R.hi = ive;
+    }
     int rc = snapshot_take(db, series, R.q.w, R.lo, R.hi, &R.sn);
     if (rc)
         return rc;
+    bool any_phys = summary_snap_may_have_physical(&R.sn);
+    bool may_sum = (sum_iv > 0 && sum_horizon > INT64_MIN && orig_start < sum_horizon) || any_phys;
+    if (may_sum) {
+        /* Bound summary_list_build to [sum_lo, sum_hi): at most the 1 carried-in interval before orig_start and
+         * 1 closing interval at/after end, instead of summarizing the entire history when max_gap == 0. */
+        int64_t sum_lo = orig_start, sum_hi = end;
+        if (max_gap > 0) {
+            sum_lo = R.lo;
+            sum_hi = R.hi;
+        } else {
+            int64_t prev_ts = INT64_MIN, next_ts = INT64_MAX;
+            for (size_t i = 0; i < R.sn.np; i++) {
+                const part *p = R.sn.parts[i];
+                uint32_t gi = R.sn.gi[i], gj = R.sn.gj[i];
+                if (gi >= gj)
+                    continue;
+                /* Rightmost granule starting < orig_start */
+                uint32_t lo = gi, hi = gj;
+                while (lo < hi) {
+                    uint32_t mid = lo + (hi - lo) / 2;
+                    if (gx_ts_min(p, mid) < orig_start)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                if (lo > gi) {
+                    int64_t tmin, tmax;
+                    gx_ts(p, lo - 1, &tmin, &tmax);
+                    int64_t cand = tmax < orig_start ? tmax : tmin;
+                    if (cand > prev_ts)
+                        prev_ts = cand;
+                }
+                /* Leftmost granule ending >= end */
+                lo = gi, hi = gj;
+                while (lo < hi) {
+                    uint32_t mid = lo + (hi - lo) / 2;
+                    if (gx_ts_max(p, mid) < end)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                if (lo < gj) {
+                    int64_t tmin, tmax;
+                    gx_ts(p, lo, &tmin, &tmax);
+                    int64_t cand = tmin >= end ? tmin : tmax;
+                    if (cand < next_ts)
+                        next_ts = cand;
+                }
+            }
+            for (size_t i = 0; i < R.sn.nmem; i++) {
+                const mem_run *mr = &R.sn.mem[i];
+                if (mr->n == 0)
+                    continue;
+                size_t p1 = lower_bound_i64(mr->ts, mr->n, orig_start);
+                if (p1 > 0 && mr->ts[p1 - 1] > prev_ts)
+                    prev_ts = mr->ts[p1 - 1];
+                size_t p2 = lower_bound_i64(mr->ts, mr->n, end);
+                if (p2 < mr->n && mr->ts[p2] < next_ts)
+                    next_ts = mr->ts[p2];
+            }
+            if (prev_ts > INT64_MIN) {
+                int64_t clo = sum_iv > 0 ? summary_iv_start(prev_ts, sum_iv) : prev_ts;
+                if (clo < sum_lo)
+                    sum_lo = clo;
+            }
+            if (next_ts < INT64_MAX) {
+                int64_t chi = sum_iv > 0 ? summary_iv_end(next_ts, sum_iv) : sat_add(next_ts, 1);
+                if (chi > sum_hi)
+                    sum_hi = chi;
+            }
+            if (sum_lo < R.lo)
+                sum_lo = R.lo;
+        }
+        summary_list sl;
+        rc = summary_list_build(db, NULL, series, type, &R.sn, raw_cutoff, sum_horizon, sum_iv, sum_lo, sum_hi,
+                                true, &sl);
+        if (rc == 0 && sl.n > 0) {
+            bool any_ov = false;
+            for (size_t i = 0; i < sl.n; i++) {
+                if (sl.e[i].iv_end > orig_start && sl.e[i].iv_start < end) {
+                    any_ov = true;
+                    break;
+                }
+            }
+            if (any_ov || any_phys) {
+                rc = query_twa_summary(&R, &sl, orig_start, end, raw_cutoff, sum_lo, sum_horizon, sum_iv, bk, opts, out,
+                                       nout);
+                if (rc == 0) {
+                    if (*nout > 0 && R.val_lo <= R.val_hi)
+                        lossy_note_qstats(db, series, R.val_lo, sat_add(R.val_hi, 1), R.sn.lossy_finer_seq);
+                    lossy_note_qstats_filter(db, series, orig_start, end, R.sn.lossy_finer_seq);
+                }
+                summary_list_free(&sl);
+                snapshot_release(&R.sn);
+                return rc;
+            }
+        }
+        summary_list_free(&sl);
+        if (rc != 0) {
+            snapshot_release(&R.sn);
+            return rc;
+        }
+    }
+    start = clamped_start;
+    if (start >= end) {
+        snapshot_release(&R.sn);
+        return 0;
+    }
+    R.q.start = start;
+    R.q.floor = raw_cutoff;
     for (size_t i = 0; i < R.sn.np; i++)
         if (R.sn.gi[i] < R.sn.gj[i]) {
             R.first = MIN(R.first, gx_ts_min(R.sn.parts[i], R.sn.gi[i]));
@@ -963,8 +1458,11 @@ static __attribute__((noinline)) int query_twa(eng *db, uint32_t series, int64_t
     bk_windows w = {.bk = bk, .desc = opts->order == TSDB_DESC, .limit = opts->limit, .ctx = &R,
                     .run = twa_window, .bound = twa_bound, .row = sizeof(tsdb_twa_bucket)};
     rc = bucket_windows(&w, start, end, (void **)out, nout);
-    if (rc == 0 && *nout > 0 && R.val_lo <= R.val_hi)
-        lossy_note_qstats(db, series, R.val_lo, sat_add(R.val_hi, 1), R.sn.lossy_finer_seq);
+    if (rc == 0) {
+        if (*nout > 0 && R.val_lo <= R.val_hi)
+            lossy_note_qstats(db, series, R.val_lo, sat_add(R.val_hi, 1), R.sn.lossy_finer_seq);
+        lossy_note_qstats_filter(db, series, start, end, R.sn.lossy_finer_seq);
+    }
     snapshot_release(&R.sn);
     return rc;
 }

@@ -103,7 +103,7 @@ int main(int argc, char **argv)
         bool meas = f > cap; /* every flush past the cap folds */
         atomic_store(&measuring, meas);
         double t0 = now_s();
-        struct cls_wtail *e = cls_wal_tail_new(m);
+        struct cls_wtail *e = cls_wal_tail_new(m, false);
         double t1 = now_s();
         pthread_mutex_lock(&db->lock);
         double t2 = now_s();

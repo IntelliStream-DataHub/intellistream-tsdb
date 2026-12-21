@@ -3,6 +3,9 @@ package ai.intellistream.tsdb;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -39,10 +42,18 @@ public final class SpoolOptions {
     private final Duration retryBudget;
     private final int compression;
     private final ConnectOptions connect;
+    private final Map<String, LossyConfig> filters;
 
     private SpoolOptions(Path spoolDir, long maxBytes, Long memBytes, Long segmentBytes, SpoolPolicy fullPolicy,
             boolean fsync, Duration initialBackoff, Duration maxBackoff, Duration retryBudget, int compression,
             ConnectOptions connect) {
+        this(spoolDir, maxBytes, memBytes, segmentBytes, fullPolicy, fsync, initialBackoff, maxBackoff, retryBudget,
+                compression, connect, Map.of());
+    }
+
+    private SpoolOptions(Path spoolDir, long maxBytes, Long memBytes, Long segmentBytes, SpoolPolicy fullPolicy,
+            boolean fsync, Duration initialBackoff, Duration maxBackoff, Duration retryBudget, int compression,
+            ConnectOptions connect, Map<String, LossyConfig> filters) {
         this.spoolDir = spoolDir;
         this.maxBytes = maxBytes;
         this.memBytes = memBytes;
@@ -54,6 +65,7 @@ public final class SpoolOptions {
         this.retryBudget = retryBudget;
         this.compression = compression;
         this.connect = connect;
+        this.filters = filters.isEmpty() ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(filters));
     }
 
     /**
@@ -79,7 +91,7 @@ public final class SpoolOptions {
         if (maxBytes <= 0)
             throw new IllegalArgumentException("maxBytes must be > 0: " + maxBytes);
         return new SpoolOptions(spoolDir, maxBytes, memBytes, segmentBytes, fullPolicy, fsync, initialBackoff,
-                maxBackoff, retryBudget, compression, connect);
+                maxBackoff, retryBudget, compression, connect, filters);
     }
 
     /**
@@ -92,7 +104,7 @@ public final class SpoolOptions {
         if (memBytes < 0)
             throw new IllegalArgumentException("memBytes must be >= 0: " + memBytes);
         return new SpoolOptions(spoolDir, maxBytes, memBytes, segmentBytes, fullPolicy, fsync, initialBackoff,
-                maxBackoff, retryBudget, compression, connect);
+                maxBackoff, retryBudget, compression, connect, filters);
     }
 
     /**
@@ -105,7 +117,7 @@ public final class SpoolOptions {
         if (segmentBytes <= 0)
             throw new IllegalArgumentException("segmentBytes must be > 0: " + segmentBytes);
         return new SpoolOptions(spoolDir, maxBytes, memBytes, segmentBytes, fullPolicy, fsync, initialBackoff,
-                maxBackoff, retryBudget, compression, connect);
+                maxBackoff, retryBudget, compression, connect, filters);
     }
 
     /**
@@ -116,21 +128,23 @@ public final class SpoolOptions {
      */
     public SpoolOptions fullPolicy(SpoolPolicy policy) {
         return new SpoolOptions(spoolDir, maxBytes, memBytes, segmentBytes, Objects.requireNonNull(policy, "policy"),
-                fsync, initialBackoff, maxBackoff, retryBudget, compression, connect);
+                fsync, initialBackoff, maxBackoff, retryBudget, compression, connect, filters);
     }
 
     /**
      * Controls whether every disk append calls {@code fsync} (default {@code false}; combine with
      * {@link #memBytes(long) memBytes(0)} for per-write crash durability, otherwise writes stay in the in-memory
-     * ring until spilled or {@link TsdbSpool#close()}). Segment rotation, cursor checkpoints, and
-     * {@link TsdbSpool#close()} always {@code fsync}.
+     * ring until spilled or {@link TsdbSpool#close()}). When a {@link LossyMode#SWINGDOOR} filter is set via
+     * {@link TsdbSpool#setFilter(String, LossyConfig)}, its latest pending point remains in memory until the next
+     * corner, {@code maxGapMs}, {@link TsdbSpool#flush()}, or {@link TsdbSpool#close()}. Segment rotation, cursor
+     * checkpoints, and {@link TsdbSpool#close()} always {@code fsync}.
      *
      * @param fsync {@code true} to fsync every disk append
      * @return updated options
      */
     public SpoolOptions fsync(boolean fsync) {
         return new SpoolOptions(spoolDir, maxBytes, memBytes, segmentBytes, fullPolicy, fsync, initialBackoff,
-                maxBackoff, retryBudget, compression, connect);
+                maxBackoff, retryBudget, compression, connect, filters);
     }
 
     /**
@@ -184,7 +198,7 @@ public final class SpoolOptions {
      */
     public SpoolOptions compression(int level) {
         return new SpoolOptions(spoolDir, maxBytes, memBytes, segmentBytes, fullPolicy, fsync, initialBackoff,
-                maxBackoff, retryBudget, level, connect);
+                maxBackoff, retryBudget, level, connect, filters);
     }
 
     /**
@@ -195,7 +209,33 @@ public final class SpoolOptions {
      */
     public SpoolOptions connect(ConnectOptions connect) {
         return new SpoolOptions(spoolDir, maxBytes, memBytes, segmentBytes, fullPolicy, fsync, initialBackoff,
-                maxBackoff, retryBudget, compression, Objects.requireNonNull(connect, "connect"));
+                maxBackoff, retryBudget, compression, Objects.requireNonNull(connect, "connect"), filters);
+    }
+
+    /**
+     * Pre-registers a client-side deadband or swinging-door filter before the spool's drainer thread starts, ensuring
+     * recovered frames are always declared on the server when drained.
+     *
+     * @param series series name
+     * @param filterCfg declared filter config ({@link LossyMode#DEADBAND} or {@link LossyMode#SWINGDOOR})
+     * @return updated options
+     */
+    public SpoolOptions filter(String series, LossyConfig filterCfg) {
+        Objects.requireNonNull(series, "series");
+        SeriesFilter.of(filterCfg);
+        Map<String, LossyConfig> next = new LinkedHashMap<>(filters);
+        next.put(series, filterCfg);
+        return new SpoolOptions(spoolDir, maxBytes, memBytes, segmentBytes, fullPolicy, fsync, initialBackoff,
+                maxBackoff, retryBudget, compression, connect, next);
+    }
+
+    /**
+     * Returns the pre-registered client-side filters configured via {@link #filter(String, LossyConfig)}.
+     *
+     * @return unmodifiable map of series name to declared filter config
+     */
+    public Map<String, LossyConfig> filters() {
+        return filters;
     }
 
     /**

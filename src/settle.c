@@ -689,23 +689,29 @@ static int sfill_prepare(sfill *f)
     if (gix_parse(idx, il, p->ng, &f->shadow->ix) != 0)
         return fail_part(f, TSDB_ERR_CORRUPT, "its index does not parse");
     f->shadow->ng = p->ng;
-    f->ng = p->ng;
-    if (!(f->g = calloc(f->ng, sizeof *f->g)))
+    if (p->ng && !(f->g = calloc(p->ng, sizeof *f->g)))
         return TSDB_ERR_NOMEM;
     f->pc = partition_class(db, p->partition);
     int64_t lo, hi;
     partition_range(db, p->partition, &lo, &hi);
-    uint32_t maxlen = 0;
+    uint32_t maxlen = 0, ng_pay = 0;
     const gix *ix = &f->shadow->ix;
     for (uint32_t r = 0; r < ix->nruns; r++) {
-        uint32_t s = ix->rser[r], i = gix_rstart(ix, r), j = r + 1 < ix->nruns ? gix_rstart(ix, r + 1) : f->ng;
+        uint32_t s = ix->rser[r], i = gix_rstart(ix, r), j = r + 1 < ix->nruns ? gix_rstart(ix, r + 1) : p->ng;
         bool strict = eng_series_mode(db, s) != TS_MODE_DUP;
         for (uint32_t k = i; k < j; k++) {
             granule g;
-            gx_load(f->shadow, k, GW_LOC | GW_TIME, &g);
-            gran *e = &f->g[k];
-            *e = (gran){.off = g.off, .len = g.ts_len + g.val_len, .crc = g.crc, .idx = k};
-            maxlen = MAX(maxlen, e->len);
+            gx_load(f->shadow, k, GW_LOC | GW_TIME | GW_SUM, &g);
+            bool is_sum = granule_is_summary(&g);
+            gran *e = NULL;
+            if (is_sum) {
+                if (!granule_summary_valid(&g))
+                    return fail_part(f, TSDB_ERR_CORRUPT, "series %u: summary granule %u is invalid", s, k);
+            } else {
+                e = &f->g[ng_pay++];
+                *e = (gran){.off = g.off, .len = g.ts_len + g.val_len, .crc = g.crc, .idx = k};
+                maxlen = MAX(maxlen, e->len);
+            }
             if (g.ts_min > g.ts_max ||
                 (k > i && (strict ? g.ts_min <= gx_ts_max(f->shadow, k - 1) : g.ts_min < gx_ts_max(f->shadow, k - 1))))
                 return fail_part(f, TSDB_ERR_CORRUPT, "series %u: granules out of time order", s);
@@ -721,10 +727,13 @@ static int sfill_prepare(sfill *f)
                 return fail_part(f, TSDB_ERR_CORRUPT,
                                  "series %u: rows %" PRId64 " .. %" PRId64 " in a partition of another class than "
                                  "CLASSES gives them", s, g.ts_min, g.ts_max);
-            e->decode = true;
+            if (!is_sum)
+                e->decode = true;
         }
     }
-    qsort(f->g, f->ng, sizeof *f->g, gran_cmp);
+    f->ng = ng_pay;
+    if (f->ng)
+        qsort(f->g, f->ng, sizeof *f->g, gran_cmp);
     for (uint32_t k = 0; k < f->ng; k++) {
         const gran *e = &f->g[k];
         if (e->len == 0 || e->off < f->hl || e->off + e->len > f->toff ||
@@ -1224,8 +1233,47 @@ static int eng_reencode_ex(eng *db, int64_t partition, part **sel, size_t n, siz
     }
     pthread_mutex_unlock(&db->ret_lock);
 
-    if (rc == 0)
-        rc = merge_parts_reencode(db, pin, np, cuts, ncuts, tombs_below, &merged);
+    sum_sel_plan sum_plan = {0};
+    bool sum_rewrote = false;
+    ec_ldigest d_expect = {0};
+    if (rc == 0 && atomic_load_explicit(&db->has_summary, memory_order_acquire))
+        rc = sum_build_plan_for_parts(db, pin, np, now, &sum_plan, &sum_rewrote);
+    if (rc == 0 && sum_rewrote) {
+        bool sw = false;
+        pthread_mutex_lock(&db->flush_lock);
+        cls_wtail_sort_listed(db);
+        pthread_mutex_lock(&db->lock);
+        size_t key_parts = 0, matched = 0;
+        for (size_t i = 0; i < db->nparts; i++) {
+            part *p = db->parts[i];
+            if (p->partition != partition)
+                continue;
+            key_parts++;
+            for (size_t j = 0; j < np; j++) {
+                if (pin[j] == p && !p->dropped) {
+                    matched++;
+                    break;
+                }
+            }
+        }
+        if (key_parts != np || matched != np || sum_key_is_open_locked(db, pin, np, now, &sum_plan, &sw)) {
+            /* Summarize only when re-encoding every listed part of the key with no open candidate interval. */
+            sum_rewrote = false;
+            sum_sel_plan_free(&sum_plan);
+        }
+        pthread_mutex_unlock(&db->lock);
+        pthread_mutex_unlock(&db->flush_lock);
+    }
+    if (rc == 0) {
+        if (sum_rewrote)
+            rc = merge_parts_reencode_summary(db, pin, np, cuts, ncuts, tombs_below, &sum_plan, &merged);
+        else
+            rc = merge_parts_reencode(db, pin, np, cuts, ncuts, tombs_below, &merged);
+    }
+    if (rc == 0 && merged && sum_rewrote) {
+        part *one[1] = {merged};
+        rc = ec_logical_digest_frozen(db, one, 1, partition, cuts, ncuts, tombs_below, &d_expect);
+    }
     if (rc == 0 && merged) {
         if (merged->ng > 0) {
             settle_in_reencode = true;
@@ -1247,7 +1295,11 @@ static int eng_reencode_ex(eng *db, int64_t partition, part **sel, size_t n, siz
      * inputs before swapping or retiring any old object. */
     if (rc == 0 && out) {
         ec_ldigest d_in = {0}, d_out = {0};
-        rc = ec_logical_digest_frozen(db, pin, np, partition, cuts, ncuts, tombs_below, &d_in);
+        if (sum_rewrote) {
+            d_in = d_expect;
+        } else {
+            rc = ec_logical_digest_frozen(db, pin, np, partition, cuts, ncuts, tombs_below, &d_in);
+        }
         if (rc == 0) {
             part *one[1] = {out};
             rc = ec_logical_digest_frozen(db, one, 1, partition, cuts, ncuts, tombs_below, &d_out);
@@ -1261,7 +1313,10 @@ static int eng_reencode_ex(eng *db, int64_t partition, part **sel, size_t n, siz
             rc = TSDB_ERR_CORRUPT;
         }
     }
+    if (rc == 0 && sum_rewrote && sum_plan_is_stale_pub(db, &sum_plan))
+        rc = TSDB_ERR_STOPPED;
     free(cuts);
+    sum_sel_plan_free(&sum_plan);
 
     if (rc == 0 && out) {
         rc = ec_swap_reencode(db, pin, np, out);

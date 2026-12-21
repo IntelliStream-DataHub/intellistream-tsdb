@@ -60,8 +60,8 @@
 
 /* ------------------------------------------------------------ counters */
 
-#define NOPS 64 /* TSDB_OP_* are below this; a request with another op counts as "other" */
-#define OP_OTHER NOPS /* its own slot after the real ops: op 63 is not "other" */
+#define NOPS 69 /* TSDB_OP_* are below this; a request with another op counts as "other" */
+#define OP_OTHER NOPS /* its own slot after the real ops: op 68 is not "other" */
 #define NERR 18 /* -TSDB_ERR_* 1..17 with a name in err_name; slot 0 is anything else */
 #define NBUCKETS 15
 
@@ -151,7 +151,7 @@ static struct {
     bool query;
 } ops[NOPS] = {TSDB_OPS(OP_NAME_)};
 #undef OP_NAME_
-_Static_assert(TSDB_OP_USER_LIST < NOPS, "an op number past the metrics table");
+_Static_assert(TSDB_OP_SUMMARY_RULE_LIST < NOPS, "an op number past the metrics table");
 
 /* by -TSDB_ERR_*; NULL slots (-10 to -15, ha.md's) are counted as "other" until they exist */
 static const char *const err_name[NERR] = {"other",  "io",      "nomem",   "corrupt", "invalid", "locked",

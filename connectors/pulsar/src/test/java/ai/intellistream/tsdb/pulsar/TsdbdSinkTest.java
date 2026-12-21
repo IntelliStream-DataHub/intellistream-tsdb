@@ -7,6 +7,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import ai.intellistream.tsdb.Column;
+import ai.intellistream.tsdb.LossyConfig;
+import ai.intellistream.tsdb.LossyMode;
+import ai.intellistream.tsdb.QueryStats;
 import ai.intellistream.tsdb.Status;
 import ai.intellistream.tsdb.TsdbClient;
 import ai.intellistream.tsdb.TsdbException;
@@ -363,5 +366,68 @@ class TsdbdSinkTest {
         }
         assertEquals(want.size(), rows, "duplicate or missing rows");
         assertEquals(want, got);
+    }
+
+    @Test
+    void filterModesDeclareOnTsdbdAndDropPoints() throws Exception {
+        // Deadband
+        TsdbSinkConfig dbCfg = config();
+        dbCfg.filterMode = "deadband";
+        dbCfg.filterBand = 0.5;
+        open(dbCfg);
+        List<FakeRecord> rs = List.of(
+                rec(0, "temp.db", 1000, "20.0", null),
+                rec(1, "temp.db", 2000, "20.2", null),
+                rec(2, "temp.db", 3000, "20.5", null),
+                rec(3, "temp.db", 4000, "20.51", null),
+                rec(4, "temp.db", 5000, "20.4", null));
+        for (FakeRecord r : rs)
+            sink.write(r);
+        eventually(() -> rs.stream().allMatch(FakeRecord::settled), 10_000, "deadband acks");
+        sink.close();
+        assertEquals(3, sink.metrics().filteredDropped());
+        sink = null;
+
+        try (TsdbClient c = server.client()) {
+            long id = c.series("temp.db", false);
+            assertEquals(LossyMode.DEADBAND, c.seriesLossy(id).mode());
+            assertEquals(0.5, c.seriesLossy(id).band());
+            ValuePoints v = c.queryValues(id, 0, 10_000);
+            assertArrayEquals(new long[] {1000, 4000}, v.timestamps());
+            assertArrayEquals(new double[] {20.0, 20.51}, v.values().doubles());
+            QueryStats qs = c.lastQueryStats();
+            assertTrue((qs.lossyFlags() & LossyConfig.F_DEADBAND) != 0);
+            assertTrue(qs.lossyWarning() != null && qs.lossyWarning().contains("TWA"));
+        }
+
+        // Swinging door (verifies pending point flushed on close())
+        TsdbSinkConfig sdCfg = config();
+        sdCfg.filterMode = "swingdoor";
+        sdCfg.filterBand = 0.0;
+        open(sdCfg);
+        List<FakeRecord> srs = List.of(
+                rec(10, "ramp.sd", 1000, "12.5", null),
+                rec(11, "ramp.sd", 2000, "15.0", null),
+                rec(12, "ramp.sd", 3000, "17.5", null),
+                rec(13, "ramp.sd", 4000, "20.0", null));
+        for (FakeRecord r : srs)
+            sink.write(r);
+        eventually(() -> srs.stream().filter(FakeRecord::settled).count() >= srs.size() - 1, 10_000,
+                "swingdoor non-pending acks");
+        sink.close();
+        assertTrue(srs.stream().allMatch(FakeRecord::settled), "all swingdoor records settled after close");
+        assertEquals(2, sink.metrics().filteredDropped());
+        sink = null;
+
+        try (TsdbClient c = server.client()) {
+            long id = c.series("ramp.sd", false);
+            assertEquals(LossyMode.SWINGDOOR, c.seriesLossy(id).mode());
+            ValuePoints v = c.queryValues(id, 0, 10_000);
+            assertArrayEquals(new long[] {1000, 4000}, v.timestamps());
+            assertArrayEquals(new double[] {12.5, 20.0}, v.values().doubles());
+            QueryStats qs = c.lastQueryStats();
+            assertTrue((qs.lossyFlags() & LossyConfig.F_SWINGDOOR) != 0);
+            assertTrue(qs.lossyWarning() != null && qs.lossyWarning().contains("TWA"));
+        }
     }
 }

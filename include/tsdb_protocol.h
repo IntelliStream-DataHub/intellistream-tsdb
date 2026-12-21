@@ -206,6 +206,7 @@
  *               then u16 n, n x entry (the UNAVAILABLE entries of the refused volumes). Bit i of not_applied is set
  *               when row i of the frame was not applied (status UNAVAILABLE or MOVED: send again; DROPPED: never).
  *   TSDB_ERR_DROPPED (-13)      u16 vol, i64 dropped_before. Final: not applied and never will be.
+ *   TSDB_ERR_SUMMARIZED (-20)   (empty error body). Below the series' summary horizon; final, never resend.
  *   TOPOLOGY    [u64 since_gen]  ->  u64 gen, u32 nn, nn x {u32 node_id, u8 alive, u16 len, addr},
  *               u32 n, n x {u16 vol, u8 role (TSDB_ROLE_*), u8 health (TSDB_HEALTH_*), u32 epoch, u8 reason, u8 0,
  *               u16 domain, i64 since_ms, u32 owner (a node_id), u16 server, u16 len, addr, u16 plen, path}
@@ -286,32 +287,51 @@
  *               Requires TSDB_RIGHT_RETENTION on every listed series.
  *
  * Version 17 (opt-in per-series error-bounded lossy compression; TSDB_PROTOCOL_MIN stays 16):
- *   A lossy wire record (TSDB_LOSSY_WIRE_REC = 24 bytes):
- *     u8 mode (0=NONE, 1=STEP10, 2=STEP2, 3=MANTISSA, 4=BOUND), i8 exp, u16 0, u32 0, i64 from_ts, f64 band (0 unless BOUND).
- *   LAST_STATS (19) on connections whose HELLO negotiated >= 17 replies TSDB_STATS_REPLY_V17 (112 bytes):
- *     the 88-byte v16 body followed by f64 max_abs_error, f64 max_rel_error, u32 lossy_flags (TSDB_LOSSY_F_*), u32 0.
+ *   A lossy wire record (TSDB_LOSSY_WIRE_REC = 32 bytes):
+ *     u8 mode (0=NONE, 1=STEP10, 2=STEP2, 3=MANTISSA, 4=BOUND, 5=DEADBAND, 6=SWINGDOOR), i8 exp, u16 0, u32 0,
+ *     i64 from_ts, f64 band (0 unless BOUND/DEADBAND/SWINGDOOR), i64 max_gap_ms (0 unless DEADBAND/SWINGDOOR).
+ *   LAST_STATS (19) on connections whose HELLO negotiated >= 17 replies TSDB_STATS_REPLY_V17 (128 bytes):
+ *     the 88-byte v16 body followed by f64 max_abs_error, f64 max_rel_error, u32 lossy_flags (TSDB_LOSSY_F_*), u32 0,
+ *     u64 rows_from_summary, u64 granules_from_summary.
  *     Connections on protocol 16 still receive TSDB_STATS_REPLY (88 bytes). QUERY_LATEST also populates LAST_STATS.
  *   INSERT_VALUES (14) and REPLACE_RANGE (26) accept flag TSDB_EXACT (8) on protocol >= 17 to bypass lossy rounding
  *     (TSDB_WRITE_EXACT). Requires TSDB_RIGHT_RETENTION in addition to the op's write rights on every series written.
- *   SERIES_LOSSY_SET (55)       u64 series_id, 24B lossy record -> i64 effective_from_ts. Requires TSDB_RIGHT_RETENTION.
+ *   SERIES_LOSSY_SET (55)       u64 series_id, 32B lossy record -> i64 effective_from_ts. Requires TSDB_RIGHT_RETENTION.
  *   SERIES_LOSSY_SET_MULTI (56) u32 count (1..TSDB_LOSSY_MULTI_MAX), u8 mode, i8 exp, u16 0, i64 from_ts, f64 band,
- *                               count x u64 series_id -> count x i64 effective_from_ts (or TSDB_ERR_PARTIAL with
- *                               protocol-13 partial bitmap where bits [done..count) are set). Requires TSDB_RIGHT_RETENTION.
- *   SERIES_LOSSY_GET (57)       u64 series_id -> 24B active lossy record. Requires TSDB_RIGHT_READ.
- *   SERIES_LOSSY_HISTORY (58)   u64 series_id -> u32 count, u32 0, count x 24B lossy records. Requires TSDB_RIGHT_READ.
+ *                               i64 max_gap_ms, count x u64 series_id -> count x i64 effective_from_ts (or
+ *                               TSDB_ERR_PARTIAL with protocol-13 partial bitmap where bits [done..count) are set).
+ *                               Requires TSDB_RIGHT_RETENTION.
+ *   SERIES_LOSSY_GET (57)       u64 series_id -> 32B active lossy record. Requires TSDB_RIGHT_READ.
+ *   SERIES_LOSSY_HISTORY (58)   u64 series_id -> u32 count, u32 0, count x 32B lossy records. Requires TSDB_RIGHT_READ.
  *   SERIES_CREATE_LOSSY (59)    u8 type, u8 flags, u16 name_len, name, u16 path_len, path, u32 nhist (1..TSDB_LOSSY_HISTORY_MAX),
- *                               u32 0, nhist x 24B lossy records -> u64 series_id. Requires TSDB_RIGHT_CREATE | TSDB_RIGHT_RETENTION.
+ *                               u32 0, nhist x 32B lossy records -> u64 series_id. Requires TSDB_RIGHT_CREATE | TSDB_RIGHT_RETENTION.
  *   SERIES_LOSSY_BOUND (60)     u64 series_id, i64 start, i64 end -> f64 max_abs_error, f64 max_rel_error, u32 flags, u32 0.
  *                               Requires TSDB_RIGHT_READ.
  *   LOSSY_RULE_ADD (61)         u32 volume (0=root, TSDB_VOL_ANY=all), u32 sel_kind, u32 flags, u16 pat_len, u16 0,
- *                               24B lossy record, pat[pat_len] -> u64 rule_id (0 when TSDB_VOL_ANY).
+ *                               32B lossy record, pat[pat_len] -> u64 rule_id (0 when TSDB_VOL_ANY).
  *                               Requires TSDB_RIGHT_RETENTION on the selector (`all` for ALL rules).
  *   LOSSY_RULE_DROP (62)        u32 volume, u32 0, u64 rule_id -> (nothing).
  *                               Requires TSDB_RIGHT_RETENTION on the rule's selector.
  *   LOSSY_RULE_LIST (63)        u32 volume (0=root, TSDB_VOL_ANY=all), u32 0 -> u32 count, u32 0, count x rule wire record:
- *                               (u64 id, u32 volume, u32 flags, u32 sel_kind, u32 first_id, 24B lossy record,
+ *                               (u64 id, u32 volume, u32 flags, u32 sel_kind, u32 first_id, 32B lossy record,
  *                                u16 pat_len, u16 0, u32 0, pat[pat_len] zero-padded to 8 bytes).
  *                               Requires login; returns rules covered by caller's READ or RETENTION rights.
+ *   Version 17 Phase D (age-based summary policy ops & TSDB_QOPT_APPROXIMATE wire flags; TSDB_PROTOCOL_MIN stays 16):
+ *   QUERY_BUCKETS & QUERY_BOUNDS accept TSDB_QFIELDS_APPROX (2) in the optional `fields` byte alongside TSDB_SPREAD (1).
+ *   QUERY_TWA accepts TSDB_TWA_F_APPROX (1) in reserved byte p[27].
+ *   QUERY_MULTI accepts TSDB_MULTI_WIRE_APPROX (32) in header flags byte p[1] (for BUCKETS/BOUNDS/TWA).
+ *   SERIES_SUMMARY_SET (64)     u64 sid, i64 summarize_after_ms, i64 interval_ms -> (nothing).
+ *                               Requires TSDB_RIGHT_RETENTION on series; refused until upgrade finish (U1).
+ *   SERIES_SUMMARY_GET (65)     u64 sid -> i64 summarize_after_ms, i64 interval_ms.
+ *                               Requires TSDB_RIGHT_READ on series.
+ *   SUMMARY_RULE_ADD (66)       u32 vol, u32 sel_kind, u32 flags, u32 pat_len, i64 summarize_after_ms, i64 interval_ms,
+ *                               u8 pat[pat_len] -> u32 count, count x {u32 vol, u64 rule_id}.
+ *                               Requires TSDB_RIGHT_RETENTION on `all`; refused until upgrade finish (U1).
+ *   SUMMARY_RULE_DROP (67)      u32 vol, u64 rule_id -> (nothing).
+ *                               Requires TSDB_RIGHT_RETENTION on `all`; refused until upgrade finish (U1).
+ *   SUMMARY_RULE_LIST (68)      u32 vol -> u32 count, count x {u64 id, u32 vol, u32 sel_kind, u32 flags, u32 pat_len,
+ *                               i64 summarize_after_ms, i64 interval_ms, u8 pat[pat_len]}.
+ *                               Requires TSDB_RIGHT_READ on `all`.
  */
 #ifndef TSDB_PROTOCOL_H
 #define TSDB_PROTOCOL_H
@@ -384,7 +404,12 @@
     X(SERIES_LOSSY_BOUND, 60, series_lossy_bound)          \
     X(LOSSY_RULE_ADD, 61, lossy_rule_add)                  \
     X(LOSSY_RULE_DROP, 62, lossy_rule_drop)                \
-    X(LOSSY_RULE_LIST, 63, lossy_rule_list)
+    X(LOSSY_RULE_LIST, 63, lossy_rule_list)                \
+    X(SERIES_SUMMARY_SET, 64, series_summary_set)          \
+    X(SERIES_SUMMARY_GET, 65, series_summary_get)          \
+    X(SUMMARY_RULE_ADD, 66, summary_rule_add)              \
+    X(SUMMARY_RULE_DROP, 67, summary_rule_drop)            \
+    X(SUMMARY_RULE_LIST, 68, summary_rule_list)
 
 #define TSDB_OP_ENUM_(name, num, metric) TSDB_OP_##name = num,
 enum { TSDB_OP_REPLY = 0, TSDB_OPS(TSDB_OP_ENUM_) };
@@ -443,9 +468,11 @@ enum { TSDB_ROLE_NONE = 0, TSDB_ROLE_OWNER = 1, TSDB_ROLE_STANDBY = 2, TSDB_ROLE
 
 #define TSDB_BUCKET_ROW 64 /* bytes per bucket in a QUERY_BUCKETS reply */
 #define TSDB_SPREAD 1       /* QUERY_BUCKETS/QUERY_BOUNDS fields: the spread follows each bucket (version 8) */
+#define TSDB_QFIELDS_APPROX 2u /* QUERY_BUCKETS/QUERY_BOUNDS fields: TSDB_QOPT_APPROXIMATE (version 17) */
 #define TSDB_SPREAD_ROW 104 /* bytes per bucket in a reply with TSDB_SPREAD */
 
 #define TSDB_TWA_HEADER 60 /* bytes of a QUERY_TWA request before the bounds */
+#define TSDB_TWA_F_APPROX 1u /* QUERY_TWA p[27]: TSDB_QOPT_APPROXIMATE (version 17) */
 #define TSDB_TWA_ROW 40    /* bytes per bucket in a QUERY_TWA reply */
 #define TSDB_VALUES_HEADER 16
 #define TSDB_REPLACE_HEADER 32 /* REPLACE_RANGE: the INSERT_VALUES header, then start and end */
@@ -453,11 +480,14 @@ enum { TSDB_ROLE_NONE = 0, TSDB_ROLE_OWNER = 1, TSDB_ROLE_STANDBY = 2, TSDB_ROLE
 #define TSDB_SESSION_LEN 16    /* v16: client session id carried in HELLO */
 #define TSDB_SERIES_LIST_MAX 65536u /* v16: max entries per SERIES_LIST reply */
 #define TSDB_STATS_REPLY 88     /* bytes in a protocol-16 LAST_STATS reply after the status */
-#define TSDB_STATS_REPLY_V17 112 /* bytes in a protocol-17 LAST_STATS reply (+24B lossy error bounds) */
-#define TSDB_LOSSY_WIRE_REC 24  /* u8 mode, i8 exp, u16 0, u32 0, i64 from_ts, f64 band */
-#define TSDB_LOSSY_RULE_WIRE_HDR 56 /* u64 id, u32 vol, u32 flags, u32 sel_kind, u32 first_id, 24B lossy, u16 pat_len, u16 0, u32 0 */
+#define TSDB_STATS_REPLY_V17 128 /* bytes in a protocol-17 LAST_STATS reply (+40B lossy bounds & summary counters) */
+#define TSDB_LOSSY_WIRE_REC 32  /* u8 mode, i8 exp, u16 0, u32 0, i64 from_ts, f64 band, i64 max_gap_ms */
+#define TSDB_LOSSY_RULE_WIRE_HDR 64 /* u64 id, u32 vol, u32 flags, u32 sel_kind, u32 first_id, 32B lossy, u16 pat_len, u16 0, u32 0 */
 #define TSDB_LOSSY_RULE_EXISTING_WIRE 1u
 #define TSDB_LOSSY_RULE_PAT_MAX_WIRE 1024u
+#define TSDB_SUMMARY_RULE_ADD_HDR 32 /* u32 vol, u32 sel_kind, u32 flags, u32 pat_len, i64 after, i64 iv */
+#define TSDB_SUMMARY_RULE_WIRE_HDR 40 /* u64 id, u32 vol, u32 sel_kind, u32 flags, u32 pat_len, i64 after, i64 iv */
+#define TSDB_SUMMARY_RULE_REPLY_ENT 12 /* u32 vol, u64 rule_id */
 #define TSDB_VALID 1  /* flags: a validity bitmap follows the values */
 #define TSDB_PACKED 2 /* flags: the arrays are packed and zstd compressed (version 3) */
 #define TSDB_IDEMP 4  /* flags: TSDB_IDEMP_HEADER (seq, attempt, 0) precedes payload (version 16) */
@@ -504,6 +534,7 @@ enum { TSDB_ROLE_NONE = 0, TSDB_ROLE_OWNER = 1, TSDB_ROLE_STANDBY = 2, TSDB_ROLE
 #define TSDB_MULTI_PER_INTERVAL 4
 #define TSDB_MULTI_WIRE_TRIM_LO 8
 #define TSDB_MULTI_WIRE_TRIM_HI 16
+#define TSDB_MULTI_WIRE_APPROX 32 /* TSDB_QOPT_APPROXIMATE (version 17, BUCKETS/BOUNDS/TWA) */
 
 /* bytes per value on the wire: bool is 1, float64/int64/counter are 8, float32/state are 4 */
 static inline unsigned tsdb_wire_width(unsigned type)
