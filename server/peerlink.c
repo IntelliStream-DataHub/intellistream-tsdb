@@ -872,11 +872,17 @@ const char *plink_transport(const struct plink *l)
 void plink_set_arg(struct plink *l, void *arg) { l->arg = arg; }
 void *plink_arg(const struct plink *l) { return l->arg; }
 
+static inline int sends_open_locked(const struct plink *l)
+{
+    /* sends open when on_link(up) has returned; the link's own thread may send from inside it */
+    return l->open || (l->up && l->io_set && pthread_equal(l->io_thr, pthread_self()));
+}
+
 int plink_up(const struct plink *l)
 {
     struct plink *m = (struct plink *)l;
     pthread_mutex_lock(&m->mu);
-    int up = m->up;
+    int up = sends_open_locked(m);
     pthread_mutex_unlock(&m->mu);
     return up;
 }
@@ -886,6 +892,15 @@ uint64_t plink_gen(const struct plink *l)
     struct plink *m = (struct plink *)l;
     pthread_mutex_lock(&m->mu);
     uint64_t g = m->gen;
+    pthread_mutex_unlock(&m->mu);
+    return g;
+}
+
+uint64_t plink_up_gen(const struct plink *l)
+{
+    struct plink *m = (struct plink *)l;
+    pthread_mutex_lock(&m->mu);
+    uint64_t g = m->up ? m->gen : 0;
     pthread_mutex_unlock(&m->mu);
     return g;
 }
@@ -928,8 +943,7 @@ static int send_impl2(struct plink *l, uint64_t gen, uint8_t type, const void *h
             rc = atomic_load(&pl->closing) ? PL_E_CLOSED : PL_E_DOWN;
             break;
         }
-        /* sends open when on_link(up) has returned; the link's own thread may send from inside it */
-        if (!l->open && !(l->up && l->io_set && pthread_equal(l->io_thr, pthread_self()))) {
+        if (!sends_open_locked(l)) {
             rc = PL_E_DOWN;
             break;
         }

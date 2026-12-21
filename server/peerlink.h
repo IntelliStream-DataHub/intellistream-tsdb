@@ -306,8 +306,9 @@ int plink_kind(const struct plink *l);
 int plink_check(const struct plink *l); /* the frame check type its connection runs (plcheck.h); 0 while down */
 int plink_is_rdma(const struct plink *l); /* 1 while settled on RDMA, 0 on TCP or down */
 const char *plink_transport(const struct plink *l); /* "rdma", "tcp", or "" while down */
-int plink_up(const struct plink *l);
-uint64_t plink_gen(const struct plink *l); /* counts connections of this link (from 1); valid from on_link(up) on */
+int plink_up(const struct plink *l); /* 1 once sends are open (after on_link(up) returns; or on its IO thread inside it) */
+uint64_t plink_gen(const struct plink *l); /* counts connections of this link (from 1); valid from on_link(up) on, even while plink_up() is still 0 on other threads */
+uint64_t plink_up_gen(const struct plink *l); /* plink_gen(l) if connected (valid from on_link(up) on, before sends open), else 0 */
 void plink_set_arg(struct plink *l, void *arg);
 void *plink_arg(const struct plink *l);
 

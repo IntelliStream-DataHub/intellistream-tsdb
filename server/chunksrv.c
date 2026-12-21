@@ -3510,9 +3510,10 @@ uint64_t chunksrv_peer_link_gen(struct chunksrv *cs, uint32_t peer)
     if (!cs)
         return 0;
     struct plink *lc = NULL;
-    if (peer_links(cs, peer, &lc, NULL, NULL) != 0 || !lc || !plink_up(lc))
+    if (peer_links(cs, peer, &lc, NULL, NULL) != 0 || !lc)
         return 0;
-    return plink_gen(lc);
+    /* Use plink_up_gen so watchers woken by link_up_seq inside on_link_chunk() see the new gen immediately. */
+    return plink_up_gen(lc);
 }
 
 static uint64_t now_ns(void)

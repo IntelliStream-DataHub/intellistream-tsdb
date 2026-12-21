@@ -46,6 +46,9 @@ static const row rows[] = {
     {TSDB_OP_SERIES_LOSSY_GET, R, 0, "series_lossy_get"},
     {TSDB_OP_SERIES_LOSSY_HISTORY, R, 0, "series_lossy_history"},
     {TSDB_OP_SERIES_LOSSY_BOUND, R, 0, "series_lossy_bound"},
+    {TSDB_OP_LOSSY_RULE_ADD, W, 0, "lossy_rule_add"},
+    {TSDB_OP_LOSSY_RULE_DROP, W, 0, "lossy_rule_drop"},
+    {TSDB_OP_LOSSY_RULE_LIST, R, 0, "lossy_rule_list"},
     {TSDB_OP_INSERT, W, 0, "insert"},
     {TSDB_OP_INSERT_VALUES, W, 0, "insert_values"},
     {TSDB_OP_QUERY_RAW, R, 0, "query_raw"},
@@ -129,6 +132,14 @@ static size_t build(const row *s, uint8_t *b)
     case TSDB_OP_SERIES_LOSSY_SET_MULTI:
         put32(b, 1); b[4] = TSDB_LOSSY_STEP10; b[5] = 1; put64(b + 8, (uint64_t)TSDB_LOSSY_TS_NOW);
         put64(b + 24, id); return 32;
+    case TSDB_OP_LOSSY_RULE_ADD:
+        /* u32 vol (0), u32 sel_kind (ALL), u32 flags (0), u16 pat_len (0), u16 0, 24B lossy */
+        b[16] = TSDB_LOSSY_STEP10; b[17] = 1; put64(b + 24, (uint64_t)TSDB_LOSSY_TS_NOW);
+        return 16 + TSDB_LOSSY_WIRE_REC;
+    case TSDB_OP_LOSSY_RULE_DROP:
+        put64(b + 8, 1); return 16; /* u32 vol (0), u32 0, u64 rule_id (1) */
+    case TSDB_OP_LOSSY_RULE_LIST:
+        return 8; /* u32 vol (0), u32 0 */
     case TSDB_OP_SERIES_LIST: put32(b, 16); return 16;
     case TSDB_OP_STATE: /* the create variant names a code the database does not have */
         id = sid_; put64(b, id); b[8] = s->variant; put16(b + 9, s->variant ? 3 : 2);
@@ -370,6 +381,12 @@ int main(int argc, char **argv)
     CHECK(tsdbc_insert_series(c, fid, &one_ts, &one_v, 1) == TSDB_ERR_READONLY);
     CHECK(tsdbc_delete_range(c, fid, T0, T0 + 100) == TSDB_ERR_READONLY);
     CHECK(tsdbc_set_retention(c, fid, 1000) == TSDB_ERR_READONLY);
+    tsdb_lossy rcfg = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_NOW};
+    uint64_t rid = 0;
+    CHECK(tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_ALL, NULL, &rcfg, 0, &rid) == TSDB_ERR_READONLY);
+    CHECK(tsdbc_lossy_rule_drop(c, 0, 1) == TSDB_ERR_READONLY);
+    size_t nrules = 1;
+    CHECK(tsdbc_lossy_rule_list(c, 0, NULL, 0, &nrules) == 0 && nrules == 0);
     CHECK(tsdbc_flush(c) == 0); /* nothing to flush */
     CHECK(tsdbc_optimize(c) == TSDB_ERR_READONLY);
     tsdbc_topo *tp = NULL;
