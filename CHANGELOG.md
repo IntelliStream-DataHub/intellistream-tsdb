@@ -6,13 +6,22 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
-## [Unreleased]
+## [0.13.0] - 2026-12-21
+
+**Compat triple & maintenance window:** `0.13.0` moves the compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`, `PL_CL_VERSION`) from `11 14 13` (0.12.x) to **`13 14 14`** (`level 1`): `FORMAT_VERSION` moved `11 -> 13` (12 for `BLK_QUANT_STEP`, 13 for `GT_SUMMARY` summary granules), `META_SNAP_VERSION` stays `14`, and `PL_CL_VERSION` moved `13 -> 14` (wire protocol **`17`**, floor **`16`**; embedded C ABI **`8 -> 9`**). Rolling upgrades across the triple mismatch are refused (`tsdb cluster upgrade check`, `tsdb cluster node prepare`, and peer `HELLO` name both triples, and startup state-file preflight refuses mismatched files). Carry data over in a maintenance window:
+
+- **Single-node databases:** stop `tsdbd` (and any followers) cleanly on `0.12.x`, export with `0.12.x` (`tsdb DIR export -o dump.tsdb`), and import with `0.13.0` (`tsdb NEWDIR import dump.tsdb`).
+- **Clusters:** run a full `tsdb cluster backup` while serving -> stop every writer -> run a final `tsdb cluster backup` and `tsdb cluster backup verify` -> stop all `tsdbd` -> export the final backup with **0.12.x's** `tsdb` (`tsdb cluster backup export DIR --id ID -o cluster.tsdbdump`) -> install `0.13.0` and start `tsdbd` on new, empty directories -> initialize the cluster, volumes, and logins/grants (`tsdb cluster init`, `node add`, `volume add`, `user add`, `grant`) -> import the stream (`tsdb import --server HOST:PORT --login USER --password-file F cluster.tsdbdump --volume NAME=NAME`) -> run `tsdb cluster upgrade finish`. **Rows acknowledged after the final backup's position `P` are not carried over**, so no writer may write after it; keep the old disks until the new cluster is verified. See the [Format change runbook](docs/cluster-operations.md#format-change).
+
+See [docs/compatibility.md](docs/compatibility.md).
+
+### Added
 
 - **Opt-in per-series error-bounded lossy compression (disk format 13, protocol 17, ABI 9, `include/tsdb.h`, `include/tsdb_protocol.h`, `src/quant.[ch]`, `src/lossy.[ch]`, `src/codec.c`, `src/codec_typed.c`, `src/levels.h`, `server/tsdbd.c`, `tools/tsdb-cli.c`):**
-  - Bumped `FORMAT_VERSION` from 11 to 13 (12 for `BLK_QUANT_STEP`, 13 for `GT_SUMMARY` summary granules and exact summary end-row/last-non-null index fields `GF_SFIRST..GF_SLNNVAL`), `TSDB_PROTOCOL_VERSION` from 16 to 17 (`TSDB_PROTOCOL_MIN` remains 16), `PL_CL_VERSION` from 13 to 14 (compat triple `13 14 14`), and `TSDB_ABI_VERSION` from 8 to 9 (`tsdb_query_stats` grows by 24 bytes: `max_abs_error`, `max_rel_error`, `lossy_flags`, `lossy_pad_`). Upgrading from format 11 requires a maintenance window: export with the previous release (`tsdb DIR export`) and import here (`tsdb DIR import`, see `docs/compatibility.md`).
+  - Bumped `FORMAT_VERSION` from 11 to 13 (12 for `BLK_QUANT_STEP`, 13 for `GT_SUMMARY` summary granules and exact summary end-row/last-non-null index fields `GF_SFIRST..GF_SLNNVAL`), `TSDB_PROTOCOL_VERSION` from 16 to 17 (`TSDB_PROTOCOL_MIN` remains 16), `PL_CL_VERSION` from 13 to 14 (compat triple `13 14 14`), and `TSDB_ABI_VERSION` from 8 to 9 (`tsdb_query_stats` grows by 40 bytes, from 88 to 128: `max_abs_error`, `max_rel_error`, `lossy_flags`, `lossy_pad_`, `rows_from_summary`, `granules_from_summary`).
   - Added `BLK_QUANT_STEP` (block kind 21): a lossless arbitrary-step integer-grid / constant-slope-RLE block codec for float32 and float64 granules (zero-allocation decoder safe inside `bg_run` SIGBUS guards), and per-CPU-level error-bounded quantizers (`QUANT_STEP10`, `QUANT_STEP2`, `QUANT_MANTISSA`, and Option B `QUANT_BOUND` adaptive `arb-q` + integer-slope PLA) under `fp_nearest()` / `fp_restore()`, bit-identical across x86-64 `v2`/`v3`/`v4`/`zen4`/`zen5` (`tests/test_quant.c`, `make quant-mutants`, `tests/test_levels.c`, `tests/fuzz/fuzz_quant.c`, `tests/fuzz/fuzz_codec.c`).
   - Added strictly opt-in per-series lossy catalog (`LOSSY` file, `requires=lossy` in `META`, `MK_LOSSY` / `MK_LOSSY_CREATE` single-marker WAL replication with C1 WAL pin, W11 open-stuck WAL tail, W12 leader replay-floor guard, and W15 query/snapshot/bkcut view isolation) and additive C API (`tsdb_series_create_lossy`, `tsdb_series_create_lossy_history`, `tsdb_series_set_lossy`, `tsdb_series_set_lossy_multi`, `tsdb_series_lossy`, `tsdb_series_lossy_history`, `tsdb_series_lossy_bound`, `tsdb_insert_values_ex`, `tsdb_insert_series_values_ex`, `tsdb_replace_range_ex` with `TSDB_WRITE_EXACT` bypass). Every standard series creation API defaults to 100% lossless (`TSDB_LOSSY_NONE`).
-  - Added Protocol 17 `tsdbd` ops 55–63 (`SERIES_LOSSY_SET`, `SERIES_LOSSY_SET_MULTI`, `SERIES_LOSSY_GET`, `SERIES_LOSSY_HISTORY`, `SERIES_CREATE_LOSSY`, `SERIES_LOSSY_BOUND`, `LOSSY_RULE_ADD`, `LOSSY_RULE_DROP`, `LOSSY_RULE_LIST`), `TSDB_EXACT` flag on `INSERT_VALUES`/`REPLACE_RANGE` (requiring `TSDB_RIGHT_RETENTION` in addition to write rights), 112-byte `LAST_STATS` replies for protocol-17 clients (88 bytes for protocol-16 clients; `QUERY_LATEST` now populates `LAST_STATS`), 120-byte `FWDR_TAIL` forwarding statistics, `tsdb_lossy_series` Prometheus gauge, and CLI `create --lossy SPEC`, `lossy <series> [SPEC [--from TS]]`, `lossy rule add|drop|list ... [--server ...]`, and approximate-answer notices after `query` and `latest` (`tests/test_lossy.c`, `tests/test_server.c`, `tests/test_auth_ops.c`, `tests/test_readonly.c`, `tests/test_replica.c`).
+  - Added Protocol 17 `tsdbd` ops 55–63 (`SERIES_LOSSY_SET`, `SERIES_LOSSY_SET_MULTI`, `SERIES_LOSSY_GET`, `SERIES_LOSSY_HISTORY`, `SERIES_CREATE_LOSSY`, `SERIES_LOSSY_BOUND`, `LOSSY_RULE_ADD`, `LOSSY_RULE_DROP`, `LOSSY_RULE_LIST`), `TSDB_EXACT` flag on `INSERT_VALUES`/`REPLACE_RANGE` (requiring `TSDB_RIGHT_RETENTION` in addition to write rights), 128-byte `LAST_STATS` replies for protocol-17 clients (88 bytes for protocol-16 clients; `QUERY_LATEST` now populates `LAST_STATS`), 136-byte `FWDR_TAIL` forwarding statistics, `tsdb_lossy_series` Prometheus gauge, and CLI `create --lossy SPEC`, `lossy <series> [SPEC [--from TS]]`, `lossy rule add|drop|list ... [--server ...]`, and approximate-answer notices after `query` and `latest` (`tests/test_lossy.c`, `tests/test_server.c`, `tests/test_auth_ops.c`, `tests/test_readonly.c`, `tests/test_replica.c`).
   - Added rule-based lossy defaults (`LOSSY_REC_RULE` / `LOSSY_REC_RULE_DROP` in `LOSSY`, `MK_LOSSY_RULE` / `MK_LOSSY_RULE_DROP` in `MK_LOSSY`, `tsdb_lossy_rule_add` / `tsdb_lossy_rule_drop` / `tsdb_lossy_rule_list`, `tsdbc_lossy_rule_*`, and Rust/Python/Java bindings) matching `all`, `prefix:...`, `name:...`, or `glob:...` selectors (`future-only` by default, or `--existing` / `TSDB_LOSSY_RULE_EXISTING` for existing + future float series; explicit `create_lossy*` overrides rules; plain creates stay 100% lossless when no rule matches).
   - Added offline, crash-safe historical requantization (`tsdb DIR requantize [SERIES | --all] [--spec SPEC] [--dry-run] [--force]` and embedded `tsdb_requantize()` in `include/tsdb.h`, `tests/test_requantize.c`): acquires exclusive writer lock, replays WAL, skips lossless series unless `--spec` is given, enforces the D19 >10% observed value range safety guard across all volumes before mutating any unless `--force` is passed, never double-rounds already-lossy rows, preserves `LOSSY` rules in causal order on atomic `LOSSY.tmp` replace, skips settled `.ec` parts cleanly, and commits parts atomically via `manifest_publish` + `fsync`.
   - Added Jepsen fault-injection coverage for lossy compression: single-node `jepsen --workload lossy` (`tests/jepsen/lossy_workload.h`), cluster `jepsen_cluster --workload meta,lossy` (`tests/jepsen/cluster_lossy.h`), and planted mutant harness `tests/jepsen/mutant-lossy.sh` (`quantafterwal`, `gennocheck`, `replicaquant`).
@@ -36,10 +45,7 @@ disk format and the wire protocol.
     `tests/test_wire.c`, `client/rust/tests/ha.rs`, `client/python/tests/test_ha.py`, and
     `client/java/src/test/java/ai/intellistream/tsdb/HaTest.java`.
 
-- **Removed format-8 part-header reader and in-place `tsdb DIR upgrade` (`include/tsdb.h`, `src/part.c`, `src/db.c`, `src/volumes.c`, `src/merge.c`, `src/snapshot.c`, `src/bkstore.c`, `server/restore.c`, `tools/tsdb-cli.c`, `tools/bkexport.c`):**
-  - Removed `tsdb_upgrade()`, the `tsdb DIR upgrade` CLI command, `parts_v8=1` tracking (`v8_parts_account`), `PART_HDR_V8`, `part->hdr_len` (part headers are now always 48 bytes), `tests/test_upgrade.c`, and `tests/data/v8-fixture.tar` (keeping `tests/data/v8-fixture.tsdbdump`).
-  - Opening a database that still contains a part with a 24-byte format-8 header now fails with `TSDB_ERR_CORRUPT` like any damaged part, and prints the remedy: run 0.12.x (the last release that reads them) until no format-8 part remains, or run `tsdb DIR optimize` with it, or export with it and import here (`docs/compatibility.md`).
-  - To carry a format-8 (0.9.x) database forward, use 0.12.x's `tsdb DIR upgrade` followed by `tsdb DIR optimize`, or export with 0.9.x and import here.
+### Changed
 
 - **Snapshot install follow-ups (`server/cvol.c`, `server/rsnap.c`, `server/repld.c`, `server/cluster.c`, `server/cluster.h`, `tools/cluster-cli.c`, `server/tsdbd.c`, `dist/alerts/tsdb-cluster.rules.yml`):**
   - **Refused volume no-driver requester:** a replica refused on corrupt engine files (`CL_FAULT_CORRUPT_OPEN` with
@@ -85,11 +91,20 @@ disk format and the wire protocol.
     transient `failpush_file` pulses (`ju_failpush`) and `snap_every=20` in `jepsen_cluster --workload users`, wiring
     `pushnoretry` and `barrierifempty` into `jepsen-cluster-selftest`.
 
-- **Cluster promotion (`server/cluster.c` `promo_step`, `docs/design-cluster.md` §6.2):** exclude `META_OUT`
-  candidates alongside `META_DOWN`, `META_DESTROYED`, and unheard members whenever a routable (`META_UP` or
-  `META_DRAINING`, `heard_fresh`) ISR member replied, matching `cluster_copy_vol_owner` and `no_owner`. Added
-  `META_DRAINING` and `META_OUT` cases to `test_cluster failoverhb` and mutant `promooutpick` to
-  `tests/lease_mutants.sh`.
+- **Cluster promotion & placement (`server/cluster.c`, `server/place.c`):**
+  - Excluded `META_OUT` candidates alongside `META_DOWN`, `META_DESTROYED`, and unheard members in `promo_step`
+    whenever a routable (`META_UP` or `META_DRAINING`, `heard_fresh`) ISR member replied, matching
+    `cluster_copy_vol_owner` and `no_owner` (mutant `promooutpick` in `tests/lease_mutants.sh`).
+  - Held back `STRIPE_WHOLE` in `place_plan` while the new `FILLING` holder is not live (`META_UP`, heard fresh, and
+    not in `pend_gone`), preventing a stale cached `HBS_FILL` report from retiring fallback to `prev` (mutant
+    `wholenolive` in `server/place.c`).
+
+- **56G FDR RDMA transport optimizations (`server/plrdma.c`, `server/plrdma_dl.c`, `server/peerlink.c`, `server/tsdbd.c`, `client/tsdb_rdma.[ch]`):**
+  - Negotiated server `IBV_SEND_INLINE` (`256->128->0`), widened CQ batching (`PLR_WC_BATCH=64`, `CRD_WC_BATCH=32`),
+    sized per-kind peer windows (`24+4+24` for `BULK`/`SNAP`/`CHUNKB`/`FWDQ` on `64<=pool_mb<256`), added adaptive
+    client-RDMA busy-poll (`--client-rdma-poll-us`, default `50 us`; `TSDBC_RDMA_POLL_US`, default `25 us`; `0` disables) and
+    worker-direct TX (`plr_conn_enable_mt`), added `128 KiB x (16+4+16)` / `64 KiB x (12+4+12)` client rings, and
+    tightened multi-HCA IB filtering and RoCEv2 GID selection.
 
 - **Client spool: no fsync result ignored, fail-stop on a failed one (`client/tsdb_spool.c`, `client/rust/src/spool.rs`,
   `client/python/src/spool.rs`, `client/java/.../TsdbSpool.java`).**
@@ -132,6 +147,13 @@ disk format and the wire protocol.
     the spool directory's parent on every open (an existing parent they may not open excepted):
     `open_under_unreadable_parent_keeps_no_directory` / `openUnderUnreadableParentKeepsNoDirectory`.
 
+### Removed
+
+- **Removed format-8 part-header reader and in-place `tsdb DIR upgrade` (`include/tsdb.h`, `src/part.c`, `src/db.c`, `src/volumes.c`, `src/merge.c`, `src/snapshot.c`, `src/bkstore.c`, `server/restore.c`, `tools/tsdb-cli.c`, `tools/bkexport.c`):**
+  - Removed `tsdb_upgrade()`, the `tsdb DIR upgrade` CLI command, `parts_v8=1` tracking (`v8_parts_account`), `PART_HDR_V8`, `part->hdr_len` (part headers are now always 48 bytes), `tests/test_upgrade.c`, and `tests/data/v8-fixture.tar` (keeping `tests/data/v8-fixture.tsdbdump`).
+  - Opening a database that still contains a part with a 24-byte format-8 header now fails with `TSDB_ERR_CORRUPT` like any damaged part, and prints the remedy: run 0.12.x (the last release that reads them) until no format-8 part remains, or run `tsdb DIR optimize` with it, or export with it and import here (`docs/compatibility.md`).
+  - To carry a format-8 (0.9.x) database forward, use 0.12.x's `tsdb DIR upgrade` followed by `tsdb DIR optimize`, or export with 0.9.x and import here.
+
 ### Fixed
 
 - Retention "now" no longer goes back across a restart. It was rebuilt at open from the newest part's mtime only (and
@@ -145,9 +167,9 @@ disk format and the wire protocol.
   floor stored under a `clock_ms` test clock is not taken by an open on the wall clock, nor the other way round.
   A writer never hands out a "now" that `CLOCK` does not hold yet: after a clock step forward or during a slow flusher
   round "now" waits for the next store (rows expire a little later), and a failed store of `CLOCK` (ENOSPC on a full
-  copy-on-write pool) is logged and retried, never fail-stop. Not covered yet: a cluster failover (the new leader's
-  "now" can be up to a second plus the clock skew behind) and a restore from backup (no `CLOCK` in a backup). A clock
-  once set far ahead keeps "now" there; to undo it, stop the server and remove `CLOCK` in every volume directory.
+  copy-on-write pool) is logged and retried, never fail-stop. A clock once set far ahead keeps "now" there; to undo it,
+  stop the server and remove `CLOCK` in every volume directory. (Cluster failover and backup/restore carry of `CLOCK`
+  are covered under Changed above.)
 - **A read error under a part's mapping fails one call, not the process (`src/busguard.[ch]`).** A bad sector, or a part file truncated or failing under the mapping (NFS), raised SIGBUS and ended tsdbd with every volume. Granule decodes, index searches, merge and settle copies and the statistics sweep now run under a thread-local guard: the fault fails that call with `TSDB_ERR_IO`, the part is marked damaged (out of merges and drops) and named in one log line, and other parts and volumes answer on. tsdbd installs the handler at start; embedded hosts opt in with the new `tsdb_sigbus_guard_install()` (chained to the handler that was there before; never installed by `tsdb_open`). A part's tombstones are copied out of the mapping at open, and a query reads one byte of each index page it will step through under the guard, so a page that cannot be read mid-index fails the query too. On a cluster volume the fault wakes the young-part scrubber, which verifies that part first: the replica is reported damaged and the automatic heal (leader transfer or replica reset) starts within seconds rather than at the next scrub pass. A second `tsdb_sigbus_guard_install()` returns `TSDB_ERR_INVALID` when another handler has since taken SIGBUS over.
 - Answers and stored granule statistics no longer depend on the floating-point mode of the host's threads: bucket,
   spread, TWA and LTTB queries (and `tsdb_query_multi`), the part writer's granule statistics (the index's derived TWA
@@ -157,6 +179,16 @@ disk format and the wire protocol.
   The engine's own threads also start at round-to-nearest, and a read error caught under a part's mapping (SIGBUS) puts the
   caller's whole state back (on arm64 FPCR, flush-to-zero included, where it restored only the rounding direction). Before, a host under `FE_UPWARD` (or built with `-ffast-math`) got sums that also depended on
   `query_threads`, and wrote parts whose statistics differed from those written at round-to-nearest.
+- Zero-initialized `tsdb_twa_opts` and `tsdb_query_opts` via `memset()` in all five `static inline` helpers of
+  `client/tsdb_client.h` so `opts.flags` never carries stack garbage into protocol-17 validation (regression test in
+  `tests/test_client.c`).
+
+### Known limitations
+
+- Pre-1.0 releases may still change the disk format, metadata snapshot, peer protocol, wire protocol, and C ABI (`docs/compatibility.md`).
+- Client-port TLS 1.2/1.3 (with mTLS, SNI, and `SCRAM-SHA-256-PLUS`) is supported in `tsdbd` and the Rust, Python, and Java clients; the cluster peer port, Prometheus metrics port, and C client (`libtsdbclient` / `tsdb` CLI) remain plaintext, so run cluster peer and metrics traffic on an isolated backend network.
+- Asynchronous site replication (`docs/design-site-replication.md`) is planned, not yet implemented.
+- Lossy quantization, client-side filters, and summary policies are strictly opt-in; offline `tsdb DIR requantize` skips settled `.ec` parts, `tsdb_summary_policy` requires `summarize_after_ms >= 3 days` and `interval_ms` between `1 minute` and `1 day` dividing both `86400000` and the volume's `partition_ms`, and `tsdb import --server` does not yet support importing streams containing `REC_SUMMARY` records (use offline directory `tsdb DIR import` for streams with summary policies or summary granules; moving from 0.12.x is unaffected because 0.12.x has no summaries).
 
 ## [0.12.1] - 2026-12-15
 
