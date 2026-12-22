@@ -17,6 +17,7 @@
 #include "fuzz.h"
 #include "internal.h"
 
+#include <math.h>
 #include <dirent.h>
 #include <errno.h>
 
@@ -258,7 +259,7 @@ static int multi_cb(void *ctx, const tsdb_series_result *r)
     multi_ctx *mc = ctx;
     mc->acc ^= (uint64_t)r->index + (uint64_t)r->status + (uint64_t)r->n;
     if (r->n > 0) {
-        if (mc->kind == TSDB_MULTI_VALUES || mc->kind == TSDB_MULTI_LTTB) {
+        if (mc->kind == TSDB_MULTI_VALUES || mc->kind == TSDB_MULTI_LTTB || mc->kind == TSDB_MULTI_RESAMPLE) {
             values_cb(&mc->acc, r->ts, &r->values, r->n);
         } else if (mc->kind == TSDB_MULTI_BUCKETS) {
             const tsdb_bucket *b = r->buckets;
@@ -266,6 +267,9 @@ static int multi_cb(void *ctx, const tsdb_series_result *r)
         } else if (mc->kind == TSDB_MULTI_SPREAD) {
             const tsdb_spread_bucket *b = r->buckets;
             mc->acc ^= (uint64_t)b[0].b.start + b[r->n - 1].b.count;
+        } else if (mc->kind == TSDB_MULTI_FIRST_LAST) {
+            const tsdb_first_last_bucket *b = r->buckets;
+            mc->acc ^= (uint64_t)b[0].first_ts + (uint64_t)b[r->n - 1].last_ts + (uint64_t)b[r->n - 1].ilast;
         } else if (mc->kind == TSDB_MULTI_TWA) {
             const tsdb_twa_bucket *b = r->buckets;
             mc->acc ^= (uint64_t)b[0].start + b[r->n - 1].count;
@@ -388,11 +392,27 @@ static void run_suite(int64_t start, int64_t end, const tsdb_query_opts *qopts, 
     /* LTTB */
     tsdb_query_lttb_ex(db, sid, start, end, lttb_thresh, qopts, values_cb, &acc);
 
-    /* tsdb_query_multi (2 series slots across 2 threads, all 5 kinds + group/bounds variants) */
+    /* First and last, and every method of resampling */
+    tsdb_first_last_bucket *fb = NULL;
+    tsdb_query_first_last(db, sid, start, end, fixed_iv, qopts, &fb, &nb);
+    acc ^= nb ? (uint64_t)fb[nb - 1].first_ts + (uint64_t)fb[0].ilast : 0;
+    free(fb), fb = NULL, nb = 0;
+    tsdb_query_first_last_bounds(db, sid, start, end, bounds, 4, qopts, &fb, &nb);
+    acc ^= nb ? (uint64_t)fb[nb - 1].last_ts : 0;
+    free(fb), fb = NULL, nb = 0;
+    for (int m = TSDB_RESAMPLE_PREVIOUS; m <= TSDB_RESAMPLE_AKIMA; m++) {
+        tsdb_resample_opts ro = {.method = (tsdb_resample_method)m, .max_gap_ms = topts ? topts->max_gap_ms : 0};
+        if (qopts)
+            ro.order = qopts->order, ro.limit = qopts->limit;
+        tsdb_query_resample(db, sid, start, end, 7000, &ro, values_cb, &acc);
+    }
+
+    /* tsdb_query_multi (2 series slots across 2 threads, all 7 kinds + group/bounds variants) */
     const tsdb_sid sids[2] = {sid, sid};
     const tsdb_multi_opts mo = {.threads = 2};
     static const tsdb_multi_kind kinds[] = {TSDB_MULTI_VALUES, TSDB_MULTI_BUCKETS, TSDB_MULTI_SPREAD,
-                                            TSDB_MULTI_TWA, TSDB_MULTI_LTTB};
+                                            TSDB_MULTI_TWA, TSDB_MULTI_LTTB, TSDB_MULTI_FIRST_LAST,
+                                            TSDB_MULTI_RESAMPLE};
     for (size_t m = 0; m < sizeof kinds / sizeof *kinds; m++) {
         tsdb_multi_query q = {.kind = kinds[m],
                               .start = start,
@@ -487,6 +507,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     };
     static const int64_t ivs[4] = {60000, 3600000, 15000, 0};
     size_t lttb_thresh = 3 + (size_t)(hdr[1] % 30);
+    run_suite(wlo, whi, &qopts, &topts, lttb_thresh, ivs[(f >> 5) & 3]);
+
+    /* 3. The same behind a value filter: near the data, an end from the fuzz bytes */
+    qopts.filter = (tsdb_value_filter){.kind = TSDB_FILTER_FLOAT, .min = (double)(int8_t)hdr[2], .max = INFINITY};
+    if (hdr[3] & 1)
+        qopts.filter.min = -INFINITY, qopts.filter.max = (double)(int8_t)hdr[2];
     run_suite(wlo, whi, &qopts, &topts, lttb_thresh, ivs[(f >> 5) & 3]);
     return 0;
 }

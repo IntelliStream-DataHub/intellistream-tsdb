@@ -110,13 +110,23 @@ public final class NativeClientLib {
             JAVA_INT.withName("count"),
             PTR.withName("timezone")).withName("tsdb_group");
 
+    /** {@code tsdb_value_filter} from {@code include/tsdb.h}. */
+    static final StructLayout VALUE_FILTER = MemoryLayout.structLayout(
+            JAVA_INT.withName("kind"),
+            MemoryLayout.paddingLayout(4),
+            JAVA_DOUBLE.withName("min"),
+            JAVA_DOUBLE.withName("max"),
+            JAVA_LONG.withName("imin"),
+            JAVA_LONG.withName("imax")).withName("tsdb_value_filter");
+
     /** {@code tsdb_query_opts} from {@code include/tsdb.h}. */
     static final StructLayout QUERY_OPTS = MemoryLayout.structLayout(
             JAVA_INT.withName("order"),
             MemoryLayout.paddingLayout(4),
             SIZE_T.withName("limit"),
             JAVA_INT.withName("flags"),
-            MemoryLayout.paddingLayout(4)).withName("tsdb_query_opts");
+            MemoryLayout.paddingLayout(4),
+            VALUE_FILTER.withName("filter")).withName("tsdb_query_opts");
 
     /** {@code tsdb_query_stats} from {@code include/tsdb.h}. */
     static final StructLayout QUERY_STATS = MemoryLayout.structLayout(
@@ -185,8 +195,8 @@ public final class NativeClientLib {
 
     /** Every struct verified by {@code LayoutTest}. */
     static final StructLayout[] ALL_STRUCTS = {
-        TSDBC_OPTIONS, VALUES, BUCKET, POINTS, GROUP, QUERY_OPTS, QUERY_STATS, STATS, LATEST, LATEST_OPTS,
-        SUMMARY_POLICY, SUMMARY_RULE
+        TSDBC_OPTIONS, VALUES, BUCKET, POINTS, GROUP, VALUE_FILTER, QUERY_OPTS, QUERY_STATS, STATS, LATEST,
+        LATEST_OPTS, SUMMARY_POLICY, SUMMARY_RULE
     };
 
     static long offset(StructLayout s, String field) {

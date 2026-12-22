@@ -233,8 +233,8 @@ A row is a timestamp and a value. Timestamps are milliseconds since
 client.insert_series(id, &[1_700_000_000_000, 1_700_000_060_000], &[4.2, 4.3])?;
 ```
 
-If you write the same timestamp twice, the last value wins. The call returns
-when the server has stored the rows.
+If you write the same timestamp twice, the series keeps both rows. In a series made with `series_create_unique` the
+last value wins. The call returns when the server has stored the rows.
 
 For many small inserts, `insert_series_async` is much faster: it does not
 wait for the answer. Call `wait()` at the end to get any error.
@@ -391,6 +391,66 @@ chart 100 of 10000 points
 calendar groups and bucket starts as `query_group` and `query_bounds` do, and
 `query_agg_ex` is `query_agg` with an order and a limit. The
 embedded `Db` (crate `intellistream-tsdb-embedded`) has all of them, with the same answers.
+
+### A regular grid, first and last, and a filter on the value
+
+These need a server newer than 0.13.0 (protocol 18).
+
+```rust
+use tsdb_client::{Column, QueryOpts, ResampleMethod, ResampleOpts, ValueFilter};
+
+// One value every 10 seconds, made from readings that came whenever they came. Null where a reading is
+// missing: before the first one, after the last one, or in a gap of over 5 minutes.
+let opts = ResampleOpts::new(ResampleMethod::Linear).max_gap(300_000);
+let grid = client.query_resample(tank, t0..t1, 10_000, opts)?;
+
+// The first and last value of every hour: candles, or what a meter counted.
+for b in client.query_first_last(tank, t0..t1, 3_600_000, QueryOpts::default())? {
+    println!("{} {} {} {} {}", b.bucket.start, b.first, b.bucket.max, b.bucket.min, b.last);
+}
+
+// Only the readings from 80 up.
+let hot = QueryOpts::default().filter(ValueFilter::at_least(80.0));
+let buckets = client.query_agg_ex(tank, t0..t1, 3_600_000, hot)?;
+```
+
+`ResampleMethod` is `Previous` (each reading holds until the next one), `Nearest`, `Linear`, `Pchip` (a smooth
+curve that stays between the readings) or `Akima` (a smooth curve that may overshoot a little).
+
+### Follow every write
+
+`Client::feed` calls a closure with every write as it happens. The operator turns the feed on:
+[docs/feed.md](https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/feed.md).
+
+```rust
+use std::ops::ControlFlow;
+use tsdb_client::{FeedChange, FeedCursor, FeedOpts, Selector};
+
+let select = [Selector::Prefix("tank3.".into())];
+let saved: Vec<FeedCursor> = load_all(); // one per volume, none the first time
+let opts = FeedOpts { selectors: Some(&select), cursors: &saved, ..FeedOpts::default() };
+client.feed(&opts, |ev| {
+    if let FeedChange::Rows { ts, values, .. } = ev.change {
+        println!("{} {} rows from {}", ev.name, values.len(), ts[0]);
+    }
+    if !matches!(ev.change, FeedChange::End(_)) {
+        save(ev.cursor.volume, ev.cursor.to_bytes()); // keep the last one of every volume
+    }
+    ControlFlow::Continue(())
+})?;
+```
+
+The position (`ev.cursor`) says where to go on after a restart. There is one per volume, and the feed also sends
+events that carry nothing but a position (`FeedChange::Position`): first one for every volume, then about once a
+second. Save those too, or a volume in which nothing happened for a long time has none. `FeedChange::End` says why a
+volume cannot be followed any more; it has no new position to save.
+
+After a restart, the last events before the stop can come a second time. What that means depends on the series:
+
+- A series with unique timestamps (`ev.series_flags & SERIES_UNIQUE_TS != 0`): a row replaces the one with the same
+  time, so writing it twice changes nothing.
+- Any other series can hold several rows with the same time, and the rows of a counter add up. A row must not be
+  written twice there: save the position in the same transaction as the rows.
 
 ## Compression
 

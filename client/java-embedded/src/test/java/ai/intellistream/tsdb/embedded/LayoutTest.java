@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package ai.intellistream.tsdb.embedded;
 
+import ai.intellistream.tsdb.ResampleMethod;
 import ai.intellistream.tsdb.TwaMethod;
 import ai.intellistream.tsdb.Unit;
 import ai.intellistream.tsdb.ValueType;
@@ -81,6 +82,8 @@ class LayoutTest {
                  * tsdb_multi_query.opts and .twa, tsdb_series_result.values), whose fields are checked as theirs */
                 assertTrue(!(m instanceof GroupLayout) || m.equals(Native.BUCKET.withName(m.name().get()))
                         || m.equals(Native.QUERY_OPTS.withName(m.name().get()))
+                        || m.equals(Native.VALUE_FILTER.withName(m.name().get()))
+                        || m.equals(Native.RESAMPLE_OPTS.withName(m.name().get()))
                         || m.equals(Native.TWA_OPTS.withName(m.name().get()))
                         || m.equals(Native.VALUES.withName(m.name().get()))
                         || m.equals(Native.SUMMARY_POLICY.withName(m.name().get())), field + ": flat structs only");
@@ -97,6 +100,13 @@ class LayoutTest {
         for (TwaMethod t : TwaMethod.values())
             assertEquals(c.get("twa." + t.name()), (long) t.ordinal(), "tsdb_twa_method of " + t + " (Native.twaOpts)");
         assertEquals(TwaMethod.values().length, c.keySet().stream().filter(k -> k.startsWith("twa.")).count());
+        for (ResampleMethod t : ResampleMethod.values())
+            assertEquals(c.get("resample." + t.name()), (long) t.ordinal(), "tsdb_resample_method of " + t);
+        assertEquals(ResampleMethod.values().length, c.keySet().stream().filter(k -> k.startsWith("resample.")).count());
+        assertEquals(1L, c.get("filter.FLOAT"));
+        assertEquals(2L, c.get("filter.INT"));
+        assertEquals((long) Native.MULTI_FIRST_LAST, c.get("multi.FIRST_LAST"));
+        assertEquals((long) Native.MULTI_RESAMPLE, c.get("multi.RESAMPLE"));
         assertEquals((long) Native.MULTI_VALUES, c.get("multi.VALUES"));
         assertEquals((long) Native.MULTI_BUCKETS, c.get("multi.BUCKETS"));
         assertEquals((long) Native.MULTI_SPREAD, c.get("multi.SPREAD"));
@@ -115,11 +125,13 @@ class LayoutTest {
                     "tsdb_struct_kind of " + Native.ALL_STRUCTS[i].name().orElseThrow());
     }
 
-    /** Every struct Native lays out (ABI structs plus Phase D summary structs). */
+    /** Every struct Native lays out (ABI structs, the summary structs and those of the change feed). */
     private static List<StructLayout> structs() {
         List<StructLayout> out = new ArrayList<>(List.of(Native.ALL_STRUCTS));
         out.add(Native.SUMMARY_POLICY);
         out.add(Native.SUMMARY_RULE);
+        out.addAll(List.of(Native.FEED_OPTIONS, Native.FEED_INFO, Native.FEED_CURSOR, Native.FEED_SELECTOR,
+                Native.FEED_OPTS, Native.FEED_EVENT));
         return out;
     }
 
@@ -300,7 +312,7 @@ class LayoutTest {
      */
     @Test
     void aLibraryOfAnotherAbiVersionIsRefused() {
-        assertEquals(9, Native.ABI_VERSION);
+        assertEquals(10, Native.ABI_VERSION);
         assertEquals(Native.ABI_VERSION, Native.LIBRARY_ABI_VERSION, "the loaded library's tsdb_abi_version()");
         for (int other : new int[] {Native.ABI_VERSION - 1, Native.ABI_VERSION + 1}) {
             UnsatisfiedLinkError e = assertThrows(UnsatisfiedLinkError.class,

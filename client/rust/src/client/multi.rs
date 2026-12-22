@@ -26,6 +26,8 @@ pub(super) enum Kind {
     Buckets,
     Spread,
     Twa,
+    FirstLast,
+    Resample,
 }
 
 /// One multi-series query, as the caller gave it.
@@ -38,6 +40,8 @@ pub(super) struct MultiQ<'a> {
     opts: QueryOpts,
     twa: TwaOpts,
     threshold: u64,
+    /// The step and options of RESAMPLE; `opts` holds its order and limit too.
+    resample: (i64, ResampleOpts),
     buckets: Buckets<'a>,
 }
 
@@ -78,6 +82,16 @@ impl BucketRow for SpreadBucket {
     }
     fn single(c: &mut Client, series: SeriesId, start: i64, end: i64, g: &Group, q: &MultiQ<'_>) -> Result<Vec<Self>> {
         c.query_spread_group(series, start..end, Some(g), q.opts)
+    }
+}
+
+impl BucketRow for FirstLastBucket {
+    const KIND: Kind = Kind::FirstLast;
+    fn parse(b: &[u8]) -> Result<Vec<Self>> {
+        parse_first_last(b)
+    }
+    fn single(c: &mut Client, series: SeriesId, start: i64, end: i64, g: &Group, q: &MultiQ<'_>) -> Result<Vec<Self>> {
+        c.query_first_last_group(series, start..end, Some(g), q.opts)
     }
 }
 
@@ -140,6 +154,21 @@ impl Client {
     ) -> Result<Vec<Result<Rows>>> {
         let mut q = MultiQ::new(Kind::Lttb, &range, opts);
         q.threshold = threshold;
+        self.run_read(|c| c.rows_multi(&q, series, m))
+    }
+
+    /// Every series in `series` on the same regular grid, as [`query_resample`](Client::query_resample) for one, in one
+    /// request; the result as [`query_rows_multi`](Client::query_rows_multi).
+    pub fn query_resample_multi(
+        &mut self,
+        series: &[SeriesId],
+        range: impl RangeBounds<i64>,
+        step_ms: i64,
+        opts: ResampleOpts,
+        m: MultiOpts<'_>,
+    ) -> Result<Vec<Result<Rows>>> {
+        let mut q = MultiQ::new(Kind::Resample, &range, opts.query_opts());
+        q.resample = (step_ms, opts);
         self.run_read(|c| c.rows_multi(&q, series, m))
     }
 
@@ -227,6 +256,22 @@ impl Client {
         self.run_read(|c| c.bucket_multi(&q, series, m))
     }
 
+    /// The first and last value per bucket of every series in `series`, as
+    /// [`query_first_last`](Client::query_first_last) and its group and bounds forms for one; otherwise as
+    /// [`query_buckets_multi`](Client::query_buckets_multi).
+    pub fn query_first_last_multi(
+        &mut self,
+        series: &[SeriesId],
+        range: impl RangeBounds<i64>,
+        b: Buckets<'_>,
+        opts: QueryOpts,
+        m: MultiOpts<'_>,
+    ) -> Result<Vec<Result<Vec<FirstLastBucket>>>> {
+        let mut q = MultiQ::new(Kind::FirstLast, &range, opts);
+        q.buckets = b;
+        self.run_read(|c| c.bucket_multi(&q, series, m))
+    }
+
     /// Time-weighted averages of every series in `series`, as [`query_twa`](Client::query_twa) and
     /// its group and bounds forms for one; otherwise as [`query_buckets_multi`](Client::query_buckets_multi).
     pub fn query_twa_multi(
@@ -301,6 +346,7 @@ impl Client {
             // nothing asked, but a negative interval is still the series' error, as from the single call
             return Ok((0..series.len()).map(|i| nothing(&q.buckets, i)).collect());
         }
+        self.check_v18(&q.opts, q.fields())?; // before the probes of a time zone, which send no filter
         let mut out = Vec::with_capacity(series.len());
         match (zone, q.buckets) {
             (Some(z), Buckets::Group(g)) => self.multi_local(q, z, g, series, m, &mut out)?,
@@ -359,7 +405,11 @@ impl Client {
         let n = series.len();
         let (mut lo, mut hi) = (vec![i64::MAX; n], vec![i64::MIN; n]);
         let probe = |c: &mut Client, order: Order, edge: &mut Vec<i64>| {
-            let vq = MultiQ::new(Kind::Values, &(q.start..q.end), QueryOpts { order, limit: Some(1), approximate: false });
+            let vq = MultiQ::new(
+                Kind::Values,
+                &(q.start..q.end),
+                QueryOpts { order, limit: Some(1), ..QueryOpts::default() },
+            );
             let pm = MultiOpts { max_rows: 0, ..m };
             c.multi_send_all(&vq, series, pm, &[], 0, &mut |ix, it| {
                 if let Item::Chunk(ch) = it
@@ -384,16 +434,21 @@ impl Client {
         } else {
             e0 - 1
         };
-        if l > h {
-            // no rows anywhere (or an empty range): no buckets, as the single call answers
-            out.extend(series.iter().map(|_| Ok(Vec::new())));
+        let trim = if open_lo { MULTI_TRIM_LO } else { 0 } | if open_hi { MULTI_TRIM_HI } else { 0 };
+        if l > h && trim == 0 {
+            out.extend(series.iter().map(|_| Ok(Vec::new()))); // an empty range
             return Ok(());
         }
-        let b = calendar::calendar_bounds(zone, g.unit, g.count, l..h.saturating_add(1))?;
+        let b = if l > h {
+            // No rows anywhere, so no buckets. Each series has its own answer all the same, as from the single call: it
+            // may be denied, or its type refuse the filter. A bound that no row can reach asks for those.
+            vec![i64::MAX]
+        } else {
+            calendar::calendar_bounds(zone, g.unit, g.count, l..h.saturating_add(1))?
+        };
         if b.len() > (MAX_FRAME - (8 << 20)) / 8 {
             return self.multi_single(q, g, series, m, out); // the union is too long for one frame
         }
-        let trim = if open_lo { MULTI_TRIM_LO } else { 0 } | if open_hi { MULTI_TRIM_HI } else { 0 };
         let uq = MultiQ { buckets: Buckets::Bounds(&b), ..*q };
         self.collect_buckets(&uq, series, m, &b, trim, out)
     }
@@ -437,14 +492,19 @@ impl Client {
         trim: u8,
         sink: &mut Sink<'_>,
     ) -> Result<()> {
+        self.check_v18(&q.opts, q.fields())?;
+        if q.kind == Kind::Resample && self.server_version() < 18 {
+            return Err(Error::Server(Status::Invalid));
+        }
         let (op, fields, t) = template(q, &m, bounds)?;
         let per_interval = match q.buckets {
-            Buckets::Intervals(iv) if bounds.is_empty() && q.kind != Kind::Values && q.kind != Kind::Lttb => Some(iv),
+            Buckets::Intervals(iv) if bounds.is_empty() && !matches!(q.kind, Kind::Values | Kind::Lttb) => Some(iv),
             _ => None,
         };
         let approx = match q.kind {
             Kind::Twa => q.twa.approximate,
-            Kind::Buckets | Kind::Spread => q.opts.approximate,
+            Kind::Buckets | Kind::Spread | Kind::FirstLast => q.opts.approximate,
+            Kind::Resample => false, // its flag is in the template
             Kind::Values | Kind::Lttb => {
                 if q.opts.approximate {
                     return Err(Error::Server(Status::Invalid));
@@ -460,11 +520,13 @@ impl Client {
             | if per_interval.is_some() { MULTI_PER_INTERVAL } else { 0 }
             | if bounds.is_empty() { 0 } else { trim & (MULTI_TRIM_LO | MULTI_TRIM_HI) }
             | if approx { MULTI_APPROX } else { 0 };
-        let values = op == Op::QueryValues || op == Op::QueryLttb;
+        let values = matches!(op, Op::QueryValues | Op::QueryLttb | Op::QueryResample);
         let row = if op == Op::QueryTwa {
             TWA_ROW
         } else if fields & SPREAD != 0 {
             SPREAD_ROW
+        } else if fields & QFIELDS_FIRST_LAST != 0 {
+            FIRST_LAST_ROW
         } else {
             BUCKET_ROW
         };
@@ -542,13 +604,12 @@ impl Client {
                 let last = h[0] != 0;
                 let ty = ValueType::from_code(h[1]).ok_or_else(|| Error::Protocol(format!("value type {}", h[1])))?;
                 let k = u32::from_le_bytes(h[4..8].try_into().expect("4 bytes")) as usize;
-                let vb = k * ty.wire_width();
                 let valid = if h[2] & VALID != 0 { k.div_ceil(8) } else { 0 };
-                if r.remaining() != k * 8 + vb + valid || (st != 0 && !last) {
+                if !r.holds(k, 8 + ty.wire_width(), valid) || (st != 0 && !last) {
                     return Err(Error::Protocol(format!("values chunk of {k} rows has {} bytes", r.remaining())));
                 }
                 if !stopped {
-                    let (ts, v) = (r.take(k * 8)?, r.take(vb)?);
+                    let (ts, v) = (r.take(k * 8)?, r.take(k * ty.wire_width())?);
                     let bits = (valid > 0).then(|| r.take(valid)).transpose()?;
                     *rows += k as u64;
                     stopped = sink(ix, Item::Chunk(Chunk { ty, n: k, ts, values: v, valid: bits }))?.is_break();
@@ -562,8 +623,8 @@ impl Client {
                 let ok = if st != 0 {
                     b.is_empty()
                 } else {
-                    b.len() >= 4
-                        && b.len() == 4 + u32::from_le_bytes(b[..4].try_into().expect("4 bytes")) as usize * row
+                    let mut r = Cursor::new(b);
+                    r.u32().is_ok_and(|n| r.holds(n as usize, row, 0))
                 };
                 if !ok {
                     return Err(Error::Protocol(format!("bucket reply of {} bytes for status {st}", b.len())));
@@ -586,9 +647,9 @@ impl Client {
         }
     }
 
-    /// CANCEL of the QUERY_MULTI `id`. It gets no reply, so it carries the id of the query it stops
+    /// CANCEL of the QUERY_MULTI or FEED_SUBSCRIBE `id`. It gets no reply, so it carries the id of the query it stops
     /// and takes none of its own.
-    fn send_cancel(&mut self, id: u32) -> Result<()> {
+    pub(super) fn send_cancel(&mut self, id: u32) -> Result<()> {
         let mut f = [0u8; 13];
         f[..4].copy_from_slice(&9u32.to_le_bytes());
         f[4..8].copy_from_slice(&id.to_le_bytes());
@@ -603,7 +664,25 @@ impl Client {
 impl<'a> MultiQ<'a> {
     fn new(kind: Kind, range: &impl RangeBounds<i64>, opts: QueryOpts) -> Self {
         let (start, end) = bounds(range);
-        MultiQ { kind, start, end, opts, twa: TwaOpts::default(), threshold: 0, buckets: Buckets::One }
+        MultiQ {
+            kind,
+            start,
+            end,
+            opts,
+            twa: TwaOpts::default(),
+            threshold: 0,
+            resample: (0, ResampleOpts::default()),
+            buckets: Buckets::One,
+        }
+    }
+
+    /// What follows each bucket in the reply.
+    fn fields(&self) -> u8 {
+        match self.kind {
+            Kind::Spread => SPREAD,
+            Kind::FirstLast => QFIELDS_FIRST_LAST,
+            _ => 0,
+        }
     }
 }
 
@@ -612,8 +691,7 @@ impl<'a> MultiQ<'a> {
 fn template(q: &MultiQ<'_>, m: &MultiOpts<'_>, bounds: &[i64]) -> Result<(Op, u8, Vec<u8>)> {
     let start = if m.starts.is_some() { 0 } else { q.start };
     let end = if m.ends.is_some() { 0 } else { q.end };
-    let spread = q.kind == Kind::Spread;
-    let fields = if spread { SPREAD } else { 0 };
+    let fields = q.fields();
     let (interval, group) = match q.buckets {
         Buckets::Every(i) => (i, None),
         Buckets::Group(g) => (0, Some(g)),
@@ -629,38 +707,46 @@ fn template(q: &MultiQ<'_>, m: &MultiOpts<'_>, bounds: &[i64]) -> Result<(Op, u8
     let desc = (order == Order::Desc) as u8;
     // a limit of 0 never reaches here, except as VALUES or LTTB rows that are dropped (one row asked)
     let limit = if q.kind == Kind::Twa { q.twa.query_opts() } else { q.opts }.wire_limit().unwrap_or(1);
+    let put_filter = |t: &mut Vec<u8>| {
+        if let Some(v) = q.opts.filter {
+            t.extend_from_slice(&v.wire());
+        }
+    };
     let op = match q.kind {
+        Kind::Resample => {
+            let (step, o) = &q.resample;
+            t = resample_req(MANY_SERIES, start, end, *step, o, limit).to_vec();
+            Op::QueryResample
+        }
         Kind::Values => {
             t.push(desc);
             t.extend_from_slice(&limit.to_le_bytes());
+            put_filter(&mut t);
             Op::QueryValues
         }
         Kind::Lttb => {
             t.extend_from_slice(&q.threshold.to_le_bytes());
             t.push(desc);
             t.extend_from_slice(&limit.to_le_bytes());
+            put_filter(&mut t);
             Op::QueryLttb
         }
-        Kind::Buckets | Kind::Spread if !bounds.is_empty() => {
+        Kind::Buckets | Kind::Spread | Kind::FirstLast if !bounds.is_empty() => {
             t.push(desc);
             t.extend_from_slice(&limit.to_le_bytes());
             t.extend_from_slice(&nb.to_le_bytes());
             bounds.iter().for_each(|b| t.extend_from_slice(&b.to_le_bytes()));
-            if spread {
-                t.push(SPREAD);
-            }
+            put_fields(&mut t, fields, &q.opts);
             Op::QueryBounds
         }
-        Kind::Buckets | Kind::Spread => {
+        Kind::Buckets | Kind::Spread | Kind::FirstLast => {
             t.extend_from_slice(&(if group.is_some() { 0 } else { interval }).to_le_bytes());
             t.push(unit);
             t.extend_from_slice(&count.to_le_bytes());
             t.push(desc);
             t.extend_from_slice(&limit.to_le_bytes());
             t.extend_from_slice(&0u16.to_le_bytes()); // no zone: UTC (others come as bounds)
-            if spread {
-                t.push(SPREAD);
-            }
+            put_fields(&mut t, fields, &q.opts);
             Op::QueryBuckets
         }
         Kind::Twa => {

@@ -6850,8 +6850,8 @@ static int fw_vals(void *ctx, const int64_t *ts, const tsdb_values *v, size_t n)
 {
     struct fw_acc *a = ctx;
     a->h = fw_fnv(a->h, ts, n * sizeof *ts);
-    if (v->type == TSDB_FLOAT32)
-        a->h = fw_fnv(a->h, v->values, n * sizeof(float));
+    if (v->type == TSDB_FLOAT32 || v->type == TSDB_FLOAT64)
+        a->h = fw_fnv(a->h, v->values, n * (v->type == TSDB_FLOAT32 ? sizeof(float) : sizeof(double)));
     a->n += n;
     return 0;
 }
@@ -6905,11 +6905,34 @@ static void fw_answers(tsdbc *c, const tsdb_sid *ids, size_t n, char *out, size_
                               "[%zu] raw %zu/%016" PRIx64 " buckets %zu/%016" PRIx64 " lttb %zu/%016" PRIx64
                               " twa %zu/%016" PRIx64 "; ",
                               k, raw.n, raw.h, nb, hb, lt.n, lt.h, nt, ht);
+        /* protocol 18: the value filter, first and last, resampling */
+        struct fw_acc fv = {14695981039346656037ull, 0}, rs = fv;
+        const tsdb_query_opts fo = {.filter = {.kind = TSDB_FILTER_FLOAT, .min = 1.5, .max = 20}};
+        if ((rc = tsdbc_query_values(c, ids[k], 0, INT64_MAX / 2, &fo, fw_vals, &fv)) != 0)
+            die("filtered values %s: %s", where, ers(rc));
+        tsdb_first_last_bucket *fl = NULL;
+        size_t nfl = 0;
+        if ((rc = tsdbc_query_first_last(c, ids[k], 0, INT64_MAX / 2, 60000, &fo, &fl, &nfl)) != 0)
+            die("first and last %s: %s", where, ers(rc));
+        uint64_t hfl = fw_fnv(14695981039346656037ull, fl, nfl * sizeof *fl);
+        free(fl);
+        const tsdb_resample_opts ro = {.method = TSDB_RESAMPLE_AKIMA};
+        if ((rc = tsdbc_query_resample(c, ids[k], 0, 4000000, 700, &ro, fw_vals, &rs)) != 0)
+            die("resampled values %s: %s", where, ers(rc));
+        if (raw.n > 1000 && (fv.n == 0 || fv.n >= raw.n || nfl == 0 || rs.n == 0))
+            die("%s: %zu of %zu rows pass the filter, %zu buckets, %zu resampled", where, fv.n, raw.n, nfl, rs.n);
+        o += (size_t)snprintf(out + o, o < cap ? cap - o : 0,
+                              "filtered %zu/%016" PRIx64 " first-last %zu/%016" PRIx64 " resampled %zu/%016" PRIx64 "; ",
+                              fv.n, fv.h, nfl, hfl, rs.n, rs.h);
     }
     struct fw_acc m = {14695981039346656037ull, 0};
     tsdb_multi_query q = {.kind = TSDB_MULTI_VALUES, .start = 0, .end = INT64_MAX / 2, .opts = {TSDB_ASC, 0}};
     if ((rc = tsdbc_query_multi(c, &q, ids, n, NULL, fw_multi, &m)) != 0)
         die("QUERY_MULTI %s: %s", where, ers(rc));
+    q = (tsdb_multi_query){.kind = TSDB_MULTI_RESAMPLE, .start = 0, .end = 4000000, .interval_ms = 700,
+                           .resample = {.method = TSDB_RESAMPLE_LINEAR}};
+    if ((rc = tsdbc_query_multi(c, &q, ids, n, NULL, fw_multi, &m)) != 0)
+        die("QUERY_MULTI resampled %s: %s", where, ers(rc));
     tsdb_latest_result lr[8];
     tsdb_series_stat st[8];
     if (n > 8)
@@ -7126,7 +7149,7 @@ static void scen_forward(void)
         die("STATUS of the replica counts %" PRIu64 " frames forwarded to node %u, not at least 10 more than %" PRIu64,
             f1, (unsigned)v.leader, f0);
     printf("  through a replica: writes by id, packed, many-series and by path land on the leader; raw, buckets, LTTB, "
-           "TWA, QUERY_MULTI, QUERY_LATEST and STATS_SERIES answer the leader's answers (%" PRIu64 " frames)\n",
+           "TWA, filtered, first and last, resampled, QUERY_MULTI, QUERY_LATEST and STATS_SERIES answer the leader's answers (%" PRIu64 " frames)\n",
            f1 - f0);
 
     /* b. a user's forwarded write is judged at the owner by her rights */

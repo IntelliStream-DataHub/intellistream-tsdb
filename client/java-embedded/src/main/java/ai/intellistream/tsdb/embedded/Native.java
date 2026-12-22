@@ -122,12 +122,87 @@ final class Native {
             JAVA_INT.withName("count"),
             PTR.withName("timezone")).withName("tsdb_group");
 
+    static final StructLayout VALUE_FILTER = MemoryLayout.structLayout(
+            JAVA_INT.withName("kind"),
+            MemoryLayout.paddingLayout(4),
+            JAVA_DOUBLE.withName("min"),
+            JAVA_DOUBLE.withName("max"),
+            JAVA_LONG.withName("imin"),
+            JAVA_LONG.withName("imax")).withName("tsdb_value_filter");
+
+    static final StructLayout FEED_OPTIONS = MemoryLayout.structLayout(
+            JAVA_INT.withName("retention_s"),
+            MemoryLayout.paddingLayout(4),
+            JAVA_LONG.withName("max_bytes"),
+            JAVA_INT.withName("min_free_pct"),
+            MemoryLayout.paddingLayout(4)).withName("tsdb_feed_options");
+
+    static final StructLayout FEED_INFO = MemoryLayout.structLayout(
+            JAVA_INT.withName("on"),
+            MemoryLayout.paddingLayout(4),
+            JAVA_LONG.withName("feed_id"),
+            JAVA_INT.withName("retention_s"),
+            JAVA_INT.withName("min_free_pct"),
+            JAVA_LONG.withName("max_bytes"),
+            JAVA_LONG.withName("floor_event"),
+            JAVA_LONG.withName("retained_segments"),
+            JAVA_LONG.withName("retained_bytes"),
+            JAVA_LONG.withName("last_event")).withName("tsdb_feed_info");
+
+    static final StructLayout FEED_CURSOR = MemoryLayout.structLayout(
+            JAVA_LONG.withName("feed_id"),
+            JAVA_LONG.withName("event"),
+            JAVA_INT.withName("check"),
+            JAVA_INT.withName("volume")).withName("tsdb_feed_cursor");
+
+    static final StructLayout FEED_SELECTOR = MemoryLayout.structLayout(
+            JAVA_INT.withName("kind"),
+            MemoryLayout.paddingLayout(4),
+            PTR.withName("pattern")).withName("tsdb_feed_selector");
+
+    static final StructLayout FEED_OPTS = MemoryLayout.structLayout(
+            PTR.withName("ids"),
+            SIZE_T.withName("nids"),
+            PTR.withName("selectors"),
+            SIZE_T.withName("nselectors"),
+            PTR.withName("volumes"),
+            SIZE_T.withName("nvolumes"),
+            PTR.withName("cursors"),
+            SIZE_T.withName("ncursors"),
+            JAVA_INT.withName("flags"),
+            MemoryLayout.paddingLayout(4),
+            PTR.withName("accept"), /* int (*)(void *, tsdb_sid, const char *): left NULL */
+            PTR.withName("accept_ctx")).withName("tsdb_feed_opts");
+
+    static final StructLayout FEED_EVENT = MemoryLayout.structLayout(
+            JAVA_INT.withName("kind"),
+            JAVA_INT.withName("origin"),
+            JAVA_INT.withName("status"),
+            JAVA_INT.withName("value_type"),
+            JAVA_INT.withName("volume"),
+            JAVA_INT.withName("check"),
+            JAVA_LONG.withName("feed_id"),
+            JAVA_LONG.withName("event"),
+            JAVA_LONG.withName("group_last"),
+            JAVA_LONG.withName("commit_ms"),
+            JAVA_LONG.withName("series"),
+            PTR.withName("name"),
+            SIZE_T.withName("n"),
+            PTR.withName("ts"),
+            VALUES.withName("values"),
+            JAVA_LONG.withName("start"),
+            JAVA_LONG.withName("end"),
+            JAVA_LONG.withName("limit_ms"),
+            JAVA_INT.withName("series_flags"),
+            JAVA_INT.withName("reserved")).withName("tsdb_feed_event");
+
     static final StructLayout QUERY_OPTS = MemoryLayout.structLayout(
             JAVA_INT.withName("order"),
             MemoryLayout.paddingLayout(4),
             SIZE_T.withName("limit"),
             JAVA_INT.withName("flags"),
-            MemoryLayout.paddingLayout(4)).withName("tsdb_query_opts");
+            MemoryLayout.paddingLayout(4),
+            VALUE_FILTER.withName("filter")).withName("tsdb_query_opts");
 
     static final StructLayout QUERY_STATS = MemoryLayout.structLayout(
             JAVA_DOUBLE.withName("elapsed_s"),
@@ -185,6 +260,25 @@ final class Native {
             JAVA_DOUBLE.withName("stddev_pop"),
             JAVA_DOUBLE.withName("stddev_samp")).withName("tsdb_spread_bucket");
 
+    static final StructLayout FIRST_LAST_BUCKET = MemoryLayout.structLayout(
+            BUCKET.withName("b"),
+            JAVA_LONG.withName("first_ts"),
+            JAVA_LONG.withName("last_ts"),
+            JAVA_DOUBLE.withName("first"),
+            JAVA_DOUBLE.withName("last"),
+            JAVA_LONG.withName("ifirst"),
+            JAVA_LONG.withName("ilast")).withName("tsdb_first_last_bucket");
+
+    static final StructLayout RESAMPLE_OPTS = MemoryLayout.structLayout(
+            JAVA_INT.withName("method"),
+            MemoryLayout.paddingLayout(4),
+            JAVA_LONG.withName("max_gap_ms"),
+            JAVA_INT.withName("order"),
+            MemoryLayout.paddingLayout(4),
+            SIZE_T.withName("limit"),
+            JAVA_INT.withName("flags"),
+            MemoryLayout.paddingLayout(4)).withName("tsdb_resample_opts");
+
     static final StructLayout TWA_OPTS = MemoryLayout.structLayout(
             JAVA_INT.withName("method"),
             MemoryLayout.paddingLayout(4),
@@ -218,7 +312,8 @@ final class Native {
             JAVA_INT.withName("trim"),
             MemoryLayout.paddingLayout(4),
             SIZE_T.withName("threshold"),
-            TWA_OPTS.withName("twa")).withName("tsdb_multi_query");
+            TWA_OPTS.withName("twa"),
+            RESAMPLE_OPTS.withName("resample")).withName("tsdb_multi_query");
 
     static final StructLayout SERIES_RESULT = MemoryLayout.structLayout(
             SIZE_T.withName("index"),
@@ -313,12 +408,14 @@ final class Native {
             .withName("tsdb_summary_rule");
 
     /* tsdb_multi_kind and the trim flags */
-    static final int MULTI_VALUES = 1, MULTI_BUCKETS = 2, MULTI_SPREAD = 3, MULTI_TWA = 4, MULTI_LTTB = 5;
+    static final int MULTI_VALUES = 1, MULTI_BUCKETS = 2, MULTI_SPREAD = 3, MULTI_TWA = 4, MULTI_LTTB = 5,
+            MULTI_FIRST_LAST = 6, MULTI_RESAMPLE = 7;
     static final int MULTI_TRIM_LO = 1, MULTI_TRIM_HI = 2;
 
     /** Every struct, for the layout test, in the order of the C enum tsdb_struct_kind (tsdb_struct_size). */
     static final StructLayout[] ALL_STRUCTS = {OPTIONS, VALUES, BUCKET, POINTS, GROUP, QUERY_OPTS, QUERY_STATS, STATS,
-        PART_INFO, SPREAD_BUCKET, TWA_OPTS, TWA_BUCKET, MULTI_QUERY, SERIES_RESULT, MULTI_OPTS, LATEST, LATEST_OPTS};
+        PART_INFO, SPREAD_BUCKET, TWA_OPTS, TWA_BUCKET, MULTI_QUERY, SERIES_RESULT, MULTI_OPTS, LATEST, LATEST_OPTS,
+        VALUE_FILTER, FIRST_LAST_BUCKET, RESAMPLE_OPTS};
 
     static long offset(StructLayout s, String field) {
         return s.byteOffset(MemoryLayout.PathElement.groupElement(field));
@@ -331,7 +428,7 @@ final class Native {
      * incompatible change of a struct's layout or a function's signature, which the size check misses
      * (tsdb_series_result kept its size when its series id became 64 bits and its fields moved).
      */
-    static final int ABI_VERSION = 9;
+    static final int ABI_VERSION = 10;
 
     /** Where the library was loaded from, for {@link EmbeddedDb#librarySource()}. */
     static final String SOURCE;
@@ -558,6 +655,14 @@ final class Native {
             i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR, PTR, PTR, PTR));
     static final MethodHandle QUERY_SPREAD_BOUNDS = fn("tsdb_query_spread_bounds",
             i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR, SIZE_T, PTR, PTR, PTR));
+    static final MethodHandle QUERY_FIRST_LAST = fn("tsdb_query_first_last",
+            i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR, PTR, PTR));
+    static final MethodHandle QUERY_FIRST_LAST_GROUP = fn("tsdb_query_first_last_group",
+            i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR, PTR, PTR, PTR));
+    static final MethodHandle QUERY_FIRST_LAST_BOUNDS = fn("tsdb_query_first_last_bounds",
+            i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR, SIZE_T, PTR, PTR, PTR));
+    static final MethodHandle QUERY_RESAMPLE = fn("tsdb_query_resample",
+            i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR, PTR, PTR));
     static final MethodHandle QUERY_TWA = fn("tsdb_query_twa",
             i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR, PTR, PTR));
     static final MethodHandle QUERY_TWA_GROUP = fn("tsdb_query_twa_group",
@@ -578,6 +683,15 @@ final class Native {
             FunctionDescriptor.ofVoid(PTR, SIZE_T));
     static final MethodHandle QUERY_LTTB_EX = fn("tsdb_query_lttb_ex",
             i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, SIZE_T, PTR, PTR, PTR));
+
+    static final MethodHandle FEED_ENABLE = fn("tsdb_feed_enable", i(PTR, PTR));
+    static final MethodHandle FEED_DISABLE = fn("tsdb_feed_disable", i(PTR));
+    static final MethodHandle FEED_INFO_GET = fn("tsdb_feed_info_get", i(PTR, JAVA_INT, PTR));
+    static final MethodHandle FEED_OPEN = fn("tsdb_feed_open", i(PTR, PTR, PTR));
+    static final MethodHandle FEED_NEXT = fn("tsdb_feed_next", i(PTR, JAVA_INT, PTR));
+    static final MethodHandle FEED_POSITION = fn("tsdb_feed_position",
+            FunctionDescriptor.of(SIZE_T, PTR, PTR, SIZE_T));
+    static final MethodHandle FEED_CLOSE = fn("tsdb_feed_close", FunctionDescriptor.ofVoid(PTR));
 
     static final MethodHandle DELETE_RANGE = fn("tsdb_delete_range", i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG));
     static final MethodHandle REPLACE_RANGE = fn("tsdb_replace_range",

@@ -8,6 +8,7 @@ import inspect
 import pathlib
 
 import tsdb_embedded
+from stubcheck import signature_differences  # client/python/tests, see conftest.py
 
 STUB = pathlib.Path(__file__).resolve().parents[1] / "tsdb_embedded.pyi"
 
@@ -25,9 +26,10 @@ def stub_docs():
             docs[node.name] = ast.get_docstring(node)
         if isinstance(node, ast.ClassDef):
             for item in node.body:
-                # sequence operators (__len__, __getitem__, +) are typing only: Python documents them
+                # operators (__len__, __getitem__, +, ==, bytes()) are typing only: Python documents them
                 if isinstance(item, ast.FunctionDef) and item.name not in (
-                    "__len__", "__getitem__", "__add__", "__radd__", "__getattr__"
+                    "__len__", "__getitem__", "__add__", "__radd__", "__getattr__",
+                    "__bytes__", "__eq__", "__hash__",
                 ):
                     docs[f"{node.name}.{item.name}"] = ast.get_docstring(item)
     return docs
@@ -58,9 +60,16 @@ def test_the_stub_has_the_same_docstrings():
     stub.pop("Db.__new__")  # documented on the class
     stub.pop("LossyConfig.__new__")
     stub.pop("SummaryPolicy.__new__")
+    stub.pop("FeedCursor.__new__")
     assert sorted(stub) == sorted(runtime), "the stub and the module name different things"
     differ = [name for name in runtime if stub[name] != runtime[name]]
     assert not differ, f"docstrings differ between tsdb_embedded.pyi and the module: {differ}"
+
+
+def test_the_stub_has_the_same_signatures():
+    bad, n = signature_differences(tsdb_embedded, STUB.read_text())
+    assert not bad, "\n".join(bad)
+    assert n > 110, f"only {n} signatures compared"
 
 
 def test_module_example_runs(tmp_path):

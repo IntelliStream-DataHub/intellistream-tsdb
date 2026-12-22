@@ -41,6 +41,10 @@ int tsdb_query_group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end
 int tsdb_query_spread_group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const tsdb_group *group,
                                   const tsdb_query_opts *opts, tsdb_spread_bucket **out, size_t *nout);
 
+/* The same for the first and last values (tsdb_query_first_last_group, tsdb_query_first_last_bounds). */
+int tsdb_query_first_last_group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const tsdb_group *group,
+                                      const tsdb_query_opts *opts, tsdb_first_last_bucket **out, size_t *nout);
+
 /* Embedded: tsdb_query_twa_group with a time zone, through tsdb_query_twa_bounds.
  * An unbounded range is cut to where segments can cover time: from the first
  * reading in [start, end) (start itself when a reading before it carries a

@@ -165,6 +165,7 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `insert.zstd.level` | `--insert-zstd-level` | integer | 0 | The zstd level of parts that inserts and flushes write; 0 none, -1 the level merges use. |
 | `query.threads` | `--query-threads` | integer | unset | Threads one tsdbd uses for queries. Default: the number of CPUs. |
 | `query.request.threads` | `--request-threads` | integer | unset | Most threads one request may use. Default: all of them. |
+| `feed.streams` | `--feed-streams` | integer | 64 | Most change feed streams served at once; each keeps a worker thread. |
 | `query.multi.max.rows` | `--multi-max-rows` | integer | 268435456 | Most rows one QUERY_MULTI answer may carry. |
 | `query.lttb.max.threshold` | `--lttb-max-threshold` | integer | 16777216 | Most points an LTTB query may ask for. |
 | `metrics.port` | `--metrics-port` | string | unset | The Prometheus port (a number, or auto for one the kernel chooses). Off by default. |

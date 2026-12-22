@@ -1136,8 +1136,11 @@ int insert_rows_ex(eng *db, int type, const uint32_t *series, uint32_t cs, const
         rc = TSDB_ERR_NOMEM;
     for (size_t i = 0; rc == 0 && i < mine.n; i++)
         partitions[i] = mine.p[i]->partition;
-    if (rc == 0)
+    if (rc == 0) {
+        feed_write_arm(wal_seq == 0); /* a direct commit, not the flush its thread may have run first (feedlog.h) */
         rc = parts_publish(db, mine.p, mine.n);
+        feed_write_arm(false);
+    }
     if (fence) /* published (newer small writes win from now on) or failed */
         lw_leave(db, fence);
     cls_thaw(db, held); /* before waiting for merges: the merge thread may be switching */

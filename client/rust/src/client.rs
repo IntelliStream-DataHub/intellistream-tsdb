@@ -30,19 +30,22 @@ use crate::keepalive::{self, KeepAlive};
 use crate::pack;
 use crate::protocol::extend_i64s;
 use crate::protocol::{
-    BUCKET_ROW, Cursor, EXACT, FrameBuf, HELLO_AUTH, IDEMP, IDEMP_HEADER, LOSSY_HISTORY_MAX, LOSSY_MULTI_MAX,
-    LOSSY_WIRE_REC, MANY_SERIES, MAX_FRAME, MULTI_PREFIX, Op, PACKED, PROTOCOL_MIN, PROTOCOL_VERSION, QFIELDS_APPROX,
-    REPLACE_HEADER, REPLY_HEADER, SCRAM_SHA256, SCRAM_SHA256_PLUS, SERIES_LIST_MAX, SPREAD, SPREAD_ROW, TWA_F_APPROX,
-    TWA_HEADER, TWA_ROW, USER_SUPERUSER, VALID, VALUES_CHUNK_HEADER,
+    BUCKET_ROW, Cursor, EXACT, FIRST_LAST_ROW, FrameBuf, HELLO_AUTH, IDEMP, IDEMP_HEADER, LOSSY_HISTORY_MAX,
+    LOSSY_MULTI_MAX, LOSSY_WIRE_REC, MANY_SERIES, MAX_FRAME, MULTI_PREFIX, Op, PACKED, PROTOCOL_MIN, PROTOCOL_VERSION,
+    QFIELDS_APPROX, QFIELDS_FILTER, QFIELDS_FIRST_LAST, REPLACE_HEADER, REPLY_HEADER, RESAMPLE_F_APPROX, RESAMPLE_LEN,
+    SCRAM_SHA256, SCRAM_SHA256_PLUS, SERIES_LIST_MAX, SPREAD, SPREAD_ROW, TWA_F_APPROX, TWA_HEADER, TWA_ROW,
+    USER_SUPERUSER, VALID, VALUES_CHUNK_HEADER,
 };
 use crate::tls::{self, ReconnectOptions, TlsOptions, Transport};
 use crate::types::{
-    Bucket, Group, LOSSY_RULE_ALL_VOLUMES, LOSSY_RULE_EXISTING, LOSSY_RULE_PAT_MAX, LOSSY_TS_NOW, LossyBound,
-    LossyConfig, LossyMode, LossyRule, LossySelector, Order, Points, QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS,
-    SeriesInfo, SeriesListPage, SpreadBucket, Stats, SummaryPolicy, SummaryRule, TwaBucket, TwaOpts, WRITE_EXACT,
+    Bucket, FirstLastBucket, Group, LOSSY_RULE_ALL_VOLUMES, LOSSY_RULE_EXISTING, LOSSY_RULE_PAT_MAX, LOSSY_TS_NOW,
+    LossyBound, LossyConfig, LossyMode, LossyRule, LossySelector, Order, Points, QueryOpts, QueryStats, ResampleOpts,
+    Rows, SERIES_UNIQUE_TS, SeriesInfo, SeriesListPage, SpreadBucket, Stats, SummaryPolicy, SummaryRule, TwaBucket,
+    TwaOpts, WRITE_EXACT,
 };
 use crate::value::{Bitmap, Column, ColumnRef, Native, Value, ValueType};
 
+mod feed;
 mod latest;
 mod multi;
 mod stats;
@@ -1212,7 +1215,8 @@ impl Client {
     /// queries).
     ///
     /// `ts[i]` (ms since the epoch) and `values[i]` make row `i`. Writing a
-    /// timestamp that already has a value replaces it: the last write wins, and
+    /// timestamp that already has a value adds a second row; in a series with
+    /// [`SERIES_UNIQUE_TS`] it replaces the value: the last write wins, and
     /// within one call the later row. A call is applied all or nothing, except
     /// that more than 8 Mi rows go as several requests.
     ///
@@ -1674,7 +1678,8 @@ impl Client {
         let Some(limit) = opts.wire_limit() else {
             return Ok(());
         };
-        self.send_range_query(Op::QueryRaw, series, start, end, opts.order, limit)?;
+        self.check_v18(&opts, 0)?;
+        self.send_range_query(Op::QueryRaw, series, start, end, &opts, limit)?;
         let (mut status, mut stopped) = (0, false);
         loop {
             let st = self.read_frame()?;
@@ -1684,7 +1689,7 @@ impl Client {
             let mut r = Cursor::new(&self.body);
             let last = r.u8()? != 0;
             let n = r.u32()? as usize;
-            if r.remaining() != n * 12 {
+            if !r.holds(n, 12, 0) {
                 return Err(Error::Protocol(format!("raw chunk of {n} rows has {} bytes", r.remaining())));
             }
             if n > 0 && !stopped {
@@ -1723,7 +1728,7 @@ impl Client {
     /// ```
     pub fn query_rows(&mut self, series: SeriesId, range: impl RangeBounds<i64>, opts: QueryOpts) -> Result<Rows> {
         let (start, end) = bounds(&range);
-        self.run_read(|c| c.rows_stream(series, start, end, opts, None))
+        self.run_read(|c| c.rows_stream(series, start, end, opts, RowsOp::Values))
     }
 
     /// LTTB downsampling: at most `threshold` points of `series` in
@@ -1750,25 +1755,56 @@ impl Client {
         opts: QueryOpts,
     ) -> Result<Rows> {
         let (start, end) = bounds(&range);
-        self.run_read(|c| {
-            c.rows_stream(series, start, end, opts, Some(threshold))
-        })
+        self.run_read(|c| c.rows_stream(series, start, end, opts, RowsOp::Lttb(threshold)))
     }
 
-    /// The rows of QUERY_VALUES, or of QUERY_LTTB with `lttb` as the threshold.
-    fn rows_stream(
+    /// The value of `series` at each time `range.start`, `+ step_ms`, ... below the end (step 0: at the start alone),
+    /// made from the readings around it (protocol version 18; tsdb.h, `tsdb_query_resample`, has the rules).
+    ///
+    /// It rebuilds a regular series from one stored on change, and puts series of different rates on one time axis.
+    /// Every time is returned, with a null where there is no value. Previous and nearest give values of the series' type,
+    /// the other methods float64.
+    ///
+    /// # Errors
+    ///
+    /// [`Status::Invalid`] for a negative step, an open range start, a bool or state series with a method that computes,
+    /// and a server older than protocol version 18; [`Status::TooManyBuckets`] for more than 4 Mi times.
+    ///
+    /// ```no_run
+    /// # use tsdb_client::{Client, ResampleMethod, ResampleOpts};
+    /// # let mut c = Client::connect("127.0.0.1:7070")?;
+    /// # let id = 1;
+    /// // a value per minute, null where the readings are more than ten minutes apart
+    /// let o = ResampleOpts::new(ResampleMethod::Linear).max_gap(600_000);
+    /// let grid = c.query_resample(id, 1_700_000_000_000..1_700_003_600_000, 60_000, o)?;
+    /// # Ok::<(), tsdb_client::Error>(())
+    /// ```
+    pub fn query_resample(
         &mut self,
         series: SeriesId,
-        start: i64,
-        end: i64,
-        opts: QueryOpts,
-        lttb: Option<u64>,
+        range: impl RangeBounds<i64>,
+        step_ms: i64,
+        opts: ResampleOpts,
     ) -> Result<Rows> {
+        let (start, end) = bounds(&range);
+        self.run_read(|c| c.rows_stream(series, start, end, opts.query_opts(), RowsOp::Resample(step_ms, opts)))
+    }
+
+    /// Refuses what a server before version 18 does not know: a filter, and the first and last values.
+    fn check_v18(&self, opts: &QueryOpts, fields: u8) -> Result<()> {
+        if (opts.filter.is_some() || fields & QFIELDS_FIRST_LAST != 0) && self.server_version() < 18 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        Ok(())
+    }
+
+    /// The rows of QUERY_VALUES, QUERY_LTTB or QUERY_RESAMPLE.
+    fn rows_stream(&mut self, series: SeriesId, start: i64, end: i64, opts: QueryOpts, op: RowsOp) -> Result<Rows> {
         {
             let c = self;
             let mut rows = Rows { ts: Vec::new(), values: Column::empty(ValueType::Float32) };
             let mut first = true;
-            c.chunk_stream(series, start, end, opts, lttb, |chunk| {
+            c.chunk_stream(series, start, end, opts, op, |chunk| {
                 let col = &mut rows.values;
                 if first {
                     *col = Column::empty(chunk.ty);
@@ -1845,18 +1881,17 @@ impl Client {
     where
         F: FnMut(Chunk<'_>) -> Result<ControlFlow<()>>,
     {
-        self.chunk_stream(series, start, end, opts, None, sink)
+        self.chunk_stream(series, start, end, opts, RowsOp::Values, sink)
     }
 
-    /// The chunks of QUERY_VALUES, or of QUERY_LTTB with `lttb` as the threshold (the caller has
-    /// checked the server's version), to `sink` as [`values_stream`](Client::values_stream).
+    /// The chunks of QUERY_VALUES, QUERY_LTTB or QUERY_RESAMPLE to `sink` as [`values_stream`](Client::values_stream).
     fn chunk_stream<F>(
         &mut self,
         series: SeriesId,
         start: i64,
         end: i64,
         opts: QueryOpts,
-        lttb: Option<u64>,
+        op: RowsOp,
         mut sink: F,
     ) -> Result<()>
     where
@@ -1867,13 +1902,25 @@ impl Client {
             Some(l) => (l, false),
             None => (1, true),
         };
-        match lttb {
-            None => self.send_range_query(Op::QueryValues, series, start, end, opts.order, limit)?,
-            Some(t) => {
+        self.check_v18(&opts, 0)?;
+        match op {
+            RowsOp::Values => self.send_range_query(Op::QueryValues, series, start, end, &opts, limit)?,
+            RowsOp::Resample(step, o) => {
+                if self.server_version() < 18 {
+                    return Err(Error::Server(Status::Invalid));
+                }
+                let q = resample_req(series, start, end, step, &o, limit);
+                self.req_begin(Op::QueryResample).bytes(&q);
+                self.send()?;
+            }
+            RowsOp::Lttb(t) => {
                 // order and limit only when they change something: the 32-byte form is the shortest
                 let f = self.req_begin(Op::QueryLttb).u64(series).i64(start).i64(end).u64(t);
-                if opts.order == Order::Desc || opts.limit.is_some() {
+                if opts.order == Order::Desc || opts.limit.is_some() || opts.filter.is_some() {
                     f.u8((opts.order == Order::Desc) as u8).u64(limit);
+                }
+                if let Some(v) = opts.filter {
+                    f.bytes(&v.wire());
                 }
                 self.send()?;
             }
@@ -1890,14 +1937,13 @@ impl Client {
             let last = h[0] != 0;
             let ty = ValueType::from_code(h[1]).ok_or_else(|| Error::Protocol(format!("value type {}", h[1])))?;
             let n = u32::from_le_bytes(h[4..8].try_into().expect("4 bytes")) as usize;
-            let vb = n * ty.wire_width();
             let valid = if h[2] & VALID != 0 { n.div_ceil(8) } else { 0 };
-            if r.remaining() != n * 8 + vb + valid {
+            if !r.holds(n, 8 + ty.wire_width(), valid) {
                 return Err(Error::Protocol(format!("values chunk of {n} rows has {} bytes", r.remaining())));
             }
             if !stopped || first {
                 let ts = r.take(n * 8)?;
-                let values = r.take(vb)?;
+                let values = r.take(n * ty.wire_width())?;
                 let bits = (valid > 0).then(|| r.take(valid)).transpose()?;
                 let chunk = if stopped {
                     Chunk { ty, n: 0, ts: &[], values: &[], valid: None }
@@ -1921,10 +1967,13 @@ impl Client {
         series: SeriesId,
         start: i64,
         end: i64,
-        order: Order,
+        opts: &QueryOpts,
         limit: u64,
     ) -> Result<()> {
-        self.req_begin(op).u64(series).i64(start).i64(end).u8((order == Order::Desc) as u8).u64(limit);
+        let f = self.req_begin(op).u64(series).i64(start).i64(end).u8((opts.order == Order::Desc) as u8).u64(limit);
+        if let Some(v) = opts.filter {
+            f.bytes(&v.wire());
+        }
         self.send()
     }
 
@@ -2043,6 +2092,7 @@ impl Client {
     ) -> Result<bool> {
         let zone = g.timezone.as_deref().unwrap_or("");
         calendar::zone(zone)?; // an unknown zone is an error even for a series without rows
+        self.check_v18(&opts, fields)?; // and so is an older server
         let Some(_) = opts.wire_limit() else {
             self.wait_inner()?;
             return Ok(false);
@@ -2050,6 +2100,11 @@ impl Client {
         let (Some(first), Some(last)) =
             (self.edge_ts(series, start, end, Order::Asc)?, self.edge_ts(series, start, end, Order::Desc)?)
         else {
+            // the server has not seen the filter: one that the series' type refuses is refused here too, as with rows
+            if opts.filter.is_some() {
+                let o = QueryOpts { limit: Some(1), filter: opts.filter, ..QueryOpts::default() };
+                self.values_stream(series, start, end, o, |_| Ok(ControlFlow::Break(())))?;
+            }
             return Ok(false);
         };
         let b = calendar::calendar_bounds(zone, g.unit, g.count, first..last.saturating_add(1))?;
@@ -2060,7 +2115,7 @@ impl Client {
     /// The timestamp of the first (`Asc`) or last (`Desc`) row of `series` in `[start, end)`.
     fn edge_ts(&mut self, series: SeriesId, start: i64, end: i64, order: Order) -> Result<Option<i64>> {
         let mut ts = None;
-        self.values_stream(series, start, end, QueryOpts { order, limit: Some(1), approximate: false }, |chunk| {
+        self.values_stream(series, start, end, QueryOpts { order, limit: Some(1), ..QueryOpts::default() }, |chunk| {
             if chunk.n > 0 {
                 ts = Some(i64::from_le_bytes(chunk.ts[..8].try_into().expect("8 bytes")));
                 return Ok(ControlFlow::Break(()));
@@ -2129,6 +2184,7 @@ impl Client {
             }
             fields |= QFIELDS_APPROX;
         }
+        self.check_v18(&opts, fields)?;
         let Some(limit) = opts.wire_limit() else {
             self.wait_inner()?;
             return Ok(false);
@@ -2141,9 +2197,7 @@ impl Client {
                 .u64(limit)
                 .u32(b.len() as u32)
                 .i64s(b);
-            if fields != 0 {
-                f.u8(fields);
-            }
+            put_fields(f.raw(), fields, &opts);
         })?;
         self.req.shrink();
         Ok(true)
@@ -2185,6 +2239,7 @@ impl Client {
             }
             fields |= QFIELDS_APPROX;
         }
+        self.check_v18(&opts, fields)?;
         let tz = wire_str("time zone", group.and_then(|g| g.timezone.as_deref()).unwrap_or(""), true)?;
         let Some(limit) = opts.wire_limit() else {
             self.wait_inner()?;
@@ -2201,9 +2256,7 @@ impl Client {
                 .u64(limit)
                 .u16(tz.len() as u16)
                 .bytes(tz);
-            if fields != 0 {
-                f.u8(fields);
-            }
+            put_fields(f.raw(), fields, &opts);
         })?;
         Ok(true)
     }
@@ -2289,6 +2342,84 @@ impl Client {
         let (start, end) = self::bounds(&range);
         self.run_read(|c| {
             if c.bounds_send(series, start, end, bounds, opts, SPREAD)? { c.read_spread() } else { Ok(Vec::new()) }
+        })
+    }
+
+    // ------------------------------------------------- first and last value
+
+    /// The first and last value of `series` in buckets of `interval_ms` (0: one bucket) over `range`, with the
+    /// aggregates of [`query_agg_ex`](Client::query_agg_ex): candles, and the change of a meter
+    /// ([`FirstLastBucket::delta`]). Needs a server of protocol version 18.
+    ///
+    /// # Errors
+    ///
+    /// [`Status::Invalid`] for a negative interval and an older server; otherwise as `query_agg`.
+    ///
+    /// ```no_run
+    /// # use tsdb_client::{Client, QueryOpts};
+    /// # let mut c = Client::connect("127.0.0.1:7070")?;
+    /// # let id = 1;
+    /// for b in c.query_first_last(id, .., 3_600_000, QueryOpts::asc())? {
+    ///     println!("{} {} {} {} {}", b.bucket.start, b.first, b.bucket.max, b.bucket.min, b.last);
+    /// }
+    /// # Ok::<(), tsdb_client::Error>(())
+    /// ```
+    pub fn query_first_last(
+        &mut self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        interval_ms: i64,
+        opts: QueryOpts,
+    ) -> Result<Vec<FirstLastBucket>> {
+        let (start, end) = bounds(&range);
+        if interval_ms < 0 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        self.run_read(|c| {
+            if c.buckets_send(series, start, end, interval_ms, None, opts, QFIELDS_FIRST_LAST)? {
+                parse_first_last(&c.body)
+            } else {
+                Ok(Vec::new())
+            }
+        })
+    }
+
+    /// The first and last values by calendar periods, as [`query_group`](Client::query_group): the client turns periods
+    /// in a time zone other than UTC into bounds.
+    pub fn query_first_last_group(
+        &mut self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        group: Option<&Group>,
+        opts: QueryOpts,
+    ) -> Result<Vec<FirstLastBucket>> {
+        let (start, end) = bounds(&range);
+        self.run_read(|c| {
+            let sent = match group {
+                Some(g) if g.timezone.as_deref().is_some_and(|z| z != "UTC") => {
+                    c.group_local(series, start, end, g, opts, QFIELDS_FIRST_LAST)?
+                }
+                _ => c.buckets_send(series, start, end, 0, group, opts, QFIELDS_FIRST_LAST)?,
+            };
+            if sent { parse_first_last(&c.body) } else { Ok(Vec::new()) }
+        })
+    }
+
+    /// The first and last values in buckets with the given bounds, as [`query_bounds`](Client::query_bounds).
+    pub fn query_first_last_bounds(
+        &mut self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        bounds: &[i64],
+        opts: QueryOpts,
+    ) -> Result<Vec<FirstLastBucket>> {
+        let (start, end) = self::bounds(&range);
+        self.run_read(|c| {
+            if c.bounds_send(series, start, end, bounds, opts, QFIELDS_FIRST_LAST)? {
+                parse_first_last(&c.body)
+            } else {
+                Ok(Vec::new())
+            }
         })
     }
 
@@ -3991,7 +4122,7 @@ fn read_exact_uninit_unix(stream: &TcpStream, dst: &mut Vec<u8>, mut rem: usize)
 fn parse_buckets(body: &[u8]) -> Result<Vec<Bucket>> {
     let mut r = Cursor::new(body);
     let n = r.u32()? as usize;
-    if r.remaining() != n * BUCKET_ROW {
+    if !r.holds(n, BUCKET_ROW, 0) {
         return Err(Error::Protocol(format!("{n} buckets in {} bytes", r.remaining())));
     }
     let mut out = Vec::with_capacity(n);
@@ -4005,7 +4136,7 @@ fn parse_buckets(body: &[u8]) -> Result<Vec<Bucket>> {
 fn parse_spread(body: &[u8]) -> Result<Vec<SpreadBucket>> {
     let mut r = Cursor::new(body);
     let n = r.u32()? as usize;
-    if r.remaining() != n * SPREAD_ROW {
+    if !r.holds(n, SPREAD_ROW, 0) {
         return Err(Error::Protocol(format!("{n} spread buckets in {} bytes", r.remaining())));
     }
     let mut out = Vec::with_capacity(n);
@@ -4022,11 +4153,71 @@ fn parse_spread(body: &[u8]) -> Result<Vec<SpreadBucket>> {
     Ok(out)
 }
 
+/// A QUERY_BUCKETS or QUERY_BOUNDS reply with the first and last values.
+fn parse_first_last(body: &[u8]) -> Result<Vec<FirstLastBucket>> {
+    let mut r = Cursor::new(body);
+    let n = r.u32()? as usize;
+    if !r.holds(n, FIRST_LAST_ROW, 0) {
+        return Err(Error::Protocol(format!("{n} first/last buckets in {} bytes", r.remaining())));
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(FirstLastBucket {
+            bucket: read_bucket(&mut r)?,
+            first_ts: r.i64()?,
+            last_ts: r.i64()?,
+            first: r.f64()?,
+            last: r.f64()?,
+            ifirst: r.i64()?,
+            ilast: r.i64()?,
+        });
+    }
+    Ok(out)
+}
+
+/// Which request a stream of rows is.
+#[derive(Clone, Copy)]
+enum RowsOp {
+    Values,
+    /// At most this many points.
+    Lttb(u64),
+    /// The step.
+    Resample(i64, ResampleOpts),
+}
+
+/// The end of a QUERY_BUCKETS or QUERY_BOUNDS request: the fields byte and the filter record, or nothing when neither
+/// asks for anything (the request every server version takes).
+fn put_fields(out: &mut Vec<u8>, fields: u8, opts: &QueryOpts) {
+    match opts.filter {
+        Some(v) => {
+            out.push(fields | QFIELDS_FILTER);
+            out.extend_from_slice(&v.wire());
+        }
+        None if fields != 0 => out.push(fields),
+        None => {}
+    }
+}
+
+/// A QUERY_RESAMPLE request, for a series or as the template of a QUERY_MULTI.
+fn resample_req(series: SeriesId, start: i64, end: i64, step: i64, o: &ResampleOpts, limit: u64) -> [u8; RESAMPLE_LEN] {
+    let mut q = [0; RESAMPLE_LEN];
+    q[..8].copy_from_slice(&series.to_le_bytes());
+    q[8..16].copy_from_slice(&start.to_le_bytes());
+    q[16..24].copy_from_slice(&end.to_le_bytes());
+    q[24..32].copy_from_slice(&step.to_le_bytes());
+    q[32] = o.method as u8;
+    q[33] = (o.order == Order::Desc) as u8;
+    q[34] = if o.approximate { RESAMPLE_F_APPROX } else { 0 };
+    q[36..44].copy_from_slice(&o.max_gap_ms.to_le_bytes());
+    q[44..].copy_from_slice(&limit.to_le_bytes());
+    q
+}
+
 /// A QUERY_TWA reply.
 fn parse_twa(body: &[u8]) -> Result<Vec<TwaBucket>> {
     let mut r = Cursor::new(body);
     let n = r.u32()? as usize;
-    if r.remaining() != n * TWA_ROW {
+    if !r.holds(n, TWA_ROW, 0) {
         return Err(Error::Protocol(format!("{n} TWA buckets in {} bytes", r.remaining())));
     }
     let mut out = Vec::with_capacity(n);
@@ -4276,8 +4467,10 @@ fn bump_frame_attempt(frame: &mut [u8]) {
     }
 }
 
-/// Requests that are sent again after a refusal: not the handshake, the login, QUERY_MULTI (its replies are
-/// delivered as they come) or CANCEL.
+/// Requests that are sent again after a refusal: not the handshake, the login, QUERY_MULTI and
+/// FEED_SUBSCRIBE (their replies are delivered as they come) or CANCEL.
 fn retained_op(op: u8) -> bool {
-    ![Op::Hello, Op::AuthStart, Op::AuthContinue, Op::QueryMulti, Op::Cancel].iter().any(|o| *o as u8 == op)
+    ![Op::Hello, Op::AuthStart, Op::AuthContinue, Op::QueryMulti, Op::FeedSubscribe, Op::Cancel]
+        .iter()
+        .any(|o| *o as u8 == op)
 }

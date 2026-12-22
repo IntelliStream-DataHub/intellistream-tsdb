@@ -250,8 +250,11 @@ int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int6
      * from here until they are published (lw_fence) */
     lw_fence f;
     lw_fence_range(&f, series, start, end);
+    feed_commit fc;
+    bool fw = feed_write_begin(db, &fc, n ? MK_OP_REPLACE : MK_OP_DELETE, series, start, end);
     if (lw_enter(db, &f) && (rc = leader_unappended(mt_flush(db))) != 0) { /* nothing of this call appended yet */
         lw_leave(db, &f);
+        feed_write_end(db, fw);
         if (idemp)
             sess_tab_unlock_session(db->sess, &sg);
         return rc;
@@ -260,6 +263,7 @@ int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int6
     if ((rc = summary_check_delete(db, series, start, end)) != 0 ||
         (n && (rc = summary_check_write(db, NULL, series, ts, n)) != 0)) {
         lw_leave(db, &f);
+        feed_write_end(db, fw);
         if (idemp)
             sess_tab_unlock_session(db->sess, &sg);
         return rc;
@@ -269,12 +273,14 @@ int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int6
      * row in two partitions, classes.c) */
     if (n && (rc = cls_classify_insert(db, NULL, series, ts, n)) != 0) {
         lw_leave(db, &f);
+        feed_write_end(db, fw);
         if (idemp)
             sess_tab_unlock_session(db->sess, &sg);
         return rc;
     }
     if (n && db->cls_on && (rc = eng_check_part_cap(db, NULL, series, ts, n, -1, 0)) != 0) {
         lw_leave(db, &f);
+        feed_write_end(db, fw);
         if (idemp)
             sess_tab_unlock_session(db->sess, &sg);
         return rc;
@@ -288,6 +294,7 @@ int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int6
                                   NULL, NULL, do_quant)) != 0) {
         lw_leave(db, &f);
         cls_thaw(db, held);
+        feed_write_end(db, fw);
         parts_discard(db, rows.p, rows.n);
         free(rows.p);
         if (idemp)
@@ -366,8 +373,11 @@ int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int6
         rc = eng_abandoned(); /* see cur_abandon: before any block number is taken */
         if (rc == 0)
             rc = jr_precommit(db, all.n); /* a leader: RSTATE says `doing` before a block is taken (replica.c) */
-        if (rc == 0)
+        if (rc == 0) {
+            feed_write_arm(true);
             rc = parts_commit(db, all.p, all.n);
+            feed_write_arm(false);
+        }
         if (rc == 0)
             jr_commit(db, JR_COMMIT, &all);
     }
@@ -391,6 +401,7 @@ int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int6
     pthread_mutex_unlock(&db->publish_lock);
     lw_leave(db, &f); /* published (newer small writes win from now on) or failed */
     cls_thaw(db, held);
+    feed_write_end(db, fw);
     free(before);
     free(now);
     if (rc == 0 && all.n) {

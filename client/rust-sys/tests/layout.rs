@@ -26,7 +26,7 @@ fn structs_match_the_c_header() {
         tsdb_values { type_, values, valid }
         tsdb_points { ts, values, n, cap }
         tsdb_bucket { start, count, sum, min, max, isum, imin, imax }
-        tsdb_query_opts { order, limit, flags }
+        tsdb_query_opts { order, limit, flags, filter }
         tsdb_group { unit, count, timezone }
         tsdb_spread_bucket { b, range, var_pop, var_samp, stddev_pop, stddev_samp }
         tsdb_twa_opts { method, max_gap_ms, order, limit, no_stats, flags }
@@ -39,7 +39,7 @@ fn structs_match_the_c_header() {
         tsdb_part_info { name, partition, min_ts, max_ts, rows, bytes, granules, level, created_s, written_s, cls,
             start_ms, end_ms }
         tsdb_multi_query { kind, start, end, starts, ends, opts, interval_ms, intervals, group, bounds, nbounds,
-            trim, threshold, twa }
+            trim, threshold, twa, resample }
         tsdb_series_result { index, series, status, last, n, ts, values, buckets }
         tsdb_multi_opts { threads, max_rows, max_held_bytes, cancelled, on_wait, budget_take, budget_give,
             on_deferred, hook_ctx }
@@ -58,11 +58,25 @@ fn structs_match_the_c_header() {
         tsdb_lossy { mode, exp, band, from_ts, max_gap_ms }
         tsdb_summary_policy { summarize_after_ms, interval_ms }
         tsdb_summary_rule { id, volume, flags, sel_kind, first_id, policy, pattern }
+        tsdb_value_filter { kind, min, max, imin, imax }
+        tsdb_first_last_bucket { b, first_ts, last_ts, first, last, ifirst, ilast }
+        tsdb_resample_opts { method, max_gap_ms, order, limit, flags }
+        tsdb_feed_cursor { feed_id, event, check, volume }
+        tsdb_feed_selector { kind, pattern }
+        tsdb_feed_opts { ids, nids, selectors, nselectors, volumes, nvolumes, cursors, ncursors, flags, accept,
+            accept_ctx }
+        tsdb_feed_event { kind, origin, status, value_type, volume, check, feed_id, event, group_last,
+            commit_ms, series, name, n, ts, values, start, end, limit_ms, series_flags, reserved }
+        tsdb_feed_options { retention_s, max_bytes, min_free_pct }
+        tsdb_feed_info { on, feed_id, retention_s, min_free_pct, max_bytes, floor_event, retained_segments,
+            retained_bytes, last_event }
     };
     rust.push(("tsdb_type", "sizeof", size_of::<tsdb_type>()));
     rust.push(("tsdb_order", "sizeof", size_of::<tsdb_order>()));
     rust.push(("tsdb_unit", "sizeof", size_of::<tsdb_unit>()));
     rust.push(("tsdb_twa_method", "sizeof", size_of::<tsdb_twa_method>()));
+    rust.push(("tsdb_filter_kind", "sizeof", size_of::<tsdb_filter_kind>()));
+    rust.push(("tsdb_resample_method", "sizeof", size_of::<tsdb_resample_method>()));
     rust.push(("tsdb_lossy_mode", "sizeof", size_of::<tsdb_lossy_mode>()));
     let c = unsafe {
         let mut n = 0;

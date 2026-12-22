@@ -30,7 +30,7 @@ use pyo3::types::{PyInt, PyList, PySlice, PyTuple};
 use ::tsdb_client as tc;
 use tc::{Column, ColumnRef, ValueType, ValuesRef};
 
-use crate::{Bucket, py_column};
+use crate::{Bucket, Ends, py_column};
 
 // ------------------------------------------------------------------ in
 
@@ -382,6 +382,16 @@ pub struct Cols {
     imax: Vec<i64>,
     /// Only in the results of the spread queries.
     spread: Option<SpreadCols>,
+    /// Only in the results of the first and last queries.
+    ends: Option<EndCols>,
+}
+
+/// The first (0) and last (1) values' times, values and exact values, a vector each.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct EndCols {
+    ts: [Vec<i64>; 2],
+    v: [Vec<f64>; 2],
+    iv: [Vec<i64>; 2],
 }
 
 /// range, var_pop, var_samp, stddev_pop, stddev_samp, a vector each.
@@ -407,7 +417,12 @@ impl Cols {
             imin: self.imin[i],
             imax: self.imax[i],
         });
-        Bucket { spread, ..b }
+        let ends = self.ends.as_ref().map(|e| Ends {
+            ts: e.ts.each_ref().map(|v| v[i]),
+            v: e.v.each_ref().map(|v| v[i]),
+            iv: e.iv.each_ref().map(|v| v[i]),
+        });
+        Bucket { spread, ends, ..b }
     }
 
     fn pick(&self, idx: impl Iterator<Item = usize> + Clone) -> Cols {
@@ -424,6 +439,11 @@ impl Cols {
             imin: p(&self.imin, idx.clone()),
             imax: p(&self.imax, idx.clone()),
             spread: self.spread.as_ref().map(|s| SpreadCols(s.0.each_ref().map(|v| p(v, idx.clone())))),
+            ends: self.ends.as_ref().map(|e| EndCols {
+                ts: e.ts.each_ref().map(|v| p(v, idx.clone())),
+                v: e.v.each_ref().map(|v| p(v, idx.clone())),
+                iv: e.iv.each_ref().map(|v| p(v, idx.clone())),
+            }),
         }
     }
 
@@ -435,6 +455,8 @@ impl Cols {
             && (bits(&self.sum), bits(&self.min), bits(&self.max)) == (bits(&o.sum), bits(&o.min), bits(&o.max))
             && self.spread.as_ref().map(|s| s.0.each_ref().map(|v| bits(v)))
                 == o.spread.as_ref().map(|s| s.0.each_ref().map(|v| bits(v)))
+            && self.ends.as_ref().map(|e| (&e.ts, e.v.each_ref().map(|v| bits(v)), &e.iv))
+                == o.ends.as_ref().map(|e| (&e.ts, e.v.each_ref().map(|v| bits(v)), &e.iv))
     }
 }
 
@@ -468,6 +490,18 @@ impl From<&[tc::SpreadBucket]> for Cols {
     }
 }
 
+impl From<&[tc::FirstLastBucket]> for Cols {
+    fn from(b: &[tc::FirstLastBucket]) -> Cols {
+        let plain: Vec<tc::Bucket> = b.iter().map(|x| x.bucket).collect();
+        let e = EndCols {
+            ts: [b.iter().map(|x| x.first_ts).collect(), b.iter().map(|x| x.last_ts).collect()],
+            v: [b.iter().map(|x| x.first).collect(), b.iter().map(|x| x.last).collect()],
+            iv: [b.iter().map(|x| x.ifirst).collect(), b.iter().map(|x| x.ilast).collect()],
+        };
+        Cols { ends: Some(e), ..Cols::from(&plain[..]) }
+    }
+}
+
 /// The buckets of an aggregate query, a column per field.
 ///
 /// It is a sequence of Bucket (a collections.abc.Sequence: len(), indexing,
@@ -479,8 +513,10 @@ impl From<&[tc::SpreadBucket]> for Cols {
 /// b.counts.sum(); b.max.max()``. Reading a column copies it out of the
 /// result; keep it in a variable rather than reading it in a loop. The
 /// buckets of the spread queries (query_spread*()) have five more columns:
-/// range, var_pop, var_samp, stddev_pop and stddev_samp; on other buckets
-/// reading them raises AttributeError.
+/// range, var_pop, var_samp, stddev_pop and stddev_samp, and those of the
+/// first and last queries (query_first_last*()) first_ts, last_ts, first,
+/// last, ifirst, ilast, delta and exact_delta; on other buckets reading them
+/// raises AttributeError.
 #[cfg_attr(not(feature = "embedded"), pyclass(frozen, sequence, module = "tsdb_client"))]
 #[cfg_attr(feature = "embedded", pyclass(frozen, sequence, module = "tsdb_embedded"))]
 pub struct Buckets {
@@ -495,6 +531,12 @@ impl From<Vec<tc::Bucket>> for Buckets {
 
 impl From<Vec<tc::SpreadBucket>> for Buckets {
     fn from(b: Vec<tc::SpreadBucket>) -> Buckets {
+        Buckets { cols: Cols::from(&b[..]) }
+    }
+}
+
+impl From<Vec<tc::FirstLastBucket>> for Buckets {
+    fn from(b: Vec<tc::FirstLastBucket>) -> Buckets {
         Buckets { cols: Cols::from(&b[..]) }
     }
 }
@@ -518,6 +560,12 @@ impl Buckets {
                 SPREAD_NAMES[i]
             ))),
         }
+    }
+
+    fn ends(&self, name: &str) -> PyResult<&EndCols> {
+        self.cols.ends.as_ref().ok_or_else(|| {
+            PyAttributeError::new_err(format!("{name}: only the buckets of the query_first_last*() calls have it"))
+        })
     }
 
     fn list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -619,6 +667,65 @@ impl Buckets {
     #[getter]
     fn stddev_samp<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.spread_column(py, 4)
+    }
+
+    /// Times of the first known values, ms (int64; first and last queries only).
+    #[getter]
+    fn first_ts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.column(py, &self.ends("first_ts")?.ts[0])
+    }
+
+    /// Times of the last known values, ms (int64; first and last queries only).
+    #[getter]
+    fn last_ts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.column(py, &self.ends("last_ts")?.ts[1])
+    }
+
+    /// First known values (float64; first and last queries only).
+    #[getter]
+    fn first<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.column(py, &self.ends("first")?.v[0])
+    }
+
+    /// Last known values (float64; first and last queries only).
+    #[getter]
+    fn last<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.column(py, &self.ends("last")?.v[1])
+    }
+
+    /// Exact first values of int64, counter and bool series, a state's codes (int64).
+    #[getter]
+    fn ifirst<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.column(py, &self.ends("ifirst")?.iv[0])
+    }
+
+    /// Exact last values of int64, counter and bool series, a state's codes (int64).
+    #[getter]
+    fn ilast<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.column(py, &self.ends("ilast")?.iv[1])
+    }
+
+    /// last - first: the change within each bucket (float64; first and last queries only).
+    #[getter]
+    fn delta<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let [a, b] = &self.ends("delta")?.v;
+        self.column(py, &a.iter().zip(b).map(|(a, b)| b - a).collect::<Vec<f64>>())
+    }
+
+    /// ilast - ifirst, exact, for int64 and counter series (int64; first and last queries only).
+    ///
+    /// When a change does not fit an int64, the column is one of Python ints (dtype object).
+    #[getter]
+    fn exact_delta<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let [a, b] = &self.ends("exact_delta")?.iv;
+        if let Some(d) = a.iter().zip(b).map(|(a, b)| b.checked_sub(*a)).collect::<Option<Vec<i64>>>() {
+            return self.column(py, &d);
+        }
+        let l = PyList::new(py, a.iter().zip(b).map(|(a, b)| i128::from(*b) - i128::from(*a)))?;
+        if !use_numpy(py, None)? {
+            return Ok(l.into_any());
+        }
+        numpy(py)?.call_method1("array", (l, "O"))
     }
 
     /// Readable alias for ``avg``.

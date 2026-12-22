@@ -82,7 +82,11 @@ enum {
     META_REQ_EC = 16,
     META_REQ_LOSSY = 32,
     META_REQ_LOSSYFILTER = 64,
+    META_REQ_FEEDLOG = 128,
 };
+/* "feedlog" (F2, feedlog.c): the feed's log holds direct commits, drops and retention changes too, and an insert's
+ * intent may be version 6, which 0.13.0 would take for a torn one and roll back. Written and removed together with
+ * "feed"; a volume with "feed" alone is 0.13.0's, brought over by its next writer's open (feed_open_numbers). */
 /* "ec" (R8, E17): an erasure-coded cluster volume (requires=cluster,tier,ec; written only by the attach of a cluster
  * volume with redundancy EC): its WAL may hold the markers GC and DIGEST (marker.h), which the open of a volume without
  * the word refuses, and its .ec records carry ppos and stripe_version (ecpart.c record_valid). */
@@ -119,11 +123,14 @@ int feed_dir_enable(const feed_dir *d, const feed_cfg *cfg, uint64_t floor_event
 int feed_dir_disable(const feed_dir *d);
 /* What a volume's own files say: the word, FEEDSLOTS, FEED, fwal_ names (any of them), for reconcile and info. */
 typedef struct feed_state {
-    bool word, feedslots, feed, any_fwal, junk;
+    bool word, logword, feedslots, feed, any_fwal, junk; /* logword: requires=feedlog */
 } feed_state;
 int feed_dir_state(int dirfd, feed_state *s);
 /* A new FEED with a new feed_id (renewal, `feed new-id`): the old file is replaced; 0 or an error. */
 int feed_dir_new_id(const feed_dir *d, feed_cfg *cfg);
+int feed_dir_logword(const feed_dir *d); /* META gets the word feedlog beside feed */
+/* META loses the word feedlog: the log is no whole history any more, and the next open begins the feed anew. */
+int feed_dir_drop_logword(const feed_dir *d);
 
 /* FEEDSLOTS in an open engine: the floor, written to the scratch half, fdatasynced, then the anchor. A failure is
  * fail-stop. Returns 0 or TSDB_ERR_IO. fs_* in the engine hold the state (feed_lock). */
@@ -148,7 +155,8 @@ int feed_cleaner_start(struct eng *db);
 void feed_cleaner_stop(struct eng *db); /* joins; safe when none runs */
 void feed_cleaner_wake(struct eng *db);
 /* A segment became fwal_<seq> (a flush, the open, the close): tell the index. info may be NULL (read later). */
-void feed_index_add(struct eng *db, uint64_t seq, const fseg *info);
+extern int64_t feed_link_scan_ms;
+void feed_index_add(struct eng *db, uint64_t seq, uint64_t size, const fseg *info);
 void feed_index_free(struct eng *db);
 /* Test hook: free space of the volume's file system as a percent (process-wide; NULL: statvfs). */
 void feed_test_unlink_hook(void (*fn)(void)); /* tests: after the cleaner's first unlink of a pass */

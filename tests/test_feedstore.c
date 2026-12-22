@@ -422,9 +422,9 @@ static void test_collision(void)
     CHECK(eng_flush(db) == 0);
     CHECK(eng_drop_before(db, T0 + 10 * 86400000LL) == 0); /* no part left */
     CHECK(eng_close(db) == 0);
-    CHECK(count_prefix(dir, "fwal_") == 1);
+    CHECK(count_prefix(dir, "fwal_") == 2); /* the rows, and the drop's marker */
     CHECK(open_eng(dir, &db) == 0);
-    CHECK(db->wal_seq == 2); /* not 1: the retained fwal_1 holds that number (without the count it would be 1) */
+    CHECK(db->wal_seq == 3); /* not 1: the retained fwal_2 holds the last number (without the count it would be 1) */
     CHECK(eng_close(db) == 0);
     printf("  numbers of segments: a new segment never takes a retained one's, parts or not\n");
 }

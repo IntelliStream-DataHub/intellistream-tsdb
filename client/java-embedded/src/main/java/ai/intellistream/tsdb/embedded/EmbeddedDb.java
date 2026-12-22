@@ -4,6 +4,12 @@ package ai.intellistream.tsdb.embedded;
 import ai.intellistream.tsdb.Bucket;
 import ai.intellistream.tsdb.Buckets;
 import ai.intellistream.tsdb.Column;
+import ai.intellistream.tsdb.FeedConsumer;
+import ai.intellistream.tsdb.FeedCursor;
+import ai.intellistream.tsdb.FeedEvent;
+import ai.intellistream.tsdb.FeedInfo;
+import ai.intellistream.tsdb.FeedOptions;
+import ai.intellistream.tsdb.FirstLastBucket;
 import ai.intellistream.tsdb.Group;
 import ai.intellistream.tsdb.Latest;
 import ai.intellistream.tsdb.LatestOptions;
@@ -17,9 +23,11 @@ import ai.intellistream.tsdb.Points;
 import ai.intellistream.tsdb.QueryOptions;
 import ai.intellistream.tsdb.QueryStats;
 import ai.intellistream.tsdb.RawConsumer;
+import ai.intellistream.tsdb.Selector;
 import ai.intellistream.tsdb.SeriesResult;
 import ai.intellistream.tsdb.SeriesStat;
 import ai.intellistream.tsdb.Stats;
+import ai.intellistream.tsdb.ResampleOptions;
 import ai.intellistream.tsdb.SpreadBucket;
 import ai.intellistream.tsdb.Status;
 import ai.intellistream.tsdb.SummaryPolicy;
@@ -31,6 +39,7 @@ import ai.intellistream.tsdb.TsdbException;
 import ai.intellistream.tsdb.TwaBucket;
 import ai.intellistream.tsdb.TwaMethod;
 import ai.intellistream.tsdb.TwaOptions;
+import ai.intellistream.tsdb.ValueFilter;
 import ai.intellistream.tsdb.ValuePoints;
 import ai.intellistream.tsdb.ValueType;
 import ai.intellistream.tsdb.ValuesConsumer;
@@ -50,6 +59,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -98,6 +109,7 @@ public final class EmbeddedDb implements AutoCloseable {
     /* Read: a call is using the handle; write: close. Close cannot free the engine under a running call. */
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
     private MemorySegment db; /* NULL once closed */
+    private final AtomicInteger feeds = new AtomicInteger(); /* feed() calls running or about to */
     private final Scratch.Pool scratch; /* native copies of inserted arrays */
 
     private EmbeddedDb(String dir, MemorySegment db, long scratchBytes) {
@@ -172,7 +184,7 @@ public final class EmbeddedDb implements AutoCloseable {
         if (lock.getReadHoldCount() > 0)
             throw new IllegalStateException("close from inside a call on this database");
         int rc;
-        lock.writeLock().lock();
+        lockToClose();
         try {
             if (db == null)
                 return;
@@ -188,6 +200,29 @@ public final class EmbeddedDb implements AutoCloseable {
             lock.writeLock().unlock();
         }
         check(rc, "close");
+    }
+
+    /**
+     * The write lock, or an exception while a {@link #feed} runs, whose read lock has no end of its own (a writer
+     * that waited for it would also hold up every other call).
+     */
+    private void lockToClose() {
+        boolean interrupted = false;
+        try {
+            for (;;) {
+                if (feeds.get() > 0)
+                    throw new IllegalStateException("feed() is running on this database: stop it first");
+                try {
+                    if (lock.writeLock().tryLock(50, TimeUnit.MILLISECONDS))
+                        return;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted)
+                Thread.currentThread().interrupt();
+        }
     }
 
     /**
@@ -1179,6 +1214,8 @@ public final class EmbeddedDb implements AutoCloseable {
     private static final ThreadLocal<Sink> SPARE = new ThreadLocal<>();
     /* the most rows a collecting query holds: the largest Java array; lowered by a test */
     static volatile int collectLimit = Integer.MAX_VALUE - 8;
+    /* runs right before the engine is asked to resample: a test does there what another thread could */
+    static volatile Runnable beforeResample;
 
     private static int rawChunk(MemorySegment ctx, MemorySegment ts, MemorySegment v, long n) {
         Sink s = null;
@@ -1233,18 +1270,34 @@ public final class EmbeddedDb implements AutoCloseable {
     }
 
     private static MemorySegment opts(Arena a, Order order, long limit) {
-        return opts(a, order, limit, false);
+        return opts(a, new QueryOptions(order, limit));
     }
 
-    private static MemorySegment opts(Arena a, Order order, long limit, boolean approximate) {
-        Objects.requireNonNull(order, "order");
-        if (limit < 0)
-            throw new IllegalArgumentException("negative limit");
+    private static MemorySegment opts(Arena a, QueryOptions q) {
         MemorySegment o = a.allocate(Native.QUERY_OPTS);
         o.fill((byte) 0);
-        o.set(JAVA_INT, 0, order == Order.DESC ? 1 : 0);
-        o.set(SIZE_T, 8, limit);
-        o.set(JAVA_INT, 16, approximate ? QueryOptions.QOPT_APPROXIMATE : 0);
+        o.set(JAVA_INT, 0, q.order() == Order.DESC ? 1 : 0);
+        o.set(SIZE_T, 8, q.limit());
+        o.set(JAVA_INT, 16, q.flags());
+        ValueFilter f = q.filter();
+        if (f != null) {
+            long at = Native.offset(Native.QUERY_OPTS, "filter");
+            o.set(JAVA_INT, at, f.exact() ? 2 : 1); /* TSDB_FILTER_INT, TSDB_FILTER_FLOAT */
+            o.set(JAVA_DOUBLE, at + 8, f.min());
+            o.set(JAVA_DOUBLE, at + 16, f.max());
+            o.set(JAVA_LONG, at + 24, f.imin());
+            o.set(JAVA_LONG, at + 32, f.imax());
+        }
+        return o;
+    }
+
+    private static MemorySegment resampleOpts(Arena a, ResampleOptions r) {
+        MemorySegment o = a.allocate(Native.RESAMPLE_OPTS).fill((byte) 0);
+        o.set(JAVA_INT, 0, r.method().ordinal()); /* tsdb_resample_method, checked by LayoutTest */
+        o.set(JAVA_LONG, 8, r.maxGapMs());
+        o.set(JAVA_INT, 16, r.order() == Order.DESC ? 1 : 0);
+        o.set(SIZE_T, 24, r.limit());
+        o.set(JAVA_INT, 32, r.approximate() ? QueryOptions.QOPT_APPROXIMATE : 0);
         return o;
     }
 
@@ -1425,31 +1478,30 @@ public final class EmbeddedDb implements AutoCloseable {
         }
     }
 
-    /** Runs a streaming query and returns true unless the consumer stopped it. */
-    private boolean stream(Sink s, long series, long start, long end, Order order, long limit, boolean typed)
-            throws TsdbException {
-        return stream(s, series, start, end, order, limit, typed ? VALUES : RAW, 0);
+    /** An engine call that hands rows to a callback; {@code ctx} names the sink. */
+    private interface StreamCall {
+        int invoke(MemorySegment d, Arena a, MemorySegment ctx) throws Throwable;
     }
 
-    private static final int RAW = 0, VALUES = 1, LTTB = 2;
+    /** Runs a raw or typed query of rows and returns true unless the consumer stopped it. */
+    private boolean stream(Sink s, long series, long start, long end, QueryOptions q, boolean typed)
+            throws TsdbException {
+        if (typed)
+            return stream(s, (d, a, ctx) -> (int) Native.QUERY_VALUES.invokeExact(d, series, start, end, opts(a, q),
+                    VALUES_STUB, ctx));
+        return stream(s, (d, a, ctx) -> (int) Native.QUERY_RAW_EX.invokeExact(d, series, start, end, opts(a, q),
+                RAW_STUB, ctx));
+    }
 
-    /** Runs a streaming query of {@code kind} ({@code threshold} for LTTB only). */
-    private boolean stream(Sink s, long series, long start, long end, Order order, long limit, int kind,
-                           long threshold) throws TsdbException {
+    /** Runs a streaming call and returns true unless the consumer stopped it. */
+    private boolean stream(Sink s, StreamCall call) throws TsdbException {
         MemorySegment d = enter();
         long id = IDS.getAndIncrement();
         int rc;
         try (Arena a = Arena.ofConfined()) {
-            MemorySegment o = opts(a, order, limit);
             SINKS.put(id, s);
             try {
-                MemorySegment ctx = MemorySegment.ofAddress(id);
-                if (kind == LTTB) /* a negative threshold is a huge size_t, as tsdbd reads it: every point */
-                    rc = (int) Native.QUERY_LTTB_EX.invokeExact(d, series, start, end, threshold, o, VALUES_STUB, ctx);
-                else if (kind == VALUES)
-                    rc = (int) Native.QUERY_VALUES.invokeExact(d, series, start, end, o, VALUES_STUB, ctx);
-                else
-                    rc = (int) Native.QUERY_RAW_EX.invokeExact(d, series, start, end, o, RAW_STUB, ctx);
+                rc = call.invoke(d, a, MemorySegment.ofAddress(id));
             } catch (Throwable t) {
                 throw rethrow(t);
             } finally {
@@ -1501,10 +1553,26 @@ public final class EmbeddedDb implements AutoCloseable {
      * @throws IllegalArgumentException for a negative limit
      */
     public Points queryPoints(long series, long start, long end, Order order, long limit) throws TsdbException {
+        return queryPoints(series, start, end, new QueryOptions(order, limit));
+    }
+
+    /**
+     * The points of a float32 series in {@code [start, end)} using {@link QueryOptions}: with
+     * {@link QueryOptions#filter} only those whose value matches.
+     *
+     * @param series the series id
+     * @param start the first timestamp included
+     * @param end the first timestamp excluded
+     * @param queryOpts order, limit and filter
+     * @return the points
+     * @throws TsdbException with {@link Status#ERR_INVALID} for a series of another type or a bad filter
+     */
+    public Points queryPoints(long series, long start, long end, QueryOptions queryOpts) throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
         MemorySegment d = enter();
         int rc;
         try (Arena a = Arena.ofConfined()) {
-            MemorySegment o = opts(a, order, limit);
+            MemorySegment o = opts(a, queryOpts);
             MemorySegment p = a.allocate(Native.POINTS);
             try {
                 rc = (int) Native.QUERY_POINTS_EX.invokeExact(d, series, start, end, o, p);
@@ -1575,11 +1643,18 @@ public final class EmbeddedDb implements AutoCloseable {
      */
     public boolean queryRaw(long series, long start, long end, Order order, long limit, RawConsumer consumer)
             throws TsdbException {
+        return queryRaw(series, start, end, new QueryOptions(order, limit), consumer);
+    }
+
+    /** As {@link #queryRaw(long, long, long, Order, long, RawConsumer)} using {@link QueryOptions}. */
+    public boolean queryRaw(long series, long start, long end, QueryOptions queryOpts, RawConsumer consumer)
+            throws TsdbException {
         Objects.requireNonNull(consumer, "consumer");
+        Objects.requireNonNull(queryOpts, "queryOpts");
         Sink s = Sink.take();
         try {
             s.raw = consumer;
-            return stream(s, series, start, end, order, limit, false);
+            return stream(s, series, start, end, queryOpts, false);
         } finally {
             s.release();
         }
@@ -1612,13 +1687,30 @@ public final class EmbeddedDb implements AutoCloseable {
      * @throws IllegalArgumentException for a negative limit
      */
     public ValuePoints queryValues(long series, long start, long end, Order order, long limit) throws TsdbException {
+        return queryValues(series, start, end, new QueryOptions(order, limit));
+    }
+
+    /**
+     * The points of a series of any type in {@code [start, end)} using {@link QueryOptions}: with
+     * {@link QueryOptions#filter} only those whose value matches.
+     *
+     * @param series the series id
+     * @param start the first timestamp included
+     * @param end the first timestamp excluded
+     * @param queryOpts order, limit and filter
+     * @return the points
+     * @throws TsdbException e.g. {@link Status#ERR_NOTFOUND} for an unknown series, {@link Status#ERR_INVALID} for a
+     *     filter its type does not allow
+     */
+    public ValuePoints queryValues(long series, long start, long end, QueryOptions queryOpts) throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
         checkWellFormed(series);
         ValueType type = seriesType(series);
         Sink s = new Sink();
         s.collect = true;
         s.type = type;
         s.room(1); /* allocates the typed array, so an empty result has one too */
-        stream(s, series, start, end, order, limit, true);
+        stream(s, series, start, end, queryOpts, true);
         int n = s.fill;
         return new ValuePoints(Arrays.copyOf(s.ts, n), s.column(n, true));
     }
@@ -1654,11 +1746,18 @@ public final class EmbeddedDb implements AutoCloseable {
      */
     public boolean queryValues(long series, long start, long end, Order order, long limit, ValuesConsumer consumer)
             throws TsdbException {
+        return queryValues(series, start, end, new QueryOptions(order, limit), consumer);
+    }
+
+    /** As {@link #queryValues(long, long, long, Order, long, ValuesConsumer)} using {@link QueryOptions}. */
+    public boolean queryValues(long series, long start, long end, QueryOptions queryOpts, ValuesConsumer consumer)
+            throws TsdbException {
         Objects.requireNonNull(consumer, "consumer");
+        Objects.requireNonNull(queryOpts, "queryOpts");
         Sink s = Sink.take();
         try {
             s.values = consumer;
-            return stream(s, series, start, end, order, limit, true);
+            return stream(s, series, start, end, queryOpts, true);
         } finally {
             s.release();
         }
@@ -1746,7 +1845,7 @@ public final class EmbeddedDb implements AutoCloseable {
             throws TsdbException {
         Objects.requireNonNull(queryOpts, "queryOpts");
         return arrayQuery((d, a, out, nout) -> (int) Native.QUERY_AGG_EX.invokeExact(d, series, start, end,
-                intervalMs, opts(a, queryOpts.order(), queryOpts.limit(), queryOpts.approximate()), out, nout),
+                intervalMs, opts(a, queryOpts), out, nout),
                 BUCKET.byteSize(), EmbeddedDb::bucket);
     }
 
@@ -1800,12 +1899,13 @@ public final class EmbeddedDb implements AutoCloseable {
         Objects.requireNonNull(queryOpts, "queryOpts");
         if (group != null && group.zone() != null && !group.zone().normalized().equals(ZoneOffset.UTC)) {
             long[] bounds = localBounds(series, start, end, group, false);
-            return bounds == null ? new ArrayList<>() : queryBounds(series, start, end, bounds, queryOpts);
+            return bounds == null ? noRows(series, start, end, queryOpts)
+                    : queryBounds(series, start, end, bounds, queryOpts);
         }
         MemorySegment d = enter();
         int rc;
         try (Arena a = Arena.ofConfined()) {
-            MemorySegment o = opts(a, queryOpts.order(), queryOpts.limit(), queryOpts.approximate());
+            MemorySegment o = opts(a, queryOpts);
             MemorySegment g = MemorySegment.NULL;
             if (group != null) {
                 g = a.allocate(Native.GROUP);
@@ -1937,7 +2037,7 @@ public final class EmbeddedDb implements AutoCloseable {
         MemorySegment d = enter();
         int rc;
         try (Arena a = Arena.ofConfined()) {
-            MemorySegment o = opts(a, queryOpts.order(), queryOpts.limit(), queryOpts.approximate());
+            MemorySegment o = opts(a, queryOpts);
             MemorySegment b = a.allocateFrom(JAVA_LONG, bounds);
             MemorySegment out = a.allocate(PTR);
             MemorySegment nout = a.allocate(SIZE_T);
@@ -2008,6 +2108,12 @@ public final class EmbeddedDb implements AutoCloseable {
                 m.get(JAVA_DOUBLE, o + 88), m.get(JAVA_DOUBLE, o + 96));
     }
 
+    private static FirstLastBucket firstLastBucket(MemorySegment m, long o) {
+        return new FirstLastBucket(bucket(m, o), m.get(JAVA_LONG, o + 64), m.get(JAVA_LONG, o + 72),
+                m.get(JAVA_DOUBLE, o + 80), m.get(JAVA_DOUBLE, o + 88), m.get(JAVA_LONG, o + 96),
+                m.get(JAVA_LONG, o + 104));
+    }
+
     private static TwaBucket twaBucket(MemorySegment m, long o) {
         return new TwaBucket(m.get(JAVA_LONG, o), m.get(JAVA_DOUBLE, o + 8), m.get(JAVA_DOUBLE, o + 16),
                 m.get(JAVA_LONG, o + 24), m.get(JAVA_LONG, o + 32));
@@ -2032,6 +2138,16 @@ public final class EmbeddedDb implements AutoCloseable {
         s.set(JAVA_INT, 4, g.count());
         s.set(PTR, 8, MemorySegment.NULL);
         return s;
+    }
+
+    /**
+     * The answer of {@link #localBounds} without rows: none. The engine has not seen the filter then: one that the
+     * series' type refuses is refused here too, as with rows.
+     */
+    private <T> List<T> noRows(long series, long start, long end, QueryOptions q) throws TsdbException {
+        if (q.filter() != null)
+            queryValues(series, start, end, QueryOptions.defaults().limit(1).filter(q.filter()));
+        return new ArrayList<>();
     }
 
     /**
@@ -2105,7 +2221,7 @@ public final class EmbeddedDb implements AutoCloseable {
             throws TsdbException {
         Objects.requireNonNull(queryOpts, "queryOpts");
         return arrayQuery((d, a, out, nout) -> (int) Native.QUERY_SPREAD.invokeExact(d, series, start, end,
-                intervalMs, opts(a, queryOpts.order(), queryOpts.limit(), queryOpts.approximate()), out, nout),
+                intervalMs, opts(a, queryOpts), out, nout),
                 Native.SPREAD_BUCKET.byteSize(), EmbeddedDb::spreadBucket);
     }
 
@@ -2134,10 +2250,11 @@ public final class EmbeddedDb implements AutoCloseable {
         Objects.requireNonNull(queryOpts, "queryOpts");
         if (local(group)) {
             long[] bounds = localBounds(series, start, end, group, false);
-            return bounds == null ? new ArrayList<>() : querySpreadBounds(series, start, end, bounds, queryOpts);
+            return bounds == null ? noRows(series, start, end, queryOpts)
+                    : querySpreadBounds(series, start, end, bounds, queryOpts);
         }
         return arrayQuery((d, a, out, nout) -> (int) Native.QUERY_SPREAD_GROUP.invokeExact(d, series, start, end,
-                group(a, group), opts(a, queryOpts.order(), queryOpts.limit(), queryOpts.approximate()), out, nout),
+                group(a, group), opts(a, queryOpts), out, nout),
                 Native.SPREAD_BUCKET.byteSize(), EmbeddedDb::spreadBucket);
     }
 
@@ -2167,11 +2284,55 @@ public final class EmbeddedDb implements AutoCloseable {
         Objects.requireNonNull(queryOpts, "queryOpts");
         return arrayQuery((d, a, out, nout) -> (int) Native.QUERY_SPREAD_BOUNDS.invokeExact(d, series, start, end,
                 a.allocateFrom(JAVA_LONG, bounds), (long) bounds.length,
-                opts(a, queryOpts.order(), queryOpts.limit(), queryOpts.approximate()), out, nout),
+                opts(a, queryOpts), out, nout),
                 Native.SPREAD_BUCKET.byteSize(), EmbeddedDb::spreadBucket);
     }
 
     // ------------------------------------------------------------------------------------- time-weighted averages
+
+    /**
+     * Aggregates a series over {@code [start, end)} in fixed intervals with the first and the last value of each
+     * bucket: candles, and the change of a meter. As {@link TsdbClient#queryFirstLast}.
+     *
+     * @param series the series id
+     * @param start the first timestamp included
+     * @param end the first timestamp excluded
+     * @param intervalMs the bucket length in ms; 0 for a single bucket starting at {@code start}
+     * @param queryOpts order, limit, approximate summary options and filter
+     * @return the buckets with rows
+     * @throws TsdbException with {@link Status#ERR_INVALID} for a negative interval
+     */
+    public List<FirstLastBucket> queryFirstLast(long series, long start, long end, long intervalMs,
+                                                QueryOptions queryOpts) throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
+        return arrayQuery((d, a, out, nout) -> (int) Native.QUERY_FIRST_LAST.invokeExact(d, series, start, end,
+                intervalMs, opts(a, queryOpts), out, nout), Native.FIRST_LAST_BUCKET.byteSize(),
+                EmbeddedDb::firstLastBucket);
+    }
+
+    /** The first and last value in calendar buckets, as {@link #queryGroup(long, long, long, Group, QueryOptions)}. */
+    public List<FirstLastBucket> queryFirstLastGroup(long series, long start, long end, Group group,
+                                                     QueryOptions queryOpts) throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
+        if (local(group)) {
+            long[] bounds = localBounds(series, start, end, group, false);
+            return bounds == null ? noRows(series, start, end, queryOpts)
+                    : queryFirstLastBounds(series, start, end, bounds, queryOpts);
+        }
+        return arrayQuery((d, a, out, nout) -> (int) Native.QUERY_FIRST_LAST_GROUP.invokeExact(d, series, start, end,
+                group(a, group), opts(a, queryOpts), out, nout), Native.FIRST_LAST_BUCKET.byteSize(),
+                EmbeddedDb::firstLastBucket);
+    }
+
+    /** The first and last value in buckets that begin at {@code bounds}, as {@link #queryBounds}. */
+    public List<FirstLastBucket> queryFirstLastBounds(long series, long start, long end, long[] bounds,
+                                                      QueryOptions queryOpts) throws TsdbException {
+        checkBounds(bounds);
+        Objects.requireNonNull(queryOpts, "queryOpts");
+        return arrayQuery((d, a, out, nout) -> (int) Native.QUERY_FIRST_LAST_BOUNDS.invokeExact(d, series, start, end,
+                a.allocateFrom(JAVA_LONG, bounds), (long) bounds.length, opts(a, queryOpts), out, nout),
+                Native.FIRST_LAST_BUCKET.byteSize(), EmbeddedDb::firstLastBucket);
+    }
 
     private static MemorySegment twaOpts(Arena a, TwaOptions o) {
         MemorySegment s = a.allocate(Native.TWA_OPTS).fill((byte) 0);
@@ -2282,7 +2443,13 @@ public final class EmbeddedDb implements AutoCloseable {
      */
     public ValuePoints queryLttb(long series, long start, long end, long threshold, Order order, long limit)
             throws TsdbException {
-        checkOpts(order, limit);
+        return queryLttb(series, start, end, threshold, new QueryOptions(order, limit));
+    }
+
+    /** As {@link #queryLttb(long, long, long, long)} using {@link QueryOptions}: with a filter among matching points. */
+    public ValuePoints queryLttb(long series, long start, long end, long threshold, QueryOptions queryOpts)
+            throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
         /* as tsdbd and the Rust Db: the threshold is checked first, and an unknown series has no points */
         if (Long.compareUnsigned(threshold, 3) < 0) /* a size_t: -1 is a huge threshold, as over TCP */
             throw new TsdbException(Status.ERR_INVALID, "an LTTB threshold below 3", null);
@@ -2299,9 +2466,60 @@ public final class EmbeddedDb implements AutoCloseable {
         s.collect = true;
         s.type = type;
         s.room(1);
-        stream(s, series, start, end, order, limit, LTTB, threshold);
+        /* a negative threshold is a huge size_t, as tsdbd reads it: every point */
+        stream(s, (d, a, ctx) -> (int) Native.QUERY_LTTB_EX.invokeExact(d, series, start, end, threshold,
+                opts(a, queryOpts), VALUES_STUB, ctx));
         int n = s.fill;
         return new ValuePoints(Arrays.copyOf(s.ts, n), s.column(n, true));
+    }
+
+    // ------------------------------------------------------------------------------------------------ resampling
+
+    /**
+     * One value for each time {@code start}, {@code start + stepMs}, ... below {@code end}, made from the readings
+     * around it, null where there is none. As {@link TsdbClient#queryResample}.
+     *
+     * @param series the series id
+     * @param start the first time of the grid
+     * @param end the end of the grid, excluded
+     * @param stepMs the distance between two times in ms; 0 for {@code start} alone
+     * @param o the method, the longest gap, order and limit
+     * @return the times and their values: of the series' type for PREVIOUS and NEAREST, else float64
+     * @throws TsdbException {@link Status#ERR_INVALID} for a negative step or a bool or state series with a method that
+     *     computes values, {@link Status#ERR_TOO_MANY_BUCKETS} for more than 4 Mi times
+     */
+    public ValuePoints queryResample(long series, long start, long end, long stepMs, ResampleOptions o)
+            throws TsdbException {
+        Objects.requireNonNull(o, "options");
+        checkWellFormed(series);
+        Sink s = new Sink();
+        s.collect = true;
+        Runnable meanwhile = beforeResample;
+        if (meanwhile != null)
+            meanwhile.run();
+        /* the rows name their type: one asked for before would be wrong for a series that was created since */
+        stream(s, (d, a, ctx) -> (int) Native.QUERY_RESAMPLE.invokeExact(d, series, start, end, stepMs,
+                resampleOpts(a, o), VALUES_STUB, ctx));
+        int n = s.fill;
+        if (n == 0)
+            return new ValuePoints(new long[0], emptyColumn(emptyType(series, o)));
+        return new ValuePoints(Arrays.copyOf(s.ts, n), s.column(n, true));
+    }
+
+    /**
+     * The type of an answer without rows, as tsdbd gives it: the series' (float32 for an unknown one), and float64 for
+     * a resampling {@code o} that computes values, whatever the series.
+     */
+    private ValueType emptyType(long series, ResampleOptions o) throws TsdbException {
+        if (o != null && o.method().computes())
+            return ValueType.FLOAT64;
+        try {
+            return seriesType(series);
+        } catch (TsdbException e) {
+            if (e.status() != Status.ERR_NOTFOUND)
+                throw e;
+            return ValueType.FLOAT32;
+        }
     }
 
     // ------------------------------------------------------------------------------------------------ statistics
@@ -2685,9 +2903,7 @@ public final class EmbeddedDb implements AutoCloseable {
     private static final class MultiCall {
         final int kind;
         final long start, end;
-        Order order = Order.ASC;
-        long limit;
-        boolean approximate;
+        QueryOptions opts = QueryOptions.defaults();
         long interval;
         long[] intervals;
         Group group; /* UTC only */
@@ -2695,6 +2911,7 @@ public final class EmbeddedDb implements AutoCloseable {
         int trim;
         long threshold;
         TwaOptions twa;
+        ResampleOptions resample;
 
         MultiCall(int kind, long start, long end) {
             this.kind = kind;
@@ -2725,7 +2942,7 @@ public final class EmbeddedDb implements AutoCloseable {
             qs.set(JAVA_LONG, Native.offset(Native.MULTI_QUERY, "end"), q.end);
             qs.set(PTR, Native.offset(Native.MULTI_QUERY, "starts"), longs(a, m.starts()));
             qs.set(PTR, Native.offset(Native.MULTI_QUERY, "ends"), longs(a, m.ends()));
-            MemorySegment.copy(opts(a, q.order, q.limit, q.approximate), 0, qs,
+            MemorySegment.copy(opts(a, q.opts), 0, qs,
                     Native.offset(Native.MULTI_QUERY, "opts"), Native.QUERY_OPTS.byteSize());
             qs.set(JAVA_LONG, Native.offset(Native.MULTI_QUERY, "interval_ms"), q.interval);
             qs.set(PTR, Native.offset(Native.MULTI_QUERY, "intervals"), longs(a, q.intervals));
@@ -2737,6 +2954,9 @@ public final class EmbeddedDb implements AutoCloseable {
             if (q.twa != null)
                 MemorySegment.copy(twaOpts(a, q.twa), 0, qs, Native.offset(Native.MULTI_QUERY, "twa"),
                         Native.TWA_OPTS.byteSize());
+            if (q.resample != null)
+                MemorySegment.copy(resampleOpts(a, q.resample), 0, qs, Native.offset(Native.MULTI_QUERY, "resample"),
+                        Native.RESAMPLE_OPTS.byteSize());
             MemorySegment ids = n == 0 ? MemorySegment.NULL : a.allocateFrom(JAVA_LONG, series);
             MemorySegment mo = a.allocate(Native.MULTI_OPTS).fill((byte) 0);
             mo.set(JAVA_INT, Native.offset(Native.MULTI_OPTS, "threads"), m.threads());
@@ -2873,7 +3093,6 @@ public final class EmbeddedDb implements AutoCloseable {
 
     private List<SeriesResult<ValuePoints>> rowsMulti(MultiCall q, long[] series, MultiOptions m)
             throws TsdbException {
-        checkOpts(q.order, q.limit);
         checkMulti(series, m);
         List<SeriesResult<ValuePoints>> r = multiCollect(q, series, m, EmbeddedDb::readValues);
         Map<Long, ValueType> types = new HashMap<>();
@@ -2882,13 +3101,7 @@ public final class EmbeddedDb implements AutoCloseable {
                 continue;
             ValueType t = types.get(series[i]);
             if (t == null) {
-                try {
-                    t = seriesType(series[i]);
-                } catch (TsdbException e) {
-                    if (e.status() != Status.ERR_NOTFOUND)
-                        throw e;
-                    t = ValueType.FLOAT32; /* an unknown id has no rows, as over TCP */
-                }
+                t = emptyType(series[i], q.resample);
                 types.put(series[i], t);
             }
             r.set(i, SeriesResult.of(new ValuePoints(new long[0], emptyColumn(t))));
@@ -2914,9 +3127,15 @@ public final class EmbeddedDb implements AutoCloseable {
      */
     public List<SeriesResult<ValuePoints>> queryValuesMulti(long[] series, long start, long end, Order order,
                                                             long limit, MultiOptions m) throws TsdbException {
+        return queryValuesMulti(series, start, end, new QueryOptions(order, limit), m);
+    }
+
+    /** The rows of every series using {@link QueryOptions}, as {@link TsdbClient#queryValuesMulti}. */
+    public List<SeriesResult<ValuePoints>> queryValuesMulti(long[] series, long start, long end,
+                                                            QueryOptions queryOpts, MultiOptions m)
+            throws TsdbException {
         MultiCall q = new MultiCall(Native.MULTI_VALUES, start, end);
-        q.order = order;
-        q.limit = limit;
+        q.opts = Objects.requireNonNull(queryOpts, "queryOpts");
         return rowsMulti(q, series, m);
     }
 
@@ -2937,9 +3156,39 @@ public final class EmbeddedDb implements AutoCloseable {
     public List<SeriesResult<ValuePoints>> queryLttbMulti(long[] series, long start, long end, long threshold,
                                                           Order order, long limit, MultiOptions m)
             throws TsdbException {
+        return queryLttbMulti(series, start, end, threshold, new QueryOptions(order, limit), m);
+    }
+
+    /**
+     * Every series of {@code series} on one time grid, as {@link #queryResample} gives it for one, in one call. As
+     * {@link TsdbClient#queryResampleMulti}.
+     *
+     * @param series the series ids
+     * @param start the first time of the grid
+     * @param end the end of the grid, excluded
+     * @param stepMs the distance between two times in ms; 0 for {@code start} alone
+     * @param o the method, the longest gap, order and limit
+     * @param m threads, a cap on all times, per-series ranges
+     * @return one result per series, in the order of {@code series}
+     * @throws TsdbException {@link Status#ERR_INVALID} for a negative step
+     */
+    public List<SeriesResult<ValuePoints>> queryResampleMulti(long[] series, long start, long end, long stepMs,
+                                                              ResampleOptions o, MultiOptions m)
+            throws TsdbException {
+        MultiCall q = new MultiCall(Native.MULTI_RESAMPLE, start, end);
+        q.resample = Objects.requireNonNull(o, "options");
+        if (stepMs < 0)
+            throw new TsdbException(Status.ERR_INVALID, "negative step", null);
+        q.interval = stepMs;
+        return rowsMulti(q, series, m);
+    }
+
+    /** LTTB of every series using {@link QueryOptions}, as {@link TsdbClient#queryLttbMulti}. */
+    public List<SeriesResult<ValuePoints>> queryLttbMulti(long[] series, long start, long end, long threshold,
+                                                          QueryOptions queryOpts, MultiOptions m)
+            throws TsdbException {
         MultiCall q = new MultiCall(Native.MULTI_LTTB, start, end);
-        q.order = order;
-        q.limit = limit;
+        q.opts = Objects.requireNonNull(queryOpts, "queryOpts");
         q.threshold = threshold;
         return rowsMulti(q, series, m);
     }
@@ -2971,9 +3220,7 @@ public final class EmbeddedDb implements AutoCloseable {
             throws TsdbException {
         Objects.requireNonNull(queryOpts, "queryOpts");
         MultiCall q = new MultiCall(Native.MULTI_BUCKETS, start, end);
-        q.order = queryOpts.order();
-        q.limit = queryOpts.limit();
-        q.approximate = queryOpts.approximate();
+        q.opts = queryOpts;
         return bucketMulti(q, b, series, m, bucketsOf(BUCKET.byteSize(), EmbeddedDb::bucket),
                 (s, lo, hi, g) -> queryGroup(s, lo, hi, g, queryOpts));
     }
@@ -3004,11 +3251,21 @@ public final class EmbeddedDb implements AutoCloseable {
             throws TsdbException {
         Objects.requireNonNull(queryOpts, "queryOpts");
         MultiCall q = new MultiCall(Native.MULTI_SPREAD, start, end);
-        q.order = queryOpts.order();
-        q.limit = queryOpts.limit();
-        q.approximate = queryOpts.approximate();
+        q.opts = queryOpts;
         return bucketMulti(q, b, series, m, bucketsOf(Native.SPREAD_BUCKET.byteSize(), EmbeddedDb::spreadBucket),
                 (s, lo, hi, g) -> querySpreadGroup(s, lo, hi, g, queryOpts));
+    }
+
+    /** Buckets with the first and last value of every series, as {@link TsdbClient#queryFirstLastMulti}. */
+    public List<SeriesResult<List<FirstLastBucket>>> queryFirstLastMulti(long[] series, long start, long end,
+                                                                         Buckets b, QueryOptions queryOpts,
+                                                                         MultiOptions m) throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
+        MultiCall q = new MultiCall(Native.MULTI_FIRST_LAST, start, end);
+        q.opts = queryOpts;
+        return bucketMulti(q, b, series, m,
+                bucketsOf(Native.FIRST_LAST_BUCKET.byteSize(), EmbeddedDb::firstLastBucket),
+                (s, lo, hi, g) -> queryFirstLastGroup(s, lo, hi, g, queryOpts));
     }
 
     /**
@@ -3045,8 +3302,6 @@ public final class EmbeddedDb implements AutoCloseable {
         boolean twa = q.kind == Native.MULTI_TWA;
         if (twa)
             checkOpts(q.twa.order(), q.twa.limit());
-        else
-            checkOpts(q.order, q.limit);
         checkMulti(series, m);
         switch (b.kind()) {
         case EVERY:
@@ -3100,8 +3355,7 @@ public final class EmbeddedDb implements AutoCloseable {
                 if (side == 0 ? !openLo : !openHi)
                     continue;
                 MultiCall vq = new MultiCall(Native.MULTI_VALUES, q.start, q.end);
-                vq.order = side == 0 ? Order.ASC : Order.DESC;
-                vq.limit = 1;
+                vq.opts = new QueryOptions(side == 0 ? Order.ASC : Order.DESC, 1);
                 long edge = side == 0 ? Long.MAX_VALUE : Long.MIN_VALUE;
                 for (SeriesResult<ValuePoints> r : multiCollect(vq, series, pm, EmbeddedDb::readValues)) {
                     ValuePoints p = r.ok() ? r.get() : null;
@@ -3113,16 +3367,22 @@ public final class EmbeddedDb implements AutoCloseable {
                 else
                     h = edge;
             }
-            if (l > h) { /* no rows anywhere (or an empty range): no buckets, as the single call answers */
+            if (l > h && !openLo && !openHi) { /* an empty range */
                 for (int i = 0; i < n; i++)
                     out.add(SeriesResult.of(List.of()));
                 return out;
             }
-            try {
-                bounds = g.bounds(l, h == Long.MAX_VALUE ? Long.MAX_VALUE : h + 1);
-            } catch (TsdbException e) {
-                if (e.status() != Status.ERR_TOO_MANY_BUCKETS)
-                    throw e;
+            if (l > h) {
+                /* No rows anywhere, so no buckets. Each series has its own answer all the same, as from the single call:
+                 * its type may refuse the filter. A bound that no row can reach asks for that. */
+                bounds = new long[] {Long.MAX_VALUE};
+            } else {
+                try {
+                    bounds = g.bounds(l, h == Long.MAX_VALUE ? Long.MAX_VALUE : h + 1);
+                } catch (TsdbException e) {
+                    if (e.status() != Status.ERR_TOO_MANY_BUCKETS)
+                        throw e;
+                }
             }
         }
         if (bounds == null) { /* series by series through the single calls */
@@ -3822,6 +4082,330 @@ public final class EmbeddedDb implements AutoCloseable {
         }
     }
 
+    // ------------------------------------------------------------------------------------------------ change feed
+
+    /**
+     * Turns the change feed on for the database, for good: the log of every write is kept as long as the limits say,
+     * and a release without the feed no longer opens the database. Calling it again changes the limits.
+     *
+     * @param retentionS how long events are kept, seconds; 0: a day
+     * @param maxBytes the most bytes kept per volume; 0: 64 GiB
+     * @param minFreePct below this share of free disk space the oldest events go whatever their age; 0: 10
+     * @throws TsdbException e.g. {@link Status#ERR_READONLY} or {@link Status#ERR_INVALID} on a read-only handle
+     */
+    public void feedEnable(int retentionS, long maxBytes, int minFreePct) throws TsdbException {
+        if (retentionS < 0 || maxBytes < 0 || minFreePct < 0)
+            throw new IllegalArgumentException("a negative limit");
+        MemorySegment d = enter();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment o = a.allocate(Native.FEED_OPTIONS).fill((byte) 0);
+            o.set(JAVA_INT, Native.offset(Native.FEED_OPTIONS, "retention_s"), retentionS);
+            o.set(JAVA_LONG, Native.offset(Native.FEED_OPTIONS, "max_bytes"), maxBytes);
+            o.set(JAVA_INT, Native.offset(Native.FEED_OPTIONS, "min_free_pct"), minFreePct);
+            int rc;
+            try {
+                rc = (int) Native.FEED_ENABLE.invokeExact(d, o);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            checkWrite(d, rc, "feed enable");
+        } finally {
+            exit();
+        }
+    }
+
+    /**
+     * Turns the change feed off and deletes what it kept.
+     *
+     * @throws TsdbException if that fails
+     */
+    public void feedDisable() throws TsdbException {
+        MemorySegment d = enter();
+        try {
+            int rc;
+            try {
+                rc = (int) Native.FEED_DISABLE.invokeExact(d);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            checkWrite(d, rc, "feed disable");
+        } finally {
+            exit();
+        }
+    }
+
+    /**
+     * The change feed of every volume, as {@link TsdbClient#feedInfo()}.
+     *
+     * @return one entry per volume
+     * @throws TsdbException if the database is closed
+     */
+    public List<FeedInfo> feedInfo() throws TsdbException {
+        MemorySegment d = enter();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment i = a.allocate(Native.FEED_INFO);
+            List<FeedInfo> l = new ArrayList<>();
+            for (int v = 0, n = volumeCountOf(d); v < n; v++) {
+                i.fill((byte) 0);
+                int rc;
+                try {
+                    rc = (int) Native.FEED_INFO_GET.invokeExact(d, v, i);
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
+                check(rc, "feed info");
+                l.add(new FeedInfo(v, i.get(JAVA_INT, 0) != 0, infoLong(i, "feed_id"), infoLong(i, "floor_event"),
+                        infoLong(i, "last_event"), i.get(JAVA_INT, Native.offset(Native.FEED_INFO, "retention_s")),
+                        i.get(JAVA_INT, Native.offset(Native.FEED_INFO, "min_free_pct")), infoLong(i, "max_bytes"),
+                        infoLong(i, "retained_segments"), infoLong(i, "retained_bytes")));
+            }
+            return l;
+        } finally {
+            exit();
+        }
+    }
+
+    private static long infoLong(MemorySegment i, String field) {
+        return i.get(JAVA_LONG, Native.offset(Native.FEED_INFO, field));
+    }
+
+    /**
+     * Follows the change feed, as {@link TsdbClient#feed}: the same events, read in this process. A
+     * {@link FeedEvent.Kind#POSITION} of every volume comes first of all. After that one comes about once a second for
+     * each volume whose position moved, also while events flow, and for every volume after a second without an event,
+     * which is when the consumer can stop a quiet feed. Store the positions of all volumes: one without a stored position
+     * starts at its first event when the others go on. The consumer may use this database, but {@link #close()} throws
+     * while a feed runs.
+     *
+     * @param options what to follow and from where
+     * @param consumer gets the events
+     * @throws TsdbException with the status of the last volume's {@link FeedEvent.Kind#END} once every volume has
+     *     ended ({@link Status#ERR_INVALID}: the feed is off, see {@link #feedEnable})
+     */
+    public void feed(FeedOptions options, FeedConsumer consumer) throws TsdbException {
+        Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(consumer, "consumer");
+        for (Selector s : options.selectors()) {
+            if (s.kind() == Selector.Kind.UNKNOWN)
+                throw new IllegalArgumentException("selector " + s + " is of an unknown kind");
+            checkCString(s.text(), "selector");
+        }
+        feeds.incrementAndGet(); /* before the lock: a close that waits for it gives up, not this call */
+        try {
+            MemorySegment d = enter();
+            try (Arena a = Arena.ofConfined()) {
+                MemorySegment out = a.allocate(PTR);
+                int rc;
+                try {
+                    rc = (int) Native.FEED_OPEN.invokeExact(d, feedOpts(a, options), out);
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
+                check(rc, "feed");
+                MemorySegment f = out.get(PTR, 0);
+                try {
+                    feedLoop(a, f, consumer);
+                } finally {
+                    try {
+                        Native.FEED_CLOSE.invokeExact(f);
+                    } catch (Throwable t) {
+                        throw rethrow(t);
+                    }
+                }
+            } finally {
+                exit();
+            }
+        } finally {
+            feeds.decrementAndGet();
+        }
+    }
+
+    private static MemorySegment feedOpts(Arena a, FeedOptions o) {
+        MemorySegment m = a.allocate(Native.FEED_OPTS).fill((byte) 0);
+        long[] ids = o.series();
+        int[] volumes = o.volumes();
+        if (ids.length > 0)
+            m.set(PTR, Native.offset(Native.FEED_OPTS, "ids"), a.allocateFrom(JAVA_LONG, ids));
+        m.set(SIZE_T, Native.offset(Native.FEED_OPTS, "nids"), ids.length);
+        if (volumes.length > 0)
+            m.set(PTR, Native.offset(Native.FEED_OPTS, "volumes"), a.allocateFrom(JAVA_INT, volumes));
+        m.set(SIZE_T, Native.offset(Native.FEED_OPTS, "nvolumes"), volumes.length);
+        long size = Native.FEED_SELECTOR.byteSize(), at = 0;
+        MemorySegment sel = a.allocate(Native.FEED_SELECTOR, o.selectors().size()).fill((byte) 0);
+        for (Selector s : o.selectors()) {
+            sel.set(JAVA_INT, at, s.code()); /* TSDB_FEED_SEL_* and TSDB_SEL_* have the same numbers */
+            sel.set(PTR, at + Native.offset(Native.FEED_SELECTOR, "pattern"), a.allocateFrom(s.text()));
+            at += size;
+        }
+        m.set(PTR, Native.offset(Native.FEED_OPTS, "selectors"), sel);
+        m.set(SIZE_T, Native.offset(Native.FEED_OPTS, "nselectors"), o.selectors().size());
+        MemorySegment cur = a.allocate(Native.FEED_CURSOR, o.cursors().size());
+        at = 0;
+        for (FeedCursor c : o.cursors()) {
+            cur.set(JAVA_LONG, at + Native.offset(Native.FEED_CURSOR, "feed_id"), c.feedId());
+            cur.set(JAVA_LONG, at + Native.offset(Native.FEED_CURSOR, "event"), c.event());
+            cur.set(JAVA_INT, at + Native.offset(Native.FEED_CURSOR, "check"), c.check());
+            cur.set(JAVA_INT, at + Native.offset(Native.FEED_CURSOR, "volume"), c.volume());
+            at += Native.FEED_CURSOR.byteSize();
+        }
+        m.set(PTR, Native.offset(Native.FEED_OPTS, "cursors"), cur);
+        m.set(SIZE_T, Native.offset(Native.FEED_OPTS, "ncursors"), o.cursors().size());
+        m.set(JAVA_INT, Native.offset(Native.FEED_OPTS, "flags"), o.fromOldest() ? 1 : 0); /* _FROM_OLDEST */
+        return m;
+    }
+
+    private static final int FEED_POSITIONS_MS = 1000; /* as tsdbd's */
+
+    private static void feedLoop(Arena a, MemorySegment f, FeedConsumer consumer) throws TsdbException {
+        MemorySegment ev = a.allocate(Native.FEED_EVENT);
+        Map<Integer, FeedCursor> told = new HashMap<>();
+        Map<Integer, Long> writes = new HashMap<>(); /* per volume: the end of the write that its last event belongs to */
+        /* before any event: a consumer that stops early still holds a position of each volume, the quiet ones too */
+        if (!tellPositions(f, consumer, told, writes, true))
+            return;
+        long at = System.nanoTime();
+        for (;;) {
+            int rc;
+            try {
+                rc = (int) Native.FEED_NEXT.invokeExact(f, FEED_POSITIONS_MS, ev);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            boolean quiet = rc == Status.ERR_STOPPED;
+            if (rc == 0) {
+                writes.put(evInt(ev, "volume"), evLong(ev, "group_last"));
+                if (!consumer.accept(feedEvent(ev)))
+                    return;
+            } else if (!quiet) {
+                throw new TsdbException(rc, "feed", null);
+            }
+            /* by the clock, not by the silence: one busy volume would keep the positions of all others back */
+            if (quiet || System.nanoTime() - at >= FEED_POSITIONS_MS * 1_000_000L) {
+                if (!tellPositions(f, consumer, told, writes, quiet))
+                    return;
+                at = System.nanoTime();
+            }
+        }
+    }
+
+    /**
+     * Hands on the positions of the volumes, those that moved since {@code told} or {@code every} one. One in the middle
+     * of a large insert or replace does not complete it ({@code writes}). Returns whether the consumer goes on.
+     */
+    private static boolean tellPositions(MemorySegment f, FeedConsumer consumer, Map<Integer, FeedCursor> told,
+                                         Map<Integer, Long> writes, boolean every) {
+        for (FeedCursor c : feedPositions(f)) {
+            if (c.equals(told.put(c.volume(), c)) && !every)
+                continue;
+            long end = writes.getOrDefault(c.volume(), c.event());
+            if (Long.compareUnsigned(end, c.event()) < 0)
+                end = c.event();
+            if (!consumer.accept(new FeedEvent(FeedEvent.Kind.POSITION, null, c, end, 0, 0, null, null, 0, 0, 0, 0)))
+                return false;
+        }
+        return true;
+    }
+
+    private static List<FeedCursor> feedPositions(MemorySegment f) {
+        for (int cap = 64;; cap *= 4) {
+            try (Arena a = Arena.ofConfined()) {
+                MemorySegment cur = a.allocate(Native.FEED_CURSOR, cap);
+                long n;
+                try {
+                    n = (long) Native.FEED_POSITION.invokeExact(f, cur, (long) cap);
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
+                if (n == cap)
+                    continue; /* there may be more */
+                List<FeedCursor> l = new ArrayList<>((int) n);
+                for (long at = 0; l.size() < n; at += Native.FEED_CURSOR.byteSize())
+                    l.add(new FeedCursor(cur.get(JAVA_LONG, at + Native.offset(Native.FEED_CURSOR, "feed_id")),
+                            cur.get(JAVA_LONG, at + Native.offset(Native.FEED_CURSOR, "event")),
+                            cur.get(JAVA_INT, at + Native.offset(Native.FEED_CURSOR, "check")),
+                            cur.get(JAVA_INT, at + Native.offset(Native.FEED_CURSOR, "volume"))));
+                return l;
+            }
+        }
+    }
+
+    private static long evLong(MemorySegment ev, String field) {
+        return ev.get(JAVA_LONG, Native.offset(Native.FEED_EVENT, field));
+    }
+
+    private static int evInt(MemorySegment ev, String field) {
+        return ev.get(JAVA_INT, Native.offset(Native.FEED_EVENT, field));
+    }
+
+    /** A copy of a tsdb_feed_event, whose pointers hold only until the next tsdb_feed_next. */
+    private static FeedEvent feedEvent(MemorySegment ev) throws TsdbException {
+        FeedEvent.Origin origin = null;
+        ValuePoints rows = null;
+        long start = 0, end = 0;
+        int status = 0, code = evInt(ev, "kind");
+        FeedEvent.Kind kind;
+        switch (code) {
+            case 1 -> {
+                kind = FeedEvent.Kind.ROWS;
+                rows = feedRows(ev);
+            }
+            case 2 -> {
+                kind = FeedEvent.Kind.DELETE;
+                start = evLong(ev, "start");
+                end = evLong(ev, "end");
+            }
+            case 3 -> {
+                kind = FeedEvent.Kind.RETENTION;
+                start = evLong(ev, "limit_ms");
+            }
+            case 4 -> {
+                kind = FeedEvent.Kind.DROP;
+                end = evLong(ev, "end");
+            }
+            case 5 -> {
+                kind = FeedEvent.Kind.END;
+                status = evInt(ev, "status");
+            }
+            default -> throw new TsdbException(Status.ERR_CORRUPT, "feed event of kind " + code, null);
+        }
+        if (code <= 2)
+            origin = FeedEvent.Origin.of(evInt(ev, "origin"));
+        FeedCursor at = new FeedCursor(evLong(ev, "feed_id"), evLong(ev, "event"), evInt(ev, "check"),
+                evInt(ev, "volume"));
+        return new FeedEvent(kind, origin, at, evLong(ev, "group_last"), evLong(ev, "commit_ms"),
+                evLong(ev, "series"), Native.string(ev.get(PTR, Native.offset(Native.FEED_EVENT, "name"))), rows,
+                start, end, status, evInt(ev, "series_flags"));
+    }
+
+    private static ValuePoints feedRows(MemorySegment ev) {
+        int n = (int) evLong(ev, "n");
+        long at = Native.offset(Native.FEED_EVENT, "values");
+        ValueType type = typeOf(ev.get(JAVA_INT, at));
+        long[] ts = ev.get(PTR, Native.offset(Native.FEED_EVENT, "ts")).reinterpret(8L * n).toArray(JAVA_LONG);
+        MemorySegment p = ev.get(PTR, at + Native.offset(Native.VALUES, "values"));
+        MemorySegment valid = ev.get(PTR, at + Native.offset(Native.VALUES, "valid"));
+        Column c = switch (type) {
+            case FLOAT32 -> Column.ofFloats(p.reinterpret(4L * n).toArray(JAVA_FLOAT));
+            case FLOAT64 -> Column.ofDoubles(p.reinterpret(8L * n).toArray(JAVA_DOUBLE));
+            case INT64 -> Column.ofLongs(p.reinterpret(8L * n).toArray(JAVA_LONG));
+            case COUNTER -> Column.ofCounters(p.reinterpret(8L * n).toArray(JAVA_LONG));
+            case BOOL -> {
+                byte[] b = p.reinterpret(n).toArray(JAVA_BYTE);
+                boolean[] v = new boolean[n];
+                for (int i = 0; i < n; i++)
+                    v[i] = b[i] != 0;
+                yield Column.ofBools(v);
+            }
+            case STATE -> Column.ofStates(p.reinterpret(4L * n).toArray(JAVA_INT));
+        };
+        if (valid.address() != 0) { /* one bit per row, set: known */
+            BitSet nulls = BitSet.valueOf(valid.reinterpret((n + 7) / 8).toArray(JAVA_BYTE));
+            nulls.flip(0, n);
+            if (!nulls.isEmpty())
+                c = c.withNulls(nulls);
+        }
+        return new ValuePoints(ts, c);
+    }
 
     // ------------------------------------------------------------------------------------------------ maintenance
 

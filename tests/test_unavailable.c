@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <netinet/in.h>
 #include <stdbool.h>
 #include <sys/socket.h>
@@ -260,6 +261,27 @@ static void check_reads_during_outage(tsdbc *c)
     CHECK(tsdbc_query_raw(c, sid_root, 7000, 7001, count_cb, &n) == 0 && n == 1);
 }
 
+/* FEED_INFO of both volumes while one is down: answered from memory, at once. It once listed each volume's directory:
+ * the call hung with the storage and kept a worker, and a monitor that polls would have taken them all. In a thread,
+ * which the end of the outage lets go of in any case. */
+struct info_call {
+    pthread_t th;
+    tsdbc *c;
+    tsdb_feed_info fi[4];
+    size_t n;
+    int rc;
+    union { atomic_int done; uint64_t done_word_; };
+};
+
+static void *info_main(void *arg)
+{
+    struct info_call *k = arg;
+    uint32_t vol[4];
+    k->rc = tsdbc_feed_info(k->c, k->fi, vol, 4, &k->n);
+    atomic_store(&k->done, 1);
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     const char *base = argc > 1 ? argv[1] : "/tmp";
@@ -281,6 +303,7 @@ int main(int argc, char **argv)
     CHECK(tsdb_volume_add(db, dir_a, &vi) == 0);
     CHECK(tsdb_series_at(db, "pump.a", dir_a, &sid_a) == 0);
     CHECK(tsdb_series(db, "pump.root", &sid_root) == 0);
+    CHECK(tsdb_feed_enable(db, NULL) == 0);
     CHECK(tsdb_close(db) == 0);
     uint16_t vol_a = (uint16_t)TSDB_SID_VOLUME(sid_a);
 
@@ -331,6 +354,12 @@ int main(int argc, char **argv)
     CHECK(tsdbc_insert_series(c, sid_root, &ts, &v, 1) == 0);
     check_multi_during_outage(c);
     check_reads_during_outage(c);
+    struct info_call info = {0};
+    CHECK(tsdbc_connect_timeout("127.0.0.1", port, 3000, &info.c) == 0);
+    pthread_create(&info.th, NULL, info_main, &info);
+    for (int i = 0; i < 500 && !atomic_load(&info.done); i++) /* far longer than an answer takes, and still in the outage */
+        msleep(10);
+    CHECK(atomic_load(&info.done) && info.rc == 0 && info.n == 2 && info.fi[0].on && info.fi[1].on);
     check_version_gate();
     t = NULL;
     CHECK(tsdbc_topology(c, &t) == 0 && t);
@@ -360,6 +389,8 @@ int main(int argc, char **argv)
     pthread_create(&th, NULL, call_insert, &longb);
     msleep(1500);
     CHECK(fault("heal", dir_a) == 0);
+    pthread_join(info.th, NULL);
+    tsdbc_close(info.c);
     pthread_join(th, NULL);
     CHECK(longb.rc == 0); /* mutation "no retry": UNAVAILABLE */
     CHECK(longb.ms >= 1200 && longb.ms < 30000); /* healed at 1.5 s, inside the budget (30 s) */

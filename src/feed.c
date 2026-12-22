@@ -80,7 +80,7 @@ int feed_open_reconcile(eng *db, int want, const feed_opts *wanted)
     }
     bool target = want >= 0 ? want == 1 : st.feed && st.word;
     if (!target) {
-        if (st.word || st.feed || st.feedslots || st.junk) {
+        if (st.word || st.logword || st.feed || st.feedslots || st.junk) {
             fprintf(stderr, "tsdb: %s: finishing a disable of the change feed that did not complete\n", db->dir);
             if ((rc = feed_dir_disable(&fd)) != 0) {
                 feed_fail_log(db, "finishing the disable", rc);
@@ -104,6 +104,7 @@ int feed_open_reconcile(eng *db, int want, const feed_opts *wanted)
             return rc == TSDB_ERR_NOTFOUND ? TSDB_ERR_CORRUPT : rc;
         }
         atomic_store(&db->feed_on, true);
+        db->feed_upgrade = !st.logword;
         return 0;
     }
     /* the database has it on and this volume does not yet: made once the volume's numbers are known (feed_open_numbers),
@@ -115,7 +116,7 @@ int feed_open_reconcile(eng *db, int want, const feed_opts *wanted)
 
 int feed_open_numbers(eng *db)
 {
-    if (!db->feed_enable_pending && !(atomic_load(&db->feed_on) && db->fno_torn_open))
+    if (!db->feed_enable_pending && !(atomic_load(&db->feed_on) && (db->fno_torn_open || db->feed_upgrade)))
         return 0;
     feed_dir fd = {db->dirfd, NULL, db->opt.fsync};
     int rc;
@@ -139,10 +140,25 @@ int feed_open_numbers(eng *db)
      * rolled-back history would resume instead of being told it is beyond the end. */
     feed_cfg cfg = db->feed;
     if ((rc = feed_dir_new_id(&fd, &cfg)) != 0) {
-        feed_fail_log(db, "renewing feed_id after a torn FNO", rc);
+        feed_fail_log(db, "renewing feed_id", rc);
         return rc;
     }
     db->feed = cfg;
+    if (db->feed_upgrade) {
+        /* The segments that 0.13.0 kept, those a restore brings without the links of their commits (server/restore.c
+         * writes `feed` alone), and the log of a volume that came back from an outage and wrote its memory into it
+         * again (wal_relog takes the word away), are no whole history: nothing up to here is served. The word last: a
+         * crash before it does all of this again. */
+        if ((rc = fslots_set_floor(db, db->fno_next - 1, 0)) != 0 || (rc = feed_dir_logword(&fd)) != 0) {
+            feed_fail_log(db, "bringing the feed to this release", rc);
+            return rc;
+        }
+        db->feed_upgrade = false;
+        fprintf(stderr, "tsdb: %s: the change feed begins anew here, with a new feed_id: the log kept before is no "
+                        "whole history (it is a database of 0.13.0 or a restored one, or its log was written again after "
+                        "a storage outage)\n", db->dir);
+        return 0;
+    }
     fprintf(stderr, "tsdb: %s: FNO was torn: the change feed has a new feed_id (consumers resync)\n", db->dir);
     return 0;
 }
@@ -153,6 +169,7 @@ int eng_feed_enable(eng *db, const feed_opts *o)
 {
     if (db->opt.read_only || db->opt.follow || !db->wal_enabled)
         return TSDB_ERR_INVALID; /* a reader cannot, and without the WAL the feed would silently lack rows */
+    feed_wrlock(db); /* no large write, drop or retention change is half in the log */
     pthread_mutex_lock(&db->flush_lock);
     int rc = eng_check(db);
     if (rc == 0 && !atomic_load(&db->feed_on)) {
@@ -162,8 +179,11 @@ int eng_feed_enable(eng *db, const feed_opts *o)
         feed_cfg cfg;
         feed_cfg_defaults(&cfg, o);
         feed_dir fd = {db->dirfd, db, db->opt.fsync};
-        if ((rc = feed_dir_enable(&fd, &cfg, floor)) == 0 && (rc = feed_cfg_read(db->dirfd, &db->feed)) == 0 &&
+        if ((rc = feed_dir_enable(&fd, &cfg, floor)) == 0 && (rc = feed_cfg_read(db->dirfd, &cfg)) == 0 &&
             (rc = fslots_open(db)) == 0) {
+            pthread_mutex_lock(&db->feed_lock);
+            db->feed = cfg;
+            pthread_mutex_unlock(&db->feed_lock);
             atomic_store(&db->feed_on, true); /* after FEED is durable: from here a flush renames, not unlinks */
             if ((rc = feed_cleaner_start(db)) != 0)
                 atomic_store(&db->feed_on, false); /* on without a cleaner fills the disk (F18): all or nothing */
@@ -178,6 +198,7 @@ int eng_feed_enable(eng *db, const feed_opts *o)
         rc = feed_cleaner_start(db); /* already on: a cleaner that is missing is started (a no-op when it runs) */
     }
     pthread_mutex_unlock(&db->flush_lock);
+    feed_rwunlock(db);
     return rc;
 }
 
@@ -185,6 +206,7 @@ int eng_feed_disable(eng *db)
 {
     if (db->opt.read_only || db->opt.follow)
         return TSDB_ERR_INVALID;
+    feed_wrlock(db); /* no large write, drop or retention change is half in the log */
     pthread_mutex_lock(&db->flush_lock);
     int rc = eng_check(db);
     if (rc == 0) {
@@ -196,6 +218,7 @@ int eng_feed_disable(eng *db)
         rc = feed_dir_disable(&fd);
     }
     pthread_mutex_unlock(&db->flush_lock);
+    feed_rwunlock(db);
     return rc;
 }
 
@@ -207,6 +230,7 @@ int eng_feed_new_id(eng *db)
 {
     if (db->opt.read_only || db->opt.follow || !db->wal_enabled)
         return TSDB_ERR_INVALID;
+    feed_wrlock(db);
     pthread_mutex_lock(&db->flush_lock);
     int rc = eng_check(db);
     if (rc == 0 && !atomic_load(&db->feed_on))
@@ -235,5 +259,6 @@ int eng_feed_new_id(eng *db)
         }
     }
     pthread_mutex_unlock(&db->flush_lock);
+    feed_rwunlock(db);
     return rc;
 }

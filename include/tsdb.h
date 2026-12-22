@@ -82,10 +82,8 @@ enum {
     TSDB_ERR_ABANDONED = -14,   /* a request that was parked on a stuck volume and discarded its work (ha.md 15.3) */
     TSDB_ERR_DENIED = -16, /* tsdbd: the user holds no right for this (or the series does not exist) */
     TSDB_ERR_AUTH = -17,   /* tsdbd: login failed or is required first */
-    /* -18 and -19 are reserved for the change feed (docs/design-cdc.md): nothing returns them yet; the wire and the
-       clients name them when the feed is built */
-    TSDB_ERR_FEED_GONE = -18,  /* reserved: the feed position asked for is older than the retained log */
-    TSDB_ERR_FEED_RESET = -19, /* reserved: the feed's history was rewritten; the consumer must start again */
+    TSDB_ERR_FEED_GONE = -18,  /* the change feed no longer keeps what follows the position asked for */
+    TSDB_ERR_FEED_RESET = -19, /* the position belongs to another history (feed enabled anew, a restore): start again */
     TSDB_ERR_SUMMARIZED = -20, /* below the series' summary horizon; never applied, never resend (final) */
 };
 
@@ -619,12 +617,117 @@ typedef struct tsdb_feed_info {
     uint64_t max_bytes;
     uint64_t floor_event;   /* every event up to it has been removed */
     uint64_t retained_segments;
-    uint64_t retained_bytes;
+    uint64_t retained_bytes; /* of those segments, and (a writer's handle) of the parts that only the feed still keeps */
+    uint64_t last_event;    /* the newest event on disk (0.14) */
 } tsdb_feed_info;
 int tsdb_feed_enable(tsdb *t, const tsdb_feed_options *opts);
 int tsdb_feed_disable(tsdb *t);
 int tsdb_feed_new_id(tsdb *t);
 int tsdb_feed_info_get(tsdb *t, uint32_t volume, tsdb_feed_info *out);
+
+/* ---- reading the change feed ----
+ * Every write of the database in the order that decides last-write-wins, per volume. Applied in order, each once, they
+ * make a copy that holds what tsdb holds. How rows are applied depends on the series (series_flags, value_type):
+ *  - TSDB_SERIES_UNIQUE_TS: upsert by (series, ts). Applying an event twice changes nothing.
+ *  - without it (the default of tsdb_series_create): a time may hold several rows, so rows are added, never replaced;
+ *  - TSDB_COUNTER: rows are deltas, and those of one time add up.
+ * A delete removes its range. The last two kinds must not get an event twice: store the position in the same transaction as
+ * the event's effect, and leave out what is at or below the stored position of its volume.
+ * An event is returned only once a crash can no longer take the write back. Delivery is at least once: a reader that
+ * starts again from a stored position gets everything after it, with the same numbers.
+ *
+ * Not events: rows that expire by retention (apply the limit: RETENTION events, tsdb_get_retention), summaries of old data
+ * and requantizing, merges, flushes, the creation of a series without rows, and a delete that found no rows.
+ *
+ * tsdb_feed_open checks nothing but its arguments; a position that cannot be served ends its volume at the next
+ * tsdb_feed_next (TSDB_FEED_END). A handle is used by one thread at a time and closed before the database. It works on the
+ * database's writer, not on a read-only handle, a follower or a cluster volume (TSDB_FEED_END with TSDB_ERR_INVALID).
+ * It reads every record of its volumes, whatever it selects. */
+typedef struct tsdb_feed tsdb_feed;
+
+/* A position: every event of `volume` up to `event` is behind it. Store all 24 bytes. */
+typedef struct tsdb_feed_cursor {
+    uint64_t feed_id; /* the history; another one is TSDB_ERR_FEED_RESET */
+    uint64_t event;
+    uint32_t check;   /* of the record that holds `event`: catches numbers that another history used again; 0: none */
+    uint32_t volume;
+} tsdb_feed_cursor;
+
+enum { TSDB_FEED_SEL_ALL = 0, TSDB_FEED_SEL_PREFIX = 1, TSDB_FEED_SEL_NAME = 2, TSDB_FEED_SEL_GLOB = 3 };
+typedef struct tsdb_feed_selector {
+    uint32_t kind; /* TSDB_FEED_SEL_* */
+    const char *pattern;
+} tsdb_feed_selector;
+
+/* Where a volume without a cursor starts. No cursors at all: at now, which is what queries made after tsdb_feed_open
+ * already show. With cursors of other volumes: the reader that stored them did not know this one (it was added while the
+ * reader was away, or no position of it was stored), so it starts at its oldest event and nothing of it is left out in
+ * silence: when events of it are gone already it ends with TSDB_ERR_FEED_GONE. (One that holds none of the `ids` asked
+ * for, without selectors, starts at now.) TSDB_FEED_FROM_OLDEST: every such volume at the oldest event still kept. */
+enum { TSDB_FEED_FROM_OLDEST = 1 };
+
+typedef struct tsdb_feed_opts {
+    const tsdb_sid *ids;                 /* the series wanted: any of these ids, */
+    size_t nids;
+    const tsdb_feed_selector *selectors; /* or a name that one of these matches; with neither, every series */
+    size_t nselectors;
+    const uint32_t *volumes;             /* NULL: every volume, also those added later (from their oldest event) */
+    size_t nvolumes;
+    const tsdb_feed_cursor *cursors;     /* where to go on; of a volume that is not read: TSDB_ERR_INVALID */
+    size_t ncursors;
+    uint32_t flags;
+    /* NULL, or asked for every record of a selected series: 0 leaves it out. Called from tsdb_feed_next. */
+    int (*accept)(void *ctx, tsdb_sid id, const char *name);
+    void *accept_ctx;
+} tsdb_feed_opts;
+
+enum {
+    TSDB_FEED_ROWS = 1,      /* n rows of one series, as written: a time may repeat inside it (series_flags: what it means) */
+    TSDB_FEED_DELETE = 2,    /* [start, end) of the series was deleted (origin REPLACE: its new rows follow) */
+    TSDB_FEED_RETENTION = 3, /* tsdb_set_retention; series TSDB_SID_NONE: the volume's default limit */
+    TSDB_FEED_DROP = 4,      /* tsdb_drop_before(end): partitions wholly before `end` are gone, of every series. A partition
+                              * is 1, 7, 28 or 364 days long, by the series, so rows before `end` may still be there */
+    TSDB_FEED_END = 5,       /* this volume's feed ended with `status`; the others go on. It brings no position to store:
+                              * its feed_id is 0 when the volume could not be reached, which tsdb_feed_open refuses */
+    TSDB_FEED_POS = 8,       /* from tsdbd only (tsdbc_feed): every event of `volume` up to `event` that the selection takes
+                              * has been delivered: {feed_id, event, check, volume} is a cursor to go on from */
+};
+enum { TSDB_FEED_ORIGIN_WAL = 0, TSDB_FEED_ORIGIN_BULK = 1, TSDB_FEED_ORIGIN_REPLACE = 2, TSDB_FEED_ORIGIN_DELETE = 3 };
+
+typedef struct tsdb_feed_event {
+    int32_t kind;       /* TSDB_FEED_ROWS .. */
+    int32_t origin;     /* ROWS, DELETE: TSDB_FEED_ORIGIN_* */
+    int32_t status;     /* END: TSDB_ERR_FEED_GONE, _FEED_RESET, _INVALID (no feed), _UNAVAILABLE, _IO, _CORRUPT ... */
+    int32_t value_type; /* ROWS: the series' type */
+    uint32_t volume;
+    uint32_t check;     /* the cursor of this event: {feed_id, event, check, volume} */
+    uint64_t feed_id;
+    uint64_t event;     /* rises within a volume; numbers are left out */
+    uint64_t group_last; /* the last event of the same large insert or replace (== event: complete); events left out by the
+                            selection count, so compare a position with it, not an event. END and POS too: above event when
+                            they come in the middle of a write */
+    int64_t commit_ms;  /* the server's clock when it was logged */
+    tsdb_sid series;
+    const char *name;   /* of the series; NULL for TSDB_SID_NONE and DROP */
+    size_t n;           /* ROWS, up to 8192 */
+    const int64_t *ts;
+    tsdb_values values; /* ROWS */
+    int64_t start, end; /* DELETE; DROP: end */
+    int64_t limit_ms;   /* RETENTION, 0: none */
+    uint32_t series_flags; /* of the series, as tsdb_series_flags: without TSDB_SERIES_UNIQUE_TS a time may hold several rows */
+    uint32_t reserved;     /* 0 */
+} tsdb_feed_event;
+
+int tsdb_feed_open(tsdb *db, const tsdb_feed_opts *opts, tsdb_feed **out);
+/* The next event: 0 with *ev, whose pointers hold until the next call; TSDB_ERR_STOPPED when none came within timeout_ms
+ * (0: look and return, -1: wait for ever); after the last volume's END, that END's status again. */
+int tsdb_feed_next(tsdb_feed *f, int timeout_ms, tsdb_feed_event *ev);
+/* The positions behind everything tsdb_feed_next has returned (the last event included), one per volume that has not
+ * ended, from tsdb_feed_open on: at most cap of them into cur, their number returned. They also move past events the
+ * selection left out. Store those of all volumes, also of the quiet ones: a reader that stored none of a volume is told
+ * FEED_GONE for it once its oldest events are gone. */
+size_t tsdb_feed_position(tsdb_feed *f, tsdb_feed_cursor *cur, size_t cap);
+void tsdb_feed_close(tsdb_feed *f);
 
 /* ---- writing ----
  * (series, ts) is a unique key, as in ReplacingMergeTree read with FINAL:
@@ -788,10 +891,35 @@ int tsdb_query_agg(tsdb *db, tsdb_sid series, int64_t start, int64_t end, int64_
  * and TSDB_ERR_TOO_MANY_BUCKETS, which counts the buckets computed, differ. */
 typedef enum { TSDB_ASC = 0, TSDB_DESC = 1 } tsdb_order;
 
+/* A filter on the value: only the rows whose value lies in the range take part, as if the others were not in the
+ * query's range. A raw query returns the matching rows; an aggregate (tsdb_bucket, the spread, first and last) is that
+ * of the matching rows, and a bucket without one is not returned; LTTB picks its points from them. A limit counts what
+ * is returned. Both ends are inclusive.
+ *  - TSDB_FILTER_FLOAT: min <= value <= max as doubles; an infinite end is no bound. A NaN end or min > max is
+ *    TSDB_ERR_INVALID. On an int64 series the comparison is exact (int64 values are not rounded to double).
+ *  - TSDB_FILTER_INT: imin <= value <= imax in int64, for bounds past 2^53; INT64_MIN and INT64_MAX are no bound. On a
+ *    float series exact as well.
+ *  - bool and state series can only be compared for equality: min == max (or imin == imax), 0 or 1 for a bool, the
+ *    code of tsdb_state() for a state; anything else is TSDB_ERR_INVALID.
+ * Nulls and NaN values never match. The filter sees the rows a query would return without it: a newer value that does
+ * not match hides the older one it replaced, which does not come back. Granules whose stored minimum and maximum lie
+ * outside the range are skipped, and those wholly inside are aggregated from their statistics, neither one decoded.
+ * Over a summarized interval (tsdb_series_set_summary) only its totals are left: one wholly inside or outside the range
+ * is taken or skipped, one that straddles an end makes the aggregate TSDB_ERR_INVALID. Time-weighted averages and
+ * tsdb_query_resample take no filter (a value left out would be time given to its neighbours). */
+typedef enum { TSDB_FILTER_NONE = 0, TSDB_FILTER_FLOAT = 1, TSDB_FILTER_INT = 2 } tsdb_filter_kind;
+
+typedef struct tsdb_value_filter {
+    tsdb_filter_kind kind;
+    double min, max;    /* TSDB_FILTER_FLOAT */
+    int64_t imin, imax; /* TSDB_FILTER_INT */
+} tsdb_value_filter;
+
 typedef struct tsdb_query_opts {
     tsdb_order order;
-    size_t limit;   /* 0: no limit */
-    uint32_t flags; /* TSDB_QOPT_* */
+    size_t limit;             /* 0: no limit */
+    uint32_t flags;           /* TSDB_QOPT_* */
+    tsdb_value_filter filter; /* zeroed: every value */
 } tsdb_query_opts;
 
 /* tsdb_query_agg with order and limit (opts NULL: as tsdb_query_agg). */
@@ -920,6 +1048,34 @@ int tsdb_query_spread_group(tsdb *db, tsdb_sid series, int64_t start, int64_t en
 int tsdb_query_spread_bounds(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const int64_t *bounds,
                              size_t n, const tsdb_query_opts *opts, tsdb_spread_bucket **out, size_t *nout);
 
+/* ---- the first and the last value of a bucket ----
+ * A bucket as above followed by its first and its last known value in time order, with their timestamps: open, high,
+ * low and close of a candle are first, b.max, b.min and last, and the change of a meter over the bucket is last - first
+ * (exact in ilast - ifirst). Nulls are skipped, NaN values are not (a NaN is reported as the canonical one). Among rows
+ * of one timestamp (tsdb_series_create without TSDB_SERIES_UNIQUE_TS keeps them all) the first is the one written
+ * first and the last the one written last. A bucket without known values has first and last NaN and the rest 0.
+ * int64, counter and bool series: ifirst and ilast are exact, first and last the same as doubles. State series: ifirst
+ * and ilast are the codes, first and last NaN.
+ * Whole granules are answered from their index entry, which stores both ends; only where it does not hold a value
+ * exactly (int64 from 2^53 on, states, NaN, a null at the granule's end) the bucket's first or last granule is decoded.
+ * Over a summarized interval the first value is unknown when the interval began with a null: first is then NaN, ifirst
+ * 0 and first_ts TSDB_TS_MIN.
+ * Arguments, order, limit and filter as in tsdb_query_agg_ex, tsdb_query_group_ex and tsdb_query_bounds; opts may be
+ * NULL. Free with free(). */
+typedef struct tsdb_first_last_bucket {
+    tsdb_bucket b;
+    int64_t first_ts, last_ts;
+    double first, last;
+    int64_t ifirst, ilast;
+} tsdb_first_last_bucket;
+
+int tsdb_query_first_last(tsdb *db, tsdb_sid series, int64_t start, int64_t end, int64_t interval_ms,
+                          const tsdb_query_opts *opts, tsdb_first_last_bucket **out, size_t *nout);
+int tsdb_query_first_last_group(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const tsdb_group *group,
+                                const tsdb_query_opts *opts, tsdb_first_last_bucket **out, size_t *nout);
+int tsdb_query_first_last_bounds(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const int64_t *bounds,
+                                 size_t n, const tsdb_query_opts *opts, tsdb_first_last_bucket **out, size_t *nout);
+
 /* ---- time-weighted averages ----
  * For sensors that report irregularly or only on change, a plain average
  * weights every reading the same; a time-weighted average weights each value
@@ -989,6 +1145,47 @@ int tsdb_query_twa_group(tsdb *db, tsdb_sid series, int64_t start, int64_t end, 
 int tsdb_query_twa_bounds(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const int64_t *bounds, size_t n,
                           const tsdb_twa_opts *opts, tsdb_twa_bucket **out, size_t *nout);
 
+/* ---- resampling onto a regular grid ----
+ * One value for each time start, start + step_ms, ... below end (step_ms 0: for start alone), made from the readings
+ * around it. It rebuilds a regular series from one that is stored on change (TSDB_LOSSY_DEADBAND and
+ * TSDB_LOSSY_SWINGDOOR, or a sensor that reports by itself), and puts series of different rates on one time axis.
+ *  - TSDB_RESAMPLE_PREVIOUS: the last reading at or before the time (it holds until the next one).
+ *  - TSDB_RESAMPLE_NEAREST: the reading nearest in time, the earlier of two equally near.
+ *  - TSDB_RESAMPLE_LINEAR: on the line between the readings on either side (what a swinging-door series promises).
+ *  - TSDB_RESAMPLE_PCHIP: a smooth curve through the readings that never leaves the range of the two around it
+ *    (Fritsch-Butland slopes, as scipy's PchipInterpolator).
+ *  - TSDB_RESAMPLE_AKIMA: a smooth curve that follows bends more closely and may overshoot (Akima 1970, as scipy's
+ *    Akima1DInterpolator).
+ * PREVIOUS and NEAREST return values of the series' own type; the others return float64, and are TSDB_ERR_INVALID for
+ * bool and state series. A time that has a reading gets that reading.
+ * Every time of the grid is returned, with a null where there is no value: before the first reading, after the last one
+ * (except PREVIOUS and NEAREST), next to a reading that is null, and where the readings are more than max_gap_ms apart
+ * (0: any distance; for PREVIOUS and NEAREST the distance from the time to its reading). A curve begins and ends at
+ * such a place. Readings outside [start, end) are used as well, so the values do not depend on where the range is
+ * cut; expired and deleted rows are no readings. Of several rows with one timestamp the one written last is the reading.
+ * Over a summarized interval only its first and last rows are left to be readings.
+ * int64 and counter values are rounded to double by the last three methods. order and limit choose the times (limit
+ * counts nulls too), before anything is read for the others. More than 4 Mi times are TSDB_ERR_TOO_MANY_BUCKETS.
+ * All readings of a call are of one instant. fn, its columns and its return value are as in tsdb_query_values. */
+typedef enum {
+    TSDB_RESAMPLE_PREVIOUS = 0,
+    TSDB_RESAMPLE_NEAREST = 1,
+    TSDB_RESAMPLE_LINEAR = 2,
+    TSDB_RESAMPLE_PCHIP = 3,
+    TSDB_RESAMPLE_AKIMA = 4
+} tsdb_resample_method;
+
+typedef struct tsdb_resample_opts {
+    tsdb_resample_method method;
+    int64_t max_gap_ms;
+    tsdb_order order;
+    size_t limit;   /* 0: no limit */
+    uint32_t flags; /* TSDB_QOPT_* */
+} tsdb_resample_opts;
+
+int tsdb_query_resample(tsdb *db, tsdb_sid series, int64_t start, int64_t end, int64_t step_ms,
+                        const tsdb_resample_opts *opts, tsdb_values_fn fn, void *ctx);
+
 /* ---- many series in one call ----
  * tsdb_query_multi answers series[0 .. n-1] with one query each, as the single-series function of q->kind would
  * (the same arguments, results, statuses and statistics), on up to `threads` threads of the database's query
@@ -997,14 +1194,17 @@ int tsdb_query_twa_bounds(tsdb *db, tsdb_sid series, int64_t start, int64_t end,
  *  - BUCKETS, SPREAD, TWA: with bounds (nbounds > 0) tsdb_query_bounds, _spread_bounds, _twa_bounds; else with a
  *    group tsdb_query_group_local, _spread_group_local, _twa_group_local (any zone); else tsdb_query_agg_ex,
  *    _spread, _twa with interval_ms (0: one bucket). TWA takes q->twa (its order and limit), the others q->opts.
+ *    FIRST_LAST likewise with tsdb_query_first_last_bounds, _group_local and tsdb_query_first_last.
+ *  - RESAMPLE: tsdb_query_resample with interval_ms as the step and q->resample; it sends rows as VALUES does.
  *  - starts, ends, intervals: per-series values instead of start, end and interval_ms where not NULL.
  *  - trim (with bounds): TSDB_MULTI_TRIM_LO starts series i's bounds at the last one at or before its first row
  *    in range, TSDB_MULTI_TRIM_HI ends them at the last one at or before its last row (a series without rows then
  *    has no buckets). That is what a client does for local periods, so one union of bounds serves every series.
  *    The whole bounds must strictly increase, trimmed or not; if they do not, every series answers TSDB_ERR_INVALID.
- * Calls to fn: VALUES and LTTB send rows (ts, values in the API widths, valid as in tsdb_values) in one or more
+ * Calls to fn: VALUES, LTTB and RESAMPLE send rows (ts, values in the API widths, valid as in tsdb_values) in one or more
  * calls with last = 0 and then one with n = 0 and last = 1, or all of them in one call with last = 1; the other
- * kinds send one call with `buckets` pointing at n tsdb_bucket, tsdb_spread_bucket or tsdb_twa_bucket. status is
+ * kinds send one call with `buckets` pointing at n tsdb_bucket, tsdb_spread_bucket, tsdb_twa_bucket or
+ * tsdb_first_last_bucket. status is
  * the series' error (n = 0, last = 1): one series failing does not end the call. Rows sent for a series before
  * its error status are not an answer: drop them (whether any come first depends on timing). An unknown id has
  * status 0 and no rows; a malformed one (bits 48-63 set, a zero volume field) TSDB_ERR_INVALID. The pointers are
@@ -1026,6 +1226,8 @@ typedef enum {
     TSDB_MULTI_SPREAD,
     TSDB_MULTI_TWA,
     TSDB_MULTI_LTTB,
+    TSDB_MULTI_FIRST_LAST,
+    TSDB_MULTI_RESAMPLE,
 } tsdb_multi_kind;
 
 #define TSDB_MULTI_TRIM_LO 1u
@@ -1044,6 +1246,7 @@ typedef struct tsdb_multi_query {
     unsigned trim;
     size_t threshold; /* LTTB */
     tsdb_twa_opts twa;
+    tsdb_resample_opts resample; /* RESAMPLE */
 } tsdb_multi_query;
 
 typedef struct tsdb_series_result {
@@ -1052,9 +1255,9 @@ typedef struct tsdb_series_result {
     int status;
     int last; /* the series' last call */
     size_t n;
-    const int64_t *ts;  /* VALUES, LTTB */
-    tsdb_values values; /* VALUES, LTTB */
-    const void *buckets; /* BUCKETS, SPREAD, TWA */
+    const int64_t *ts;  /* VALUES, LTTB, RESAMPLE */
+    tsdb_values values; /* VALUES, LTTB, RESAMPLE */
+    const void *buckets; /* BUCKETS, SPREAD, TWA, FIRST_LAST */
 } tsdb_series_result;
 
 typedef int (*tsdb_multi_fn)(void *ctx, const tsdb_series_result *r);
@@ -1417,6 +1620,14 @@ typedef enum tsdb_struct_kind {
     TSDB_STRUCT_MULTI_OPTS = 14,
     TSDB_STRUCT_LATEST = 15,
     TSDB_STRUCT_LATEST_OPTS = 16,
+    TSDB_STRUCT_VALUE_FILTER = 17,
+    TSDB_STRUCT_FIRST_LAST_BUCKET = 18,
+    TSDB_STRUCT_RESAMPLE_OPTS = 19,
+    TSDB_STRUCT_FEED_CURSOR = 20,
+    TSDB_STRUCT_FEED_OPTS = 21,
+    TSDB_STRUCT_FEED_EVENT = 22,
+    TSDB_STRUCT_FEED_OPTIONS = 23,
+    TSDB_STRUCT_FEED_INFO = 24,
 } tsdb_struct_kind;
 size_t tsdb_struct_size(int kind);
 
@@ -1425,6 +1636,8 @@ size_t tsdb_struct_size(int kind);
  * number they were written for when they load the library and refuse another.
  *
  * History:
+ *  10: tsdb_query_opts.filter (the struct grows, and tsdb_multi_query with it, which also gains resample),
+ *      tsdb_query_first_last, _group, _bounds, tsdb_query_resample, two more kinds of tsdb_query_multi
  *   9: opt-in lossy compression query error bounds (tsdb_query_stats grows to 128 bytes:
  *      max_abs_error, max_rel_error, lossy_flags + pad, rows_from_summary, granules_from_summary),
  *      tsdb_query_opts.flags, tsdb_twa_opts.flags, tsdb_series_create_lossy_history,
@@ -1438,7 +1651,7 @@ size_t tsdb_struct_size(int kind);
  *   4: statistics (tsdb_options.stats and stats_sweep_mb_s; design-stats.md steps 1-2)
  *   3: tsdb_options.insert_zstd_level (the struct grows by 8)
  *   2: tsdb_options.pin_index (in what was padding) */
-#define TSDB_ABI_VERSION 9
+#define TSDB_ABI_VERSION 10
 int tsdb_abi_version(void);
 
 /* ---- storage domains and their health (docs/ha.md 15.2) ----

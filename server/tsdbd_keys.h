@@ -96,6 +96,7 @@ static const struct cfg_key tsdbd_keys[] = {
     /* query */
     CK_I("query.threads", "query-threads", "", "Threads one tsdbd uses for queries. Default: the number of CPUs."),
     CK_I("query.request.threads", "request-threads", "", "Most threads one request may use. Default: all of them."),
+    CK_I("feed.streams", "feed-streams", "64", "Most change feed streams served at once; each keeps a worker thread."),
     CK_I("query.multi.max.rows", "multi-max-rows", "268435456", "Most rows one QUERY_MULTI answer may carry."),
     CK_I("query.lttb.max.threshold", "lttb-max-threshold", "16777216", "Most points an LTTB query may ask for."),
     /* metrics */

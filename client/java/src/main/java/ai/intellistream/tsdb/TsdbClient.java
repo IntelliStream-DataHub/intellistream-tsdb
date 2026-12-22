@@ -20,7 +20,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 import jdk.net.ExtendedSocketOptions;
@@ -1409,22 +1411,65 @@ public final class TsdbClient implements AutoCloseable {
      */
     public Points queryPoints(long series, long start, long end, Order order, long limit) throws TsdbException {
         if (!opts.reconnectOptions().isEnabled())
-            return queryPointsDirect(series, start, end, order, limit);
-        return readWithReconnect(() -> queryPointsDirect(series, start, end, order, limit));
+            return queryPointsDirect(series, start, end, order, limit, null);
+        return readWithReconnect(() -> queryPointsDirect(series, start, end, order, limit, null));
     }
 
-    private Points queryPointsDirect(long series, long start, long end, Order order, long limit) throws TsdbException {
-        Objects.requireNonNull(order, "order");
-        if (limit < 0)
-            throw new IllegalArgumentException("negative limit");
+    /**
+     * Returns the points of a series in {@code [start, end)} using the given {@link QueryOptions}: with
+     * {@link QueryOptions#filter} only those whose value matches (the limit counts matching points).
+     *
+     * @param series the series id
+     * @param start the first timestamp included
+     * @param end the first timestamp excluded
+     * @param queryOpts order, limit and filter
+     * @return the points
+     * @throws TsdbException as {@link #queryPoints(long, long, long, Order, long)}, or {@link Status#ERR_INVALID} for
+     *     a filter the series' type does not allow or a server older than protocol version 18
+     */
+    public Points queryPoints(long series, long start, long end, QueryOptions queryOpts) throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
+        return readWithReconnect(() -> queryPointsDirect(series, start, end, queryOpts.order(), queryOpts.limit(),
+                queryOpts.filter()));
+    }
+
+    /**
+     * Sends QUERY_RAW, QUERY_VALUES or, with its {@code threshold}, QUERY_LTTB: the order and limit only where they
+     * are not the defaults, or where a filter record follows them.
+     */
+    private void rowsSend(byte op, long series, long start, long end, long threshold, Order order, long limit,
+                          ValueFilter filter) throws TsdbException {
         checkId(series);
-        request();
-        boolean hasOpts = order != Order.ASC || limit != 0;
-        begin(Protocol.OP_QUERY_RAW, hasOpts ? 33 : 24);
+        if (filter != null)
+            requireV18("a value filter");
+        boolean hasOpts = order != Order.ASC || limit != 0 || filter != null;
+        boolean lttb = op == Protocol.OP_QUERY_LTTB;
+        begin(op, (hasOpts ? 33 : 24) + (lttb ? 8 : 0) + (filter != null ? Protocol.FILTER_REC : 0));
         out.putLong(series).putLong(start).putLong(end);
+        if (lttb)
+            out.putLong(threshold);
         if (hasOpts)
             out.put((byte) (order == Order.DESC ? 1 : 0)).putLong(limit);
+        putFilter(out, filter);
         send();
+    }
+
+    /** The filter record, nothing for null. */
+    private static void putFilter(ByteBuffer b, ValueFilter f) {
+        if (f == null)
+            return;
+        if (f.exact())
+            b.put((byte) 2).putLong(f.imin()).putLong(f.imax());
+        else
+            b.put((byte) 1).putDouble(f.min()).putDouble(f.max());
+    }
+
+    private Points queryPointsDirect(long series, long start, long end, Order order, long limit, ValueFilter filter)
+            throws TsdbException {
+        checkOpts(order, limit);
+        checkId(series);
+        request();
+        rowsSend(Protocol.OP_QUERY_RAW, series, start, end, 0, order, limit, filter);
         int st = frame();
         if (bodyLen == 0 && st != 0) {
             endReply();
@@ -1519,12 +1564,30 @@ public final class TsdbClient implements AutoCloseable {
      */
     public boolean queryRaw(long series, long start, long end, Order order, long limit, RawConsumer consumer)
             throws TsdbException {
+        return queryRaw(series, start, end, new QueryOptions(order, limit), consumer);
+    }
+
+    /**
+     * As {@link #queryRaw(long, long, long, Order, long, RawConsumer)} using the given {@link QueryOptions}: with
+     * {@link QueryOptions#filter} only the points whose value matches.
+     *
+     * @param series the series id
+     * @param start the first timestamp included
+     * @param end the first timestamp excluded
+     * @param queryOpts order, limit and filter
+     * @param consumer receives the chunks
+     * @return {@code true} if every point was delivered, {@code false} if the consumer stopped early
+     * @throws TsdbException if the query fails
+     */
+    public boolean queryRaw(long series, long start, long end, QueryOptions queryOpts, RawConsumer consumer)
+            throws TsdbException {
         Objects.requireNonNull(consumer, "consumer");
-        return raw(series, start, end, order, limit, (b, n) -> {
-            if (chunkTs.length < n) {
+        Objects.requireNonNull(queryOpts, "queryOpts");
+        return raw(series, start, end, queryOpts, (b, n) -> {
+            if (chunkTs.length < n)
                 chunkTs = new long[n];
+            if (chunkValues.length < n) /* on its own: queryValues grows chunkTs alone */
                 chunkValues = Values.alloc(n);
-            }
             getLongs(b, chunkTs, 0, n);
             Values.get(b, chunkValues, 0, n);
             return consumer.accept(chunkTs, chunkValues, n);
@@ -1566,18 +1629,10 @@ public final class TsdbClient implements AutoCloseable {
         }
     }
 
-    private boolean raw(long series, long start, long end, Order order, long limit, Sink sink) throws TsdbException {
-        Objects.requireNonNull(order, "order");
-        if (limit < 0)
-            throw new IllegalArgumentException("negative limit");
+    private boolean raw(long series, long start, long end, QueryOptions q, Sink sink) throws TsdbException {
         checkId(series);
         request();
-        boolean opts = order != Order.ASC || limit != 0;
-        begin(Protocol.OP_QUERY_RAW, opts ? 33 : 24);
-        out.putLong(series).putLong(start).putLong(end);
-        if (opts)
-            out.put((byte) (order == Order.DESC ? 1 : 0)).putLong(limit);
-        send();
+        rowsSend(Protocol.OP_QUERY_RAW, series, start, end, 0, q.order(), q.limit(), q.filter());
         boolean stopped = false;
         RuntimeException thrown = null;
         for (;;) {
@@ -1628,8 +1683,8 @@ public final class TsdbClient implements AutoCloseable {
      */
     public List<Bucket> queryAgg(long series, long start, long end, long intervalMs) throws TsdbException {
         if (!opts.reconnectOptions().isEnabled())
-            return buckets(series, start, end, intervalMs, null, "", Order.ASC, 0, false);
-        return readWithReconnect(() -> buckets(series, start, end, intervalMs, null, "", Order.ASC, 0, false));
+            return buckets(series, start, end, intervalMs, null, QueryOptions.defaults());
+        return readWithReconnect(() -> buckets(series, start, end, intervalMs, null, QueryOptions.defaults()));
     }
 
     /**
@@ -1648,8 +1703,8 @@ public final class TsdbClient implements AutoCloseable {
     public List<Bucket> queryAgg(long series, long start, long end, long intervalMs, Order order, long limit)
             throws TsdbException {
         if (!opts.reconnectOptions().isEnabled())
-            return buckets(series, start, end, intervalMs, null, "", order, limit, false);
-        return readWithReconnect(() -> buckets(series, start, end, intervalMs, null, "", order, limit, false));
+            return buckets(series, start, end, intervalMs, null, new QueryOptions(order, limit));
+        return readWithReconnect(() -> buckets(series, start, end, intervalMs, null, new QueryOptions(order, limit)));
     }
 
     /**
@@ -1667,10 +1722,8 @@ public final class TsdbClient implements AutoCloseable {
             throws TsdbException {
         Objects.requireNonNull(queryOpts, "queryOpts");
         if (!opts.reconnectOptions().isEnabled())
-            return buckets(series, start, end, intervalMs, null, "", queryOpts.order(), queryOpts.limit(),
-                    queryOpts.approximate());
-        return readWithReconnect(() -> buckets(series, start, end, intervalMs, null, "", queryOpts.order(),
-                queryOpts.limit(), queryOpts.approximate()));
+            return buckets(series, start, end, intervalMs, null, queryOpts);
+        return readWithReconnect(() -> buckets(series, start, end, intervalMs, null, queryOpts));
     }
 
     /**
@@ -1725,18 +1778,27 @@ public final class TsdbClient implements AutoCloseable {
     public List<Bucket> queryGroup(long series, long start, long end, Group group, QueryOptions queryOpts)
             throws TsdbException {
         Objects.requireNonNull(queryOpts, "queryOpts");
-        int approx = approxFields(queryOpts.approximate(), "queryGroup(approximate)");
         return readWithReconnect(() -> {
             request();
             if (group == null || group.utc())
-                return buckets(series, start, end, 0, group, "", queryOpts.order(), queryOpts.limit(),
-                        queryOpts.approximate());
+                return buckets(series, start, end, 0, group, queryOpts);
+            queryFields(queryOpts, 0);
             long[] bounds = localBounds(series, start, end, group, false);
             if (bounds == null)
-                return Collections.emptyList();
-            boundsSend(series, start, end, bounds, queryOpts.order(), queryOpts.limit(), approx);
+                return noRows(series, start, end, queryOpts);
+            boundsSend(series, start, end, bounds, queryOpts, 0);
             return bucketsReply("QUERY_BOUNDS");
         });
+    }
+
+    /**
+     * The answer of {@link #localBounds} without rows: none. The server has not seen the filter then: one that the
+     * series' type refuses is refused here too, as with rows.
+     */
+    private <T> List<T> noRows(long series, long start, long end, QueryOptions q) throws TsdbException {
+        if (q.filter() != null)
+            values(series, start, end, new QueryOptions(Order.ASC, 1).filter(q.filter()), (b, type, n, valid) -> true);
+        return Collections.emptyList();
     }
 
     /**
@@ -1754,7 +1816,7 @@ public final class TsdbClient implements AutoCloseable {
                 continue;
             int j = i;
             found[j] = false;
-            values(series, start, end, i == 0 ? Order.ASC : Order.DESC, 1, (b, type, n, valid) -> {
+            values(series, start, end, new QueryOptions(i == 0 ? Order.ASC : Order.DESC, 1), (b, type, n, valid) -> {
                 if (n > 0) {
                     edge[j] = b.getLong(b.position());
                     found[j] = true;
@@ -1835,58 +1897,69 @@ public final class TsdbClient implements AutoCloseable {
         Objects.requireNonNull(queryOpts, "queryOpts");
         if (bounds.length == 0 || bounds.length > MAX_BOUNDS)
             throw new IllegalArgumentException(bounds.length + " bounds: 1 to " + MAX_BOUNDS + " fit in a request");
-        int approx = approxFields(queryOpts.approximate(), "queryBounds(approximate)");
         return readWithReconnect(() -> {
             request();
-            boundsSend(series, start, end, bounds, queryOpts.order(), queryOpts.limit(), approx);
+            boundsSend(series, start, end, bounds, queryOpts, 0);
             return bucketsReply("QUERY_BOUNDS");
         });
     }
 
     /** Sends QUERY_BOUNDS, with the {@code fields} byte when it is not 0. */
-    private void boundsSend(long series, long start, long end, long[] bounds, Order order, long limit, int fields)
+    private void boundsSend(long series, long start, long end, long[] bounds, QueryOptions q, int base)
             throws TsdbException {
         checkId(series);
-        begin(Protocol.OP_QUERY_BOUNDS, 37 + (long) bounds.length * Long.BYTES + (fields != 0 ? 1 : 0));
+        int fields = queryFields(q, base);
+        begin(Protocol.OP_QUERY_BOUNDS, 37 + (long) bounds.length * Long.BYTES + fieldsLen(fields));
         out.putLong(series).putLong(start).putLong(end);
-        out.put((byte) (order == Order.DESC ? 1 : 0)).putLong(limit).putInt(bounds.length);
+        out.put((byte) (q.order() == Order.DESC ? 1 : 0)).putLong(q.limit()).putInt(bounds.length);
         putLongs(bounds, 0, bounds.length);
-        if (fields != 0)
-            out.put((byte) fields);
+        if (fields != 0) /* the bounds may have filled the buffer to its last byte */
+            space(1).put((byte) fields);
+        if (q.filter() != null) /* only then: no flush in the middle of a frame that fits */
+            putFilter(space(Protocol.FILTER_REC), q.filter());
         send();
     }
 
-    private int approxFields(boolean approximate, String what) throws TsdbException {
-        if (!approximate)
-            return 0;
-        requireV17(what);
-        return Protocol.QFIELDS_APPROX;
+    /**
+     * The {@code fields} byte of a bucket query: {@code base} (the spread, or first and last) and what {@code q} asks
+     * for. A server that does not know one of them is not asked.
+     */
+    private int queryFields(QueryOptions q, int base) throws TsdbException {
+        if (q.approximate())
+            requireV17("an approximate summary query");
+        if (q.filter() != null)
+            requireV18("a value filter");
+        if ((base & Protocol.QFIELDS_FIRST_LAST) != 0)
+            requireV18("first and last");
+        return base | (q.approximate() ? Protocol.QFIELDS_APPROX : 0)
+                | (q.filter() != null ? Protocol.QFIELDS_FILTER : 0);
+    }
+
+    private static int fieldsLen(int fields) {
+        return (fields != 0 ? 1 : 0) + ((fields & Protocol.QFIELDS_FILTER) != 0 ? Protocol.FILTER_REC : 0);
     }
 
     /** QUERY_BUCKETS: fixed intervals (group null) or calendar groups, with f64 min/max and exact integers. */
-    private List<Bucket> buckets(long series, long start, long end, long interval, Group group, String zone,
-                                 Order order, long limit, boolean approximate) throws TsdbException {
-        Objects.requireNonNull(order, "order");
-        if (limit < 0)
-            throw new IllegalArgumentException("negative limit");
-        int fields = approxFields(approximate, "approximate summary query");
-        byte[] z = utf8(zone, "timezone");
+    private List<Bucket> buckets(long series, long start, long end, long interval, Group group, QueryOptions q)
+            throws TsdbException {
         request();
-        bucketsSend(series, start, end, interval, group, z, order, limit, fields);
+        bucketsSend(series, start, end, interval, group, q, 0);
         return bucketsReply("QUERY_BUCKETS");
     }
 
     /** Sends QUERY_BUCKETS, with the {@code fields} byte when it is not 0. */
-    private void bucketsSend(long series, long start, long end, long interval, Group group, byte[] z, Order order,
-                             long limit, int fields) throws TsdbException {
+    private void bucketsSend(long series, long start, long end, long interval, Group group, QueryOptions q, int base)
+            throws TsdbException {
         checkId(series);
-        begin(Protocol.OP_QUERY_BUCKETS, 48 + z.length + (fields != 0 ? 1 : 0));
+        int fields = queryFields(q, base);
+        begin(Protocol.OP_QUERY_BUCKETS, 48 + fieldsLen(fields));
         out.putLong(series).putLong(start).putLong(end).putLong(interval);
         out.put((byte) (group != null ? group.unit().code : 0)).putInt(group != null ? group.count() : 0);
-        out.put((byte) (order == Order.DESC ? 1 : 0)).putLong(limit);
-        out.putShort((short) z.length).put(z);
+        out.put((byte) (q.order() == Order.DESC ? 1 : 0)).putLong(q.limit());
+        out.putShort((short) 0); /* no zone: UTC (others come as bounds) */
         if (fields != 0)
             out.put((byte) fields);
+        putFilter(out, q.filter());
         send();
     }
 
@@ -1927,22 +2000,64 @@ public final class TsdbClient implements AutoCloseable {
                 in.getLong(), in.getLong());
     }
 
-    /** The reply of QUERY_BUCKETS or QUERY_BOUNDS with {@link Protocol#SPREAD}: u32 n, n buckets of 104 bytes. */
-    private List<SpreadBucket> spreadReply(String what) throws TsdbException {
+    /** The reply of QUERY_BUCKETS or QUERY_BOUNDS with more than a plain bucket per row: u32 n, n rows. */
+    private <T> List<T> wideReply(String what, int row, BucketKind<T> k) throws TsdbException {
         int st = frame();
         if (st != 0) {
             endReply();
             throw error(st);
         }
         int n = bodyLen >= 4 ? in.getInt() : -1;
-        if (n < 0 || bodyLen != 4 + (long) n * Protocol.SPREAD_ROW)
+        if (n < 0 || bodyLen != 4 + (long) n * row)
             throw lost(Status.ERR_CORRUPT, what + " reply of " + bodyLen + " bytes");
-        SpreadBucket[] b = new SpreadBucket[n];
+        @SuppressWarnings("unchecked")
+        T[] b = (T[]) new Object[n];
         for (int i = 0; i < n; i++)
-            b[i] = new SpreadBucket(readBucket(), in.getDouble(), in.getDouble(), in.getDouble(), in.getDouble(),
-                    in.getDouble());
+            b[i] = k.read();
         endReply();
         return Collections.unmodifiableList(Arrays.asList(b));
+    }
+
+    /** Fixed intervals with the spread, or with the first and last value, of each bucket. */
+    private <T> List<T> wideEvery(long series, long start, long end, long intervalMs, QueryOptions q, int base, int row,
+                                  BucketKind<T> k) throws TsdbException {
+        Objects.requireNonNull(q, "queryOpts");
+        if (intervalMs < 0) /* as the C and Rust clients: the server's status, without asking it */
+            throw new TsdbException(Status.ERR_INVALID, "negative interval", null);
+        return readWithReconnect(() -> {
+            request();
+            bucketsSend(series, start, end, intervalMs, null, q, base);
+            return wideReply("QUERY_BUCKETS", row, k);
+        });
+    }
+
+    private <T> List<T> wideGroup(long series, long start, long end, Group group, QueryOptions q, int base, int row,
+                                  BucketKind<T> k) throws TsdbException {
+        Objects.requireNonNull(q, "queryOpts");
+        return readWithReconnect(() -> {
+            request();
+            if (group == null || group.utc()) {
+                bucketsSend(series, start, end, 0, group, q, base);
+                return wideReply("QUERY_BUCKETS", row, k);
+            }
+            queryFields(q, base); /* before the probes: an older server gets nothing at all */
+            long[] bounds = localBounds(series, start, end, group, false);
+            if (bounds == null)
+                return noRows(series, start, end, q);
+            boundsSend(series, start, end, bounds, q, base);
+            return wideReply("QUERY_BOUNDS", row, k);
+        });
+    }
+
+    private <T> List<T> wideBounds(long series, long start, long end, long[] bounds, QueryOptions q, int base, int row,
+                                   BucketKind<T> k) throws TsdbException {
+        checkBounds(bounds);
+        Objects.requireNonNull(q, "queryOpts");
+        return readWithReconnect(() -> {
+            request();
+            boundsSend(series, start, end, bounds, q, base);
+            return wideReply("QUERY_BOUNDS", row, k);
+        });
     }
 
     // ------------------------------------------------------------------ spread
@@ -1993,16 +2108,7 @@ public final class TsdbClient implements AutoCloseable {
      */
     public List<SpreadBucket> querySpread(long series, long start, long end, long intervalMs, QueryOptions queryOpts)
             throws TsdbException {
-        Objects.requireNonNull(queryOpts, "queryOpts");
-        if (intervalMs < 0) /* as the C and Rust clients: the server's status, without asking it */
-            throw new TsdbException(Status.ERR_INVALID, "negative interval", null);
-        int fields = Protocol.SPREAD | approxFields(queryOpts.approximate(), "querySpread(approximate)");
-        return readWithReconnect(() -> {
-            request();
-            bucketsSend(series, start, end, intervalMs, null, new byte[0], queryOpts.order(), queryOpts.limit(),
-                    fields);
-            return spreadReply("QUERY_BUCKETS");
-        });
+        return wideEvery(series, start, end, intervalMs, queryOpts, Protocol.SPREAD, Protocol.SPREAD_ROW, spreadKind);
     }
 
     /**
@@ -2037,20 +2143,7 @@ public final class TsdbClient implements AutoCloseable {
      */
     public List<SpreadBucket> querySpreadGroup(long series, long start, long end, Group group, QueryOptions queryOpts)
             throws TsdbException {
-        Objects.requireNonNull(queryOpts, "queryOpts");
-        int fields = Protocol.SPREAD | approxFields(queryOpts.approximate(), "querySpreadGroup(approximate)");
-        return readWithReconnect(() -> {
-            request();
-            if (group == null || group.utc()) {
-                bucketsSend(series, start, end, 0, group, new byte[0], queryOpts.order(), queryOpts.limit(), fields);
-                return spreadReply("QUERY_BUCKETS");
-            }
-            long[] bounds = localBounds(series, start, end, group, false);
-            if (bounds == null)
-                return Collections.emptyList();
-            boundsSend(series, start, end, bounds, queryOpts.order(), queryOpts.limit(), fields);
-            return spreadReply("QUERY_BOUNDS");
-        });
+        return wideGroup(series, start, end, group, queryOpts, Protocol.SPREAD, Protocol.SPREAD_ROW, spreadKind);
     }
 
     /**
@@ -2086,14 +2179,110 @@ public final class TsdbClient implements AutoCloseable {
      */
     public List<SpreadBucket> querySpreadBounds(long series, long start, long end, long[] bounds,
                                                 QueryOptions queryOpts) throws TsdbException {
-        checkBounds(bounds);
-        Objects.requireNonNull(queryOpts, "queryOpts");
-        int fields = Protocol.SPREAD | approxFields(queryOpts.approximate(), "querySpreadBounds(approximate)");
+        return wideBounds(series, start, end, bounds, queryOpts, Protocol.SPREAD, Protocol.SPREAD_ROW, spreadKind);
+    }
+
+    // --------------------------------------------------------- first and last
+
+    /**
+     * Aggregates a series over {@code [start, end)} in fixed intervals with the first and the last value of each
+     * bucket: candles (open, high, low, close) and the change of a meter. Protocol version 18.
+     *
+     * @param series the series id
+     * @param start the first timestamp included
+     * @param end the first timestamp excluded
+     * @param intervalMs the bucket length in ms; 0 for a single bucket starting at {@code start}
+     * @param queryOpts order, limit, approximate summary options and filter
+     * @return the buckets with rows
+     * @throws TsdbException with {@link Status#ERR_INVALID} for a negative interval or a server older than version 18
+     */
+    public List<FirstLastBucket> queryFirstLast(long series, long start, long end, long intervalMs,
+                                                QueryOptions queryOpts) throws TsdbException {
+        return wideEvery(series, start, end, intervalMs, queryOpts, Protocol.QFIELDS_FIRST_LAST,
+                Protocol.FIRST_LAST_ROW, firstLastKind);
+    }
+
+    /**
+     * The first and last value in calendar buckets, as {@link #queryGroup(long, long, long, Group, QueryOptions)}
+     * groups.
+     *
+     * @param series the series id
+     * @param start the first timestamp included
+     * @param end the first timestamp excluded
+     * @param group the calendar grouping, or {@code null} for one bucket over the whole range
+     * @param queryOpts order, limit, approximate summary options and filter
+     * @return the buckets with rows
+     * @throws TsdbException as {@link #queryFirstLast}
+     */
+    public List<FirstLastBucket> queryFirstLastGroup(long series, long start, long end, Group group,
+                                                     QueryOptions queryOpts) throws TsdbException {
+        return wideGroup(series, start, end, group, queryOpts, Protocol.QFIELDS_FIRST_LAST, Protocol.FIRST_LAST_ROW,
+                firstLastKind);
+    }
+
+    /**
+     * The first and last value in buckets that begin at the given UTC instants, as
+     * {@link #queryBounds(long, long, long, long[], QueryOptions)}.
+     *
+     * @param series the series id
+     * @param start the first timestamp included
+     * @param end the first timestamp excluded
+     * @param bounds the bucket starts in ms since the epoch, strictly increasing; at least one
+     * @param queryOpts order, limit, approximate summary options and filter
+     * @return the buckets with rows
+     * @throws TsdbException as {@link #queryFirstLast}
+     * @throws IllegalArgumentException if there are no bounds or too many
+     */
+    public List<FirstLastBucket> queryFirstLastBounds(long series, long start, long end, long[] bounds,
+                                                      QueryOptions queryOpts) throws TsdbException {
+        return wideBounds(series, start, end, bounds, queryOpts, Protocol.QFIELDS_FIRST_LAST, Protocol.FIRST_LAST_ROW,
+                firstLastKind);
+    }
+
+    // -------------------------------------------------------------- resampling
+
+    /**
+     * One value for each time {@code start}, {@code start + stepMs}, ... below {@code end}, made from the readings
+     * around it: a regular series again from one stored on change, and series of different rates on one time axis.
+     * Every time of the grid is returned, with a null where there is no value: before the first reading, after the last
+     * one (except {@link ResampleMethod#PREVIOUS} and {@link ResampleMethod#NEAREST}), next to a reading that is null,
+     * and where the readings are more than {@link ResampleOptions#maxGapMs} apart. Readings outside the range are used
+     * as well. Protocol version 18.
+     *
+     * @param series the series id
+     * @param start the first time of the grid
+     * @param end the end of the grid, excluded
+     * @param stepMs the distance between two times in ms; 0 for {@code start} alone
+     * @param o the method, the longest gap, order and limit
+     * @return the times and their values: of the series' type for PREVIOUS and NEAREST, else float64
+     * @throws TsdbException with {@link Status#ERR_INVALID} for a negative step, a bool or state series with a method
+     *     that computes values, or a server older than version 18; {@link Status#ERR_TOO_MANY_BUCKETS} for more than
+     *     4 Mi times
+     */
+    public ValuePoints queryResample(long series, long start, long end, long stepMs, ResampleOptions o)
+            throws TsdbException {
+        Objects.requireNonNull(o, "options");
         return readWithReconnect(() -> {
+            checkId(series);
             request();
-            boundsSend(series, start, end, bounds, queryOpts.order(), queryOpts.limit(), fields);
-            return spreadReply("QUERY_BOUNDS");
+            requireV18("queryResample");
+            begin(Protocol.OP_QUERY_RESAMPLE, Protocol.RESAMPLE_LEN);
+            putResample(out, series, start, end, stepMs, o);
+            send();
+            ValueCollector c = new ValueCollector();
+            valuesRead("QUERY_RESAMPLE", c);
+            if (c.overflow || c.mixed)
+                throw new TsdbException(c.mixed ? Status.ERR_CORRUPT : Status.ERR_NOMEM, "QUERY_RESAMPLE reply", null);
+            return c.result();
         });
+    }
+
+    /** The payload of QUERY_RESAMPLE. */
+    private static void putResample(ByteBuffer b, long series, long start, long end, long stepMs, ResampleOptions o) {
+        b.putLong(series).putLong(start).putLong(end).putLong(stepMs);
+        b.put((byte) o.method().code).put((byte) (o.order() == Order.DESC ? 1 : 0));
+        b.put((byte) (o.approximate() ? QueryOptions.QOPT_APPROXIMATE : 0)).put((byte) 0);
+        b.putLong(o.maxGapMs()).putLong(o.limit());
     }
 
     // ------------------------------------------------- time-weighted averages
@@ -2245,11 +2434,28 @@ public final class TsdbClient implements AutoCloseable {
      */
     public ValuePoints queryLttb(long series, long start, long end, long threshold, Order order, long limit)
             throws TsdbException {
-        checkOpts(order, limit);
+        return queryLttb(series, start, end, threshold, new QueryOptions(order, limit));
+    }
+
+    /**
+     * As {@link #queryLttb(long, long, long, long)} using the given {@link QueryOptions}: with
+     * {@link QueryOptions#filter} the points are chosen from those whose value matches.
+     *
+     * @param series the series id
+     * @param start the first timestamp included
+     * @param end the first timestamp excluded
+     * @param threshold the most points to keep, at least 3
+     * @param queryOpts order, limit and filter
+     * @return the chosen points
+     * @throws TsdbException as {@link #queryLttb(long, long, long, long)}
+     */
+    public ValuePoints queryLttb(long series, long start, long end, long threshold, QueryOptions queryOpts)
+            throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
         return readWithReconnect(() -> {
             request();
             ValueCollector c = new ValueCollector();
-            valuesStream(Protocol.OP_QUERY_LTTB, series, start, end, order, limit, threshold, c);
+            valuesStream(Protocol.OP_QUERY_LTTB, series, start, end, queryOpts, threshold, c);
             if (c.overflow || c.mixed)
                 throw new TsdbException(c.mixed ? Status.ERR_CORRUPT : Status.ERR_NOMEM, "QUERY_LTTB reply", null);
             return c.result();
@@ -2889,14 +3095,30 @@ public final class TsdbClient implements AutoCloseable {
      */
     public ValuePoints queryValues(long series, long start, long end, Order order, long limit) throws TsdbException {
         if (!opts.reconnectOptions().isEnabled())
-            return queryValuesDirect(series, start, end, order, limit);
-        return readWithReconnect(() -> queryValuesDirect(series, start, end, order, limit));
+            return queryValuesDirect(series, start, end, new QueryOptions(order, limit));
+        return readWithReconnect(() -> queryValuesDirect(series, start, end, new QueryOptions(order, limit)));
     }
 
-    private ValuePoints queryValuesDirect(long series, long start, long end, Order order, long limit)
-            throws TsdbException {
+    /**
+     * Returns the points of a series of any type in {@code [start, end)} using the given {@link QueryOptions}: with
+     * {@link QueryOptions#filter} only those whose value matches (the limit counts matching points).
+     *
+     * @param series the series id
+     * @param start the first timestamp included
+     * @param end the first timestamp excluded
+     * @param queryOpts order, limit and filter
+     * @return the points
+     * @throws TsdbException as {@link #queryValues(long, long, long, Order, long)}, or {@link Status#ERR_INVALID} for
+     *     a filter the series' type does not allow or a server older than protocol version 18
+     */
+    public ValuePoints queryValues(long series, long start, long end, QueryOptions queryOpts) throws TsdbException {
+        Objects.requireNonNull(queryOpts, "queryOpts");
+        return readWithReconnect(() -> queryValuesDirect(series, start, end, queryOpts));
+    }
+
+    private ValuePoints queryValuesDirect(long series, long start, long end, QueryOptions q) throws TsdbException {
         ValueCollector c = new ValueCollector();
-        values(series, start, end, order, limit, c);
+        values(series, start, end, q, c);
         if (c.overflow)
             throw new TsdbException(Status.ERR_NOMEM, "more points than one array holds; stream them with queryValues",
                     null);
@@ -2935,8 +3157,25 @@ public final class TsdbClient implements AutoCloseable {
      */
     public boolean queryValues(long series, long start, long end, Order order, long limit, ValuesConsumer consumer)
             throws TsdbException {
+        return queryValues(series, start, end, new QueryOptions(order, limit), consumer);
+    }
+
+    /**
+     * As {@link #queryValues(long, long, long, Order, long, ValuesConsumer)} using the given {@link QueryOptions}.
+     *
+     * @param series the series id
+     * @param start the first timestamp included
+     * @param end the first timestamp excluded
+     * @param queryOpts order, limit and filter
+     * @param consumer receives the chunks
+     * @return {@code true} if every point was delivered, {@code false} if the consumer stopped early
+     * @throws TsdbException if the query fails
+     */
+    public boolean queryValues(long series, long start, long end, QueryOptions queryOpts, ValuesConsumer consumer)
+            throws TsdbException {
         Objects.requireNonNull(consumer, "consumer");
-        return values(series, start, end, order, limit, (b, type, n, valid) -> {
+        Objects.requireNonNull(queryOpts, "queryOpts");
+        return values(series, start, end, queryOpts, (b, type, n, valid) -> {
             if (n == 0)
                 return true;
             if (chunkTs.length < n)
@@ -2961,6 +3200,9 @@ public final class TsdbClient implements AutoCloseable {
         boolean chunk(ByteBuffer b, ValueType type, int n, boolean valid);
     }
 
+    /** The most rows a result of typed values holds, the largest Java array; a test lowers it. */
+    static volatile int collectLimit = Integer.MAX_VALUE - 8;
+
     /** Collects a QUERY_VALUES reply into growing arrays. */
     private static final class ValueCollector implements ValueSink {
         long[] ts = EMPTY_LONGS;
@@ -2977,11 +3219,12 @@ public final class TsdbClient implements AutoCloseable {
                 return false;
             }
             if (k > ts.length - n) {
-                if ((long) n + k > Integer.MAX_VALUE - 8) {
+                int limit = collectLimit;
+                if ((long) n + k > limit) {
                     overflow = true;
                     return false;
                 }
-                int cap = (int) Math.min(Math.max((long) ts.length * 2, (long) n + k), Integer.MAX_VALUE - 8);
+                int cap = (int) Math.min(Math.max((long) ts.length * 2, (long) n + k), limit);
                 ts = Arrays.copyOf(ts, cap);
                 col.grow(cap);
             }
@@ -3003,26 +3246,20 @@ public final class TsdbClient implements AutoCloseable {
         }
     }
 
-    private boolean values(long series, long start, long end, Order order, long limit, ValueSink sink)
-            throws TsdbException {
-        checkOpts(order, limit);
+    private boolean values(long series, long start, long end, QueryOptions q, ValueSink sink) throws TsdbException {
         request();
-        return valuesStream(Protocol.OP_QUERY_VALUES, series, start, end, order, limit, 0, sink);
+        return valuesStream(Protocol.OP_QUERY_VALUES, series, start, end, q, 0, sink);
     }
 
     /** QUERY_VALUES, or QUERY_LTTB with {@code threshold}, and its chunks. */
-    private boolean valuesStream(byte op, long series, long start, long end, Order order, long limit, long threshold,
+    private boolean valuesStream(byte op, long series, long start, long end, QueryOptions q, long threshold,
                                  ValueSink sink) throws TsdbException {
-        boolean opts = order != Order.ASC || limit != 0;
-        boolean lttb = op == Protocol.OP_QUERY_LTTB;
-        checkId(series);
-        begin(op, (opts ? 33 : 24) + (lttb ? 8 : 0));
-        out.putLong(series).putLong(start).putLong(end);
-        if (lttb)
-            out.putLong(threshold);
-        if (opts)
-            out.put((byte) (order == Order.DESC ? 1 : 0)).putLong(limit);
-        send();
+        rowsSend(op, series, start, end, threshold, q.order(), q.limit(), q.filter());
+        return valuesRead(op == Protocol.OP_QUERY_LTTB ? "QUERY_LTTB" : "QUERY_VALUES", sink);
+    }
+
+    /** The chunks of a QUERY_VALUES, QUERY_LTTB or QUERY_RESAMPLE reply. */
+    private boolean valuesRead(String what, ValueSink sink) throws TsdbException {
         boolean stopped = false;
         RuntimeException thrown = null;
         for (;;) {
@@ -3037,7 +3274,7 @@ public final class TsdbClient implements AutoCloseable {
             boolean valid = bodyLen >= 8 && (in.get(p + 2) & Protocol.VALID) != 0;
             if (type == null || n < 0
                     || bodyLen != 8 + (long) n * (Long.BYTES + type.width) + (valid ? (n + 7) / 8 : 0))
-                throw lost(Status.ERR_CORRUPT, "QUERY_VALUES chunk of " + bodyLen + " bytes");
+                throw lost(Status.ERR_CORRUPT, what + " chunk of " + bodyLen + " bytes");
             boolean last = in.get(p) != 0;
             in.position(p + 8);
             if (!stopped) {
@@ -3079,7 +3316,8 @@ public final class TsdbClient implements AutoCloseable {
      * sides differ between series, the series go one by one through the single calls.
      */
 
-    private static final int K_VALUES = 0, K_LTTB = 1, K_BUCKETS = 2, K_SPREAD = 3, K_TWA = 4;
+    private static final int K_VALUES = 0, K_LTTB = 1, K_BUCKETS = 2, K_SPREAD = 3, K_TWA = 4,
+            K_FIRST_LAST = 5, K_RESAMPLE = 6;
     private static final long[] NO_BOUNDS = new long[0];
     /* a union of local bounds longer than this goes series by series (the frame needs room for the series list) */
     private static final int MULTI_MAX_UNION = (Protocol.MAX_FRAME - (8 << 20)) / Long.BYTES;
@@ -3091,7 +3329,9 @@ public final class TsdbClient implements AutoCloseable {
         Order order = Order.ASC;
         long limit;
         boolean approximate;
+        ValueFilter filter;
         TwaOptions twa = TwaOptions.step();
+        ResampleOptions resample = ResampleOptions.previous();
         long threshold;
         Buckets buckets = Buckets.one();
 
@@ -3099,6 +3339,24 @@ public final class TsdbClient implements AutoCloseable {
             this.kind = kind;
             this.start = start;
             this.end = end;
+        }
+
+        MultiQ with(QueryOptions o) {
+            Objects.requireNonNull(o, "queryOpts");
+            order = o.order();
+            limit = o.limit();
+            approximate = o.approximate();
+            filter = o.filter();
+            return this;
+        }
+
+        QueryOptions options() {
+            return new QueryOptions(order, limit, approximate, filter);
+        }
+
+        /** Whether the reply is chunks of rows, as QUERY_VALUES answers, and not buckets. */
+        boolean rows() {
+            return kind == K_VALUES || kind == K_LTTB || kind == K_RESAMPLE;
         }
     }
 
@@ -3131,7 +3389,7 @@ public final class TsdbClient implements AutoCloseable {
         }
 
         public List<Bucket> single(long s, long start, long end, Group g, MultiQ q) throws TsdbException {
-            return queryGroup(s, start, end, g, new QueryOptions(q.order, q.limit, q.approximate));
+            return queryGroup(s, start, end, g, q.options());
         }
     };
 
@@ -3142,7 +3400,18 @@ public final class TsdbClient implements AutoCloseable {
         }
 
         public List<SpreadBucket> single(long s, long start, long end, Group g, MultiQ q) throws TsdbException {
-            return querySpreadGroup(s, start, end, g, new QueryOptions(q.order, q.limit, q.approximate));
+            return querySpreadGroup(s, start, end, g, q.options());
+        }
+    };
+
+    private final BucketKind<FirstLastBucket> firstLastKind = new BucketKind<>() {
+        public FirstLastBucket read() {
+            return new FirstLastBucket(readBucket(), in.getLong(), in.getLong(), in.getDouble(), in.getDouble(),
+                    in.getLong(), in.getLong());
+        }
+
+        public List<FirstLastBucket> single(long s, long start, long end, Group g, MultiQ q) throws TsdbException {
+            return queryFirstLastGroup(s, start, end, g, q.options());
         }
     };
 
@@ -3190,9 +3459,48 @@ public final class TsdbClient implements AutoCloseable {
      */
     public List<SeriesResult<ValuePoints>> queryValuesMulti(long[] series, long start, long end, Order order,
                                                             long limit, MultiOptions m) throws TsdbException {
-        MultiQ q = new MultiQ(K_VALUES, start, end);
-        q.order = order;
-        q.limit = limit;
+        return queryValuesMulti(series, start, end, new QueryOptions(order, limit), m);
+    }
+
+    /**
+     * The rows of every series in {@code series}, as {@link #queryValues(long, long, long, QueryOptions)} gives them
+     * for one, in one request.
+     *
+     * @param series the series ids
+     * @param start the first timestamp included, ms
+     * @param end the first timestamp excluded, ms
+     * @param queryOpts order and limit of each series' rows, and the filter
+     * @param m threads, a cap on all rows, per-series ranges
+     * @return one result per series, in the order of {@code series}
+     * @throws TsdbException as {@link #queryValuesMulti(long[], long, long, Order, long, MultiOptions)}
+     */
+    public List<SeriesResult<ValuePoints>> queryValuesMulti(long[] series, long start, long end,
+                                                            QueryOptions queryOpts, MultiOptions m)
+            throws TsdbException {
+        return rowsMulti(new MultiQ(K_VALUES, start, end).with(queryOpts), series, m);
+    }
+
+    /**
+     * Every series of {@code series} on one time grid, as {@link #queryResample} gives it for one, in one request.
+     *
+     * @param series the series ids
+     * @param start the first time of the grid
+     * @param end the end of the grid, excluded
+     * @param stepMs the distance between two times in ms; 0 for {@code start} alone
+     * @param o the method, the longest gap, order and limit
+     * @param m threads, a cap on all times, per-series ranges
+     * @return one result per series, in the order of {@code series}
+     * @throws TsdbException as {@link #queryValuesMulti(long[], long, long, Order, long, MultiOptions)}, or
+     *     {@link Status#ERR_INVALID} for a negative step or a server older than protocol version 18
+     */
+    public List<SeriesResult<ValuePoints>> queryResampleMulti(long[] series, long start, long end, long stepMs,
+                                                              ResampleOptions o, MultiOptions m)
+            throws TsdbException {
+        MultiQ q = new MultiQ(K_RESAMPLE, start, end);
+        q.resample = Objects.requireNonNull(o, "options");
+        if (stepMs < 0)
+            throw new TsdbException(Status.ERR_INVALID, "negative step", null);
+        q.buckets = Buckets.every(stepMs);
         return rowsMulti(q, series, m);
     }
 
@@ -3216,8 +3524,8 @@ public final class TsdbClient implements AutoCloseable {
         MultiQ q = new MultiQ(K_VALUES, start, end);
         q.order = order;
         q.limit = limit;
-        startMulti(series, m);
         checkOpts(order, limit);
+        startMulti(q, series, m);
         return !multiSendAll(q, series, m, NO_BOUNDS, 0, new MultiSink() {
             @Override
             public boolean chunk(int ix, ByteBuffer b, ValueType type, int n, boolean valid) {
@@ -3261,9 +3569,26 @@ public final class TsdbClient implements AutoCloseable {
     public List<SeriesResult<ValuePoints>> queryLttbMulti(long[] series, long start, long end, long threshold,
                                                           Order order, long limit, MultiOptions m)
             throws TsdbException {
-        MultiQ q = new MultiQ(K_LTTB, start, end);
-        q.order = order;
-        q.limit = limit;
+        return queryLttbMulti(series, start, end, threshold, new QueryOptions(order, limit), m);
+    }
+
+    /**
+     * LTTB of every series in {@code series}, as {@link #queryLttb(long, long, long, long, QueryOptions)} gives it for
+     * one, in one request.
+     *
+     * @param series the series ids
+     * @param start the first timestamp included, ms
+     * @param end the first timestamp excluded, ms
+     * @param threshold points per series to keep
+     * @param queryOpts order and limit of each series' points, and the filter
+     * @param m threads, a cap on all rows, per-series ranges
+     * @return one result per series, in the order of {@code series}
+     * @throws TsdbException as {@link #queryValuesMulti(long[], long, long, Order, long, MultiOptions)}
+     */
+    public List<SeriesResult<ValuePoints>> queryLttbMulti(long[] series, long start, long end, long threshold,
+                                                          QueryOptions queryOpts, MultiOptions m)
+            throws TsdbException {
+        MultiQ q = new MultiQ(K_LTTB, start, end).with(queryOpts);
         q.threshold = threshold;
         return rowsMulti(q, series, m);
     }
@@ -3305,11 +3630,7 @@ public final class TsdbClient implements AutoCloseable {
     public List<SeriesResult<List<Bucket>>> queryBucketsMulti(long[] series, long start, long end, Buckets b,
                                                               QueryOptions queryOpts, MultiOptions m)
             throws TsdbException {
-        Objects.requireNonNull(queryOpts, "queryOpts");
-        MultiQ q = new MultiQ(K_BUCKETS, start, end);
-        q.order = queryOpts.order();
-        q.limit = queryOpts.limit();
-        q.approximate = queryOpts.approximate();
+        MultiQ q = new MultiQ(K_BUCKETS, start, end).with(queryOpts);
         q.buckets = Objects.requireNonNull(b, "buckets");
         return bucketMulti(q, series, m, bucketKind);
     }
@@ -3349,13 +3670,30 @@ public final class TsdbClient implements AutoCloseable {
     public List<SeriesResult<List<SpreadBucket>>> querySpreadMulti(long[] series, long start, long end, Buckets b,
                                                                    QueryOptions queryOpts, MultiOptions m)
             throws TsdbException {
-        Objects.requireNonNull(queryOpts, "queryOpts");
-        MultiQ q = new MultiQ(K_SPREAD, start, end);
-        q.order = queryOpts.order();
-        q.limit = queryOpts.limit();
-        q.approximate = queryOpts.approximate();
+        MultiQ q = new MultiQ(K_SPREAD, start, end).with(queryOpts);
         q.buckets = Objects.requireNonNull(b, "buckets");
         return bucketMulti(q, series, m, spreadKind);
+    }
+
+    /**
+     * Buckets with the first and last value of every series in {@code series}, as {@link #queryFirstLast} gives them
+     * for one, in one request. Protocol version 18.
+     *
+     * @param series the series ids
+     * @param start the first timestamp included, ms
+     * @param end the first timestamp excluded, ms
+     * @param b the buckets
+     * @param queryOpts order, limit, approximate summary options and filter
+     * @param m threads, a cap on all buckets, per-series ranges
+     * @return one result per series, in the order of {@code series}
+     * @throws TsdbException as {@link #queryBucketsMulti}
+     */
+    public List<SeriesResult<List<FirstLastBucket>>> queryFirstLastMulti(long[] series, long start, long end,
+                                                                         Buckets b, QueryOptions queryOpts,
+                                                                         MultiOptions m) throws TsdbException {
+        MultiQ q = new MultiQ(K_FIRST_LAST, start, end).with(queryOpts);
+        q.buckets = Objects.requireNonNull(b, "buckets");
+        return bucketMulti(q, series, m, firstLastKind);
     }
 
     /**
@@ -3381,7 +3719,7 @@ public final class TsdbClient implements AutoCloseable {
     }
 
     /** Checks the arguments and the server's version. */
-    private void startMulti(long[] series, MultiOptions m) throws TsdbException {
+    private void startMulti(MultiQ q, long[] series, MultiOptions m) throws TsdbException {
         Objects.requireNonNull(series, "series");
         Objects.requireNonNull(m, "options");
         if (m.starts() != null && m.starts().length != series.length)
@@ -3390,11 +3728,13 @@ public final class TsdbClient implements AutoCloseable {
             throw new IllegalArgumentException(m.ends().length + " ends for " + series.length + " series");
         checkIds(0, series, 0, series.length);
         request();
+        if (q.filter != null || q.kind == K_FIRST_LAST || q.kind == K_RESAMPLE)
+            requireV18("this query over many series");
     }
 
     private List<SeriesResult<ValuePoints>> rowsMulti(MultiQ q, long[] series, MultiOptions m) throws TsdbException {
         checkOpts(q.order, q.limit);
-        startMulti(series, m);
+        startMulti(q, series, m);
         List<SeriesResult<ValuePoints>> out = new ArrayList<>(series.length);
         ValueCollector[] cur = {null};
         multiSendAll(q, series, m, NO_BOUNDS, 0, new MultiSink() {
@@ -3437,7 +3777,7 @@ public final class TsdbClient implements AutoCloseable {
             throw new IllegalArgumentException(b.intervals().length + " intervals for " + series.length + " series");
         if (b.kind() == Buckets.Kind.BOUNDS)
             checkBounds(b.bounds(), q.kind == K_TWA ? MAX_TWA_BOUNDS : MAX_BOUNDS);
-        startMulti(series, m);
+        startMulti(q, series, m);
         if (b.kind() == Buckets.Kind.EVERY && b.interval() < 0)
             throw new TsdbException(Status.ERR_INVALID, "negative interval", null);
         List<SeriesResult<List<T>>> out = new ArrayList<>(series.length);
@@ -3528,9 +3868,16 @@ public final class TsdbClient implements AutoCloseable {
             for (long v : hi)
                 h = Math.max(h, v);
         }
-        if (l > h) { /* no rows anywhere (or an empty range): no buckets, as the single call answers */
+        int trim = (openLo ? Protocol.MULTI_TRIM_LO : 0) | (openHi ? Protocol.MULTI_TRIM_HI : 0);
+        if (l > h && trim == 0) { /* an empty range */
             for (int i = 0; i < n; i++)
                 out.add(SeriesResult.of(Collections.emptyList()));
+            return;
+        }
+        if (l > h) {
+            /* No rows anywhere, so no buckets. Each series has its own answer all the same, as from the single call: it
+             * may be denied, or its type refuse the filter. A bound that no row can reach asks for those. */
+            collectBuckets(q, series, m, new long[] {Long.MAX_VALUE}, trim, k, out);
             return;
         }
         long[] bounds;
@@ -3545,7 +3892,6 @@ public final class TsdbClient implements AutoCloseable {
             multiSingle(q, series, m, k, out);
             return;
         }
-        int trim = (openLo ? Protocol.MULTI_TRIM_LO : 0) | (openHi ? Protocol.MULTI_TRIM_HI : 0);
         collectBuckets(q, series, m, bounds, trim, k, out);
     }
 
@@ -3600,14 +3946,20 @@ public final class TsdbClient implements AutoCloseable {
         byte desc = (byte) (order == Order.DESC ? 1 : 0);
         long limit = q.kind == K_TWA ? q.twa.limit() : q.limit;
         int nb = bounds.length;
-        ByteBuffer t = ByteBuffer.allocate(Protocol.TWA_HEADER + 16 + nb * Long.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer t = ByteBuffer.allocate(Protocol.TWA_HEADER + 32 + nb * Long.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        if (q.kind == K_RESAMPLE) {
+            putResample(t, Protocol.MANY_SERIES, start, end, interval, q.resample);
+            return Arrays.copyOf(t.array(), t.position());
+        }
         t.putLong(Protocol.MANY_SERIES).putLong(start).putLong(end);
         switch (q.kind) {
         case K_VALUES:
             t.put(desc).putLong(limit);
+            putFilter(t, q.filter);
             break;
         case K_LTTB:
             t.putLong(q.threshold).put(desc).putLong(limit);
+            putFilter(t, q.filter);
             break;
         case K_TWA:
             t.put((byte) (q.twa.method() == TwaMethod.LINEAR ? 1 : 0)).put(desc).put(nb > 0 ? 0 : unit).put((byte) 0);
@@ -3625,8 +3977,12 @@ public final class TsdbClient implements AutoCloseable {
                 t.putLong(g != null ? 0 : interval).put(unit).putInt(count).put(desc).putLong(limit);
                 t.putShort((short) 0); /* no zone: UTC (others come as bounds) */
             }
-            if (q.kind == K_SPREAD)
-                t.put((byte) Protocol.SPREAD);
+            int fields = (q.kind == K_SPREAD ? Protocol.SPREAD : 0)
+                    | (q.kind == K_FIRST_LAST ? Protocol.QFIELDS_FIRST_LAST : 0)
+                    | (q.filter != null ? Protocol.QFIELDS_FILTER : 0);
+            if (fields != 0)
+                t.put((byte) fields);
+            putFilter(t, q.filter);
         }
         return Arrays.copyOf(t.array(), t.position());
     }
@@ -3643,21 +3999,24 @@ public final class TsdbClient implements AutoCloseable {
             op = Protocol.OP_QUERY_VALUES;
         else if (q.kind == K_LTTB)
             op = Protocol.OP_QUERY_LTTB;
+        else if (q.kind == K_RESAMPLE)
+            op = Protocol.OP_QUERY_RESAMPLE;
         else if (q.kind == K_TWA)
             op = Protocol.OP_QUERY_TWA;
         else
             op = bounds.length > 0 ? Protocol.OP_QUERY_BOUNDS : Protocol.OP_QUERY_BUCKETS;
         byte[] t = multiTemplate(q, m, bounds);
-        long[] iv = q.buckets.kind() == Buckets.Kind.INTERVALS && bounds.length == 0 && q.kind >= K_BUCKETS
+        long[] iv = q.buckets.kind() == Buckets.Kind.INTERVALS && bounds.length == 0 && !q.rows()
                 ? q.buckets.intervals() : null;
-        if (q.approximate)
+        boolean approx = q.approximate && !q.rows(); /* the rows of a series have nothing approximate */
+        if (approx)
             requireV17("queryMulti(approximate)");
         int flags = (m.starts() != null ? Protocol.MULTI_PER_START : 0) | (m.ends() != null ? Protocol.MULTI_PER_END : 0)
                 | (iv != null ? Protocol.MULTI_PER_INTERVAL : 0)
                 | (bounds.length > 0 ? trim & (Protocol.MULTI_TRIM_LO | Protocol.MULTI_TRIM_HI) : 0)
-                | (q.approximate ? Protocol.MULTI_APPROX : 0);
-        boolean values = q.kind == K_VALUES || q.kind == K_LTTB;
-        int row = q.kind == K_TWA ? Protocol.TWA_ROW : q.kind == K_SPREAD ? Protocol.SPREAD_ROW : Protocol.BUCKET_ROW;
+                | (approx ? Protocol.MULTI_APPROX : 0);
+        int row = q.kind == K_TWA ? Protocol.TWA_ROW : q.kind == K_SPREAD ? Protocol.SPREAD_ROW
+                : q.kind == K_FIRST_LAST ? Protocol.FIRST_LAST_ROW : Protocol.BUCKET_ROW;
         int narrays = (m.starts() != null ? 1 : 0) + (m.ends() != null ? 1 : 0) + (iv != null ? 1 : 0);
         long[] rows = {0};
         for (int at = 0; at < series.length; at += Protocol.MULTI_MAX_SERIES) {
@@ -3683,7 +4042,7 @@ public final class TsdbClient implements AutoCloseable {
             putLongs(series, at, k);
             putBytes(t);
             send();
-            if (multiRead(values, row, k, at, rows, sink))
+            if (multiRead(q.rows(), row, k, at, rows, sink))
                 return true;
         }
         return false;
@@ -3782,12 +4141,232 @@ public final class TsdbClient implements AutoCloseable {
         }
     }
 
-    /** CANCEL of the QUERY_MULTI {@code id}. It gets no reply, so it carries the id of the query it stops. */
+    /** CANCEL of the QUERY_MULTI or FEED_SUBSCRIBE {@code id}. It gets no reply, so it carries the id of the query it stops. */
     private void sendCancel(int id) throws TsdbException {
         if (outKeptLen > 0)
             spillOutKept();
         out.putInt(5 + Integer.BYTES).putInt(id).put(Protocol.OP_CANCEL).putInt(id);
         send();
+    }
+
+    // ------------------------------------------------------------------ the change feed (protocol 18)
+
+    /**
+     * Follows the change feed: {@code consumer} gets every write of the selected series, in the order that decides
+     * last-write-wins within a volume, once a crash can no longer take the write back. The call returns when the
+     * consumer answers {@code false}, or fails; it blocks this connection meanwhile, so a follower has a connection of
+     * its own.
+     *
+     * <p>Store {@link FeedEvent#cursor()}, one per volume, with what the events were applied to, and pass them all in
+     * {@link FeedOptions#cursors} to go on after a restart. Delivery is at least once: what follows the stored position
+     * comes again, with the same numbers. That does no harm to a series with unique timestamps. For any other series,
+     * store the position in the same transaction as what the event did ({@link FeedEvent}).
+     *
+     * <p>A {@link FeedEvent.Kind#POSITION} of every volume comes first of all. After that one comes about once a second
+     * for each volume whose position moved, also while events flow, and every 5 seconds while nothing is written: a
+     * request timeout has to be longer than that. Nothing is subscribed again by itself after a lost connection. The
+     * feed has to be on ({@code tsdb DIR feed enable}); who follows a series needs the right to read it.
+     *
+     * <pre>{@code
+     * client.feed(FeedOptions.defaults().cursors(stored), ev -> {
+     *     if (ev.kind() == FeedEvent.Kind.END)
+     *         return true;            // this volume stopped with ev.status(); keep its stored position
+     *     transaction(() -> {
+     *         apply(ev);              // nothing to do for a POSITION
+     *         store(ev.cursor());     // under its volume()
+     *     });
+     *     return true;
+     * });
+     * }</pre>
+     *
+     * @param options what to follow and from where
+     * @param consumer gets the events
+     * @throws TsdbException with the status of the last volume's {@link FeedEvent.Kind#END} once every volume has
+     *     ended; {@link Status#ERR_UNAVAILABLE} when the server stops; {@link Status#ERR_NOMEM} over the server's
+     *     {@code --feed-streams}; {@link Status#ERR_INVALID} from a server older than protocol 18
+     */
+    public void feed(FeedOptions options, FeedConsumer consumer) throws TsdbException {
+        Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(consumer, "consumer");
+        long[] ids = options.series();
+        int[] volumes = options.volumes();
+        List<Selector> selectors = options.selectors();
+        List<FeedCursor> cursors = options.cursors();
+        if (ids.length > Protocol.FEED_MAX_IDS || selectors.size() > Protocol.FEED_MAX_SELECTORS)
+            throw new IllegalArgumentException("a subscription takes at most " + Protocol.FEED_MAX_IDS + " ids and "
+                    + Protocol.FEED_MAX_SELECTORS + " selectors");
+        List<byte[]> texts = new ArrayList<>(selectors.size());
+        long payload = 24 + 24L * cursors.size() + 8L * ids.length + 4L * volumes.length;
+        for (Selector s : selectors) {
+            byte[] t = utf8(s.text(), "selector");
+            if (s.kind() == Selector.Kind.UNKNOWN || t.length > Protocol.FEED_MAX_PATTERN)
+                throw new IllegalArgumentException("selector " + s + " is of an unknown kind or longer than "
+                        + Protocol.FEED_MAX_PATTERN + " bytes");
+            texts.add(t);
+            payload += 4 + t.length;
+        }
+        request();
+        requireV18("the change feed");
+        begin(Protocol.OP_FEED_SUBSCRIBE, payload);
+        out.putInt(options.fromOldest() ? 1 : 0).putInt(volumes.length).putInt(ids.length).putInt(selectors.size())
+                .putInt(cursors.size()).putInt(0);
+        for (FeedCursor c : cursors)
+            c.put(space(FeedCursor.BYTES));
+        putLongs(ids, 0, ids.length);
+        for (int v : volumes)
+            space(Integer.BYTES).putInt(v);
+        for (int i = 0; i < texts.size(); i++) {
+            byte[] t = texts.get(i);
+            space(4).put((byte) selectors.get(i).code()).put((byte) 0).putShort((short) t.length);
+            putBytes(t);
+        }
+        send();
+        feedRead(consumer);
+    }
+
+    /** The output buffer with room for {@code n} more bytes of the request being written. */
+    private ByteBuffer space(int n) throws TsdbException {
+        if (out.remaining() < n)
+            send();
+        return out;
+    }
+
+    /** The event frames of the FEED_SUBSCRIBE just sent, up to the one that ends the stream. */
+    private void feedRead(FeedConsumer consumer) throws TsdbException {
+        int id = ackId;
+        boolean stopped = false;
+        RuntimeException thrown = null;
+        Map<Long, String> names = new HashMap<>();
+        for (;;) {
+            int st = frame();
+            if (st != Status.OK) {
+                endReply();
+                if (thrown != null)
+                    throw thrown;
+                if (stopped)
+                    return;
+                throw error(st);
+            }
+            if (!stopped) {
+                FeedEvent ev = feedEvent(names);
+                try {
+                    stopped = ev != null && !consumer.accept(ev);
+                } catch (RuntimeException e) {
+                    thrown = e;
+                    stopped = true;
+                } catch (Error e) {
+                    lost(Status.ERR_IO, "consumer failed");
+                    throw e;
+                }
+                if (stopped)
+                    sendCancel(id);
+            }
+            in.position(bodyEnd); /* the stream goes on under the same id */
+        }
+    }
+
+    /** The event of the frame at the buffer's position; null for one the caller does not see (a name, a later kind). */
+    private FeedEvent feedEvent(Map<Long, String> names) throws TsdbException {
+        int p = in.position(), left = bodyLen - Protocol.FEED_EVENT;
+        if (left < 0)
+            throw lost(Status.ERR_CORRUPT, "feed event of " + bodyLen + " bytes");
+        int kind = in.get(p);
+        FeedEvent.Origin origin = FeedEvent.Origin.of(in.get(p + 1) & 0xff);
+        int flags = in.get(p + 3) & 0xff;
+        FeedCursor at = new FeedCursor(in.getLong(p + 16), in.getLong(p + 24), in.getInt(p + 8), in.getInt(p + 4));
+        long groupLast = in.getLong(p + 32), commit = in.getLong(p + 40), series = in.getLong(p + 48);
+        int status = in.getInt(p + 12), q = p + Protocol.FEED_EVENT;
+        in.position(q);
+        FeedEvent.Kind k;
+        long start = 0, end = 0;
+        ValuePoints rows = null;
+        int want = 0;
+        switch (kind) {
+        case 1 -> {
+            k = FeedEvent.Kind.ROWS;
+            ValueType type = left >= 8 ? ValueType.of(in.get(q + 1)) : null;
+            boolean valid = left >= 8 && (in.get(q + 2) & Protocol.VALID) != 0;
+            int n = left >= 8 ? in.getInt(q + 4) : -1;
+            if (type == null || n < 0 || series == 0
+                    || left != 8 + (long) n * (Long.BYTES + type.width) + (valid ? (n + 7) / 8 : 0))
+                throw lost(Status.ERR_CORRUPT, "feed rows of " + left + " bytes");
+            in.position(q + 8);
+            ValueCollector c = new ValueCollector();
+            c.chunk(in, type, n, valid);
+            rows = c.result();
+            want = left;
+        }
+        case 2 -> {
+            k = FeedEvent.Kind.DELETE;
+            want = 16;
+        }
+        case 3 -> {
+            k = FeedEvent.Kind.RETENTION;
+            want = 8;
+        }
+        case 4 -> {
+            k = FeedEvent.Kind.DROP;
+            want = 8;
+        }
+        case 5 -> k = FeedEvent.Kind.END;
+        case 6 -> {
+            if (series == 0)
+                throw lost(Status.ERR_CORRUPT, "a feed name without a series");
+            byte[] b = new byte[left];
+            in.get(b);
+            names.putIfAbsent(series, new String(b, StandardCharsets.UTF_8));
+            return null;
+        }
+        case 8 -> k = FeedEvent.Kind.POSITION;
+        default -> {
+            return null; /* of a later version */
+        }
+        }
+        if (left != want)
+            throw lost(Status.ERR_CORRUPT, "feed event " + k + " of " + left + " bytes");
+        if (k == FeedEvent.Kind.DELETE) {
+            start = in.getLong(q);
+            end = in.getLong(q + 8);
+        } else if (k == FeedEvent.Kind.RETENTION) {
+            start = in.getLong(q);
+        } else if (k == FeedEvent.Kind.DROP) {
+            end = in.getLong(q);
+        }
+        String name = series == 0 ? null : names.get(series);
+        if (series != 0 && name == null) /* the server names a series before its first event */
+            throw lost(Status.ERR_CORRUPT, "a feed event of a series without a name");
+        boolean write = k == FeedEvent.Kind.ROWS || k == FeedEvent.Kind.DELETE;
+        return new FeedEvent(k, write ? origin : null, at, groupLast, commit, series, name, rows, start, end,
+                k == FeedEvent.Kind.END ? status : 0, series == 0 ? 0 : flags);
+    }
+
+    /**
+     * The change feed of every volume: whether it is on, what it keeps and its newest event (protocol 18).
+     *
+     * @return one entry per volume
+     * @throws TsdbException with {@link Status#ERR_INVALID} from a server older than protocol 18
+     */
+    public List<FeedInfo> feedInfo() throws TsdbException {
+        return readWithReconnect(() -> {
+            request();
+            requireV18("the change feed");
+            begin(Protocol.OP_FEED_INFO, 0);
+            send();
+            int st = frame();
+            List<FeedInfo> l = new ArrayList<>();
+            if (st == Status.OK) {
+                int p = in.position(), n = bodyLen >= 8 ? in.getInt(p) : -1;
+                if (n < 0 || bodyLen != 8 + (long) n * Protocol.FEED_INFO_REC)
+                    throw lost(Status.ERR_CORRUPT, "FEED_INFO reply of " + bodyLen + " bytes");
+                for (int i = 0, r = p + 8; i < n; i++, r += Protocol.FEED_INFO_REC)
+                    l.add(new FeedInfo(in.getInt(r), in.getInt(r + 4) != 0, in.getLong(r + 8), in.getLong(r + 16),
+                            in.getLong(r + 24), in.getInt(r + 32), in.getInt(r + 36), in.getLong(r + 40),
+                            in.getLong(r + 48), in.getLong(r + 56)));
+            }
+            endReply();
+            check(st);
+            return l;
+        });
     }
 
     // ---------------------------------------------------- deletes and retention
@@ -3882,6 +4461,11 @@ public final class TsdbClient implements AutoCloseable {
     private void requireV17(String op) throws TsdbException {
         if (serverVersion < 17)
             throw new TsdbException(Status.ERR_INVALID, op + " requires protocol 17, server speaks " + serverVersion, null);
+    }
+
+    private void requireV18(String what) throws TsdbException {
+        if (serverVersion < 18)
+            throw new TsdbException(Status.ERR_INVALID, what + " requires protocol 18, server speaks " + serverVersion, null);
     }
 
     private static void validateLossy(LossyConfig cfg) throws TsdbException {
@@ -4608,6 +5192,26 @@ public final class TsdbClient implements AutoCloseable {
      */
     public Queries.SpreadQuery spread(long series) {
         return new Queries.SpreadQuery(this, series);
+    }
+
+    /**
+     * Starts a fluent query for the first and last value of each bucket of {@code series} (candles, counter deltas).
+     *
+     * @param series the series id
+     * @return fluent first/last query builder
+     */
+    public Queries.FirstLastQuery firstLast(long series) {
+        return new Queries.FirstLastQuery(this, series);
+    }
+
+    /**
+     * Starts a fluent query for {@code series} on a regular time grid.
+     *
+     * @param series the series id
+     * @return fluent resampling query builder
+     */
+    public Queries.ResampleQuery resample(long series) {
+        return new Queries.ResampleQuery(this, series);
     }
 
     /**
@@ -5647,11 +6251,11 @@ public final class TsdbClient implements AutoCloseable {
         outKeptLen = 0;
     }
 
-    /** Requests that are sent again after a refusal: not the handshake, the login, QUERY_MULTI (its replies are
-     * delivered as they come) or CANCEL. */
+    /** Requests that are sent again after a refusal: not the handshake, the login, QUERY_MULTI and the change feed
+     * (their replies are delivered as they come) or CANCEL. */
     private static boolean retained(byte op) {
         return op != Protocol.OP_HELLO && op != Protocol.OP_AUTH_START && op != Protocol.OP_AUTH_CONTINUE
-                && op != Protocol.OP_QUERY_MULTI && op != Protocol.OP_CANCEL;
+                && op != Protocol.OP_QUERY_MULTI && op != Protocol.OP_CANCEL && op != Protocol.OP_FEED_SUBSCRIBE;
     }
 
     /** Drops the kept frames of requests whose reply has been read. */

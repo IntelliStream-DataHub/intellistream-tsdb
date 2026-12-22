@@ -111,6 +111,10 @@ machine's CPU (`-march=native`). For a jar that runs on other machines, build th
   points, as tsdbd does; a malformed id (bits 48-63 set, or a zero volume field as a truncated id has) is
   `ERR_INVALID` in every query. A range with more local periods than the calendar computes fails with
   `ERR_TOO_MANY_BUCKETS`, as in every client.
+- **Change feed.** `feed(options, consumer)` works as on `TsdbClient`, on this database's own writes: the positions of all
+  volumes first, then about once a second while they move, and `uniqueTimestamps()` on each event says whether a row
+  replaces the one at its time or adds to it. Turn it on with `feedEnable(retentionSeconds, maxBytes, minFreePct)`.
+  `close()` throws `IllegalStateException` while a `feed` runs: let its consumer return `false` first.
 - **Embedded only.** `append`, `dropBefore`, `refresh`, `failed()`, `parts()`, `seriesPath`, `volumeCount`,
   `volumePath`, `simdLevel()`, `setTenants(...)`, and `EmbeddedOptions` (wraps `tsdb_options`, omitting
   `stats_recompute_s`, `stats_resident_s`, `tenants`/`ntenants`, and the C callback `clock_ms`/`clock_arg`, and adding

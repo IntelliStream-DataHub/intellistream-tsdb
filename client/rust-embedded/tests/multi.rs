@@ -10,8 +10,8 @@ use std::ops::ControlFlow;
 
 use common::{Server, T0};
 use tsdb_client::{
-    Bitmap, Buckets, Client, Column, ColumnRef, Database, Error, Group, MultiOpts, Pool, QueryOpts, Status, TwaOpts,
-    Unit, ValueType,
+    Bitmap, Buckets, Client, Column, ColumnRef, Database, Error, Group, MultiOpts, Pool, QueryOpts, ResampleMethod,
+    ResampleOpts, Status, TwaOpts, Unit, ValueFilter, ValueType,
 };
 use tsdb_embedded::{Db, Options};
 
@@ -287,5 +287,103 @@ fn answers(db: &mut impl Database, ids: &[u64]) -> Vec<String> {
             }
         }
     }
+    out
+}
+
+/// The queries of protocol version 18 (value filters, first and last, resampling): the engine's single and multi calls
+/// agree, and tsdbd answers the same on the same directory, errors and the types of empty answers included.
+#[test]
+fn filters_first_last_and_resampling_match_tsdbd() {
+    let dir = common::test_dir("tsdb-v18-vs-tcp");
+    let mut db = Db::open(&dir, &Options::default()).unwrap();
+    let ids = setup(&mut db);
+    db.flush().unwrap();
+    db.optimize().unwrap();
+    let embedded = v18(&mut db, &ids);
+    db.close().unwrap();
+    let srv = Server::start_in(dir);
+    let tcp = v18(&mut srv.client(), &ids);
+    assert_eq!(embedded.len(), tcp.len());
+    assert!(embedded.iter().filter(|(_, a)| a.starts_with("Ok") && a.len() > 100).count() > 100);
+    for (e, t) in embedded.iter().zip(&tcp) {
+        assert_eq!(e, t);
+    }
+}
+
+fn v18(db: &mut impl Database, ids: &[u64]) -> Vec<(String, String)> {
+    let (m0, asc) = (MultiOpts::default(), QueryOpts::asc());
+    let oslo = Group::new(Unit::Day).timezone("Europe/Oslo");
+    let bd = [T0 + 5_000, T0 + 9_000_000];
+    let mut out = Vec::new();
+    let fs = [
+        None,
+        Some(ValueFilter::between(-10.0, 10.5)),
+        Some(ValueFilter::at_most(3.0)),
+        Some(ValueFilter::equals(1.0)),
+        Some(ValueFilter::between_int(1, 40)),
+        Some(ValueFilter::equals_int(0)),
+        Some(ValueFilter::between(1.0, -1.0)),
+    ];
+    let all = ids;
+    for (k, f) in fs.into_iter().enumerate() {
+        // The last filter is INVALID everywhere, but the empty series is left out: a client that trims local periods
+        // finds no rows there and answers no buckets without asking about the filter, the engine refuses it.
+        let ids = if k == fs.len() - 1 { &all[..6] } else { all };
+        for o in [QueryOpts { filter: f, ..asc }, QueryOpts { filter: f, ..QueryOpts::desc().limit(3) }] {
+            let rows = db.query_rows_multi(ids, .., o, m0).unwrap();
+            let lttb = db.query_lttb_multi(ids, .., 7, o, m0).unwrap();
+            let bs = [Buckets::One, Buckets::Every(3_600_000), Buckets::Group(&oslo), Buckets::Bounds(&bd)];
+            let fl: Vec<_> = bs.iter().map(|b| db.query_first_last_multi(ids, .., *b, o, m0).unwrap()).collect();
+            let sp: Vec<_> = bs.iter().map(|b| db.query_spread_multi(ids, .., *b, o, m0).unwrap()).collect();
+            for (i, &id) in ids.iter().enumerate() {
+                let what = format!("series {i} {o:?}");
+                let one = [
+                    key(&db.query_first_last(id, .., 0, o)),
+                    key(&db.query_first_last(id, .., 3_600_000, o)),
+                    key(&db.query_first_last_group(id, .., Some(&oslo), o)),
+                    key(&db.query_first_last_bounds(id, .., &bd, o)),
+                ];
+                let ones = [
+                    key(&db.query_spread(id, .., 0, o)),
+                    key(&db.query_spread(id, .., 3_600_000, o)),
+                    key(&db.query_spread_group(id, .., Some(&oslo), o)),
+                    key(&db.query_spread_bounds(id, .., &bd, o)),
+                ];
+                for k in 0..4 {
+                    assert_eq!(key(&fl[k][i]), one[k], "{what}");
+                    assert_eq!(key(&sp[k][i]), ones[k], "{what}");
+                }
+                let (r, l) = (key(&db.query_rows(id, .., o)), key(&db.query_lttb(id, .., 7, o)));
+                assert_eq!((key(&rows[i]), key(&lttb[i])), (r.clone(), l.clone()), "{what}");
+                out.push((what.clone(), r));
+                out.push((what.clone(), l));
+                out.extend(one.into_iter().chain(ones).map(|a| (what.clone(), a)));
+            }
+        }
+    }
+    let methods = [
+        ResampleMethod::Previous,
+        ResampleMethod::Nearest,
+        ResampleMethod::Linear,
+        ResampleMethod::Pchip,
+        ResampleMethod::Akima,
+    ];
+    for method in methods {
+        let o = ResampleOpts::new(method);
+        for o in [o, o.max_gap(10_000).desc().limit(50), o.limit(0)] {
+            for (range, step) in
+                [(T0 - 9_000..T0 + 3_000_000, 2_500), (T0 + 1..T0 + 2, 0), (T0..T0, 10), (T0..T0 + 9, -1)]
+            {
+                let r = db.query_resample_multi(ids, range.clone(), step, o, m0).unwrap();
+                for (i, &id) in ids.iter().enumerate() {
+                    let what = format!("series {i} {o:?} {range:?} {step}");
+                    let one = key(&db.query_resample(id, range.clone(), step, o));
+                    assert_eq!(key(&r[i]), one, "{what}");
+                    out.push((what, one));
+                }
+            }
+        }
+    }
+    out.push(("unknown".into(), key(&db.query_resample(0x1_0000_ffff, T0..T0 + 9, 3, ResampleOpts::default()))));
     out
 }

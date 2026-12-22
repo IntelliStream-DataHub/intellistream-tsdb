@@ -54,6 +54,8 @@ static double now_s(void)
 
 typedef void (*script_fn)(int fd);
 
+static uint32_t fake_version = TSDB_PROTOCOL_VERSION; /* what the fake says at HELLO; set while none runs */
+
 struct fake {
     int lfd, port;
     script_fn script;
@@ -71,7 +73,7 @@ static void *fake_main(void *arg)
     int fd = accept(f->lfd, NULL, NULL);
     if (fd >= 0) {
         uint8_t body[32], op;
-        uint32_t id, v = TSDB_PROTOCOL_VERSION;
+        uint32_t id, v = fake_version;
         uint8_t h[8] = {0};
         memcpy(h, &v, 4);
         size_t n;
@@ -1366,6 +1368,103 @@ static void test_readable_api_wrappers(void)
     fake_stop(&f);
 }
 
+/* ------------------------------------------------------------ an older server */
+
+static int old_asked;
+
+/* Says yes to everything and counts it. */
+static void old_server(int fd)
+{
+    uint8_t body[1024], op;
+    uint32_t id, none = 0; /* no buckets */
+    size_t n;
+    while (read_req(fd, &id, &op, body, sizeof body, &n)) {
+        old_asked++;
+        reply(fd, id, 0, &none, sizeof none);
+    }
+}
+
+static int old_values(void *ctx, const int64_t *ts, const tsdb_values *v, size_t n)
+{
+    (void)ctx, (void)ts, (void)v, (void)n;
+    return 0;
+}
+
+static int old_raw(void *ctx, const int64_t *ts, const float *v, size_t n)
+{
+    (void)ctx, (void)ts, (void)v, (void)n;
+    return 0;
+}
+
+static int old_multi(void *ctx, const tsdb_series_result *r)
+{
+    (void)ctx, (void)r;
+    return 0;
+}
+
+static int old_feed(void *ctx, const tsdb_feed_event *ev)
+{
+    (void)ctx, (void)ev;
+    return 1;
+}
+
+/* What version 18 added is never sent to a server of version 17. The caller gets INVALID, and the connection goes on. */
+static void test_older_server(void)
+{
+    struct fake f;
+    fake_version = 17;
+    fake_start(&f, old_server);
+    tsdbc *c;
+    CHECK(tsdbc_connect("127.0.0.1", f.port, &c) == 0);
+    const tsdb_sid s = TSDB_SID(0, 1);
+    const int64_t bounds[2] = {0, 1000};
+    const tsdb_group day = {TSDB_DAY, 1, NULL};
+    const tsdb_query_opts plain = {0}, filt = {.filter = {.kind = TSDB_FILTER_FLOAT, .min = 1, .max = 2}};
+    const tsdb_resample_opts ro = {.method = TSDB_RESAMPLE_LINEAR};
+    tsdb_bucket *b = NULL;
+    tsdb_spread_bucket *sb = NULL;
+    tsdb_first_last_bucket *fb = NULL;
+    size_t n = 0;
+#define OLD(call) CHECK((call) == TSDB_ERR_INVALID)
+    OLD(tsdbc_query_first_last(c, s, 0, 1000, 10, &plain, &fb, &n));
+    OLD(tsdbc_query_first_last_group(c, s, 0, 1000, &day, &plain, &fb, &n));
+    OLD(tsdbc_query_first_last_bounds(c, s, 0, 1000, bounds, 2, &plain, &fb, &n));
+    OLD(tsdbc_query_resample(c, s, 0, 1000, 10, &ro, old_values, NULL));
+    OLD(tsdbc_query_raw_ex(c, s, 0, 1000, &filt, old_raw, NULL));
+    OLD(tsdbc_query_values(c, s, 0, 1000, &filt, old_values, NULL));
+    OLD(tsdbc_query_lttb_ex(c, s, 0, 1000, 10, &filt, old_values, NULL));
+    OLD(tsdbc_query_agg_ex(c, s, 0, 1000, 10, &filt, &b, &n));
+    OLD(tsdbc_query_group(c, s, 0, 1000, &day, &filt, &b, &n));
+    OLD(tsdbc_query_bounds(c, s, 0, 1000, bounds, 2, &filt, &b, &n));
+    OLD(tsdbc_query_spread(c, s, 0, 1000, 10, &filt, &sb, &n));
+    static const tsdb_multi_kind kinds[] = {TSDB_MULTI_FIRST_LAST, TSDB_MULTI_RESAMPLE, TSDB_MULTI_BUCKETS};
+    for (size_t i = 0; i < 3; i++) {
+        tsdb_multi_query q = {.kind = kinds[i], .start = 0, .end = 1000, .interval_ms = 10, .resample = ro};
+        if (kinds[i] == TSDB_MULTI_BUCKETS)
+            q.opts = filt;
+        OLD(tsdbc_query_multi(c, &q, &s, 1, NULL, old_multi, NULL));
+        /* local days: the client would first ask, in a form this server knows, where the rows are */
+        const tsdb_group oslo = {TSDB_DAY, 1, "Europe/Oslo"};
+        q.interval_ms = 0;
+        q.group = &oslo;
+        if (kinds[i] != TSDB_MULTI_RESAMPLE)
+            OLD(tsdbc_query_multi(c, &q, &s, 1, NULL, old_multi, NULL));
+    }
+    const tsdb_feed_opts fo = {0};
+    OLD(tsdbc_feed(c, &fo, old_feed, NULL));
+    tsdb_feed_info fi;
+    uint32_t vol;
+    OLD(tsdbc_feed_info(c, &fi, &vol, 1, &n));
+#undef OLD
+    CHECK(old_asked == 0);
+    b = NULL;
+    CHECK(tsdbc_query_agg_ex(c, s, 0, 1000, 10, &plain, &b, &n) == 0 && old_asked == 1); /* a form it knows goes out */
+    free(b);
+    tsdbc_close(c);
+    fake_stop(&f);
+    fake_version = TSDB_PROTOCOL_VERSION;
+}
+
 int main(void)
 {
     th_watchdog("test_client", 1200);
@@ -1392,6 +1491,7 @@ int main(void)
     test_connect_timeout();
 #endif
     test_keepalive_args();
+    test_older_server();
     if (failures) {
         fprintf(stderr, "test_client: %d failures\n", failures);
         return 1;

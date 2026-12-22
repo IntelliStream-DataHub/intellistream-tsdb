@@ -46,6 +46,10 @@ open a directory for writing (others get `ERR_LOCKED`); readers open it with `Db
 `refresh()` to see new data. The keyword arguments of `Db` are the engine's options, such as `fsync=False` or
 `wal_sync_ms=100`; `help(tsdb_embedded.Db)` lists them.
 
+`db.feed_enable()` turns the change feed on, and `db.feed(callback)` follows every write of this database, as
+`Client.feed` does over the network ([Follow every write](https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/python/README.md#follow-every-write)
+says how to go on after a restart). The callback may use the same `Db`, but not close it.
+
 ## Errors and result types
 
 Errors are `tsdb_client.TsdbError` (and its subclasses): one `except tsdb_client.TsdbError` catches the errors of a

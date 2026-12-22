@@ -504,6 +504,10 @@ $(B)/test_cvolfs: tests/test_cvolfs.c server/cvolfs.c server/cvolfs.h server/cvo
 $(B)/test_feedstore: tests/test_feedstore.c tests/jepsen/feedcheck.c src/internal.h src/feed.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/test_feedstore.c tests/jepsen/feedcheck.c $(LIB) $(LDLIBS)
 
+# the change feed as a consumer sees it (steps F2, F3): the feed's events must rebuild what tsdb holds, power losses included
+$(B)/test_feed: tests/test_feed.c src/internal.h src/feed.h src/feedlog.h $(LIB) $(CRASHFS_SO)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/test_feed.c $(LIB) $(LDLIBS)
+
 $(B)/test_failstop: tests/test_failstop.c src/internal.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
@@ -523,7 +527,7 @@ BT_TARGETS := test-groups-1 test-groups-2 test-groups-3 test-groups-4 test-group
 UNITS_GROUPS := test-units-c test-units-d test-units-e test-units-f test-units-g test-units-h1 test-units-h2 test-units-h3 test-units-h4 test-units-h5 test-units-i
 UNITS_B_GROUPS := test-units-b2 test-units-b3 test-units-b4 test-units-b5 test-units-b6 test-units-b7 test-units-b8 test-units-b9
 # the binaries of `make test`, once: the groups below build the same set, so that a binary added here is built for every group
-TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_dlopen $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_fno $(B)/test_retclock $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_sectoreio $(B)/test_harness_hooks $(B)/log-writes-replay $(B)/test_log_writes_replay $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cbackup $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_busguard $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_quant $(B)/test_lossy $(B)/test_summary $(B)/test_requantize $(B)/lossy-bench $(B)/test_delete $(B)/test_v012 $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_filter $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/test_hooks $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/sim_place $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat
+TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_dlopen $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_fno $(B)/test_retclock $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_sectoreio $(B)/test_harness_hooks $(B)/log-writes-replay $(B)/test_log_writes_replay $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cbackup $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_busguard $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(B)/test_feed $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_quant $(B)/test_lossy $(B)/test_summary $(B)/test_requantize $(B)/lossy-bench $(B)/test_delete $(B)/test_v012 $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_server_qf $(B)/test_server_feed $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_filter $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_qfeatures $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/test_hooks $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/sim_place $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat
 $(UNITS_GROUPS) test-groups $(BT_TARGETS): $(TEST_BINS)
 test: $(TEST_BINS)
 	./$(B)/test_tsdb $(SCRATCH)
@@ -532,7 +536,7 @@ test: $(TEST_BINS)
 	./$(B)/test_multi $(SCRATCH)
 	./$(B)/test_latest $(SCRATCH)
 	./$(B)/test_threads $(SCRATCH)
-	$(MUT) --name test_threads --rc 1 --grep 'answers differ from round-to-nearest' --list "twanofp$(if $(filter x86_64 amd64,$(shell uname -m)), spreadnox87)" -- ./$(B)/test_threads @D@ --mutant @M@ # a query that computes in the caller's mode (TWA; the x87 word left alone for long double variances) must fail the rounding-mode cases
+	$(MUT) --name test_threads --rc 1 --grep 'answers differ from round-to-nearest' --list "twanofp resamplenofp$(if $(filter x86_64 amd64,$(shell uname -m)), spreadnox87)" -- ./$(B)/test_threads @D@ --mutant @M@ # a query that computes in the caller's mode (TWA; the x87 word left alone for long double variances) must fail the rounding-mode cases
 	$(MUT) --name test_threads_lttb --rc 1 --grep "LTTB's callback ran in another mode" --list "lttbnohost" -- ./$(B)/test_threads @D@ --mutant @M@ # LTTB's host callback left at round-to-nearest must fail the callback's mode check
 	./$(B)/test_buckets $(SCRATCH)
 	LD_LIBRARY_PATH=$(B) DYLD_LIBRARY_PATH=$(B) ./$(B)/test_shared $(SCRATCH)
@@ -583,7 +587,7 @@ TEST_GROUPS ?= $(UNITS_GROUPS) test-units-b $(UNITS_B_GROUPS) $(META_GROUPS) tes
 TEST_TARGET ?= test
 .PHONY: test-groups $(BT_TARGETS) test-units-b $(UNITS_GROUPS) $(UNITS_B_GROUPS) test-meta $(META_GROUPS) test-meta-mutants-1 test-meta-mutants-2 test-net
 TEST_B_BINS_1 := $(B)/test_ppos $(B)/test_chunk $(B)/test_chunksrv $(B)/test_chunkpeer $(B)/test_chunkrepair $(B)/test_chunk_heal $(B)/test_ecnames $(B)/test_settle_oracle $(B)/test_ecswap $(B)/test_ecunsettle $(B)/test_seam $(B)/test_ecpart $(B)/test_ecskip $(B)/test_tier $(B)/test_tierctl $(B)/test_tiersalv $(B)/test_tierscrub $(B)/test_ecgc $(B)/test_keep $(B)/test_ecdigest $(B)/test_settle $(B)/test_eccold $(B)/test_ecapply $(B)/test_marker
-TEST_B_BINS_2 := $(B)/test_props $(B)/test_watchdog $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_follow $(B)/test_volumes $(B)/test_rs $(B)/test_crypto $(B)/test_users $(B)/test_export $(B)/fuzz_frames $(B)/test_out_send $(B)/tsdb $(B)/tsdbd $(B)/tsdb-bench $(CLIB) $(CRASHFS_SO)
+TEST_B_BINS_2 := $(B)/test_props $(B)/test_watchdog $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_qfeatures $(B)/test_small_parts $(B)/test_classes $(B)/test_follow $(B)/test_volumes $(B)/test_rs $(B)/test_crypto $(B)/test_users $(B)/test_export $(B)/fuzz_frames $(B)/test_out_send $(B)/tsdb $(B)/tsdbd $(B)/tsdb-bench $(CLIB) $(CRASHFS_SO)
 $(UNITS_B_GROUPS) test-groups $(BT_TARGETS): $(if $(filter Linux,$(UNAME_S)),$(B)/libtsdb.so)
 $(UNITS_B_GROUPS) test-groups $(BT_TARGETS): $(TEST_B_BINS_1) $(TEST_B_BINS_2)
 test-units-b: $(if $(filter Linux,$(UNAME_S)),$(B)/libtsdb.so)
@@ -597,6 +601,7 @@ endif
 	./$(B)/test_group $(SCRATCH)
 	./$(B)/test_lttb $(SCRATCH)
 	B=$(B) tests/test_cli_lttb.sh
+	B=$(B) tests/test_cli_qfeatures.sh
 	B=$(B) tests/test_cli_latest.sh
 	./$(B)/test_twa $(SCRATCH)
 	./$(B)/test_spread $(SCRATCH)
@@ -607,6 +612,8 @@ endif
 	B=$(B) tests/test_bench_qps.sh
 	B=$(B) tests/test_fs_warning.sh
 	./$(B)/test_limits $(SCRATCH)
+	./$(B)/test_qfeatures $(SCRATCH)
+	$(MUT) --name test_qfeatures --rc 1 --grep 'checks failed' --list "rsgap rsdup rsnobefore vfreplaced vfround vfnan flstats flprio noplace unknown flushmode emptyok rscuts" -- ./$(B)/test_qfeatures @D@ --mutant @M@ # a gap filled over, the wrong one of two readings at a time, no reading before the range, a replaced value back through the filter, int64 bounds and ends rounded to double, a NaN let in by the statistics, the first of equal timestamps by chance, rows of one timestamp out of order beside a deletion, a first value lost to a later interval, subnormal values compared as 0, a wrong filter let through where there are no rows, a callback that reads the cut of the query that called it
 	./$(B)/test_small_parts $(SCRATCH)
 	./$(B)/test_classes $(SCRATCH)
 	./$(B)/test_follow $(SCRATCH)
@@ -716,6 +723,31 @@ test-units-i:
 	./$(B)/test_feedstore $(SCRATCH)
 	$(MUT) --name test_feedstore --rc 1 --grep 'renamed before its data was synced' --list "noseal" -- ./$(B)/test_feedstore --mutant @M@ @D@ # a replayed segment renamed without its fdatasync must fail it
 	$(MUT) --name test_feedstore --rc 1 --grep 'removed before the floor was durable' --list "latefloor" -- ./$(B)/test_feedstore --mutant @M@ @D@ # the cleaner's floor set after its unlinks must fail it
+	./$(B)/test_feed $(SCRATCH) # the change feed read back (F2, F3): its events rebuild what tsdb holds, at every power loss too
+	$(MUT) --name test_feed --rc 1 --grep 'CHECK failed' --list "nolink" -- env TSDB_FEED_ONLY=events ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'status == TSDB_ERR_FEED_RESET' --list "nocheck noid" -- env TSDB_FEED_ONLY=positions ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'SHOWN BEFORE DURABLE' --list "notdurable" -- env TSDB_FEED_ONLY=edges ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'SEGMENT LEFT EARLY' --list "noreread" -- env TSDB_FEED_ONLY=edges ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'NEITHER COPIED NOR FOLLOWED' --list "nowearly" -- env TSDB_FEED_ONLY=copy ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'A RECORD CUT SHORT' --list "turn" -- env TSDB_FEED_ONLY=volumes ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'ONE KEEPS THE TURN' --list "hog" -- env TSDB_FEED_ONLY=volumes ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'A VOLUME BEGUN SILENTLY' --list "unknownnow" -- env TSDB_FEED_ONLY=volumes ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'A LOST MARKER NOT TOLD' --list "relogsame" -- env TSDB_FEED_ONLY=volumes ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'ROWS UNDER TWO NUMBERS' --list "reloglate" -- env TSDB_FEED_ONLY=volumes ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'A POSITION WITHOUT ITS CHECK' --list "novcheck" -- env TSDB_FEED_ONLY=volumes ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'GONE THOUGH NOTHING' --list "latefirst" -- env TSDB_FEED_ONLY=volumes ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'LINKS FOR EVER' --list "noseal" -- env TSDB_FEED_ONLY=bounds ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'MORE REMOVED THAN ASKED' --list "linkscached" -- env TSDB_FEED_ONLY=bounds ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'THE OTHERS PAID' --list "gonecounted" -- env TSDB_FEED_ONLY=bounds ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'AN EMPTY SEGMENT KEPT' --list "keepempty" -- env TSDB_FEED_ONLY=empty ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'HALF A WRITE TAKEN FOR ALL OF IT' --list "endgroup" -- env TSDB_FEED_ONLY=edges ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'GAP NOT TOLD' --list "nofloor" -- env TSDB_FEED_ONLY=edges ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'FEED DIFFERS' --list "norecover intentearly nodropredo dropall sealfirst" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'LIMIT DIFFERS' --list "noretredo" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'COMMIT TWICE' --list "twice" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'STRAY LINK' --list "noorphans" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'STRAY LINK' --list "segmentfirst" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=cleaner ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'OPEN FAILED' --list "linkless" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
 	./$(B)/test_crafted $(SCRATCH)
 	./$(B)/test_gindex $(SCRATCH)
 	./$(B)/test_flush_tail
@@ -896,7 +928,7 @@ test-meta-mutants-1 test-meta-mutants-2: test-meta-mutants-%: $(B)/test_meta_mut
 	tests/meta_mutants.sh --part $*/2 $(B)/test_meta_mut
 
 RDMAFAKE_ON := $(and $(filter 1,$(TSDB_TEST_HOOKS)),$(filter Linux,$(UNAME_S)))
-test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_filter $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_server $(B)/test_server_multi $(B)/test_auth $(B)/test_auth_ops $(B)/test_stats_net $(B)/test_hooks $(B)/test_stability $(B)/busguard-client $(B)/tsdbd $(B)/tsdb $(CRASHFS_SO) $(if $(RDMAFAKE_ON),$(B)/tsdbd-rdmafake)
+test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_filter $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_server $(B)/test_server_multi $(B)/test_server_qf $(B)/test_server_feed $(B)/test_auth $(B)/test_auth_ops $(B)/test_stats_net $(B)/test_hooks $(B)/test_stability $(B)/busguard-client $(B)/tsdbd $(B)/tsdb $(CRASHFS_SO) $(if $(RDMAFAKE_ON),$(B)/tsdbd-rdmafake)
 	TSDBD=$(TSDBD) ./$(B)/test_ports
 	./$(B)/test_client
 	./$(B)/test_client_rdma_fallback
@@ -905,6 +937,8 @@ test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_filter $
 	for io in $(IO); do echo "== tsdbd --io $$io"; \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_server && \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_server_multi && \
+	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_server_qf $(SCRATCH) && \
+	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_server_feed $(SCRATCH) && \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_auth && \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_auth_ops && \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_readonly $(SCRATCH) && \
@@ -922,6 +956,9 @@ test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_filter $
 	    currenamefirst mkdirnosync closehidesfail wfailok weioplain drainon nowake closenosync mkdirmid flushnocursor \
 	    flushcloserace parentdenied mkdirkeep" \
 	    -- ./$(B)/test_spool --crash --mutant @M@ @D@)
+	$(MUT) --name test_server_feed --rc 1 --grep 'CHECK failed|did not end|test_server_feed.c:' --list "norights staleauth nocap nocancel latepos nofirstpos nomidpos posgroup" -- env TSDBD=$(TSDBD) ./$(B)/test_server_feed @D@ --mutant @M@ # rights left out or stale, no cap, CANCEL ignored, a cursor past what a login that ended was refused, no position at the start, none between events
+	$(MUT) --name test_server_feed --rc 1 --grep 'they take no worker' --grep 'test_server_feed.c:|auth_harness.h:[0-9]+: tsdbc_connect_auth' --list "nopark" -- env TSDBD=$(TSDBD) ./$(B)/test_server_feed @D@ --mutant @M@ # streams that keep the workers: no stream opens in that test, or not even a login gets one
+	$(MUT) --name test_server_feed --rc 1 --grep 'A POSITION AFTER THE LOGIN ENDED' --list "earlypos" -- env TSDBD=$(TSDBD) ./$(B)/test_server_feed @D@ --mutant @M@ # the first positions sent before the login is looked at
 
 # the portability headers (macOS shims) are part of these tests and of the server
 $(B)/test_classes $(B)/test_damage $(B)/test_export $(B)/test_failstop $(B)/test_follow $(B)/test_group $(B)/test_sched \
@@ -2058,6 +2095,12 @@ $(B)/test_out_send: tests/test_out_send.c $(TSDBD_SRC) $(B)/tls.o $(B)/cluster_u
 	$(CC) $(CFLAGS) -DTSDBD_NO_URING -o $@ $< server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) $(B)/tls.o $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o \
 	    $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS)
 
+$(B)/test_server_qf: tests/test_server_qf.c tests/harness.h $(CLIB) $(LIB)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(LIB) $(LDLIBS)
+
+$(B)/test_server_feed: tests/test_server_feed.c tests/harness.h tests/auth_harness.h $(CLIB) $(LIB)
+	$(CC) $(CFLAGS) -Iclient -Iserver -o $@ $< $(CLIB) $(LIB) $(LDLIBS)
+
 $(B)/test_server_multi: tests/test_server_multi.c tests/harness.h $(CLIB)
 	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(LDLIBS)
 
@@ -2342,6 +2385,9 @@ $(B)/test_twa: tests/test_twa.c $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
 
 $(B)/test_spread: tests/test_spread.c src/internal.h src/ext80.h $(LIB)
+	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+
+$(B)/test_qfeatures: tests/test_qfeatures.c src/internal.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
 $(B)/test_limits: tests/test_limits.c $(LIB)

@@ -20,12 +20,14 @@
 //! user admin ops (WHOAMI to USER_LIST) follow.
 //! Version 13: the bodies of the HA statuses (`ha.rs`: UNAVAILABLE, MOVED, PARTIAL, DROPPED), TOPOLOGY and STATUS.
 //! Version 14: QUERY_LATEST (`client/latest.rs`). Version 15: statistics, STATS_SERIES and STATS_TENANTS
-//! (`client/stats.rs`). The floor stays 12.
+//! (`client/stats.rs`).
+//! Version 18: a filter on the value in the queries, the first and last value of every bucket, and QUERY_RESAMPLE.
+//! Nothing of it is sent to an older server: those calls are [`Status::Invalid`](crate::Status::Invalid) there.
 
 use crate::error::{Error, Result};
 
 /// The protocol version this client speaks (`TSDB_PROTOCOL_VERSION`).
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 /// The oldest server version this client talks to (`TSDB_PROTOCOL_MIN`): version 16 adds
 /// duplicate-by-default timestamps, TSDB_COUNTER, SERIES_FLAGS, SERIES_LIST and session-seq idempotency;
 /// version 17 adds opt-in lossy compression ops (55..60), TSDB_EXACT and 128-byte LAST_STATS.
@@ -66,6 +68,15 @@ pub(crate) const BUCKET_ROW: usize = 64;
 pub(crate) const SPREAD: u8 = 1;
 /// QUERY_BUCKETS/QUERY_BOUNDS fields: allow approximate summary intervals (`TSDB_QFIELDS_APPROX`, version 17).
 pub(crate) const QFIELDS_APPROX: u8 = 2;
+/// QUERY_BUCKETS/QUERY_BOUNDS fields: the first and last value follow each bucket (`TSDB_QFIELDS_FIRST_LAST`,
+/// version 18), and a filter record follows the fields byte (`TSDB_QFIELDS_FILTER`, version 18).
+pub(crate) const QFIELDS_FIRST_LAST: u8 = 4;
+pub(crate) const QFIELDS_FILTER: u8 = 8;
+/// Bytes per bucket in a reply with [`QFIELDS_FIRST_LAST`] (`TSDB_FIRST_LAST_ROW`).
+pub(crate) const FIRST_LAST_ROW: usize = 112;
+/// Bytes of a QUERY_RESAMPLE request (`TSDB_RESAMPLE_LEN`, version 18) and its flag.
+pub(crate) const RESAMPLE_LEN: usize = 52;
+pub(crate) const RESAMPLE_F_APPROX: u8 = 1;
 /// Bytes per bucket in a reply with [`SPREAD`].
 pub(crate) const SPREAD_ROW: usize = 104;
 /// Bytes of a QUERY_TWA request before the bounds.
@@ -167,6 +178,8 @@ pub(crate) enum Op {
     Revoke = 37,
     UserList = 38,
     QueryLatest = 39,
+    FeedSubscribe = 40,
+    FeedInfo = 41,
     StatsSeries = 46,
     StatsTenants = 47,
     Topology = 48,
@@ -189,6 +202,7 @@ pub(crate) enum Op {
     SummaryRuleAdd = 66,
     SummaryRuleDrop = 67,
     SummaryRuleList = 68,
+    QueryResample = 69,
 }
 
 /// Builds one request frame in a reusable buffer.
@@ -368,6 +382,12 @@ impl<'a> Cursor<'a> {
     pub(crate) fn remaining(&self) -> usize {
         self.b.len()
     }
+
+    /// Whether exactly `n` records of `width` bytes and then `extra` bytes are left. `n` is a count from the wire: the
+    /// product may not fit a 32-bit `usize`, and a wrapped one would let a count through that nothing stands behind.
+    pub(crate) fn holds(&self, n: usize, width: usize, extra: usize) -> bool {
+        n.checked_mul(width).and_then(|b| b.checked_add(extra)) == Some(self.b.len())
+    }
 }
 
 /// Decodes a column of i64 (`b.len()` is a multiple of 8) onto `out`.
@@ -390,5 +410,22 @@ pub(crate) fn extend_i64s(out: &mut Vec<i64>, b: &[u8]) {
     #[cfg(not(target_endian = "little"))]
     {
         out.extend(b.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().expect("8 bytes"))));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wire_count_whose_size_wraps_is_not_believed() {
+        let b = [0u8; 40];
+        let mut r = Cursor::new(&b);
+        assert!(r.holds(5, 8, 0) && r.holds(3, 12, 4) && !r.holds(4, 8, 0) && !r.holds(5, 8, 1));
+        // what u32 counts do to a 32-bit usize: 2^(bits - 3) + 5 records of 8 bytes wrap to 40 bytes
+        assert!(!r.holds((1 << (usize::BITS - 3)) + 5, 8, 0));
+        assert!(!r.holds(usize::MAX / 8, 8, 48)); // and so does the sum
+        r.take(40).unwrap();
+        assert!(r.holds(0, 8, 0) && !r.holds(1 << (usize::BITS - 3), 8, 0));
     }
 }

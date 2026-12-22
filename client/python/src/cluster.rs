@@ -15,10 +15,11 @@ use ::tsdb_client as tc;
 use tc::{ColumnRef, ValueType};
 
 use crate::{
-    Buckets, LossyBound, LossyConfig, LossyRule, SeriesFilter, SummaryPolicy, SummaryRule, TwaBuckets, buckets, closed,
-    column_to_py, connect_options_full, group, numpy_module, opts, parse_duration_ms, parse_filter_config,
-    parse_lossy_selector, parse_timestamp_ms, points_to_py, range, retry_budget, rows_to_py, seconds, series_column,
-    to_pyerr, topology_dict, ts_column, ts_to_py, twa_opts, validate_window_args, value_type, values_column,
+    Buckets, LossyBound, LossyConfig, LossyRule, SeriesFilter, SummaryPolicy, SummaryRule, TwaBuckets, Types, buckets,
+    closed, column_to_py, connect_options_full, float32, group, need, numpy_module, opts_ex, parse_duration_ms,
+    parse_filter_config, parse_lossy_selector, parse_timestamp_ms, points_to_py, range, resample_opts, retry_budget,
+    rows_to_py, seconds, seen, series_column, to_pyerr, topology_dict, ts_column, ts_to_py, twa_opts,
+    validate_window_args, value_type, values_column,
 };
 
 /// Thread-safe, cluster-aware smart-routing client with background topology refresh and automatic reconnect.
@@ -44,12 +45,21 @@ impl ClusterClient {
     }
 
     fn cached_type(&self, py: Python<'_>, id: u64) -> PyResult<ValueType> {
+        self.with(py, |c| self.type_on(c, id))
+    }
+
+    fn type_on(&self, c: &tc::ClusterClient, id: u64) -> tc::Result<ValueType> {
         if let Some(&t) = self.types.read().unwrap_or_else(|e| e.into_inner()).get(&id) {
             return Ok(t);
         }
-        let t = self.with(py, |c| c.series_type(id))?;
+        let t = c.series_type(id)?;
         self.types.write().unwrap_or_else(|e| e.into_inner()).insert(id, t);
         Ok(t)
+    }
+
+    /// For value_filter().
+    fn types(&self, py: Python<'_>, ids: &[u64]) -> PyResult<Types> {
+        self.with(py, |c| ids.iter().map(|&id| seen(self.type_on(c, id))).collect())
     }
 }
 
@@ -361,7 +371,7 @@ impl ClusterClient {
     }
 
     /// Queries float32 rows directly from `series`'s volume leader.
-    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, numpy = None))]
+    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, filter = None, numpy = None))]
     #[allow(clippy::too_many_arguments)]
     fn query_raw<'py>(
         &self,
@@ -371,15 +381,16 @@ impl ClusterClient {
         end: Option<i64>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         numpy: Option<bool>,
     ) -> PyResult<Bound<'py, PyTuple>> {
-        let o = opts(order, limit)?;
+        let o = opts_ex(order, limit, false, filter, float32)?;
         let p = self.with(py, |c| c.query_points(series, range(start, end), o))?;
         points_to_py(py, p, numpy)
     }
 
     /// Queries typed rows (with nulls) directly from `series`'s volume leader.
-    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, numpy = None))]
+    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, filter = None, numpy = None))]
     #[allow(clippy::too_many_arguments)]
     fn query_values<'py>(
         &self,
@@ -389,9 +400,10 @@ impl ClusterClient {
         end: Option<i64>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         numpy: Option<bool>,
     ) -> PyResult<Bound<'py, PyTuple>> {
-        let o = opts(order, limit)?;
+        let o = opts_ex(order, limit, false, filter, || self.types(py, &[series]))?;
         let rows = self.with(py, |c| c.query_rows(series, range(start, end), o))?;
         let np = numpy_module(py, numpy)?;
         PyTuple::new(py, [ts_to_py(py, np, rows.ts)?, column_to_py(py, np, rows.values)?])
@@ -475,6 +487,7 @@ impl ClusterClient {
         bounds = None,
         newest_first = false,
         limit = None,
+        filter = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn aggregate(
@@ -490,11 +503,13 @@ impl ClusterClient {
         bounds: Option<&Bound<'_, PyAny>>,
         newest_first: bool,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Buckets> {
         let start_ms = parse_timestamp_ms(start, "start")?;
         let end_ms = parse_timestamp_ms(end, "end")?;
         validate_window_args(every, unit, count, timezone, bounds)?;
-        let o = opts(if newest_first { "desc" } else { "asc" }, limit)?;
+        let order = if newest_first { "desc" } else { "asc" };
+        let o = opts_ex(order, limit, false, filter, || self.types(py, &[series]))?;
         let r = range(start_ms, end_ms);
         if let Some(b) = bounds {
             let b = ts_column(b)?;
@@ -521,6 +536,7 @@ impl ClusterClient {
         bounds = None,
         newest_first = false,
         limit = None,
+        filter = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn spread(
@@ -536,11 +552,13 @@ impl ClusterClient {
         bounds: Option<&Bound<'_, PyAny>>,
         newest_first: bool,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Buckets> {
         let start_ms = parse_timestamp_ms(start, "start")?;
         let end_ms = parse_timestamp_ms(end, "end")?;
         validate_window_args(every, unit, count, timezone, bounds)?;
-        let o = opts(if newest_first { "desc" } else { "asc" }, limit)?;
+        let order = if newest_first { "desc" } else { "asc" };
+        let o = opts_ex(order, limit, false, filter, || self.types(py, &[series]))?;
         let r = range(start_ms, end_ms);
         if let Some(b) = bounds {
             let b = ts_column(b)?;
@@ -554,6 +572,56 @@ impl ClusterClient {
         self.with(py, |c| c.query_spread(series, r, interval_ms, o).map(Buckets::from))
     }
 
+    /// Readable first and last values per bucket (candles, a counter's change):
+    /// see query_first_last(). Accepts ``datetime``/``timedelta`` or ms.
+    #[pyo3(signature = (
+        series,
+        *,
+        start = None,
+        end = None,
+        every = None,
+        unit = None,
+        count = 1,
+        timezone = None,
+        bounds = None,
+        newest_first = false,
+        limit = None,
+        filter = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn first_last(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        start: Option<&Bound<'_, PyAny>>,
+        end: Option<&Bound<'_, PyAny>>,
+        every: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+        count: u32,
+        timezone: Option<&Bound<'_, PyAny>>,
+        bounds: Option<&Bound<'_, PyAny>>,
+        newest_first: bool,
+        limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Buckets> {
+        let start_ms = parse_timestamp_ms(start, "start")?;
+        let end_ms = parse_timestamp_ms(end, "end")?;
+        validate_window_args(every, unit, count, timezone, bounds)?;
+        let order = if newest_first { "desc" } else { "asc" };
+        let o = opts_ex(order, limit, false, filter, || self.types(py, &[series]))?;
+        let r = range(start_ms, end_ms);
+        if let Some(b) = bounds {
+            let b = ts_column(b)?;
+            return self.with(py, |c| c.query_first_last_bounds(series, r, &b.snap(), o).map(Buckets::from));
+        }
+        if unit.is_some() {
+            let g = group(unit, count, timezone)?;
+            return self.with(py, |c| c.query_first_last_group(series, r, g.as_ref(), o).map(Buckets::from));
+        }
+        let interval_ms = parse_duration_ms(every, "every")?;
+        self.with(py, |c| c.query_first_last(series, r, interval_ms, o).map(Buckets::from))
+    }
+
     /// Readable LTTB downsampling query routed directly to `series`'s volume leader.
     #[pyo3(signature = (
         series,
@@ -563,6 +631,7 @@ impl ClusterClient {
         end = None,
         newest_first = false,
         limit = None,
+        filter = None,
         numpy = None,
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -575,12 +644,52 @@ impl ClusterClient {
         end: Option<&Bound<'_, PyAny>>,
         newest_first: bool,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         numpy: Option<bool>,
     ) -> PyResult<Bound<'py, PyTuple>> {
         let start_ms = parse_timestamp_ms(start, "start")?;
         let end_ms = parse_timestamp_ms(end, "end")?;
-        let o = opts(if newest_first { "desc" } else { "asc" }, limit)?;
+        let order = if newest_first { "desc" } else { "asc" };
+        let o = opts_ex(order, limit, false, filter, || self.types(py, &[series]))?;
         let rows = self.with(py, |c| c.query_lttb(series, range(start_ms, end_ms), max_points, o))?;
+        rows_to_py(py, rows, numpy)
+    }
+
+    /// Readable resampling onto a regular grid (see query_resample()), accepting
+    /// ``datetime``/``timedelta`` or ms: ``every`` is the distance between the rows.
+    #[pyo3(signature = (
+        series,
+        *,
+        every,
+        start,
+        end,
+        method = "previous",
+        max_gap = None,
+        newest_first = false,
+        limit = None,
+        numpy = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn resample<'py>(
+        &self,
+        py: Python<'py>,
+        series: u64,
+        every: &Bound<'_, PyAny>,
+        start: &Bound<'_, PyAny>,
+        end: &Bound<'_, PyAny>,
+        method: &str,
+        max_gap: Option<&Bound<'_, PyAny>>,
+        newest_first: bool,
+        limit: Option<u64>,
+        numpy: Option<bool>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let start_ms = need(parse_timestamp_ms(Some(start), "start")?, "start")?;
+        let end_ms = need(parse_timestamp_ms(Some(end), "end")?, "end")?;
+        let step_ms = parse_duration_ms(Some(every), "every")?;
+        let gap_ms = parse_duration_ms(max_gap, "max_gap")?;
+        let order = if newest_first { "desc" } else { "asc" };
+        let o = resample_opts(method, gap_ms, order, limit, false)?;
+        let rows = self.with(py, |c| c.query_resample(series, start_ms..end_ms, step_ms, o))?;
         rows_to_py(py, rows, numpy)
     }
 
@@ -592,6 +701,7 @@ impl ClusterClient {
         end = None,
         newest_first = false,
         limit = None,
+        filter = None,
         typed = true,
         numpy = None,
     ))]
@@ -604,12 +714,14 @@ impl ClusterClient {
         end: Option<&Bound<'_, PyAny>>,
         newest_first: bool,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         typed: bool,
         numpy: Option<bool>,
     ) -> PyResult<Bound<'py, PyTuple>> {
         let start_ms = parse_timestamp_ms(start, "start")?;
         let end_ms = parse_timestamp_ms(end, "end")?;
-        let o = opts(if newest_first { "desc" } else { "asc" }, limit)?;
+        let order = if newest_first { "desc" } else { "asc" };
+        let o = opts_ex(order, limit, false, filter, || self.types(py, &[series]))?;
         let r = range(start_ms, end_ms);
         if typed {
             let rows = self.with(py, |c| c.query_rows(series, r, o))?;

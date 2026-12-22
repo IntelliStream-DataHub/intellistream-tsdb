@@ -201,7 +201,8 @@ tsdb's values cost 2.5 to 11 bits each (bench/hydraulic/README.md:98-148), befor
 |---|---|---|
 | Log positions (`fno`) | every WAL record takes numbers that never go back across opens; durable bound in `FNO` | AGENTS.md "Log numbers"; src/fno.c |
 | Change feed, step F1 | `FEED`, `FEEDSLOTS`, `requires=feed`, retained segments `fwal_<seq>.log`, a cleaner thread with age, size and free-space limits (24 h, 64 GiB, 10% by default) | src/feed.h:25-29; src/feedclean.c; include/tsdb.h:410 |
-| Change feed, steps F2 to F10 | direct-commit markers, reader, slots, protocol op, clients: **designed, not built** | docs/design-cdc.md |
+| Change feed, reading | direct-commit markers, the reader, `FEED_SUBSCRIBE` / `FEED_INFO` (protocol 18), all clients | docs/feed.md; src/feedlog.c, src/feedread.c |
+| Change feed, slots, followers, Pulsar source, HA | **designed, not built** (F4, F5, F9, H1, H2) | docs/design-cdc.md |
 | Columnar WAL records | writes of 256 rows or more (and session-carrying writes): id deltas, timestamp deltas, raw values, zstd level -1 | src/internal.h:1744-1756 |
 | Markers | COMMIT, DROP, RETENTION, SERIES, STATE, SESSION and the cluster's kinds in the WAL | src/marker.h |
 | Retried-write deduplication | per volume, up to 4096 sessions in an LRU, `(session, seq)` with a 64-wide window, carried in `MK_COMMIT` behind the flag `MKC_SESSION` | src/session.c:1-7, 271-272; src/marker.h:87-89 |

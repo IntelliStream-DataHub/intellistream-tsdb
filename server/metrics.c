@@ -60,8 +60,8 @@
 
 /* ------------------------------------------------------------ counters */
 
-#define NOPS 69 /* TSDB_OP_* are below this; a request with another op counts as "other" */
-#define OP_OTHER NOPS /* its own slot after the real ops: op 68 is not "other" */
+#define NOPS 70 /* TSDB_OP_* are below this; a request with another op counts as "other" */
+#define OP_OTHER NOPS /* its own slot after the real ops: op 69 is not "other" */
 #define NERR 18 /* -TSDB_ERR_* 1..17 with a name in err_name; slot 0 is anything else */
 #define NBUCKETS 15
 
@@ -70,7 +70,7 @@ static const double bucket_le[NBUCKETS] = {0.0005, 0.001, 0.0025, 0.005, 0.01, 0
 static const char *const bucket_str[NBUCKETS] = {"0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1",
                                                  "0.25",   "0.5",   "1",      "2.5",   "5",    "10",    "30"};
 
-enum { QOP_RAW, QOP_VALUES, QOP_BUCKETS, QOP_BOUNDS, QOP_LTTB, QOP_TWA, QOP_MULTI, QOP_LATEST, NQOPS };
+enum { QOP_RAW, QOP_VALUES, QOP_BUCKETS, QOP_BOUNDS, QOP_LTTB, QOP_TWA, QOP_MULTI, QOP_LATEST, QOP_RESAMPLE, NQOPS };
 
 static int query_op_idx(unsigned o)
 {
@@ -83,6 +83,7 @@ static int query_op_idx(unsigned o)
     case TSDB_OP_QUERY_TWA: return QOP_TWA;
     case TSDB_OP_QUERY_MULTI: return QOP_MULTI;
     case TSDB_OP_QUERY_LATEST: return QOP_LATEST;
+    case TSDB_OP_QUERY_RESAMPLE: return QOP_RESAMPLE;
     default: return -1;
     }
 }
@@ -91,7 +92,7 @@ typedef struct metrics_shard {
     _Alignas(64) struct metrics_shard *next; /* protected by shard_mu */
     atomic_int_fast64_t workers_busy;        /* per-thread busy count; summed on scrape */
     atomic_uint_fast64_t rows_inserted;
-    atomic_uint_fast64_t multi_series, multi_deferred;
+    atomic_uint_fast64_t multi_series, multi_deferred, feed_events, feed_rows;
     atomic_uint_fast64_t logins[METRICS_LOGIN_KINDS];
     atomic_uint_fast64_t errors[NERR];
     atomic_uint_fast64_t requests[NOPS + 1];
@@ -109,7 +110,7 @@ typedef struct metrics_totals {
     uint64_t wal_sync_hist[NBUCKETS + 1];
     uint64_t errors[NERR];
     uint64_t rows_inserted;
-    uint64_t multi_series, multi_deferred;
+    uint64_t multi_series, multi_deferred, feed_events, feed_rows;
     uint64_t logins[METRICS_LOGIN_KINDS];
     int64_t workers_busy;
 } metrics_totals;
@@ -151,7 +152,7 @@ static struct {
     bool query;
 } ops[NOPS] = {TSDB_OPS(OP_NAME_)};
 #undef OP_NAME_
-_Static_assert(TSDB_OP_SUMMARY_RULE_LIST < NOPS, "an op number past the metrics table");
+_Static_assert(TSDB_OP_QUERY_RESAMPLE < NOPS, "an op number past the metrics table");
 
 /* by -TSDB_ERR_*; NULL slots (-10 to -15, ha.md's) are counted as "other" until they exist */
 static const char *const err_name[NERR] = {"other",  "io",      "nomem",   "corrupt", "invalid", "locked",
@@ -181,6 +182,8 @@ static void shard_fold_into(metrics_totals *dst, const metrics_shard *s)
     dst->rows_inserted += atomic_load_explicit(&s->rows_inserted, memory_order_relaxed);
     dst->multi_series += atomic_load_explicit(&s->multi_series, memory_order_relaxed);
     dst->multi_deferred += atomic_load_explicit(&s->multi_deferred, memory_order_relaxed);
+    dst->feed_events += atomic_load_explicit(&s->feed_events, memory_order_relaxed);
+    dst->feed_rows += atomic_load_explicit(&s->feed_rows, memory_order_relaxed);
     for (int k = 0; k < METRICS_LOGIN_KINDS; k++)
         dst->logins[k] += atomic_load_explicit(&s->logins[k], memory_order_relaxed);
     for (unsigned k = 0; k < NERR; k++)
@@ -497,6 +500,19 @@ void metrics_multi_series(uint64_t n)
         shard_add(&s->multi_series, n);
 }
 
+static atomic_int feed_streams;
+void metrics_feed_streams(int delta) { atomic_fetch_add_explicit(&feed_streams, delta, memory_order_relaxed); }
+
+void metrics_feed_event(uint64_t rows)
+{
+    HOOK_OFF();
+    metrics_shard *s = shard_get();
+    if (s) {
+        shard_add(&s->feed_events, 1);
+        shard_add(&s->feed_rows, rows);
+    }
+}
+
 void metrics_multi_deferred(void)
 {
     HOOK_OFF();
@@ -809,6 +825,12 @@ static void render(sb *b)
     family(b, "tsdb_multi_deferred_total", "counter",
            "QUERY_MULTI series too large to hold ahead of their turn, run again at it.");
     sb_add(b, "tsdb_multi_deferred_total %llu\n", (unsigned long long)tot.multi_deferred);
+    family(b, "tsdb_feed_streams", "gauge", "Change feed streams (FEED_SUBSCRIBE) being served.");
+    sb_add(b, "tsdb_feed_streams %d\n", atomic_load_explicit(&feed_streams, memory_order_relaxed));
+    family(b, "tsdb_feed_events_total", "counter", "Change feed events sent to subscribers.");
+    sb_add(b, "tsdb_feed_events_total %llu\n", (unsigned long long)tot.feed_events);
+    family(b, "tsdb_feed_rows_total", "counter", "Rows in the change feed events sent to subscribers.");
+    sb_add(b, "tsdb_feed_rows_total %llu\n", (unsigned long long)tot.feed_rows);
     family(b, "tsdb_request_errors_total", "counter", "Replies with an error status, by TSDB_ERR_* code.");
     for (unsigned k = 1; k < NERR; k++)
         if (err_name[k])

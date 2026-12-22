@@ -1,6 +1,8 @@
 # Change feed (CDC) and a Pulsar source
 
-Status: design, not implemented. First written on 2026-11-02 (branch `cdc-design`, 94cf56c, from main at 87eb49e);
+Status: F1, F2, F3 and the parts of F6 and F7 that need no slots are built; see "F1 as built" and "F2 to F7 as built" in
+§8, which win over the text above them. Slots (F4), NFS followers (F5), the Jepsen workload (F8), the Pulsar source (F9)
+and the HA modes (H1, H2) are design only. [feed.md](feed.md) is the operator's guide. First written on 2026-11-02 (branch `cdc-design`, 94cf56c, from main at 87eb49e);
 revised on 2026-11-06 on branch `cdc-design2` from main at 0683460, with the user's answers to the first version's
 ten questions (F1-F10) and everything merged since: 64-bit ids, login and rights, the 0.9.0 release, the
 last-write-wins fence, the two HA modes and the latest-value design. Revised again the same day after an adversarial
@@ -1397,6 +1399,59 @@ docs/feed.md.
 - **Jepsen:** `jepsen --feed` (the CLI enables the feed with a 5 s / 3 MB limit so that the cleaner and its floor run under
   every fault), run under kill, power and eio; `tests/jepsen/feedcheck.c` checks the directory before every server start and
   after the final clean stop.
+
+### F2 to F7 as built
+
+Built on 2026-12-22 on top of F1 (`src/feedlog.[ch]`, `src/feedread.c`, `server/tsdbd.c`, the four clients and the embedded
+bindings). What differs from the text above:
+
+- **Direct commits** (`feedlog.c`). The intent stays the commit point: a version-6 intent with a `feed` line replaces the
+  `fcommit_` files. Order: links `f<L>_<part>`, the intent (synced with its directory), the renames and their directory
+  fsync, the COMMIT marker appended and synced under `publish_lock` inside the write's fence, the intent's unlink. A
+  marker that cannot be logged fails the engine. An open finds the intent, rolls it forward and appends the marker if the
+  log lacks it. The names of the links carry L, a number at or below the marker's, which tells an orphan from a link in use.
+- **`drop_before` and `set_retention` log their marker first**, under `flush_lock`, and do the work after it. The open redoes
+  what a marker in a segment it replays announces (and only then seals those segments, or an open cut short in turn would
+  not find them again). `drop_before` is no direct commit with a fence; `feed_rw` keeps large writes out instead.
+- **`requires=feedlog`** beside `requires=feed` says that the log has all this. A volume with `feed` alone is 0.13.0's; the
+  next writer's open gives it a new `feed_id` and the word.
+- **A delete that found no rows makes no event** (§1.1 forwards it). A copy that followed from the start has nothing to
+  delete either.
+- **The reader** (`feedread.c`) reads the segments with `pread` and takes no lock a writer waits for. An event's number
+  depends on the record alone, never on the selection, so one reader's position is good for any other. A rows event
+  holds at most 8192 rows. Only what `wal_durable` has passed is delivered.
+- **No `REASSERT` check** (F2, §1.6) and no `seen` high-water (§1.2, §4.5): a rollback of the storage is caught by
+  `check` (the record's hash) where the numbers were used again and by "beyond the durable end", else by the operator's
+  `feed new-id`. A volume added while a feed runs starts at its oldest event.
+- **Now is what queries show.** A feed without a position takes `flush_lock` and `publish_lock` for the moment it reads the
+  last number. A direct commit, a drop and a retention change hold one of them from before their marker until they are
+  done, so no event is behind the position while a query does not show it yet.
+- **Every volume has a position from the open on.** A volume that the reader's cursors do not name starts at its first event,
+  or ends with `FEED_GONE`. One volume's records never keep the others waiting: the turn passes after each record.
+- **A log of markers alone is sealed** (large writes only: no flush ever does it): once a minute, or when the cleaner finds
+  the size or the free space at its limit. `retained_bytes` and `--max-bytes` count the parts that only the feed's links
+  still hold. A segment without a record, left by a crash inside a flush, is removed.
+- **A reopen after a storage outage that writes the log anew** gives the volume a new `feed_id`: the old segments' markers
+  are gone, so every reader gets `FEED_RESET`.
+- **Events name the kind of series** (`series_flags`), since 0.12 lets a time hold several rows: a copy adds such rows and
+  must not get them twice. Only series with unique timestamps can be applied twice.
+- **A `DROP` event has only `end`.** Which rows go depends on the partition length of each series; a copy that must be equal
+  queries that time again.
+- **Protocol 18, not 16**, with two ops: `FEED_SUBSCRIBE` (40) and `FEED_INFO` (41). 42 to 45 stay kept for slots. The
+  frames are in `include/tsdb_protocol.h`: `ROWS`, `DELETE`, `RETENTION`, `DROP`, `END`, `SERIES` (a name before its first
+  event) and `POS`. There is no `HEAD`, no `STATE` (names of states: `STATE_NAME` on another connection), no `GRANTED` or
+  `REVOKED`: rights are checked for each record. An unknown kind is skipped by the clients.
+- **No pump threads.** A stream runs on a parked worker with a spare started in its place, `--feed-streams` (64) at most;
+  a consumer that does not read holds its own stream only. A stream begins with a `POS` of every volume. Then `POS` comes
+  about once a second for the volumes whose position moved, also between events, and for all of them every 5 s when nothing
+  happens, which also finds dead connections. After a login ended nothing is sent but the status.
+- **The clients never resend a subscription** and never reconnect it: the caller goes on from its stored position.
+- **Not on cluster volumes, read-only handles or followers**: the volume ends with `INVALID`.
+
+Tests: `tests/test_feed.c` (a model applied from the feed equals the database; power loss at every step of a commit, a drop,
+a retention change and the recovering open; the cleaner beside a reader; a copy taken under writers; two volumes; the
+limits under large writes alone; 24 mutants), `tests/test_server_feed.c` (eight mutants), `tests/test_unavailable.c` (FEED_INFO
+during an outage), the fuzz seeds `tests/fuzz/frames/feed-*`, and a feed test in every client and binding.
 
 ## Open questions for the user
 

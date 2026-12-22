@@ -12,7 +12,7 @@
 //! `wait()` has nothing to wait for: they exist so code written for `Client` runs unchanged.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, RwLock, TryLockError};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -27,11 +27,12 @@ use tsdb_client_python_common::arrays::{
     BucketsMany, SidCol, agg_queries, inserts, many_cols, points_list, range_queries, with_batches,
 };
 
+use tsdb_client_python_common::feed::{self, FeedCursor, FeedReq};
 use tsdb_client_python_common::{
-    Buckets, LossyBound, LossyConfig, LossyRule, QueryStats, Stats, SummaryPolicy, SummaryRule, TwaBuckets, buckets,
-    closed, column_to_py, f32_column, group, latest, multi, numpy_module, opts, opts_ex, parse_lossy_selector,
-    points_to_py, py_column, range, rows_to_py, series_column, stats, to_pyerr, ts_column, ts_to_py, twa_opts_ex,
-    value_type, values_column,
+    Buckets, LossyBound, LossyConfig, LossyRule, QueryStats, Stats, SummaryPolicy, SummaryRule, TwaBuckets, Types,
+    buckets, closed, column_to_py, f32_column, float32, group, latest, multi, numpy_module, opts_ex,
+    parse_lossy_selector, points_to_py, py_column, range, resample_opts, rows_to_py, seen, series_column, stats,
+    to_pyerr, ts_column, ts_to_py, twa_opts_ex, value_type, values_column,
 };
 
 fn value_codec(name: &str) -> PyResult<te::ValueCodec> {
@@ -88,6 +89,24 @@ pub(crate) struct Db {
     /// What the last query through this Db read. The engine keeps it per thread; kept here it
     /// answers like Client does per connection, whichever thread asks.
     last: Mutex<tc::QueryStats>,
+    /// The feed() calls that run; close() holds the lock while it closes.
+    feeds: Mutex<usize>,
+}
+
+/// A feed() that runs, counted in Db::feeds; made and dropped detached from the GIL, also when the feed panics.
+struct Feeding<'a>(&'a Mutex<usize>);
+
+impl<'a> Feeding<'a> {
+    fn new(feeds: &'a Mutex<usize>) -> Feeding<'a> {
+        *feeds.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Feeding(feeds)
+    }
+}
+
+impl Drop for Feeding<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    }
 }
 
 impl Drop for Db {
@@ -108,8 +127,20 @@ impl Db {
         T: Send,
         F: FnOnce(&te::Db) -> tc::Result<T> + Send,
     {
-        py.detach(|| f(self.db.read().unwrap_or_else(|e| e.into_inner()).as_ref().ok_or_else(closed)?))
-            .map_err(|e| to_pyerr(py, e))
+        py.detach(|| self.with_detached(f)).map_err(|e| to_pyerr(py, e))
+    }
+
+    /// For value_filter().
+    fn types(&self, py: Python<'_>, ids: &[u64]) -> PyResult<Types> {
+        self.with(py, |d| ids.iter().map(|&id| seen(d.series_type(id))).collect())
+    }
+
+    /// `with` for a caller that is detached from the GIL already.
+    fn with_detached<T, F>(&self, f: F) -> tc::Result<T>
+    where
+        F: FnOnce(&te::Db) -> tc::Result<T>,
+    {
+        f(self.db.read().unwrap_or_else(|e| e.into_inner()).as_ref().ok_or_else(closed)?)
     }
 
     /// Runs the query `f` like `with`, and keeps its statistics for last_query_stats().
@@ -232,7 +263,7 @@ impl Db {
             latest_cache: latest_cache.unwrap_or(d.latest_cache),
         };
         let db = py.detach(|| te::Db::open(&path, &o)).map_err(|e| to_pyerr(py, e))?;
-        Ok(Db { db: RwLock::new(Some(db)), path, last: Mutex::default() })
+        Ok(Db { db: RwLock::new(Some(db)), path, last: Mutex::default(), feeds: Mutex::new(0) })
     }
 
     /// Flushes the memtable and closes the database.
@@ -240,8 +271,14 @@ impl Db {
     /// Waits for calls other threads are making on it. Closing twice is
     /// fine; any later call raises TsdbError (ERR_IO).
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        py.detach(|| self.db.write().unwrap_or_else(|e| e.into_inner()).take().map_or(Ok(()), te::Db::close))
-            .map_err(|e| to_pyerr(py, e))
+        py.detach(|| {
+            let feeds = self.feeds.lock().unwrap_or_else(|e| e.into_inner());
+            if *feeds > 0 {
+                return Err(tc::Error::InvalidArgument("feed() is running on this Db: stop it first".into()));
+            }
+            self.db.write().unwrap_or_else(|e| e.into_inner()).take().map_or(Ok(()), te::Db::close)
+        })
+        .map_err(|e| to_pyerr(py, e))
     }
 
     /// Returns the database itself, to use in a with statement.
@@ -263,8 +300,13 @@ impl Db {
     }
 
     fn __repr__(&self) -> String {
-        let open = self.db.read().map(|g| g.is_some()).unwrap_or(false);
-        format!("<tsdb_embedded.Db {} {}>", self.path.display(), if open { "open" } else { "closed" })
+        // never waits: the GIL is held here, and only a close() that waits for the other calls is in the way
+        let state = match self.db.try_read() {
+            Ok(g) if g.is_some() => "open",
+            Err(TryLockError::WouldBlock) => "closing",
+            _ => "closed",
+        };
+        format!("<tsdb_embedded.Db {} {state}>", self.path.display())
     }
 
     /// The database directory.
@@ -416,7 +458,10 @@ impl Db {
         })
     }
 
-    /// Inserts float32 rows into one series. The last write wins.
+    /// Inserts float32 rows into one series.
+    ///
+    /// Writing a timestamp that already has a value adds a second row; in a series
+    /// made with unique_ts=True it replaces the value: the last write wins.
     ///
     /// Args:
     ///     series: The series id.
@@ -543,9 +588,12 @@ impl Db {
     ///     start, end: The half-open range [start, end) in ms; None is unbounded.
     ///     order: "asc" or "desc".
     ///     limit: At most this many rows; None is all.
+    ///     filter: Only rows whose value lies in (min, max), both inclusive and
+    ///         None for no bound, or equals one value; nulls and NaN never match.
+    ///         ints compare exactly (one beyond int64 as a double), a float makes both doubles.
     ///     numpy: True for numpy arrays, False for lists, None for numpy if
     ///         it can be imported.
-    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, numpy = None))]
+    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, filter = None, numpy = None))]
     #[allow(clippy::too_many_arguments)]
     fn query_raw<'py>(
         &self,
@@ -555,15 +603,16 @@ impl Db {
         end: Option<i64>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         numpy: Option<bool>,
     ) -> PyResult<Bound<'py, PyTuple>> {
-        let o = opts(order, limit)?;
+        let o = opts_ex(order, limit, false, filter, float32)?;
         let p = self.query(py, |d| d.query_points(series, range(start, end), o))?;
         points_to_py(py, p, numpy)
     }
 
     /// The same as query_raw().
-    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, numpy = None))]
+    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, filter = None, numpy = None))]
     #[allow(clippy::too_many_arguments)]
     fn query_points<'py>(
         &self,
@@ -573,16 +622,17 @@ impl Db {
         end: Option<i64>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         numpy: Option<bool>,
     ) -> PyResult<Bound<'py, PyTuple>> {
-        self.query_raw(py, series, start, end, order, limit, numpy)
+        self.query_raw(py, series, start, end, order, limit, filter, numpy)
     }
 
     /// Returns the rows of a series of any type as (timestamps, values).
     ///
     /// values is a numpy masked array (masked = null) of the series' type,
     /// or a list with None for nulls; the arguments are those of query_raw().
-    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, numpy = None))]
+    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, filter = None, numpy = None))]
     #[allow(clippy::too_many_arguments)]
     fn query_values<'py>(
         &self,
@@ -592,9 +642,10 @@ impl Db {
         end: Option<i64>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         numpy: Option<bool>,
     ) -> PyResult<Bound<'py, PyTuple>> {
-        let o = opts(order, limit)?;
+        let o = opts_ex(order, limit, false, filter, || self.types(py, &[series]))?;
         let rows = self.query(py, |d| d.query_rows(series, range(start, end), o))?;
         let np = numpy_module(py, numpy)?;
         PyTuple::new(py, [ts_to_py(py, np, rows.ts)?, column_to_py(py, np, rows.values)?])
@@ -604,7 +655,7 @@ impl Db {
     /// range when interval_ms is 0, as Buckets (a sequence of Bucket with
     /// numpy columns), oldest first or newest first with order="desc", at
     /// most limit of them. Empty buckets are left out.
-    #[pyo3(signature = (series, start = None, end = None, interval_ms = 0, *, order = "asc", limit = None, approximate = false))]
+    #[pyo3(signature = (series, start = None, end = None, interval_ms = 0, *, order = "asc", limit = None, filter = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_agg(
         &self,
@@ -615,9 +666,10 @@ impl Db {
         interval_ms: i64,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         approximate: bool,
     ) -> PyResult<Buckets> {
-        let o = opts_ex(order, limit, approximate)?;
+        let o = opts_ex(order, limit, approximate, filter, || self.types(py, &[series]))?;
         self.query(py, |d| d.query_agg_ex(series, range(start, end), interval_ms, o).map(buckets))
     }
 
@@ -629,7 +681,7 @@ impl Db {
     ///     count: Units per bucket.
     ///     timezone: A zone name or tzinfo; None is UTC.
     #[pyo3(signature = (series, start = None, end = None, *, unit = None, count = 1, timezone = None,
-                        order = "asc", limit = None, approximate = false))]
+                        order = "asc", limit = None, filter = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_group(
         &self,
@@ -642,15 +694,16 @@ impl Db {
         timezone: Option<&Bound<'_, PyAny>>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         approximate: bool,
     ) -> PyResult<Buckets> {
-        let o = opts_ex(order, limit, approximate)?;
+        let o = opts_ex(order, limit, approximate, filter, || self.types(py, &[series]))?;
         let group = group(unit, count, timezone)?;
         self.query(py, |d| d.query_group(series, range(start, end), group.as_ref(), o).map(buckets))
     }
 
     /// Aggregates a series into buckets between ascending bounds (ms).
-    #[pyo3(signature = (series, bounds, start = None, end = None, *, order = "asc", limit = None, approximate = false))]
+    #[pyo3(signature = (series, bounds, start = None, end = None, *, order = "asc", limit = None, filter = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_bounds(
         &self,
@@ -661,9 +714,10 @@ impl Db {
         end: Option<i64>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         approximate: bool,
     ) -> PyResult<Buckets> {
-        let o = opts_ex(order, limit, approximate)?;
+        let o = opts_ex(order, limit, approximate, filter, || self.types(py, &[series]))?;
         let bounds = ts_column(bounds)?;
         self.query(py, |d| d.query_bounds(series, range(start, end), &bounds.snap(), o).map(buckets))
     }
@@ -684,7 +738,7 @@ impl Db {
     ///
     /// Raises:
     ///     TsdbError: ERR_INVALID for a negative interval.
-    #[pyo3(signature = (series, start = None, end = None, interval_ms = 0, *, order = "asc", limit = None, approximate = false))]
+    #[pyo3(signature = (series, start = None, end = None, interval_ms = 0, *, order = "asc", limit = None, filter = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_spread(
         &self,
@@ -695,16 +749,17 @@ impl Db {
         interval_ms: i64,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         approximate: bool,
     ) -> PyResult<Buckets> {
-        let o = opts_ex(order, limit, approximate)?;
+        let o = opts_ex(order, limit, approximate, filter, || self.types(py, &[series]))?;
         self.query(py, |d| d.query_spread(series, range(start, end), interval_ms, o).map(Buckets::from))
     }
 
     /// The spread by calendar periods: query_group() with the columns of
     /// query_spread(). Takes the arguments of query_group().
     #[pyo3(signature = (series, start = None, end = None, *, unit = None, count = 1, timezone = None,
-                        order = "asc", limit = None, approximate = false))]
+                        order = "asc", limit = None, filter = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_spread_group(
         &self,
@@ -717,16 +772,17 @@ impl Db {
         timezone: Option<&Bound<'_, PyAny>>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         approximate: bool,
     ) -> PyResult<Buckets> {
-        let o = opts_ex(order, limit, approximate)?;
+        let o = opts_ex(order, limit, approximate, filter, || self.types(py, &[series]))?;
         let group = group(unit, count, timezone)?;
         self.query(py, |d| d.query_spread_group(series, range(start, end), group.as_ref(), o).map(Buckets::from))
     }
 
     /// The spread in buckets that start at the given times: query_bounds()
     /// with the columns of query_spread(). Takes the arguments of query_bounds().
-    #[pyo3(signature = (series, bounds, start = None, end = None, *, order = "asc", limit = None, approximate = false))]
+    #[pyo3(signature = (series, bounds, start = None, end = None, *, order = "asc", limit = None, filter = None, approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_spread_bounds(
         &self,
@@ -737,11 +793,92 @@ impl Db {
         end: Option<i64>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         approximate: bool,
     ) -> PyResult<Buckets> {
-        let o = opts_ex(order, limit, approximate)?;
+        let o = opts_ex(order, limit, approximate, filter, || self.types(py, &[series]))?;
         let bounds = ts_column(bounds)?;
         self.query(py, |d| d.query_spread_bounds(series, range(start, end), &bounds.snap(), o).map(Buckets::from))
+    }
+
+    /// Count, sum, min and max like query_agg(), and the first and the last
+    /// known value of each bucket with their times: open, high, low and close
+    /// of a candle, or a counter's change (last - first).
+    ///
+    /// Takes the arguments of query_agg(). Nulls are skipped. Whole granules
+    /// answer from their metadata, so it costs about what query_agg() does.
+    ///
+    /// Returns:
+    ///     Buckets with the columns first_ts, last_ts, first, last, ifirst,
+    ///     ilast (the exact values of int64, counter, bool and state series),
+    ///     delta (last - first) and exact_delta beside the usual ones (and
+    ///     Bucket objects with those fields). In a bucket of nulls only,
+    ///     first and last are NaN.
+    ///
+    /// Raises:
+    ///     TsdbError: ERR_INVALID for a negative interval, or a server before
+    ///         protocol version 18.
+    #[pyo3(signature = (series, start = None, end = None, interval_ms = 0, *, order = "asc", limit = None, filter = None, approximate = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_first_last(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        start: Option<i64>,
+        end: Option<i64>,
+        interval_ms: i64,
+        order: &str,
+        limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
+        approximate: bool,
+    ) -> PyResult<Buckets> {
+        let o = opts_ex(order, limit, approximate, filter, || self.types(py, &[series]))?;
+        self.query(py, |d| d.query_first_last(series, range(start, end), interval_ms, o).map(Buckets::from))
+    }
+
+    /// The first and last values by calendar periods: query_group() with the
+    /// columns of query_first_last(). Takes the arguments of query_group().
+    #[pyo3(signature = (series, start = None, end = None, *, unit = None, count = 1, timezone = None,
+                        order = "asc", limit = None, filter = None, approximate = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_first_last_group(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        start: Option<i64>,
+        end: Option<i64>,
+        unit: Option<&str>,
+        count: u32,
+        timezone: Option<&Bound<'_, PyAny>>,
+        order: &str,
+        limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
+        approximate: bool,
+    ) -> PyResult<Buckets> {
+        let o = opts_ex(order, limit, approximate, filter, || self.types(py, &[series]))?;
+        let group = group(unit, count, timezone)?;
+        self.query(py, |d| d.query_first_last_group(series, range(start, end), group.as_ref(), o).map(Buckets::from))
+    }
+
+    /// The first and last values in buckets that start at the given times:
+    /// query_bounds() with the columns of query_first_last().
+    #[pyo3(signature = (series, bounds, start = None, end = None, *, order = "asc", limit = None, filter = None, approximate = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_first_last_bounds(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        bounds: &Bound<'_, PyAny>,
+        start: Option<i64>,
+        end: Option<i64>,
+        order: &str,
+        limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
+        approximate: bool,
+    ) -> PyResult<Buckets> {
+        let o = opts_ex(order, limit, approximate, filter, || self.types(py, &[series]))?;
+        let bounds = ts_column(bounds)?;
+        self.query(py, |d| d.query_first_last_bounds(series, range(start, end), &bounds.snap(), o).map(Buckets::from))
     }
 
     /// Time-weighted averages: each reading weighted by how long it held.
@@ -850,12 +987,15 @@ impl Db {
     ///     order: "asc" (oldest first) or "desc" (newest first): the same
     ///         rows, in that order.
     ///     limit: At most this many of the chosen rows; None for all.
+    ///     filter: Only rows whose value lies in (min, max), both inclusive and
+    ///         None for no bound, or equals one value; nulls and NaN never match.
+    ///         ints compare exactly (one beyond int64 as a double), a float makes both doubles.
     ///     numpy: As for query_values().
     ///
     /// Returns:
     ///     (timestamps, values), as query_values() returns them.
     ///
-    #[pyo3(signature = (series, threshold, start = None, end = None, *, order = "asc", limit = None, numpy = None))]
+    #[pyo3(signature = (series, threshold, start = None, end = None, *, order = "asc", limit = None, filter = None, numpy = None))]
     #[allow(clippy::too_many_arguments)]
     fn query_lttb<'py>(
         &self,
@@ -866,10 +1006,65 @@ impl Db {
         end: Option<i64>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         numpy: Option<bool>,
     ) -> PyResult<Bound<'py, PyTuple>> {
-        let o = opts(order, limit)?;
+        let o = opts_ex(order, limit, false, filter, || self.types(py, &[series]))?;
         let rows = self.query(py, |d| d.query_lttb(series, range(start, end), threshold, o))?;
+        rows_to_py(py, rows, numpy)
+    }
+
+    /// The values of a series on a regular grid: one for each time start,
+    /// start + step_ms, ... below end, made from the readings around it. It
+    /// rebuilds a regular series from one stored on change (deadband,
+    /// swinging door) and puts series of different rates on one time axis.
+    ///
+    /// Args:
+    ///     series: The series id.
+    ///     start, end: The range (ms); both are needed.
+    ///     step_ms: The distance between the times (0: for start alone).
+    ///     method: "previous" (the last reading holds), "nearest" (the
+    ///         earlier of two equally near), "linear" (the line between the
+    ///         readings on either side), "pchip" (a smooth curve that never
+    ///         leaves the range of the two readings around it) or "akima" (a
+    ///         smooth curve that follows bends more closely and may
+    ///         overshoot).
+    ///     max_gap_ms: Null where the readings are more than this far apart
+    ///         ("previous" and "nearest": the reading from the time); 0 for
+    ///         any distance.
+    ///     order: "asc" (oldest first) or "desc" (newest first).
+    ///     limit: At most this many times, nulls included; None for all.
+    ///     approximate: Allow the answer over summarized old data.
+    ///     numpy: As for query_values().
+    ///
+    /// Returns:
+    ///     (timestamps, values), as query_values() returns them, with every
+    ///     time of the grid: null before the first reading, after the last one
+    ///     (except "previous" and "nearest") and beside a null reading. The
+    ///     series' own type for "previous" and "nearest", else float64.
+    ///
+    /// Raises:
+    ///     TsdbError: ERR_INVALID for a negative step, for "linear", "pchip"
+    ///         and "akima" on a bool or state series, and on a server before
+    ///         protocol version 18; ERR_TOO_MANY_BUCKETS above 4 Mi times.
+    #[pyo3(signature = (series, start, end, step_ms, *, method = "previous", max_gap_ms = 0, order = "asc", limit = None, approximate = false, numpy = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_resample<'py>(
+        &self,
+        py: Python<'py>,
+        series: u64,
+        start: i64,
+        end: i64,
+        step_ms: i64,
+        method: &str,
+        max_gap_ms: i64,
+        order: &str,
+        limit: Option<u64>,
+        approximate: bool,
+        numpy: Option<bool>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let o = resample_opts(method, max_gap_ms, order, limit, approximate)?;
+        let rows = self.query(py, |d| d.query_resample(series, start..end, step_ms, o))?;
         rows_to_py(py, rows, numpy)
     }
 
@@ -1132,7 +1327,7 @@ impl Db {
     /// Raises:
     ///     TsdbError: The lowest failing query's error; its index attribute is
     ///         that query's position, and every query below it succeeded.
-    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None))]
+    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, filter = None))]
     fn query_raw_many<'py>(
         &self,
         py: Python<'py>,
@@ -1141,8 +1336,10 @@ impl Db {
         end: Option<&Bound<'_, PyAny>>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let (o, q) = (opts(order, limit)?, range_queries(series, start, end)?);
+        let o = opts_ex(order, limit, false, filter, float32)?;
+        let q = range_queries(series, start, end)?;
         let p = self.query(py, |d| d.query_points_many(&q, o))?;
         points_list(py, p)
     }
@@ -1324,7 +1521,7 @@ impl Db {
     }
 
     /// As Client.query_values_multi(), in this process.
-    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", numpy = None))]
+    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, filter = None, threads = 0, max_rows = 0, errors = "raise", numpy = None))]
     #[allow(clippy::too_many_arguments)]
     fn query_values_multi(
         &self,
@@ -1334,6 +1531,7 @@ impl Db {
         end: Option<&Bound<'_, PyAny>>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         threads: u16,
         max_rows: u64,
         errors: &str,
@@ -1342,12 +1540,13 @@ impl Db {
         self.multi(
             py,
             multi::Req::new(multi::Kind::Values, series, start, end, order, limit, threads, max_rows, errors)?
+                .filter(filter, |ids| self.types(py, ids))?
                 .numpy(numpy),
         )
     }
 
     /// As Client.query_lttb_multi(), in this process.
-    #[pyo3(signature = (series, threshold, start = None, end = None, *, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", numpy = None))]
+    #[pyo3(signature = (series, threshold, start = None, end = None, *, order = "asc", limit = None, filter = None, threads = 0, max_rows = 0, errors = "raise", numpy = None))]
     #[allow(clippy::too_many_arguments)]
     fn query_lttb_multi(
         &self,
@@ -1358,6 +1557,7 @@ impl Db {
         end: Option<&Bound<'_, PyAny>>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         threads: u16,
         max_rows: u64,
         errors: &str,
@@ -1366,14 +1566,140 @@ impl Db {
         self.multi(
             py,
             multi::Req::new(multi::Kind::Lttb, series, start, end, order, limit, threads, max_rows, errors)?
+                .filter(filter, |ids| self.types(py, ids))?
                 .threshold(threshold)
                 .numpy(numpy),
         )
     }
 
+    /// Follows the change feed: calls ``callback(event)`` with every write of the
+    /// selected series, in the order that decides last-write-wins within a volume,
+    /// once a crash can no longer take the write back.
+    ///
+    /// Blocks until the callback returns False (or raises). The other calls
+    /// of this Db work meanwhile, but close() raises ERR_INVALID: stop the feed first.
+    /// The feed has to be on (feed_enable()).
+    ///
+    /// Store the last ``event.cursor`` of every volume, those of "position" events too (not of
+    /// "end" events), with what the events were applied to, and pass them all in ``cursors`` to
+    /// go on after a restart. What follows a stored position comes again, with the same numbers.
+    /// That does no harm to a series with unique timestamps; for the others (see
+    /// ``event.series_flags``) store the position in the same transaction as the rows.
+    ///
+    /// Events of kind "position" say how far everything has come: one per volume first of all,
+    /// then about once a second those of the volumes that moved, and every volume's when
+    /// nothing came for a second: a callback can stop there.
+    ///
+    /// Args:
+    ///     callback: Called with a FeedEvent; return False to stop, anything else goes on.
+    ///     series: The series ids wanted; None for those of ``select``.
+    ///     select: Names wanted: "all", "prefix:P", "name:N" or "glob:G"; with neither,
+    ///         every series.
+    ///     volumes: The volumes to read; None for all, also those added later.
+    ///     cursors: FeedCursor positions to go on from, at most one per volume. A volume
+    ///         without one starts at now when there are none at all, else at its oldest event,
+    ///         because it was not read yet.
+    ///     from_oldest: Every volume without a cursor starts at the oldest event still kept.
+    ///     numpy: As for query_values().
+    ///
+    /// Raises:
+    ///     ValueError: ``series``, ``select`` or ``volumes`` is empty (leave it out for all).
+    ///     TsdbError: Once every volume ended, the last one's status: ERR_FEED_GONE (events
+    ///         after the position were removed already) and ERR_FEED_RESET (the position is
+    ///         of another history) both mean: copy the volume again; ERR_INVALID without a
+    ///         feed.
+    #[pyo3(signature = (callback, *, series = None, select = None, volumes = None, cursors = None, from_oldest = false, numpy = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn feed(
+        &self,
+        py: Python<'_>,
+        callback: &Bound<'_, PyAny>,
+        series: Option<&Bound<'_, PyAny>>,
+        select: Option<Vec<String>>,
+        volumes: Option<Vec<u32>>,
+        cursors: Option<Vec<FeedCursor>>,
+        from_oldest: bool,
+        numpy: Option<bool>,
+    ) -> PyResult<()> {
+        let mut q = FeedReq::new(callback, series, select, volumes, cursors, from_oldest, numpy)?;
+        let r = py.detach(|| {
+            // counted before the database is borrowed: close() refuses from here on, so it never waits for a feed whose
+            // callback may be what calls it
+            let _feeding = Feeding::new(&self.feeds);
+            self.with_detached(|d| q.run(|o, f| d.feed(o, f)))
+        });
+        q.finish(r.map_err(|e| to_pyerr(py, e)))
+    }
+
+    /// The change feed of every volume: a list of dicts with ``volume``, ``on``, ``feed_id``,
+    /// ``floor_event`` (every event up to it was removed), ``last_event`` (the newest on
+    /// disk: how far behind a consumer is), ``retention_s``, ``min_free_pct``, ``max_bytes``,
+    /// ``retained_segments`` and ``retained_bytes``.
+    fn feed_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let v = self.with(py, te::Db::feed_info)?;
+        feed::info_list(py, &v)
+    }
+
+    /// Turns the change feed on for this database, for good: the log of every write is kept,
+    /// and a release without the feed no longer opens the database. Calling it again changes
+    /// the limits.
+    ///
+    /// Args:
+    ///     retention_s: How long events are kept, seconds; 0 for the default, 24 hours.
+    ///     max_bytes: How many bytes are kept per volume; 0 for the default, 64 GiB.
+    ///     min_free_pct: Below this share of free disk space the oldest events go whatever
+    ///         their age; 0 for the default, 10.
+    #[pyo3(signature = (*, retention_s = 0, max_bytes = 0, min_free_pct = 0))]
+    fn feed_enable(&self, py: Python<'_>, retention_s: u32, max_bytes: u64, min_free_pct: u32) -> PyResult<()> {
+        self.with(py, |d| d.feed_enable(te::FeedKeep { retention_s, max_bytes, min_free_pct }))
+    }
+
+    /// Turns the change feed off and deletes what it kept.
+    fn feed_disable(&self, py: Python<'_>) -> PyResult<()> {
+        self.with(py, te::Db::feed_disable)
+    }
+
+    /// As Client.query_resample_multi(), in this process.
+    #[pyo3(signature = (series, start, end, step_ms, *, method = "previous", max_gap_ms = 0, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", approximate = false, numpy = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_resample_multi(
+        &self,
+        py: Python<'_>,
+        series: &Bound<'_, PyAny>,
+        start: &Bound<'_, PyAny>,
+        end: &Bound<'_, PyAny>,
+        step_ms: i64,
+        method: &str,
+        max_gap_ms: i64,
+        order: &str,
+        limit: Option<u64>,
+        threads: u16,
+        max_rows: u64,
+        errors: &str,
+        approximate: bool,
+        numpy: Option<bool>,
+    ) -> PyResult<Py<multi::Many>> {
+        self.multi(
+            py,
+            multi::Req::new(
+                multi::Kind::Resample,
+                series,
+                Some(start),
+                Some(end),
+                order,
+                limit,
+                threads,
+                max_rows,
+                errors,
+            )?
+            .resample(step_ms, method, max_gap_ms, approximate)?
+            .numpy(numpy),
+        )
+    }
+
     /// As Client.query_buckets_multi(), in this process.
     #[pyo3(signature = (series, start = None, end = None, interval_ms = None, *, unit = None, count = 1,
-                        timezone = None, bounds = None, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
+                        timezone = None, bounds = None, order = "asc", limit = None, filter = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_buckets_multi(
         &self,
@@ -1388,19 +1714,21 @@ impl Db {
         bounds: Option<&Bound<'_, PyAny>>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         threads: u16,
         max_rows: u64,
         errors: &str,
         approximate: bool,
     ) -> PyResult<Py<multi::Many>> {
         let q = multi::Req::new(multi::Kind::Buckets, series, start, end, order, limit, threads, max_rows, errors)?
+            .filter(filter, |ids| self.types(py, ids))?
             .approximate(approximate);
         self.multi(py, q.buckets(interval_ms, unit, count, timezone, bounds)?)
     }
 
     /// As Client.query_spread_multi(), in this process.
     #[pyo3(signature = (series, start = None, end = None, interval_ms = None, *, unit = None, count = 1,
-                        timezone = None, bounds = None, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
+                        timezone = None, bounds = None, order = "asc", limit = None, filter = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_spread_multi(
         &self,
@@ -1415,12 +1743,43 @@ impl Db {
         bounds: Option<&Bound<'_, PyAny>>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         threads: u16,
         max_rows: u64,
         errors: &str,
         approximate: bool,
     ) -> PyResult<Py<multi::Many>> {
         let q = multi::Req::new(multi::Kind::Spread, series, start, end, order, limit, threads, max_rows, errors)?
+            .filter(filter, |ids| self.types(py, ids))?
+            .approximate(approximate);
+        self.multi(py, q.buckets(interval_ms, unit, count, timezone, bounds)?)
+    }
+
+    /// As Client.query_first_last_multi(), in this process.
+    #[pyo3(signature = (series, start = None, end = None, interval_ms = None, *, unit = None, count = 1,
+                        timezone = None, bounds = None, order = "asc", limit = None, filter = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_first_last_multi(
+        &self,
+        py: Python<'_>,
+        series: &Bound<'_, PyAny>,
+        start: Option<&Bound<'_, PyAny>>,
+        end: Option<&Bound<'_, PyAny>>,
+        interval_ms: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+        count: u32,
+        timezone: Option<&Bound<'_, PyAny>>,
+        bounds: Option<&Bound<'_, PyAny>>,
+        order: &str,
+        limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
+        threads: u16,
+        max_rows: u64,
+        errors: &str,
+        approximate: bool,
+    ) -> PyResult<Py<multi::Many>> {
+        let q = multi::Req::new(multi::Kind::FirstLast, series, start, end, order, limit, threads, max_rows, errors)?
+            .filter(filter, |ids| self.types(py, ids))?
             .approximate(approximate);
         self.multi(py, q.buckets(interval_ms, unit, count, timezone, bounds)?)
     }

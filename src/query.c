@@ -33,6 +33,7 @@
 #include "summary.h"
 
 #include <float.h>
+#include <inttypes.h>
 #include <math.h>
 #include <stdlib.h>
 #if LDBL_MANT_DIG != 64
@@ -115,6 +116,10 @@ void qcuts_free(qcuts *cs)
     free(cs->c);
     pthread_mutex_destroy(&cs->lock);
     memset(cs, 0, sizeof *cs);
+    if (cur_route && cur_route->cuts == cs) { /* the next request's cuts may lie at the same address */
+        cur_route->cuts = NULL;
+        cur_route->cut = NULL;
+    }
 }
 
 /* The engine as snapshot_take sees it, for every series and time (or pre-filtered to [rstart, rend) when uniform
@@ -638,7 +643,7 @@ static int decode_visible(codec_ctx *cc, const part *p, uint32_t k, uint32_t e, 
     size_t w = type_width(type), total = 0;
     for (uint32_t x = k; x < e; x++)
         total += gx_count(p, x);
-    memset(out, 0, sizeof *out);
+    *out = (mem_run){.at = vf_test_mutant == VF_MUT_NOPLACE ? UINT32_MAX : k}; /* planted: after the part's others */
     out->ts = malloc(total * sizeof *out->ts + 1);
     out->v = malloc(total * w + 1);
     if (!out->ts || !out->v)
@@ -811,6 +816,7 @@ void src_init_part(src *c, const part *p, uint32_t gi, uint32_t gj, int type)
     c->gi = gi;
     c->gj = gj;
     c->prio = p->max_block;
+    c->at = gi;
     c->type = type;
     c->w = type_width(type);
 }
@@ -820,6 +826,7 @@ void src_init_mem(src *c, const mem_run *r, uint64_t prio, int type)
 {
     memset(c, 0, sizeof *c);
     c->prio = prio;
+    c->at = r->at;
     c->ts = r->ts;
     c->v = r->v;
     c->n = r->n;
@@ -838,6 +845,25 @@ void src_free(src *c)
 
 static int64_t src_first_ts(const src *c) { return c->p ? gx_ts_min(c->p, c->gi) : c->ts[0]; }
 static int64_t src_last_ts(const src *c) { return c->p ? gx_ts_max(c->p, c->gj - 1) : c->ts[c->n - 1]; }
+
+/* Whether granule idx of c holds no row that c->vf lets through, by its statistics. The index's floats become doubles
+ * here, so in round-to-nearest: a caller's denormals-are-zero mode would make 0 of a subnormal minimum. */
+static __attribute__((noinline)) bool src_no_match_near(const src *c, uint32_t idx, uint32_t *rows)
+{
+    granule gb;
+    gx_load(c->p, idx, GW_STAT | (type_is_int(c->type) ? GW_INT : 0), &gb);
+    *rows = gb.count;
+    return vf_class(c->vf, &gb) == VF_NONE;
+}
+static bool src_no_match(const src *c, uint32_t idx, uint32_t *rows)
+{
+    if (vf_test_mutant == VF_MUT_MODE) /* planted: the caller's mode */
+        return src_no_match_near(c, idx, rows);
+    fp_mode m = fp_nearest();
+    bool none = src_no_match_near(c, idx, rows);
+    fp_restore(m);
+    return none;
+}
 
 /* Decodes granules until one has rows in [start, end), or the source ends. */
 static int src_fill(codec_ctx *cc, src *c, int64_t start, int64_t end)
@@ -865,6 +891,12 @@ static int src_fill(codec_ctx *cc, src *c, int64_t start, int64_t end)
     while (c->gi < c->gj) {
         granule gb;
         uint32_t idx = c->gi++;
+        uint32_t skipped;
+        if (c->vf && src_no_match(c, idx, &skipped)) {
+            QS_ADD(granules_from_stats, 1);
+            QS_ADD(rows_from_stats, skipped);
+            continue;
+        }
         gx_load(c->p, idx, GW_LOC | GW_TIME, &gb);
         const granule *g = &gb;
         int rc = c->p->ec ? ec_granule_read_at(cc, c->p, g, idx, c->type, c->ts, c->v, c->cap, c->p->verify)
@@ -898,6 +930,8 @@ static inline bool src_before(const src *a, const src *b, ts_mode mode)
         return ta < tb;
     if (a->prio != b->prio)
         return mode == TS_MODE_DUP ? a->prio < b->prio : a->prio > b->prio;
+    if (a->at != b->at) /* one part's */
+        return mode == TS_MODE_DUP ? a->at < b->at : a->at > b->at;
     return a < b;
 }
 
@@ -1315,16 +1349,157 @@ typedef struct local_bucket {
     agg_state a;
 } local_bucket;
 
+/* The first and the last known value of a bucket (tsdb_query_first_last), beside its agg_state. A row's place is its
+ * timestamp and, among rows of one timestamp, the order a raw query returns them in: the source's priority (older
+ * first), then the granule of that part (a run decoded around a deletion: the one it began with; src_before). With that
+ * place kept, folding is commutative: workers fold granules in any order, straight into the bucket. Nothing is known
+ * while the bucket's agg_state counts no value. */
+typedef struct agg_fl {
+    int64_t first_ts, last_ts;
+    uint64_t first, last; /* slots */
+    uint64_t fprio, lprio;
+    uint32_t fat, lat;
+    bool lost; /* the first known value is not known any more: a summarized interval that began with a null has it */
+} agg_fl;
+
 typedef struct agg_target {
     int64_t start, end, b0;
     const bucketer *bk;
     agg_state *acc;
     agg_dev *accx; /* beside acc for the spread (tsdb_query_spread), else NULL */
+    agg_fl *accf;  /* beside acc for the first and last values (tsdb_query_first_last), else NULL */
+    const vfilter *vf; /* only rows that match, or NULL */
     int type;
     size_t w;
 } agg_target;
 
+static inline void agg_fl_init(agg_fl *f)
+{
+    *f = (agg_fl){.first_ts = INT64_MAX, .last_ts = INT64_MIN, .fprio = UINT64_MAX, .fat = UINT32_MAX};
+}
 
+static inline bool fl_first_wins(const agg_fl *f, int64_t ts, uint64_t prio, uint32_t at)
+{
+    if (ts != f->first_ts)
+        return ts < f->first_ts;
+    if (vf_test_mutant == VF_MUT_FLPRIO) /* planted: whichever came to be folded first */
+        return false;
+    return prio != f->fprio ? prio < f->fprio : at < f->fat;
+}
+
+/* ties go to the later call: the rows of one granule or merged stream arrive in order */
+static inline bool fl_last_wins(const agg_fl *f, int64_t ts, uint64_t prio, uint32_t at)
+{
+    if (ts != f->last_ts)
+        return ts > f->last_ts;
+    return prio != f->lprio ? prio > f->lprio : at >= f->lat;
+}
+
+static inline void fl_first(agg_fl *f, int64_t ts, uint64_t slot, uint64_t prio, uint32_t at)
+{
+    if (fl_first_wins(f, ts, prio, at)) {
+        f->first_ts = ts;
+        f->first = slot;
+        f->fprio = prio;
+        f->fat = at;
+        f->lost = false;
+    }
+}
+
+/* A summarized interval that began, at ts, with a null: it holds a known value, but not which came first. A bucket with
+ * a known value before it has that one all the same. */
+static inline void fl_first_lost(agg_fl *f, int64_t ts)
+{
+    if (vf_test_mutant == VF_MUT_UNKNOWN) /* planted: before everything, as if nothing were known */
+        ts = INT64_MIN;
+    if (fl_first_wins(f, ts, 0, 0)) {
+        fl_first(f, ts, 0, 0, 0);
+        f->lost = true;
+    }
+}
+
+static inline void fl_last(agg_fl *f, int64_t ts, uint64_t slot, uint64_t prio, uint32_t at)
+{
+    if (fl_last_wins(f, ts, prio, at)) {
+        f->last_ts = ts;
+        f->last = slot;
+        f->lprio = prio;
+        f->lat = at;
+    }
+}
+
+/* The first and last known value of one run of rows in time order */
+static void fl_run(agg_fl *f, int type, size_t w, const int64_t *ts, const uint8_t *v, size_t n, uint64_t prio,
+                   uint32_t at)
+{
+    const uint64_t null = type_null(type);
+    size_t i = 0, j = n;
+    while (i < n && slot_get(v, w, i) == null)
+        i++;
+    if (i == n)
+        return;
+    while (slot_get(v, w, j - 1) == null)
+        j--;
+    fl_first(f, ts[i], slot_get(v, w, i), prio, at);
+    fl_last(f, ts[j - 1], slot_get(v, w, j - 1), prio, at);
+}
+
+/* A value slot as the public struct has it */
+static void fl_result(int type, uint64_t slot, double *d, int64_t *i)
+{
+    *i = 0;
+    switch (type) {
+    case TSDB_FLOAT32: {
+        uint32_t u = (uint32_t)slot;
+        float f;
+        memcpy(&f, &u, 4);
+        *d = canon_nan((double)f);
+        return;
+    }
+    case TSDB_FLOAT64: {
+        double x;
+        memcpy(&x, &slot, 8);
+        *d = canon_nan(x);
+        return;
+    }
+    case TSDB_STATE:
+        *i = (int64_t)(uint32_t)slot;
+        *d = nan_canonical();
+        return;
+    default:
+        *i = (int64_t)slot;
+        *d = (double)*i;
+        return;
+    }
+}
+
+static void agg_first_last(int type, const agg_state *a, const agg_fl *f, tsdb_first_last_bucket *b)
+{
+    b->first_ts = b->last_ts = 0;
+    b->first = b->last = nan_canonical();
+    b->ifirst = b->ilast = 0;
+    if (!a->count)
+        return;
+    b->first_ts = f->lost ? INT64_MIN : f->first_ts;
+    b->last_ts = f->last_ts;
+    if (!f->lost)
+        fl_result(type, f->first, &b->first, &b->ifirst);
+    fl_result(type, f->last, &b->last, &b->ilast);
+}
+
+/* What a bucketed query returns per bucket */
+enum { BR_PLAIN, BR_SPREAD, BR_ENDS };
+static inline size_t br_row(int kind)
+{
+    return kind == BR_SPREAD ? sizeof(tsdb_spread_bucket)
+           : kind == BR_ENDS ? sizeof(tsdb_first_last_bucket)
+                             : sizeof(tsdb_bucket);
+}
+/* and keeps per bucket beside its agg_state */
+static inline size_t br_side(int kind)
+{
+    return kind == BR_SPREAD ? sizeof(agg_dev) : kind == BR_ENDS ? sizeof(agg_fl) : 0;
+}
 
 /* One run of rows into a: float32 without nulls goes straight to the SIMD
  * kernel, which matters when buckets hold a handful of rows each. A short run takes the short-run kernel (the
@@ -1429,11 +1604,27 @@ static inline void fold_into(const agg_target *t, const local_bucket *l, const a
     }
 }
 
+/* The first and last values of the rows fold_rows just folded into l[0 .. nl): each bucket's run is as long as its rows */
+static void fl_fold(const agg_target *t, const local_bucket *l, size_t nl, const int64_t *ts, const uint8_t *v,
+                    uint64_t prio, uint32_t at)
+{
+    for (size_t k = 0; k < nl; k++) {
+        size_t n = l[k].a.rows;
+        fl_run(&t->accf[l[k].b - t->b0], t->type, t->w, ts, v, n, prio, at);
+        ts += n;
+        v += n * t->w;
+    }
+}
+
 typedef struct fold_ctx {
     const agg_target *t;
     local_bucket *scratch;
     agg_dev *scratchx; /* with t->accx */
+    int64_t *fts;      /* with t->vf: the matching rows (the rows given are the caller's, or a memtable's) */
+    uint8_t *fv;
     size_t cap;
+    uint64_t prio; /* with t->accf: the rows' place */
+    uint32_t at;
 } fold_ctx;
 
 static int fold_emit(void *ctx, const int64_t *ts, const void *v, size_t n)
@@ -1450,9 +1641,27 @@ static int fold_emit(void *ctx, const int64_t *ts, const void *v, size_t n)
                 return 1;
             f->scratchx = x;
         }
+        if (f->t->vf) {
+            int64_t *ft = realloc(f->fts, n * sizeof *ft);
+            if (ft)
+                f->fts = ft;
+            uint8_t *fv = realloc(f->fv, n * f->t->w);
+            if (fv)
+                f->fv = fv;
+            if (!ft || !fv)
+                return 1;
+        }
         f->cap = n;
     }
-    fold_into(f->t, f->scratch, f->scratchx, fold_rows(f->t, ts, v, n, true, f->scratch, f->scratchx));
+    if (f->t->vf) {
+        n = vf_rows(f->t->vf, ts, v, n, f->fts, f->fv);
+        ts = f->fts;
+        v = f->fv;
+    }
+    size_t nl = fold_rows(f->t, ts, v, n, !f->t->vf, f->scratch, f->scratchx);
+    fold_into(f->t, f->scratch, f->scratchx, nl);
+    if (f->t->accf)
+        fl_fold(f->t, f->scratch, nl, ts, v, f->prio, f->at);
     return 0;
 }
 
@@ -1585,6 +1794,8 @@ static void dense_init(void *ctx, size_t lo, size_t hi)
         agg_init(&t->acc[k], t->type);
     for (size_t k = lo; t->accx && k < hi; k++)
         agg_dev_init(&t->accx[k]);
+    for (size_t k = lo; t->accf && k < hi; k++)
+        agg_fl_init(&t->accf[k]);
 }
 
 static void dense_count(void *ctx, size_t lo, size_t hi)
@@ -1609,6 +1820,8 @@ static void dense_results(void *ctx, size_t lo, size_t hi)
         agg_to_bucket(t->type, &t->acc[k], r);
         if (t->accx)
             agg_spread(t->type, &t->acc[k], &t->accx[k], (tsdb_spread_bucket *)r);
+        if (t->accf)
+            agg_first_last(t->type, &t->acc[k], &t->accf[k], (tsdb_first_last_bucket *)r);
         at++;
     }
 }
@@ -1659,8 +1872,28 @@ static void agg_worker(void *arg, int idx)
         size_t n = gb.count;
         size_t lo = lower_bound_i64(ts, n, j->t.start);
         size_t hi = lower_bound_i64(ts, n, j->t.end);
-        size_t nl = fold_rows(&j->t, ts + lo, v + lo * j->t.w, hi > lo ? hi - lo : 0, gb.nulls > 0, local,
-                              localx);
+        size_t m = hi > lo ? hi - lo : 0;
+        if (j->t.vf)
+            m = vf_rows(j->t.vf, ts + lo, v + lo * j->t.w, m, ts + lo, v + lo * j->t.w);
+        size_t nl = fold_rows(&j->t, ts + lo, v + lo * j->t.w, m, gb.nulls > 0 && !j->t.vf, local, localx);
+        if (j->t.accf) {
+            /* commutative (agg_fl), so into the shared buckets at once, edges included, a stripe at a time */
+            const int64_t *rts = ts + lo;
+            const uint8_t *rv = v + lo * j->t.w;
+            for (size_t a = 0; a < nl;) {
+                size_t stripe = (size_t)((local[a].b - j->t.b0) >> AGG_STRIPE_SHIFT);
+                size_t e = a, rows = 0;
+                while (e < nl && (size_t)((local[e].b - j->t.b0) >> AGG_STRIPE_SHIFT) == stripe)
+                    rows += local[e++].a.rows;
+                pthread_mutex_t *mu = &j->locks[stripe % AGG_STRIPES].m;
+                pthread_mutex_lock(mu);
+                fl_fold(&j->t, local + a, e - a, rts, rv, r->p->max_block, r->k);
+                pthread_mutex_unlock(mu);
+                rts += rows;
+                rv += rows * j->t.w;
+                a = e;
+            }
+        }
         if (localx) {
             agg_edge_dev *ed = &j->edged[w];
             ed->n = nl > 1 ? 2 : (uint8_t)nl;
@@ -1807,8 +2040,8 @@ bool mem_from_memtable(const snapshot *sn, size_t i) { return sn->mprio[i] >= UI
  * buckets' granules (plus those a window edge cuts, which are decoded). */
 static void bk_swap(uint8_t *a, uint8_t *b, size_t row)
 {
-    uint8_t x[sizeof(tsdb_spread_bucket) > sizeof(tsdb_twa_bucket) ? sizeof(tsdb_spread_bucket)
-                                                                    : sizeof(tsdb_twa_bucket)];
+    uint8_t x[sizeof(tsdb_first_last_bucket)]; /* the largest row */
+    _Static_assert(sizeof x >= sizeof(tsdb_spread_bucket) && sizeof x >= sizeof(tsdb_twa_bucket), "a row fits x");
     memcpy(x, a, row);
     memcpy(a, b, row);
     memcpy(b, x, row);
@@ -1908,7 +2141,8 @@ typedef struct bq {
     int type;
     ts_mode mode;
     const bucketer *bk;
-    bool spread;
+    int kind; /* BR_* */
+    const vfilter *vf;
     item *items; /* every granule and memtable run of the series in the range, by time */
     size_t nitem;
     cluster *cl; /* ascending and disjoint in time */
@@ -1971,7 +2205,7 @@ static int bq_items(bq *q, int64_t start, int64_t end)
 static mem_run run_cut(const mem_run *r, int64_t start, int64_t end, size_t w)
 {
     size_t a = lower_bound_i64(r->ts, r->n, start), b = lower_bound_i64(r->ts, r->n, end);
-    return (mem_run){r->ts + a, r->v + a * w, b - a};
+    return mem_run_cut(r, a, b, w);
 }
 
 /* The newest (oldest) row time in [lo, hi), from the granule index and the memtable runs; a granule that
@@ -2029,9 +2263,47 @@ static void bq_clusters(const bq *q, int64_t start, int64_t end, size_t *c0, siz
     *c1 = b;
 }
 
+/* A granule answered from its statistics whose first or last value they do not hold exactly (agg_fl) */
+typedef struct fl_pend {
+    gref r;
+    int64_t b, lo, hi;
+    bool first, last;
+} fl_pend;
+
+/* Decodes the granules of pd[0 .. n), ascending in time, that may still hold their bucket's first or last value: the
+ * firsts forwards and the lasts backwards, so one or two granules a bucket and not all of it. */
+static int fl_resolve(eng *db, codec_ctx **cc, const agg_target *t, fl_pend *pd, size_t n)
+{
+    int rc = 0;
+    size_t cap = db->granule_rows;
+    int64_t *ts = qscratch_get(0, cap * sizeof *ts);
+    uint8_t *v = qscratch_get(1, cap * sizeof(uint64_t));
+    if (!ts || !v || (!*cc && !(*cc = cc_get(db))))
+        rc = TSDB_ERR_NOMEM;
+    for (size_t i = 0; rc == 0 && i < 2 * n; i++) {
+        bool fwd = i < n;
+        fl_pend *p = &pd[fwd ? i : 2 * n - 1 - i];
+        agg_fl *f = &t->accf[p->b - t->b0];
+        const uint64_t prio = p->r.p->max_block;
+        const uint32_t at = p->r.k;
+        if (fwd ? !p->first || !fl_first_wins(f, p->lo, prio, at) : !p->last || !fl_last_wins(f, p->hi, prio, at))
+            continue;
+        granule gb;
+        rc = granule_read_at(*cc, p->r.p, p->r.k, t->type, ts, v, cap, p->r.p->verify, &gb);
+        if (rc == 0) /* both ends: rows folded twice change nothing */
+            fl_run(f, t->type, t->w, ts, v, gb.count, prio, at);
+        p->first = p->last = false;
+        if (rc == 0 && sched_cancelled())
+            rc = TSDB_ERR_STOPPED;
+    }
+    qscratch_put(ts);
+    qscratch_put(v);
+    return rc;
+}
+
 /* The buckets of [start, end) (bucket edges, or the query's ends) in one dense array of nb states from bucket b0
  * on, which holds every bucket with rows there; clusters [c0, c1), at most nin items. Ascending. out: tsdb_bucket,
- * or with spread tsdb_spread_bucket (which begins with one) */
+ * or the row of q->kind, which begins with one */
 static int bq_dense(const bq *q, int64_t start, int64_t end, size_t c0, size_t c1, size_t nin, int64_t b0,
                     size_t nb, void **out, size_t *nout)
 {
@@ -2046,6 +2318,10 @@ static int bq_dense(const bq *q, int64_t start, int64_t end, size_t c0, size_t c
     *nout = 0;
     agg_state *acc = NULL;
     agg_dev *accx = NULL;
+    agg_fl *accf = NULL;
+    fl_pend *pend = NULL;
+    size_t npend = 0, pend_cap = 0;
+    const vfilter *vf = q->vf;
     gref work_buf[64];
     gref *work = NULL;
     src srcs_buf[64];
@@ -2053,25 +2329,27 @@ static int bq_dense(const bq *q, int64_t start, int64_t end, size_t c0, size_t c
     codec_ctx *cc = NULL;
     fold_ctx fc = {0};
     agg_job *j = NULL;
-    agg_target t = {.start = start, .end = end, .b0 = b0, .bk = bk, .type = type, .w = wd};
+    agg_target t = {.start = start, .end = end, .b0 = b0, .bk = bk, .vf = vf, .type = type, .w = wd};
     __atomic_fetch_add(&agg_dense_states, nb, __ATOMIC_RELAXED);
     acc = malloc(nb * sizeof *acc);
-    accx = q->spread ? malloc(nb * sizeof *accx) : NULL;
+    accx = q->kind == BR_SPREAD ? malloc(nb * sizeof *accx) : NULL;
+    accf = q->kind == BR_ENDS ? malloc(nb * sizeof *accf) : NULL;
     work = nin <= sizeof work_buf / sizeof work_buf[0] ? work_buf : malloc(nin * sizeof *work);
     size_t nsrc_cap = sn->np + sn->nmem;
     srcs = nsrc_cap <= sizeof srcs_buf / sizeof srcs_buf[0] ? srcs_buf : malloc(nsrc_cap * sizeof *srcs);
     /* the codec context only once a cluster's sources overlap (merge_stream; the granules decoded alone take the
      * workers' own): an answer from statistics and memtable rows never meets other queries on cc_lock */
-    if (!acc || (q->spread && !accx) || !work || !srcs) {
+    if (!acc || (q->kind == BR_SPREAD && !accx) || (q->kind == BR_ENDS && !accf) || !work || !srcs) {
         rc = TSDB_ERR_NOMEM;
         goto done;
     }
     t.acc = acc;
     t.accx = accx;
+    t.accf = accf;
     const size_t chunk = dense_chunk ? dense_chunk : DENSE_CHUNK;
     dense_run(db, nb, chunk, dense_init, &t);
     fc.t = &t;
-    const unsigned want = GW_STAT | (accx ? GW_SPREAD : 0) | (type_is_int(type) ? GW_INT : 0);
+    const unsigned want = GW_STAT | (accx ? GW_SPREAD : 0) | (accf ? GW_TWEND : 0) | (type_is_int(type) ? GW_INT : 0);
 
     size_t nwork = 0;
     for (size_t ci = c0; ci < c1 && rc == 0; ci++) {
@@ -2083,6 +2361,8 @@ static int bq_dense(const bq *q, int64_t start, int64_t end, size_t c0, size_t c
                     continue;
                 if (it->k == GNONE) {
                     mem_run r = run_cut(&sn->mem[it->src - sn->np], start, end, wd);
+                    fc.prio = mem_prio(sn, it->src - sn->np);
+                    fc.at = r.at;
                     if (r.n && fold_emit(&fc, r.ts, r.v, r.n))
                         rc = TSDB_ERR_NOMEM;
                     continue;
@@ -2091,17 +2371,63 @@ static int bq_dense(const bq *q, int64_t start, int64_t end, size_t c0, size_t c
                 int64_t bmin = bk_key(bk, it->lo);
                 int64_t bmax = bk_key(bk, it->hi);
                 bool one = bmin == bmax; /* keys only grow with time: one key, one bucket */
-                if (inside && one) {
-                    agg_state ga;
-                    agg_dev gx;
-                    granule g;
+                granule g;
+                bool stats = inside && one;
+                if (stats || vf)
                     gx_load(sn->parts[it->src], it->k, want, &g);
-                    QS_ADD(granules_from_stats, 1);
-                    QS_ADD(rows_from_stats, g.count);
-                    agg_from_granule(type, &g, &ga, accx ? &gx : NULL);
-                    agg_combine(&acc[bmin - t.b0], accx ? &accx[bmin - t.b0] : NULL, &ga, &gx, type);
-                } else
-                    work[nwork++] = (gref){sn->parts[it->src], it->k, c->multi};
+                if (vf) {
+                    /* every row of this granule is a row of the answer without the filter (nothing here replaces
+                     * another's), so its statistics decide for it alone */
+                    int cl = vf_class(vf, &g);
+                    if (cl == VF_NONE) {
+                        QS_ADD(granules_from_stats, 1);
+                        QS_ADD(rows_from_stats, g.count);
+                        continue;
+                    }
+                    stats = stats && cl == VF_ALL;
+                }
+                const gref gr = {sn->parts[it->src], it->k, c->multi};
+                if (!stats) {
+                    work[nwork++] = gr;
+                    continue;
+                }
+                agg_state ga;
+                agg_dev gx;
+                QS_ADD(granules_from_stats, 1);
+                QS_ADD(rows_from_stats, g.count);
+                agg_from_granule(type, &g, &ga, accx ? &gx : NULL);
+                if (vf) /* its nulls do not match */
+                    ga.rows = ga.count;
+                agg_combine(&acc[bmin - t.b0], accx ? &accx[bmin - t.b0] : NULL, &ga, &gx, type);
+                if (!accf || !ga.count)
+                    continue;
+                agg_fl *f = &accf[bmin - t.b0];
+                uint64_t prio = gr.p->max_block, slot;
+                fl_pend pd = {gr, bmin, it->lo, it->hi, true, true};
+                if (vf_test_mutant == VF_MUT_FLSTATS && type == TSDB_INT64) { /* planted: the index's double as it is */
+                    fl_first(f, it->lo, (uint64_t)(int64_t)g.tw_first, prio, gr.k);
+                    pd.first = false;
+                } else if (!(g.tw_flags & GT_FIRST_NULL) && slot_of_double(type, g.tw_first, &slot)) {
+                    fl_first(f, it->lo, slot, prio, gr.k);
+                    pd.first = false;
+                }
+                if (!(g.tw_flags & GT_LAST_NULL) && slot_of_double(type, g.tw_last, &slot)) {
+                    fl_last(f, it->hi, slot, prio, gr.k);
+                    pd.last = false;
+                }
+                if (!pd.first && !pd.last)
+                    continue;
+                if (npend == pend_cap) {
+                    size_t cap = pend_cap ? pend_cap * 2 : 64;
+                    fl_pend *np = realloc(pend, cap * sizeof *np);
+                    if (!np) {
+                        rc = TSDB_ERR_NOMEM;
+                        break;
+                    }
+                    pend = np;
+                    pend_cap = cap;
+                }
+                pend[npend++] = pd;
             }
             continue;
         }
@@ -2133,6 +2459,7 @@ static int bq_dense(const bq *q, int64_t start, int64_t end, size_t c0, size_t c
         }
         if (!cc)
             cc = cc_get(db);
+        fc.prio = fc.at = 0; /* one row per timestamp, and no other source has rows of this time */
         rc = cc ? merge_stream(cc, srcs, ns, q->mode, start, end, fold_emit, &fc) : TSDB_ERR_NOMEM;
         if (rc == TSDB_ERR_STOPPED)
             rc = TSDB_ERR_NOMEM;
@@ -2168,10 +2495,14 @@ static int bq_dense(const bq *q, int64_t start, int64_t end, size_t c0, size_t c
                     size_t n = gb.count;
                     size_t lo = lower_bound_i64(ts, n, start);
                     size_t hi = lower_bound_i64(ts, n, end);
-                    size_t nl = fold_rows(&t, ts + lo, v + lo * wd, hi > lo ? hi - lo : 0, gb.nulls > 0, local,
-                                          localx);
+                    size_t m = hi > lo ? hi - lo : 0;
+                    if (vf)
+                        m = vf_rows(vf, ts + lo, v + lo * wd, m, ts + lo, v + lo * wd);
+                    size_t nl = fold_rows(&t, ts + lo, v + lo * wd, m, gb.nulls > 0 && !vf, local, localx);
                     if (nl)
                         fold_into(&t, local, localx, nl);
+                    if (nl && accf)
+                        fl_fold(&t, local, nl, ts + lo, v + lo * wd, r->p->max_block, r->k);
                     if (sched_cancelled()) {
                         rc = TSDB_ERR_STOPPED;
                         break;
@@ -2252,6 +2583,8 @@ static int bq_dense(const bq *q, int64_t start, int64_t end, size_t c0, size_t c
             free(edged);
         }
     }
+    if (rc == 0 && npend)
+        rc = fl_resolve(db, &cc, &t, pend, npend);
     if (rc == 0) {
         size_t nchunks = (nb + chunk - 1) / chunk;
         size_t nonempty_buf[64];
@@ -2259,7 +2592,7 @@ static int bq_dense(const bq *q, int64_t start, int64_t end, size_t c0, size_t c
                                    ? nonempty_buf
                                    : malloc((nchunks ? nchunks : 1) * sizeof(size_t));
         dense_out o = {.t = &t, .chunk = chunk, .nonempty = nonempty_arr,
-                       .row = q->spread ? sizeof(tsdb_spread_bucket) : sizeof(tsdb_bucket)};
+                       .row = br_row(q->kind)};
         if (!o.nonempty) {
             rc = TSDB_ERR_NOMEM;
             goto done;
@@ -2288,8 +2621,12 @@ done:
     free(j);
     free(fc.scratch);
     free(fc.scratchx);
+    free(fc.fts);
+    free(fc.fv);
     free(acc);
     free(accx);
+    free(accf);
+    free(pend);
     if (work != work_buf)
         free(work);
     if (srcs != srcs_buf)
@@ -2365,14 +2702,13 @@ static int bq_window(void *ctx, int64_t start, int64_t end, void **out, size_t *
     uint64_t span = (uint64_t)klast - (uint64_t)kfirst + 1;
     if (span > MAX_BUCKETS)
         return TSDB_ERR_TOO_MANY_BUCKETS;
-    if (!qbudget_ok(span * (sizeof(agg_state) + (q->spread ? sizeof(agg_dev) + sizeof(tsdb_spread_bucket)
-                                                            : sizeof(tsdb_bucket)))))
+    if (!qbudget_ok(span * (sizeof(agg_state) + br_side(q->kind) + br_row(q->kind))))
         return TSDB_ERR_DEFER; /* a multi-series task ahead of the head: run it at its turn */
     size_t dense = agg_dense_buckets ? agg_dense_buckets
-                                     : AGG_DENSE_BYTES / (sizeof(agg_state) + (q->spread ? sizeof(agg_dev) : 0));
+                                     : AGG_DENSE_BYTES / (sizeof(agg_state) + br_side(q->kind));
     if (span <= dense)
         return bq_dense(q, start, end, c0, c1, nin, kfirst, (size_t)span, out, nout);
-    size_t row = q->spread ? sizeof(tsdb_spread_bucket) : sizeof(tsdb_bucket);
+    size_t row = br_row(q->kind);
     uint8_t *res = NULL;
     size_t got = 0;
     int rc = 0;
@@ -2463,7 +2799,7 @@ int sum_stream_non_summary_raw(eng *db, codec_ctx *cc, const snapshot *sn, uint3
         size_t hi = lower_bound_i64(r->ts, r->n, raw_hi);
         if (lo >= hi)
             continue;
-        clipped[i] = (mem_run){r->ts + lo, r->v + lo * w, hi - lo};
+        clipped[i] = mem_run_cut(r, lo, hi, w);
         rc = sum_src_push_mem(&sv, &clipped[i], mem_prio(sn, i), type);
     }
     if (rc == 0 && sv.n > 0) {
@@ -2485,15 +2821,56 @@ int sum_stream_non_summary_raw(eng *db, codec_ctx *cc, const snapshot *sn, uint3
     return rc;
 }
 
+/* Passes only the matching rows on. The rows given may be a memtable's, so they are copied. */
+typedef struct vf_wrap {
+    const vfilter *vf;
+    size_t w;
+    slot_fn fn;
+    void *ctx;
+    int64_t *ts;
+    uint8_t *v;
+    size_t cap;
+    bool nomem;
+} vf_wrap;
+
+static int vf_wrap_cb(void *arg, const int64_t *ts, const void *v, size_t n)
+{
+    vf_wrap *f = arg;
+    if (n > f->cap) {
+        size_t cap = MAX(n, f->cap * 2);
+        int64_t *t2 = realloc(f->ts, cap * sizeof *t2);
+        if (t2)
+            f->ts = t2;
+        uint8_t *v2 = realloc(f->v, cap * f->w);
+        if (v2)
+            f->v = v2;
+        if (!t2 || !v2) {
+            f->nomem = true;
+            return 1;
+        }
+        f->cap = cap;
+    }
+    size_t k = vf_rows(f->vf, ts, v, n, f->ts, f->v);
+    return k ? f->fn(f->ctx, f->ts, f->v, k) : 0;
+}
+
+static void vf_wrap_free(vf_wrap *f)
+{
+    free(f->ts);
+    free(f->v);
+}
+
 typedef struct sum_bentry {
     int64_t key;
     agg_state a;
     agg_dev x;
+    agg_fl f;
 } sum_bentry;
 
 typedef struct sum_bmap {
     int type;
-    bool spread;
+    int kind; /* BR_* */
+    const vfilter *vf;
     const bucketer *bk;
     sum_bentry *e;
     size_t n, cap;
@@ -2535,6 +2912,7 @@ static sum_bentry *sum_bmap_get(sum_bmap *m, int64_t key)
     b->key = key;
     agg_init(&b->a, m->type);
     agg_dev_init(&b->x);
+    agg_fl_init(&b->f);
     return b;
 }
 
@@ -2552,7 +2930,9 @@ static int sum_bmap_raw_cb(void *ctx, const int64_t *ts, const void *v, size_t n
         sum_bentry *b = sum_bmap_get(m, key);
         if (!b)
             return 1;
-        agg_fold(m->type, vb + i * w, j - i, &b->a, m->spread ? &b->x : NULL);
+        agg_fold(m->type, vb + i * w, j - i, &b->a, m->kind == BR_SPREAD ? &b->x : NULL);
+        if (m->kind == BR_ENDS)
+            fl_run(&b->f, m->type, w, ts + i, vb + i * w, j - i, 0, 0);
         i = j;
     }
     return 0;
@@ -2560,15 +2940,24 @@ static int sum_bmap_raw_cb(void *ctx, const int64_t *ts, const void *v, size_t n
 
 static int query_buckets_summary(eng *db, uint32_t series, int type, const snapshot *sn, const summary_list *sl,
                                  int64_t start, int64_t end, int64_t raw_cutoff, int64_t sum_horizon, int64_t sum_iv,
-                                 const bucketer *bk, bool spread, bool desc, size_t limit, void **out, size_t *nout)
+                                 const bucketer *bk, int kind, const vfilter *vf, bool desc, size_t limit, void **out,
+                                 size_t *nout)
 {
     bool approx = (cur_qopt_flags & TSDB_QOPT_APPROXIMATE) != 0;
     const bucketer *chk_bk = bk->kind == BK_ONE ? NULL : bk;
     int64_t dmin = INT64_MAX, dmax = INT64_MIN;
     for (size_t i = 0; i < sl->n; i++) {
         const summary_entry *se = &sl->e[i];
+        int cl = vf ? vf_class(vf, &se->g) : VF_ALL;
+        if (cl == VF_NONE)
+            continue;
         if (!summary_interval_aligned(chk_bk, start, end, se->iv_start, se->iv_end) && !approx)
             return summary_refuse_unaligned(sum_iv, se);
+        if (cl == VF_SOME) {
+            fprintf(stderr, "tsdb: a value filter cuts through the summarized interval at %" PRId64
+                    ", whose rows are gone\n", se->iv_start);
+            return TSDB_ERR_INVALID;
+        }
         int64_t anchor = sum_iv > 0 ? se->iv_start : se->g.ts_min;
         if (anchor >= start && anchor < end) {
             if (anchor < dmin)
@@ -2616,15 +3005,17 @@ static int query_buckets_summary(eng *db, uint32_t series, int type, const snaps
         uint64_t span = (uint64_t)klast - (uint64_t)kfirst + 1;
         if (span > MAX_BUCKETS)
             return TSDB_ERR_TOO_MANY_BUCKETS;
-        if (!qbudget_ok(span * (sizeof(agg_state) + (spread ? sizeof(agg_dev) + sizeof(tsdb_spread_bucket)
-                                                            : sizeof(tsdb_bucket)))))
+        if (!qbudget_ok(span * (sizeof(agg_state) + br_side(kind) + br_row(kind))))
             return TSDB_ERR_DEFER;
     }
 
-    sum_bmap bm = {.type = type, .spread = spread, .bk = bk};
+    const bool spread = kind == BR_SPREAD;
+    sum_bmap bm = {.type = type, .kind = kind, .vf = vf, .bk = bk};
     int rc = 0;
     for (size_t i = 0; rc == 0 && i < sl->n; i++) {
         const summary_entry *se = &sl->e[i];
+        if (vf && vf_class(vf, &se->g) == VF_NONE)
+            continue;
         bool aligned = summary_interval_aligned(chk_bk, start, end, se->iv_start, se->iv_end);
         int64_t anchor = sum_iv > 0 ? se->iv_start : se->g.ts_min;
         if (!aligned && (anchor < start || anchor >= end))
@@ -2643,14 +3034,30 @@ static int query_buckets_summary(eng *db, uint32_t series, int type, const snaps
         agg_state ga;
         agg_dev gx;
         agg_from_granule(type, &se->g, &ga, spread ? &gx : NULL);
+        if (vf)
+            ga.rows = ga.count;
         agg_combine(&b->a, spread ? &b->x : NULL, &ga, &gx, type);
+        if (kind == BR_ENDS && ga.count) {
+            const granule *g = &se->g;
+            if (g->tw_flags & GT_FIRST_NULL)
+                fl_first_lost(&b->f, g->ts_min);
+            else
+                fl_first(&b->f, g->ts_min, g->sum_first_bits, 0, 0);
+            if (g->tw_flags & GT_LAST_NULL)
+                fl_last(&b->f, (int64_t)((uint64_t)g->ts_max - g->sum_lnn_delta), g->sum_lnn_bits, 0, 0);
+            else
+                fl_last(&b->f, g->ts_max, g->sum_last_bits, 0, 0);
+        }
         summary_note_qstats(se, !aligned);
     }
 
     if (rc == 0 && raw_lo < end) {
-        rc = sum_stream_non_summary_raw(db, NULL, sn, series, type, raw_lo, end, sum_bmap_raw_cb, &bm);
+        vf_wrap vw = {.vf = vf, .w = type_width(type), .fn = sum_bmap_raw_cb, .ctx = &bm};
+        rc = sum_stream_non_summary_raw(db, NULL, sn, series, type, raw_lo, end, vf ? vf_wrap_cb : sum_bmap_raw_cb,
+                                        vf ? (void *)&vw : &bm);
         if (rc == TSDB_ERR_STOPPED)
-            rc = bm.err;
+            rc = vw.nomem ? TSDB_ERR_NOMEM : bm.err;
+        vf_wrap_free(&vw);
     }
 
     if (rc == 0 && bm.n > 0) {
@@ -2665,6 +3072,20 @@ static int query_buckets_summary(eng *db, uint32_t series, int type, const snaps
                     res[i].b.start = bk->kind == BK_ONE ? start : bk_start(bk, b->key);
                     agg_to_bucket(type, &b->a, &res[i].b);
                     agg_spread(type, &b->a, &b->x, &res[i]);
+                }
+                *out = res;
+                *nout = want;
+            }
+        } else if (kind == BR_ENDS) {
+            tsdb_first_last_bucket *res = malloc(want * sizeof *res);
+            if (!res) {
+                rc = TSDB_ERR_NOMEM;
+            } else {
+                for (size_t i = 0; i < want; i++) {
+                    const sum_bentry *b = &bm.e[desc ? (bm.n - 1 - i) : i];
+                    res[i].b.start = bk->kind == BK_ONE ? start : bk_start(bk, b->key);
+                    agg_to_bucket(type, &b->a, &res[i].b);
+                    agg_first_last(type, &b->a, &b->f, &res[i]);
                 }
                 *out = res;
                 *nout = want;
@@ -2690,12 +3111,19 @@ static int query_buckets_summary(eng *db, uint32_t series, int type, const snaps
 
 /* noinline: run between fp_nearest and fp_restore (fpmode.h), which the compiler does not order arithmetic against */
 static __attribute__((noinline)) int query_buckets(eng *db, uint32_t series, int64_t start, int64_t end,
-                                                   const bucketer *bk, bool spread, bool desc, size_t limit,
+                                                   const bucketer *bk, int kind, bool desc, size_t limit,
                                                    void **out, size_t *nout)
 {
     *out = NULL;
     *nout = 0;
     int type = eng_series_type(db, series);
+    vfilter vfb;
+    const vfilter *vf = NULL;
+    if (type >= 0) {
+        int frc = vf_resolve(cur_vfilter, type, &vfb, &vf);
+        if (frc)
+            return frc;
+    }
     int64_t raw_cutoff = eng_cutoff(db, series); /* expired rows are gone at once, merged away or not */
     int64_t sum_iv = 0, sum_horizon = summary_horizon_ms(db, series, eng_now_ms(db), &sum_iv);
     int64_t eff_cutoff, snap_lo, snap_hi;
@@ -2720,7 +3148,7 @@ static __attribute__((noinline)) int query_buckets(eng *db, uint32_t series, int
         }
         if (sl.n > 0) {
             rc = query_buckets_summary(db, series, type, &sn, &sl, start, end, raw_cutoff, sum_horizon, sum_iv, bk,
-                                       spread, desc, limit, out, nout);
+                                       kind, vf, desc, limit, out, nout);
             if (rc == 0) {
                 if (*nout > 0)
                     lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
@@ -2739,10 +3167,10 @@ static __attribute__((noinline)) int query_buckets(eng *db, uint32_t series, int
     }
     start = clamped_start;
     bq q = {.db = db, .sn = &sn, .series = series, .type = type, .mode = eng_series_mode(db, series),
-            .bk = bk, .spread = spread};
+            .bk = bk, .kind = kind, .vf = vf};
     rc = bq_items(&q, start, end);
     bk_windows w = {.bk = bk, .desc = desc, .limit = limit, .ctx = &q, .run = bq_window, .bound = bq_bound,
-                    .row = spread ? sizeof(tsdb_spread_bucket) : sizeof(tsdb_bucket)};
+                    .row = br_row(kind)};
     if (rc == 0)
         rc = bucket_windows(&w, start, end, out, nout);
     if (rc == 0) {
@@ -2765,7 +3193,7 @@ int eng_query_group(eng *db, uint32_t series, int64_t start, int64_t end, const 
                     size_t limit, tsdb_bucket **out, size_t *nout)
 {
     fp_mode m = fp_nearest();
-    int rc = query_buckets(db, series, start, end, bk, false, desc, limit, (void **)out, nout);
+    int rc = query_buckets(db, series, start, end, bk, BR_PLAIN, desc, limit, (void **)out, nout);
     fp_restore(m);
     return rc;
 }
@@ -2777,13 +3205,22 @@ int eng_query_spread(eng *db, uint32_t series, int64_t start, int64_t end, const
     if (fp_test_mutant == FP_MUT_X87) { /* planted: MXCSR only, the x87 word (int_variance's long double) left alone */
         unsigned c = _mm_getcsr();
         _mm_setcsr(c & ~FP_CSR_MASK);
-        int rc = query_buckets(db, series, start, end, bk, true, desc, limit, (void **)out, nout);
+        int rc = query_buckets(db, series, start, end, bk, BR_SPREAD, desc, limit, (void **)out, nout);
         _mm_setcsr(c);
         return rc;
     }
 #endif
     fp_mode m = fp_nearest();
-    int rc = query_buckets(db, series, start, end, bk, true, desc, limit, (void **)out, nout);
+    int rc = query_buckets(db, series, start, end, bk, BR_SPREAD, desc, limit, (void **)out, nout);
+    fp_restore(m);
+    return rc;
+}
+
+int eng_query_first_last(eng *db, uint32_t series, int64_t start, int64_t end, const bucketer *bk, bool desc,
+                         size_t limit, tsdb_first_last_bucket **out, size_t *nout)
+{
+    fp_mode m = fp_nearest();
+    int rc = query_buckets(db, series, start, end, bk, BR_ENDS, desc, limit, (void **)out, nout);
     fp_restore(m);
     return rc;
 }
@@ -2792,16 +3229,26 @@ int eng_query_spread(eng *db, uint32_t series, int64_t start, int64_t end, const
 
 static int cmp_src_first(const void *a, const void *b)
 {
-    int64_t x = src_first_ts(a), y = src_first_ts(b);
-    return (x > y) - (x < y);
+    const src *s = a, *t = b;
+    int64_t x = src_first_ts(s), y = src_first_ts(t);
+    if (x != y)
+        return x < y ? -1 : 1;
+    if (s->prio != t->prio)
+        return s->prio < t->prio ? -1 : 1;
+    return (s->at > t->at) - (s->at < t->at);
 }
 
 /* Streams [start, end) of one series from a snapshot, in time order. When skip_summary is true, GT_SUMMARY granules
  * are omitted entirely (used by MK_DIGEST so summary granules are hashed via their full canonical fields). */
 static int raw_range_ex(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type, int64_t start,
-                        int64_t end, bool skip_summary, slot_fn fn, void *ctx)
+                        int64_t end, bool skip_summary, const vfilter *vf, slot_fn fn, void *ctx)
 {
     size_t w = type_width(type);
+    vf_wrap vw = {.vf = vf, .w = w, .fn = fn, .ctx = ctx};
+    if (vf) {
+        fn = vf_wrap_cb;
+        ctx = &vw;
+    }
     src cur_buf[64];
     src *cur = cur_buf;
     size_t cur_cap = sizeof cur_buf / sizeof cur_buf[0];
@@ -2887,7 +3334,7 @@ static int raw_range_ex(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t ser
             cur = nb;
             cur_cap = ncap;
         }
-        clipped[i] = (mem_run){r->ts + lo, r->v + lo * w, hi - lo};
+        clipped[i] = mem_run_cut(r, lo, hi, w);
         if (mem_from_memtable(sn, i))
             QS_ADD(memtable_rows, hi - lo);
         src_init_mem(&cur[nc++], &clipped[i], mem_prio(sn, i), type);
@@ -2930,6 +3377,7 @@ static int raw_range_ex(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t ser
                 c->v = rv;
                 c->cap = rows;
                 c->own = true;
+                c->vf = vf; /* no other source has rows of this time: granules without a match need no decoding */
                 IX_HOOK(c->p, c->gi, IX_SRC);
             }
             rc = src_fill(cc, c, start, end);
@@ -2949,9 +3397,14 @@ static int raw_range_ex(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t ser
         free(rts);
         free(rv);
     } else {
+        for (size_t i = 0; vf_test_mutant == VF_MUT_REPLACED && i < nc; i++) /* planted: a replaced value comes back */
+            cur[i].vf = vf;
         rc = merge_stream(cc, cur, nc, eng_series_mode(db, series), start, end, fn, ctx);
     }
 out:
+    if (rc == TSDB_ERR_STOPPED && vw.nomem)
+        rc = TSDB_ERR_NOMEM;
+    vf_wrap_free(&vw);
     for (size_t i = 0; i < nc; i++)
         src_free(&cur[i]);
     if (cur != cur_buf)
@@ -2962,9 +3415,9 @@ out:
 }
 
 static int raw_range(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type, int64_t start,
-                     int64_t end, slot_fn fn, void *ctx)
+                     int64_t end, const vfilter *vf, slot_fn fn, void *ctx)
 {
-    return raw_range_ex(db, cc, sn, series, type, start, end, false, fn, ctx);
+    return raw_range_ex(db, cc, sn, series, type, start, end, false, vf, fn, ctx);
 }
 
 /* ascending with a limit: stop once enough rows went out */
@@ -3033,7 +3486,7 @@ size_t desc_window_rows = 65536; /* tests make it small to exercise many windows
 /* Newest first: walks the range backwards in windows of about
  * desc_window_rows rows, sized from the granule index, all from one snapshot. */
 static int raw_desc(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type, int64_t start,
-                    int64_t end, size_t limit, slot_fn fn, void *ctx)
+                    int64_t end, size_t limit, const vfilter *vf, slot_fn fn, void *ctx)
 {
     size_t wd = type_width(type);
     size_t ns = 0, cap = 64;
@@ -3065,6 +3518,9 @@ static int raw_desc(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series,
     uint8_t *rv = NULL;
     size_t rcap = 0, sent = 0, k = 0;
     int64_t hi = end;
+    /* a small limit begins with a small window: the reading before a time (a resampling, a probe for the last row) is
+     * a granule or two, not 65,536 rows. Rows that are gone, or do not match a filter, make the windows grow. */
+    uint64_t win = limit ? MIN((uint64_t)limit, (uint64_t)desc_window_rows) : desc_window_rows;
     while (rc == 0 && hi > start && (limit == 0 || sent < limit)) {
         /* the window's lower edge: enough granules starting at or after it */
         uint64_t rows = 0;
@@ -3077,13 +3533,14 @@ static int raw_desc(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series,
             rows += sp[k].rows;
             lo = MAX(sp[k].lo, start);
             k++;
-            if (rows >= desc_window_rows)
+            if (rows >= win)
                 break;
         }
-        if (k >= ns && rows < desc_window_rows)
+        if (k >= ns && rows < win)
             lo = start;
+        win = MIN(win * 4, (uint64_t)desc_window_rows);
         w.n = 0;
-        rc = raw_range(db, cc, sn, series, type, lo, hi, window_cb, &w);
+        rc = raw_range(db, cc, sn, series, type, lo, hi, vf, window_cb, &w);
         if (rc == TSDB_ERR_STOPPED)
             rc = TSDB_ERR_NOMEM; /* window_cb only stops when it cannot allocate */
         if (rc)
@@ -3220,8 +3677,8 @@ static int sum_desc_cnt_cb(void *v, const int64_t *ts, const void *vals, size_t 
 
 static int query_raw_summary(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type,
                              const summary_list *sl, int64_t start, int64_t end, int64_t raw_cutoff,
-                             int64_t sum_horizon, int64_t sum_iv, bool descending, size_t limit, slot_fn fn,
-                             void *ctx, bool *emitted_out)
+                             int64_t sum_horizon, int64_t sum_iv, bool descending, size_t limit, const vfilter *vf,
+                             slot_fn fn, void *ctx, bool *emitted_out)
 {
     size_t w = type_width(type);
     sum_row_vec rv = {.w = w};
@@ -3253,6 +3710,8 @@ static int query_raw_summary(eng *db, codec_ctx *cc, const snapshot *sn, uint32_
             if (rc == TSDB_ERR_STOPPED)
                 rc = rv.err;
         }
+        if (vf && rc == 0)
+            rv.n = vf_rows(vf, rv.ts, rv.v, rv.n, rv.ts, rv.v);
         if (rc == 0 && rv.n > 0) {
             sum_tv_pair *ord = malloc(rv.n * sizeof *ord);
             if (!ord) {
@@ -3299,6 +3758,8 @@ static int query_raw_summary(eng *db, codec_ctx *cc, const snapshot *sn, uint32_
             for (size_t j = 0; rc == 0 && j < en; j++) {
                 if (limit && sent >= limit)
                     break;
+                if (vf && !vf_slot(vf, slot_get(ev, w, j)))
+                    continue;
                 rc = sum_row_vec_push(&rv, ets[j], slot_get(ev, w, j));
                 sent++;
             }
@@ -3314,17 +3775,17 @@ static int query_raw_summary(eng *db, codec_ctx *cc, const snapshot *sn, uint32_
             size_t rem = limit ? (limit - sent) : 0;
             if (rem) {
                 limit_ctx l = {fn, ctx, rem, false};
-                rc = raw_range(db, cc, sn, series, type, raw_lo, end, limit_cb, &l);
+                rc = raw_range(db, cc, sn, series, type, raw_lo, end, vf, limit_cb, &l);
                 if (rc == TSDB_ERR_STOPPED && l.done)
                     rc = 0;
             } else {
-                rc = raw_range(db, cc, sn, series, type, raw_lo, end, fn, ctx);
+                rc = raw_range(db, cc, sn, series, type, raw_lo, end, vf, fn, ctx);
             }
         }
     } else {
         if (raw_lo < end) {
             sum_desc_cnt dc = {.fn = fn, .ctx = ctx, .sent = 0, .emitted = false};
-            rc = raw_desc(db, cc, sn, series, type, raw_lo, end, limit, sum_desc_cnt_cb, &dc);
+            rc = raw_desc(db, cc, sn, series, type, raw_lo, end, limit, vf, sum_desc_cnt_cb, &dc);
             if (dc.emitted)
                 *emitted_out = true;
             sent += dc.sent;
@@ -3335,6 +3796,8 @@ static int query_raw_summary(eng *db, codec_ctx *cc, const snapshot *sn, uint32_
             size_t en = summary_end_rows(type, &sl->e[i - 1].g, start, end, ets, ev);
             summary_note_qstats(&sl->e[i - 1], false);
             for (size_t j = en; rc == 0 && j > 0 && (!limit || sent < limit); j--) {
+                if (vf && !vf_slot(vf, slot_get(ev, w, j - 1)))
+                    continue;
                 rc = sum_row_vec_push(&rv, ets[j - 1], slot_get(ev, w, j - 1));
                 sent++;
             }
@@ -3354,6 +3817,13 @@ int eng_query_raw_ex(eng *db, uint32_t series, int64_t start, int64_t end, bool 
                      slot_fn fn, void *ctx)
 {
     int type = eng_series_type(db, series);
+    vfilter vfb;
+    const vfilter *vf = NULL;
+    if (type >= 0) {
+        int frc = vf_resolve(cur_vfilter, type, &vfb, &vf);
+        if (frc)
+            return frc;
+    }
     int64_t raw_cutoff = eng_cutoff(db, series); /* expired rows are gone at once, merged away or not */
     int64_t sum_iv = 0, sum_horizon = summary_horizon_ms(db, series, eng_now_ms(db), &sum_iv);
     int64_t eff_cutoff, snap_lo, snap_hi;
@@ -3390,7 +3860,7 @@ int eng_query_raw_ex(eng *db, uint32_t series, int64_t start, int64_t end, bool 
         if (rc == 0 && sl.n > 0) {
             bool emitted = false;
             rc = query_raw_summary(db, cc, &sn, series, type, &sl, start, end, raw_cutoff, sum_horizon, sum_iv,
-                                   descending, limit, eff_fn, eff_ctx, &emitted);
+                                   descending, limit, vf, eff_fn, eff_ctx, &emitted);
             if (track_lossy) {
                 if (emitted || lw.emitted)
                     lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
@@ -3419,14 +3889,14 @@ int eng_query_raw_ex(eng *db, uint32_t series, int64_t start, int64_t end, bool 
         return 0;
     }
     if (descending) {
-        rc = raw_desc(db, cc, &sn, series, type, start, end, limit, eff_fn, eff_ctx);
+        rc = raw_desc(db, cc, &sn, series, type, start, end, limit, vf, eff_fn, eff_ctx);
     } else if (limit) {
         limit_ctx l = {eff_fn, eff_ctx, limit, false};
-        rc = raw_range(db, cc, &sn, series, type, start, end, limit_cb, &l);
+        rc = raw_range(db, cc, &sn, series, type, start, end, vf, limit_cb, &l);
         if (rc == TSDB_ERR_STOPPED && l.done)
             rc = 0;
     } else {
-        rc = raw_range(db, cc, &sn, series, type, start, end, eff_fn, eff_ctx);
+        rc = raw_range(db, cc, &sn, series, type, start, end, vf, eff_fn, eff_ctx);
     }
     if (track_lossy) {
         if (lw.emitted)
@@ -3466,7 +3936,7 @@ static int query_raw_parts_ex(eng *db, part **parts, size_t np, uint32_t series,
         snapshot_release(&sn);
         return TSDB_ERR_NOMEM;
     }
-    rc = raw_range_ex(db, cc, &sn, series, type, start, end, skip_summary, fn, ctx);
+    rc = raw_range_ex(db, cc, &sn, series, type, start, end, skip_summary, NULL, fn, ctx);
     if (cc)
         cc_put(db, cc);
     snapshot_release(&sn);
@@ -3784,7 +4254,7 @@ static int lttb_count_cb(void *arg, const int64_t *ts, const void *v, size_t n)
 /* The known, finite points in [start, end), as one read of the snapshot would
  * see them: granules alone in their time span count from the index. */
 static int lttb_count(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, lttb_run *r, int64_t start,
-                      int64_t end)
+                      int64_t end, const vfilter *vf)
 {
     size_t cap = sn->nmem + 16, nitem = 0;
     item *items = malloc(cap * sizeof *items);
@@ -3840,7 +4310,10 @@ static int lttb_count(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t serie
             }
             granule gb;
             gx_load(sn->parts[items[k].src], items[k].k, GW_STAT | (type_is_int(r->type) ? GW_INT : 0), &gb);
-            if (!type_is_int(r->type) && !isfinite(gb.fsum)) {
+            int cl = vf ? vf_class(vf, &gb) : VF_ALL;
+            if (cl == VF_NONE)
+                continue;
+            if (cl == VF_SOME || (!type_is_int(r->type) && !isfinite(gb.fsum))) {
                 all_stats = false;
                 break;
             }
@@ -3853,7 +4326,7 @@ static int lttb_count(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t serie
             int64_t lo = MAX(items[a].lo, start);
             int64_t h = MIN(hi, end - 1);
             if (lo <= h)
-                rc = raw_range(db, cc, sn, series, r->type, lo, h + 1, lttb_count_cb, r);
+                rc = raw_range(db, cc, sn, series, r->type, lo, h + 1, vf, lttb_count_cb, r);
         }
         a = b;
     }
@@ -3952,7 +4425,7 @@ int eng_query_lttb(eng *db, uint32_t series, int64_t start, int64_t end, size_t 
 static int query_lttb_summary(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series, int type,
                               const summary_list *sl, int64_t start, int64_t end, int64_t raw_cutoff,
                               int64_t sum_horizon, int64_t sum_iv, size_t threshold, bool desc, size_t keep,
-                              slot_fn fn, void *ctx)
+                              const vfilter *vf, slot_fn fn, void *ctx)
 {
     size_t w = type_width(type);
     sum_row_vec rv = {.w = w};
@@ -4004,6 +4477,8 @@ static int query_lttb_summary(eng *db, codec_ctx *cc, const snapshot *sn, uint32
         return rc;
     }
 
+    if (vf)
+        rv.n = vf_rows(vf, rv.ts, rv.v, rv.n, rv.ts, rv.v);
     sum_row_vec pts = {.w = w};
     for (size_t i = 0; rc == 0 && i < rv.n; i++) {
         double y;
@@ -4105,6 +4580,13 @@ static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_
     int type = eng_series_type(db, series);
     if (type == TSDB_STATE)
         return TSDB_ERR_INVALID;
+    vfilter vfb;
+    const vfilter *vf = NULL;
+    if (type >= 0) {
+        int frc = vf_resolve(cur_vfilter, type, &vfb, &vf);
+        if (frc)
+            return frc;
+    }
     int64_t raw_cutoff = eng_cutoff(db, series); /* expired rows are gone at once, merged away or not */
     int64_t sum_iv = 0, sum_horizon = summary_horizon_ms(db, series, eng_now_ms(db), &sum_iv);
     int64_t eff_cutoff, snap_lo, snap_hi;
@@ -4136,7 +4618,7 @@ static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_
         rc = summary_list_build(db, cc, series, type, &sn, raw_cutoff, sum_horizon, sum_iv, start, end, true, &sl);
         if (rc == 0 && sl.n > 0) {
             rc = query_lttb_summary(db, cc, &sn, series, type, &sl, start, end, raw_cutoff, sum_horizon, sum_iv,
-                                    threshold, desc, keep, fn, ctx);
+                                    threshold, desc, keep, vf, fn, ctx);
             summary_list_free(&sl);
             if (cc)
                 cc_put(db, cc);
@@ -4171,7 +4653,7 @@ static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_
     /* statistics describe one read of the range: the count and the means are extra passes */
     qstats *mine = cur_qstats;
     cur_qstats = NULL;
-    rc = lttb_count(db, cc, &sn, series, r, start, end);
+    rc = lttb_count(db, cc, &sn, series, r, start, end, vf);
     cur_qstats = mine;
     if (rc)
         goto out;
@@ -4181,8 +4663,8 @@ static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_
     }
     if (r->n <= threshold) {
         /* every point: newest first is a backwards read, which stops early with the caller */
-        rc = desc ? raw_desc(db, cc, &sn, series, type, start, end, 0, lttb_all_cb, r)
-                  : raw_range(db, cc, &sn, series, type, start, end, lttb_all_cb, r);
+        rc = desc ? raw_desc(db, cc, &sn, series, type, start, end, 0, vf, lttb_all_cb, r)
+                  : raw_range(db, cc, &sn, series, type, start, end, vf, lttb_all_cb, r);
     } else {
         if (desc) {
             ring = (lttb_ring){.w = r->w, .cap = keep ? MIN(keep, threshold) : threshold};
@@ -4217,7 +4699,7 @@ static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_
             }
             r->pass = 1;
             cur_qstats = NULL;
-            rc = raw_range(db, cc, &sn, series, type, start, end, lttb_cb, r);
+            rc = raw_range(db, cc, &sn, series, type, start, end, vf, lttb_cb, r);
             cur_qstats = mine;
             if (rc == 0 && r->i != r->n)
                 rc = TSDB_ERR_CORRUPT; /* no means for the last buckets: send nothing */
@@ -4229,7 +4711,7 @@ static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_
             r->cnt = 0;
         }
         if (rc == 0)
-            rc = raw_range(db, cc, &sn, series, type, start, end, lttb_cb, r);
+            rc = raw_range(db, cc, &sn, series, type, start, end, vf, lttb_cb, r);
         if (rc == 0 && r->i == r->n && !lttb_finish_bucket(r) && !lttb_emit(r, r->lts, r->lv))
             lttb_flush_out(r);
     }
@@ -4287,6 +4769,14 @@ size_t tsdb_struct_size(int kind)
     case TSDB_STRUCT_MULTI_OPTS: return sizeof(tsdb_multi_opts);
     case TSDB_STRUCT_LATEST: return sizeof(tsdb_latest_result);
     case TSDB_STRUCT_LATEST_OPTS: return sizeof(tsdb_latest_opts);
+    case TSDB_STRUCT_VALUE_FILTER: return sizeof(tsdb_value_filter);
+    case TSDB_STRUCT_FIRST_LAST_BUCKET: return sizeof(tsdb_first_last_bucket);
+    case TSDB_STRUCT_RESAMPLE_OPTS: return sizeof(tsdb_resample_opts);
+    case TSDB_STRUCT_FEED_CURSOR: return sizeof(tsdb_feed_cursor);
+    case TSDB_STRUCT_FEED_OPTS: return sizeof(tsdb_feed_opts);
+    case TSDB_STRUCT_FEED_EVENT: return sizeof(tsdb_feed_event);
+    case TSDB_STRUCT_FEED_OPTIONS: return sizeof(tsdb_feed_options);
+    case TSDB_STRUCT_FEED_INFO: return sizeof(tsdb_feed_info);
     default: return 0;
     }
 }

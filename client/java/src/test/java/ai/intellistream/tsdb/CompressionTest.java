@@ -181,6 +181,7 @@ class CompressionTest {
         final Thread thread;
         final Function<Frame, byte[]> replies;
         final Function<Frame, Integer> statuses;
+        volatile byte[] refusal = new byte[0]; /* the body of a reply with a status other than 0 */
 
         FakeServer(int version) throws IOException {
             this(version, f -> null);
@@ -190,7 +191,7 @@ class CompressionTest {
             this(version, replies, f -> 0);
         }
 
-        /** {@code statuses} gives the status of each reply after HELLO; a reply with a status other than 0 is empty. */
+        /** {@code statuses} gives the status of each reply after HELLO; one other than 0 comes with {@link #refusal}. */
         FakeServer(int version, Function<Frame, byte[]> replies, Function<Frame, Integer> statuses) throws IOException {
             this.replies = replies;
             this.statuses = statuses;
@@ -219,7 +220,7 @@ class CompressionTest {
                     Frame f = new Frame(op, p);
                     frames.add(f);
                     int status = op == Protocol.OP_HELLO ? 0 : statuses.apply(f);
-                    byte[] body = op == Protocol.OP_HELLO || status != 0 ? null : replies.apply(f);
+                    byte[] body = op == Protocol.OP_HELLO ? null : status != 0 ? refusal : replies.apply(f);
                     if (op == Protocol.OP_HELLO) /* from 12 on: u16 flags 0 (no login), u16 0 mechanisms */
                         body = ByteBuffer.allocate(version < 12 ? 4 : 8).order(ByteOrder.LITTLE_ENDIAN)
                                 .putInt(version).array();

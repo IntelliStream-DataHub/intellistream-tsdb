@@ -336,6 +336,7 @@ public final class Queries {
         private long[] explicitBounds;
         private Order order = Order.ASC;
         private long limit = 0;
+        private ValueFilter filter;
 
         AggregateQuery(TsdbClient client, long series) {
             this.client = Objects.requireNonNull(client, "client");
@@ -476,6 +477,17 @@ public final class Queries {
         }
 
         /**
+         * Use only the samples whose value {@code filter} matches (protocol version 18).
+         *
+         * @param filter the filter, or {@code null} for every sample
+         * @return this builder
+         */
+        public AggregateQuery matching(ValueFilter filter) {
+            this.filter = filter;
+            return this;
+        }
+
+        /**
          * Return buckets oldest first ({@link Order#ASC}).
          *
          * @return this builder
@@ -528,14 +540,14 @@ public final class Queries {
         public List<Bucket> execute() throws TsdbException {
             return switch (windowKind) {
                 case FIXED_INTERVAL -> client != null
-                        ? client.queryAgg(series, startMs, endMs, intervalMs, order, limit)
-                        : cluster.queryAgg(series, startMs, endMs, intervalMs, order, limit);
+                        ? client.queryAgg(series, startMs, endMs, intervalMs, new QueryOptions(order, limit, false, filter))
+                        : cluster.queryAgg(series, startMs, endMs, intervalMs, new QueryOptions(order, limit, false, filter));
                 case CALENDAR_GROUP -> client != null
-                        ? client.queryGroup(series, startMs, endMs, calendarGroup, order, limit)
-                        : cluster.queryGroup(series, startMs, endMs, calendarGroup, order, limit);
+                        ? client.queryGroup(series, startMs, endMs, calendarGroup, new QueryOptions(order, limit, false, filter))
+                        : cluster.queryGroup(series, startMs, endMs, calendarGroup, new QueryOptions(order, limit, false, filter));
                 case EXPLICIT_BOUNDS -> client != null
-                        ? client.queryBounds(series, startMs, endMs, explicitBounds, order, limit)
-                        : cluster.queryBounds(series, startMs, endMs, explicitBounds, order, limit);
+                        ? client.queryBounds(series, startMs, endMs, explicitBounds, new QueryOptions(order, limit, false, filter))
+                        : cluster.queryBounds(series, startMs, endMs, explicitBounds, new QueryOptions(order, limit, false, filter));
             };
         }
     }
@@ -553,6 +565,7 @@ public final class Queries {
         private long[] explicitBounds;
         private Order order = Order.ASC;
         private long limit = 0;
+        private ValueFilter filter;
 
         SpreadQuery(TsdbClient client, long series) {
             this.client = Objects.requireNonNull(client, "client");
@@ -693,6 +706,17 @@ public final class Queries {
         }
 
         /**
+         * Use only the samples whose value {@code filter} matches (protocol version 18).
+         *
+         * @param filter the filter, or {@code null} for every sample
+         * @return this builder
+         */
+        public SpreadQuery matching(ValueFilter filter) {
+            this.filter = filter;
+            return this;
+        }
+
+        /**
          * Return buckets oldest first ({@link Order#ASC}).
          *
          * @return this builder
@@ -745,15 +769,364 @@ public final class Queries {
         public List<SpreadBucket> execute() throws TsdbException {
             return switch (windowKind) {
                 case FIXED_INTERVAL -> client != null
-                        ? client.querySpread(series, startMs, endMs, intervalMs, order, limit)
-                        : cluster.querySpread(series, startMs, endMs, intervalMs, order, limit);
+                        ? client.querySpread(series, startMs, endMs, intervalMs, new QueryOptions(order, limit, false, filter))
+                        : cluster.querySpread(series, startMs, endMs, intervalMs, new QueryOptions(order, limit, false, filter));
                 case CALENDAR_GROUP -> client != null
-                        ? client.querySpreadGroup(series, startMs, endMs, calendarGroup, order, limit)
-                        : cluster.querySpreadGroup(series, startMs, endMs, calendarGroup, order, limit);
+                        ? client.querySpreadGroup(series, startMs, endMs, calendarGroup, new QueryOptions(order, limit, false, filter))
+                        : cluster.querySpreadGroup(series, startMs, endMs, calendarGroup, new QueryOptions(order, limit, false, filter));
                 case EXPLICIT_BOUNDS -> client != null
-                        ? client.querySpreadBounds(series, startMs, endMs, explicitBounds, order, limit)
-                        : cluster.querySpreadBounds(series, startMs, endMs, explicitBounds, order, limit);
+                        ? client.querySpreadBounds(series, startMs, endMs, explicitBounds, new QueryOptions(order, limit, false, filter))
+                        : cluster.querySpreadBounds(series, startMs, endMs, explicitBounds, new QueryOptions(order, limit, false, filter));
             };
+        }
+    }
+
+    /** Fluent builder for the first and last value of each bucket: candles and counter deltas. */
+    public static final class FirstLastQuery {
+        private final TsdbClient client;
+        private final TsdbClusterClient cluster;
+        private final long series;
+        private long startMs = Long.MIN_VALUE;
+        private long endMs = Long.MAX_VALUE;
+        private WindowKind windowKind = WindowKind.FIXED_INTERVAL;
+        private long intervalMs = 0;
+        private Group calendarGroup;
+        private long[] explicitBounds;
+        private Order order = Order.ASC;
+        private long limit = 0;
+        private ValueFilter filter;
+
+        FirstLastQuery(TsdbClient client, long series) {
+            this.client = Objects.requireNonNull(client, "client");
+            this.cluster = null;
+            this.series = series;
+        }
+
+        FirstLastQuery(TsdbClusterClient cluster, long series) {
+            this.client = null;
+            this.cluster = Objects.requireNonNull(cluster, "cluster");
+            this.series = series;
+        }
+
+        /**
+         * Query samples in {@code [start, end)}.
+         *
+         * @param start inclusive start
+         * @param end exclusive end
+         * @return this builder
+         */
+        public FirstLastQuery between(Instant start, Instant end) {
+            Objects.requireNonNull(start, "start");
+            Objects.requireNonNull(end, "end");
+            this.startMs = start.toEpochMilli();
+            this.endMs = end.toEpochMilli();
+            return this;
+        }
+
+        /**
+         * Query samples in {@code [startMs, endMs)} (epoch ms).
+         *
+         * @param startMs inclusive start ms
+         * @param endMs exclusive end ms
+         * @return this builder
+         */
+        public FirstLastQuery between(long startMs, long endMs) {
+            this.startMs = startMs;
+            this.endMs = endMs;
+            return this;
+        }
+
+        /**
+         * Query the entire stored history of the series.
+         *
+         * @return this builder
+         */
+        public FirstLastQuery allTime() {
+            this.startMs = Long.MIN_VALUE;
+            this.endMs = Long.MAX_VALUE;
+            return this;
+        }
+
+        /**
+         * Compute one bucket per fixed {@code interval}.
+         *
+         * @param interval bucket width
+         * @return this builder
+         */
+        public FirstLastQuery every(Duration interval) {
+            this.windowKind = WindowKind.FIXED_INTERVAL;
+            this.intervalMs = requireNonNegativeMillis(interval, "interval");
+            this.calendarGroup = null;
+            this.explicitBounds = null;
+            return this;
+        }
+
+        /**
+         * Readable alias for {@link #every(Duration)}.
+         *
+         * @param interval bucket width
+         * @return this builder
+         */
+        public FirstLastQuery window(Duration interval) {
+            return every(interval);
+        }
+
+        /**
+         * Compute one bucket per fixed {@code intervalMs} milliseconds ({@code 0} for one bucket).
+         *
+         * @param intervalMs bucket width in ms
+         * @return this builder
+         */
+        public FirstLastQuery everyMs(long intervalMs) {
+            if (intervalMs < 0)
+                throw new IllegalArgumentException("intervalMs must not be negative");
+            this.windowKind = WindowKind.FIXED_INTERVAL;
+            this.intervalMs = intervalMs;
+            this.calendarGroup = null;
+            this.explicitBounds = null;
+            return this;
+        }
+
+        /**
+         * Compute a single bucket across the entire time range.
+         *
+         * @return this builder
+         */
+        public FirstLastQuery singleBucket() {
+            return everyMs(0);
+        }
+
+        /**
+         * Bucket by calendar periods.
+         *
+         * @param group calendar grouping
+         * @return this builder
+         */
+        public FirstLastQuery byCalendar(Group group) {
+            this.windowKind = WindowKind.CALENDAR_GROUP;
+            this.calendarGroup = Objects.requireNonNull(group, "group");
+            this.intervalMs = 0;
+            this.explicitBounds = null;
+            return this;
+        }
+
+        /**
+         * Bucket at explicit strictly-increasing UTC boundary timestamps (epoch ms).
+         *
+         * @param bounds bucket start timestamps
+         * @return this builder
+         */
+        public FirstLastQuery atBounds(long... bounds) {
+            this.windowKind = WindowKind.EXPLICIT_BOUNDS;
+            this.explicitBounds = Objects.requireNonNull(bounds, "bounds");
+            this.calendarGroup = null;
+            this.intervalMs = 0;
+            return this;
+        }
+
+        /**
+         * Bucket at explicit strictly-increasing {@link Instant} boundaries.
+         *
+         * @param bounds bucket start instants
+         * @return this builder
+         */
+        public FirstLastQuery atBounds(Instant... bounds) {
+            return atBounds(toEpochMillis(bounds));
+        }
+
+        /**
+         * Use only the samples whose value {@code filter} matches (protocol version 18).
+         *
+         * @param filter the filter, or {@code null} for every sample
+         * @return this builder
+         */
+        public FirstLastQuery matching(ValueFilter filter) {
+            this.filter = filter;
+            return this;
+        }
+
+        /**
+         * Return buckets oldest first ({@link Order#ASC}).
+         *
+         * @return this builder
+         */
+        public FirstLastQuery oldestFirst() {
+            this.order = Order.ASC;
+            return this;
+        }
+
+        /**
+         * Return buckets newest first ({@link Order#DESC}).
+         *
+         * @return this builder
+         */
+        public FirstLastQuery newestFirst() {
+            this.order = Order.DESC;
+            return this;
+        }
+
+        /**
+         * Explicit bucket ordering.
+         *
+         * @param order sort order
+         * @return this builder
+         */
+        public FirstLastQuery order(Order order) {
+            this.order = Objects.requireNonNull(order, "order");
+            return this;
+        }
+
+        /**
+         * Limit the number of buckets returned ({@code 0} for all).
+         *
+         * @param maxBuckets maximum buckets
+         * @return this builder
+         */
+        public FirstLastQuery limit(long maxBuckets) {
+            if (maxBuckets < 0)
+                throw new IllegalArgumentException("limit must not be negative");
+            this.limit = maxBuckets;
+            return this;
+        }
+
+        /**
+         * Execute the first/last query.
+         *
+         * @return list of buckets with their first and last value
+         * @throws TsdbException on server or transport error
+         */
+        public List<FirstLastBucket> execute() throws TsdbException {
+            return switch (windowKind) {
+                case FIXED_INTERVAL -> client != null
+                        ? client.queryFirstLast(series, startMs, endMs, intervalMs, new QueryOptions(order, limit, false, filter))
+                        : cluster.queryFirstLast(series, startMs, endMs, intervalMs, new QueryOptions(order, limit, false, filter));
+                case CALENDAR_GROUP -> client != null
+                        ? client.queryFirstLastGroup(series, startMs, endMs, calendarGroup, new QueryOptions(order, limit, false, filter))
+                        : cluster.queryFirstLastGroup(series, startMs, endMs, calendarGroup, new QueryOptions(order, limit, false, filter));
+                case EXPLICIT_BOUNDS -> client != null
+                        ? client.queryFirstLastBounds(series, startMs, endMs, explicitBounds, new QueryOptions(order, limit, false, filter))
+                        : cluster.queryFirstLastBounds(series, startMs, endMs, explicitBounds, new QueryOptions(order, limit, false, filter));
+            };
+        }
+    }
+
+    /** Fluent builder for a series on a regular time grid ({@link TsdbClient#queryResample}). */
+    public static final class ResampleQuery {
+        private final TsdbClient client;
+        private final TsdbClusterClient cluster;
+        private final long series;
+        private boolean ranged;
+        private long startMs;
+        private long endMs;
+        private long stepMs = 0;
+        private ResampleOptions options = ResampleOptions.previous();
+
+        ResampleQuery(TsdbClient client, long series) {
+            this.client = Objects.requireNonNull(client, "client");
+            this.cluster = null;
+            this.series = series;
+        }
+
+        ResampleQuery(TsdbClusterClient cluster, long series) {
+            this.client = null;
+            this.cluster = Objects.requireNonNull(cluster, "cluster");
+            this.series = series;
+        }
+
+        /**
+         * The grid begins at {@code start} and ends before {@code end}. Required: a grid has no open sides.
+         *
+         * @param start the first time
+         * @param end the end, excluded
+         * @return this builder
+         */
+        public ResampleQuery between(Instant start, Instant end) {
+            Objects.requireNonNull(start, "start");
+            Objects.requireNonNull(end, "end");
+            return between(start.toEpochMilli(), end.toEpochMilli());
+        }
+
+        /**
+         * The grid begins at {@code startMs} and ends before {@code endMs} (epoch ms).
+         *
+         * @param startMs the first time
+         * @param endMs the end, excluded
+         * @return this builder
+         */
+        public ResampleQuery between(long startMs, long endMs) {
+            this.startMs = startMs;
+            this.endMs = endMs;
+            this.ranged = true;
+            return this;
+        }
+
+        /**
+         * The distance between two times of the grid; without it only the first time is answered.
+         *
+         * @param step the distance
+         * @return this builder
+         */
+        public ResampleQuery every(Duration step) {
+            this.stepMs = requireNonNegativeMillis(step, "step");
+            return this;
+        }
+
+        /**
+         * How values are made from the readings around a time (default {@link ResampleMethod#PREVIOUS}).
+         *
+         * @param method the method
+         * @return this builder
+         */
+        public ResampleQuery method(ResampleMethod method) {
+            this.options = new ResampleOptions(method, options.maxGapMs(), options.order(), options.limit(),
+                    options.approximate());
+            return this;
+        }
+
+        /**
+         * Do not join readings further apart than {@code maxGap}: the times between them are null.
+         *
+         * @param maxGap the longest gap; {@link Duration#ZERO}: any distance
+         * @return this builder
+         */
+        public ResampleQuery maxGap(Duration maxGap) {
+            this.options = options.maxGapMs(requireNonNegativeMillis(maxGap, "maxGap"));
+            return this;
+        }
+
+        /**
+         * Return the newest time first.
+         *
+         * @return this builder
+         */
+        public ResampleQuery newestFirst() {
+            this.options = options.order(Order.DESC);
+            return this;
+        }
+
+        /**
+         * Limit the number of times returned ({@code 0} for all).
+         *
+         * @param maxTimes maximum times
+         * @return this builder
+         */
+        public ResampleQuery limit(long maxTimes) {
+            this.options = options.limit(maxTimes);
+            return this;
+        }
+
+        /**
+         * Execute the resampling query.
+         *
+         * @return the times and their values, null where there is none
+         * @throws TsdbException on server or transport error
+         * @throws IllegalStateException without a range
+         */
+        public ValuePoints execute() throws TsdbException {
+            if (!ranged)
+                throw new IllegalStateException("a resampling query needs between(start, end)");
+            return client != null ? client.queryResample(series, startMs, endMs, stepMs, options)
+                    : cluster.queryResample(series, startMs, endMs, stepMs, options);
         }
     }
 
@@ -767,6 +1140,7 @@ public final class Queries {
         private long maxPoints = 1000;
         private Order order = Order.ASC;
         private long limit = 0;
+        private ValueFilter filter;
 
         DownsampleQuery(TsdbClient client, long series) {
             this.client = Objects.requireNonNull(client, "client");
@@ -833,6 +1207,17 @@ public final class Queries {
         }
 
         /**
+         * Use only the samples whose value {@code filter} matches (protocol version 18).
+         *
+         * @param filter the filter, or {@code null} for every sample
+         * @return this builder
+         */
+        public DownsampleQuery matching(ValueFilter filter) {
+            this.filter = filter;
+            return this;
+        }
+
+        /**
          * Return points oldest first ({@link Order#ASC}).
          *
          * @return this builder
@@ -884,8 +1269,8 @@ public final class Queries {
          */
         public ValuePoints execute() throws TsdbException {
             return client != null
-                    ? client.queryLttb(series, startMs, endMs, maxPoints, order, limit)
-                    : cluster.queryLttb(series, startMs, endMs, maxPoints, order, limit);
+                    ? client.queryLttb(series, startMs, endMs, maxPoints, new QueryOptions(order, limit, false, filter))
+                    : cluster.queryLttb(series, startMs, endMs, maxPoints, new QueryOptions(order, limit, false, filter));
         }
     }
 
@@ -898,6 +1283,7 @@ public final class Queries {
         private long endMs = Long.MAX_VALUE;
         private Order order = Order.ASC;
         private long limit = 0;
+        private ValueFilter filter;
 
         PointsQuery(TsdbClient client, long series) {
             this.client = Objects.requireNonNull(client, "client");
@@ -947,6 +1333,17 @@ public final class Queries {
         public PointsQuery allTime() {
             this.startMs = Long.MIN_VALUE;
             this.endMs = Long.MAX_VALUE;
+            return this;
+        }
+
+        /**
+         * Use only the samples whose value {@code filter} matches (protocol version 18).
+         *
+         * @param filter the filter, or {@code null} for every sample
+         * @return this builder
+         */
+        public PointsQuery matching(ValueFilter filter) {
+            this.filter = filter;
             return this;
         }
 
@@ -1002,8 +1399,8 @@ public final class Queries {
          */
         public Points execute() throws TsdbException {
             return client != null
-                    ? client.queryPoints(series, startMs, endMs, order, limit)
-                    : cluster.queryPoints(series, startMs, endMs, order, limit);
+                    ? client.queryPoints(series, startMs, endMs, new QueryOptions(order, limit, false, filter))
+                    : cluster.queryPoints(series, startMs, endMs, new QueryOptions(order, limit, false, filter));
         }
 
         /**
@@ -1014,8 +1411,8 @@ public final class Queries {
          */
         public ValuePoints executeValues() throws TsdbException {
             return client != null
-                    ? client.queryValues(series, startMs, endMs, order, limit)
-                    : cluster.queryValues(series, startMs, endMs, order, limit);
+                    ? client.queryValues(series, startMs, endMs, new QueryOptions(order, limit, false, filter))
+                    : cluster.queryValues(series, startMs, endMs, new QueryOptions(order, limit, false, filter));
         }
     }
 }

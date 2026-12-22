@@ -871,13 +871,9 @@ static int ret_same_at(eng *db, uint64_t off, uint32_t series, int64_t limit_ms)
 /* The limit's record goes to RETENTION at ret_off. A replica (apply: the leader's RETENTION record, which names the
  * offset it has there): a record at an offset the file is past was applied before a restart, one beyond the end means
  * this replica lacks records the leader has. */
-static int ret_set(eng *db, uint32_t series, int64_t limit_ms, bool apply, uint64_t record_off)
+static int ret_set_locked(eng *db, uint32_t series, int64_t limit_ms, bool apply, uint64_t record_off, bool feed)
 {
-    if (limit_ms < 0 || (series != RET_ALL_SERIES && series >= eng_series_count(db)))
-        return TSDB_ERR_INVALID;
-    int rc = eng_check(db);
-    if (rc)
-        return rc;
+    int rc;
     pthread_mutex_lock(&db->ret_lock);
     /* again under the lock: the call this one waited for may have failed the engine (the directory fsync below), with
      * ret_fd open and the name RETENTION not durable; a record written after that would be found by the next open
@@ -907,10 +903,16 @@ static int ret_set(eng *db, uint32_t series, int64_t limit_ms, bool apply, uint6
         pthread_mutex_unlock(&db->ret_lock);
         return rc;
     }
+    if (feed && (rc = feed_retention_marker(db, series, limit_ms, db->ret_off)) != 0) {
+        pthread_mutex_unlock(&db->ret_lock);
+        return rc;
+    }
     if (db->ret_fd < 0) {
         bool existed = faccessat(db->dirfd, RET_FILE, F_OK, 0) == 0;
         db->ret_fd = openat(db->dirfd, RET_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
         if (db->ret_fd < 0) {
+            if (feed) /* the marker is in the log: only an open, which writes the record, may go on */
+                eng_fail(db, "opening RETENTION after a limit's marker", errno);
             pthread_mutex_unlock(&db->ret_lock);
             return TSDB_ERR_IO;
         }
@@ -935,6 +937,8 @@ static int ret_set(eng *db, uint32_t series, int64_t limit_ms, bool apply, uint6
     while (w < 0 && errno == EINTR);
     if (w != RET_REC || (db->opt.fsync && tsdb_fdatasync(db->ret_fd) != 0)) {
         db->ret_broken = true; /* the file may end in a torn record: append no more */
+        if (feed)
+            eng_fail(db, "writing RETENTION after a limit's marker", w == RET_REC ? errno : ENOSPC);
         pthread_mutex_unlock(&db->ret_lock);
         return TSDB_ERR_IO;
     }
@@ -989,6 +993,30 @@ static int ret_set(eng *db, uint32_t series, int64_t limit_ms, bool apply, uint6
     if (rc == 0 && !apply)
         jr_commit(db, JR_RETENTION, &series);
     pthread_mutex_unlock(&db->ret_lock);
+    return rc;
+}
+
+static int ret_set(eng *db, uint32_t series, int64_t limit_ms, bool apply, uint64_t record_off)
+{
+    if (limit_ms < 0 || (series != RET_ALL_SERIES && series >= eng_series_count(db)))
+        return TSDB_ERR_INVALID;
+    int rc = eng_check(db);
+    if (rc)
+        return rc;
+    /* With the change feed on a limit is logged before it is written, both under flush_lock (feedlog.c: the marker's
+     * segment is one the next open reads until the record is there) */
+    const bool frw = !apply && !eng_jr(db);
+    bool feed = false;
+    if (frw) {
+        feed_rdlock(db);
+        if ((feed = atomic_load(&db->feed_on)))
+            pthread_mutex_lock(&db->flush_lock);
+    }
+    rc = ret_set_locked(db, series, limit_ms, apply, record_off, feed);
+    if (feed)
+        pthread_mutex_unlock(&db->flush_lock);
+    if (frw)
+        feed_rwunlock(db);
     if (rc == 0) {
         pthread_mutex_lock(&db->lock);
         pthread_cond_broadcast(&db->merge_cv); /* expired rows may be there to drop now */

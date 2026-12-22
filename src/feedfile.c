@@ -409,6 +409,7 @@ void meta_requires_parse(const char *txt, unsigned *feats, char *unknown, size_t
                            : wl == 2 && strncmp(w, "ec", 2) == 0           ? META_REQ_EC
                            : wl == 5 && strncmp(w, "lossy", 5) == 0        ? META_REQ_LOSSY
                            : wl == 11 && strncmp(w, "lossyfilter", 11) == 0 ? META_REQ_LOSSYFILTER
+                           : wl == 7 && strncmp(w, "feedlog", 7) == 0       ? META_REQ_FEEDLOG
                                                                             : 0;
             if (bit) {
                 if (feats)
@@ -428,7 +429,7 @@ void meta_requires_parse(const char *txt, unsigned *feats, char *unknown, size_t
 static const struct { unsigned bit; const char *w; } meta_req_words[] = {
     {META_REQ_FEED, "feed"},   {META_REQ_CLUSTER, "cluster"}, {META_REQ_REPLICA, "replica"},
     {META_REQ_TIER, "tier"},   {META_REQ_EC, "ec"},           {META_REQ_LOSSY, "lossy"},
-    {META_REQ_LOSSYFILTER, "lossyfilter"}};
+    {META_REQ_LOSSYFILTER, "lossyfilter"}, {META_REQ_FEEDLOG, "feedlog"}};
 
 size_t meta_requires_write(unsigned feats, const char *unknown, char *out, size_t cap)
 {
@@ -500,8 +501,8 @@ static int meta_edit(const feed_dir *d, const uint8_t *txt, size_t len, unsigned
     return rc ? rc : dsync(d);
 }
 
-/* META with the feed's word added or removed. */
-static int meta_word(const feed_dir *d, bool on)
+/* META with the feed's words `add` set and `del` cleared. */
+static int meta_word(const feed_dir *d, unsigned add, unsigned del)
 {
     if (d->db)
         pthread_mutex_lock(&d->db->meta_lock);
@@ -523,12 +524,16 @@ static int meta_word(const feed_dir *d, bool on)
             pthread_mutex_unlock(&d->db->meta_lock);
         return TSDB_ERR_INVALID;
     }
-    rc = meta_edit(d, txt, len, on ? META_REQ_FEED : 0, on ? 0 : META_REQ_FEED, NULL);
+    rc = meta_edit(d, txt, len, add, del, NULL);
     free(txt);
     if (d->db)
         pthread_mutex_unlock(&d->db->meta_lock);
     return rc;
 }
+
+#define FEED_WORDS (META_REQ_FEED | META_REQ_FEEDLOG)
+int feed_dir_logword(const feed_dir *d) { return meta_word(d, FEED_WORDS, 0); }
+int feed_dir_drop_logword(const feed_dir *d) { return meta_word(d, 0, META_REQ_FEEDLOG); }
 
 int meta_require(int dirfd, bool sync, unsigned add)
 {
@@ -576,8 +581,8 @@ int meta_tier_require(int dirfd, bool sync, const char *vuuid_line)
 
 /* ---------------------------------------------------------- directory scan */
 
-/* Removes the files of the feed that a state needs gone: fwal_ segments, FEEDSLOTS and its tmp, FEED's tmp, and with
- * all, FEED. *removed: something was unlinked. */
+/* Removes the files of the feed that a state needs gone: fwal_ segments, the links of direct commits, FEEDSLOTS and its
+ * tmp, FEED's tmp, and with all, FEED. *removed: something was unlinked. */
 static int scrub(const feed_dir *d, bool all, bool *removed)
 {
     DIR *dir = dir_open_own(d->dirfd);
@@ -587,7 +592,7 @@ static int scrub(const feed_dir *d, bool all, bool *removed)
     struct dirent *e;
     for (errno = 0; (e = readdir(dir)); errno = 0) {
         const char *nm = e->d_name;
-        bool kill = fwal_file_name(nm) || strcmp(nm, FEEDSLOTS_FILE) == 0 || strcmp(nm, FEEDSLOTS_FILE ".tmp") == 0 ||
+        bool kill = fwal_file_name(nm) || feed_link_file(nm, NULL, NULL) || strcmp(nm, FEEDSLOTS_FILE) == 0 || strcmp(nm, FEEDSLOTS_FILE ".tmp") == 0 ||
                     strcmp(nm, FEED_FILE ".tmp") == 0 || (all && strcmp(nm, FEED_FILE) == 0);
         if (!kill)
             continue;
@@ -614,6 +619,7 @@ int feed_dir_state(int dirfd, feed_state *s)
         unsigned feats;
         meta_requires_parse((const char *)txt, &feats, NULL, 0);
         s->word = feats & META_REQ_FEED;
+        s->logword = feats & META_REQ_FEEDLOG;
         free(txt);
     } else if (rc != TSDB_ERR_NOTFOUND) {
         return rc;
@@ -627,6 +633,8 @@ int feed_dir_state(int dirfd, feed_state *s)
     for (errno = 0; (e = readdir(dir)); errno = 0) {
         if (fwal_file_name(e->d_name))
             s->any_fwal = true;
+        else if (feed_link_file(e->d_name, NULL, NULL))
+            s->junk = true; /* looked at only where the feed is off */
         else if (strcmp(e->d_name, FEEDSLOTS_FILE ".tmp") == 0 || strcmp(e->d_name, FEED_FILE ".tmp") == 0)
             s->junk = true;
     }
@@ -673,7 +681,7 @@ int feed_dir_enable(const feed_dir *d, const feed_cfg *cfg, uint64_t floor_event
         return rc;
     if (removed && (rc = dsync(d)) != 0)
         return rc;
-    if ((rc = meta_word(d, true)) != 0) /* the word first: FEED implies it */
+    if ((rc = meta_word(d, FEED_WORDS, 0)) != 0) /* the word first: FEED implies it */
         return rc;
     struct stat sb;
     uint64_t ret_size = fstatat(d->dirfd, "RETENTION", &sb, 0) == 0 ? (uint64_t)sb.st_size : 0;
@@ -698,7 +706,7 @@ int feed_dir_disable(const feed_dir *d)
         return rc;
     if ((rc = scrub(d, false, &removed)) != 0 || (rc = dsync(d)) != 0)
         return rc;
-    return meta_word(d, false);
+    return meta_word(d, 0, FEED_WORDS);
 }
 
 int feed_dir_new_id(const feed_dir *d, feed_cfg *cfg)

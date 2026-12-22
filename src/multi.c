@@ -169,6 +169,15 @@ static int mres_append(mres *r, const int64_t *ts, const tsdb_values *v, size_t 
 
 static uint64_t rows_of(const mres *r) { return r->status ? 0 : r->n; }
 
+/* One result to the host's callback, which may call tsdb again */
+static int give(const mcall *c, const tsdb_series_result *r)
+{
+    host_scope h = host_enter();
+    int rc = c->fn(c->ctx, r);
+    host_leave(h);
+    return rc;
+}
+
 static int sink_values(void *arg, const int64_t *ts, const tsdb_values *v, size_t n)
 {
     msink *k = arg;
@@ -191,7 +200,7 @@ static int sink_values(void *arg, const int64_t *ts, const tsdb_values *v, size_
     }
     c->rows_sent += n;
     tsdb_series_result r = {k->index, c->series[k->index], 0, 0, n, ts, *v, NULL};
-    if (c->fn(c->ctx, &r)) {
+    if (give(c, &r)) {
         k->cb_rc = TSDB_ERR_STOPPED;
         return 1;
     }
@@ -216,12 +225,12 @@ static int trim_bounds(mcall *c, tsdb_sid id, int64_t s, int64_t e, const int64_
     bool saved_probe = cur_qstats_probe;
     cur_qstats_probe = true;
     if (q->trim & TSDB_MULTI_TRIM_LO) {
-        tsdb_query_opts first = {TSDB_ASC, 1, 0};
+        tsdb_query_opts first = {.order = TSDB_ASC, .limit = 1};
         lo = INT64_MAX;
         rc = tsdb_query_values(c->db, id, s, e, &first, first_ts, &lo);
     }
     if (rc == 0 && (q->trim & TSDB_MULTI_TRIM_HI)) {
-        tsdb_query_opts last = {TSDB_DESC, 1, 0};
+        tsdb_query_opts last = {.order = TSDB_DESC, .limit = 1};
         hi = INT64_MIN;
         rc = tsdb_query_values(c->db, id, s, e, &last, first_ts, &hi);
     }
@@ -255,7 +264,13 @@ static int trim_bounds(mcall *c, tsdb_sid id, int64_t s, int64_t e, const int64_
     return *nb > cap ? TSDB_ERR_TOO_MANY_BUCKETS : 0;
 }
 
-/* Answers series index i into k: VALUES and LTTB through sink_values, buckets into k->r. Returns its status. */
+/* the kinds that answer rows (ts, values), not buckets */
+static bool kind_rows(int kind)
+{
+    return kind == TSDB_MULTI_VALUES || kind == TSDB_MULTI_LTTB || kind == TSDB_MULTI_RESAMPLE;
+}
+
+/* Answers series index i into k: VALUES, LTTB and RESAMPLE through sink_values, buckets into k->r. Returns its status. */
 static int run_one(mcall *c, size_t i, msink *k)
 {
     const tsdb_multi_query *q = c->q;
@@ -267,9 +282,11 @@ static int run_one(mcall *c, size_t i, msink *k)
     if (sid_malformed(id))
         return TSDB_ERR_INVALID; /* a truncated id: its status says so, not an empty answer */
     query_note_series(c->db, id); /* the hot-reads list: sampled per series, the call's counters are one update */
-    if (q->kind == TSDB_MULTI_VALUES || q->kind == TSDB_MULTI_LTTB) {
+    if (kind_rows(q->kind)) {
         if (q->kind == TSDB_MULTI_VALUES)
             rc = tsdb_query_values(c->db, id, s, e, &q->opts, sink_values, k);
+        else if (q->kind == TSDB_MULTI_RESAMPLE)
+            rc = tsdb_query_resample(c->db, id, s, e, iv, &q->resample, sink_values, k);
         else if (!k->stream && MIN(q->threshold, q->opts.limit ? q->opts.limit : q->threshold) > multi_defer_rows)
             rc = TSDB_ERR_DEFER;
         else
@@ -280,6 +297,7 @@ static int run_one(mcall *c, size_t i, msink *k)
     void *out = NULL;
     size_t row = q->kind == TSDB_MULTI_BUCKETS  ? sizeof(tsdb_bucket)
                  : q->kind == TSDB_MULTI_SPREAD ? sizeof(tsdb_spread_bucket)
+                 : q->kind == TSDB_MULTI_FIRST_LAST ? sizeof(tsdb_first_last_bucket)
                                                 : sizeof(tsdb_twa_bucket);
     if (q->bounds && q->nbounds) {
         const int64_t *b = q->bounds;
@@ -290,6 +308,8 @@ static int run_one(mcall *c, size_t i, msink *k)
         if (rc)
             return rc;
         if (n == 0) {
+            if (q->kind != TSDB_MULTI_TWA && (rc = query_filter_ok(c->db, id, &q->opts)) != 0)
+                return rc;
             if (s < e)
                 lossy_note_qstats_sid_filter(c->db, id, s, e);
             return 0;
@@ -301,6 +321,9 @@ static int run_one(mcall *c, size_t i, msink *k)
         else if (q->kind == TSDB_MULTI_SPREAD)
             rc = tsdb_query_spread_group_local(c->db, id, s, e, q->group, &q->opts, (tsdb_spread_bucket **)&out,
                                                &nb);
+        else if (q->kind == TSDB_MULTI_FIRST_LAST)
+            rc = tsdb_query_first_last_group_local(c->db, id, s, e, q->group, &q->opts,
+                                                   (tsdb_first_last_bucket **)&out, &nb);
         else
             rc = tsdb_query_twa_group_local(c->db, id, s, e, q->group, &q->twa, (tsdb_twa_bucket **)&out, &nb);
     } else {
@@ -308,6 +331,8 @@ static int run_one(mcall *c, size_t i, msink *k)
             rc = tsdb_query_agg_ex(c->db, id, s, e, iv, &q->opts, (tsdb_bucket **)&out, &nb);
         else if (q->kind == TSDB_MULTI_SPREAD)
             rc = tsdb_query_spread(c->db, id, s, e, iv, &q->opts, (tsdb_spread_bucket **)&out, &nb);
+        else if (q->kind == TSDB_MULTI_FIRST_LAST)
+            rc = tsdb_query_first_last(c->db, id, s, e, iv, &q->opts, (tsdb_first_last_bucket **)&out, &nb);
         else
             rc = tsdb_query_twa(c->db, id, s, e, iv, &q->twa, (tsdb_twa_bucket **)&out, &nb);
     }
@@ -346,7 +371,7 @@ static int deliver(mcall *c, size_t i, mres *r)
         x.values.valid = r->valid;
         x.buckets = r->buckets;
     }
-    if (c->fn(c->ctx, &x))
+    if (give(c, &x))
         return TSDB_ERR_STOPPED;
     if (c->fn == collect_fn) {
         mcollect *mc = c->ctx;
@@ -371,11 +396,11 @@ static int run_head(mcall *c, size_t i)
         rc = k.cb_rc; /* fn stopped the call, or max_rows did */
     else {
         r.status = st;
-        if (st || r.buckets || (c->q->kind != TSDB_MULTI_VALUES && c->q->kind != TSDB_MULTI_LTTB))
+        if (st || r.buckets || !kind_rows(c->q->kind))
             rc = deliver(c, i, &r);
         else { /* the rows went out already: the closing call */
             tsdb_series_result x = {i, c->series[i], 0, 1, 0, NULL, {0, NULL, NULL}, NULL};
-            rc = c->fn(c->ctx, &x) ? TSDB_ERR_STOPPED : 0;
+            rc = give(c, &x) ? TSDB_ERR_STOPPED : 0;
         }
     }
     mres_free(&r);
@@ -594,7 +619,7 @@ static int clamp_threads(tsdb *db, const tsdb_multi_opts *mo)
 int tsdb_query_multi(tsdb *db, const tsdb_multi_query *q, const tsdb_sid *series, size_t n,
                      const tsdb_multi_opts *mo, tsdb_multi_fn fn, void *ctx)
 {
-    if (!db || !q || !fn || (n && !series) || q->kind < TSDB_MULTI_VALUES || q->kind > TSDB_MULTI_LTTB ||
+    if (!db || !q || !fn || (n && !series) || q->kind < TSDB_MULTI_VALUES || q->kind > TSDB_MULTI_RESAMPLE ||
         (q->nbounds && !q->bounds) || (q->trim & ~(TSDB_MULTI_TRIM_LO | TSDB_MULTI_TRIM_HI)))
         return TSDB_ERR_INVALID;
     if (n == 0) {
@@ -621,7 +646,9 @@ int tsdb_query_multi(tsdb *db, const tsdb_multi_query *q, const tsdb_sid *series
         bool cut_range = false;
         int64_t cr_start = INT64_MIN, cr_end = INT64_MAX;
         if (!q->starts && !q->ends) {
-            if (q->kind != TSDB_MULTI_TWA) {
+            if (q->kind == TSDB_MULTI_RESAMPLE) {
+                /* reads around the range, as far as the readings are apart: the whole of every volume */
+            } else if (q->kind != TSDB_MULTI_TWA) {
                 cut_range = true;
                 cr_start = q->start;
                 cr_end = q->end;

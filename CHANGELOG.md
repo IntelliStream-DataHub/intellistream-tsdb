@@ -6,6 +6,54 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
+## [Unreleased]
+
+Wire protocol **18** (floor still 16) and embedded C ABI **10**. The disk format stays 13 and a 0.13.0 database opens as
+it is. A 0.13.0 server refuses the new requests with `TSDB_ERR_INVALID`, and a new client does not send them to one.
+
+**Clusters need a maintenance window.** Servers forward client requests to each other, so the new protocol raises the
+peer protocol too: the compat triple goes from `13 14 14` to **`13 14 15`**, and a rolling upgrade from 0.13.0 is
+refused. The disk and metadata formats are the same, so nothing is exported or converted: stop every `tsdbd`, install the
+new version on all of them, start them and run `tsdb cluster upgrade finish` (docs/cluster-operations.md, "Format change").
+
+### Added
+
+- **Values on a regular grid (resampling).** `tsdb_query_resample` (`QUERY_RESAMPLE`, op 69; `tsdb DIR query S A B
+  resample 10s --method linear --max-gap 5m`) returns one value for each time start, start + step, ...: the previous
+  reading, the nearest one, or a point on a straight line, a PCHIP or an Akima curve through the readings. It rebuilds a
+  regular series from one stored on change (deadband, swinging door). A time without an answer is null, never made up:
+  before the first reading (except for nearest), next to a null, or too far from a reading. `max_gap_ms` says how far: from
+  the time to the reading for previous and nearest, between the two readings around it for the others.
+- **First and last value per bucket.** `tsdb_query_first_last` (`_group`, `_bounds`; CLI aggregates `first`, `last`,
+  `delta` and `ohlc`): candles, and the change of a meter as `last - first`, exact for int64 and counters. Whole granules
+  are answered from their index entry.
+- **Value filter.** `tsdb_query_opts.filter` (CLI `--min`, `--max`, `--equals`) keeps only the rows whose value is in a
+  range, for raw queries, aggregates, spread, first and last, and LTTB. Granules whose minimum and maximum lie outside the
+  range are skipped and those wholly inside are aggregated from their statistics, neither one decoded.
+- **The change feed can be read** (docs/feed.md). `tsdb_feed_open` / `_next` / `_position` / `_close` in the engine,
+  `FEED_SUBSCRIBE` (40) and `FEED_INFO` (41) on the wire, `feed()` and `feed_info()` in the clients: every insert, replace,
+  delete, `drop_before` and retention change of the selected series, in the order that decides last-write-wins, once a
+  crash can no longer take it back. A reader stores a 24-byte position per volume and goes on from it after a restart. An
+  event says whether its series keeps one row per time or several, since a copy must apply them differently. Rights are
+  checked for every record sent. `tsdbd --feed-streams` (64) bounds the streams; metrics `tsdb_feed_*` (docs/metrics.md).
+- All of it in the C, Rust, Python and Java clients and the embedded Rust, Python and Java bindings, and for the three
+  query features in `tsdb_query_multi` / `QUERY_MULTI` and through a cluster's entry node.
+
+### Changed
+
+- **The feed's log holds large writes too.** 0.13.0's feed kept only the WAL's rows, so large inserts, replaces,
+  deletes, `drop_before` and retention changes were missing from it. They are logged now. A database with the feed on gets
+  `requires=feedlog` in META at its first open by this version, which 0.13.0 then refuses to open, and its feed begins
+  anew with a new `feed_id`. With the feed on, a large write costs one more `fdatasync`. With it off nothing changes.
+- `tsdb_query_opts` and `tsdb_multi_query` grow (ABI 10): recompile what links libtsdb.
+- Rust: `QueryOpts` has a new public field `filter`; build it with `QueryOpts::asc()`, `QueryOpts::desc()` or
+  `..Default::default()`. Java: the record `QueryOptions` has a fourth component, `filter`.
+
+### Fixed
+
+- Java client: `TsdbClient.queryRaw` with a consumer failed on a chunk larger than its first buffer, and a bounds request
+  whose bounds filled the send buffer exactly failed with `BufferOverflowException`.
+
 ## [0.13.0] - 2026-12-21
 
 **Compat triple & maintenance window:** `0.13.0` moves the compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`, `PL_CL_VERSION`) from `11 14 13` (0.12.x) to **`13 14 14`** (`level 1`): `FORMAT_VERSION` moved `11 -> 13` (12 for `BLK_QUANT_STEP`, 13 for `GT_SUMMARY` summary granules), `META_SNAP_VERSION` stays `14`, and `PL_CL_VERSION` moved `13 -> 14` (wire protocol **`17`**, floor **`16`**; embedded C ABI **`8 -> 9`**). Rolling upgrades across the triple mismatch are refused (`tsdb cluster upgrade check`, `tsdb cluster node prepare`, and peer `HELLO` name both triples, and startup state-file preflight refuses mismatched files). Carry data over in a maintenance window:

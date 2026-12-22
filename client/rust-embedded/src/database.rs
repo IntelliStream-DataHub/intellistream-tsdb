@@ -6,8 +6,9 @@ use std::ops::{ControlFlow, RangeBounds};
 
 use tsdb_client::__private::{Column, ColumnRef, Value};
 use tsdb_client::{
-    Bucket, Buckets, Database, Group, Latest, LatestOpts, MultiOpts, Points, QueryOpts, QueryStats, Result, Rows,
-    SeriesId, SeriesStat, SpreadBucket, Stats, TenantOpts, TenantStats, TwaBucket, TwaOpts, ValueType,
+    Bucket, Buckets, Database, FirstLastBucket, Group, Latest, LatestOpts, MultiOpts, Points, QueryOpts, QueryStats,
+    ResampleOpts, Result, Rows, SeriesId, SeriesStat, SpreadBucket, Stats, TenantOpts, TenantStats, TwaBucket, TwaOpts,
+    ValueType,
 };
 
 use crate::Db;
@@ -182,6 +183,62 @@ impl Database for Db {
         opts: QueryOpts,
     ) -> Result<Rows> {
         Db::query_lttb(self, series, range, threshold, opts)
+    }
+    fn query_first_last(
+        &mut self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        interval_ms: i64,
+        opts: QueryOpts,
+    ) -> Result<Vec<FirstLastBucket>> {
+        Db::query_first_last(self, series, range, interval_ms, opts)
+    }
+    fn query_first_last_group(
+        &mut self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        group: Option<&Group>,
+        opts: QueryOpts,
+    ) -> Result<Vec<FirstLastBucket>> {
+        Db::query_first_last_group(self, series, range, group, opts)
+    }
+    fn query_first_last_bounds(
+        &mut self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        bounds: &[i64],
+        opts: QueryOpts,
+    ) -> Result<Vec<FirstLastBucket>> {
+        Db::query_first_last_bounds(self, series, range, bounds, opts)
+    }
+    fn query_resample(
+        &mut self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        step_ms: i64,
+        opts: ResampleOpts,
+    ) -> Result<Rows> {
+        Db::query_resample(self, series, range, step_ms, opts)
+    }
+    fn query_first_last_multi(
+        &mut self,
+        series: &[SeriesId],
+        range: impl RangeBounds<i64>,
+        b: Buckets<'_>,
+        opts: QueryOpts,
+        m: MultiOpts<'_>,
+    ) -> Result<Vec<Result<Vec<FirstLastBucket>>>> {
+        Db::query_first_last_multi(self, series, range, b, opts, m)
+    }
+    fn query_resample_multi(
+        &mut self,
+        series: &[SeriesId],
+        range: impl RangeBounds<i64>,
+        step_ms: i64,
+        opts: ResampleOpts,
+        m: MultiOpts<'_>,
+    ) -> Result<Vec<Result<Rows>>> {
+        Db::query_resample_multi(self, series, range, step_ms, opts, m)
     }
     fn query_rows_multi(
         &mut self,

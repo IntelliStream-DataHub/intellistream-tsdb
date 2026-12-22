@@ -1340,6 +1340,70 @@ impl ClusterClient {
         })
     }
 
+    /// Queries fixed-interval buckets with their first and last values directly from `series`'s volume leader.
+    pub fn query_first_last(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        interval_ms: i64,
+        opts: QueryOpts,
+    ) -> Result<Vec<crate::types::FirstLastBucket>> {
+        let (start, end) = crate::client::bounds(&range);
+        let vol = volume_of(series);
+        self.exec(
+            || self.shared.addr_for_volume(vol),
+            true,
+            |c| c.query_first_last(series, start..end, interval_ms, opts),
+        )
+    }
+
+    /// Queries calendar-grouped buckets with their first and last values directly from `series`'s volume leader.
+    pub fn query_first_last_group(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        group: Option<&Group>,
+        opts: QueryOpts,
+    ) -> Result<Vec<crate::types::FirstLastBucket>> {
+        let (start, end) = crate::client::bounds(&range);
+        let vol = volume_of(series);
+        self.exec(
+            || self.shared.addr_for_volume(vol),
+            true,
+            |c| c.query_first_last_group(series, start..end, group, opts),
+        )
+    }
+
+    /// Queries explicit-bounds buckets with their first and last values directly from `series`'s volume leader.
+    pub fn query_first_last_bounds(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        bounds: &[i64],
+        opts: QueryOpts,
+    ) -> Result<Vec<crate::types::FirstLastBucket>> {
+        let (start, end) = crate::client::bounds(&range);
+        let vol = volume_of(series);
+        self.exec(
+            || self.shared.addr_for_volume(vol),
+            true,
+            |c| c.query_first_last_bounds(series, start..end, bounds, opts),
+        )
+    }
+
+    /// Queries values on a regular grid directly from `series`'s volume leader.
+    pub fn query_resample(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        step_ms: i64,
+        opts: crate::types::ResampleOpts,
+    ) -> Result<Rows> {
+        let (start, end) = crate::client::bounds(&range);
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), true, |c| c.query_resample(series, start..end, step_ms, opts))
+    }
+
     /// Starts a fluent time-weighted average (TWA) query routed to `series`'s volume leader.
     pub fn time_weighted_average(&self, series: SeriesId) -> crate::fluent::TimeWeightedAverageQuery<'_> {
         crate::fluent::TimeWeightedAverageQuery::for_cluster(self, series)

@@ -13,7 +13,7 @@ use std::io;
 use std::ops::Bound as Range;
 
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyAttributeError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 
@@ -21,6 +21,7 @@ use ::tsdb_client as tc;
 use tc::{Column, ValueType, Values};
 
 pub mod arrays;
+pub mod feed;
 pub mod latest;
 pub mod multi;
 pub mod stats;
@@ -315,17 +316,164 @@ pub fn range(start: Option<i64>, end: Option<i64>) -> (Range<i64>, Range<i64>) {
     (start.map_or(Range::Unbounded, Range::Included), end.map_or(Range::Unbounded, Range::Excluded))
 }
 
-pub fn opts(order: &str, limit: Option<u64>) -> PyResult<tc::QueryOpts> {
-    opts_ex(order, limit, false)
+/// The type of each series of a query, None for one that the user cannot see.
+pub type Types = Vec<Option<ValueType>>;
+
+/// A looked up type for `Types`: an unknown or denied series has its answer from the query, any other error is one of
+/// the call, whose filter depends on the type.
+pub fn seen(r: tc::Result<ValueType>) -> tc::Result<Option<ValueType>> {
+    match r {
+        Err(tc::Error::Server(tc::Status::NotFound | tc::Status::Denied)) => Ok(None),
+        r => r.map(Some),
+    }
 }
 
-pub fn opts_ex(order: &str, limit: Option<u64>, approximate: bool) -> PyResult<tc::QueryOpts> {
+/// The series of a call that reads float32 only.
+pub fn float32() -> PyResult<Types> {
+    Ok(vec![Some(ValueType::Float32)])
+}
+
+pub fn opts(order: &str, limit: Option<u64>) -> PyResult<tc::QueryOpts> {
+    opts_ex(order, limit, false, None, float32)
+}
+
+pub fn opts_ex(
+    order: &str,
+    limit: Option<u64>,
+    approximate: bool,
+    filter: Option<&Bound<'_, PyAny>>,
+    types: impl FnOnce() -> PyResult<Types>,
+) -> PyResult<tc::QueryOpts> {
     let order = match order {
         "asc" => tc::Order::Asc,
         "desc" => tc::Order::Desc,
         o => return Err(PyValueError::new_err(format!("order must be 'asc' or 'desc', not {o:?}"))),
     };
-    Ok(tc::QueryOpts { order, limit, approximate })
+    let filter = value_filter(filter, types)?;
+    Ok(tc::QueryOpts { order, limit, approximate, filter })
+}
+
+/// One end of a value filter.
+enum End {
+    None,
+    Int(i64),
+    /// A Python int that no int64 holds, as the nearest double (an infinity beyond those).
+    Big(f64),
+    Float(f64),
+}
+
+impl End {
+    fn of(o: &Bound<'_, PyAny>) -> PyResult<End> {
+        if o.is_none() {
+            return Ok(End::None);
+        }
+        // numpy's integers are no Python int but have __index__, as its floats have __float__
+        match o.extract::<i64>() {
+            Ok(v) => Ok(End::Int(v)),
+            Err(e) if e.is_instance_of::<PyOverflowError>(o.py()) => {
+                let far = if o.lt(0)? { f64::NEG_INFINITY } else { f64::INFINITY };
+                Ok(End::Big(o.extract::<f64>().unwrap_or(far)))
+            }
+            Err(_) => o.extract::<f64>().map(End::Float),
+        }
+    }
+
+    fn double(&self, none: f64) -> f64 {
+        match *self {
+            End::None => none,
+            End::Int(v) => v as f64,
+            End::Big(v) | End::Float(v) => v,
+        }
+    }
+}
+
+/// The `filter` argument of the queries: `(min, max)` with None for no bound, or one value to equal. Python ints and
+/// bools (with None) compare as int64, exact beyond 2^53; a float on either side makes it a comparison of doubles.
+///
+/// An int beyond int64's range is compared as a double, which is exact against an int64 as well: a range that lies
+/// wholly out there matches no int64. Only beside an int that no double holds do the two not fit one filter, and then
+/// the series decides, which is what `types` is asked for: an int64 has nothing out there, so the far int is no bound,
+/// and for a float series the near one is the next double inside the range.
+pub fn value_filter<F>(obj: Option<&Bound<'_, PyAny>>, types: F) -> PyResult<Option<tc::ValueFilter>>
+where
+    F: FnOnce() -> PyResult<Types>,
+{
+    let Some(obj) = obj.filter(|o| !o.is_none()) else { return Ok(None) };
+    let (lo, hi) = match obj.cast::<PyTuple>() {
+        Ok(t) if t.len() == 2 => (t.get_item(0)?, t.get_item(1)?),
+        Ok(_) => return Err(PyValueError::new_err("filter must be (min, max), None for no bound, or one value")),
+        Err(_) => (obj.clone(), obj.clone()),
+    };
+    let (min, max) = (End::of(&lo)?, End::of(&hi)?);
+    let floats = || {
+        let mut f = types()?.into_iter().flatten().map(|t| matches!(t, ValueType::Float32 | ValueType::Float64));
+        let first = f.next().unwrap_or(false);
+        if f.any(|x| x != first) {
+            return Err(PyValueError::new_err(
+                "this filter means different things to float and to integer series: ask for them in two calls, or \
+                 leave out the bound that no int64 holds",
+            ));
+        }
+        Ok(first)
+    };
+    use tc::ValueFilter::{Float, Int};
+    Ok(Some(match (&min, &max) {
+        (End::None, End::None) => return Err(PyValueError::new_err("filter needs a min or a max")),
+        (End::Int(a), End::Int(b)) => Int { min: *a, max: *b },
+        (End::Int(a), End::None) => Int { min: *a, max: i64::MAX },
+        (End::None, End::Int(b)) => Int { min: i64::MIN, max: *b },
+        // Python compares exactly; as doubles the two could be equal. The engine refuses this as any min > max
+        (End::Big(_), End::Int(_) | End::Big(_)) | (End::Int(_), End::Big(_)) if lo.gt(&hi)? => Int { min: 1, max: 0 },
+        (End::Int(a), End::Big(b)) if above(*a) != below(*a) => match floats()? {
+            true => Float { min: above(*a), max: *b },
+            false => Int { min: *a, max: i64::MAX },
+        },
+        (End::Big(a), End::Int(b)) if above(*b) != below(*b) => match floats()? {
+            true => Float { min: *a, max: below(*b) },
+            false => Int { min: i64::MIN, max: *b },
+        },
+        _ => Float { min: min.double(f64::NEG_INFINITY), max: max.double(f64::INFINITY) },
+    }))
+}
+
+/// The smallest double that is not below `v`; the same as below() when a double holds `v`.
+fn above(v: i64) -> f64 {
+    let d = v as f64; // the nearest
+    if (d as i128) < i128::from(v) { d.next_up() } else { d }
+}
+
+fn below(v: i64) -> f64 {
+    let d = v as f64;
+    if d as i128 > i128::from(v) { d.next_down() } else { d }
+}
+
+/// The options of the resample queries.
+pub fn resample_opts(
+    method: &str,
+    max_gap_ms: i64,
+    order: &str,
+    limit: Option<u64>,
+    approximate: bool,
+) -> PyResult<tc::ResampleOpts> {
+    let method = match method {
+        "previous" => tc::ResampleMethod::Previous,
+        "nearest" => tc::ResampleMethod::Nearest,
+        "linear" => tc::ResampleMethod::Linear,
+        "pchip" => tc::ResampleMethod::Pchip,
+        "akima" => tc::ResampleMethod::Akima,
+        m => {
+            return Err(PyValueError::new_err(format!(
+                "method must be 'previous', 'nearest', 'linear', 'pchip' or 'akima', not {m:?}"
+            )));
+        }
+    };
+    let o = opts(order, limit)?;
+    Ok(tc::ResampleOpts { method, max_gap_ms, order: o.order, limit: o.limit, approximate })
+}
+
+/// An argument that may not be None.
+pub fn need<T>(v: Option<T>, name: &str) -> PyResult<T> {
+    v.ok_or_else(|| PyValueError::new_err(format!("{name} is required")))
 }
 
 pub fn twa_opts(method: &str, max_gap_ms: i64, order: &str, limit: Option<u64>) -> PyResult<tc::TwaOpts> {
@@ -344,7 +492,7 @@ pub fn twa_opts_ex(
         "linear" => tc::TwaMethod::Linear,
         m => return Err(PyValueError::new_err(format!("method must be 'step' or 'linear', not {m:?}"))),
     };
-    let o = opts_ex(order, limit, approximate)?;
+    let o = opts_ex(order, limit, approximate, None, float32)?;
     Ok(tc::TwaOpts { method, max_gap_ms, order: o.order, limit: o.limit, approximate: o.approximate })
 }
 
@@ -410,12 +558,34 @@ pub struct Bucket {
     imax: i64,
     /// range, var_pop, var_samp, stddev_pop, stddev_samp: only in the results of the spread queries
     spread: Option<[f64; 5]>,
+    /// only in the results of the first and last queries
+    ends: Option<Ends>,
+}
+
+/// The first and the last known value of a bucket, with their times and exact forms.
+#[derive(Debug, Clone, Copy)]
+pub struct Ends {
+    ts: [i64; 2],
+    v: [f64; 2],
+    iv: [i64; 2],
+}
+
+impl Ends {
+    fn bits(&self) -> ([i64; 2], [u64; 2], [i64; 2]) {
+        (self.ts, self.v.map(f64::to_bits), self.iv)
+    }
 }
 
 impl Bucket {
     fn spread(&self, i: usize, name: &str) -> PyResult<f64> {
         self.spread.map(|s| s[i]).ok_or_else(|| {
             PyAttributeError::new_err(format!("{name}: only the buckets of the query_spread*() calls have it"))
+        })
+    }
+
+    fn ends(&self, name: &str) -> PyResult<&Ends> {
+        self.ends.as_ref().ok_or_else(|| {
+            PyAttributeError::new_err(format!("{name}: only the buckets of the query_first_last*() calls have it"))
         })
     }
 }
@@ -509,6 +679,56 @@ impl Bucket {
         self.spread(4, "stddev_samp")
     }
 
+    /// Time of the first known value, ms (first and last queries only; AttributeError otherwise).
+    #[getter]
+    fn first_ts(&self) -> PyResult<i64> {
+        Ok(self.ends("first_ts")?.ts[0])
+    }
+
+    /// Time of the last known value, ms (first and last queries only).
+    #[getter]
+    fn last_ts(&self) -> PyResult<i64> {
+        Ok(self.ends("last_ts")?.ts[1])
+    }
+
+    /// The first known value (first and last queries only). NaN when count is 0 and for a state series.
+    #[getter]
+    fn first(&self) -> PyResult<f64> {
+        Ok(self.ends("first")?.v[0])
+    }
+
+    /// The last known value (first and last queries only). NaN when count is 0 and for a state series.
+    #[getter]
+    fn last(&self) -> PyResult<f64> {
+        Ok(self.ends("last")?.v[1])
+    }
+
+    /// The first known value, exact, of an int64, counter or bool series; a state's code.
+    #[getter]
+    fn ifirst(&self) -> PyResult<i64> {
+        Ok(self.ends("ifirst")?.iv[0])
+    }
+
+    /// The last known value, exact, of an int64, counter or bool series; a state's code.
+    #[getter]
+    fn ilast(&self) -> PyResult<i64> {
+        Ok(self.ends("ilast")?.iv[1])
+    }
+
+    /// last - first: the change within the bucket (first and last queries only).
+    #[getter]
+    fn delta(&self) -> PyResult<f64> {
+        let e = self.ends("delta")?;
+        Ok(e.v[1] - e.v[0])
+    }
+
+    /// ilast - ifirst, exact, for int64 and counter series (a Python int, so it cannot overflow).
+    #[getter]
+    fn exact_delta(&self) -> PyResult<i128> {
+        let e = self.ends("exact_delta")?;
+        Ok(i128::from(e.iv[1]) - i128::from(e.iv[0]))
+    }
+
     /// Bucket start as a UTC ``datetime.datetime``, or ``None`` when outside Python's representable year range (e.g. unbounded single bucket).
     #[getter]
     fn window_start<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
@@ -577,6 +797,12 @@ impl Bucket {
         if let Some([range, vp, vs, sp, ss]) = self.spread {
             r += &format!(", range={range:?}, var_pop={vp:?}, var_samp={vs:?}, stddev_pop={sp:?}, stddev_samp={ss:?}");
         }
+        if let Some(e) = &self.ends {
+            r += &format!(
+                ", first_ts={}, last_ts={}, first={:?}, last={:?}, ifirst={}, ilast={}",
+                e.ts[0], e.ts[1], e.v[0], e.v[1], e.iv[0], e.iv[1]
+            );
+        }
         r + ")"
     }
 
@@ -587,6 +813,7 @@ impl Bucket {
                 && (o.sum.to_bits(), o.min.to_bits(), o.max.to_bits())
                     == (self.sum.to_bits(), self.min.to_bits(), self.max.to_bits())
                 && o.spread.map(|s| s.map(f64::to_bits)) == self.spread.map(|s| s.map(f64::to_bits))
+                && o.ends.map(|e| e.bits()) == self.ends.map(|e| e.bits())
         })
     }
 }
@@ -603,6 +830,7 @@ impl From<tc::Bucket> for Bucket {
             imin: b.imin,
             imax: b.imax,
             spread: None,
+            ends: None,
         }
     }
 }
@@ -1598,6 +1826,8 @@ pub fn add_result_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SummaryPolicy>()?;
     m.add_class::<SummaryRule>()?;
     m.add_class::<SeriesFilter>()?;
+    m.add_class::<feed::FeedCursor>()?;
+    m.add_class::<feed::FeedEvent>()?;
     m.add("LOSSY_F_ABS", tc::LOSSY_F_ABS)?;
     m.add("LOSSY_F_REL", tc::LOSSY_F_REL)?;
     m.add("LOSSY_F_DEADBAND", tc::LOSSY_F_DEADBAND)?;

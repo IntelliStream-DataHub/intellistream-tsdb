@@ -925,6 +925,54 @@ public final class TsdbClusterClient implements AutoCloseable {
                 c -> c.querySpreadBounds(seriesId, start, end, bounds, queryOpts));
     }
 
+    /** Runs a fixed-interval first/last query, routed to the volume leader (see {@link TsdbClient#queryFirstLast}). */
+    public List<FirstLastBucket> queryFirstLast(long seriesId, long start, long end, long intervalMs,
+            QueryOptions queryOpts) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.queryFirstLast(seriesId, start, end, intervalMs, queryOpts));
+    }
+
+    /** Runs a calendar-grouped first/last query, routed to the volume leader. */
+    public List<FirstLastBucket> queryFirstLastGroup(long seriesId, long start, long end, Group group,
+            QueryOptions queryOpts) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.queryFirstLastGroup(seriesId, start, end, group, queryOpts));
+    }
+
+    /** Runs an explicit-bounds first/last query, routed to the volume leader. */
+    public List<FirstLastBucket> queryFirstLastBounds(long seriesId, long start, long end, long[] bounds,
+            QueryOptions queryOpts) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true,
+                c -> c.queryFirstLastBounds(seriesId, start, end, bounds, queryOpts));
+    }
+
+    /** Resamples a series onto a regular grid, routed to the volume leader (see {@link TsdbClient#queryResample}). */
+    public ValuePoints queryResample(long seriesId, long start, long end, long stepMs, ResampleOptions o)
+            throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.queryResample(seriesId, start, end, stepMs, o));
+    }
+
+    /** Queries float32 rows with {@link QueryOptions}, routed to the volume leader. */
+    public Points queryPoints(long seriesId, long start, long end, QueryOptions queryOpts) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.queryPoints(seriesId, start, end, queryOpts));
+    }
+
+    /** Queries typed rows with {@link QueryOptions}, routed to the volume leader. */
+    public ValuePoints queryValues(long seriesId, long start, long end, QueryOptions queryOpts) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.queryValues(seriesId, start, end, queryOpts));
+    }
+
+    /** Queries LTTB-downsampled points with {@link QueryOptions}, routed to the volume leader. */
+    public ValuePoints queryLttb(long seriesId, long start, long end, long threshold, QueryOptions queryOpts)
+            throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.queryLttb(seriesId, start, end, threshold, queryOpts));
+    }
+
     /**
      * Queries fixed-interval time-weighted averages directly from {@code seriesId}'s volume leader.
      *
@@ -1023,6 +1071,26 @@ public final class TsdbClusterClient implements AutoCloseable {
      */
     public Queries.SpreadQuery spread(long seriesId) {
         return new Queries.SpreadQuery(this, seriesId);
+    }
+
+    /**
+     * Starts a fluent first/last (candles, counter deltas) query routed to {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @return fluent first/last query builder
+     */
+    public Queries.FirstLastQuery firstLast(long seriesId) {
+        return new Queries.FirstLastQuery(this, seriesId);
+    }
+
+    /**
+     * Starts a fluent resampling query routed to {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @return fluent resampling query builder
+     */
+    public Queries.ResampleQuery resample(long seriesId) {
+        return new Queries.ResampleQuery(this, seriesId);
     }
 
     /**

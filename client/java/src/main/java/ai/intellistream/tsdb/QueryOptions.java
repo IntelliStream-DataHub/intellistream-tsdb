@@ -4,20 +4,22 @@ package ai.intellistream.tsdb;
 import java.util.Objects;
 
 /**
- * Options for bucketed aggregate, calendar group, bounds, and spread queries ({@code tsdb_query_opts}).
+ * Options for row, LTTB, bucketed aggregate, calendar group, bounds, spread and first/last queries
+ * ({@code tsdb_query_opts}).
  *
  * <p>Immutable; each fluent method returns a modified copy.
  *
  * @param order oldest or newest bucket first
  * @param limit maximum number of buckets to return; {@code 0} for all
  * @param approximate allow finer or unaligned buckets over summarized ranges by counting whole summary intervals
- *     ({@code TSDB_QOPT_APPROXIMATE})
+ *     ({@code TSDB_QOPT_APPROXIMATE}); row and LTTB queries ignore it
+ * @param filter only the rows whose value it matches take part (protocol version 18), or {@code null} for every row
  */
-public record QueryOptions(Order order, long limit, boolean approximate) {
+public record QueryOptions(Order order, long limit, boolean approximate, ValueFilter filter) {
     /** Bit flag matching {@code TSDB_QOPT_APPROXIMATE} in {@code include/tsdb.h}. */
     public static final int QOPT_APPROXIMATE = 1;
 
-    private static final QueryOptions DEFAULTS = new QueryOptions(Order.ASC, 0L, false);
+    private static final QueryOptions DEFAULTS = new QueryOptions(Order.ASC, 0L, false, null);
 
     /**
      * Checks the options.
@@ -31,9 +33,14 @@ public record QueryOptions(Order order, long limit, boolean approximate) {
             throw new IllegalArgumentException("negative limit");
     }
 
-    /** Convenience constructor with {@code approximate = false}. */
+    /** Convenience constructor with {@code approximate = false} and no filter. */
     public QueryOptions(Order order, long limit) {
-        this(order, limit, false);
+        this(order, limit, false, null);
+    }
+
+    /** Convenience constructor without a filter. */
+    public QueryOptions(Order order, long limit, boolean approximate) {
+        this(order, limit, approximate, null);
     }
 
     /**
@@ -52,7 +59,7 @@ public record QueryOptions(Order order, long limit, boolean approximate) {
      * @return modified copy
      */
     public QueryOptions order(Order o) {
-        return new QueryOptions(o, limit, approximate);
+        return new QueryOptions(o, limit, approximate, filter);
     }
 
     /**
@@ -80,7 +87,7 @@ public record QueryOptions(Order order, long limit, boolean approximate) {
      * @return modified copy
      */
     public QueryOptions limit(long n) {
-        return new QueryOptions(order, n, approximate);
+        return new QueryOptions(order, n, approximate, filter);
     }
 
     /**
@@ -89,7 +96,7 @@ public record QueryOptions(Order order, long limit, boolean approximate) {
      * @return modified copy allowing approximate summarized buckets
      */
     public QueryOptions allowApproximate() {
-        return new QueryOptions(order, limit, true);
+        return new QueryOptions(order, limit, true, filter);
     }
 
     /**
@@ -99,7 +106,17 @@ public record QueryOptions(Order order, long limit, boolean approximate) {
      * @return modified copy
      */
     public QueryOptions approximate(boolean allow) {
-        return new QueryOptions(order, limit, allow);
+        return new QueryOptions(order, limit, allow, filter);
+    }
+
+    /**
+     * Returns these options with the given filter on the value.
+     *
+     * @param f the filter, or {@code null} for every row
+     * @return modified copy
+     */
+    public QueryOptions filter(ValueFilter f) {
+        return new QueryOptions(order, limit, approximate, f);
     }
 
     /**

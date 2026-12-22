@@ -98,7 +98,9 @@ fn large_stream_order_and_limit() {
     let p = c.query_points(a, .., QueryOpts::desc().limit(5)).unwrap();
     assert_eq!(p.ts, ts[N - 5..].iter().rev().copied().collect::<Vec<_>>());
     assert_eq!(p.values, v[N - 5..].iter().rev().copied().collect::<Vec<_>>());
-    let p = c.query_points(a, T0 + 5000.., QueryOpts { order: Order::Asc, limit: Some(3), approximate: false }).unwrap();
+    let p = c
+        .query_points(a, T0 + 5000.., QueryOpts { order: Order::Asc, limit: Some(3), ..QueryOpts::default() })
+        .unwrap();
     assert_eq!(p.ts, vec![T0 + 5000, T0 + 6000, T0 + 7000]);
     assert!(c.query_points(a, .., QueryOpts::desc().limit(0)).unwrap().is_empty());
 

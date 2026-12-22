@@ -502,6 +502,57 @@ ts, values = client.downsample(vib, start=start, end=end, max_points=500)
 ValuePoints chart = client.downsample(vib).between(start, end).maxPoints(500).execute();
 ```
 
+## A value at regular times (resampling)
+
+Sensors often report when they like, or only when the value changes. Resampling gives one value at each regular time:
+
+```sh
+# a value every 10 seconds, on a straight line between the readings; no value in gaps over 5 minutes
+tsdb /data/sensors query tank1.level 2024-06-01 2024-06-02 resample 10s --method linear --max-gap 5m
+```
+
+```c
+/* C */
+tsdb_resample_opts o = {.method = TSDB_RESAMPLE_LINEAR, .max_gap_ms = TSDB_MINUTES(5)};
+tsdbc_query_resample(c, tank, start, end, 10000, &o, on_values, ctx);
+```
+
+```python
+# Python
+ts, values = db.resample(tank, every=timedelta(seconds=10), start=start, end=end, method="linear")
+```
+
+| method | the value at a time | good for |
+|---|---|---|
+| `previous` | the last reading before it | states, set points, series stored on change |
+| `nearest` | the closest reading | lining up sensors with nearly equal clocks |
+| `linear` | on the line between the readings around it | levels, temperatures |
+| `pchip` | on a smooth curve that stays between the readings | smooth charts without false peaks |
+| `akima` | on a smooth curve that may overshoot a little | smooth signals |
+
+## First and last value, candles
+
+```sh
+tsdb /data/sensors query pump7.flow 2024-06-01 2024-06-02 ohlc 1h      # first, highest, lowest, last
+tsdb /data/sensors query meter3.kwh 2024-06-01 2024-07-01 delta 1d     # last - first: used per day
+```
+
+`delta` compares readings inside one bucket: what a meter counted between the last reading of one day and the first of the
+next is in neither.
+
+## Only values in a range
+
+```sh
+tsdb /data/sensors query pump7.temp 2024-06-01 2024-06-02 count 1h --min 80    # readings of 80 and more, per hour
+tsdb /data/sensors query pump7.temp 2024-06-01 2024-06-02 avg 1h --min -100    # leave the -999 dropouts out
+```
+
+Both ends are included. Missing values (null, NaN) never match.
+
+## Following every write (change feed)
+
+A program can get every write as it happens and go on where it was after a restart: see [feed.md](feed.md).
+
 ## Deletes
 
 ```sh

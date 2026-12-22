@@ -48,10 +48,18 @@ int main(void)
     F(tsdb_group, count);
     F(tsdb_group, timezone);
 
+    S(tsdb_value_filter);
+    F(tsdb_value_filter, kind);
+    F(tsdb_value_filter, min);
+    F(tsdb_value_filter, max);
+    F(tsdb_value_filter, imin);
+    F(tsdb_value_filter, imax);
+
     S(tsdb_query_opts);
     F(tsdb_query_opts, order);
     F(tsdb_query_opts, limit);
     F(tsdb_query_opts, flags);
+    F(tsdb_query_opts, filter);
 
     S(tsdb_query_stats);
     F(tsdb_query_stats, elapsed_s);

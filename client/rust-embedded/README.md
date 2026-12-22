@@ -68,6 +68,10 @@ run in parallel. One process at a time can open a directory for writing;
 others get `Status::Locked`, readers open it with `read_only: true`.
 `query_chunks` hands out the engine's own buffers without copying.
 
+`feed_enable` turns the change feed on, and `feed` (a closure) or `feed_open` (one event at a time, with a timeout)
+follow every write of this database, as `Client::feed` does over the network. With `feed_open`, save what
+`Feed::positions` returns now and then: it has the position of every volume, also of those in which nothing happened.
+
 ## Many queries at once
 
 `query_points_many`, `query_agg_many` and `insert_many` take a whole list of queries (or inserts) and run them in

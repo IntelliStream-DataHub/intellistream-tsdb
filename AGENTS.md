@@ -334,6 +334,19 @@ cgroup, so `nice` does not keep your work out of its way.
   that answers are bit-identical at every count).
 - `src/multi.c`: `tsdb_query_multi`, many series in one call from one cut of every volume (`cur_cuts`), delivered
   in index order; series ahead of the head run under a memory budget (`cur_budget`) or are deferred to their turn.
+- `src/vfilter.c`: the value filter of `tsdb_query_opts` (a granule is skipped, taken from its statistics or decoded, by
+  its min and max; the filter runs after last-write-wins, so a replaced value never comes back). `src/resample.c`:
+  `tsdb_query_resample`. TWA and resampling take no filter. Both answer through `fp_nearest`, the filter's comparisons too
+  (a host with denormals-are-zero would take a subnormal value for 0). First and last per bucket are in `src/query.c`
+  (`agg_first_last`, `agg_fl`). Rows of one timestamp in a series that keeps them have one order everywhere: the part's
+  newest block, then the granule the run began at (`mem_run.at`, `src.at`), then their order in it (`src_before`,
+  `cmp_src_first`); a granule cut by a tombstone keeps its place. A filter that no query takes is refused where there are no rows too
+  (`query_filter_ok`). A host callback may query again, this database or another: `host_enter`/`host_leave` put the
+  call's cuts and route aside around every one (`src/multi.c` `give`, `src/resample.c`), and a new callback needs them.
+  `tests/test_qfeatures.c` compares all of it with models over what `tsdb_query_values` returns (mutants `rsgap
+  rsdup rsnobefore rscuts vfreplaced vfround vfnan flstats flprio noplace unknown flushmode emptyok`),
+  `tests/test_server_qf.c` and `tests/test_cli_qfeatures.sh` the server and the CLI. First and last come from the index entry (`GF_*` fields of format 13) unless it cannot hold
+  the value exactly (int64 from 2^53 on, states, NaN, a null end): then that granule is decoded.
 - `src/codec*.c`: codecs; `src/simd.c`: dispatched aggregation kernels.
   `src/levels.h`: the functions compiled once per CPU level in `make dist`;
   `src/cpu.c`: picks the level at startup and dispatches to it.
@@ -1101,7 +1114,7 @@ cgroup, so `nice` does not keep your work out of its way.
   (`--tier`) and `storage.tier.cache` in R15.
 - `src/compat_triple.h`, `server/statever.h`, `server/cupgrade.[ch]`, `server/cprepare.[ch]`, `tools/check-compat.sh`
   (`tests/data/compat.txt`, `tests/test_statever.c`, `tests/test_check_compat.sh`; P1): folded compat triple
-  `(FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION)` (`13 14 14`, `tsdbd --compat`), `HELLO` v12 + `F_HELLO_REJECT`,
+  `(FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION)` (`13 14 15`, `tsdbd --compat`), `HELLO` v12 + `F_HELLO_REJECT`,
   `HBS_BUILD` (section `13`), `CLUSTER_VERSION` (`META_LEVEL` via `upgrade finish`), `tsdb_cluster_builds_mixed_seconds`,
   resumable `node prepare` Raft-leader duty (margin and voter-majority check, re-checked for READY with `prepared_unsafe` in `UPGRADE_STATUS` byte 3, hold, leadership/Raft hand-off, `balance.c` exclusion; mutants `preparenoquorum`, `make prepare-mutants`), `META_OP_COMPAT` (`upgrade finish` records the triple every member runs after an in-place window: the recorded triple changes by nothing else, and the op clears any prepare; `tests/upgrade/inplace.sh`, peer and level+peer builds; `make upgrade-window-mutants`: `finishnounheard finishnocompat`),
   read-only per-server state-file version preflight (`STATEVER_WINDOW_MSG`), and `tests/data/meta-snap-v14.bin`.
@@ -1294,7 +1307,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `TSDB_ERR_NOTFOUND` for lookups). A 32-bit variable, `%u`, Java `int`, Rust `as u32` or Python `"I"` that holds an
   id is a bug that tests with ids above 2^32 find; row files of the benchmarks keep a u32 series NUMBER that indexes
   the bench's table of ids, never an id. Ids are never reused and mean nothing in another database (export and
-  import name series, not ids). `tsdb_abi_version` (3 in 0.9.0 and 0.9.1, 7 in 0.10.0: 4 and 6 the statistics, 5 the latest table, 7 `tsdb_latest_stats`) changes when the C structs or signatures the bindings use change.
+  import name series, not ids). `tsdb_abi_version` (3 in 0.9.0 and 0.9.1, 7 in 0.10.0: 4 and 6 the statistics, 5 the latest table, 7 `tsdb_latest_stats`; 9 in 0.13.0, 10 on main: the value filter, first and last, resampling, the feed's reader) changes when the C structs or signatures the bindings use change.
 - **Log numbers (`fno`) never go back.** Every WAL record (format 9: a 32-byte header with `fno` and `commit_ms`) takes
   numbers (rows: one per row; a marker: `span`), assigned in `wal_buffer` under `buf_lock`. They must never be
   handed out twice across opens, whatever was removed in between (a segment after its flush, a part by retention,
@@ -1329,6 +1342,38 @@ cgroup, so `nice` does not keep your work out of its way.
   root's state (`feed_open_reconcile`); disable removes FEED first. The renewal of `feed_id` (torn FNO at open, `feed new-id`)
   writes the new FEED before FNO is raised. Tests: `tests/test_feedstore.c`, `tests/test_cli_feed.sh`, `jepsen --feed`
   with `tests/jepsen/feedcheck.c`.
+- **The change feed's log and reader** (docs/design-cdc.md "F2 to F7 as built", docs/feed.md; `src/feedlog.[ch]`,
+  `src/feedread.c`). With the feed on, everything that changes what a reader sees has a marker in the WAL, at the place
+  of its effect. A direct commit: links `f<L>_<part>`, the intent (v6, a `feed` line; the commit point), the renames
+  and their directory fsync, then the COMMIT marker synced under `publish_lock` inside the write's fence, then the
+  intent's unlink; so no part is listed (merged, dropped) before its event is durable. `drop_before` and
+  `set_retention` log their marker first under `flush_lock` and are redone at the open. **A replayed segment is sealed
+  (`fwal_`) only after what its markers ask for is redone** (`feed_replay_pending`, `wal_open_retire`): the open looks
+  at `wal_` segments only (mutant `sealfirst`). A new operation that changes rows needs a marker or a line in
+  feedlog.c's list of what makes no event. An event's number is a function of its record, never of the reader's selection:
+  stored positions depend on it. The reader delivers only below `wal_durable`, compares the floor after it opened the
+  next segment, and takes no lock a writer waits for while it reads. The cleaner removes a commit's links before its segment.
+  **A feed that starts at now** takes `flush_lock` and `publish_lock` for the moment it reads the number (`feed_now`): a
+  direct commit holds `publish_lock` from before its marker until its parts are listed, a drop and a retention change
+  `flush_lock` until they are done, so nothing is behind the position that queries do not show yet (mutant `nowearly`).
+  Each volume's position stands from `tsdb_feed_open` on, and a volume that a reader's cursors do not name begins at its first event
+  or ends with FEED_GONE, never silently at now (`unknownnow`; `latefirst`: but one that holds none of the ids asked for
+  does start at now). A cursor's check stands from the open on, also while its volume is away (`novcheck`). The turn passes
+  at the end of each record (`turn`, `hog`).
+  **A segment of markers alone** (large writes only) is sealed by the flusher once a minute, or when the cleaner asks
+  (`wal_seal_markers`, `feed_seal_want`), else no limit reaches it (`noseal`); retained_bytes counts the parts that only the
+  feed's links hold. A record-less segment is unlinked (`keepempty`). **A re-log** (`wal_relog`, a reopen after an outage)
+  loses the markers, so the volume gets a new `feed_id`, and FNO is raised first (`relogsame`); `feedlog` goes from META before
+  the new segment exists, else a crash beside both segments gives every row twice under one `feed_id` (`reloglate`).
+  `requires=feedlog` says the log has all this; a volume with `feed` alone gets a new `feed_id`. tsdbd serves a stream on
+  a parked worker (`worker_waits`), checks the rights of every record (`feed_accept`), and a client never resends
+  FEED_SUBSCRIBE. Once a login ended, no position and no event may follow (what it was refused is behind them: `latepos`),
+  the first positions included (`earlypos`).
+  FEED_INFO answers from the cleaner's index, never from a directory: one on storage that hangs would hold a worker
+  (`test_unavailable`). No feed on cluster volumes, followers and read-only handles. Tests: `tests/test_feed.c`
+  (`TSDB_FEED_ONLY=events|positions|edges|selection|upgrade|copy|volumes|bounds|empty|failed|live|power|cleaner`, crashfs at
+  every step, 28 mutants), `tests/test_server_feed.c` (`TSDBD_FEED_MUTANT` `norights staleauth nocap nocancel nopark latepos
+  nofirstpos nomidpos posgroup earlypos`, and `nomem` and `slowopen`, faults that the test plants itself; `TSDBD_TEST_FEED_POS_MS`).
 - **Crash recovery** relies on each part's `wal_seq`: a WAL segment is replayed
   only into partitions without a part from that segment: a replicated leader keeps its flushed
   segments for the replicas (`eng_leader_keep`): one goes only once its last position is at or below min(the driver's
@@ -1797,8 +1842,9 @@ cgroup, so `nice` does not keep your work out of its way.
   a merge's copied entries (`pw_copy_load`, `tsdb_optimize` merges on the caller's thread), the latest table's build on
   the opening thread (`latest_build`), a series' class decisions from its rate (`decide_fresh_ex`, `cls_flush_guard`,
   `cls_observe` in `src/classes.c`), the bucket, spread, TWA and LTTB queries (`eng_query_group`, `eng_query_spread`,
-  `eng_query_twa`, `eng_query_lttb`; the bounds forms and `tsdb_query_multi` reach them; LTTB's host callback runs in
-  the host's mode again). Each entry sets the mode itself, on whatever thread runs it: that is what the tests prove.
+  `eng_query_twa`, `eng_query_lttb`, `eng_query_first_last`, `eng_query_resample`; the bounds forms and
+  `tsdb_query_multi` reach them; the host callback of LTTB and of resampling runs in the host's mode again), and the value
+  filter's comparisons in every query that takes one (`src/vfilter.c`, `src_no_match`). Each entry sets the mode itself, on whatever thread runs it: that is what the tests prove.
   Every engine thread under `src/` starts at the defaults (`tsdb_thread_create`, `tsdb_thread_create_attr` in
   `src/compat.h`; never a bare `pthread_create`; the vendored `src/rawcs/` keeps its own two: scrub and collector
   pacing, no stored or answered value): the scheduler's helper jobs (`agg_worker`, `dense_worker`, `twa_worker`) and
@@ -1969,7 +2015,7 @@ cgroup, so `nice` does not keep your work out of its way.
     `tsdbd`'s static huge-page reserve) with opt-in static HugeTLB via `TSDBC_RDMA_HUGETLB=1` (and the same `reg_mr`
     fallback). Both keep `mmap_bytes` alongside `bytes` so `munmap(base, mmap_bytes)` always passes a 2 MiB-aligned
     length for `MAP_HUGETLB` (otherwise `munmap` fails with `EINVAL`).
-- **Lock order:** (a leader of a replicated volume, `db->jr`: `jr_serial` first, held by a large write from `lw_enter` to `lw_leave` and by `eng_drop_before` across its marker and retire, so marker order is effect order; it is a ticket lock (`jr_serial_lock`, taken in arrival order: a plain mutex let a thread writing back to back starve the settle's gate and the other large writers for tens of seconds, `test_eccold ticket|turns`, mutant `jrbarge`; `lw_leave` lets go of it by `lw_enter`'s decision, `lw_fence.serial`, never by `db->jr` again, which `eng_leader_attach` sets while the engine runs: a turn never let go of, or let go of twice, stops every later large write, drop and settle of the volume, `test_eccold jrpair`; TSan's lock-order checks do not see it); that drop also holds `flush_lock` under `jr_serial` across its marker, flush and retire, so no flush lists rows written after the marker before the retire; a replica's `apply_mu` (one applier) is outermost of the replica's own locks, then `stage_mu`, then its `mu`, which the applier lets go of across a COMMIT's flush and staging and a CLASS marker's purge, and checks `cut_gen` after) `flush_lock` > `cls_rw` > `class_lock` > the WAL writer role > `publish_lock` >
+- **Lock order:** (a leader of a replicated volume, `db->jr`: `jr_serial` first, held by a large write from `lw_enter` to `lw_leave` and by `eng_drop_before` across its marker and retire, so marker order is effect order; it is a ticket lock (`jr_serial_lock`, taken in arrival order: a plain mutex let a thread writing back to back starve the settle's gate and the other large writers for tens of seconds, `test_eccold ticket|turns`, mutant `jrbarge`; `lw_leave` lets go of it by `lw_enter`'s decision, `lw_fence.serial`, never by `db->jr` again, which `eng_leader_attach` sets while the engine runs: a turn never let go of, or let go of twice, stops every later large write, drop and settle of the volume, `test_eccold jrpair`; TSan's lock-order checks do not see it); that drop also holds `flush_lock` under `jr_serial` across its marker, flush and retire, so no flush lists rows written after the marker before the retire; a replica's `apply_mu` (one applier) is outermost of the replica's own locks, then `stage_mu`, then its `mu`, which the applier lets go of across a COMMIT's flush and staging and a CLASS marker's purge, and checks `cut_gen` after) `feed_rw` (`src/feedlog.h`: read by a large write from before its fence and by a retention change, written by a drop with the feed on, an enable, a disable and a `new-id`) > `flush_lock` > `cls_rw` > `class_lock` > `publish_lock` > the WAL writer role (a direct commit takes it there, `feed_commit_log`: whoever holds the role never takes `publish_lock`; `wal_off` belongs to the role, not to `buf_lock`) and, beside it,
   `manifest_lock` > `db->lock` > `buf_lock` > `dir_sync_lock` > `fail_lock`;
   R8 additions: a leader's settle (`src/eccold.c`, `src/settle.h`, `src/settle.c`) takes `jr_serial` (from `lw_enter`)
   > `flush_lock` > `cls_rw` (when rotating a memtable) > `lead_mu` (`eng_leader_wait`) > the WAL writer role and
@@ -2017,6 +2063,8 @@ cgroup, so `nice` does not keep your work out of its way.
   across an engine call (the thread lets go of it around a settle), and `eng_halt`/`eng_close` wait on its cv with no
   engine lock held; no engine lock is held across a single-server settle's encode or put, a chunk delete, a cache fill or a digest read (they
   run on the settle thread, the gc worker, the digest thread or the reader's own thread, with the part pinned by a reference; a cluster leader's settle holds `jr_serial` only from the gate `lw_enter` through the swap).
+  The feed readers' `w_mu` (`src/feedread.c`) is a leaf, and so is `feed_lock`. A seal (`wal_seal_markers`) takes
+  `flush_lock` > `publish_lock` > the WAL writer role.
   A leader's snapshot (`src/snapshot.c`) adds no edge: its cut takes `flush_lock` > `publish_lock` (and inside them
   `db->lock`, `buf_lock`, `lead_mu` briefly), and after releasing them its barrier takes each dictionary's `append_lock`,
   `ret_lock` and `class_lock` one at a time, alone, under no other engine lock.
@@ -2162,8 +2210,11 @@ cgroup, so `nice` does not keep your work out of its way.
   UNAVAILABLE after `retry_after` and follow MOVED within a time budget (`tsdbc_set_retry`, 30 s by default), and
   connect to a list of nodes; tsdbd sends UNAVAILABLE and MOVED (PARTIAL and DROPPED are still unused).
   14 QUERY_LATEST (39). 15 statistics (STATS_SERIES 46, STATS_TENANTS 47; docs/design-stats.md 5; `server/tenants.[ch]`:
-  tsdbd's tenant list and per-caller counters; floor still 12). The change feed is planned as 16.
-  All four clients speak 15 and no call is gated on a version below the floor;
+  tsdbd's tenant list and per-caller counters; floor still 12). 16 is the floor since 0.12; 17 lossy series and summaries. 18 (unreleased, floor 16): the filter
+  record, FIRST_LAST and FILTER bits, QUERY_RESAMPLE (69), and the change feed's FEED_SUBSCRIBE (40) and FEED_INFO (41); 42 to
+  45 are kept for its slots. A client sends a form of 18 only to a server that said 18 and answers `TSDB_ERR_INVALID`
+  itself otherwise; servers forward them to each other, so 18 raised the peer protocol too (`PL_CL_VERSION` 15).
+  All four clients speak 18 and no call is gated on a version below the floor;
   the embedded bindings (Rust `tsdb_embedded::Db`, Python `tsdb_embedded.Db`, Java `EmbeddedDb`) have the
   same operations, and their tests compare them with tsdbd's answers.
 

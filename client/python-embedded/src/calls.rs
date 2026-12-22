@@ -54,6 +54,26 @@ impl MultiCalls for DbCalls<'_> {
     ) -> tc::Result<Vec<tc::Result<tc::Rows>>> {
         self.0.query_lttb_multi(series, range, threshold, opts, m)
     }
+    fn query_resample_multi(
+        &self,
+        series: &[u64],
+        range: Bounds,
+        step_ms: i64,
+        opts: tc::ResampleOpts,
+        m: tc::MultiOpts<'_>,
+    ) -> tc::Result<Vec<tc::Result<tc::Rows>>> {
+        self.0.query_resample_multi(series, range, step_ms, opts, m)
+    }
+    fn query_first_last_multi(
+        &self,
+        series: &[u64],
+        range: Bounds,
+        b: tc::Buckets<'_>,
+        opts: tc::QueryOpts,
+        m: tc::MultiOpts<'_>,
+    ) -> tc::Result<Vec<tc::Result<Vec<tc::FirstLastBucket>>>> {
+        self.0.query_first_last_multi(series, range, b, opts, m)
+    }
     fn query_buckets_multi(
         &self,
         series: &[u64],

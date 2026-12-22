@@ -89,19 +89,24 @@ static int probe_ts_query(tsdb *db, tsdb_sid series, int64_t start, int64_t end,
     return rc;
 }
 
-/* Buckets (spread false: tsdb_bucket) or the spread (tsdb_spread_bucket) of local periods. */
+/* Buckets, the spread or the first and last values of local periods (kind: TSDB_MULTI_BUCKETS, _SPREAD, _FIRST_LAST).
+ * The probes for the rows' ends see every row, whatever the filter: a period without a matching row is empty. */
 static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const tsdb_group *group,
-                       const tsdb_query_opts *opts, bool spread, void **out, size_t *nout)
+                       const tsdb_query_opts *opts, int kind, void **out, size_t *nout)
 {
     *out = NULL;
     *nout = 0;
     if (sid_malformed(series))
         return TSDB_ERR_INVALID;
-    if (opts && (opts->flags & ~TSDB_QOPT_APPROXIMATE) != 0)
+    if (opts && ((opts->flags & ~TSDB_QOPT_APPROXIMATE) != 0 || !vf_valid(&opts->filter)))
         return TSDB_ERR_INVALID;
     if (!group || !group->timezone || strcmp(group->timezone, "UTC") == 0)
-        return spread ? tsdb_query_spread_group(db, series, start, end, group, opts, (tsdb_spread_bucket **)out, nout)
-                      : tsdb_query_group_ex(db, series, start, end, group, opts, (tsdb_bucket **)out, nout);
+        return kind == TSDB_MULTI_SPREAD
+                   ? tsdb_query_spread_group(db, series, start, end, group, opts, (tsdb_spread_bucket **)out, nout)
+               : kind == TSDB_MULTI_FIRST_LAST
+                   ? tsdb_query_first_last_group(db, series, start, end, group, opts, (tsdb_first_last_bucket **)out,
+                                                 nout)
+                   : tsdb_query_group_ex(db, series, start, end, group, opts, (tsdb_bucket **)out, nout);
     /* A4a: one statistics run when outermost, or part of tsdb_query_multi's run inside it. */
     qrun qr;
     bool outer = cur_qstats == NULL;
@@ -109,7 +114,7 @@ static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
         query_run_begin(db, &qr, 0);
     /* bounds are listed one by one: cut an open range to the rows there are (A4d: probes run in an isolated sink) */
     int64_t lo = INT64_MAX, hi = INT64_MIN;
-    tsdb_query_opts first = {TSDB_ASC, 1, 0}, last = {TSDB_DESC, 1, 0};
+    tsdb_query_opts first = {.order = TSDB_ASC, .limit = 1}, last = {.order = TSDB_DESC, .limit = 1};
     int rc = probe_ts_query(db, series, start, end, &first, &lo);
     if (rc == 0 || rc == TSDB_ERR_STOPPED)
         rc = probe_ts_query(db, series, start, end, &last, &hi);
@@ -118,12 +123,13 @@ static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
             query_run_end(&qr, -1, 0);
         return rc;
     }
-    if (lo > hi) {
-        if (start < end)
+    if (lo > hi) { /* no rows */
+        rc = query_filter_ok(db, series, opts);
+        if (rc == 0 && start < end)
             lossy_note_qstats_sid_filter(db, series, start, end);
         if (outer)
             query_run_end(&qr, -1, 0);
-        return 0; /* no rows */
+        return rc;
     }
     bool cut;
     if ((rc = local_range(db, series, start, end, &lo, &hi, &cut))) {
@@ -140,7 +146,9 @@ static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
         return TSDB_ERR_TOO_MANY_BUCKETS;
     }
     bool desc = opts && opts->order == TSDB_DESC;
-    size_t limit = opts ? opts->limit : 0, size = spread ? sizeof(tsdb_spread_bucket) : sizeof(tsdb_bucket);
+    size_t limit = opts ? opts->limit : 0, size = kind == TSDB_MULTI_SPREAD       ? sizeof(tsdb_spread_bucket)
+                                                     : kind == TSDB_MULTI_FIRST_LAST ? sizeof(tsdb_first_last_bucket)
+                                                                                     : sizeof(tsdb_bucket);
     /* asc: windows from the first row on, [qs, qe) the rows of one; desc: back from the last row */
     int64_t t = desc ? hi + 1 : lo, qs = start, qe = end;
     char *res = NULL;
@@ -163,11 +171,12 @@ static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
             qs = start;
         else
             qe = end;
-        tsdb_query_opts o = {desc ? TSDB_DESC : TSDB_ASC, limit ? limit - nres : 0, opts ? opts->flags : 0};
+        tsdb_query_opts o = {desc ? TSDB_DESC : TSDB_ASC, limit ? limit - nres : 0, opts ? opts->flags : 0, {0}};
+        if (opts)
+            o.filter = opts->filter;
         void *b = NULL;
         size_t nb = 0;
-        rc = spread ? tsdb_query_spread_bounds(db, series, qs, qe, bp, n, &o, (tsdb_spread_bucket **)&b, &nb)
-                    : tsdb_query_bounds(db, series, qs, qe, bp, n, &o, (tsdb_bucket **)&b, &nb);
+        rc = query_bounds_of(db, kind, series, qs, qe, bp, n, false, &o, NULL, &b, &nb);
         free(bounds);
         if (rc)
             break;
@@ -218,20 +227,26 @@ static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
 int tsdb_query_group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const tsdb_group *group,
                            const tsdb_query_opts *opts, tsdb_bucket **out, size_t *nout)
 {
-    return group_local(db, series, start, end, group, opts, false, (void **)out, nout);
+    return group_local(db, series, start, end, group, opts, TSDB_MULTI_BUCKETS, (void **)out, nout);
 }
 
 int tsdb_query_spread_group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const tsdb_group *group,
                                   const tsdb_query_opts *opts, tsdb_spread_bucket **out, size_t *nout)
 {
-    return group_local(db, series, start, end, group, opts, true, (void **)out, nout);
+    return group_local(db, series, start, end, group, opts, TSDB_MULTI_SPREAD, (void **)out, nout);
+}
+
+int tsdb_query_first_last_group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const tsdb_group *group,
+                                      const tsdb_query_opts *opts, tsdb_first_last_bucket **out, size_t *nout)
+{
+    return group_local(db, series, start, end, group, opts, TSDB_MULTI_FIRST_LAST, (void **)out, nout);
 }
 
 /* The time of the newest (desc) or oldest reading in [start, end), if any. */
 static int edge_ts(tsdb *db, tsdb_sid series, int64_t start, int64_t end, tsdb_order order, int64_t *ts, bool *found)
 {
     int64_t t = INT64_MIN;
-    tsdb_query_opts o = {order, 1, 0};
+    tsdb_query_opts o = {.order = order, .limit = 1};
     *found = false;
     if (start >= end)
         return 0;

@@ -29,8 +29,9 @@ use std::sync::Mutex;
 use tsdb_sys as sys;
 
 use tsdb_client::__private::{
-    Bitmap, Bucket, Column, ColumnRef, Error, Group, Order, Points, QueryOpts, QueryStats, Result, Rows, SpreadBucket,
-    Stats, Status, TwaBucket, TwaMethod, TwaOpts, Value, ValueType, Values, ValuesRef, bounds,
+    Bitmap, Bucket, Column, ColumnRef, Error, FirstLastBucket, Group, Order, Points, QueryOpts, QueryStats,
+    ResampleOpts, Result, Rows, SpreadBucket, Stats, Status, TwaBucket, TwaMethod, TwaOpts, Value, ValueFilter,
+    ValueType, Values, ValuesRef, bounds,
 };
 use tsdb_client::{
     LOSSY_HISTORY_MAX, LOSSY_MULTI_MAX, LOSSY_RULE_PAT_MAX, LossyBound, LossyConfig, LossyMode, LossyRule,
@@ -49,9 +50,12 @@ pub use tsdb_client::{
 
 mod batch;
 mod database;
+mod feed;
 mod latest;
 mod multi;
 mod stats;
+
+pub use feed::{Feed, FeedKeep};
 
 /// How the engine encodes float values (`TSDB_VALUES_*`); all are lossless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -421,7 +425,7 @@ impl Drop for Db {
 
 /// The `TSDB_ABI_VERSION` this crate was written for. A struct can keep its size while its fields move
 /// (`tsdb_series_result` did when ids became 64 bits), so the engine's number is compared, not sizes.
-const ABI_VERSION: c_int = 9;
+const ABI_VERSION: c_int = 10;
 
 fn check_abi(found: c_int) -> Result<()> {
     if found != ABI_VERSION {
@@ -488,7 +492,39 @@ fn c_opts(o: QueryOpts) -> Option<sys::tsdb_query_opts> {
         order: (o.order == Order::Desc) as c_int,
         limit,
         flags: if o.approximate { sys::TSDB_QOPT_APPROXIMATE } else { 0 },
+        filter: match o.filter {
+            None => Default::default(),
+            Some(ValueFilter::Float { min, max }) => {
+                sys::tsdb_value_filter { kind: sys::TSDB_FILTER_FLOAT, min, max, ..Default::default() }
+            }
+            Some(ValueFilter::Int { min, max }) => {
+                sys::tsdb_value_filter { kind: sys::TSDB_FILTER_INT, imin: min, imax: max, ..Default::default() }
+            }
+        },
     })
+}
+
+/// The C options of a resampling, a limit of 0 as 1 (one time is asked for and dropped).
+fn c_resample_opts(o: ResampleOpts) -> sys::tsdb_resample_opts {
+    sys::tsdb_resample_opts {
+        method: o.method as c_int,
+        max_gap_ms: o.max_gap_ms,
+        order: (o.order == Order::Desc) as c_int,
+        limit: o.limit.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX).max(1)),
+        flags: if o.approximate { sys::TSDB_QOPT_APPROXIMATE } else { 0 },
+    }
+}
+
+fn first_last_bucket(b: &sys::tsdb_first_last_bucket) -> FirstLastBucket {
+    FirstLastBucket {
+        bucket: bucket(&b.b),
+        first_ts: b.first_ts,
+        last_ts: b.last_ts,
+        first: b.first,
+        last: b.last,
+        ifirst: b.ifirst,
+        ilast: b.ilast,
+    }
 }
 
 fn bucket(b: &sys::tsdb_bucket) -> Bucket {
@@ -1581,6 +1617,84 @@ impl Db {
         r
     }
 
+    /// The first and last value in buckets of `interval_ms`, as
+    /// [`Client::query_first_last`](tsdb_client::Client::query_first_last).
+    pub fn query_first_last(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        interval_ms: i64,
+        opts: QueryOpts,
+    ) -> Result<Vec<FirstLastBucket>> {
+        let (start, end) = bounds(&range);
+        if interval_ms < 0 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let Some(o) = c_opts(opts) else { return Ok(Vec::new()) };
+        let r = engine_array(
+            |out, n| unsafe { sys::tsdb_query_first_last(self.p(), series, start, end, interval_ms, &o, out, n) },
+            first_last_bucket,
+        );
+        self.record();
+        r
+    }
+
+    /// The first and last values by calendar periods, as [`query_group`](Db::query_group).
+    pub fn query_first_last_group(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        group: Option<&Group>,
+        opts: QueryOpts,
+    ) -> Result<Vec<FirstLastBucket>> {
+        let (start, end) = bounds(&range);
+        let cg = CGroup::new(group)?;
+        let Some(o) = c_opts(opts) else { return Ok(Vec::new()) };
+        let r = engine_array(
+            |out, n| unsafe {
+                if cg.local {
+                    sys::tsdb_query_first_last_group_local(self.p(), series, start, end, cg.ptr(), &o, out, n)
+                } else {
+                    sys::tsdb_query_first_last_group(self.p(), series, start, end, cg.ptr(), &o, out, n)
+                }
+            },
+            first_last_bucket,
+        );
+        self.record();
+        r
+    }
+
+    /// The first and last values in buckets with the given bounds, as [`query_bounds`](Db::query_bounds).
+    pub fn query_first_last_bounds(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        bounds: &[i64],
+        opts: QueryOpts,
+    ) -> Result<Vec<FirstLastBucket>> {
+        let (start, end) = self::bounds(&range);
+        check_bounds(bounds)?;
+        let Some(o) = c_opts(opts) else { return Ok(Vec::new()) };
+        let r = engine_array(
+            |out, n| unsafe {
+                sys::tsdb_query_first_last_bounds(
+                    self.p(),
+                    series,
+                    start,
+                    end,
+                    bounds.as_ptr(),
+                    bounds.len(),
+                    &o,
+                    out,
+                    n,
+                )
+            },
+            first_last_bucket,
+        );
+        self.record();
+        r
+    }
+
     /// Time-weighted averages in buckets of `interval_ms` (0: one bucket), as
     /// [`Client::query_twa`](tsdb_client::Client::query_twa).
     pub fn query_twa(
@@ -1682,6 +1796,71 @@ impl Db {
                 }
                 t => Ok(Rows { ts: Vec::new(), values: Column::empty(t?) }),
             },
+        }
+    }
+
+    /// The value of `series` at each time of a regular grid, as
+    /// [`Client::query_resample`](tsdb_client::Client::query_resample).
+    pub fn query_resample(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        step_ms: i64,
+        opts: ResampleOpts,
+    ) -> Result<Rows> {
+        let (start, end) = bounds(&range);
+        let o = c_resample_opts(opts);
+        let none = opts.limit == Some(0);
+        let mut rows: Option<Rows> = None;
+        let mut call = Call::new(|ts: &[i64], chunk: ChunkRef<'_>| {
+            let r = rows.get_or_insert_with(|| Rows { ts: Vec::new(), values: Column::empty(chunk.value_type()) });
+            if !none {
+                r.ts.extend_from_slice(ts);
+                chunk.append_to(&mut r.values);
+            }
+            ControlFlow::Continue(())
+        });
+        let rc = self.resample_call(series, start, end, step_ms, &o, &mut call);
+        self.record();
+        call.finish(rc)?;
+        match rows {
+            Some(r) => Ok(r),
+            // no time in the range: the type is still the method's
+            None if opts.method as c_int >= sys::TSDB_RESAMPLE_LINEAR => {
+                Ok(Rows { ts: Vec::new(), values: Column::empty(ValueType::Float64) })
+            }
+            None => match self.series_type(series) {
+                Err(e) if e.status() == Some(Status::NotFound) => {
+                    Ok(Rows { ts: Vec::new(), values: Column::empty(ValueType::Float32) })
+                }
+                t => Ok(Rows { ts: Vec::new(), values: Column::empty(t?) }),
+            },
+        }
+    }
+
+    fn resample_call<F>(
+        &self,
+        series: SeriesId,
+        start: i64,
+        end: i64,
+        step_ms: i64,
+        o: &sys::tsdb_resample_opts,
+        call: &mut Call<F>,
+    ) -> c_int
+    where
+        F: FnMut(&[i64], ChunkRef<'_>) -> ControlFlow<()>,
+    {
+        unsafe {
+            sys::tsdb_query_resample(
+                self.p(),
+                series,
+                start,
+                end,
+                step_ms,
+                o,
+                Some(values_fn::<F>),
+                (call as *mut Call<F>).cast(),
+            )
         }
     }
 

@@ -55,7 +55,7 @@
 #include <stdint.h>
 
 #define PL_CL_MAGIC 0x43445354u /* "TSDC": the cluster HELLO's magic (cluster.c) */
-#define PL_CL_VERSION 14        /* the cluster protocol version; 4 adds the link kind to HELLO, 5 the lease in
+#define PL_CL_VERSION 15        /* the cluster protocol version; 4 adds the link kind to HELLO, 5 the lease in
                                  * HB and HB_ACK (r3e-leases), 6 the replication messages' set version and replay
                                  * start (replwire RW_VERSION 2, r4-core): a peer of 5 would drop every frame unheard;
                                  * 7 R4's F_VOLCMD and VOLMSG READY (r4-iface): a peer of 6 drops the connection that
@@ -70,7 +70,8 @@
                                  * 12 compat triple (disk, meta, peer) + build string in HELLO and F_HELLO_REJECT on
                                  * mismatch (E37, E41, P1); 13 v0.12.0 protocol 16 client ops (TSDB_IDEMP, SERIES_FLAGS,
                                  * SERIES_LIST, TSDB_COUNTER); 14 protocol 17 lossy ops (55-60, TSDB_EXACT) and 120-byte
-                                 * FWDR_TAIL with lossy error bounds */
+                                 * FWDR_TAIL with lossy error bounds; 15 protocol 18 client ops (QUERY_RESAMPLE, the value
+                                 * filter, first and last), which a 14 owner would refuse when they are forwarded to it */
 #if (defined(TSDB_TEST_PEER_BUMP) || defined(TSDB_TEST_BUMP_FORMAT_PEER)) && \
     (!defined(TSDB_TEST_HOOKS) || defined(RELEASE) || defined(TSDB_RELEASE))
 #error "TSDB_TEST_PEER_BUMP / TSDB_TEST_BUMP_FORMAT_PEER must not be enabled in release builds (requires TSDB_TEST_HOOKS)"

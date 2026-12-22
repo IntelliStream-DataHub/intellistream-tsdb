@@ -26,7 +26,7 @@ impl Db {
         let starts: Vec<i64> = queries.iter().map(|q| q.start).collect();
         let ends: Vec<i64> = queries.iter().map(|q| q.end).collect();
         let m = MultiOpts { starts: Some(&starts), ends: Some(&ends), ..MultiOpts::default() };
-        let rows = self.rows_multi(tsdb_sys::TSDB_MULTI_VALUES, &series, 0, 0, 0, opts, m)?;
+        let rows = self.rows_multi(crate::multi::RowsKind::Values, &series, 0, 0, opts, m)?;
         rows.into_iter()
             .enumerate()
             .map(|(index, r)| {

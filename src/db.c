@@ -49,6 +49,8 @@ const char *tsdb_strerror(int err)
     case TSDB_ERR_ABANDONED: return "request abandoned";
     case TSDB_ERR_DENIED: return "permission denied";
     case TSDB_ERR_AUTH: return "login failed";
+    case TSDB_ERR_FEED_GONE: return "the change feed no longer keeps what follows this position";
+    case TSDB_ERR_FEED_RESET: return "the position belongs to another history of the change feed: start again";
     case TSDB_ERR_SUMMARIZED: return "below the series' summary horizon; never applied";
     default: return "unknown error";
     }
@@ -1381,6 +1383,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     db->p2_grp = jr_p2_group_new();
     pthread_mutex_init(&db->feed_lock, NULL);
     tsdb_cond_init_mono(&db->feed_cv);
+    feed_rw_init(db);
     pthread_mutex_init(&db->meta_lock, NULL);
     pthread_mutex_init(&db->lossy_lock, NULL);
     pthread_rwlock_init(&db->lossy_rw, NULL);
@@ -1563,6 +1566,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         open_check = NULL;
         check(db, open_check_arg);
     }
+    if (!ro && atomic_load(&db->feed_on) && (rc = feed_open_finish(db)) != 0) /* F2: commits, drops, limits cut short */
+        goto fail;
     if (!ro && db->tier && (rc = ecgc_open_sweep(db)) != 0) /* R7 (D6): orphan chunks, before any thread starts */
         goto fail;
     if (!ro && db->opt.merge_threads > 0) {
@@ -1834,6 +1839,8 @@ int eng_close(eng *db)
     db->p2_grp = NULL;
     pthread_mutex_destroy(&db->feed_lock);
     pthread_cond_destroy(&db->feed_cv);
+    feed_rw_destroy(db);
+    feed_replay_free(db);
     pthread_mutex_destroy(&db->meta_lock);
     pthread_mutex_destroy(&db->lossy_lock);
     pthread_rwlock_destroy(&db->lossy_rw);
@@ -2156,6 +2163,8 @@ static int write_rows_inner(eng *db, int type, const uint32_t *series, uint32_t 
     int rc;
     if ((rc = lw_fence_rows(&f, series, cs, ts, n)) != 0)
         return rc;
+    feed_commit fc;
+    bool fw = feed_write_begin(db, &fc, MK_OP_INSERT, 0, 0, 0); /* above every lock the write takes */
     rc = lw_enter(db, &f) ? leader_unappended(mt_flush(db)) : 0; /* nothing of this insert is appended yet */
     if (rc == 0)
         rc = summary_check_write(db, series, cs, ts, n); /* re-check under lw_fence (summary_select_locked skips while lw_head != NULL) */
@@ -2165,11 +2174,12 @@ static int write_rows_inner(eng *db, int type, const uint32_t *series, uint32_t 
         if (rc == 0)
             rc = eng_check_part_cap(db, series, cs, ts, n, -1, 0);
     }
-    if (rc) {
+    if (rc)
         lw_leave(db, &f);
-        return rc;
-    }
-    return insert_rows_ex(db, type, series, cs, ts, v, n, 0, NULL, true, ucls, &gen, &f, do_quant);
+    else
+        rc = insert_rows_ex(db, type, series, cs, ts, v, n, 0, NULL, true, ucls, &gen, &f, do_quant);
+    feed_write_end(db, fw);
+    return rc;
 }
 
 static int write_rows(eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v,
@@ -2286,7 +2296,18 @@ int eng_drop_before(eng *db, int64_t ts)
      * the marker stay in the memtable meanwhile. A flush between the two would put them into parts the retire then
      * takes away on the leader, while every replica keeps them in its active memtable (the marker begins its
      * segment): the leader would lose acknowledged rows. Lock order: jr_serial > flush_lock. */
-    const bool held = eng_jr(db) && eng_test_mutant != MUT_LEADER_DROP_UNHELD;
+    /* With the change feed on it is the same with a DROP marker of its own (feedlog.c): it is in the log, durable, before
+     * anything is retired, and an open that finds it does the drop again. */
+    bool feed = false, frw = !eng_jr(db);
+    if (frw) {
+        feed_rdlock(db);
+        if (atomic_load(&db->feed_on)) { /* the large writes out as well: their parts and markers fall on one side */
+            feed_rwunlock(db);
+            feed_wrlock(db);
+            feed = atomic_load(&db->feed_on);
+        }
+    }
+    const bool held = feed || (eng_jr(db) && eng_test_mutant != MUT_LEADER_DROP_UNHELD);
     if (held) {
         /* The merges of the partitions it drops are waited for (seconds for a big one) before flush_lock, so the
          * leader's flushes do not wait for them too (r3g REVIEW F4); the intent stays set, so no new one starts, and
@@ -2299,8 +2320,11 @@ int eng_drop_before(eng *db, int64_t ts)
         pthread_mutex_lock(&db->flush_lock);
     }
     int rc = jr_intent(db, JR_DROP, &ts);
-    if (rc == 0 && !eng_jr(db))
+    if (rc == 0 && feed)
+        rc = feed_drop_marker(db, ts); /* flushes too */
+    else if (rc == 0 && !eng_jr(db))
         rc = eng_flush(db);
+    const bool marked = rc == 0;
     if (rc == 0 && eng_test_drop_hook)
         eng_test_drop_hook(db, 1);
     if (rc == 0)
@@ -2314,6 +2338,10 @@ int eng_drop_before(eng *db, int64_t ts)
     }
     if (held)
         pthread_mutex_unlock(&db->flush_lock);
+    if (feed && marked && rc != 0) /* the marker is durable: the parts go at the next open, whatever stopped this */
+        eng_fail(db, "a drop after its marker in the change feed", EIO);
+    if (frw)
+        feed_rwunlock(db);
     if (rc == 0 && eng_jr(db))
         rc = leader_rs_drop(db, ts); /* RSTATE says the DROP is done (replica.c) */
     if (serial)
@@ -2559,6 +2587,41 @@ fail_locked:
     pthread_mutex_unlock(&db->lock);
     free(inames);
     return rc;
+}
+
+int drop_redo(eng *db, uint64_t seq, uint64_t block, int64_t ts)
+{
+    lt_sec lsec;
+    size_t n = 0, k = 0, done = 0;
+    char intent[64] = "";
+    lt_begin(db, &lsec);
+    pthread_mutex_lock(&db->lock);
+    part **ps = NULL;
+    int rc = drop_collect_locked(db, ts, &ps, &n);
+    for (size_t i = 0; i < n; i++) {
+        /* Written before the drop: by a flush of an earlier segment (the drop's own flush included), or by a direct
+         * commit, whose blocks are below the marker's. A part with rows of the marker's segment or a later one, and a
+         * commit after it, stay. Nothing older than the drop can sit in a merged part with something newer: until the
+         * drop had retired everything it saw, flushes, large writes and merges of these partitions waited. */
+        const part *p = ps[i];
+        if ((p->wal_seq > 0 ? p->wal_seq < seq : p->min_block < block) || feedlog_test_mutant == FL_MUT_DROP_ALL)
+            ps[k++] = ps[i];
+    }
+    if (rc == 0 && k)
+        rc = drop_retire_parts_locked(db, ps, k, intent, &done, true);
+    free(ps);
+    pthread_mutex_unlock(&db->lock);
+    if (done)
+        lt_drop_floor(db, ts);
+    lt_end(db, &lsec);
+    if (rc || !k)
+        return rc;
+    if ((rc = eng_sync_dir(db, "fsync of the directory after retiring dropped parts")) != 0)
+        return rc;
+    drop_intent_done(db, intent);
+    fprintf(stderr, "tsdb: %s: a drop that a crash cut short is finished from its marker: %zu parts retired\n", db->dir,
+            done);
+    return manifest_publish(db);
 }
 
 /* The numbers of tsdb_stats in one pass over the parts; the volume statistics ask for the granule

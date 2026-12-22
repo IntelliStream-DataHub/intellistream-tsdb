@@ -84,8 +84,8 @@ typedef struct tsdbd_hooks {
     /* Pre-request admission and completion hooks (optional; called on worker threads).
      * Return 0 to admit, or a negative TSDB_ERR_* rejection (DENIED, READONLY, UNAVAILABLE, INVALID, AUTH, STOPPED,
      * TOO_MANY_BUCKETS; any other non-zero return maps to DENIED so bodyless MOVED/PARTIAL never reach the wire).
-     * If timeout_ms_out is written > 0 for a local query (QUERY_RAW, QUERY_VALUES, QUERY_LTTB, QUERY_MULTI,
-     * QUERY_LATEST), the 1-second event-loop tick sets cancel_running once elapsed >= timeout_ms (not adjusted for
+     * If timeout_ms_out is written > 0 for a local query (QUERY_RAW, QUERY_VALUES, QUERY_LTTB, QUERY_RESAMPLE,
+     * QUERY_MULTI, QUERY_LATEST), the 1-second event-loop tick sets cancel_running once elapsed >= timeout_ms (not adjusted for
      * event-loop stalls; single-series BUCKETS/BOUNDS/TWA and remote forwarded queries do not poll it). */
     int (*on_req_admit)(void *ctx, const tsdbd_admit_info *info, void **req_tok_out, uint32_t *timeout_ms_out);
     void (*on_req_exit)(void *ctx, void *req_tok, int rc);

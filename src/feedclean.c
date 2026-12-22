@@ -11,7 +11,8 @@
  *   - a segment entirely at or below the floor (left by a crash after the floor was made durable but before the
  *     unlinks, or renamed after a live enable: it lies before the feed's history), whatever its age or size;
  *   - one whose last record's commit_ms is older than retention_s;
- *   - the oldest while the retained segments together exceed max_bytes;
+ *   - the oldest while the retained segments, and the parts that only the feed's links still hold (feedlog.c), together
+ *     exceed max_bytes;
  *   - under the free-space rule (the volume's file system below min_free_pct free) the oldest, ignoring age and size,
  *     until the space is back.
  * The floor is the last number of the last record of the newest segment removed in a pass (and the low 32 bits of that
@@ -19,6 +20,14 @@
  * consumer that resumes below it is told it fell behind and never reads a gap. A failed FEEDSLOTS write is fail-stop
  * (fslots_set_floor); a failed unlink is logged and retried (the floor already excludes the segment), and the
  * directory fsync after the unlinks is eng_sync_dir's, after feed_lock is released.
+ *
+ * The links that a segment's COMMIT markers name go after the floor and before the segment, with a directory fsync
+ * between the two: a crash there leaves the segment, below the floor, and the next pass goes through its markers again. The other way round it would leave
+ * links that nothing names.
+ *
+ * A volume written with large inserts and deletes alone has only their markers in the log, which no flush ever seals: the
+ * flusher does it once a minute (wal_seal_markers), and at once when a pass finds the bound exceeded or the space
+ * short (feed_seal_want), or the parts those markers' links hold would outlive every rule above.
  *
  * A segment's last record is read lazily and once: header to header with pread (32 bytes each), then the last record
  * whole and checked. Segments the flush renamed carry it already (feed_index_add with info).
@@ -42,6 +51,7 @@ static int (*free_hook)(void *, const char *, uint32_t *);
 static void *free_hook_ctx;
 static void (*unlink_hook)(void); /* tests: runs right after the cleaner's first unlink of a pass (it may _exit) */
 int feed_test_cleaner_fail;       /* tests: the next this-many cleaner starts fail (EMFILE in the field) */
+int64_t feed_link_scan_ms = 60000; /* link_bytes looks again at least this often; tests set it before an open */
 uint64_t feed_test_fills;         /* tests: how many segment files seg_fill has walked */
 
 void feed_test_unlink_hook(void (*fn)(void)) { unlink_hook = fn; }
@@ -68,7 +78,7 @@ static size_t index_find_locked(const eng *db, uint64_t seq, bool *found)
     return lo;
 }
 
-void feed_index_add(eng *db, uint64_t seq, const fseg *info)
+void feed_index_add(eng *db, uint64_t seq, uint64_t size, const fseg *info)
 {
     pthread_mutex_lock(&db->feed_lock);
     bool found;
@@ -88,7 +98,7 @@ void feed_index_add(eng *db, uint64_t seq, const fseg *info)
         db->nfidx++;
         memset(&db->fidx[at], 0, sizeof db->fidx[at]);
         db->fidx[at].seq = seq;
-        db->fidx[at].size = UINT64_MAX; /* not yet known */
+        db->fidx[at].size = size;
     }
     if (info && info->known) {
         db->fidx[at] = *info;
@@ -118,7 +128,7 @@ void feed_index_free(eng *db)
     pthread_mutex_unlock(&db->feed_lock);
 }
 
-/* Every fwal_ name of the directory into the index (the cleaner's start: the segments found at open). */
+/* Every fwal_ file of the directory into the index (the cleaner's start: the segments found at open). */
 static int index_scan(eng *db)
 {
     DIR *d = dir_open_own(db->dirfd);
@@ -127,8 +137,10 @@ static int index_scan(eng *db)
     struct dirent *e;
     for (errno = 0; (e = readdir(d)); errno = 0) {
         uint64_t seq;
-        if (fwal_file_name(e->d_name) && sscanf(e->d_name, "fwal_%" SCNx64 ".log", &seq) == 1)
-            feed_index_add(db, seq, NULL);
+        struct stat st;
+        if (fwal_file_name(e->d_name) && sscanf(e->d_name, "fwal_%" SCNx64 ".log", &seq) == 1 &&
+            fstatat(db->dirfd, e->d_name, &st, 0) == 0)
+            feed_index_add(db, seq, (uint64_t)st.st_size, NULL);
     }
     int rc = errno ? TSDB_ERR_IO : 0;
     closedir(d);
@@ -197,7 +209,9 @@ static int seg_fill(eng *db, fseg *s)
     }
     free(rec);
     close(fd);
-    if (rc == 0 && !any) {
+    /* An empty one (a release before 0.14 renamed a segment that nothing was written to) holds no event: last = 0 lies
+     * at or below every floor, and it goes. */
+    if (rc == 0 && !any && size > 0) {
         fprintf(stderr, "tsdb: %s: %s holds no record: it stays\n", db->dir, name);
         rc = TSDB_ERR_CORRUPT;
     }
@@ -206,6 +220,125 @@ static int seg_fill(eng *db, fseg *s)
         s->known = true;
     }
     return rc;
+}
+
+/* seg_fill once, kept in the index. One that is gone (removed by hand) is like an empty one: no last record, no bytes,
+ * and the pass forgets it. */
+static int seg_know(eng *db, fseg *s)
+{
+    if (s->known)
+        return 0;
+    int rc = seg_fill(db, s);
+    if (rc == TSDB_ERR_NOTFOUND) {
+        *s = (fseg){.seq = s->seq, .known = true};
+        rc = 0;
+    }
+    if (rc == 0)
+        index_update(db, s);
+    return rc;
+}
+
+#define WALK_BUF ((size_t)1 << 18)
+
+/* feed_marker_links over every marker of a retained segment. *bytes: their sum. A segment that cannot be read whole is
+ * an error: its links would stay for good. */
+static int seg_links(eng *db, uint64_t seq, bool unlink, uint64_t *bytes)
+{
+    char name[64];
+    *bytes = 0;
+    fwal_name(name, sizeof name, seq);
+    int fd = openat(db->dirfd, name, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : TSDB_ERR_IO;
+    size_t cap = WALK_BUF, have = 0;
+    uint8_t *buf = malloc(cap);
+    uint64_t off = 0; /* of buf[0] in the file */
+    int rc = buf ? 0 : TSDB_ERR_NOMEM;
+    for (bool eof = false; rc == 0 && !eof;) {
+        ssize_t r = pread(fd, buf + have, cap - have, (off_t)(off + have));
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0) {
+            rc = TSDB_ERR_IO;
+            break;
+        }
+        eof = r == 0;
+        have += (size_t)r;
+        size_t pos = 0;
+        while (have - pos >= WAL_HDR) {
+            uint32_t w = load32(buf + pos), kind = w >> 28, n = w & 0x0fffffffu;
+            size_t len = WAL_HDR + (kind == WAL_KIND_ROWS ? (size_t)n * WAL_ROW : n);
+            if (kind != WAL_KIND_ROWS && kind != WAL_KIND_MARKER && kind != WAL_KIND_COL) {
+                rc = TSDB_ERR_CORRUPT; /* its length is unknown: what follows it cannot be found */
+                break;
+            }
+            if (kind != WAL_KIND_MARKER && len > have - pos) { /* rows: skipped without being read */
+                off += pos + len;
+                pos = have = 0;
+                break;
+            }
+            if (len > have - pos) {
+                if (len > cap) {
+                    uint8_t *b = realloc(buf, cap = len);
+                    if (!b) {
+                        rc = TSDB_ERR_NOMEM;
+                        break;
+                    }
+                    buf = b;
+                }
+                break;
+            }
+            wal_rec wr;
+            if (kind == WAL_KIND_MARKER) {
+                if (wal_record(buf + pos, len, seq, off + pos, &wr) != len) {
+                    rc = TSDB_ERR_CORRUPT;
+                    break;
+                }
+                *bytes += feed_marker_links(db, wr.payload, wr.n, unlink);
+            }
+            pos += len;
+        }
+        memmove(buf, buf + pos, have - pos);
+        off += pos;
+        have -= pos;
+    }
+    if (rc == 0 && have) /* a sealed segment ends with its last record */
+        rc = TSDB_ERR_CORRUPT;
+    if (rc)
+        fprintf(stderr, "tsdb: %s: reading the markers of %s: %s: it stays\n", db->dir, name, tsdb_strerror(rc));
+    free(buf);
+    close(fd);
+    return rc;
+}
+
+/* The bytes of parts that only links of the feed hold, and whether there are links at all: one look at the directory,
+ * again when a segment came or links went, else once a minute (a merge turns a listed part into one that only its link holds). */
+static uint64_t link_bytes(eng *db, uint64_t newest)
+{
+    int64_t now = eng_mono_ms();
+    if (db->feed_scan_ms && db->feed_scan_newest == newest && now - db->feed_scan_ms < feed_link_scan_ms)
+        return db->feed_link_bytes;
+    uint64_t bytes = 0;
+    bool any = false;
+    DIR *d = dir_open_own(db->dirfd);
+    if (!d)
+        return db->feed_link_bytes;
+    for (struct dirent *e; (e = readdir(d));) {
+        struct stat st;
+        if (!feed_link_file(e->d_name, NULL, NULL))
+            continue;
+        any = true;
+        if (fstatat(db->dirfd, e->d_name, &st, 0) == 0 && st.st_nlink == 1)
+            bytes += (uint64_t)st.st_size;
+    }
+    closedir(d);
+    db->feed_link_any = any;
+    db->feed_scan_ms = now;
+    db->feed_scan_newest = newest;
+    pthread_mutex_lock(&db->feed_lock); /* tsdb_feed_info_get reads it */
+    db->feed_link_bytes = bytes;
+    pthread_mutex_unlock(&db->feed_lock);
+    return bytes;
 }
 
 /* ------------------------------------------------------------------ passes */
@@ -221,6 +354,15 @@ static uint32_t free_pct(eng *db)
     if (fstatvfs(db->dirfd, &sv) == 0 && sv.f_blocks)
         pct = (uint32_t)((uint64_t)sv.f_bavail * 100 / sv.f_blocks);
     return pct;
+}
+
+/* Asks the flusher to seal a segment that holds markers alone (wal_seal_markers). No lock held. */
+static void seal_ask(eng *db)
+{
+    pthread_mutex_lock(&db->buf_lock);
+    atomic_store(&db->feed_seal_want, true);
+    pthread_cond_signal(&db->flush_cv);
+    pthread_mutex_unlock(&db->buf_lock);
 }
 
 /* One pass. Returns 0, or an error that ends the thread (the engine failed). */
@@ -241,83 +383,68 @@ static int clean_pass(eng *db)
     if (n)
         memcpy(snap, db->fidx, n * sizeof *snap);
     pthread_mutex_unlock(&db->feed_lock);
-    if (n < 2) { /* never the newest */
-        free(snap);
-        return 0;
-    }
-    /* sizes are needed for the bound: one fstat each, once; the rest of a segment is read only when the rules need it */
     uint64_t total = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (snap[i].size == UINT64_MAX) {
-            char name[64];
-            struct stat sb;
-            fwal_name(name, sizeof name, snap[i].seq);
-            if (fstatat(db->dirfd, name, &sb, 0) != 0) {
-                pthread_mutex_lock(&db->feed_lock); /* gone (by hand): forgotten */
-                bool found;
-                size_t at = index_find_locked(db, snap[i].seq, &found);
-                if (found) {
-                    memmove(db->fidx + at, db->fidx + at + 1, (db->nfidx - at - 1) * sizeof *db->fidx);
-                    db->nfidx--;
-                }
-                pthread_mutex_unlock(&db->feed_lock);
-                snap[i].size = 0;
-                snap[i].seq = 0;
-            } else {
-                snap[i].size = (uint64_t)sb.st_size;
-                index_update(db, &snap[i]);
-            }
-        }
+    for (size_t i = 0; i < n; i++)
         total += snap[i].size;
-    }
     int64_t now = eng_wall_ms();
     int64_t ret_ms = (int64_t)cfg.retention_s * 1000;
     bool pressure = free_pct(db) < cfg.min_free_pct;
     size_t k = 0; /* segments [0, k) go */
-    uint64_t bytes = total;
+    uint64_t bytes = total, lonely = link_bytes(db, n ? snap[n - 1].seq : 0);
+    if (pressure || bytes + lonely > cfg.max_bytes)
+        seal_ask(db); /* what the active segment's markers hold can go only once it is sealed and another follows it */
+    if (n < 2) { /* never the newest */
+        free(snap);
+        return 0;
+    }
     bool stop = false;
     for (; k + 1 < n && !stop; k++) {
         fseg *s = &snap[k];
-        if (s->seq == 0)
-            continue; /* vanished */
         bool why = false;
         if (pressure && k < CLEAN_BATCH) {
             why = true; /* free space beats age and size */
         } else {
-            if (!s->known) {
-                if (seg_fill(db, s) != 0) {
+            const uint64_t was = s->size;
+            if (seg_know(db, s) != 0) {
+                stop = true;
+                break;
+            }
+            if (feedlog_test_mutant != FL_MUT_GONE_COUNTED)
+                bytes = bytes - was + s->size; /* one that is gone holds none: the others must not pay for it */
+            if (s->last <= floor || s->last_ms < now - ret_ms || bytes + lonely > cfg.max_bytes)
+                why = true;
+            uint64_t freed;
+            if (why && lonely) {
+                if (seg_links(db, s->seq, false, &freed) != 0) {
                     stop = true;
                     break;
                 }
-                index_update(db, s);
+                lonely -= MIN(freed, lonely);
             }
-            if (s->last <= floor || s->last_ms < now - ret_ms || bytes > cfg.max_bytes)
-                why = true;
         }
         if (!why)
             break;
         bytes -= s->size;
     }
     /* the floor needs the last record of the newest segment removed in this pass, not only of the oldest */
-    size_t last = k;
-    while (last > 0 && snap[last - 1].seq == 0)
-        last--;
-    if (last == 0) {
+    if (k == 0) {
         free(snap);
         return 0;
     }
-    if (!snap[last - 1].known) {
-        if (seg_fill(db, &snap[last - 1]) != 0) {
+    fseg *top = &snap[k - 1];
+    for (;; top--) { /* past empty ones: they have no last record */
+        if (seg_know(db, top) != 0) {
             free(snap);
             return 0;
         }
-        index_update(db, &snap[last - 1]);
+        if (top->last || top == snap)
+            break;
     }
     /* The floor is durable before any unlink: a consumer below it is told it fell behind, and never resumes across
      * a segment that is gone. (MUT_FEED_LATEFLOOR plants the reverse order: tests/test_feedstore.c.) */
     bool late_floor = eng_test_mutant == MUT_FEED_LATEFLOOR;
     if (!late_floor) {
-        rc = fslots_set_floor(db, snap[last - 1].last, (uint32_t)snap[last - 1].last_hash);
+        rc = fslots_set_floor(db, top->last, (uint32_t)top->last_hash);
         if (rc) {
             free(snap);
             return rc;
@@ -325,9 +452,23 @@ static int clean_pass(eng *db)
     }
     size_t done = 0, gone = 0; /* the first `done` of [0, k) were handled; `gone` of them unlinked here */
     uint64_t gone_bytes = 0;
+    const bool seg_first = feedlog_test_mutant == FL_MUT_SEGMENT_FIRST; /* planted: links that nothing names stay */
+    if (db->feed_link_any && !seg_first) {
+        for (size_t i = 0; i < k; i++) {
+            uint64_t freed = 0;
+            if (seg_links(db, snap[i].seq, true, &freed) != 0)
+                k = i; /* said; the floor excludes it already */
+            gone_bytes += freed;
+        }
+        if (feedlog_test_mutant != FL_MUT_LINKS_CACHED)
+            db->feed_scan_ms = 0; /* counted before: the next pass looks again, or it would remove more for bytes that are gone */
+        /* before any segment: unsynced unlinks reach the disk in any order */
+        if ((rc = eng_sync_dir(db, "fsync of the directory after removing links of the change feed")) != 0) {
+            free(snap);
+            return rc;
+        }
+    }
     for (; done < k; done++) {
-        if (snap[done].seq == 0)
-            continue;
         char name[64];
         fwal_name(name, sizeof name, snap[done].seq);
         if (unlinkat(db->dirfd, name, 0) != 0 && errno != ENOENT) {
@@ -340,7 +481,7 @@ static int clean_pass(eng *db)
         if (unlink_hook && gone == 1)
             unlink_hook();
     }
-    if (late_floor && (rc = fslots_set_floor(db, snap[last - 1].last, (uint32_t)snap[last - 1].last_hash)) != 0) {
+    if (late_floor && (rc = fslots_set_floor(db, top->last, (uint32_t)top->last_hash)) != 0) {
         free(snap);
         return rc;
     }
@@ -348,8 +489,6 @@ static int clean_pass(eng *db)
     pthread_mutex_lock(&db->feed_lock);
     for (size_t i = 0; i < done; i++) {
         bool found;
-        if (snap[i].seq == 0)
-            continue;
         size_t at = index_find_locked(db, snap[i].seq, &found);
         if (found) {
             memmove(db->fidx + at, db->fidx + at + 1, (db->nfidx - at - 1) * sizeof *db->fidx);

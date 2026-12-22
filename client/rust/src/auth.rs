@@ -178,7 +178,7 @@ pub enum Selector {
 
 impl Selector {
     /// The kind on the wire (`TSDB_SEL_*`).
-    fn kind(&self) -> u8 {
+    pub(crate) fn kind(&self) -> u8 {
         match self {
             Selector::All => 0,
             Selector::Prefix(_) => 1,

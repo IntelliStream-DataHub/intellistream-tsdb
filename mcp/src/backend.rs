@@ -905,7 +905,7 @@ impl TsdbBackend for LiveBackend {
         let opts = QueryOpts {
             order: if params.desc { Order::Desc } else { Order::Asc },
             limit: Some(params.limit),
-            approximate: false,
+            ..QueryOpts::default()
         };
         let range = make_range(params.start_ms, params.end_ms);
         let rows = self.client()?.query_rows(id, range, opts)?;
@@ -1004,7 +1004,7 @@ impl TsdbBackend for LiveBackend {
             };
             AggregateBuckets::Twa(raw.into_iter().map(TwaResultBucket::from).collect())
         } else {
-            let opts = QueryOpts { order, limit: Some(params.limit), approximate: false };
+            let opts = QueryOpts { order, limit: Some(params.limit), ..QueryOpts::default() };
             let raw = match &params.spec {
                 BucketSpec::Single => c.query_agg_ex(id, range, 0, opts)?,
                 BucketSpec::FixedMs(ms) => c.query_agg_ex(id, range, *ms, opts)?,

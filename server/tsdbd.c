@@ -244,7 +244,7 @@ static bool tsdbd_volume_backup_pinned(void *ctx, uint32_t volume)
 static inline bool cancelable(uint8_t op)
 {
     return op == TSDB_OP_QUERY_MULTI || op == TSDB_OP_QUERY_LATEST || op == TSDB_OP_STATS_SERIES ||
-           op == TSDB_OP_STATS_TENANTS;
+           op == TSDB_OP_STATS_TENANTS || op == TSDB_OP_FEED_SUBSCRIBE;
 }
 /* A receive buffer up to this size is not counted in the request memory; a frame larger than it gets a buffer of
  * its own size (plus IN_HDR_PAD leading bytes so the 9-byte frame header ends on a 16-byte boundary for zero-copy
@@ -833,8 +833,14 @@ static void fwd_pool_waits(int delta);
 struct fwdo;
 static bool fwdo_put(struct conn *c, const struct iovec *iov, int n);
 
+/* The request in hand has counted this worker as waiting for as long as it runs (a feed stream): the waits inside it
+ * must not count it twice, or `waiting == running` is passed over and no extra worker starts. */
+static __thread bool worker_parked;
+
 static void worker_waits(int delta)
 {
+    if (worker_parked)
+        return;
     if (fwd_owner) {
         fwd_pool_waits(delta);
         return;
@@ -1614,7 +1620,10 @@ static const char *req_op_name(uint8_t op)
     case TSDB_OP_QUERY_LATEST: return "QUERY_LATEST";
     case TSDB_OP_QUERY_LTTB: return "QUERY_LTTB";
     case TSDB_OP_QUERY_TWA: return "QUERY_TWA";
+    case TSDB_OP_QUERY_RESAMPLE: return "QUERY_RESAMPLE";
     case TSDB_OP_QUERY_MULTI: return "QUERY_MULTI";
+    case TSDB_OP_FEED_SUBSCRIBE: return "FEED_SUBSCRIBE";
+    case TSDB_OP_FEED_INFO: return "FEED_INFO";
     case TSDB_OP_REPLACE_RANGE: return "REPLACE";
     case TSDB_OP_SET_RETENTION: return "RETENTION";
     case TSDB_OP_SET_RETENTION_ALL: return "RETENTION_ALL";
@@ -1670,6 +1679,7 @@ static int tn_group(uint8_t op)
     switch (op) {
     case TSDB_OP_QUERY_RAW: case TSDB_OP_QUERY_VALUES: case TSDB_OP_QUERY_LTTB: case TSDB_OP_QUERY_BUCKETS:
     case TSDB_OP_QUERY_BOUNDS: case TSDB_OP_QUERY_TWA: case TSDB_OP_QUERY_MULTI: case TSDB_OP_QUERY_LATEST:
+    case TSDB_OP_QUERY_RESAMPLE:
         return TN_REQ_QUERY;
     case TSDB_OP_INSERT: case TSDB_OP_INSERT_VALUES: return TN_REQ_INSERT;
     case TSDB_OP_DELETE_RANGE: case TSDB_OP_REPLACE_RANGE: case TSDB_OP_SET_RETENTION:
@@ -2217,8 +2227,6 @@ static int insert_packed(conn *c, const uint8_t *p, size_t len, uint32_t n, tsdb
     return rc;
 }
 
-/* fields: 0 (bb: tsdb_bucket) or TSDB_SPREAD (bb: tsdb_spread_bucket, version 8), which appends the spread
- * to every row */
 /* The most bucket rows of `row` bytes that one reply frame carries (after its count). A reply with more buckets is
  * refused (TSDB_ERR_TOO_MANY_BUCKETS) rather than built. A request with a larger limit computes at most one bucket
  * more than a frame carries (the limit it runs with). One without a limit runs as it does embedded, so it is
@@ -2243,6 +2251,11 @@ _Static_assert(sizeof(tsdb_spread_bucket) == TSDB_SPREAD_ROW && offsetof(tsdb_sp
                    offsetof(tsdb_spread_bucket, var_pop) == 72 && offsetof(tsdb_spread_bucket, var_samp) == 80 &&
                    offsetof(tsdb_spread_bucket, stddev_pop) == 88 && offsetof(tsdb_spread_bucket, stddev_samp) == 96,
                "tsdb_spread_bucket is a TSDB_SPREAD row");
+_Static_assert(sizeof(tsdb_first_last_bucket) == TSDB_FIRST_LAST_ROW &&
+                   offsetof(tsdb_first_last_bucket, first_ts) == 64 && offsetof(tsdb_first_last_bucket, last_ts) == 72 &&
+                   offsetof(tsdb_first_last_bucket, first) == 80 && offsetof(tsdb_first_last_bucket, last) == 88 &&
+                   offsetof(tsdb_first_last_bucket, ifirst) == 96 && offsetof(tsdb_first_last_bucket, ilast) == 104,
+               "tsdb_first_last_bucket is a TSDB_QFIELDS_FIRST_LAST row");
 _Static_assert(sizeof(tsdb_twa_bucket) == TSDB_TWA_ROW && offsetof(tsdb_twa_bucket, twa) == 8 &&
                    offsetof(tsdb_twa_bucket, area) == 16 && offsetof(tsdb_twa_bucket, covered_ms) == 24 &&
                    offsetof(tsdb_twa_bucket, count) == 32,
@@ -2258,9 +2271,16 @@ static bool reply_rows(conn *c, obatch *ob, uint32_t id, const uint32_t *ix, con
     return frame_put(c, ob, id, 0, ix, &n, 4, rows, nb * row, NULL, 0);
 }
 
+/* The bytes of a bucket in the reply to a request with these fields: tsdb_bucket, and what the bits append to it
+ * (tsdb_spread_bucket since version 8, tsdb_first_last_bucket since 18) */
+static size_t bucket_row(uint8_t fields)
+{
+    return fields & TSDB_SPREAD ? TSDB_SPREAD_ROW : fields & TSDB_QFIELDS_FIRST_LAST ? TSDB_FIRST_LAST_ROW : TSDB_BUCKET_ROW;
+}
+
 static void reply_buckets(conn *c, uint32_t id, const void *bb, size_t nb, uint8_t fields)
 {
-    reply_rows(c, NULL, id, NULL, bb, nb, fields & TSDB_SPREAD ? TSDB_SPREAD_ROW : TSDB_BUCKET_ROW);
+    reply_rows(c, NULL, id, NULL, bb, nb, bucket_row(fields));
 }
 
 /* A query request, parsed. The single handlers and QUERY_MULTI (whose template is the same payload) share the
@@ -2276,7 +2296,48 @@ typedef struct qreq {
     int64_t *bounds;  /* QUERY_BOUNDS, QUERY_TWA; owned, aligned */
     uint32_t nbounds;
     tsdb_twa_opts twa;
+    tsdb_resample_opts rs; /* QUERY_RESAMPLE; its step is in interval */
 } qreq;
+
+/* Whether the request has a form that version 18 added: a connection that said less gets INVALID, as from an older
+ * server, so that a client's check of the version cannot be forgotten unnoticed. */
+static bool qreq_v18(uint8_t op, const qreq *r)
+{
+    return op == TSDB_OP_QUERY_RESAMPLE || r->q.filter.kind != TSDB_FILTER_NONE ||
+           (r->fields & (TSDB_QFIELDS_FIRST_LAST | TSDB_QFIELDS_FILTER));
+}
+
+/* A filter record; the engine judges its range (against the series' type) */
+static int parse_filter(const uint8_t *p, tsdb_value_filter *f)
+{
+    *f = (tsdb_value_filter){0};
+    if (p[0] == TSDB_FILTER_FLOAT) {
+        memcpy(&f->min, p + 1, 8);
+        memcpy(&f->max, p + 9, 8);
+    } else if (p[0] == TSDB_FILTER_INT) {
+        memcpy(&f->imin, p + 1, 8);
+        memcpy(&f->imax, p + 9, 8);
+    } else {
+        return TSDB_ERR_INVALID;
+    }
+    f->kind = (tsdb_filter_kind)p[0];
+    return 0;
+}
+
+/* The optional end of a QUERY_BUCKETS or QUERY_BOUNDS request: nothing, or the fields byte (version 8), or with
+ * TSDB_QFIELDS_FILTER that and a filter record. Fills r->fields and r->q.filter. */
+static int parse_fields(const uint8_t *p, size_t len, qreq *r)
+{
+    if (len == 0)
+        return 0;
+    r->fields = p[0];
+    if ((r->fields & ~(TSDB_SPREAD | TSDB_QFIELDS_APPROX | TSDB_QFIELDS_FIRST_LAST | TSDB_QFIELDS_FILTER)) ||
+        ((r->fields & TSDB_SPREAD) && (r->fields & TSDB_QFIELDS_FIRST_LAST)))
+        return TSDB_ERR_INVALID;
+    if (!(r->fields & TSDB_QFIELDS_FILTER))
+        return len == 1 ? 0 : TSDB_ERR_INVALID;
+    return len == 1 + TSDB_FILTER_WIRE_REC ? parse_filter(p + 1, &r->q.filter) : TSDB_ERR_INVALID;
+}
 
 static void qreq_free(qreq *r)
 {
@@ -2302,37 +2363,68 @@ static int copy_bounds(qreq *r, const uint8_t *p, uint32_t n)
  * more rows than the cap still answers every point; one of more answers at most the cap. */
 static uint64_t lttb_max_threshold = 16777216;
 
-/* QUERY_VALUES and QUERY_LTTB (the latter: the threshold, then optional order and limit since version 9) */
+/* QUERY_VALUES (and QUERY_RAW, the same request) and QUERY_LTTB (the latter: the threshold, then optional order and
+ * limit since version 9); a filter record after the limit since version 18 */
 static int parse_values(const uint8_t *p, size_t len, bool lttb, qreq *r)
 {
     *r = (qreq){.q = {TSDB_ASC, 0}};
-    if (lttb ? len != 32 && len != 41 : len != 24 && len != 33)
+    size_t head = lttb ? 32 : 24;
+    if (len != head && len != head + 9 && len != head + 9 + TSDB_FILTER_WIRE_REC)
         return TSDB_ERR_INVALID;
     memcpy(&r->series, p, 8);
     memcpy(&r->start, p + 8, 8);
     memcpy(&r->end, p + 16, 8);
     if (lttb)
         memcpy(&r->threshold, p + 24, 8);
-    if (len == 33 || len == 41) {
+    if (len > head) {
         uint64_t lim;
-        size_t at = lttb ? 32 : 24;
-        r->q.order = p[at] ? TSDB_DESC : TSDB_ASC;
-        memcpy(&lim, p + at + 1, 8);
+        r->q.order = p[head] ? TSDB_DESC : TSDB_ASC;
+        memcpy(&lim, p + head + 1, 8);
         r->q.limit = lim > SIZE_MAX ? SIZE_MAX : (size_t)lim;
+    }
+    if (len > head + 9) {
+        int rc = parse_filter(p + head + 9, &r->q.filter);
+        if (rc)
+            return rc;
     }
     if (lttb && r->threshold > lttb_max_threshold)
         r->threshold = lttb_max_threshold;
     return lttb && r->threshold > SIZE_MAX ? TSDB_ERR_INVALID : 0;
 }
 
-/* QUERY_BUCKETS: interval or UTC calendar groups, optional fields (version 8/17) after the zone */
+/* QUERY_RESAMPLE: chunks as QUERY_VALUES, one row per time of the grid */
+static int parse_resample(const uint8_t *p, size_t len, qreq *r)
+{
+    *r = (qreq){0};
+    uint64_t lim;
+    if (len != TSDB_RESAMPLE_LEN || (p[34] & ~TSDB_RESAMPLE_F_APPROX) || p[35])
+        return TSDB_ERR_INVALID;
+    memcpy(&r->series, p, 8);
+    memcpy(&r->start, p + 8, 8);
+    memcpy(&r->end, p + 16, 8);
+    memcpy(&r->interval, p + 24, 8);
+    r->rs = (tsdb_resample_opts){.method = (tsdb_resample_method)p[32], .order = p[33] ? TSDB_DESC : TSDB_ASC,
+                                 .flags = p[34] & TSDB_RESAMPLE_F_APPROX ? TSDB_QOPT_APPROXIMATE : 0u};
+    memcpy(&r->rs.max_gap_ms, p + 36, 8);
+    memcpy(&lim, p + 44, 8);
+    r->rs.limit = lim > SIZE_MAX ? SIZE_MAX : (size_t)lim;
+    return 0;
+}
+
+/* The type of the values that an op answers for a series of type t (tsdb_query_resample: a curve is float64) */
+static tsdb_type values_type(uint8_t op, const qreq *r, tsdb_type t)
+{
+    return op == TSDB_OP_QUERY_RESAMPLE && r->rs.method > TSDB_RESAMPLE_NEAREST ? TSDB_FLOAT64 : t;
+}
+
+/* QUERY_BUCKETS: interval or UTC calendar groups, optional fields (version 8/17/18) after the zone */
 static int parse_buckets(const uint8_t *p, size_t len, qreq *r)
 {
     *r = (qreq){0};
     uint16_t zl;
     uint64_t lim;
-    if (len < 48 || (memcpy(&zl, p + 46, 2), len != 48u + zl && len != 49u + zl) || memchr(p + 48, 0, zl) ||
-        (len == 49u + zl && ((r->fields = p[48 + zl]) & ~(TSDB_SPREAD | TSDB_QFIELDS_APPROX))))
+    if (len < 48 || (memcpy(&zl, p + 46, 2), len < 48u + zl) || memchr(p + 48, 0, zl) ||
+        parse_fields(p + 48 + zl, len - 48u - zl, r) != 0)
         return TSDB_ERR_INVALID;
     memcpy(&r->series, p, 8);
     memcpy(&r->start, p + 8, 8);
@@ -2342,8 +2434,8 @@ static int parse_buckets(const uint8_t *p, size_t len, qreq *r)
     memcpy(&r->count, p + 33, 4);
     memcpy(&lim, p + 38, 8);
     r->q = (tsdb_query_opts){p[37] ? TSDB_DESC : TSDB_ASC,
-                             frame_limit(lim, r->fields & TSDB_SPREAD ? TSDB_SPREAD_ROW : TSDB_BUCKET_ROW),
-                             (r->fields & TSDB_QFIELDS_APPROX) ? TSDB_QOPT_APPROXIMATE : 0u};
+                             frame_limit(lim, bucket_row(r->fields)),
+                             (r->fields & TSDB_QFIELDS_APPROX) ? TSDB_QOPT_APPROXIMATE : 0u, r->q.filter};
     if (zl && !(r->zone = strndup((const char *)p + 48, zl)))
         return TSDB_ERR_NOMEM;
     return 0;
@@ -2355,16 +2447,16 @@ static int parse_bounds(const uint8_t *p, size_t len, qreq *r)
     *r = (qreq){0};
     uint32_t n;
     uint64_t lim;
-    if (len < 37 || (memcpy(&n, p + 33, 4), len != 37 + (size_t)n * 8 && len != 38 + (size_t)n * 8) || n == 0 ||
-        (len == 38 + (size_t)n * 8 && ((r->fields = p[37 + (size_t)n * 8]) & ~(TSDB_SPREAD | TSDB_QFIELDS_APPROX))))
+    if (len < 37 || (memcpy(&n, p + 33, 4), len < 37 + (size_t)n * 8) || n == 0 ||
+        parse_fields(p + 37 + (size_t)n * 8, len - 37 - (size_t)n * 8, r) != 0)
         return TSDB_ERR_INVALID;
     memcpy(&r->series, p, 8);
     memcpy(&r->start, p + 8, 8);
     memcpy(&r->end, p + 16, 8);
     memcpy(&lim, p + 25, 8);
     r->q = (tsdb_query_opts){p[24] ? TSDB_DESC : TSDB_ASC,
-                             frame_limit(lim, r->fields & TSDB_SPREAD ? TSDB_SPREAD_ROW : TSDB_BUCKET_ROW),
-                             (r->fields & TSDB_QFIELDS_APPROX) ? TSDB_QOPT_APPROXIMATE : 0u};
+                             frame_limit(lim, bucket_row(r->fields)),
+                             (r->fields & TSDB_QFIELDS_APPROX) ? TSDB_QOPT_APPROXIMATE : 0u, r->q.filter};
     return copy_bounds(r, p + 37, n);
 }
 
@@ -2425,13 +2517,19 @@ typedef struct mctx {
     conn *c;
     uint32_t id;
     uint8_t op, fields;
+    const qreq *qr;
     obatch ob;
-    values_out vo; /* VALUES, LTTB: the chunks of the series at the head */
+    values_out vo; /* VALUES, LTTB, RESAMPLE: the chunks of the series at the head */
     size_t cur;    /* the index vo is for, or SIZE_MAX */
     uint32_t answered;
     bool gone;
     const uint8_t *denied; /* a bit per series the user may not read (asked as TSDB_SID_NONE); NULL: none */
 } mctx;
+
+static bool rows_op(uint8_t op) /* answers chunks of rows, not buckets */
+{
+    return op == TSDB_OP_QUERY_VALUES || op == TSDB_OP_QUERY_LTTB || op == TSDB_OP_QUERY_RESAMPLE;
+}
 
 static int multi_fn(void *ctx, const tsdb_series_result *r)
 {
@@ -2447,12 +2545,12 @@ static int multi_fn(void *ctx, const tsdb_series_result *r)
         r = &dr;
     }
     bool ok = true;
-    if (m->op == TSDB_OP_QUERY_VALUES || m->op == TSDB_OP_QUERY_LTTB) {
+    if (rows_op(m->op)) {
         values_out *o = &m->vo;
         if (m->cur != r->index) { /* a new series: its frames carry its type, as a single request's do */
             tsdb_type t = TSDB_FLOAT32;
             tsdb_series_type(db, r->series, &t);
-            o->type = (uint8_t)t;
+            o->type = (uint8_t)values_type(m->op, m->qr, t);
             m->cur = r->index;
         }
         o->ix = &ix;
@@ -2464,9 +2562,7 @@ static int multi_fn(void *ctx, const tsdb_series_result *r)
     } else if (r->status) {
         ok = frame_put(m->c, &m->ob, m->id, r->status, &ix, NULL, 0, NULL, 0, NULL, 0);
     } else {
-        size_t row = m->op == TSDB_OP_QUERY_TWA ? TSDB_TWA_ROW
-                     : m->fields & TSDB_SPREAD  ? TSDB_SPREAD_ROW
-                                                : TSDB_BUCKET_ROW;
+        size_t row = m->op == TSDB_OP_QUERY_TWA ? TSDB_TWA_ROW : bucket_row(m->fields);
         ok = reply_rows(m->c, &m->ob, m->id, &ix, r->buckets, r->n, row);
     }
     if (!ok) {
@@ -2570,7 +2666,9 @@ static int multi_parse(const uint8_t *p, size_t len, tsdb_multi_query *q, qreq *
         /* the server knows UTC only: a zone other than UTC is the single request's INVALID */
         if (rc == 0 && ((qr->zone && strcmp(qr->zone, "UTC") != 0) || trim || (per_iv && (qr->unit || qr->interval))))
             rc = TSDB_ERR_INVALID;
-        q->kind = qr->fields & TSDB_SPREAD ? TSDB_MULTI_SPREAD : TSDB_MULTI_BUCKETS;
+        q->kind = qr->fields & TSDB_SPREAD               ? TSDB_MULTI_SPREAD
+                  : qr->fields & TSDB_QFIELDS_FIRST_LAST ? TSDB_MULTI_FIRST_LAST
+                                                         : TSDB_MULTI_BUCKETS;
         q->opts = qr->q;
         if (approx)
             q->opts.flags |= TSDB_QOPT_APPROXIMATE;
@@ -2580,7 +2678,9 @@ static int multi_parse(const uint8_t *p, size_t len, tsdb_multi_query *q, qreq *
         rc = parse_bounds(t, tlen, qr);
         if (rc == 0 && per_iv)
             rc = TSDB_ERR_INVALID;
-        q->kind = qr->fields & TSDB_SPREAD ? TSDB_MULTI_SPREAD : TSDB_MULTI_BUCKETS;
+        q->kind = qr->fields & TSDB_SPREAD               ? TSDB_MULTI_SPREAD
+                  : qr->fields & TSDB_QFIELDS_FIRST_LAST ? TSDB_MULTI_FIRST_LAST
+                                                         : TSDB_MULTI_BUCKETS;
         q->opts = qr->q;
         if (approx)
             q->opts.flags |= TSDB_QOPT_APPROXIMATE;
@@ -2593,6 +2693,16 @@ static int multi_parse(const uint8_t *p, size_t len, tsdb_multi_query *q, qreq *
         q->twa = qr->twa;
         if (approx)
             q->twa.flags |= TSDB_QOPT_APPROXIMATE;
+        q->interval_ms = qr->interval;
+        break;
+    case TSDB_OP_QUERY_RESAMPLE:
+        rc = parse_resample(t, tlen, qr);
+        if (rc == 0 && (trim || (per_iv && qr->interval)))
+            rc = TSDB_ERR_INVALID;
+        q->kind = TSDB_MULTI_RESAMPLE;
+        q->resample = qr->rs;
+        if (approx)
+            q->resample.flags |= TSDB_QOPT_APPROXIMATE;
         q->interval_ms = qr->interval;
         break;
     default: return TSDB_ERR_INVALID;
@@ -2627,6 +2737,8 @@ static void handle_multi(conn *c, req *r)
     int rc = multi_parse(r->payload, r->len, &q, &qr, &series, &n, &m.op, &threads, &max_rows);
     if (rc == 0 && r->len >= 2 && (r->payload[1] & TSDB_MULTI_WIRE_APPROX) && atomic_load(&c->proto) < 17)
         rc = TSDB_ERR_INVALID;
+    if (rc == 0 && qreq_v18(m.op, &qr) && atomic_load(&c->proto) < 18)
+        rc = TSDB_ERR_INVALID;
     if (rc == 0 && !c->fwdo && req_observer_active()) /* on the member the client asked, as the request itself is */
         tn_count(auth_tenant(&c->auth), TN_MULTI_SUBQUERIES, n);
     if (rc == 0) /* before the rights: an id of a volume led elsewhere is not resolved here */
@@ -2648,13 +2760,14 @@ static void handle_multi(conn *c, req *r)
     }
     if (rc == 0) /* after the rights: a denied id says nothing about its volume (it is TSDB_SID_NONE now) */
         rc = cvol_lease_refuse_ids(series, n);
-    if (rc == 0 && (m.op == TSDB_OP_QUERY_VALUES || m.op == TSDB_OP_QUERY_LTTB)) {
+    if (rc == 0 && rows_op(m.op)) {
         m.vo = (values_out){.c = c, .id = r->id, .ob = &m.ob};
         if (!worker_query_bufs(&m.vo.ts, &m.vo.v))
             rc = TSDB_ERR_NOMEM;
     }
     if (rc == 0) {
         m.fields = qr.fields;
+        m.qr = &qr;
         if ((m.op == TSDB_OP_QUERY_BUCKETS || m.op == TSDB_OP_QUERY_TWA) && qr.unit) {
             g = (tsdb_group){(tsdb_unit)qr.unit, qr.count, NULL}; /* UTC */
             q.group = &g;
@@ -2836,6 +2949,391 @@ static void handle_latest(conn *c, req *r)
     free(rec);
     free(own);
     free(denied);
+}
+
+/* ------------------------------------------------------------ FEED_SUBSCRIBE and FEED_INFO */
+
+/* The change feed over the wire (protocol 18, docs/design-cdc.md "F2 to F7 as built"). A stream runs on the worker that
+ * took the request for as long as it lasts, and counts as a waiting worker all that time, so the pool starts another
+ * in its place; --feed-streams bounds how many there are. What it holds is bounded: one event, one batch, and a cache of
+ * the series it has named (a series that lost its slot is named again). A slow client stops its stream in out_wait and
+ * nothing else: the reader keeps no segment (the cleaner removes them on its own terms, and the stream then ends with
+ * TSDB_ERR_FEED_GONE). */
+static int feed_streams_max = 64; /* --feed-streams */
+static atomic_int feed_streams_now;
+static int feed_idle_rounds; /* tests/fuzz: a stream ends after so many waits without an event; 0: it goes on */
+#define FEED_NAMED_SLOTS 65536u /* a power of two */
+#define FEED_WAIT_MS 250        /* how soon CANCEL, a closed connection, a dropped user and SIGTERM are noticed */
+static int feed_pos_ms = 1000;
+#define FEED_QUIET_MS 5000
+
+#ifdef TSDB_TEST_HOOKS
+static const char *feed_mutant; /* TSDBD_FEED_MUTANT: planted bugs for tests/test_server_feed.c */
+static bool feed_mut(const char *name) { return feed_mutant && strcmp(feed_mutant, name) == 0; }
+#else
+#define feed_mut(name) false
+#endif
+
+/* The rights as they are when a record is read, not when the wait for it began: an administrator whose revoke was
+ * acknowledged must not see the user get a write made after it. auth_fresh costs an atomic load while nothing changed;
+ * once it failed (the user was dropped) the login is gone and nothing more is allowed. */
+typedef struct feed_rights {
+    conn *c;
+    int rc; /* TSDB_ERR_AUTH: dropped */
+} feed_rights;
+
+static int feed_login(feed_rights *fr)
+{
+    if (!feed_mut("staleauth") && fr->rc == 0)
+        fr->rc = auth_fresh(&fr->c->auth);
+    return fr->rc;
+}
+
+static int feed_accept(void *ctx, tsdb_sid id, const char *name)
+{
+    feed_rights *fr = ctx;
+    (void)name;
+    return feed_login(fr) == 0 && (feed_mut("norights") || auth_id(&fr->c->auth, id, R_READ) == 0);
+}
+
+/* The request into *o; o's selectors and *text (their patterns) are malloc'd, the rest points into the payload. */
+static int feed_parse(const uint8_t *p, size_t len, tsdb_feed_opts *o, tsdb_feed_selector **sels, char **text)
+{
+    uint32_t h[6];
+    if (len < TSDB_FEED_WIRE_HEADER)
+        return TSDB_ERR_INVALID;
+    memcpy(h, p, sizeof h);
+    uint32_t nvol = h[1], nids = h[2], nsel = h[3], ncur = h[4];
+    if ((h[0] & ~(uint32_t)TSDB_FEED_FROM_OLDEST) || h[5] || nvol > TSDB_VOL_ANY || ncur > TSDB_VOL_ANY ||
+        nids > TSDB_FEED_MAX_IDS || nsel > TSDB_FEED_MAX_SELECTORS)
+        return TSDB_ERR_INVALID;
+    size_t at = TSDB_FEED_WIRE_HEADER, cur_at = at, ids_at = cur_at + (size_t)ncur * TSDB_FEED_WIRE_CURSOR,
+           vol_at = ids_at + (size_t)nids * 8;
+    at = vol_at + (size_t)nvol * 4;
+    if (at > len || len - at > (size_t)nsel * (4 + TSDB_FEED_MAX_PATTERN)) /* before a buffer of that size is made */
+        return TSDB_ERR_INVALID;
+    /* the payload is 16-aligned, and so the lists are by their widths */
+    *o = (tsdb_feed_opts){.flags = h[0], .ncursors = ncur, .nids = nids, .nvolumes = nvol, .nselectors = nsel};
+    o->cursors = ncur ? (const tsdb_feed_cursor *)(const void *)(p + cur_at) : NULL;
+    o->ids = nids ? (const tsdb_sid *)(const void *)(p + ids_at) : NULL;
+    o->volumes = nvol ? (const uint32_t *)(const void *)(p + vol_at) : NULL;
+    if (nsel) {
+        *sels = calloc(nsel, sizeof **sels);
+        *text = malloc(len - at + nsel);
+        if (!*sels || !*text)
+            return TSDB_ERR_NOMEM;
+    }
+    char *t = *text;
+    for (uint32_t i = 0; i < nsel; i++) {
+        uint16_t n;
+        if (len - at < 4 || p[at] > TSDB_FEED_SEL_GLOB || p[at + 1] ||
+            (memcpy(&n, p + at + 2, 2), n > TSDB_FEED_MAX_PATTERN) || len - at - 4 < n || memchr(p + at + 4, 0, n))
+            return TSDB_ERR_INVALID;
+        memcpy(t, p + at + 4, n);
+        t[n] = 0;
+        (*sels)[i] = (tsdb_feed_selector){.kind = p[at], .pattern = t};
+        t += n + 1;
+        at += 4u + n;
+    }
+    o->selectors = *sels;
+    return at == len ? 0 : TSDB_ERR_INVALID;
+}
+
+static void feed_event_head(uint8_t h[TSDB_FEED_WIRE_EVENT], const tsdb_feed_event *ev, uint8_t kind)
+{
+    memset(h, 0, TSDB_FEED_WIRE_EVENT);
+    h[0] = kind;
+    h[1] = (uint8_t)ev->origin;
+    h[2] = (uint8_t)ev->value_type;
+    h[3] = (uint8_t)ev->series_flags;
+    put32(h + 4, ev->volume);
+    put32(h + 8, ev->check);
+    memcpy(h + 12, &ev->status, 4);
+    memcpy(h + 16, &ev->feed_id, 8);
+    memcpy(h + 24, &ev->event, 8);
+    memcpy(h + 32, &ev->group_last, 8);
+    memcpy(h + 40, &ev->commit_ms, 8);
+    memcpy(h + 48, &ev->series, 8);
+}
+
+/* 1: sent; 0: the connection is going away; TSDB_ERR_NOMEM */
+static int feed_send(conn *c, obatch *ob, uint32_t id, const tsdb_feed_event *ev, tsdb_sid *named)
+{
+    uint8_t h[TSDB_FEED_WIRE_EVENT + 16];
+    size_t hl = TSDB_FEED_WIRE_EVENT;
+    if (ev->series != TSDB_SID_NONE && ev->name) {
+        tsdb_sid *slot = &named[(ev->series ^ (ev->series >> 32) * 0x9e3779b1u) & (FEED_NAMED_SLOTS - 1)];
+        if (*slot != ev->series) {
+            *slot = ev->series;
+            tsdb_feed_event s = *ev;
+            tsdb_type type = TSDB_FLOAT32;
+            if (tsdb_series_type(db, ev->series, &type) == 0)
+                s.value_type = (int32_t)type;
+            feed_event_head(h, &s, TSDB_FEED_WIRE_SERIES);
+            if (!frame_put(c, ob, id, 0, NULL, h, hl, ev->name, strlen(ev->name), NULL, 0))
+                return 0;
+        }
+    }
+    feed_event_head(h, ev, (uint8_t)ev->kind);
+    metrics_feed_event(ev->kind == TSDB_FEED_ROWS ? ev->n : 0);
+    switch (ev->kind) {
+    case TSDB_FEED_ROWS: {
+        size_t vb = ev->n * tsdb_wire_width((unsigned)ev->values.type), nb = ev->values.valid ? (ev->n + 7) / 8 : 0;
+        h[hl] = 1;
+        h[hl + 1] = (uint8_t)ev->values.type;
+        h[hl + 2] = nb ? TSDB_VALID : 0;
+        h[hl + 3] = 0;
+        put32(h + hl + 4, (uint32_t)ev->n);
+        hl += 8;
+        if (!nb)
+            return frame_put(c, ob, id, 0, NULL, h, hl, ev->ts, ev->n * 8, ev->values.values, vb);
+        uint8_t *v = feed_mut("nomem") ? NULL : malloc(vb + nb); /* a frame has three pieces */
+        if (!v)
+            return TSDB_ERR_NOMEM;
+        memcpy(v, ev->values.values, vb);
+        memcpy(v + vb, ev->values.valid, nb);
+        bool ok = frame_put(c, ob, id, 0, NULL, h, hl, ev->ts, ev->n * 8, v, vb + nb);
+        free(v);
+        return ok;
+    }
+    case TSDB_FEED_DELETE:
+        memcpy(h + hl, &ev->start, 8);
+        memcpy(h + hl + 8, &ev->end, 8);
+        hl += 16;
+        break;
+    case TSDB_FEED_RETENTION: memcpy(h + hl, &ev->limit_ms, 8); hl += 8; break;
+    case TSDB_FEED_DROP: memcpy(h + hl, &ev->end, 8); hl += 8; break;
+    default: break;
+    }
+    return frame_put(c, ob, id, 0, NULL, h, hl, NULL, 0, NULL, 0);
+}
+
+typedef struct feed_pos {
+    tsdb_feed_cursor *cur;
+    struct feed_pos_vol {
+        uint64_t sent;  /* the event of the last position sent */
+        uint64_t group; /* the end of the write that the last event sent belongs to */
+    } *vol;
+    size_t cap;
+} feed_pos;
+
+static bool feed_pos_room(feed_pos *ps, size_t nv)
+{
+    if (nv <= ps->cap)
+        return true;
+    tsdb_feed_cursor *nc = realloc(ps->cur, nv * sizeof *nc);
+    if (nc)
+        ps->cur = nc;
+    struct feed_pos_vol *ns = realloc(ps->vol, nv * sizeof *ns);
+    if (ns)
+        ps->vol = ns;
+    if (!nc || !ns)
+        return false;
+    for (size_t i = ps->cap; i < nv; i++)
+        ps->vol[i] = (struct feed_pos_vol){UINT64_MAX, 0};
+    ps->cap = nv;
+    return true;
+}
+
+/* The positions that moved since the last time (all of them with `every`). One that comes in the middle of a large insert or
+ * replace says so by its group_last, as the events around it do: a reader that applies whole writes must not take it for
+ * the end of one. */
+static bool feed_send_pos(conn *c, obatch *ob, uint32_t id, tsdb_feed *f, feed_pos *ps, bool every)
+{
+    if (!feed_pos_room(ps, tsdb_volume_count(db)))
+        return true; /* a position is a convenience: later, perhaps */
+    size_t n = tsdb_feed_position(f, ps->cur, ps->cap);
+    for (size_t i = 0; i < n; i++) {
+        const tsdb_feed_cursor *k = &ps->cur[i];
+        if (k->volume >= ps->cap || (!every && ps->vol[k->volume].sent == k->event))
+            continue;
+        ps->vol[k->volume].sent = k->event;
+        const uint64_t group = feed_mut("posgroup") ? 0 : ps->vol[k->volume].group;
+        tsdb_feed_event ev = {.volume = k->volume, .check = k->check, .feed_id = k->feed_id, .event = k->event,
+                              .group_last = group > k->event ? group : k->event};
+        uint8_t h[TSDB_FEED_WIRE_EVENT];
+        feed_event_head(h, &ev, TSDB_FEED_WIRE_POS);
+        if (!frame_put(c, ob, id, 0, NULL, h, sizeof h, NULL, 0, NULL, 0))
+            return false;
+    }
+    return true;
+}
+
+static void handle_feed(conn *c, req *r)
+{
+    tsdb_feed_opts o;
+    tsdb_feed_selector *sels = NULL;
+    char *text = NULL;
+    tsdb_feed *f = NULL;
+    feed_pos ps = {0};
+    obatch ob = {.c = c};
+    feed_rights rights = {.c = c};
+    bool gone = false, counted = false;
+    tsdb_sid *named = calloc(FEED_NAMED_SLOTS, sizeof *named);
+    int rc = atomic_load(&c->proto) < 18 ? TSDB_ERR_INVALID : feed_parse(r->payload, r->len, &o, &sels, &text);
+    if (rc == 0 && !named)
+        rc = TSDB_ERR_NOMEM;
+    if (rc == 0 && o.nids && !feed_mut("norights"))
+        rc = auth_ids(&c->auth, o.ids, o.nids, R_READ);
+    if (rc == 0) {
+        counted = true;
+        if (atomic_fetch_add(&feed_streams_now, 1) >= feed_streams_max && !feed_mut("nocap"))
+            rc = TSDB_ERR_NOMEM;
+    }
+    if (rc == 0) {
+        if (auth_enabled())
+            o.accept = feed_accept, o.accept_ctx = &rights;
+        rc = tsdb_feed_open(db, &o, &f);
+    }
+    if (rc == 0) {
+        metrics_feed_streams(1);
+        if (!feed_mut("nopark"))
+            worker_waits(1);
+        worker_parked = true;
+        int64_t pos_at = 0, sent_at = mono_ms();
+        int idle = 0;
+        bool first = !feed_mut("nofirstpos");
+        if (feed_mut("earlypos")) { /* planted: before the login is looked at */
+            feed_send_pos(c, &ob, r->id, f, &ps, true);
+            first = false;
+        }
+        if (feed_mut("earlypos") || feed_mut("slowopen")) { /* the login ends while the feed opens */
+            fprintf(stderr, "tsdbd: a feed waits for its login to end\n"); /* the test reads this */
+            for (int i = 0; i < 1000 && feed_login(&rights) == 0; i++)
+                usleep(10000);
+        }
+        while (rc == 0) {
+            if (atomic_load(&c->closing)) {
+                gone = true;
+                break;
+            }
+            if (atomic_load_explicit(&c->cancel_running, memory_order_relaxed) && !feed_mut("nocancel")) {
+                rc = TSDB_ERR_STOPPED;
+                break;
+            }
+            if (stopping) {
+                rc = TSDB_ERR_UNAVAILABLE;
+                break;
+            }
+            if ((rc = feed_login(&rights)) != 0) {
+                atomic_store(&c->auth_end, true);
+                break;
+            }
+            /* first of all where every volume stands: a client that stores what it gets then has a position of each, also
+             * of one that stays quiet (one without a position is not followed from now when it comes back) */
+            if (first) {
+                first = false;
+                if (!feed_send_pos(c, &ob, r->id, f, &ps, true)) {
+                    gone = true;
+                    break;
+                }
+                pos_at = sent_at;
+            }
+            tsdb_feed_event ev;
+            int nrc = tsdb_feed_next(f, 0, &ev);
+            /* the login ended while it looked: what it left out since is behind the positions now, and neither they nor a
+             * later event (one that no rights are asked for: a drop) may reach the client */
+            if (feed_login(&rights) != 0 && !feed_mut("latepos"))
+                continue;
+            int64_t t = mono_ms();
+            bool quiet = nrc == TSDB_ERR_STOPPED && t - sent_at >= FEED_QUIET_MS;
+            if (nrc == TSDB_ERR_STOPPED && (quiet || t - pos_at >= feed_pos_ms)) {
+                if (!feed_send_pos(c, &ob, r->id, f, &ps, quiet)) {
+                    gone = true;
+                    break;
+                }
+                pos_at = t;
+            }
+            if (nrc == TSDB_ERR_STOPPED) { /* nothing at hand: what is batched goes out before the wait */
+                if (ob.len || quiet)
+                    sent_at = t;
+                if (!ob_flush(&ob)) {
+                    gone = true;
+                    break;
+                }
+                if (feed_idle_rounds && ++idle >= feed_idle_rounds) {
+                    rc = TSDB_ERR_STOPPED;
+                    break;
+                }
+                nrc = tsdb_feed_next(f, FEED_WAIT_MS, &ev);
+                if (nrc == TSDB_ERR_STOPPED || (feed_login(&rights) != 0 && !feed_mut("latepos")))
+                    continue;
+                t = mono_ms();
+            }
+            if (nrc != 0) {
+                rc = nrc;
+                break;
+            }
+            /* the size first: a volume added since the last position has no place yet */
+            if (!feed_pos_room(&ps, (size_t)ev.volume + 1)) {
+                rc = TSDB_ERR_NOMEM;
+                break;
+            }
+            ps.vol[ev.volume].group = ev.group_last;
+            int src = feed_send(c, &ob, r->id, &ev, named);
+            if (src <= 0) {
+                gone = src == 0;
+                rc = src;
+                break;
+            }
+            sent_at = t;
+            /* also while there is always a next event (a reader that catches up): the quiet volumes' positions, and
+             * those past what was left out, move on */
+            if (t - pos_at >= feed_pos_ms && !feed_mut("nomidpos")) {
+                if (!feed_send_pos(c, &ob, r->id, f, &ps, false)) {
+                    gone = true;
+                    break;
+                }
+                pos_at = t;
+            }
+        }
+        worker_parked = false;
+        if (!feed_mut("nopark"))
+            worker_waits(-1);
+        metrics_feed_streams(-1);
+    }
+    if (counted)
+        atomic_fetch_sub(&feed_streams_now, 1);
+    tsdb_feed_close(f);
+    free(sels);
+    free(text);
+    free(named);
+    free(ps.cur);
+    free(ps.vol);
+    if (!gone)
+        frame_put(c, &ob, r->id, rc, NULL, NULL, 0, NULL, 0, NULL, 0);
+    ob_flush(&ob);
+    free(ob.p);
+}
+
+static void handle_feed_info(conn *c, req *r)
+{
+    size_t nv = tsdb_volume_count(db);
+    uint8_t *b = r->len || atomic_load(&c->proto) < 18 ? NULL : calloc(8 + nv * TSDB_FEED_INFO_REC, 1);
+    if (!b) {
+        reply_status(c, r->id, r->len || atomic_load(&c->proto) < 18 ? TSDB_ERR_INVALID : TSDB_ERR_NOMEM);
+        return;
+    }
+    uint32_t n = 0;
+    for (size_t v = 0; v < nv; v++) {
+        tsdb_feed_info fi;
+        if (tsdb_feed_info_get(db, (uint32_t)v, &fi) != 0)
+            continue;
+        uint8_t *o = b + 8 + (size_t)n++ * TSDB_FEED_INFO_REC;
+        put32(o, (uint32_t)v);
+        put32(o + 4, fi.on != 0);
+        memcpy(o + 8, &fi.feed_id, 8);
+        memcpy(o + 16, &fi.floor_event, 8);
+        memcpy(o + 24, &fi.last_event, 8);
+        put32(o + 32, fi.retention_s);
+        put32(o + 36, fi.min_free_pct);
+        memcpy(o + 40, &fi.max_bytes, 8);
+        memcpy(o + 48, &fi.retained_segments, 8);
+        memcpy(o + 56, &fi.retained_bytes, 8);
+    }
+    put32(b, n);
+    reply(c, r->id, 0, b, 8 + (size_t)n * TSDB_FEED_INFO_REC, NULL, 0, NULL, 0);
+    free(b);
 }
 
 /* ------------------------------------------------------------ STATS_SERIES and STATS_TENANTS */
@@ -4314,7 +4812,8 @@ static void handle_in(req *r)
             }
         }
     }
-    if (dom.ndoms > 0) {
+    /* a feed stream holds no engine between two events and counts as waiting by itself */
+    if (dom.ndoms > 0 && r->op != TSDB_OP_FEED_SUBSCRIBE) {
         dom_any_enter();
         atomic_store(&c->dom_v, -1);
         handle_op(r);
@@ -4531,21 +5030,10 @@ static void handle_op(req *r)
     }
     case TSDB_OP_QUERY_RAW: {
         raw_out o = {c, r->id, NULL, NULL, 0, false};
-        if (len != 24 && len != 33) {
+        qreq qr;
+        if (parse_values(p, len, false, &qr) != 0 || (qreq_v18(r->op, &qr) && atomic_load(&c->proto) < 18)) {
             raw_flush(&o, true, TSDB_ERR_INVALID); /* raw replies always carry `last` and `n` */
             return;
-        }
-        tsdb_sid s;
-        int64_t start, end;
-        tsdb_query_opts q = {TSDB_ASC, 0, 0};
-        memcpy(&s, p, 8);
-        memcpy(&start, p + 8, 8);
-        memcpy(&end, p + 16, 8);
-        if (len == 33) {
-            uint64_t lim;
-            q.order = p[24] ? TSDB_DESC : TSDB_ASC;
-            memcpy(&lim, p + 25, 8);
-            q.limit = (size_t)lim;
         }
         uint8_t *qv = NULL;
         if (!worker_query_bufs(&o.ts, &qv)) {
@@ -4555,7 +5043,7 @@ static void handle_op(req *r)
             return;
         }
         o.v = (float *)(void *)qv;
-        rc = tsdb_query_raw_ex(db, s, start, end, &q, raw_cb, &o);
+        rc = tsdb_query_raw_ex(db, qr.series, qr.start, qr.end, &qr.q, raw_cb, &o);
         if (rc == 0 && atomic_load_explicit(&c->cancel_running, memory_order_relaxed))
             rc = TSDB_ERR_STOPPED;
         if (rc == 0 && test_query_status)
@@ -4785,25 +5273,29 @@ static void handle_op(req *r)
         break;
     }
     case TSDB_OP_QUERY_VALUES:
-    case TSDB_OP_QUERY_LTTB: { /* the same chunks: LTTB's points are rows of the series */
-        bool lttb = r->op == TSDB_OP_QUERY_LTTB;
+    case TSDB_OP_QUERY_LTTB: /* the same chunks: LTTB's points are rows of the series */
+    case TSDB_OP_QUERY_RESAMPLE: {
+        bool lttb = r->op == TSDB_OP_QUERY_LTTB, resample = r->op == TSDB_OP_QUERY_RESAMPLE;
         values_out o = {.c = c, .id = r->id};
         qreq qr;
-        if (parse_values(p, len, lttb, &qr) != 0) {
+        if ((resample ? parse_resample(p, len, &qr) : parse_values(p, len, lttb, &qr)) != 0 ||
+            (qreq_v18(r->op, &qr) && atomic_load(&c->proto) < 18)) {
             values_flush(&o, true, TSDB_ERR_INVALID);
             return;
         }
         tsdb_sid s = qr.series;
         tsdb_type t = TSDB_FLOAT32;
         tsdb_series_type(db, s, &t); /* an unknown series: no rows */
-        o.type = (uint8_t)t;
+        o.type = (uint8_t)values_type(r->op, &qr, t);
         if (!worker_query_bufs(&o.ts, &o.v)) {
             o.ts = NULL;
             o.v = NULL;
             values_flush(&o, true, TSDB_ERR_NOMEM);
             return;
         }
-        if (!lttb)
+        if (resample)
+            rc = tsdb_query_resample(db, s, qr.start, qr.end, qr.interval, &qr.rs, values_cb, &o);
+        else if (!lttb)
             rc = tsdb_query_values(db, s, qr.start, qr.end, &qr.q, values_cb, &o);
         else
             rc = tsdb_query_lttb_ex(db, s, qr.start, qr.end, (size_t)qr.threshold, &qr.q, values_cb, &o);
@@ -4856,7 +5348,8 @@ static void handle_op(req *r)
         tsdb_bucket *b = NULL;
         size_t nb = 0;
         if ((rc = parse_buckets(p, len, &qr)) == 0) {
-            if ((qr.fields & TSDB_QFIELDS_APPROX) && atomic_load(&c->proto) < 17) {
+            if (((qr.fields & TSDB_QFIELDS_APPROX) && atomic_load(&c->proto) < 17) ||
+                (qreq_v18(r->op, &qr) && atomic_load(&c->proto) < 18)) {
                 rc = TSDB_ERR_INVALID;
             } else {
                 tsdb_group g = {(tsdb_unit)qr.unit, qr.count, qr.zone};
@@ -4865,6 +5358,12 @@ static void handle_op(req *r)
                     rc = qr.unit == 0 ? tsdb_query_spread(db, qr.series, qr.start, qr.end, qr.interval, &qr.q, &sb, &nb)
                                       : tsdb_query_spread_group(db, qr.series, qr.start, qr.end, &g, &qr.q, &sb, &nb);
                     b = (tsdb_bucket *)sb;
+                } else if (qr.fields & TSDB_QFIELDS_FIRST_LAST) {
+                    tsdb_first_last_bucket *fb = NULL;
+                    rc = qr.unit == 0
+                             ? tsdb_query_first_last(db, qr.series, qr.start, qr.end, qr.interval, &qr.q, &fb, &nb)
+                             : tsdb_query_first_last_group(db, qr.series, qr.start, qr.end, &g, &qr.q, &fb, &nb);
+                    b = (tsdb_bucket *)fb;
                 } else if (qr.unit == 0) {
                     rc = tsdb_query_agg_ex(db, qr.series, qr.start, qr.end, qr.interval, &qr.q, &b, &nb);
                 } else {
@@ -4910,13 +5409,19 @@ static void handle_op(req *r)
         tsdb_bucket *b = NULL;
         size_t nb = 0;
         if ((rc = parse_bounds(p, len, &qr)) == 0) {
-            if ((qr.fields & TSDB_QFIELDS_APPROX) && atomic_load(&c->proto) < 17) {
+            if (((qr.fields & TSDB_QFIELDS_APPROX) && atomic_load(&c->proto) < 17) ||
+                (qreq_v18(r->op, &qr) && atomic_load(&c->proto) < 18)) {
                 rc = TSDB_ERR_INVALID;
             } else if (qr.fields & TSDB_SPREAD) {
                 tsdb_spread_bucket *sb = NULL;
                 rc = tsdb_query_spread_bounds(db, qr.series, qr.start, qr.end, qr.bounds, qr.nbounds, &qr.q, &sb,
                                               &nb);
                 b = (tsdb_bucket *)sb;
+            } else if (qr.fields & TSDB_QFIELDS_FIRST_LAST) {
+                tsdb_first_last_bucket *fb = NULL;
+                rc = tsdb_query_first_last_bounds(db, qr.series, qr.start, qr.end, qr.bounds, qr.nbounds, &qr.q, &fb,
+                                                  &nb);
+                b = (tsdb_bucket *)fb;
             } else {
                 rc = tsdb_query_bounds(db, qr.series, qr.start, qr.end, qr.bounds, qr.nbounds, &qr.q, &b, &nb);
             }
@@ -4939,6 +5444,8 @@ static void handle_op(req *r)
         break;
     case TSDB_OP_QUERY_MULTI: handle_multi(c, r); return;
     case TSDB_OP_QUERY_LATEST: handle_latest(c, r); return;
+    case TSDB_OP_FEED_SUBSCRIBE: handle_feed(c, r); return;
+    case TSDB_OP_FEED_INFO: handle_feed_info(c, r); return;
     case TSDB_OP_STATS_SERIES: handle_stats_series(c, r); return;
     case TSDB_OP_STATS_TENANTS: handle_stats_tenants(c, r); return;
     case TSDB_OP_DELETE_RANGE: {
@@ -6235,7 +6742,7 @@ static bool query_op(uint8_t op)
 {
     return op == TSDB_OP_QUERY_RAW || op == TSDB_OP_QUERY_VALUES || op == TSDB_OP_QUERY_BUCKETS ||
            op == TSDB_OP_QUERY_BOUNDS || op == TSDB_OP_QUERY_LTTB || op == TSDB_OP_QUERY_TWA ||
-           op == TSDB_OP_QUERY_MULTI;
+           op == TSDB_OP_QUERY_MULTI || op == TSDB_OP_QUERY_RESAMPLE;
 }
 
 /* Observe a completed request on the member its client is connected to (only when a hook observer is active). */
@@ -8952,7 +9459,7 @@ static void dispatch(conn *c)
     c->busy = true;
     c->run_id = r->id;
     c->run_op = r->op;
-    atomic_store(&c->cancel_running, r->cancelled);
+    atomic_store(&c->cancel_running, r->cancelled || (c->eof && r->op == TSDB_OP_FEED_SUBSCRIBE));
     pthread_mutex_lock(&workq.lock);
     if (workq.tail)
         workq.tail->next = r;
@@ -9071,6 +9578,8 @@ static void conn_close(conn *c)
 /* After the client's end of stream: close once every request has been answered. */
 static void finish_if_drained(conn *c)
 {
+    if (c->eof && c->busy && c->run_op == TSDB_OP_FEED_SUBSCRIBE)
+        atomic_store(&c->cancel_running, true); /* it would never be answered in full: nobody is there to stop it */
     if (c->eof && !c->closed && !c->busy && !c->q_head && !c->send_inflight &&
         (!c->tls || (c->sent == c->sending.len && !tsdb_tls_has_pending_out(c->tls))))
         conn_close(c);
@@ -10858,6 +11367,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                                    {"query-threads", required_argument, 0, 'q'},
                                    {"request-threads", required_argument, 0, 'L'},
                                    {"multi-max-rows", required_argument, 0, 'U'},
+                                   {"feed-streams", required_argument, 0, 0x160},
                                    {"lttb-max-threshold", required_argument, 0, 'W'},
                                    {"version", no_argument, 0, 'v'},
                                    {"compat", no_argument, 0, 0x12d},
@@ -11179,6 +11689,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         case 'T': send_timeout_s = (int)num_arg("send-timeout", optarg, 1, 86400); break;
         case 'q': o.query_threads = (int)num_arg("query-threads", optarg, 1, 4096); break;
         case 'L': o.request_threads = (int)num_arg("request-threads", optarg, 1, 4096); break;
+        case 0x160: feed_streams_max = (int)num_arg("feed-streams", optarg, 0, 200); break;
         case 'U': multi_max_rows = (uint64_t)num_arg("multi-max-rows", optarg, 1, LLONG_MAX); break;
         case 'W': lttb_max_threshold = (uint64_t)num_arg("lttb-max-threshold", optarg, 3, LLONG_MAX); break;
         case 'D': frame_timeout_s = (int)num_arg("frame-timeout", optarg, 1, 86400); break;
@@ -11676,7 +12187,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                         "             [--send-timeout 60] [--io auto|uring|epoll] [--verify-checksums] [--pin-index]\n"
                         "             [--metrics-port N|auto [--metrics-bind ADDR] [--metrics-ui]]\n"
                         "             [--max-request-memory MB] [--frame-timeout 60]\n"
-                        "             [--query-threads N] [--request-threads N] [--multi-max-rows N]\n"
+                        "             [--query-threads N] [--request-threads N] [--multi-max-rows N] [--feed-streams N]\n"
                         "             [--lttb-max-threshold 16777216]\n"
                         "             [--merge-idle-s 300|-1] [--flush-interval-ms 5000] [--buffer-rows 1048576] [--insert-zstd-level 0|-1|N]\n"
                         "             [--no-auth] [--login-timeout 10] [--exit-with-parent[=PID]]\n"
@@ -11871,6 +12382,20 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         }
         fprintf(stderr, "tsdbd: TSDB_ROUTE_MUTANT=%s\n", names[route_mutant]);
     }
+    if ((feed_mutant = getenv("TSDBD_FEED_MUTANT")) != NULL && *feed_mutant) {
+        static const char *const names[] = {"norights", "staleauth", "nocap", "nocancel", "nopark", "latepos",
+                                            "nofirstpos", "nomidpos", "posgroup", "nomem", "slowopen", "earlypos"};
+        size_t i = 0;
+        while (i < sizeof names / sizeof names[0] && strcmp(feed_mutant, names[i]))
+            i++;
+        if (i == sizeof names / sizeof names[0]) {
+            fprintf(stderr, "tsdbd: TSDBD_FEED_MUTANT=%s: no such mutant\n", feed_mutant);
+            return 2;
+        }
+        fprintf(stderr, "tsdbd: TSDBD_FEED_MUTANT=%s\n", feed_mutant);
+    }
+    if (getenv("TSDBD_TEST_FEED_POS_MS")) /* tests: 0, a position after every event */
+        feed_pos_ms = atoi(getenv("TSDBD_TEST_FEED_POS_MS"));
     if (getenv("TSDBD_FWD_MUTANT") && *getenv("TSDBD_FWD_MUTANT")) {
         static const char *const names[] = {"",        "fwdtwice", "fwdoldframe", "fwdunavonbreak", "fwdnouser",
                                             "fwdretry", "fwdnolease", "fwdnowait", "fwdauthlag",

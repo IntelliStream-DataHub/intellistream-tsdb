@@ -38,7 +38,7 @@ def _spawn_fake(handler):
 
 
 def test_constants():
-    assert tsdb_client.PROTOCOL_VERSION == 17
+    assert tsdb_client.PROTOCOL_VERSION == 18
     assert tsdb_client.SERIES_UNIQUE_TS == 1
     assert tsdb_client.VALUE_TYPES == ["float32", "float64", "int64", "bool", "state", "counter"]
 

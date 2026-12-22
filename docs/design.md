@@ -329,6 +329,39 @@ that cut granules; with the data in memtables, in overlapping parts with
 corrections, merged, and through a follower. `test_server` does the same over
 the network.
 
+## Values on a regular grid, first and last, and the value filter
+
+**Resampling** (`tsdb_query_resample`, `QUERY_RESAMPLE`, `src/resample.c`) returns one value for each time start, start +
+step, ... below the end. The methods are previous (last observation carried forward), nearest, linear, PCHIP and Akima.
+Their rules:
+
+- A time without an answer is null and still returned, so the result always has the shape of the grid: before the
+  first reading (nearest takes the first one there), after the last one (previous and nearest hold on) and next to a null
+  reading. `max_gap_ms` bounds this. For previous and nearest it is the distance from the time to the reading taken; for the
+  others it is the distance between the two readings around the time. A curve ends at such a place and begins anew after it.
+- Readings outside the range are used: previous needs one before it, linear one on each side, PCHIP two and Akima three
+  (its slope at a reading comes from the four segments around it). So the values do not depend on where the range
+  was cut. Deleted and expired rows are no readings.
+- Previous and nearest answer in the series' type; the others in float64, and not for bool and state. PCHIP uses the
+  Fritsch-Butland slopes (scipy's `PchipInterpolator`) and never leaves the range of the two readings around a time; Akima
+  is the method of 1970 (scipy's `Akima1DInterpolator`) and can overshoot. No FMA: every CPU gives the same bits.
+- At most 4 Mi times in a call.
+
+**First and last** (`tsdb_query_first_last`) add the earliest and the latest known value of each bucket, with their
+times. The granule index already keeps both ends of every granule for time-weighted averages, so whole granules are not
+decoded. Where the index cannot hold a value exactly (int64 from 2^53 on, states, NaN, a null at the end), the bucket's
+first or last granule is.
+
+**The value filter** (`tsdb_query_opts.filter`) keeps the rows whose value lies in a closed range. It works on what the
+query would see without it, so a value that was replaced does not come back because its successor fails the filter.
+A granule is judged by its minimum and maximum: outside the range it is skipped, inside it is answered from its
+statistics, otherwise it is decoded. NaN is in neither minimum nor maximum, so a granule that may hold one is decoded.
+Nulls and NaN never match, and bool and state series take equality only. Time-weighted averages and resampling
+have no filter, since a reading left out would give its time to its neighbours.
+
+Tests: `tests/test_qfeatures.c` compares all three with plain models over what `tsdb_query_values` returns, for every type,
+memtables, overlapping parts, deletes, retention and merged parts, with planted bugs that must be found.
+
 ## Time-weighted averages
 
 Sensors that report irregularly or only when their value changes make a plain

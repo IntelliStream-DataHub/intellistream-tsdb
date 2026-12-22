@@ -238,6 +238,7 @@ typedef struct qstats {
 extern __thread qstats *cur_qstats;
 extern __thread bool cur_qstats_probe; /* true during internal timestamp probes (A4d): never note lossy bounds */
 extern __thread uint32_t cur_qopt_flags; /* TSDB_QOPT_* for the calling thread's active query */
+extern __thread const tsdb_value_filter *cur_vfilter; /* its tsdb_query_opts.filter, NULL without one */
 static inline void qstats_max_double(atomic_uint_fast64_t *slot, double v, bool unshared)
 {
     if (!(v > 0.0))
@@ -696,6 +697,32 @@ static inline void agg_to_bucket(int type, const agg_state *a, tsdb_bucket *b)
         b->max = a->max;
     }
 }
+/* ---- the value filter (vfilter.c) ----
+ * A tsdb_value_filter in the terms of one series' type. It is applied to the rows a query would return without it:
+ * after last write wins, tombstones and retention, never before (an older value must not come back because the newer
+ * one does not match), so no granule may be skipped by its statistics where another source holds rows of its time. */
+typedef struct vfilter {
+    int type;
+    bool none;        /* no value of the type can match */
+    double lo, hi;    /* float32, float64 */
+    int64_t ilo, ihi; /* int64, counter, bool, state */
+} vfilter;
+/* false: not a filter (an unknown kind, a NaN end, min > max), whatever the series' type */
+bool vf_valid(const tsdb_value_filter *in);
+/* 0 with *use = f, or NULL when `in` filters nothing; TSDB_ERR_INVALID when the type cannot take it. */
+int vf_resolve(const tsdb_value_filter *in, int type, vfilter *f, const vfilter **use);
+/* What a granule's statistics (GW_STAT, GW_INT) say about its rows */
+enum { VF_NONE, VF_SOME, VF_ALL }; /* VF_ALL: every known value matches */
+int vf_class(const vfilter *f, const struct granule *g);
+bool vf_slot(const vfilter *f, uint64_t slot);
+/* Copies the matching rows of [0, n) to ts_out and v_out (which may be ts and v) and returns their number. */
+size_t vf_rows(const vfilter *f, const int64_t *ts, const void *v, size_t n, int64_t *ts_out, void *v_out);
+/* planted bugs of tests/test_qfeatures.c (--mutant) in the filter and the first and last values */
+extern int vf_test_mutant;
+enum { VF_MUT_REPLACED = 1, VF_MUT_ROUND, VF_MUT_NAN, VF_MUT_FLSTATS, VF_MUT_FLPRIO, VF_MUT_NOPLACE, VF_MUT_UNKNOWN,
+       VF_MUT_MODE, VF_MUT_EMPTY };
+/* The exact slot of a row whose value the granule index holds as the double d; false where it is not exact (ltab.c) */
+bool slot_of_double(int type, double d, uint64_t *slot);
 /* LTTB (query.c): the index of the point with the largest triangle area with a = (ax, ay) and the mean c of
  * the next bucket, the first of equal areas, 0 when none is a number. Points are slot bits (zero-extended) of
  * values that are points (no nulls, NaN or infinities); x is milliseconds since t0. */
@@ -1803,6 +1830,7 @@ typedef struct memtable {
     int64_t created_ms;
     uint64_t fno_lo, fno_hi; /* the smallest first and largest last number of the rows records it took; 0, 0: none */
     uint64_t fno_end;        /* a sealed memtable: the next number at its seal, the end of its segment (FNO bound) */
+    uint64_t fno_start;      /* a writer's: the next number when it became the active one, the start of its segment */
     struct ppos_mt *ppos;    /* an ec cluster volume's: base partition -> highest fno of its rows (src/ppos.h, r8d) */
 } memtable;
 
@@ -1813,13 +1841,20 @@ int mt_arena_mutant_parse(const char *name);
 void mt_arena_mutant_set(int mut);
 #endif
 
-/* Rows of one series copied out of a memtable: sorted, unique by ts; v in
- * slots of the series' type. */
+/* Rows of one series copied out of a memtable, or decoded out of a part around a deletion (snapshot_prepare): sorted
+ * by ts, those of one timestamp in the order they were written; v in slots of the series' type. */
 typedef struct mem_run {
     int64_t *ts;
     uint8_t *v;
     size_t n;
+    uint32_t at; /* the granule of its part that it begins with, which places it among the part's others; 0: a memtable's */
 } mem_run;
+
+/* Rows [lo, hi) of r, slots of w bytes: a view, with r's place */
+static inline mem_run mem_run_cut(const mem_run *r, size_t lo, size_t hi, size_t w)
+{
+    return (mem_run){r->ts + lo, r->v + lo * w, hi - lo, r->at};
+}
 
 typedef struct part_list {
     part **p;
@@ -1907,6 +1942,8 @@ bool wal_col_header_valid(const uint8_t *payload, size_t payload_len, uint32_t *
 int wal_col_decode(const uint8_t *payload, size_t payload_len, void *dctx, wal_col_rows *out);
 void wal_col_rows_free(wal_col_rows *r);
 size_t wal_record(const uint8_t *p, size_t avail, uint64_t seq, uint64_t off, wal_rec *r);
+bool wal_head_valid(const uint8_t *h, uint64_t seq, uint64_t off);
+size_t wal_rec_size(const uint8_t *h);
 void wal_reseal(uint8_t *rec, uint64_t seq, uint64_t off); /* tests: a record changed or moved, sealed again */
 /* Whether a valid record starts anywhere in p[from, len) (p at segment offset
  * base): then a bad record before it is damage, not a torn tail. */
@@ -2061,6 +2098,7 @@ void fno_slot_page(uint8_t *page, uint64_t next, uint64_t gen); /* 4096 bytes: a
 int fno_load(struct eng *db, uint64_t *next, uint64_t *gen, int *slot, bool *torn);
 int fno_require(struct eng *db, uint64_t v);
 #include "feed.h"
+#include "feedlog.h"
 void wal_row(const uint8_t *r, uint32_t *id, int64_t *ts, uint64_t *slot);
 int wal_commit(struct eng *db, uint64_t target);
 /* A leader (db->jr) and its commit point (design-cluster.md C7, 4.2, 5.1). Positions are log numbers: with the WAL on,
@@ -2503,6 +2541,9 @@ struct eng {
      * TSan reported as a race with eng_feed_enable's store (CI units 2f, 2026-12-05) */
     union { _Atomic bool feed_on; uint64_t feed_on_word_; };
     bool feed_req;            /* META said requires=feed at the open */
+    bool feed_upgrade;        /* the open: a feed of 0.13.0, whose log lacks direct commits (feed_open_numbers) */
+    pthread_rwlock_t feed_rw; /* feedlog.h: large writes against drops, enable and disable; outermost */
+    struct feed_replay *feed_rp; /* the open only: what the replay noted (feedlog.c) */
     bool replica_req;         /* META said requires=replica: only such a directory opens as a replica or a leader */
     bool leader_open;         /* opened by eng_open_leader (a promotion): until eng_leader_attach it is a writer with no
                                * jr, and decides nothing the replicas must carry out (a class switch: classes.c) */
@@ -2562,6 +2603,12 @@ struct eng {
     bool has_cleaner, cleaner_stop; /* cleaner_stop: feed_lock */
     uint64_t feed_removed_segs;     /* counters (feed_lock) */
     uint64_t feed_removed_bytes;
+    uint64_t feed_link_bytes; /* link_bytes (feedclean.c): written by the cleaner under feed_lock */
+    union { atomic_bool feed_seal_want; uint64_t feed_seal_want_word_; }; /* the cleaner asks the flusher for room */
+    /* the cleaner's alone, these three */
+    int64_t feed_scan_ms;
+    uint64_t feed_scan_newest;
+    bool feed_link_any;
     bool feed_enable_pending;       /* the open: the database has the feed on and this volume does not yet */
     feed_opts feed_new_opts;        /* ...with these options (the root's) */
     atomic_int_fast64_t clock_floor; /* now never goes below this */
@@ -2965,7 +3012,8 @@ extern void (*_Atomic merge_test_slot)(int ev, struct eng *db, const void *w, in
 enum { MERGE_MUT_NONE, MERGE_MUT_POLL, MERGE_MUT_LIFO };
 extern int merge_test_mutant;
 /* planted bugs of the round-to-nearest wrappers (fpmode.h; test_threads, test_levels --mutant) */
-enum { FP_MUT_TWA = 1, FP_MUT_PW, FP_MUT_X87, FP_MUT_IX, FP_MUT_COPY, FP_MUT_LTAB, FP_MUT_LTTB, FP_MUT_CLS, FP_MUT_GUARD, FP_MUT_OBS };
+enum { FP_MUT_TWA = 1, FP_MUT_PW, FP_MUT_X87, FP_MUT_IX, FP_MUT_COPY, FP_MUT_LTAB, FP_MUT_LTTB, FP_MUT_CLS, FP_MUT_GUARD, FP_MUT_OBS,
+       FP_MUT_RESAMPLE };
 extern int fp_test_mutant;
 size_t partition_part_count_locked(struct eng *db, int64_t partition);
 void db_parts_insert_locked(struct eng *db, part *p);
@@ -3243,6 +3291,25 @@ extern __thread qcuts *cur_cuts; /* the multi-series request this thread works f
 void qcuts_init(qcuts *cs);
 void qcuts_init_range(qcuts *cs, bool has_range, int64_t rstart, int64_t rend);
 void qcuts_free(qcuts *cs);
+/* The calling thread's cuts and cached route, put aside while a callback of the host runs, which may call tsdb again: a
+ * query of its own sees what was written since the cut, and leaves nothing of itself in the request's cuts (an engine of
+ * another database it opens and closes would be freed under them). */
+typedef struct host_scope {
+    qcuts *cuts;
+    route_cache *route;
+} host_scope;
+static inline host_scope host_enter(void)
+{
+    host_scope h = {cur_cuts, cur_route};
+    cur_cuts = NULL;
+    cur_route = NULL;
+    return h;
+}
+static inline void host_leave(host_scope h)
+{
+    cur_cuts = h.cuts;
+    cur_route = h.route;
+}
 uint64_t mem_prio(const snapshot *sn, size_t i);
 /* whether mem run i came from a memtable, not from part granules decoded around tombstones */
 bool mem_from_memtable(const snapshot *sn, size_t i);
@@ -3262,6 +3329,8 @@ typedef struct src {
     const part *p;   /* NULL for a memtable run */
     uint32_t gi, gj; /* granules still to load */
     uint64_t prio;   /* newer sources win on equal timestamps */
+    uint32_t at;     /* and of one part's sources (its granules, the runs decoded between them) the later one: the first
+                        granule. A series may hold many rows of one timestamp, and a granule's edge fall between them */
     bool loaded;
     size_t pos, n;   /* rows [pos, n) of ts/v are in range and unread */
     int64_t *ts;
@@ -3270,6 +3339,7 @@ typedef struct src {
     size_t w;        /* slot width */
     bool own;        /* ts/v are decode buffers owned by the cursor, */
     uint32_t cap;    /* of room for cap rows */
+    const struct vfilter *vf; /* granules without a match are not decoded: only for a source alone in its time */
 } src;
 void src_init_part(src *c, const part *p, uint32_t gi, uint32_t gj, int type);
 void src_init_mem(src *c, const mem_run *r, uint64_t prio, int type);
@@ -3349,6 +3419,15 @@ extern size_t local_twa_listed;  /* bounds local TWAs have listed so far (src/ca
 /* Buckets newest first with desc; at most limit non-empty ones (0: all), computing only about as many. */
 int eng_query_group(eng *db, uint32_t series, int64_t start, int64_t end, const bucketer *bk, bool desc,
                     size_t limit, tsdb_bucket **out, size_t *nout);
+/* the same with the first and the last value: tsdb_first_last_bucket results */
+int eng_query_first_last(eng *db, uint32_t series, int64_t start, int64_t end, const bucketer *bk, bool desc,
+                         size_t limit, tsdb_first_last_bucket **out, size_t *nout);
+/* the values of a regular grid (resample.c); the caller checked opts, and sent slots are the series' type or float64 */
+int eng_query_resample(eng *db, uint32_t series, int64_t start, int64_t end, int64_t step,
+                       const tsdb_resample_opts *opts, slot_fn fn, void *ctx);
+/* planted bugs of tests/test_qfeatures.c (--mutant) */
+extern int rs_test_mutant;
+enum { RS_MUT_GAP = 1, RS_MUT_DUP, RS_MUT_NOBEFORE, RS_MUT_CUTS };
 /* the same with the spread: tsdb_spread_bucket results */
 int eng_query_spread(eng *db, uint32_t series, int64_t start, int64_t end, const bucketer *bk, bool desc,
                      size_t limit, tsdb_spread_bucket **out, size_t *nout);
@@ -3374,6 +3453,9 @@ extern size_t bounds_checked; /* bounds that bounds_check has looked at so far (
 int bucketer_bounds(bucketer *bk, const int64_t *bounds, size_t n, bool checked);
 /* tsdb_query_bounds, tsdb_query_spread_bounds (kind TSDB_MULTI_SPREAD) and tsdb_query_twa_bounds (TSDB_MULTI_TWA,
  * opts unused, twa used) in one, with the bounds checked or not (volumes.c) */
+/* Whether o's filter suits the type of the series, for a call that ends before a query looks (it found no rows, and so
+ * has nothing to ask): 0 or TSDB_ERR_INVALID, as with rows. o may be NULL. */
+int query_filter_ok(tsdb *t, tsdb_sid series, const tsdb_query_opts *o);
 int query_bounds_of(tsdb *t, int kind, tsdb_sid series, int64_t start, int64_t end, const int64_t *bounds, size_t n,
                     bool checked, const tsdb_query_opts *opts, const tsdb_twa_opts *twa, void **out, size_t *nout);
 int64_t bucketer_key(const bucketer *bk, int64_t ts);    /* the bucket of ts */
@@ -3384,6 +3466,8 @@ int eng_query_twa(eng *db, uint32_t series, int64_t start, int64_t end, const bu
 int eng_optimize(eng *db);
 int eng_drop_before(eng *db, int64_t ts);
 int drop_retire(eng *db, int64_t ts); /* its part after the flush (also a replica's apply of a DROP) */
+/* The feed's open: a DROP marker's retire, done again (feedlog.c). seq: the marker's segment, block: its block. */
+int drop_redo(eng *db, uint64_t seq, uint64_t block, int64_t ts);
 int eng_get_stats(eng *db, tsdb_stats *st);
 int eng_get_volume_stats(eng *db, tsdb_volume_stats *vs);
 

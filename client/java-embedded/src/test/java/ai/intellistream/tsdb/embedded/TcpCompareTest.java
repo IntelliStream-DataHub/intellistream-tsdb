@@ -5,7 +5,10 @@ import ai.intellistream.tsdb.Column;
 import ai.intellistream.tsdb.Group;
 import ai.intellistream.tsdb.Latest;
 import ai.intellistream.tsdb.LatestOptions;
+import ai.intellistream.tsdb.MultiOptions;
 import ai.intellistream.tsdb.Order;
+import ai.intellistream.tsdb.ResampleMethod;
+import ai.intellistream.tsdb.ResampleOptions;
 import ai.intellistream.tsdb.TsdbClient;
 import ai.intellistream.tsdb.TsdbException;
 import ai.intellistream.tsdb.TwaOptions;
@@ -215,6 +218,18 @@ class TcpCompareTest {
                         sameExact("lttb of an unknown series " + u + " " + th, () -> points(tcp.queryLttb(u,
                                 Long.MIN_VALUE, Long.MAX_VALUE, th)), () -> points(db.queryLttb(u, Long.MIN_VALUE,
                                 Long.MAX_VALUE, th)));
+                /* resampling: an unknown series has no times, but the type the method gives (float64 for a curve) */
+                for (ResampleMethod m : ResampleMethod.values()) {
+                    ResampleOptions ro = ResampleOptions.of(m);
+                    for (long u : new long[] {ids[0], ids[1], ids[2], ids[3], (1L << 32) | 987_654, 987_654}) {
+                        String w = m + " of " + u;
+                        sameExact(w, () -> points(tcp.queryResample(u, T0, T0 + 600_000, 45_000, ro)),
+                                () -> points(db.queryResample(u, T0, T0 + 600_000, 45_000, ro)));
+                        sameExact(w + ", multi", () -> multi(tcp.queryResampleMulti(new long[] {u}, T0, T0 + 600_000,
+                                45_000, ro, MultiOptions.defaults())), () -> multi(db.queryResampleMulti(new long[] {u},
+                                T0, T0 + 600_000, 45_000, ro, MultiOptions.defaults())));
+                    }
+                }
                 var p = db.queryPoints(ids[0], Long.MIN_VALUE, Long.MAX_VALUE);
                 var q = tcp.queryPoints(ids[0], Long.MIN_VALUE, Long.MAX_VALUE);
                 assertArrayEquals(q.timestamps(), p.timestamps());
@@ -525,6 +540,10 @@ class TcpCompareTest {
             l.add(p.values().isNull(i) ? null : Double.doubleToRawLongBits(p.values().getDouble(i)));
         }
         return l;
+    }
+
+    private static Object multi(List<ai.intellistream.tsdb.SeriesResult<ValuePoints>> r) throws TsdbException {
+        return r.get(0).ok() ? points(r.get(0).get()) : "status " + r.get(0).status();
     }
 
     private static String read(Path p) {

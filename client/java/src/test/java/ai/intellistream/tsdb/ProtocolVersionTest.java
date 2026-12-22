@@ -42,8 +42,8 @@ class ProtocolVersionTest {
     @Test
     void aNewerServerIsAccepted() throws Exception {
         /* tsdbd answers the lower of both versions, so this is only a server that lies; the client does not mind */
-        try (FakeServer f = new FakeServer(17); TsdbClient c = TsdbClient.connect("127.0.0.1", f.port())) {
-            assertEquals(17, c.hello());
+        try (FakeServer f = new FakeServer(18); TsdbClient c = TsdbClient.connect("127.0.0.1", f.port())) {
+            assertEquals(18, c.hello());
         }
     }
 }

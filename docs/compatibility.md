@@ -9,16 +9,17 @@ protocol** (what tsdbd and its clients say to each other). Both have a version n
 | release version | the file `VERSION`, `tsdb.h` (`TSDB_VERSION`), `tsdbd --version`, `tsdb --version` | 0.13.0 |
 | disk format version (`disk`) | `FORMAT_VERSION` in `src/internal.h`, in the `META` and `MANIFEST` files | 13 (0.12.x wrote 11, 0.11.0 wrote 10, 0.10.x wrote 9, 0.9.0 and 0.9.1 wrote 8) |
 | metadata snapshot version (`meta`) | `META_SNAP_VERSION` in `server/meta.h`, in cluster snapshots and `meta.snap` | 14 |
-| peer protocol version (`peer`) | `PL_CL_VERSION` in `server/peerlink.h` (covers client ops too, via forwarding) | 14 |
-| wire protocol version | `TSDB_PROTOCOL_VERSION` in `include/tsdb_protocol.h`, answered to `HELLO` | 17 |
+| peer protocol version (`peer`) | `PL_CL_VERSION` in `server/peerlink.h` (covers client ops too, via forwarding) | 15 on main (0.13.0: 14) |
+| wire protocol version | `TSDB_PROTOCOL_VERSION` in `include/tsdb_protocol.h`, answered to `HELLO` | 18 on main (0.13.0: 17) |
 | oldest protocol spoken (the floor) | `TSDB_PROTOCOL_MIN` in `include/tsdb_protocol.h` | 16 |
-| embedded C ABI version | `TSDB_ABI_VERSION` in `include/tsdb.h`, `tsdb_abi_version()` | 9 |
-| compat triple (`disk meta peer`) | `src/compat_triple.h`, `tsdbd --compat`, `tsdb --compat` | `13 14 14` (`level 1`) |
+| embedded C ABI version | `TSDB_ABI_VERSION` in `include/tsdb.h`, `tsdb_abi_version()` | 10 on main (0.13.0: 9) |
+| compat triple (`disk meta peer`) | `src/compat_triple.h`, `tsdbd --compat`, `tsdb --compat` | `13 14 15` on main (0.13.0: `13 14 14`; `level 1`) |
 
 **What each release reads and speaks:**
 
 | release | reads disk format | wire protocol (floor) | embedded C ABI | clients it talks to |
 |---|---|---|---|---|
+| main (unreleased) | 13 | 18 (16) | 10 | protocol 16, 17 and 18 clients |
 | 0.13.0 | 13 (export/import from 0.12.x) | 17 (16) | 9 | protocol 16 and 17 clients |
 | 0.12.x | 11 | 16 (16) | 8 | protocol 16 only |
 | 0.11.0 | 10 | 15 (12) | 7 | clients and servers of protocol 12, 13, 14 and 15 |
@@ -26,6 +27,17 @@ protocol** (what tsdbd and its clients say to each other). Both have a version n
 | 0.10.0 | 9 (a format-8 database after `tsdb <dir> upgrade`, below) | 14 (12) | 7 | clients and servers of protocol 12, 13 and 14 |
 | 0.9.1 | 8 | 12 (12) | 3 | protocol 12 only |
 | 0.9.0 | 8 | 12 (12) | 3 | protocol 12 only |
+
+**After 0.13.0 (unreleased):** protocol 18 adds resampling, first and last values, the value filter and the change feed's
+two ops; everything of 17 is as it was. A new client sends none of these to an older server and answers
+`TSDB_ERR_INVALID` itself. The disk format is unchanged, with one exception: a database with the change feed on gets
+`requires=feedlog` in META, and 0.13.0 no longer opens it (`feed disable` with the new version takes the word away).
+
+A **cluster** needs a maintenance window for this step, not a rolling upgrade: servers forward client requests to each
+other, so protocol 18 also raises the peer protocol (14 to 15) and the compat triple to `13 14 15`, and servers of the
+two versions refuse each other. No data has to be converted: stop every `tsdbd`, install the new version everywhere,
+start them again and run `tsdb cluster upgrade finish` (the in-place case of
+[cluster-operations.md](cluster-operations.md#format-change)).
 
 0.10.0 changed the disk format (8 to 9), the wire protocol (12 to 14: 13 adds the HA reply bodies of docs/ha.md section
 15.4, 14 adds `QUERY_LATEST`) and the C ABI (3 to 7: the statistics, the latest table and the tenants added fields to

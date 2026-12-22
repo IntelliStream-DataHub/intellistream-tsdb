@@ -46,7 +46,98 @@ pub enum Order {
     Desc,
 }
 
-/// Order and limit for the queries: [`query_points`](crate::Client::query_points),
+/// A filter on the value (protocol version 18): only the rows whose value lies in the range take part in a query, as if
+/// the others were not there. Both ends are inclusive.
+///
+/// A raw query returns the matching rows, an aggregate is that of the matching rows, and a bucket without one is not
+/// returned. Nulls and NaN never match. Granules whose minimum and maximum lie outside the range are skipped without
+/// being decoded. Bool and state series can only be compared for equality ([`equals_int`](ValueFilter::equals_int): 0 or
+/// 1, or the state's code). Time-weighted averages and resampling take no filter.
+///
+/// ```
+/// use tsdb_client::{QueryOpts, ValueFilter};
+/// let hot = QueryOpts::asc().filter(ValueFilter::at_least(80.0));
+/// assert_eq!(hot.filter, Some(ValueFilter::Float { min: 80.0, max: f64::INFINITY }));
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub enum ValueFilter {
+    /// `min <= value <= max` as doubles; an infinite end is no bound. A NaN end or `min > max` is
+    /// [`Status::Invalid`](crate::Status::Invalid).
+    Float {
+        /// The smallest value that matches.
+        min: f64,
+        /// The largest value that matches.
+        max: f64,
+    },
+    /// `min <= value <= max` as int64, for bounds a double does not hold (from 2^53 on); `i64::MIN` and `i64::MAX` are
+    /// no bound.
+    Int {
+        /// The smallest value that matches.
+        min: i64,
+        /// The largest value that matches.
+        max: i64,
+    },
+}
+
+impl ValueFilter {
+    /// Values from `min` to `max`, both included.
+    pub fn between(min: f64, max: f64) -> Self {
+        ValueFilter::Float { min, max }
+    }
+
+    /// Values of at least `min`.
+    pub fn at_least(min: f64) -> Self {
+        ValueFilter::Float { min, max: f64::INFINITY }
+    }
+
+    /// Values of at most `max`.
+    pub fn at_most(max: f64) -> Self {
+        ValueFilter::Float { min: f64::NEG_INFINITY, max }
+    }
+
+    /// Exactly `v`.
+    pub fn equals(v: f64) -> Self {
+        ValueFilter::Float { min: v, max: v }
+    }
+
+    /// Integer values from `min` to `max`, both included.
+    pub fn between_int(min: i64, max: i64) -> Self {
+        ValueFilter::Int { min, max }
+    }
+
+    /// Exactly the integer `v`; for a bool series 0 or 1, for a state series the state's code.
+    pub fn equals_int(v: i64) -> Self {
+        ValueFilter::Int { min: v, max: v }
+    }
+
+    /// The wire record (`TSDB_FILTER_WIRE_REC`): the kind and both ends.
+    pub(crate) fn wire(&self) -> [u8; 17] {
+        let (kind, a, b) = match *self {
+            ValueFilter::Float { min, max } => (1, min.to_le_bytes(), max.to_le_bytes()),
+            ValueFilter::Int { min, max } => (2, min.to_le_bytes(), max.to_le_bytes()),
+        };
+        let mut r = [0; 17];
+        r[0] = kind;
+        r[1..9].copy_from_slice(&a);
+        r[9..].copy_from_slice(&b);
+        r
+    }
+}
+
+// By the bits of the ends, so that options that hold a filter can be compared and hashed.
+impl PartialEq for ValueFilter {
+    fn eq(&self, o: &Self) -> bool {
+        self.wire() == o.wire()
+    }
+}
+impl Eq for ValueFilter {}
+impl std::hash::Hash for ValueFilter {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.wire().hash(h);
+    }
+}
+
+/// Order, limit and value filter for the queries: [`query_points`](crate::Client::query_points),
 /// [`query_rows`](crate::Client::query_rows), [`query_group`](crate::Client::query_group),
 /// [`query_bounds`](crate::Client::query_bounds) and their streaming forms.
 ///
@@ -65,6 +156,8 @@ pub struct QueryOpts {
     /// Allow finer/unaligned buckets over summarized ranges by counting whole summary intervals
     /// (`TSDB_QOPT_APPROXIMATE`). Default `false`.
     pub approximate: bool,
+    /// Only the rows whose value matches (needs a server of protocol version 18); `None`: every row.
+    pub filter: Option<ValueFilter>,
 }
 
 impl QueryOpts {
@@ -75,7 +168,7 @@ impl QueryOpts {
 
     /// Descending, no limit.
     pub fn desc() -> Self {
-        QueryOpts { order: Order::Desc, limit: None, approximate: false }
+        QueryOpts { order: Order::Desc, ..QueryOpts::default() }
     }
 
     /// Sets the limit.
@@ -87,6 +180,12 @@ impl QueryOpts {
     /// Allow approximate whole-interval answers over summarized ranges (`TSDB_QOPT_APPROXIMATE`).
     pub fn approximate(mut self, yes: bool) -> Self {
         self.approximate = yes;
+        self
+    }
+
+    /// Only the rows whose value matches `f`.
+    pub fn filter(mut self, f: ValueFilter) -> Self {
+        self.filter = Some(f);
         self
     }
 
@@ -334,6 +433,118 @@ impl SpreadBucket {
     }
 }
 
+/// A [`Bucket`] with its first and last known value in time order (protocol version 18): `first`, `bucket.max`,
+/// `bucket.min` and `last` are the open, high, low and close of a candle, and [`delta`](FirstLastBucket::delta) is the
+/// change of a meter.
+///
+/// Nulls are skipped, NaN values are not. A bucket without known values has `first` and `last` NaN and the rest 0. For
+/// int64, counter and bool series `ifirst` and `ilast` are exact; for state series they are the codes and `first` and
+/// `last` are NaN.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FirstLastBucket {
+    /// Count, sum, min and max, as from the plain queries.
+    pub bucket: Bucket,
+    /// Timestamp of the first known value.
+    pub first_ts: i64,
+    /// Timestamp of the last known value.
+    pub last_ts: i64,
+    /// The first known value.
+    pub first: f64,
+    /// The last known value.
+    pub last: f64,
+    /// The first known value, exact, for int64, counter and bool series; a state's code.
+    pub ifirst: i64,
+    /// The last known value, exact, for int64, counter and bool series; a state's code.
+    pub ilast: i64,
+}
+
+impl FirstLastBucket {
+    /// `last - first`: how much the value changed from the bucket's first reading to its last.
+    pub fn delta(&self) -> f64 {
+        self.last - self.first
+    }
+
+    /// `ilast - ifirst`, exact, for int64 series (it wraps where the difference is no i64).
+    pub fn exact_delta(&self) -> i64 {
+        self.ilast.wrapping_sub(self.ifirst)
+    }
+
+    /// The start of this bucket window as a [`SystemTime`].
+    pub fn window_start(&self) -> SystemTime {
+        self.bucket.window_start()
+    }
+}
+
+/// How [`query_resample`](crate::Client::query_resample) makes a value between readings (`tsdb_resample_method`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ResampleMethod {
+    /// The last reading at or before the time.
+    #[default]
+    Previous = 0,
+    /// The reading nearest in time, the earlier of two equally near.
+    Nearest = 1,
+    /// On the straight line between the readings on either side.
+    Linear = 2,
+    /// A smooth curve that never leaves the range of the two readings around it (PCHIP).
+    Pchip = 3,
+    /// A smooth curve that follows bends more closely and may overshoot (Akima 1970).
+    Akima = 4,
+}
+
+/// Options of [`query_resample`](crate::Client::query_resample).
+///
+/// ```
+/// use tsdb_client::{ResampleMethod, ResampleOpts};
+/// let o = ResampleOpts::new(ResampleMethod::Linear).max_gap(60_000);
+/// assert_eq!(o.max_gap_ms, 60_000);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ResampleOpts {
+    /// Previous (the default), nearest, linear, PCHIP or Akima.
+    pub method: ResampleMethod,
+    /// Null where the readings are more than this far apart (for previous and nearest: the reading from the time);
+    /// 0: any distance.
+    pub max_gap_ms: i64,
+    /// Order of the times.
+    pub order: Order,
+    /// At most this many times, nulls included; `None` returns all of them, `Some(0)` none.
+    pub limit: Option<u64>,
+    /// Allow the answer over summarized ranges (`TSDB_QOPT_APPROXIMATE`). Default `false`.
+    pub approximate: bool,
+}
+
+impl ResampleOpts {
+    /// This method, no gap limit, ascending, no limit.
+    pub fn new(method: ResampleMethod) -> Self {
+        ResampleOpts { method, ..ResampleOpts::default() }
+    }
+
+    /// Sets the longest gap that is still bridged.
+    pub fn max_gap(mut self, ms: i64) -> Self {
+        self.max_gap_ms = ms;
+        self
+    }
+
+    /// Newest time first.
+    pub fn desc(mut self) -> Self {
+        self.order = Order::Desc;
+        self
+    }
+
+    /// Sets the limit.
+    pub fn limit(mut self, n: u64) -> Self {
+        self.limit = Some(n);
+        self
+    }
+
+    /// The order and limit as [`QueryOpts`].
+    #[doc(hidden)]
+    pub fn query_opts(&self) -> QueryOpts {
+        QueryOpts { order: self.order, limit: self.limit, ..QueryOpts::default() }
+    }
+}
+
 /// How a time-weighted average joins two readings (`tsdb_twa_method`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum TwaMethod {
@@ -428,7 +639,7 @@ impl TwaOpts {
     /// The order, limit, and approximate flag as [`QueryOpts`].
     #[doc(hidden)]
     pub fn query_opts(&self) -> QueryOpts {
-        QueryOpts { order: self.order, limit: self.limit, approximate: self.approximate }
+        QueryOpts { order: self.order, limit: self.limit, approximate: self.approximate, filter: None }
     }
 }
 

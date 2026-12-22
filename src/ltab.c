@@ -722,7 +722,7 @@ typedef struct lb_job {
 } lb_job;
 
 /* The value slot of the last row of granule g of p, from the index alone; false where it is not exact (L12). */
-static bool slot_of_last(int type, double d, uint64_t *slot)
+bool slot_of_double(int type, double d, uint64_t *slot)
 {
     switch (type) {
     case TSDB_FLOAT32: {
@@ -874,7 +874,7 @@ static int build_block(eng *db, ltab *t, uint32_t b0, uint32_t b1)
             } else {
                 bound = ts; /* dup/counter: an earlier non-null row may exist at ts */
             }
-        } else if (slot_of_last(type, gb.tw_last, &slot)) {
+        } else if (slot_of_double(type, gb.tw_last, &slot)) {
             unknown = false;
         }
         if (unknown) {
@@ -909,7 +909,7 @@ static void *build_thread(void *arg)
 }
 
 /* The opening thread takes blocks too: the entries' float32 values are widened (gx_load's GK_F32, which DAZ would
- * zero) and narrowed back (slot_of_last) at round-to-nearest, as on the helpers, which tsdb_thread_create starts at
+ * zero) and narrowed back (slot_of_double) at round-to-nearest, as on the helpers, which tsdb_thread_create starts at
  * it, whatever the opener's mode; the opener's mode put back (fpmode.h). noinline: see there. */
 static __attribute__((noinline)) void build_here_body(lb_job *j) { build_thread(j); }
 

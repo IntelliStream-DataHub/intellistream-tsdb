@@ -11,7 +11,8 @@
  * that opened the database (the mode is per thread, and a new thread inherits its creator's).
  *
  * So every entry of the block layer that does such arithmetic (block_encode_f32, block_encode_vals,
- * block_decode_f32, block_decode_vals, and block_encode_ts, whose entropy estimates pick a transform) runs with round-to-nearest and puts the caller's mode back:
+ * block_decode_f32, block_decode_vals, and block_encode_ts, whose entropy estimates pick a transform) runs with round-to-nearest and
+ * puts the caller's mode back:
  *
  *     fp_mode m = fp_nearest();  ...  fp_restore(m);
  *
@@ -29,14 +30,16 @@
  * Beyond the block layer, the same holds for every place that computes stored or answered float arithmetic: the part
  * writer's granule statistics and TWA areas (pw_emit), the index's derived areas (gix_encode_parsed), a merge's copied
  * entries (pw_copy_load), the latest table's build (latest_build), a series' class decisions from its rate
- * (decide_fresh_ex, cls_flush_guard, cls_observe), the bucket, spread, TWA and LTTB queries (eng_query_group,
- * eng_query_spread, eng_query_twa, eng_query_lttb; tsdb_query_multi and the bounds forms reach them). Each of those
- * sets the mode itself, on the thread that calls it; every thread the engine starts (tsdb_thread_create and
- * tsdb_thread_create_attr, compat.h) starts at the defaults. The scheduler's helper jobs (agg_worker, dense_worker,
+ * (decide_fresh_ex, cls_flush_guard, cls_observe), the bucket, spread, TWA, LTTB and resampling queries (eng_query_group,
+ * eng_query_spread, eng_query_first_last, eng_query_twa, eng_query_lttb, eng_query_resample; tsdb_query_multi and the bounds
+ * forms reach them) and the value filter's comparisons, of every query that takes one (vfilter.c; src_no_match in query.c):
+ * with denormals-are-zero a subnormal value would pass for 0. Each of those sets the mode itself, on the thread that
+ * calls it; every thread the engine starts (tsdb_thread_create and tsdb_thread_create_attr, compat.h) starts at the
+ * defaults. The scheduler's helper jobs (agg_worker, dense_worker,
  * twa_worker) and latest_build's threads RELY on that: they have no wrapper of their own, so a helper started any
  * other way would compute in the mode of the thread that opened the database (test_threads' cases with the database
  * opened in another mode catch it). For the flusher, the merges and anything added later it is defence in depth.
- * A host callback (LTTB's) runs in the host's mode again.
+ * A host callback (LTTB's, a resampling's) runs in the host's mode again.
  *
  * Not covered, on purpose: the statistics' estimates (stats_tenant.c hll_estimate, stats_hot.c residency scaling) are
  * integers rounded from doubles, which a mode can move only at an exact half; and merge selection (merge.c, log1p) on

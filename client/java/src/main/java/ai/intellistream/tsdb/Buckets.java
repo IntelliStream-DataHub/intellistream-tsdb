@@ -6,7 +6,7 @@ import java.util.Objects;
 
 /**
  * The buckets of a query over many series ({@link TsdbClient#queryBucketsMulti}, {@code querySpreadMulti},
- * {@code queryTwaMulti}): one bucket over the whole range, fixed intervals (the same for every series or one per
+ * {@code queryFirstLastMulti}, {@code queryTwaMulti}): one bucket over the whole range, fixed intervals (the same for every series or one per
  * series), calendar periods in a time zone, or bounds given by the caller.
  */
 public final class Buckets {

@@ -17,7 +17,9 @@ use ::tsdb_client as tc;
 use tc::ValueType;
 
 use crate::arrays::{BucketsMany, agg_queries, inserts, many_cols, points_list, range_queries, with_batches};
-use crate::{closed, connect, connect_options_full, latest, multi, opts, retry_budget, stats, to_pyerr};
+use crate::{
+    Types, closed, connect, connect_options_full, float32, latest, multi, opts_ex, retry_budget, seen, stats, to_pyerr,
+};
 
 /// A pool of connections to tsdbd for batch calls that use them all at once.
 ///
@@ -105,6 +107,11 @@ impl Pool {
             }
         }
         Ok(out.into_iter().map(|r| r.expect("looked up")).collect())
+    }
+
+    /// For value_filter().
+    fn seen_types(&self, py: Python<'_>, ids: &[u64]) -> PyResult<Types> {
+        self.types(py, ids)?.into_iter().map(|r| seen(r).map_err(|e| to_pyerr(py, e))).collect()
     }
 }
 
@@ -213,7 +220,7 @@ impl Pool {
     /// Raises:
     ///     TsdbError: The lowest failing query's error; its index attribute is
     ///         that query's position, and every query below it succeeded.
-    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None))]
+    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, filter = None))]
     fn query_raw_many<'py>(
         &self,
         py: Python<'py>,
@@ -222,8 +229,10 @@ impl Pool {
         end: Option<&Bound<'_, PyAny>>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let (o, q) = (opts(order, limit)?, range_queries(series, start, end)?);
+        let o = opts_ex(order, limit, false, filter, float32)?;
+        let q = range_queries(series, start, end)?;
         let p = self.with(py, |p| p.query_points_many(&q, o))?;
         points_list(py, p)
     }
@@ -319,7 +328,7 @@ impl Pool {
     }
 
     /// As Client.query_values_multi() (on one of the connections).
-    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", numpy = None))]
+    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, filter = None, threads = 0, max_rows = 0, errors = "raise", numpy = None))]
     #[allow(clippy::too_many_arguments)]
     fn query_values_multi(
         &self,
@@ -329,6 +338,7 @@ impl Pool {
         end: Option<&Bound<'_, PyAny>>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         threads: u16,
         max_rows: u64,
         errors: &str,
@@ -337,12 +347,13 @@ impl Pool {
         self.multi(
             py,
             multi::Req::new(multi::Kind::Values, series, start, end, order, limit, threads, max_rows, errors)?
+                .filter(filter, |ids| self.seen_types(py, ids))?
                 .numpy(numpy),
         )
     }
 
     /// As Client.query_lttb_multi() (on one of the connections).
-    #[pyo3(signature = (series, threshold, start = None, end = None, *, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", numpy = None))]
+    #[pyo3(signature = (series, threshold, start = None, end = None, *, order = "asc", limit = None, filter = None, threads = 0, max_rows = 0, errors = "raise", numpy = None))]
     #[allow(clippy::too_many_arguments)]
     fn query_lttb_multi(
         &self,
@@ -353,6 +364,7 @@ impl Pool {
         end: Option<&Bound<'_, PyAny>>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         threads: u16,
         max_rows: u64,
         errors: &str,
@@ -361,14 +373,53 @@ impl Pool {
         self.multi(
             py,
             multi::Req::new(multi::Kind::Lttb, series, start, end, order, limit, threads, max_rows, errors)?
+                .filter(filter, |ids| self.seen_types(py, ids))?
                 .threshold(threshold)
                 .numpy(numpy),
         )
     }
 
+    /// As Client.query_resample_multi() (on one of the connections).
+    #[pyo3(signature = (series, start, end, step_ms, *, method = "previous", max_gap_ms = 0, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", approximate = false, numpy = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_resample_multi(
+        &self,
+        py: Python<'_>,
+        series: &Bound<'_, PyAny>,
+        start: &Bound<'_, PyAny>,
+        end: &Bound<'_, PyAny>,
+        step_ms: i64,
+        method: &str,
+        max_gap_ms: i64,
+        order: &str,
+        limit: Option<u64>,
+        threads: u16,
+        max_rows: u64,
+        errors: &str,
+        approximate: bool,
+        numpy: Option<bool>,
+    ) -> PyResult<Py<multi::Many>> {
+        self.multi(
+            py,
+            multi::Req::new(
+                multi::Kind::Resample,
+                series,
+                Some(start),
+                Some(end),
+                order,
+                limit,
+                threads,
+                max_rows,
+                errors,
+            )?
+            .resample(step_ms, method, max_gap_ms, approximate)?
+            .numpy(numpy),
+        )
+    }
+
     /// As Client.query_buckets_multi() (on one of the connections).
     #[pyo3(signature = (series, start = None, end = None, interval_ms = None, *, unit = None, count = 1,
-                        timezone = None, bounds = None, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
+                        timezone = None, bounds = None, order = "asc", limit = None, filter = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_buckets_multi(
         &self,
@@ -383,19 +434,21 @@ impl Pool {
         bounds: Option<&Bound<'_, PyAny>>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         threads: u16,
         max_rows: u64,
         errors: &str,
         approximate: bool,
     ) -> PyResult<Py<multi::Many>> {
         let q = multi::Req::new(multi::Kind::Buckets, series, start, end, order, limit, threads, max_rows, errors)?
+            .filter(filter, |ids| self.seen_types(py, ids))?
             .approximate(approximate);
         self.multi(py, q.buckets(interval_ms, unit, count, timezone, bounds)?)
     }
 
     /// As Client.query_spread_multi() (on one of the connections).
     #[pyo3(signature = (series, start = None, end = None, interval_ms = None, *, unit = None, count = 1,
-                        timezone = None, bounds = None, order = "asc", limit = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
+                        timezone = None, bounds = None, order = "asc", limit = None, filter = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
     #[allow(clippy::too_many_arguments)]
     fn query_spread_multi(
         &self,
@@ -410,12 +463,43 @@ impl Pool {
         bounds: Option<&Bound<'_, PyAny>>,
         order: &str,
         limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
         threads: u16,
         max_rows: u64,
         errors: &str,
         approximate: bool,
     ) -> PyResult<Py<multi::Many>> {
         let q = multi::Req::new(multi::Kind::Spread, series, start, end, order, limit, threads, max_rows, errors)?
+            .filter(filter, |ids| self.seen_types(py, ids))?
+            .approximate(approximate);
+        self.multi(py, q.buckets(interval_ms, unit, count, timezone, bounds)?)
+    }
+
+    /// As Client.query_first_last_multi() (on one of the connections).
+    #[pyo3(signature = (series, start = None, end = None, interval_ms = None, *, unit = None, count = 1,
+                        timezone = None, bounds = None, order = "asc", limit = None, filter = None, threads = 0, max_rows = 0, errors = "raise", approximate = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_first_last_multi(
+        &self,
+        py: Python<'_>,
+        series: &Bound<'_, PyAny>,
+        start: Option<&Bound<'_, PyAny>>,
+        end: Option<&Bound<'_, PyAny>>,
+        interval_ms: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+        count: u32,
+        timezone: Option<&Bound<'_, PyAny>>,
+        bounds: Option<&Bound<'_, PyAny>>,
+        order: &str,
+        limit: Option<u64>,
+        filter: Option<&Bound<'_, PyAny>>,
+        threads: u16,
+        max_rows: u64,
+        errors: &str,
+        approximate: bool,
+    ) -> PyResult<Py<multi::Many>> {
+        let q = multi::Req::new(multi::Kind::FirstLast, series, start, end, order, limit, threads, max_rows, errors)?
+            .filter(filter, |ids| self.seen_types(py, ids))?
             .approximate(approximate);
         self.multi(py, q.buckets(interval_ms, unit, count, timezone, bounds)?)
     }
