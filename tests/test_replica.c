@@ -7518,6 +7518,8 @@ static void case_leader_guards(void)
     snprintf(rd, sizeof rd, "%s_relog", x.ldir);
     CHECK_EQ(wal_relog(ld, rd, &rows), TSDB_ERR_INVALID);
     CHECK_EQ(rows, 0);
+    CHECK_EQ(wal_relog(x.rep, rd, &rows), 0); /* a replica writes nothing, its log is the leader's: no such directory */
+    CHECK_EQ(rows, 0);
     ljob a = {.db = ld, .s = 0, .t0 = 0, .n = 7};
     pthread_t ta, tf;
     pthread_create(&ta, NULL, ljob_main, &a);

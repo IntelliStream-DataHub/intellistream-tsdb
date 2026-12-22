@@ -1092,7 +1092,10 @@ static int load_parts(eng *db, bool read_only, uint64_t min_block)
             strcmp(name, FNO_FILE ".tmp") == 0 || strcmp(name, "MANIFEST.tmp") == 0 ||
             strcmp(name, "SERIES.tmp") == 0 || strcmp(name, FEED_FILE ".tmp") == 0 ||
             strcmp(name, FEEDSLOTS_FILE ".tmp") == 0 || strcmp(name, "LOSSY.tmp") == 0 ||
-            strcmp(name, "CLOCK.tmp") == 0) { /* an interrupted fno_create, clk_create, `tsdb upgrade` or feed file */
+            strcmp(name, "CLOCK.tmp") == 0 || strcmp(name, WAL_RELOG_TMP) == 0 ||
+            strcmp(name, SESS_RELOG) == 0 || wal_relog_name(name)) {
+            /* an interrupted fno_create, clk_create, `tsdb upgrade` or feed file, or a wal_relog that never came to its
+             * RELOG (wal_relog_finish has run) */
             if (!read_only)
                 unlinkat(db->dirfd, name, 0);
             continue;
@@ -1441,6 +1444,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         rc = TSDB_ERR_INVALID;
         goto fail;
     }
+    if (!ro && (rc = wal_relog_finish(db->dirfd, dir)) != 0) /* before SESSIONS and any segment is read */
+        goto fail;
     if ((rc = feed_open_reconcile(db, feed_want, &feed_wanted)) != 0)
         goto fail;
     if ((rc = series_open(&db->series, db->dirfd, "SERIES", ro, db->opt.fsync)) != 0 ||
@@ -1457,8 +1462,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         }
         if ((rc = sess_tab_load(db->sess, db->dirfd)) != 0)
             goto fail;
-        if (old_eng && old_eng->sess)
-            sess_tab_merge(db->sess, old_eng->sess);
+        if (old_eng && (rc = sess_tab_merge(db->sess, old_eng->sess)) != 0)
+            goto fail;
     }
     db->series.before_append = jr_dict_series; /* a leader's marker first (jr_markers); nothing without one */
     db->series.before_arg = db;
@@ -1621,9 +1626,11 @@ fail:
 
 /* Stops and joins the threads of the engine, which then does nothing on its own: for a volume that is about to be
  * opened again (ha.md 15.5), so no thread of the old engine writes beside the new one. No flush: what was durable
- * is in the WAL, which the new open replays. A thread inside a hung call keeps this waiting: no deadline. */
+ * is in the WAL, which the new open replays. A thread inside a hung call keeps this waiting: no deadline. There is no
+ * way back into service, and the close of a halted engine writes nothing (eng_hands_off). */
 void eng_halt(eng *db)
 {
+    atomic_store(&db->halted, true);
     if (db->has_flusher) {
         pthread_mutex_lock(&db->buf_lock);
         db->flusher_stop = true;
@@ -1741,10 +1748,12 @@ int eng_close(eng *db)
         pthread_join(db->follower, NULL);
     }
     feed_cleaner_stop(db); /* before the final flush and wal_close: it unlinks and syncs the directory */
-    /* a retired engine writes nothing: its replacement owns the directory */
+    const bool hands_off = eng_hands_off(db);
     bool deposed = eng_jr(db) && atomic_load(&db->lead_deposed) && eng_test_mutant != MUT_LEADER_CLOSE_FLUSH;
-    if (!db->opt.read_only && db->active && !db->retiring && !deposed)
+    if (!db->opt.read_only && db->active && !hands_off && !deposed)
         rc = eng_flush(db);
+    else if (hands_off && !db->retiring)
+        rc = eng_check(db); /* a failed engine's close fails, halted or not */
 
     pthread_mutex_lock(&db->lock);
     atomic_store(&db->stop, true);
@@ -1772,7 +1781,7 @@ int eng_close(eng *db)
     for (size_t i = 0; i < db->ntails; i++)
         mt_unref(db->tails[i].m);
     db->ntails = 0;
-    if (db->dirfd >= 0 && !db->opt.read_only && !db->retiring)
+    if (db->dirfd >= 0 && !db->opt.read_only && !hands_off)
         graveyard_purge(db, false); /* the rest is collected at the next open */
     if (eng_test_close_hook)
         eng_test_close_hook(db);
@@ -1786,7 +1795,7 @@ int eng_close(eng *db)
         series_close(&db->series);
     if (db->states.file)
         series_close(&db->states);
-    if (db->ret_fd != -2 && !db->opt.read_only && !db->retiring && rc == 0)
+    if (db->ret_fd != -2 && !db->opt.read_only && !hands_off && rc == 0)
         (void)ret_clock_close(db, clk_log_now); /* every reader of the clock is joined: CLOCK gets the newest now (a
                                                  * failure loses nothing for the next writer: its now never passed
                                                  * clk_durable; a read-only open takes the lead off, design.md) */

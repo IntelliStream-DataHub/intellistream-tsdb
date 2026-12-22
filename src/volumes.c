@@ -376,11 +376,13 @@ static void paths_free(char **p, size_t n)
  * or crashed add of the same directory leaves) stay allowed. */
 static bool engine_file_name(const char *name)
 {
-    static const char *const fixed[] = {"STATES", "RETENTION", "CLASSES", "LOSSY", "META.tmp", "CLOCK", "CLOCK.tmp"};
+    static const char *const fixed[] = {"STATES", "RETENTION", "CLASSES", "LOSSY", "META.tmp", "CLOCK", "CLOCK.tmp",
+                                        WAL_RELOG_FILE, WAL_RELOG_TMP, SESS_FILE, SESS_RELOG};
     for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++)
         if (strcmp(name, fixed[i]) == 0)
             return true;
-    return wal_file_name(name) || part_file_name(name) || part_tmp_name(name) || intent_file_name(name) ||
+    return wal_file_name(name) || wal_relog_name(name) || part_file_name(name) || part_tmp_name(name) ||
+           intent_file_name(name) || sess_tmp_name(name) ||
            (strncmp(name, "retired_", 8) == 0 && part_file_name(name + 8)) ||
            /* R7: an .ec part, its temporary, a retired one, a settle's source */
            ec_file_name(name) || ec_tmp_name(name) || ec_retired_name(name) || settled_part_name(name);
@@ -1150,12 +1152,63 @@ int tsdb_open(const char *dir, const tsdb_options *opts, tsdb **out)
     return 0;
 }
 
+/* What a halted engine holds in memory and the storage may not have (ha.md 15.5 step 3): the names, then the rows, back in
+ * their own segments. Nothing here changes what the engine knows, so it can be done again. */
+static int volume_save(eng *old, const char *path, tsdb_volume_report *rep)
+{
+    old->saved = false;
+    int rc = wal_verify_tail(old, path);
+    if (rc == 1) {
+        rep->wal_mismatch = 1;
+        rc = 0;
+    }
+    /* The names before the rows: a log that names a series SERIES lacks does not open, and a server that dies between
+     * the two would leave exactly that. */
+    const bool late = eng_test_mutant == MUT_RELOG_LATEDICTS;
+    if (rc == 0 && !late)
+        rc = reval_dicts(old, path, &rep->series_repaired, &rep->states_repaired);
+    /* async WAL: rows past wal_durable were acknowledged and exist only in memory, and the tail of the log matches
+     * whatever the storage did: the open would drop them. Always carry them over. And once an attempt has begun to write
+     * the log again, every later one does, matching tail or not: what the last one left may count (RELOG) and be damaged. */
+    if (rc == 0 && (rep->wal_mismatch || (old->wal_enabled && old->opt.wal_sync_ms > 0) ||
+                    (old->relogging && eng_test_mutant != MUT_RELOG_ONCE))) {
+        old->relogging = true;
+        rc = wal_relog(old, path, &rep->relogged_rows);
+    }
+    if (rc == 0 && late)
+        rc = reval_dicts(old, path, &rep->series_repaired, &rep->states_repaired);
+    old->saved = rc == 0;
+    return rc;
+}
+
+/* A volume whose reopen failed is closed for good: what the attempt had not yet written goes into the log now, for the
+ * next open. It cannot be flushed into parts: the attempt may have made parts of the same rows already. */
+static int volume_save_last(tsdb *t, uint32_t vol)
+{
+    eng *e = t->vols[vol];
+    if (!e || !atomic_load(&e->halted) || e->saved || eng_jr(e) || eng_test_mutant == MUT_HALT_NOSAVE)
+        return 0;
+    tsdb_volume_report rep;
+    memset(&rep, 0, sizeof rep);
+    int rc = vol ? volume_dir_check(t, t->paths[vol], vol, NULL) : 0; /* the root has no ROOT_ID (only tests halt it) */
+    if (rc == 0)
+        rc = volume_save(e, t->paths[vol], &rep);
+    if (rc)
+        fprintf(stderr, "tsdb: %s: closed after it could not be opened again, and what its memory held could not be written "
+                        "(%s): the last writes may be missing\n", t->paths[vol], tsdb_strerror(rc));
+    return rc;
+}
+
 int tsdb_close(tsdb *t)
 {
     if (!t)
         return 0;
     int rc = 0;
     tier_quiesce(t->tier); /* R7: no settle runs on an engine being closed */
+    for (size_t i = 0; i < t->nvols; i++) {
+        int r = volume_save_last(t, (uint32_t)i);
+        rc = rc ? rc : r;
+    }
     for (size_t i = 0; i < t->nvols; i++) {
         int r = eng_close(t->vols[i]);
         rc = rc ? rc : r;
@@ -3391,6 +3444,9 @@ int tsdb_volume_resume(tsdb *t, size_t vol)
 {
     pthread_rwlock_wrlock(&t->lock);
     int rc = vol < t->nvols && t->vols[vol] ? 0 : TSDB_ERR_INVALID;
+    /* a reopen that failed has stopped this engine for good, and its log may be gone: only a reopen helps */
+    if (rc == 0 && atomic_load(&t->vols[vol]->halted) && eng_test_mutant != MUT_HALT_RESUME)
+        rc = TSDB_ERR_INVALID;
     if (rc == 0)
         atomic_store_explicit(&t->vols[vol]->quiesced, false, memory_order_release);
     pthread_rwlock_unlock(&t->lock);
@@ -3569,16 +3625,8 @@ int tsdb_volume_reopen(tsdb *t, size_t vol, tsdb_volume_report *report)
     reval_part *exp = NULL;
     size_t nexp = 0;
     int rc = reval_capture(old, &exp, &nexp);
-    if (rc == 0 && (rc = wal_verify_tail(old, path)) == 1) {
-        rep->wal_mismatch = 1;
-        rc = wal_relog(old, path, &rep->relogged_rows);
-    } else if (rc == 0 && old->wal_enabled && old->opt.wal_sync_ms > 0) {
-        /* async WAL: rows past wal_durable were acknowledged and exist only in memory, and the tail of the log
-         * matches whatever the storage did: the open would drop them. Always carry them over. */
-        rc = wal_relog(old, path, &rep->relogged_rows);
-    }
     if (rc == 0)
-        rc = reval_dicts(old, path, &rep->series_repaired, &rep->states_repaired);
+        rc = volume_save(old, path, rep);
     eng *e = NULL;
     reval_check chk = {.x = exp, .nx = nexp};
     uint32_t tlgen = 0;

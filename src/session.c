@@ -454,10 +454,10 @@ void sess_tab_wait_pins_below(struct sess_tab *st, uint64_t fno_end)
     pthread_mutex_unlock(&st->mu);
 }
 
-void sess_tab_merge(struct sess_tab *dst, struct sess_tab *src)
+int sess_tab_merge(struct sess_tab *dst, struct sess_tab *src)
 {
     if (!dst || !src || dst == src)
-        return;
+        return 0;
     pthread_mutex_lock(&src->mu);
     size_t cnt = src->count;
     struct {
@@ -476,12 +476,13 @@ void sess_tab_merge(struct sess_tab *dst, struct sess_tab *src)
     }
     pthread_mutex_unlock(&src->mu);
     if (!snap)
-        return;
+        return cnt ? TSDB_ERR_NOMEM : 0;
     pthread_mutex_lock(&dst->mu);
     for (size_t i = 0; i < n; i++)
         record_locked(dst, snap[i].session, snap[i].high_seq, snap[i].mask);
     pthread_mutex_unlock(&dst->mu);
     free(snap);
+    return 0;
 }
 
 static int read_exact(int fd, uint8_t *buf, size_t len)
@@ -516,9 +517,15 @@ int sess_tab_load(struct sess_tab *st, int dirfd)
 {
     if (!st || dirfd < 0)
         return 0;
-    int fd = openat(dirfd, SESS_FILE, O_RDONLY | O_CLOEXEC);
+    int rc = sess_tab_load_from(st, dirfd, SESS_FILE);
+    return rc == TSDB_ERR_NOTFOUND ? 0 : rc;
+}
+
+int sess_tab_load_from(struct sess_tab *st, int dirfd, const char *name)
+{
+    int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
-        return errno == ENOENT ? 0 : TSDB_ERR_IO;
+        return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
     struct stat sb;
     if (fstat(fd, &sb) != 0) {
         close(fd);
@@ -691,7 +698,7 @@ int sess_tab_save_to(struct sess_tab *st, int dirfd, const char *name, bool fsyn
 
 bool sess_tmp_name(const char *name)
 {
-    const char *pref = SESS_FILE ".tmp.";
+    const char *pref = strncmp(name, SESS_RELOG, strlen(SESS_RELOG)) == 0 ? SESS_RELOG ".tmp." : SESS_FILE ".tmp.";
     size_t plen = strlen(pref);
     if (strncmp(name, pref, plen) != 0)
         return false;

@@ -7,9 +7,10 @@
  * acknowledged data, and a plain reopen would replay what it has and say nothing. The volume is therefore opened
  * again only after these checks, which the engine's own threads cannot have changed (they are halted):
  *   - the last durable WAL record is read again, byte for byte (wal_verify_tail); if it is not there, the rows the
- *     memory holds go into a new segment first (wal_relog), so the open that follows replays them;
+ *     memory holds are written again into their segments (wal_relog), so the open that follows replays them;
  *   - SERIES and STATES hold every id the engine handed out: entries the server lost are appended again with their
- *     names before anything else opens the files (a lost entry would give an id another name, and a client holding
+ *     names, before the rows (a kill in between must not leave rows of ids that no file names: an open refuses them) and
+ *     before anything else opens the files (a lost entry would give an id another name, and a client holding
  *     it would write into the wrong series); a prefix that differs is damage and fails;
  *   - after the open, every part that was live must be there, or lie inside the block range of a part that is (a
  *     merge that finished while the engine was stopped). Nothing else counts: a merge the storage took back brings

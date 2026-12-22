@@ -504,7 +504,10 @@ static void test_engine_names_in_volume(const char *base)
     CHECK(mkdir(vol, 0755) == 0);
     static const char *const names[] = {"STATES", "RETENTION", "CLASSES", "wal_0000000000000001.log",
                                         "p1_2_3_0.part", "p-1_2_3_0.part", "tmp_1_2.part", "txn_1_2.intent",
-                                        "retired_p1_2_3_0.part", "META.tmp", "CLOCK", "CLOCK.tmp"};
+                                        "retired_p1_2_3_0.part", "META.tmp", "CLOCK", "CLOCK.tmp",
+                                        "wal_0000000000000001.relog", "wal_0000000000000001.relog.tmp", "RELOG",
+                                        "RELOG.tmp", "SESSIONS", "SESSIONS.relog", "SESSIONS.tmp.1.2",
+                                        "SESSIONS.relog.tmp.1.2"};
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
         snprintf(p, sizeof p, "%s/%s", vol, names[i]);
         write_file(p, "the user's\n");

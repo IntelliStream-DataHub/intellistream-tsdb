@@ -356,8 +356,12 @@ static int cmp_part_order(const void *x, const void *y)
 /* Planted mutations for tests/test_replica.c (0 = none, 1 = old sequential tail walk, 2 = one tail past 2^40) and
  * tests/test_tier.c (3 = rosettledfallback: a listed .part is not looked for under settled_; 4 = roemptyview: a listed
  * part under no name is taken for a newer MANIFEST to come, for as long as it lasts, and an open returns with no view;
- * 5 = rogonereset: the patience for a missing part starts again at every other name that goes missing). */
+ * 5 = rogonereset: the patience for a missing part starts again at every other name that goes missing) and
+ * tests/test_relog.c (6 = readon: a segment that the writer wrote again is read on at the old offset; 7 = headguess: so
+ * is one whose start cannot be read; 8 = standstill: one that held markers alone is not read from its new start; 9 =
+ * sameino: one that begins with the same record is taken for the same file). */
 int follow_test_mutant;
+int follow_test_head_eio; /* tests/test_relog.c: so many reads of a segment's start fail */
 /* tests/test_tier.c rosettle (4): called on the reader's thread at each attempt that misses a listed part, before it
  * is judged, so the test changes which part is missing between two attempts, never inside one (a toggle on a timer
  * let a slow attempt find each part at its own moment, and the open succeeded: TSan on 4 busy CPUs, 2026-12-05) */
@@ -388,7 +392,38 @@ static int open_listed_part(eng *db, const char *name, part **out)
 static int tail_segment_fd(eng *db, wal_tail *t, int fd, const char *name)
 {
     struct stat st;
-    if (fstat(fd, &st) != 0 || (uint64_t)st.st_size <= t->off) {
+    if (fstat(fd, &st) != 0 || (t->off && st.st_size < WAL_HDR)) {
+        close(fd);
+        return 0;
+    }
+    /* A writer that came back from a storage outage wrote the segment again (wal_relog): the same name, another file, its
+     * rows in another order and in records of another size. Read on at our offset, it could show rows we have a second time.
+     * What we read stays as it is until MANIFEST, which comes with the end of that reopen, says that parts hold it.
+     * A segment that held markers alone gave us no row: then the new file is read from its start. (Such a number comes back
+     * without an outage too: a writer that closes removes the segment, and the next one may take its number.) */
+    if (t->off && follow_test_mutant != 6) {
+        uint8_t head[WAL_HDR];
+        ssize_t got = pread(fd, head, sizeof head, 0);
+        if (follow_test_head_eio && got > 0)
+            follow_test_head_eio--, got = -1, errno = EIO;
+        if (got != (ssize_t)sizeof head && follow_test_mutant != 7) { /* not knowing is no reason to read on */
+            fprintf(stderr, "tsdb: follower: reading the start of %s: %s\n", name, got < 0 ? strerror(errno) : "short read");
+            close(fd);
+            return TSDB_ERR_IO;
+        }
+        /* The inode too: written again in the same millisecond, a first record with the same rows is the same record. */
+        if (got == (ssize_t)sizeof head &&
+            (memcmp(head, t->head, sizeof head) != 0 || (st.st_ino != t->ino && follow_test_mutant != 9))) {
+            if (t->m->rows || follow_test_mutant == 8) {
+                close(fd);
+                return 0;
+            }
+            t->off = t->bad_off = 0;
+            t->bad_since = 0;
+            t->reported = false;
+        }
+    }
+    if ((uint64_t)st.st_size <= t->off) {
         close(fd);
         return 0;
     }
@@ -543,6 +578,10 @@ static int tail_segment_fd(eng *db, wal_tail *t, int fd, const char *name)
             t->reported = true;
             rc = TSDB_ERR_CORRUPT;
         }
+    }
+    if (t->off == 0 && pos) {
+        memcpy(t->head, buf, sizeof t->head);
+        t->ino = st.st_ino;
     }
     t->off += pos;
     free(buf);

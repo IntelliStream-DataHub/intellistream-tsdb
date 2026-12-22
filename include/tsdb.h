@@ -1535,13 +1535,15 @@ void tsdb_set_abandon_flag(const volatile int *flag);
  * the volume's engine any more (timeout_ms < 0: no deadline; a call stuck in a hung system call keeps this waiting):
  * 0 idle, 1 not within the time. tsdb_volume_reopen: on a quiesced, idle volume stops the engine's threads, checks
  * the storage against its memory (below), opens the directory again (the WAL is replayed, the lock is kept) and swaps
- * the new engine in, with the volume no longer quiesced unless it is diverged; on an error the old engine stays quiesced and the call can be repeated. tsdb_volume_resume ends a
- * quiesce without a reopen. */
+ * the new engine in, with the volume no longer quiesced unless it is diverged; on an error the old engine stays quiesced
+ * and the call can be repeated. tsdb_volume_resume ends a quiesce without a reopen; after a reopen that failed once it had
+ * stopped the engine's threads it returns TSDB_ERR_INVALID: only a reopen that works, or tsdb_close and tsdb_open, bring the
+ * volume back. tsdb_close then writes what the memory still holds into the log, and returns an error when it cannot. */
 int tsdb_volume_quiesce(tsdb *db, size_t vol);
 int tsdb_volume_idle(tsdb *db, size_t vol, int timeout_ms);
 /* What tsdb_volume_reopen found when it compared the memory of the stopped engine with the storage (ha.md 15.5 step 3,
  * 4): wal_mismatch: the last durable WAL record was not on the storage as written (a rolled-back server), so the
- * rows memory held (relogged_rows) went into a new segment first; series_repaired, states_repaired: entries of SERIES
+ * rows memory held (relogged_rows) were written into the log again first; series_repaired, states_repaired: entries of SERIES
  * and STATES the storage had lost, appended again from memory; lost_parts, lost_part_rows: parts that were listed and
  * are gone, and not merged into others (their rows are lost; a merge the storage took back counts as lost: its
  * sources are there, but an overwrite or delete merged into its output is not); lost_log_bytes: bytes of RETENTION and

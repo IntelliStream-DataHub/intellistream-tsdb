@@ -51,6 +51,19 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
 
 ### Fixed
 
+- **Rows twice, or lost, after an outage and a power cut.** When a volume came back from a storage outage, `tsdbd
+  --health-domain` (and `tsdb_volume_reopen`) wrote the rows it had in memory into a new WAL segment and then removed the old
+  ones. A power cut or a kill in between left both: a counter then counted those rows twice, and a series that keeps several
+  rows per time held them twice. Series with one row per time were not affected. A second attempt after a failed reopen
+  truncated the new segment first, so a power cut there could lose rows that no other file held. The new files are now
+  written beside the old ones and take their places all at one moment, so a row is in one file whenever the power goes. A
+  flush that had failed after naming its parts is no longer replayed into them either.
+- **Other ways that reopen did harm when it was cut short.** An idempotent write that a client sent again afterwards could be
+  applied twice. When the reopen failed and the server or program then stopped cleanly, the rows it held in memory could be
+  written a second time beside those that the failed attempt had already stored. Where the storage had torn
+  more than one WAL segment, or had also lost entries of `SERIES`, the volume could be left so that it did not open again.
+  `tsdb_volume_resume` now refuses a volume whose reopen failed (`TSDB_ERR_INVALID`): its log and its threads are gone, only
+  a reopen or a restart brings it back.
 - Java client: `TsdbClient.queryRaw` with a consumer failed on a chunk larger than its first buffer, and a bounds request
   whose bounds filled the send buffer exactly failed with `BufferOverflowException`.
 

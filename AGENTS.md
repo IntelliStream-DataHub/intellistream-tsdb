@@ -1363,8 +1363,8 @@ cgroup, so `nice` does not keep your work out of its way.
   **A segment of markers alone** (large writes only) is sealed by the flusher once a minute, or when the cleaner asks
   (`wal_seal_markers`, `feed_seal_want`), else no limit reaches it (`noseal`); retained_bytes counts the parts that only the
   feed's links hold. A record-less segment is unlinked (`keepempty`). **A re-log** (`wal_relog`, a reopen after an outage)
-  loses the markers, so the volume gets a new `feed_id`, and FNO is raised first (`relogsame`); `feedlog` goes from META before
-  the new segment exists, else a crash beside both segments gives every row twice under one `feed_id` (`reloglate`).
+  loses the markers, so the volume gets a new `feed_id` (`relogsame`); `feedlog` goes from META before the first segment is
+  replaced, else a crash after that leaves a log without its commits' markers under the old `feed_id` (`reloglate`).
   `requires=feedlog` says the log has all this; a volume with `feed` alone gets a new `feed_id`. tsdbd serves a stream on
   a parked worker (`worker_waits`), checks the rights of every record (`feed_accept`), and a client never resends
   FEED_SUBSCRIBE. Once a login ended, no position and no event may follow (what it was refused is behind them: `latepos`),
@@ -1922,15 +1922,47 @@ cgroup, so `nice` does not keep your work out of its way.
   and refuses a quiesced volume with `TSDB_ERR_UNAVAILABLE`; `tsdb_volume_quiesce`, `_idle` (waits for refs to reach
   0, with no deadline when asked: a call stuck in NFS cannot be interrupted), `_reopen`, `_resume`. A reopen halts the
   old engine (`eng_halt`: joins the flusher and merges, no flush), checks what is on disk against what it remembers
-  (`tsdb_volume_report`: WAL tail by checksum through a fresh `O_DIRECT` read, then a re-log of the memtable into a new
-  segment when it does not match; SERIES and STATES repaired from memory; parts gone and not merged into others are
+  (`tsdb_volume_report`: WAL tail by checksum through a fresh `O_DIRECT` read, then a re-log of the memtables into their own
+  segments when it does not match, below; SERIES and STATES repaired from memory; parts gone and not merged into others are
   `lost_parts`, as is a RETENTION or CLASSES shorter than the engine's, `lost_log_bytes`; a merge the storage took back
   counts as lost too; the volume is left quiesced, DIVERGED, until `tsdb_volume_resume`, and tsdbd keeps it so until a
   restart), opens a new engine on a dup of
   the old lock fd (the flock is never released) and swaps it under the wrlock; the old engine is retired, never
   freed with its name strings (`kept_names`). Never retry the failed fsync of the old fds: only a reopen that replays
   from disk is trusted. The re-log writes rows up to `wal_durable` in sync mode (rows past it were never acknowledged)
-  and every memtable row with `wal_sync_ms > 0` (acknowledged by contract). A request parked on a stuck volume is
+  and every memtable row with `wal_sync_ms > 0` (acknowledged by contract). **A row is in one segment only, at every
+  moment** (`wal_relog`): each memtable's segment is written again under its own number into `wal_<seq>.relog`, and
+  SESSIONS (the idempotent writes, whose records go with the old segments) into `SESSIONS.relog`; all of it and the
+  directory is synced, and then **`RELOG`**, a list of them, gets its name: the one commit point. Before it the old
+  files are the log (an open removes the new ones), after it the new ones are: each is renamed over the old one, the
+  directory synced, `RELOG` unlinked, the directory synced again. A writer's open finishes a `RELOG` before it reads
+  SESSIONS or any segment (`wal_relog_finish`, which syncs the directory first: the name it found may be in the page
+  cache only); it checks every file of the set before the first gets its name, and damage fails the open with nothing
+  changed. The next attempt of the same process never needs the last one's files: it writes all of them again from
+  memory (always, once one attempt has: `relogging`), each under a `.relog.tmp` name until it is whole and synced, so
+  that a `RELOG` that stands lists whole files at every moment. Never rows in a further segment beside the old ones,
+  which a power cut between the two steps replays both (a counter then counts twice, a series with several rows per
+  time holds them twice; so it was up to 0.13.0), and never SESSIONS on its own: before the rows it calls a write
+  applied whose row is gone, after them a resent one is applied twice. The number stays because of the parts: a flush
+  that failed after its renames is skipped by the replay only through its segment's number. The records keep to the
+  segment's range of `fno`, a marker (`MK_NOW`) ends it, so the numbers never go back; a follower compares the first
+  record of a segment it has read from (`tail_segment_fd`) and reads on in a replaced one only after the next
+  MANIFEST, or at once when it has shown no row of it (one whose start cannot be read is an error, never "unchanged";
+  another inode is another file, whatever it begins with). SERIES and STATES are repaired before (rows of an id that
+  no file names do not open); SESSIONS is added to the one on the disk (a reopen that failed may have replayed a write
+  that was refused here), which is `SESSIONS.relog` where an NFS rename over SESSIONS ended halfway. A Linux NFS
+  client replaces a file it has open in two requests (to `.nfsXXXX`, then the rename): the engine closes its own
+  descriptor first, and `RELOG` covers a crash in between. With the feed on, a reopen that failed after its replay has
+  renamed the segments: the `fwal_` name goes, or it stays for ever. A segment without a row starts with a marker at
+  its first number, from where the open looks for the links of commits that are gone. A leader refuses a re-log; a
+  replica has none to write (`wal_enabled` is off). **A halted engine never comes back and never flushes**
+  (`eng_halt`, `halted`, `eng_hands_off`): a reopen that failed may have replayed its rows into parts, so
+  `tsdb_volume_resume` refuses it and `tsdb_close` writes what only the memory holds into the log
+  (`volume_save_last`), or returns an error. `tests/test_relog.c`: a power loss at every step of a reopen
+  (`--no-cuts`: all but that), mutants `newseg nosync nodirsync noendsync noend readon headguess standstill nofinish
+  keepopen latedicts sealforget refused nosess oldsess sessfirst keepfwal nofirst direct cached dropbad sessbad
+  sessgone once sameino haltflush haltnosave haltresume`. A request
+  parked on a stuck volume is
   abandoned through `tsdb_set_abandon_flag` (a thread-local pointer set by the request's thread): `mem_insert` checks it
   before the WAL append (after the fence wait), `parts_publish` and `delete.c` check it under `publish_lock` before
   `parts_commit` (never inside `parts_commit`: a flush carries other writers' acknowledged rows); a helper thread that

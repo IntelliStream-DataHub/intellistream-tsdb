@@ -964,8 +964,8 @@ static void test_volumes(void)
     tsdb_feed_close(f);
     CHECK(tsdb_close(db) == 0);
 
-    /* back from an outage: what the memory held is written to a new segment and the old ones go, commits' markers with
-     * them. The feed cannot go on across that, and says so. */
+    /* back from an outage: what the memory held is written into its segments again, without the commits' markers that were
+     * in them. The feed cannot go on across that, and says so. */
     o.wal_sync_ms = 20;
     db = with_volume(dir, vdir, &o, id, &far);
     CHECK(put(db, far, 0, 0, 10, 1) == 0 && put(db, far, 0, 5, 200, 2) == 0 && put(db, far, 0, 0, 3, 3) == 0);
@@ -1006,7 +1006,7 @@ static void test_volumes(void)
     CHECK(tsdb_feed_next(f, 0, &e) == 0 && e.kind == TSDB_FEED_ROWS && e.n == 100 && tsdb_feed_next(f, 0, &e) == TSDB_ERR_STOPPED);
     tsdb_feed_close(f);
     tsdb_close(db);
-    /* ... nor when the power went while the old segments and the new one were both there */
+    /* ... nor when the power went after a segment was replaced and before the open that follows */
     sh("rm -rf '%s'%s", vdir, "");
     sh("mv '%s' '%s'", relog_img, vdir);
     CHECK(tsdb_open(dir, &o, &db) == 0);

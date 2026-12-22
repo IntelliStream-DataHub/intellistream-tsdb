@@ -97,7 +97,12 @@ enum { MUT_NONE = 0, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MARKER_ROWS, MUT_
        MUT_WTAIL_SORT_NO_MAX, MUT_REPLICA_OPEN_DROP_FLUSH, MUT_REPLICA_DROP_LATE_SAVE,
        MUT_CLOCK_NOLOAD, MUT_CLOCK_NOSYNC, MUT_CLOCK_LOWER, MUT_CLOCK_NOCLAMP, MUT_CLOCK_LEADONFLOOR,
        MUT_CLOCK_NOHEADROOM, MUT_CLOCK_FATAL, MUT_CLOCK_NOEXACT, MUT_CLOCK_NOFAILOVERCLAMP,
-       MUT_CLOCK_FAILOVERDRIFT };
+       MUT_CLOCK_FAILOVERDRIFT,
+       MUT_RELOG_NEWSEG, MUT_RELOG_NOSYNC, MUT_RELOG_NODIRSYNC, MUT_RELOG_NOEND, MUT_RELOG_NOFINISH, MUT_RELOG_KEEPOPEN,
+       MUT_RELOG_NOENDSYNC, MUT_RELOG_REFUSED, MUT_RELOG_NOSESS, MUT_RELOG_LATEDICTS, MUT_RELOG_KEEPFWAL,
+       MUT_RELOG_NOFIRST, MUT_RELOG_OLDSESS, MUT_RELOG_SESSFIRST, MUT_RELOG_DIRECT, MUT_RELOG_CACHED, MUT_RELOG_DROPBAD,
+       MUT_RELOG_SESSBAD, MUT_RELOG_SESSGONE, MUT_RELOG_ONCE,
+       MUT_HALT_FLUSH, MUT_HALT_NOSAVE, MUT_HALT_RESUME, MUT_SEAL_FORGET };
 extern int eng_test_mutant;
 extern int (*eng_test_retire_fail)(const char *name); /* memtable.c: a test plants a failed unlink/rename */
 extern int eng_test_flusher_fail; /* db.c: tests: the next n flusher thread starts fail */
@@ -2279,6 +2284,9 @@ typedef struct wal_tail {
     uint64_t seq;
     memtable *m; /* contents guarded by buf_lock */
     uint64_t off; /* bytes of the segment consumed */
+    /* its first record's header and its inode, once consumed: others there are another file (wal_relog) */
+    uint8_t head[WAL_HDR];
+    ino_t ino;
     uint64_t bad_off;  /* a bad record seen here, with valid ones after it, */
     int64_t bad_since; /* since then (monotonic ms) */
     bool reported;
@@ -2850,6 +2858,9 @@ struct eng {
     struct tlist *tl;       /* the tenant list the sweeper is to count by (stats_priv.h), under tl_mu */
     pthread_mutex_t tl_mu;  /* a leaf */
     bool retiring;        /* eng_close keeps the names of the dictionaries (eng_retire) */
+    bool saved;           /* halted, and since then all it holds in memory was found or put in the volume's files */
+    bool relogging;       /* halted, and an attempt to open the volume again began to write the log again */
+    union { atomic_bool halted; uint64_t halted_word_; }; /* eng_halt ran: no thread of its own, never in service again */
     pthread_mutex_t fail_lock; /* innermost; held only to fill fail_msg */
     pthread_mutex_t dir_sync_lock; /* eng_sync_dir; inside every lock but fail_lock */
     pthread_cond_t dir_sync_cv;    /* group-commit waiters for eng_sync_dir */
@@ -3113,7 +3124,18 @@ int eng_close(eng *db);
 int eng_retire(eng *db, pthread_mutex_t *mu, char ***kept, size_t *nkept, size_t *capkept);
 /* Recovery of a halted engine (revalidate.c, ha.md 15.5 step 3 and 4); see tsdb_volume_reopen. */
 int wal_verify_tail(eng *db, const char *dir); /* 0 intact, 1 the storage lost what was durable, <0 error */
-int wal_relog(eng *db, const char *dir, uint64_t *rows); /* the rows memory holds into a new segment */
+int wal_relog(eng *db, const char *dir, uint64_t *rows); /* each memtable's segment, written again from memory */
+#define WAL_RELOG_FILE "RELOG" /* from here on the files it lists are the log: wal_<seq>.relog, SESSIONS.relog */
+#define WAL_RELOG_TMP "RELOG.tmp"
+#define SESS_RELOG SESS_FILE ".relog"
+bool wal_relog_name(const char *name); /* wal_<seq>.relog, and .relog.tmp until it is whole and synced */
+int wal_relog_finish(int dirfd, const char *dir); /* a writer's open: a set that RELOG names takes its names */
+extern void (*eng_test_relog_rename)(int dirfd, const char *to); /* tests: just before a segment is replaced */
+/* tests: a re-log fails at this step, once: the sync after RELOG got its name, the rename of the second segment, the sync
+ * after RELOG is gone */
+enum { RELOG_FAIL_NAMED = 1, RELOG_FAIL_HALFWAY, RELOG_FAIL_DONE };
+extern int eng_test_relog_fail;
+extern void (*eng_test_rest_write)(eng *db); /* tests: just before the rest of a sealed segment is written */
 typedef struct reval_part {
     char name[96];
     int64_t partition;
@@ -3132,6 +3154,14 @@ typedef struct reval_check {
 void reval_check_open(const eng *neu, void *arg);
 void reval_logs(const eng *old, const eng *neu, uint64_t *lost_bytes);
 void eng_halt(eng *db);
+/* The close of this engine leaves the directory as it is: another engine has it (a retired one's), or an open that failed
+ * in the end may have replayed the log already (a halted one's), and what this one still has in memory would be written
+ * beside the same rows. What only the memory holds goes into the log instead, which an open takes once (volume_save,
+ * src/volumes.c). Without a WAL no open can have taken the rows, so they are flushed as ever. */
+static inline bool eng_hands_off(const eng *db)
+{
+    return db->retiring || (atomic_load(&db->halted) && db->wal_enabled && eng_test_mutant != MUT_HALT_FLUSH);
+}
 /* A new engine for the directory of `old` (halted, closed afterwards by eng_retire) that takes over its lock.
  * `check(neu, arg)`, when given, runs on the opened engine before its merge and flush threads start: the only moment
  * its parts list is read without a lock and still the one the storage held. */
@@ -3198,8 +3228,9 @@ void sess_tab_unpin(struct sess_tab *st, uint64_t fno);
 void sess_tab_commit_pin(struct sess_tab *st, uint64_t fno, const uint8_t session[16], uint64_t seq);
 uint64_t sess_tab_min_pin(struct sess_tab *st);
 void sess_tab_wait_pins_below(struct sess_tab *st, uint64_t fno_end);
-void sess_tab_merge(struct sess_tab *dst, struct sess_tab *src);
-int sess_tab_load(struct sess_tab *st, int dirfd);
+int sess_tab_merge(struct sess_tab *dst, struct sess_tab *src); /* 0, TSDB_ERR_NOMEM: nothing merged */
+int sess_tab_load(struct sess_tab *st, int dirfd); /* no file: 0 */
+int sess_tab_load_from(struct sess_tab *st, int dirfd, const char *name); /* no file: TSDB_ERR_NOTFOUND */
 int sess_tab_save(struct sess_tab *st, int dirfd, bool fsync);
 int sess_tab_save_eng(struct eng *db, bool fsync);
 int sess_tab_save_to(struct sess_tab *st, int dirfd, const char *name, bool fsync);

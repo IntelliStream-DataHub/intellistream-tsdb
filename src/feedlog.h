@@ -88,10 +88,11 @@ enum { FL_MUT_NONE = 0, FL_MUT_NO_RECOVER, FL_MUT_INTENT_EARLY, FL_MUT_NO_LINK, 
        FL_MUT_KEEP_EMPTY, FL_MUT_NO_SEAL, FL_MUT_RELOG_SAME, FL_MUT_RELOG_LATE, FL_MUT_LINKS_CACHED,
        FL_MUT_GONE_COUNTED };
 extern int feedlog_test_mutant;
-extern void (*feedlog_test_hook)(void); /* tests: a commit's marker is durable, its parts are not listed yet; a re-log's
-                                           segment is durable, those it replaces are still there */
+extern void (*feedlog_test_hook)(void); /* tests: a commit's marker is durable, its parts are not listed yet; a re-log has
+                                           renamed a new segment over the old one */
 
-/* The reader (feedread.c). feed_read_wake: wal_durable moved on. feed_volume_ref: the engine of a volume, referenced; NULL while it is quiesced (volumes.c). */
+/* The reader (feedread.c). feed_read_wake: wal_durable moved on. feed_volume_ref: the engine of a volume, referenced;
+ * NULL while it is quiesced (volumes.c). */
 struct tsdb;
 struct tsdb_feed;
 void feed_read_wake(void);

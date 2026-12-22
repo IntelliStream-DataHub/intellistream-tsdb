@@ -3200,9 +3200,12 @@ static void wal_rotate_locked(eng *db, memtable *m, uint64_t seq, int fd, struct
 
 /* The rest of the old segment: a part will hold its rows, but until then the segment is what makes them durable. The
  * writer role held, no other lock. */
+void (*eng_test_rest_write)(eng *db);
 static int wal_rest_write(eng *db, struct wal_rest *r)
 {
     int rc = 0;
+    if (eng_test_rest_write)
+        eng_test_rest_write(db);
     if (db->wal_enabled) {
         rc = wal_write_sync(db, r->fd, r->seq, &r->off, r->buf, r->len, r->upto);
         close(r->fd);
@@ -3284,6 +3287,17 @@ int wal_seal_markers(eng *db)
             rc = fno_require(db, m->fno_end);
         if (rc == 0)
             wal_unlink_upto(db, m->wal_seq, m->fno_end, NULL);
+    }
+    /* The engine failed with the segment perhaps half written, and a row may have gone into the next one meanwhile: an open
+     * takes that for damage (wal_check_order). The memtable stays in the list, as a flush that failed leaves its own, so
+     * that a volume which comes back from its outage writes this segment again too (wal_relog). */
+    if (m && eng_check(db) && eng_test_mutant != MUT_SEAL_FORGET) {
+        pthread_mutex_lock(&db->lock);
+        pthread_mutex_lock(&db->buf_lock);
+        db->flushing[db->nflushing++] = m; /* the list was empty, and flush_lock is held since */
+        m = NULL;
+        pthread_mutex_unlock(&db->buf_lock);
+        pthread_mutex_unlock(&db->lock);
     }
     wal_segment_unmake(db, seq, fd);
     pthread_mutex_unlock(&db->flush_lock);
@@ -4142,8 +4156,8 @@ void wal_close(eng *db)
         db->wal_fd = -1;
         /* a replica's log is the leader's: no empty segment is dropped, no exact next number stored (a cut can still
          * lower the log end after a reopen) */
-        if (!db->rp && db->active && db->active->rows == 0 && db->nflushing == 0 && !eng_check(db) && !db->retiring &&
-            !lead_closing(db)) {
+        if (!db->rp && db->active && db->active->rows == 0 && db->nflushing == 0 && !eng_check(db) &&
+            !eng_hands_off(db) && !lead_closing(db)) {
             /* a clean close holds the exact next number; an empty segment carries none, so FNO must before it goes */
             if (fno_require(db, db->fno_next) == 0) {
                 char name[64];
@@ -4160,9 +4174,9 @@ void wal_close(eng *db)
     }
     /* not a deposed leader's: its log end may be above the commit point, which a replica_cut takes back (FNO above the
      * log end fails a replica's open) */
-    if (db->sess && db->dirfd >= 0 && !db->opt.read_only && !eng_check(db) && !db->retiring && !lead_closing(db))
+    if (db->sess && db->dirfd >= 0 && !db->opt.read_only && !eng_check(db) && !eng_hands_off(db) && !lead_closing(db))
         (void)sess_tab_save_eng(db, db->opt.fsync);
-    if (db->wal_enabled && !eng_check(db) && !db->retiring && !lead_closing(db))
+    if (db->wal_enabled && !eng_check(db) && !eng_hands_off(db) && !lead_closing(db))
         fno_require(db, db->fno_next); /* a failure fails the engine; the segments stay and the open finds the end */
     for (size_t i = 0; i < db->nflushing; i++)
         mt_unref(db->flushing[i]);
@@ -4285,12 +4299,337 @@ int wal_verify_tail(eng *db, const char *dir)
     return rc;
 }
 
-/* Writes the rows the halted engine holds in memory (its flushing memtables, oldest first, then the active one;
- * rows past what was durable only where the WAL is not synced per write: there they were acknowledged, in sync mode they were not) into a new
- * segment after the last one, on new descriptors, and syncs it and the directory. The open that follows replays it
- * after every older segment, so a row it holds wins over an older copy and nothing the memory knew is missing.
- * The failed descriptors are never used: what they report proves nothing (ha.md 15.5 step 4).
- * A row at timestamp INT64_MAX is not carried (a memtable range is half open). */
+/* The log of a halted engine, written again from its memory: the open that follows replays it, so nothing the memory
+ * knew is missing (ha.md 15.5 step 4). The failed descriptors are never used: what they report proves nothing.
+ *
+ * Each memtable's own segment is replaced, under its own number, by a file with its rows, and SESSIONS by the table of the
+ * idempotent writes (session.c), whose records go with the old segments. All of it counts at one moment: the new files are
+ * written beside the old ones (wal_<seq>.relog, SESSIONS.relog) and synced, then RELOG, which lists them, gets its name.
+ * Until that is on the disk the old files are the log, and an open removes the new ones. From then on the new ones are:
+ * each is renamed over the old one, and RELOG goes last, once the renames are on the disk; a writer's open that finds RELOG
+ * goes on where it stopped, before it reads any of these files (wal_relog_finish). So whatever a power cut leaves, a row is
+ * in one segment only, and an idempotent write is known as applied exactly when its rows are there: with the rows alone, a
+ * client that sends it again has it applied twice; with the table alone it is told that they are there, and they are not.
+ * (Up to 0.13.0 all rows went to one new segment and the old ones were unlinked afterwards. A power cut in between left
+ * both, and the rows of counters and of series that keep several rows per timestamp came back twice.) What follows from
+ * that:
+ *  - a flush whose renames were done when it failed is rolled forward by the open; the replay then skips the partitions
+ *    that hold a part from this segment, as after any crash: this is why a segment keeps its number;
+ *  - a reopen that fails afterwards can be repeated. Its open may have replayed segments and, with the change feed on,
+ *    renamed them to fwal_: such a name is taken away, or the segment would find it taken when its turn comes again, and
+ *    stay for ever;
+ *  - so can one that failed in here, with RELOG standing (or gone, but not on the disk yet) and some of its files under their
+ *    names. The next attempt writes the same files again, of the same memory, and needs none of the last one's, which the
+ *    storage may have damaged; but a crash meanwhile may need them. So each file is whole and synced before it gets its
+ *    wal_<seq>.relog name, in the place of the last one's: whatever the set has then, old or new, holds the same rows;
+ *  - a rename over a file is one step on a local file system and on the NFS server, but not from a Linux NFS client that has
+ *    the file open: it renames it to .nfsXXXX first, with a request of its own (nfs_rename in fs/nfs/dir.c). A crash between
+ *    the two leaves no segment at all, and so does a rename that fails there. RELOG is still there then, and so is the new
+ *    file; and this engine's own descriptor is closed first.
+ * The numbers of the records stay in the memtable's own range. A marker takes its last one where rows were left out or put
+ * together, or the segment held markers: a rename takes numbers off the disk as an unlink does, and they are never given
+ * out twice (fno.c). A segment that gets no row starts with a marker at its first number: the open removes the change
+ * feed's links from the first number it finds on, and those of the commits that are left out here have no other name.
+ * Rows past what was durable are carried only where the WAL is not synced per write: there they were acknowledged, in sync
+ * mode they were not. A row at timestamp INT64_MAX is not carried (a memtable range is half open).
+ * The table is added to the one on the disk: an open that failed may have replayed a write that was refused here though it
+ * had reached the disk. That is SESSIONS.relog where an attempt ended between the two steps of the rename over SESSIONS. */
+struct relog {
+    int fd;
+    uint64_t seq, off, fno; /* the segment; where the next record goes and its first number */
+    size_t n;               /* rows waiting in buf */
+    uint8_t *buf;           /* a record: its header and up to RELOG_ROWS rows */
+};
+#define RELOG_ROWS 4096
+
+static int relog_record(struct relog *x)
+{
+    if (x->n == 0)
+        return 0;
+    int rc = wal_write_record(x->fd, x->seq, x->off, x->buf, x->n, x->fno);
+    x->off += WAL_HDR + x->n * WAL_ROW;
+    x->fno += x->n;
+    x->n = 0;
+    return rc;
+}
+
+static int relog_rows(eng *db, const memtable *m, uint64_t visible, struct relog *x, uint64_t *total)
+{
+    const int64_t end = m->max_ts == INT64_MAX ? INT64_MAX : m->max_ts + 1;
+    int rc = 0;
+    for (uint32_t i = 0; rc == 0 && m->rows && i < m->nids; i++) {
+        const uint32_t id = m->ids[i];
+        mem_run r;
+        if ((rc = mt_collect(m, id, 8, m->min_ts, end, visible, eng_series_mode(db, id), &r)) != 0)
+            break;
+        for (size_t a = 0; rc == 0 && a < r.n; a++) {
+            uint64_t v = slot_get(r.v, 8, a);
+            uint8_t *p = x->buf + WAL_HDR + x->n * WAL_ROW;
+            memcpy(p, &id, 4);
+            memcpy(p + 4, &r.ts[a], 8);
+            memcpy(p + 12, &v, 8);
+            if (++x->n == RELOG_ROWS)
+                rc = relog_record(x);
+        }
+        *total += r.n;
+        mem_run_free(&r);
+    }
+    return rc ? rc : relog_record(x);
+}
+
+/* A marker that every reader of the log skips, with number fno. */
+static int relog_marker(struct relog *x, uint64_t fno)
+{
+    const mk m = {.type = MK_NOW, .span = 1, .u.now.now_ms = eng_wall_ms()};
+    uint8_t *enc = NULL;
+    size_t len = 0, last;
+    uint64_t hash;
+    int rc = mk_encode(&m, &enc, &len);
+    if (rc)
+        return rc;
+    memset(x->buf, 0, WAL_HDR);
+    store32(x->buf, (uint32_t)len | (uint32_t)WAL_KIND_MARKER << 28);
+    memcpy(x->buf + 16, &fno, 8);
+    memcpy(x->buf + WAL_HDR, enc, len);
+    free(enc);
+    wal_seal(x->buf, WAL_HDR + len, x->seq, x->off, m.u.now.now_ms, &last, &hash);
+    rc = write_full(x->fd, x->buf, WAL_HDR + len);
+    x->off += WAL_HDR + len;
+    x->fno = fno + 1;
+    return rc;
+}
+
+/* The first and the last number of the segment, where no row took them. */
+static int relog_ends(struct relog *x, uint64_t end)
+{
+    int rc = 0;
+    if (x->fno > end)
+        return TSDB_ERR_CORRUPT; /* cannot be: every row took a number of the segment's range */
+    if (x->fno < end && x->off == 0 && eng_test_mutant != MUT_RELOG_NOFIRST)
+        rc = relog_marker(x, x->fno);
+    if (rc == 0 && x->fno < end && eng_test_mutant != MUT_RELOG_NOEND)
+        rc = relog_marker(x, end - 1);
+    return rc;
+}
+
+static void relog_name(char *out, size_t cap, uint64_t seq)
+{
+    snprintf(out, cap, "wal_%016" PRIx64 ".relog", seq);
+}
+
+bool wal_relog_name(const char *name)
+{
+    return strncmp(name, "wal_", 4) == 0 && strspn(name + 4, "0123456789abcdef") == 16 &&
+           (strcmp(name + 20, ".relog") == 0 || strcmp(name + 20, ".relog.tmp") == 0);
+}
+
+#define RELOG_MAGIC "TSDBRLG1"
+/* RELOG: the magic, how many segments (u32), whether SESSIONS goes with them (u32), their numbers (u64 each), xxh64 of it */
+struct relog_set {
+    uint64_t *seqs;
+    uint32_t n;
+    bool sess;
+};
+
+static int relog_syncdir(int dirfd) { return tsdb_fsync(dirfd) != 0 ? TSDB_ERR_IO : 0; }
+
+int eng_test_relog_fail;
+static bool relog_fails(int step)
+{
+    if (eng_test_relog_fail != step)
+        return false;
+    eng_test_relog_fail = 0;
+    return true;
+}
+
+/* The one moment: the files of the set are on the disk, their names too. */
+static int relog_commit(int dirfd, const struct relog_set *set)
+{
+    const size_t len = 16 + (size_t)set->n * 8;
+    uint8_t *b = calloc(1, len + 8);
+    if (!b)
+        return TSDB_ERR_NOMEM;
+    memcpy(b, RELOG_MAGIC, 8);
+    store32(b + 8, set->n);
+    store32(b + 12, set->sess);
+    for (uint32_t i = 0; i < set->n; i++)
+        memcpy(b + 16 + (size_t)i * 8, &set->seqs[i], 8);
+    const uint64_t hash = xxh64(b, len, 0);
+    memcpy(b + len, &hash, 8);
+    int fd = -1, rc = 0;
+    if ((unlinkat(dirfd, WAL_RELOG_TMP, 0) != 0 && errno != ENOENT) ||
+        (fd = openat(dirfd, WAL_RELOG_TMP, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644)) < 0)
+        rc = TSDB_ERR_IO;
+    if (rc == 0 && ((rc = write_full(fd, b, len + 8)) == 0) && tsdb_fsync(fd) != 0)
+        rc = TSDB_ERR_IO;
+    if (fd >= 0)
+        close(fd);
+    free(b);
+    if (rc == 0 && renameat(dirfd, WAL_RELOG_TMP, dirfd, WAL_RELOG_FILE) != 0)
+        rc = TSDB_ERR_IO;
+    if (rc == 0 && relog_fails(RELOG_FAIL_NAMED))
+        rc = TSDB_ERR_IO;
+    return rc ? rc : relog_syncdir(dirfd);
+}
+
+/* 1 there is a RELOG, 0 there is none. */
+static int relog_load(int dirfd, const char *dir, struct relog_set *set)
+{
+    struct stat st;
+    uint8_t *b;
+    size_t len;
+    uint64_t hash;
+    if (fstatat(dirfd, WAL_RELOG_FILE, &st, AT_SYMLINK_NOFOLLOW) != 0)
+        return errno == ENOENT ? 0 : TSDB_ERR_IO;
+    int rc = read_file(dirfd, WAL_RELOG_FILE, &b, &len);
+    if (rc)
+        return rc;
+    if (len < 24 || len % 8 != 0 || memcmp(b, RELOG_MAGIC, 8) != 0 || load32(b + 8) != (len - 24) / 8 ||
+        (memcpy(&hash, b + len - 8, 8), hash != xxh64(b, len - 8, 0))) {
+        fprintf(stderr, "tsdb: %s: " WAL_RELOG_FILE " is damaged: the volume is not opened, it may stand between two states of "
+                        "its log (move it out of the directory to take the segments as they are)\n", dir);
+        free(b);
+        return TSDB_ERR_CORRUPT;
+    }
+    set->n = load32(b + 8);
+    set->sess = load32(b + 12) != 0;
+    if (!(set->seqs = malloc(set->n ? set->n * sizeof *set->seqs : 1))) {
+        free(b);
+        return TSDB_ERR_NOMEM;
+    }
+    memcpy(set->seqs, b + 16, set->n * sizeof *set->seqs);
+    free(b);
+    return 1;
+}
+
+/* Whether the file of the set is still to take the name of the old one: 1, 0 when it has, an error when neither is there. */
+static int relog_pending(int dirfd, const char *dir, const char *from, const char *to)
+{
+    struct stat st;
+    if (fstatat(dirfd, from, &st, AT_SYMLINK_NOFOLLOW) == 0)
+        return 1;
+    if (errno == ENOENT && fstatat(dirfd, to, &st, AT_SYMLINK_NOFOLLOW) == 0)
+        return 0;
+    if (errno != ENOENT)
+        return TSDB_ERR_IO;
+    fprintf(stderr, "tsdb: %s: neither %s nor %s, which was to take its name, is there: the storage lost it\n", dir, to, from);
+    return TSDB_ERR_CORRUPT;
+}
+
+static int relog_damaged(const char *dir, const char *name, size_t pos)
+{
+    fprintf(stderr, "tsdb: %s: %s, which holds what no other file may have, is damaged at offset %zu: the open fails and "
+                    "all files are kept (move it and " WAL_RELOG_FILE " out of the directory to accept the loss)\n", dir, name, pos);
+    return TSDB_ERR_CORRUPT;
+}
+
+/* It was whole and synced before RELOG named it: a broken record is no torn tail here but damage. */
+static int relog_whole(int dirfd, const char *dir, const char *name, uint64_t seq)
+{
+    uint8_t *buf;
+    size_t len, pos = 0, rec;
+    wal_rec wr;
+    int rc = read_file(dirfd, name, &buf, &len);
+    if (rc)
+        return rc;
+    while ((rec = wal_record(buf + pos, len - pos, seq, pos, &wr)) != 0)
+        pos += rec;
+    free(buf);
+    return pos == len || eng_test_mutant == MUT_RELOG_DROPBAD ? 0 : relog_damaged(dir, name, pos);
+}
+
+static int relog_sessions_whole(int dirfd, const char *dir)
+{
+    if (eng_test_mutant == MUT_RELOG_SESSBAD)
+        return 0;
+    struct sess_tab *st = sess_tab_new(TSDB_SESSION_TAB_MAX);
+    if (!st)
+        return TSDB_ERR_NOMEM;
+    int rc = sess_tab_load_from(st, dirfd, SESS_RELOG);
+    sess_tab_free(st);
+    return rc == TSDB_ERR_CORRUPT ? relog_damaged(dir, SESS_RELOG, 0) : rc;
+}
+
+/* The files of the set take their names, whichever have not yet, then RELOG goes. */
+static int relog_apply(int dirfd, const char *dir, const struct relog_set *set)
+{
+    char from[64], to[64];
+    int rc = 0;
+    for (uint32_t i = 0; rc == 0 && i < set->n; i++) {
+        fwal_name(to, sizeof to, set->seqs[i]);
+        if (eng_test_mutant != MUT_RELOG_KEEPFWAL && unlinkat(dirfd, to, 0) != 0 && errno != ENOENT)
+            return TSDB_ERR_IO;
+        relog_name(from, sizeof from, set->seqs[i]);
+        wal_name(to, sizeof to, set->seqs[i]);
+        if ((rc = relog_pending(dirfd, dir, from, to)) != 1)
+            continue;
+        if (eng_test_relog_rename)
+            eng_test_relog_rename(dirfd, to);
+        rc = (i == 1 && relog_fails(RELOG_FAIL_HALFWAY)) || renameat(dirfd, from, dirfd, to) != 0 ? TSDB_ERR_IO : 0;
+        if (rc == 0 && feedlog_test_hook)
+            feedlog_test_hook();
+    }
+    if (rc == 0 && set->sess && (rc = relog_pending(dirfd, dir, SESS_RELOG, SESS_FILE)) == 1)
+        rc = renameat(dirfd, SESS_RELOG, dirfd, SESS_FILE) != 0 ? TSDB_ERR_IO : 0;
+    if (rc == 0 && eng_test_mutant != MUT_RELOG_NOENDSYNC)
+        rc = relog_syncdir(dirfd);
+    if (rc == 0 && (unlinkat(dirfd, WAL_RELOG_FILE, 0) != 0 || relog_fails(RELOG_FAIL_DONE)))
+        rc = TSDB_ERR_IO;
+    return rc ? rc : relog_syncdir(dirfd);
+}
+
+/* A log that was being replaced when the process ended, if RELOG says so: goes on to its end. For a writer's open, before it
+ * reads SESSIONS or looks for segments. A reader leaves it alone, and misses what the storage had lost until a writer has
+ * opened the volume. All files of the set are checked before the first gets its name: damage changes nothing. */
+int wal_relog_finish(int dirfd, const char *dir)
+{
+    struct relog_set set = {NULL, 0, false};
+    int rc = eng_test_mutant == MUT_RELOG_NOFINISH ? 0 : relog_load(dirfd, dir, &set);
+    if (rc != 1)
+        return rc;
+    rc = 0;
+    for (uint32_t i = 0; rc == 0 && i < set.n; i++) {
+        char from[64], to[64];
+        relog_name(from, sizeof from, set.seqs[i]);
+        wal_name(to, sizeof to, set.seqs[i]);
+        if ((rc = relog_pending(dirfd, dir, from, to)) == 1)
+            rc = relog_whole(dirfd, dir, from, set.seqs[i]);
+    }
+    if (rc == 0 && set.sess && (rc = relog_pending(dirfd, dir, SESS_RELOG, SESS_FILE)) == 1)
+        rc = relog_sessions_whole(dirfd, dir);
+    if (rc == 0)
+        fprintf(stderr, "tsdb: %s: the log was being written again when the last process ended: that goes on now\n", dir);
+    /* its name may be in the page cache only: whoever gave it was killed before the sync. A power cut could then keep some of
+     * the renames below and not RELOG, which has the others done. */
+    if (rc == 0 && eng_test_mutant != MUT_RELOG_CACHED)
+        rc = relog_syncdir(dirfd);
+    if (rc == 0)
+        rc = relog_apply(dirfd, dir, &set);
+    free(set.seqs);
+    return rc;
+}
+
+void (*eng_test_relog_rename)(int dirfd, const char *to);
+
+static int relog_sessions(eng *db, int dirfd)
+{
+    struct sess_tab *st = sess_tab_new(TSDB_SESSION_TAB_MAX);
+    if (!st)
+        return TSDB_ERR_NOMEM;
+    const char *name = SESS_FILE;
+    int rc = eng_test_mutant == MUT_RELOG_OLDSESS ? 0 : sess_tab_load_from(st, dirfd, name);
+    if (rc == TSDB_ERR_NOTFOUND && eng_test_mutant != MUT_RELOG_SESSGONE)
+        rc = sess_tab_load_from(st, dirfd, name = SESS_RELOG);
+    if (rc == TSDB_ERR_NOTFOUND)
+        rc = 0;
+    if (rc)
+        fprintf(stderr, "tsdb: %s: reading %s before the log is written again: %s\n", db->dir, name, tsdb_strerror(rc));
+    if (rc == 0 && (rc = sess_tab_merge(st, db->sess)) == 0)
+        rc = sess_tab_save_to(st, dirfd, eng_test_mutant == MUT_RELOG_SESSFIRST ? SESS_FILE : SESS_RELOG, true);
+    sess_tab_free(st);
+    return rc;
+}
+
 int wal_relog(eng *db, const char *dir, uint64_t *rows_out)
 {
     *rows_out = 0;
@@ -4300,121 +4639,77 @@ int wal_relog(eng *db, const char *dir, uint64_t *rows_out)
      * leave positions the replicas hold and the leader does not; a leader that loses its storage is deposed instead */
     if (eng_jr(db))
         return TSDB_ERR_INVALID;
-    uint64_t visible = db->opt.wal_sync_ms == 0 ? atomic_load(&db->wal_durable) : UINT64_MAX;
+    const uint64_t visible =
+        db->opt.wal_sync_ms == 0 && eng_test_mutant != MUT_RELOG_REFUSED ? atomic_load(&db->wal_durable) : UINT64_MAX;
     int dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0)
         return TSDB_ERR_IO;
-    /* the oldest of the segments that the new one replaces: the first with rows that only the memory holds */
-    uint64_t min_seq = 0;
-    pthread_mutex_lock(&db->lock);
-    pthread_mutex_lock(&db->buf_lock);
-    for (size_t k = 0; k <= db->nflushing; k++) {
-        const memtable *m = k < db->nflushing ? db->flushing[k] : db->active;
-        if (m && m->wal_seq && (min_seq == 0 || m->wal_seq < min_seq))
-            min_seq = m->wal_seq;
-    }
-    if (min_seq == 0 && db->wal_flushed < db->wal_seq)
-        min_seq = db->wal_flushed + 1;
-    pthread_mutex_unlock(&db->buf_lock);
-    pthread_mutex_unlock(&db->lock);
-    /* The markers of commits, drops and retention changes in those segments are not written again, and the rows get new
-     * numbers: the feed cannot go on across this. Before the new segment exists, so that the open that follows begins it
-     * anew wherever this stops: with both the old segments and the new one there, a reader would get the rows twice, under
-     * other numbers and without a word (feed_open_numbers). */
+    /* The markers of commits, drops and retention changes in those segments are not written again: the feed cannot go on
+     * across this. Before the first segment is replaced, so that the open that follows begins it anew wherever this stops:
+     * else a reader would go on without the commits that are missing now, and without a word (feed_open_numbers). */
     feed_dir fdir = {dirfd, NULL, db->opt.fsync};
-    const bool renew = min_seq > 0 && atomic_load(&db->feed_on) && feedlog_test_mutant != FL_MUT_RELOG_SAME;
-    int rc = renew && feedlog_test_mutant != FL_MUT_RELOG_LATE ? feed_dir_drop_logword(&fdir) : 0;
-    if (rc) {
-        close(dirfd);
-        return rc;
-    }
-    char name[64];
-    uint64_t seq = db->wal_seq + 1;
-    wal_name(name, sizeof name, seq);
-    /* O_TRUNC, not O_EXCL: an attempt whose open failed afterwards left this segment, and the retry writes the same
-     * rows again (the old engine's memory has not changed); nothing else can own this name, the lock is ours */
-    int fd = openat(dirfd, name, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
-    if (fd < 0) {
-        close(dirfd);
-        return TSDB_ERR_IO;
-    }
-    const size_t CH = 4096; /* rows per record */
-    uint8_t *buf = malloc(WAL_HDR + CH * WAL_ROW);
-    uint64_t fno = db->fno_next; /* the rows get numbers of their own: the numbers they had are not kept per row */
-    rc = buf ? 0 : TSDB_ERR_NOMEM;
-    uint64_t off = 0, total = 0;
+    const bool renew = atomic_load(&db->feed_on) && feedlog_test_mutant != FL_MUT_RELOG_SAME;
+    struct relog x = {.fd = -1, .buf = malloc(WAL_HDR + RELOG_ROWS * WAL_ROW)};
     pthread_mutex_lock(&db->lock);
-    pthread_mutex_lock(&db->buf_lock);
-    for (size_t k = 0; rc == 0 && k <= db->nflushing; k++) {
-        memtable *m = k < db->nflushing ? db->flushing[k] : db->active;
-        if (!m || m->rows == 0)
-            continue;
-        int64_t end = m->max_ts == INT64_MAX ? INT64_MAX : m->max_ts + 1;
-        for (uint32_t i = 0; rc == 0 && i < m->nids; i++) {
-            mem_run r;
-            if ((rc = mt_collect(m, m->ids[i], 8, m->min_ts, end, visible, eng_series_mode(db, m->ids[i]), &r)) != 0)
-                break;
-            for (size_t a = 0; rc == 0 && a < r.n;) {
-                size_t n = r.n - a < CH ? r.n - a : CH;
-                uint8_t *p = buf + WAL_HDR;
-                for (size_t j = 0; j < n; j++, p += WAL_ROW) {
-                    uint32_t id = m->ids[i];
-                    uint64_t x = slot_get(r.v, 8, a + j);
-                    memcpy(p, &id, 4);
-                    memcpy(p + 4, &r.ts[a + j], 8);
-                    memcpy(p + 12, &x, 8);
-                }
-                if ((rc = wal_write_record(fd, seq, off, buf, n, fno)) == 0) {
-                    off += WAL_HDR + n * WAL_ROW;
-                    fno += n;
-                    total += n;
-                }
-                a += n;
-            }
-            mem_run_free(&r);
-        }
-    }
-    pthread_mutex_unlock(&db->buf_lock);
+    const size_t nseg = db->nflushing + 1; /* halted and idle: the list stays as it is */
     pthread_mutex_unlock(&db->lock);
-    free(buf);
-    if (rc == 0 && fsync(fd) != 0)
-        rc = TSDB_ERR_IO;
-    if (rc == 0 && fsync(dirfd) != 0)
-        rc = TSDB_ERR_IO;
-    close(fd);
-    if (rc == 0 && feedlog_test_hook)
-        feedlog_test_hook();
+    struct relog_set set = {malloc(nseg * sizeof(uint64_t)), 0, db->sess && eng_test_mutant != MUT_RELOG_NOSESS};
+    int rc = x.buf && set.seqs ? 0 : TSDB_ERR_NOMEM;
+    if (rc == 0 && renew && feedlog_test_mutant != FL_MUT_RELOG_LATE)
+        rc = feed_dir_drop_logword(&fdir);
+    if (rc == 0 && set.sess)
+        rc = relog_sessions(db, dirfd);
+    set.sess = set.sess && eng_test_mutant != MUT_RELOG_SESSFIRST;
+    if (eng_test_mutant != MUT_RELOG_KEEPOPEN) {
+        pthread_mutex_lock(&db->buf_lock);
+        const int fd = db->wal_fd;
+        db->wal_fd = -1;
+        pthread_mutex_unlock(&db->buf_lock);
+        if (fd >= 0)
+            close(fd);
+    }
+    uint64_t total = 0;
+    for (size_t i = 0; rc == 0 && i < nseg; i++) {
+        /* halted and idle: nothing changes the list, a memtable or the numbers any more. The locks are for those who read
+         * the engine's figures meanwhile, so none is held across the I/O, which may hang as long as the storage does. */
+        pthread_mutex_lock(&db->lock);
+        pthread_mutex_lock(&db->buf_lock);
+        const memtable *m = i < nseg - 1 ? db->flushing[i] : db->active;
+        const uint64_t end = i < nseg - 1 ? m->fno_end : db->fno_next;
+        pthread_mutex_unlock(&db->buf_lock);
+        pthread_mutex_unlock(&db->lock);
+        const bool newseg = eng_test_mutant == MUT_RELOG_NEWSEG; /* the old way: further segments, further numbers */
+        x.seq = newseg ? db->wal_seq + 1 + i : m->wal_seq;
+        x.off = 0;
+        if (!newseg || i == 0)
+            x.fno = newseg ? db->fno_next : m->fno_start;
+        char name[64], tmp[80];
+        relog_name(name, sizeof name, x.seq);
+        snprintf(tmp, sizeof tmp, "%s%s", name, eng_test_mutant == MUT_RELOG_DIRECT ? "" : ".tmp");
+        /* a new file every time: one that a failed write or sync left may have had its pages dropped */
+        if ((unlinkat(dirfd, tmp, 0) != 0 && errno != ENOENT) ||
+            (x.fd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644)) < 0) {
+            rc = TSDB_ERR_IO;
+            break;
+        }
+        rc = relog_rows(db, m, visible, &x, &total);
+        if (rc == 0 && !newseg)
+            rc = relog_ends(&x, end);
+        if (rc == 0 && eng_test_mutant != MUT_RELOG_NOSYNC && tsdb_fsync(x.fd) != 0)
+            rc = TSDB_ERR_IO;
+        close(x.fd);
+        if (rc == 0 && renameat(dirfd, tmp, dirfd, name) != 0)
+            rc = TSDB_ERR_IO;
+        set.seqs[set.n++] = x.seq;
+    }
+    if (rc == 0 && eng_test_mutant != MUT_RELOG_NODIRSYNC)
+        rc = relog_syncdir(dirfd); /* their names, before RELOG has its own */
+    if (rc == 0 && (rc = relog_commit(dirfd, &set)) == 0)
+        rc = relog_apply(dirfd, dir, &set);
+    free(x.buf);
+    free(set.seqs);
     if (rc == 0 && renew && feedlog_test_mutant == FL_MUT_RELOG_LATE)
         rc = feed_dir_drop_logword(&fdir);
-    /* Remove the old un-flushed segments that this relog segment replaces (now durable above), so the next open
-     * replays each row once — essential for duplicate-allowing series and TSDB_COUNTER deltas. */
-    if (rc == 0 && min_seq > 0) {
-        DIR *d = dir_open_own(dirfd);
-        if (!d) {
-            rc = TSDB_ERR_IO;
-        } else {
-            bool unlinked = false;
-            struct dirent *e;
-            for (errno = 0; rc == 0 && (e = readdir(d)) != NULL; errno = 0) {
-                uint64_t wseq = 0;
-                int consumed = 0;
-                if (!wal_file_name(e->d_name) ||
-                    sscanf(e->d_name, "wal_%" SCNx64 ".log%n", &wseq, &consumed) != 1 || e->d_name[consumed])
-                    continue;
-                if (wseq >= min_seq && wseq < seq) {
-                    if (unlinkat(dirfd, e->d_name, 0) == 0)
-                        unlinked = true;
-                    else if (errno != ENOENT) {
-                        rc = TSDB_ERR_IO;
-                        break;
-                    }
-                }
-            }
-            closedir(d);
-            if (rc == 0 && unlinked && fsync(dirfd) != 0)
-                rc = TSDB_ERR_IO;
-        }
-    }
     close(dirfd);
     if (rc == 0)
         *rows_out = total;

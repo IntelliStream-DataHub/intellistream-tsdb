@@ -1241,7 +1241,7 @@ The row numbers refer to the stall map (rows 1-16).
    - If everything matches and the volume is not tainted: resume on new fds (`wal_fd` is reopened, never reused).
 4. **Re-log** (on taint, or on DIVERGED after a mismatch).
    1. If SERIES or STATES lost entries, re-append first the names that memory still holds, in id order, so those ids keep their names. Memory is often gone (tsdbd restarted during the outage, the node rebooted, or another node cold-opens the volume), so any gap left up to the highest length any node has seen (D36) is filled with LOST entries: those ids are never handed out again, and frames for them get STALE_ID. Ids live only in their volume (D9), so a rollback that is not repaired here would give an old id a new name, and a client holding the cached id would write into the wrong series.
-   2. Write the memtable rows with `lsn ≤ wal_durable` (`mt_collect` with `visible`) into a **new** segment, then fdatasync it and the directory. Rows past `wal_durable` were never acked and are dropped.
+   2. Write the memtable rows with `lsn ≤ wal_durable` (`mt_collect` with `visible`) into **new files** that take the places of the memtables' segments, all at one moment (as built: below). Rows past `wal_durable` were never acked and are dropped.
    3. Cold-reopen the volume from the directory (the intent files and `wal_seq` rules apply). A rollback that reverted a merge brings the source parts back under their live names, so the directory, not memory, is the truth.
    4. Parts that memory listed but the storage lost are reported (`tsdb_lost_parts{vol}`, block ranges, log at error level). Their rows are gone.
    5. In HA this is an edit under the ledger (§2.5). The volume stays DIVERGED until an operator acknowledges it, if any part was lost.
@@ -1389,7 +1389,11 @@ Review fixes of 2026-11-06 (the adversarial review of N1):
   what was lost); `tsdbd` is restarted to accept the loss. The other volumes of the domain go on and the domain
   returns to UP.
 - **Async WAL (`wal_sync_ms > 0`)**: every reopen re-logs all memtable rows, whether or not the log tail matches.
-- **A failed reopen can be repeated**: the re-log segment is truncated and written again (it was `O_EXCL`).
+- **A failed reopen can be repeated**: every attempt writes new files beside the ones that hold the rows. (Up to 0.13.0 the
+  re-log segment was truncated first: a power cut then lost rows that only it held.) It has stopped the engine for good,
+  though: `tsdb_volume_resume` refuses that volume (`TSDB_ERR_INVALID`), and `tsdb_close` flushes nothing of it, because
+  the failed attempt may have made parts of the same rows already. What only the memory holds then goes into the log, for
+  the next open; when that fails too, `tsdb_close` returns an error.
 - `dom_failwatch` ends the server for a failure no volume reports only after five looks (20 ms apart), so a recovery
   that swaps in the new engine between two calls cannot end tsdbd (found by reading, not reproduced).
 - `outagefs eiodrop` models fsyncgate (writes thrown away, the first fsync per descriptor fails, later ones return 0);
@@ -1411,7 +1415,16 @@ Where it differs from the text above:
   volume has not been measured.
 - **Recovery is a cold reopen first, a re-log only when the disk disagrees.** The reopen replays the WAL from disk. When
   the WAL tail does not match what the engine wrote (xxh64 of the last record, read with `O_DIRECT`), the memtable rows
-  are written into a new segment before the reopen. In async WAL mode (`wal_sync_ms > 0`) every memtable row is
+  are written again before the reopen, after the names (SERIES, STATES): each memtable's segment into a new file
+  `wal_<seq>.relog`, and the table of idempotent writes (SESSIONS) into `SESSIONS.relog`, all synced. Then the small file
+  `RELOG`, which lists them, gets its name: from that moment on the new files are the log. They are renamed over the old
+  ones, the directory is synced, and `RELOG` goes. A writer's open that finds `RELOG` does the rest of these renames first (or
+  refuses the volume and changes nothing, when one of the files is damaged); one that finds new files without it removes
+  them. A second attempt in the same process writes all of these files again from memory. So a row is in one
+  segment only, whenever the power goes, and a write that a client sends again is known as applied exactly when its rows are
+  there. This also covers NFS, where the client replaces a file that it has open in two requests. Up to 0.13.0 the rows went
+  into one new segment and the old ones were unlinked afterwards; a power cut in between left both, and counters and series
+  that keep several rows per time got their rows twice. In async WAL mode (`wal_sync_ms > 0`) every memtable row is
   relogged, because those rows were acknowledged before the sync; §15.5 step 4's "rows past `wal_durable` were never
   acknowledged" holds only in sync mode.
 - **The abandon check runs before the WAL append** in `mem_insert` (after the fence wait), and under `publish_lock`
