@@ -1394,6 +1394,14 @@ cgroup, so `nice` does not keep your work out of its way.
   only once the commit floor the driver saved covers its end (`lrq`, `leader_replay_floor`): the same directory
   reopened as a replica at that floor replays it (`test_replica` LR and PL, mutants `replayleadnofloor replayopennone
   replayopennofloor`).
+  **A block number names a part only until the next one is handed out.** An open counts on from the highest listed block,
+  so a publish that a crash cut short leaves its numbers to whatever is published next. RSTATE's `doing` (a COMMIT's
+  position, first block and number of parts, saved before its parts are named, by a leader and a replica alike) is
+  therefore settled by the open itself (`rs_settle_doing`, src/replica.c): after the parts are listed and before anything
+  can publish, the directory synced before `done` is saved. Never ask later, in the replay, whether "that block is listed":
+  a flushed segment's part had taken it, and the replica passed an acknowledged large write it did not have
+  (`test_replica` case BR, `TEST_REPLICA_BLOCK_ONLY=1`; mutants `doingnosave doingnoclear doingnodirsync
+  doingfirst`).
 - **Opt-in error-bounded lossy compression** (`src/quant.[ch]`, `src/lossy.[ch]`, `docs/design-lossy.md`,
   `docs/lossy-compression.md`). Every standard series creation API/CLI/client method defaults to 100% lossless
   (`TSDB_LOSSY_NONE`) and never creates `LOSSY` or writes `requires=lossy` into `META`; when `has_lossy` is false,

@@ -1149,7 +1149,7 @@ static int swap_ppos(struct eng *db, struct part **ec, size_t n)
  * committed marker (`logged`): the replicas list them whatever this swap does. Before the intent's commit point: the
  * .ec parts' PPOS records, then RSTATE's `doing` (jr_cold_precommit), so a leader that loses power anywhere after it
  * and reopens as a replica asks ecapply_cold_decide what is listed instead of applying the COLD a second time (its swap
- * took no block number that rs_committed could find). A failed save failed the engine; the swap refuses (logged). */
+ * took no block number that rs_settle_doing could find). A failed save failed the engine; the swap refuses (logged). */
 int ecapply_swap_pre(struct eng *db, struct part **in, struct part **ec, size_t n, bool *logged)
 {
     (void)in;

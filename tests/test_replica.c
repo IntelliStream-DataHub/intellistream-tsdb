@@ -5780,7 +5780,7 @@ static void case_rstate_crash(void)
         between += e > P[0];
         eng_close(db);
         /* the leader of the same run, opened as a replica: power lost between its publish (parts_commit) and the
-         * RSTATE save of its COMMIT must not let the COMMIT's file be listed again (rs_committed reads doing_b0;
+         * RSTATE save of its COMMIT must not let the COMMIT's file be listed again (rs_settle_doing reads doing_b0;
          * mutant b0off) */
         eng *ex;
         rc = open_replica(ld, 0, &ex);
@@ -5821,6 +5821,415 @@ static void case_rstate_crash(void)
     printf("  power lost at each of %d steps of a replica applying COMMITs and a DROP: applied to its durable end it "
            "answers as the leader did there, each COMMIT's file listed once, and so does the leader\n", crashes);
 }
+
+/* ------------------------------------------------------------ BR: a block number taken again after a crash
+ * RSTATE's `doing` names a COMMIT by its position and by the first block its parts were about to take. A crash before the
+ * parts are named leaves that number free, and the next open hands it out again: to whatever is published first. Asked
+ * only when the replay reached the marker, "is that block listed?" took a flushed segment's part for the COMMIT's own: the
+ * replica passed the marker, reported it applied and lacked an acknowledged large write, silently; promoted, it would have
+ * answered without it (Specular's finding D-1, 2026-12-22). The open settles the question now, before any number is handed
+ * out (rs_settle_doing).
+ *
+ * The leader: a large write W of series 0 ships its files while a small write R of series 1 fills segment S; S is sealed
+ * and its flush waits for the commit point; a small write R2 opens the next segment and W's marker M follows it there. W
+ * publishes before the flush of S does. The power goes at every file system step. The leader's directory then opens as a
+ * replica at a floor that covers R2 and not M (the driver saves its floor on its own clock), the flush of S publishes, and
+ * only then the commit point reaches M.
+ *
+ * W is a delete or a replace: they flush the memtable first and ship then, so all of the shipping is open to R. An insert
+ * ships first: only the moment between its flush and its marker is, and no hook of this test reaches in there. */
+enum { BR_DELETE, BR_REPLACE, BR_TWO_DAYS, BR_VARIANTS }; /* W: tombstones; tombstones and rows; a part in each of two days */
+static const char *const BR_NAME[BR_VARIANTS] = {"a delete", "a replace", "a replace across midnight"};
+#define BR_NIGHT (T0 + DAY_MS - T0 % DAY_MS) /* the first midnight after T0 */
+
+static struct {
+    bool on;
+    uint64_t r2, m; /* R2's position (the floor), M's */
+    bool switching;
+    pthread_t r_thr, r2_thr, flush_thr, switch_thr;
+    char ack[PATH_MAX];
+} BR;
+
+static void *br_r_main(void *x)
+{
+    xp_rows(x, 1, 0, 3, 700);
+    return NULL;
+}
+
+static void *br_r2_main(void *x)
+{
+    xp_rows(x, 1, 10, 3, 800);
+    return NULL;
+}
+
+static void *br_flush_main(void *x)
+{
+    CHECK_EQ(eng_flush(((xport *)x)->ld), 0);
+    return NULL;
+}
+
+/* Waits until the leader's log is longer than `pos` and durable (the small write itself waits for the commit point) */
+static void br_logged_past(xport *x, uint64_t pos)
+{
+    for (int i = 0; i < 20000 && (ld_last(x) <= pos || eng_wal_durable_fno(x->ld) <= pos); i++)
+        usleep(500);
+}
+
+/* W's first file is on its way: everything of the scenario that comes before M goes in here */
+static int br_ship(void *ctx, eng *db, const char *name, const char *mname, uint64_t size)
+{
+    xport *x = ctx;
+    if (BR.on && !BR.r2) {
+        x->manual = true; /* the commit point stays below R until W's marker is waited for (br_wait) */
+        uint64_t p = ld_last(x), seq, now;
+        pthread_create(&BR.r_thr, NULL, br_r_main, x);
+        br_logged_past(x, p);
+        pthread_mutex_lock(&x->ld->buf_lock);
+        seq = now = x->ld->active->wal_seq;
+        pthread_mutex_unlock(&x->ld->buf_lock);
+        pthread_create(&BR.flush_thr, NULL, br_flush_main, x);
+        for (int i = 0; i < 20000 && now == seq; i++) { /* S is sealed once the active memtable is the next segment's */
+            usleep(500);
+            pthread_mutex_lock(&x->ld->buf_lock);
+            now = x->ld->active->wal_seq;
+            pthread_mutex_unlock(&x->ld->buf_lock);
+        }
+        p = ld_last(x);
+        pthread_create(&BR.r2_thr, NULL, br_r2_main, x);
+        br_logged_past(x, p);
+        BR.r2 = ld_last(x);
+    }
+    return xp_ship(ctx, db, name, mname, size);
+}
+
+static void br_marker(eng *db, uint64_t fno)
+{
+    (void)db;
+    if (!BR.on || BR.m)
+        return;
+    BR.m = fno;
+    FILE *f = fopen(BR.ack, "w"); /* outside the crashfs root: what the parent needs to judge the crash */
+    if (f) {
+        fprintf(f, "%" PRIu64 " %" PRIu64 "\n", BR.r2, BR.m);
+        fclose(f);
+    }
+}
+
+/* What a class switch does while W places its rows: it waits for cls_rw, and nobody else gets it for reading meanwhile */
+static void *br_switch_main(void *arg)
+{
+    eng *db = arg;
+    pthread_rwlock_wrlock(&db->cls_rw);
+    pthread_rwlock_unlock(&db->cls_rw);
+    return NULL;
+}
+
+/* M's wait: the replica has the log on disk, so M is committed. The commit point passes R, R2 and M in one go and lets W
+ * and the flush of S run on together. W has only to name its parts, S has yet to write and sync its own, so W nearly always
+ * publishes first; a switch that waits makes it always (the flush starts once W let go of cls_rw), and the crash points
+ * between `doing` and W's names are the same few in every run. */
+static int br_wait(void *ctx, eng *db, uint64_t last)
+{
+    int rc = xp_pump(ctx, 0);
+    if (rc == 0 && last == BR.m && !BR.switching) {
+        BR.switching = pthread_create(&BR.switch_thr, NULL, br_switch_main, db) == 0;
+        CHECK(BR.switching);
+        while (BR.switching && pthread_rwlock_tryrdlock(&db->cls_rw) == 0) { /* until it waits */
+            pthread_rwlock_unlock(&db->cls_rw);
+            usleep(100);
+        }
+    }
+    if (rc == 0)
+        eng_leader_commit(db, last);
+    return rc;
+}
+
+static int powerbr_child(const char *ldir, const char *ackfile)
+{
+    xport x;
+    memset(&x, 0, sizeof x);
+    char rd[PATH_MAX + 8];
+    snprintf(BR.ack, sizeof BR.ack, "%s", ackfile);
+    snprintf(x.ldir, sizeof x.ldir, "%s", ldir);
+    snprintf(rd, sizeof rd, "%s_r", ldir);
+    if (open_replica(rd, 0, &x.rep) != 0)
+        return 2;
+    xp_open_leader(&x);
+    leader_test_marker_hook = br_marker;
+    xp_rows(&x, 0, 0, 10, 100); /* rows that W deletes or replaces */
+    if (eng_flush(x.ld) != 0)
+        return 3;
+    XOPS.ship = br_ship;
+    XOPS.wait = br_wait;
+    BR.on = true;
+    switch (atoi(getenv("TEST_REPLICA_BR_W"))) {
+    case BR_DELETE: CHECK_EQ(eng_delete_range(x.ld, 0, T0 + 5000, T0 + 45000), 0); break;
+    case BR_REPLACE: xp_replace(&x, 0, 5, 45, 20, 2000); break;
+    default: xp_replace(&x, 0, (int)((BR_NIGHT - T0) / 1000) - 20, (int)((BR_NIGHT - T0) / 1000) + 20, 20, 2000); break;
+    }
+    if (!BR.r2 || !BR.switching) /* nothing was shipped, or no marker written: the scenario is not the one above */
+        return 5;
+    pthread_join(BR.r_thr, NULL);
+    pthread_join(BR.flush_thr, NULL);
+    pthread_join(BR.r2_thr, NULL);
+    pthread_join(BR.switch_thr, NULL);
+    return failures ? 3 : 0;
+}
+
+/* RSTATE's `doing` as it is on disk; false: none */
+static bool br_doing(const char *dir, uint64_t *pos, uint64_t *b0)
+{
+    char p[PATH_MAX + 16];
+    snprintf(p, sizeof p, "%s/RSTATE", dir);
+    FILE *f = fopen(p, "rb");
+    uint64_t w[4] = {0}; /* magic, done, doing_pos, doing_b0 */
+    size_t n = f ? fread(w, sizeof w[0], 4, f) : 0;
+    if (f)
+        fclose(f);
+    *pos = w[2];
+    *b0 = w[3];
+    return n == 4 && w[2] != 0;
+}
+
+/* The name in `dir` of the part that took block b0 when it was published, or of W's tmp_ file (b0 0): the one with the
+ * lowest number, the flush of S may have begun its own */
+static bool br_file(const char *dir, uint64_t b0, char *name, size_t cap)
+{
+    DIR *d = opendir(dir);
+    long best = LONG_MAX;
+    for (struct dirent *e; d && (e = readdir(d));) {
+        uint64_t lo, hi;
+        int64_t part;
+        long pid, no = 0;
+        if (b0 ? sscanf(e->d_name, "p%" SCNd64 "_%" SCNu64 "_%" SCNu64 "_0.part", &part, &lo, &hi) == 3 && lo == b0
+               : sscanf(e->d_name, "tmp_%ld_%ld.part", &pid, &no) == 2 && no < best) {
+            snprintf(name, cap, "%s", e->d_name);
+            best = no;
+        }
+    }
+    if (d)
+        closedir(d);
+    return best != LONG_MAX;
+}
+
+/* Opens `dir` as a replica at the floor `opens` times. Every open flushes what the replay sealed (S) before the commit
+ * point moves; the last one then applies M: it must answer as the replica of the run does, each file listed once.
+ * *taken: whether the flush's part got block b0. */
+static bool br_judge(const char *dir, uint64_t floor, uint64_t m, uint64_t want, int opens, uint64_t b0, bool *taken,
+                     const char *what)
+{
+    bool ok = true;
+    for (int i = 1; i <= opens && ok; i++) {
+        eng *ex;
+        int rc = open_replica(dir, floor, &ex);
+        if (rc != 0) {
+            fprintf(stderr, "BR: %s: open %d as a replica failed: %d\n", what, i, rc);
+            return false;
+        }
+        uint64_t next = atomic_load(&ex->next_block);
+        CHECK_EQ(eng_flush(ex), 0);
+        if (taken)
+            *taken = next == b0 && atomic_load(&ex->next_block) > b0;
+        if (i == opens) {
+            if ((rc = replica_apply(ex, m)) != 0 || r_digest(ex) != want) {
+                fprintf(stderr, "BR: %s: LOST: the replica says it applied the committed large write at %" PRIu64
+                                " (%d) and does not answer with it\n", what, m, rc);
+                ok = false;
+            } else if (parts_twice(ex)) {
+                fprintf(stderr, "BR: %s: TWICE: a file of the committed large write is listed twice\n", what);
+                ok = false;
+            }
+        }
+        eng_close(ex);
+    }
+    return ok;
+}
+
+/* The open itself loses power, at every step: `name` (when set) is what W's tmp_ file is renamed to first and not synced,
+ * as a kill right after the rename leaves it. The name is then in the page cache only, and an open that saw it listed must
+ * not save `done` in a way that can outlive it (mutant doingnodirsync). */
+static int powerbo_child(const char *dir, const char *ackfile)
+{
+    const char *name = getenv("TEST_REPLICA_BR_NAME"), *floor = getenv("TEST_REPLICA_BR_FLOOR");
+    char tmp[256], from[PATH_MAX + 300], to[PATH_MAX + 300];
+    (void)ackfile;
+    if (name && *name) {
+        if (!br_file(dir, 0, tmp, sizeof tmp))
+            return 4;
+        snprintf(from, sizeof from, "%s/%s", dir, tmp);
+        snprintf(to, sizeof to, "%s/%s", dir, name);
+        if (rename(from, to) != 0)
+            return 4;
+    }
+    eng *ex;
+    if (open_replica(dir, strtoull(floor, NULL, 10), &ex) != 0)
+        return 2;
+    if (eng_flush(ex) != 0)
+        return 3;
+    eng_close(ex);
+    return failures ? 3 : 0;
+}
+
+/* Every step, and at each of them every directory operation that is not durable yet undone alone (CRASHFS_UNDO_ONE): a name
+ * and the RSTATE that relies on it are two such operations, and a disk may keep the second without the first */
+static void br_power_open(const char *win, const char *name, uint64_t floor, uint64_t m, uint64_t want)
+{
+    char dir[PATH_MAX], what[160], fl[32], one[32], ack[PATH_MAX + 16], cnt[PATH_MAX + 16];
+    snprintf(dir, sizeof dir, "%s/bro", S);
+    snprintf(ack, sizeof ack, "%s/unused.ack", S);
+    snprintf(cnt, sizeof cnt, "%s/undo.count", S);
+    snprintf(fl, sizeof fl, "%" PRIu64, floor);
+    setenv("TEST_REPLICA_BR_NAME", name, 1);
+    setenv("TEST_REPLICA_BR_FLOOR", fl, 1);
+    setenv("CRASHFS_UNDO_COUNT", cnt, 1);
+    int crashes = 0, settled = 0; /* steps that left the COMMIT settled on disk: a few past the first are enough */
+    bool finished = false;
+    for (int k = 0; k < 400 && settled < 4 && !finished && !failures; k++) {
+        long nops = 0;
+        for (long u = 0; u <= nops && !finished && !failures; u++) { /* (the last one, u == nops, undoes none) */
+            sh("rm -rf '%s' && cp -a '%s' '%s'", dir, win, dir);
+            unlink(cnt);
+            snprintf(one, sizeof one, "%ld", u);
+            setenv("CRASHFS_UNDO_ONE", one, 1);
+            int code = run_power_child_as("--powerbo", dir, dir, ack, k, k + 1);
+            CHECK(code == 99 || code == 0);
+            crashes += code == 99;
+            finished = code != 99;
+            FILE *f = fopen(cnt, "r");
+            CHECK(finished || (f && fscanf(f, "%ld", &nops) == 1));
+            if (f)
+                fclose(f);
+            uint64_t pos, b0;
+            settled += u == nops && !br_doing(dir, &pos, &b0);
+            snprintf(what, sizeof what, "the open cut at step %d, directory operation %ld of %ld undone, %s", k, u, nops,
+                     *name ? "W just named" : "W not named");
+            if (!failures && !br_judge(dir, floor, m, want, 1, 0, NULL, what))
+                failures++;
+        }
+    }
+    unsetenv("CRASHFS_UNDO_ONE");
+    unsetenv("CRASHFS_UNDO_COUNT");
+    CHECK(failures || (settled > 0 && crashes >= 8));
+}
+
+static void case_block_reuse(void)
+{
+    if (access(SHIM, R_OK) != 0) {
+        printf("  a block number taken again after a crash: skipped (no %s)\n", SHIM);
+        return;
+    }
+    char ack[PATH_MAX + 16], ld[PATH_MAX], rd[PATH_MAX + 8], cp[PATH_MAX], win[PATH_MAX], what[128], fin[256] = "";
+    snprintf(ack, sizeof ack, "%s/acks-of-br.ack", S);
+    snprintf(cp, sizeof cp, "%s/brcopy", S);
+    snprintf(win, sizeof win, "%s/brwin", S);
+    int crashes = 0;
+    for (int v = 0; v < BR_VARIANTS; v++) {
+        char vs[8];
+        snprintf(vs, sizeof vs, "%d", v);
+        setenv("TEST_REPLICA_BR_W", vs, 1);
+        /* free: `doing` on disk and W not listed, retaken: the flush of S got its number; listed: `doing` on disk, W listed */
+        int nfree = 0, retaken = 0, listed = 0;
+        uint64_t wfloor = 0, wm = 0, wwant = 0;
+        bool finished = false, seen = false, begun = false;
+        /* The steps before M is written say nothing: sixteen at a time up to the first that has it, then back, and one by one */
+        for (int k = 0, after = 0; k < 4000 && !finished && after < 4; k += seen ? 1 : 16) {
+            fresh(ld, "br");
+            snprintf(rd, sizeof rd, "%s_r", ld);
+            sh("rm -rf '%s' && cp -a '%s' '%s'", rd, ld, rd);
+            unlink(ack);
+            int code = run_power_child_as("--powerbr", ld, ld, ack, k, k + 1);
+            if (code != 99 && code != 0)
+                fprintf(stderr, "BR: %s: step %d: the child ended with status %d\n", BR_NAME[v], k, code);
+            CHECK(code == 99 || code == 0);
+            if (code != 99 && code != 0)
+                return;
+            crashes += code == 99;
+            finished = code == 0;
+            uint64_t floor = 0, m = 0, pos, b0;
+            FILE *f = fopen(ack, "r");
+            if (f) {
+                if (fscanf(f, "%" SCNu64 " %" SCNu64, &floor, &m) != 2)
+                    m = 0;
+                fclose(f);
+            }
+            if (!m)
+                continue; /* before M was written */
+            if (!seen) {
+                seen = true;
+                finished = false;
+                k = MAX(k - 16, -1); /* (the next step is the one after the last that had no M) */
+                continue;
+            }
+            /* M is committed when both logs hold it: the replica of the run says what the answer is */
+            eng *rep, *ex;
+            CHECK_EQ(open_replica(rd, 0, &rep), 0);
+            bool committed = replica_durable_end(rep) >= m;
+            uint64_t want = 0;
+            if (committed) {
+                CHECK_EQ(replica_apply(rep, m), 0);
+                want = r_digest(rep);
+            }
+            eng_close(rep);
+            sh("rm -rf '%s' && cp -a '%s' '%s'", cp, ld, cp);
+            CHECK_EQ(open_replica(cp, floor, &ex), 0);
+            committed = committed && replica_durable_end(ex) >= m;
+            eng_close(ex);
+            if (!committed || failures)
+                continue;
+            bool doing = br_doing(ld, &pos, &b0) && pos == m, got = false;
+            char name[256];
+            bool has = doing && br_file(ld, b0, name, sizeof name);
+            begun |= doing;
+            after += begun && !doing; /* W is done: a crash from there on is case R's */
+            for (int opens = 1; opens <= (doing ? 2 : 1); opens++) { /* 2: restarted again before M (mutant doingnoclear) */
+                sh("rm -rf '%s' && cp -a '%s' '%s'", cp, ld, cp);
+                snprintf(what, sizeof what, "%s: step %d, open %d times", BR_NAME[v], k, opens);
+                if (!br_judge(cp, floor, m, want, opens, doing ? b0 : 0, opens == 1 ? &got : NULL, what))
+                    failures++;
+            }
+            nfree += doing && !has;
+            retaken += doing && !has && got;
+            listed += doing && has;
+            if (doing && !has && v == BR_DELETE && !wm && br_file(ld, 0, name, sizeof name)) {
+                sh("rm -rf '%s' && cp -a '%s' '%s'", win, ld, win);
+                wfloor = floor, wm = m, wwant = want;
+            }
+            if (doing && has && v == BR_DELETE)
+                snprintf(fin, sizeof fin, "%s", name);
+            if (doing && has && v == BR_TWO_DAYS && !failures) {
+                /* W's first part retired by the retention pass before `done` was saved: its other part still says that W
+                 * was published (mutant doingfirst) */
+                sh("rm -rf '%s' && cp -a '%s' '%s' && mv '%s/%s' '%s/retired_%s'", cp, ld, cp, cp, name, cp, name);
+                CHECK_EQ(open_replica(cp, floor, &ex), 0);
+                CHECK_EQ(replica_apply(ex, m), 0);
+                if (parts_twice(ex)) {
+                    fprintf(stderr, "BR: %s: step %d: TWICE: its first part had expired, and the rest is listed again\n",
+                            BR_NAME[v], k);
+                    failures++;
+                }
+                eng_close(ex);
+            }
+            if (failures)
+                break;
+        }
+        if (failures)
+            return;
+        if (!retaken || !listed)
+            fprintf(stderr, "BR: %s: %d crashes left W's number free (%d taken again), %d left W listed and not `done`: the "
+                            "scenario was not reached\n", BR_NAME[v], nfree, retaken, listed);
+        CHECK(retaken > 0 && listed > 0);
+        if (v == BR_DELETE && !failures) {
+            br_power_open(win, "", wfloor, wm, wwant);
+            if (!failures)
+                br_power_open(win, fin, wfloor, wm, wwant);
+        }
+        if (failures)
+            return;
+    }
+    printf("  power lost at each of %d steps while a large write is published beside a flush, and in the open after it: the "
+           "deposed leader, a replica now, lists the committed large write once\n", crashes);
+}
+
 /* ------------------------------------------------------------ N: review round 2 (drop ordering, staged files, promotion) */
 
 /* A drop on the leader while a large write waits for its commit point (a second thread, as tsdbd's request threads):
@@ -8537,6 +8946,10 @@ static int mutant_of(const char *m)
                         : strcmp(m, "freshunchecked") == 0 ? MUT_REPLICA_FRESH_UNCHECKED
                         : strcmp(m, "rscommittedtrue") == 0 ? MUT_REPLICA_RS_COMMITTED_TRUE
                         : strcmp(m, "rscommittedfalse") == 0 ? MUT_REPLICA_RS_COMMITTED_FALSE
+                        : strcmp(m, "doingnosave") == 0 ? MUT_REPLICA_DOING_NO_SAVE
+                        : strcmp(m, "doingnoclear") == 0 ? MUT_REPLICA_DOING_NO_CLEAR
+                        : strcmp(m, "doingnodirsync") == 0 ? MUT_REPLICA_DOING_NO_DIRSYNC
+                        : strcmp(m, "doingfirst") == 0 ? MUT_REPLICA_DOING_FIRST
                         : strcmp(m, "dropnorsave") == 0 ? MUT_REPLICA_DROP_NO_SAVE
                         : strcmp(m, "leaderclose") == 0 ? MUT_LEADER_CLOSE_FLUSH
                         : strcmp(m, "leadernorstate") == 0 ? MUT_LEADER_NO_RSTATE
@@ -10621,6 +11034,11 @@ int main(int argc, char **argv)
             eng_test_mutant = mutant_of(argv[4]);
         return powerr_child(argv[2], argv[3]);
     }
+    if (argc >= 4 && (strcmp(argv[1], "--powerbr") == 0 || strcmp(argv[1], "--powerbo") == 0)) {
+        if (argc >= 5)
+            eng_test_mutant = mutant_of(argv[4]);
+        return strcmp(argv[1], "--powerbr") == 0 ? powerbr_child(argv[2], argv[3]) : powerbo_child(argv[2], argv[3]);
+    }
     if (argc >= 4 && strcmp(argv[1], "--powerq") == 0) {
         if (argc >= 5)
             eng_test_mutant = mutant_of(argv[4]);
@@ -10765,6 +11183,12 @@ int main(int argc, char **argv)
         printf("test_replica: %s\n", failures ? "FAILED" : "ok");
         return failures != 0;
     }
+    if (getenv("TEST_REPLICA_BLOCK_ONLY")) { /* the quick run of case BR */
+        case_block_reuse();
+        sh("rm -rf '%s'", S);
+        printf("test_replica: %s\n", failures ? "FAILED" : "ok");
+        return failures != 0;
+    }
     if (getenv("TEST_REPLICA_KEPT_ONLY")) { /* the quick run of D17's cases (RSTATE kept, the replay start) */
         case_replaykept();
         case_leader_replay();
@@ -10782,6 +11206,7 @@ int main(int argc, char **argv)
         case_power_trailing_empty();
         case_power_commit();
         case_rstate_crash();
+        case_block_reuse();
         case_promote_crash();
         case_leader_power();
         printf("test_replica: %s\n", failures ? "FAILED" : "ok");
@@ -10966,6 +11391,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "case E failed at seed %u\n", seed);
     }
     case_kill();
+    case_block_reuse(); /* near the last: the planted bugs of the other cases need not wait for its many children */
     sh("rm -rf '%s'", S);
     if (failures) {
         fprintf(stderr, "test_replica: %d failures\n", failures);

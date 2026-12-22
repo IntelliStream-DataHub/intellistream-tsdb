@@ -638,6 +638,19 @@ marker names, hard linked beside the retained segment that holds the marker, unt
 snapshot. At
 open, a cluster replica keeps `tmp_*` files that a marker above the commit floor names; others are removed as today.
 
+*Added 2026-12-22* (a review with Specular, finding D-1). Whether a crash came before or after a `COMMIT`'s parts got
+their names is asked **at the open and nowhere else**. Before the names, the leader and every replica save `doing` in RSTATE:
+the marker's position, the first block number its parts are about to take, and how many they are. A block number says whose
+part it is only until the next one is handed out, and an open counts on from the highest block it finds listed: a `COMMIT`
+that did not get to its names leaves its numbers to whatever is published next. So the open looks for those blocks right
+after it listed the parts (all or none are there: the intent files ran before) and saves the answer in RSTATE, `done` or not
+begun, before anything can publish; when the answer is `done` it first syncs the directory, whose newest names may be in the
+page cache only (`rs_settle_doing`, `src/replica.c`). Until then the question was asked when the replay reached the marker.
+That was too late on a deposed leader that lost power there with a sealed segment still to be flushed: the flush, which goes
+by the saved commit floor and does not wait for the marker, had taken the number, the replica took that part for the
+`COMMIT`'s and passed an acknowledged write it did not have. `tests/test_replica.c` case BR cuts the power at every step of
+the publish and, for a delete, at every step of the open after it until the answer is on disk.
+
 ### 5.3 Flushes and segments
 
 Each replica flushes its memtables when it likes (`buffer_rows`, `flush_interval_ms`), with two limits: only

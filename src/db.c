@@ -1521,6 +1521,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
             (rc = cls_check_parts(db)) != 0 || (rc = latest_build(db)) != 0 ||
             (rc = ppos_open(db)) != 0 || (rc = ecgcmk_open(db)) != 0) /* PPOS & GCMK before WAL/replica replay */
             goto fail;
+        if (!ro && (rc = rs_settle_doing(db)) != 0) /* before the replay: its flushes take block numbers */
+            goto fail;
         /* a follower takes WAL rows from the writer's manifest once there is one; a writer cuts torn tails only
            after the WAL's checks too, just before the replay writes anything */
         if (replica)

@@ -65,7 +65,8 @@ typedef struct rseg {
  * recovery asks what is listed (ecapply_cold_decide) instead of looking for a block. */
 struct rstate {
     uint64_t done; /* the last position of the last COMMIT, DROP or COLD applied */
-    uint64_t doing_pos, doing_b0, doing_n; /* a COMMIT being published: its position, first block, parts (0: none) */
+    uint64_t doing_pos, doing_b0, doing_n; /* a COMMIT being published: its position, first block, parts (0: none). Only
+                                            * rs_settle_doing, at the open, may ask what became of it */
     struct rdrop {
         uint64_t pos;  /* the DROP's position */
         int64_t until; /* dropped_before */
@@ -953,7 +954,7 @@ int replica_floor_saved(eng *db, uint64_t floor)
  * staged with the size and xxh64 the marker says. The apply flushes every sealed memtable (the leader flushed its own
  * before the marker: last write wins), links the staged files to tmp_0_<n>.part (pid 0 is never a writer's), and
  * commits them like a large insert (parts_commit under publish_lock). A crash anywhere leaves the stage_ files (the
- * link is swept, the stage stays) and RSTATE says whether the commit happened (see rs_committed).
+ * link is swept, the stage stays) and RSTATE says whether the commit happened: the open settles that (rs_settle_doing).
  * RSTATE is rewritten whole (tmp, fsync, rename, fsync of the directory): `done` is the last position of the last COMMIT
  * or DROP applied (a replay skips markers up to it), `doing` the COMMIT being published (position, first block, parts),
  * `drops` the DROPs applied, which a replay needs to keep the rows of dropped partitions out of the memtable again.
@@ -1576,18 +1577,58 @@ static void rs_prune_drops(struct replica *rp)
     rp->rs.ndrops = k;
 }
 
-/* Whether the COMMIT in `doing` reached the parts: a listed part covers its first block (a merge keeps the range of
- * its sources; blocks are never reused). intents_recover ran at the open, so the parts are all or none. */
-static bool rs_committed(eng *db, struct replica *rp)
+/* Whether the COMMIT in `doing` reached the parts: a listed part covers one of the blocks it was about to take (a merge
+ * keeps the block range of its sources). Its parts were published all or none (intents_recover ran), so one is enough,
+ * and one is asked for rather than the first: a retention pass may have retired the others before `done` was saved. */
+static bool rs_doing_listed(eng *db, const struct rstate *rs)
 {
     if (eng_test_mutant == MUT_REPLICA_RS_COMMITTED_TRUE || eng_test_mutant == MUT_REPLICA_RS_COMMITTED_FALSE)
         return eng_test_mutant == MUT_REPLICA_RS_COMMITTED_TRUE; /* planted: the answer without looking */
+    uint64_t lo = rs->doing_b0, hi = lo + (rs->doing_n ? rs->doing_n - 1 : 0);
+    if (eng_test_mutant == MUT_REPLICA_DOING_FIRST)
+        hi = lo; /* planted: only the first block counts */
     bool yes = false;
     pthread_mutex_lock(&db->lock);
     for (size_t i = 0; i < db->nparts && !yes; i++)
-        yes = db->parts[i]->min_block <= rp->rs.doing_b0 && rp->rs.doing_b0 <= db->parts[i]->max_block;
+        yes = db->parts[i]->min_block <= hi && lo <= db->parts[i]->max_block;
     pthread_mutex_unlock(&db->lock);
     return yes;
+}
+
+/* The open settles a COMMIT that a crash left as `doing`: published, and then it is `done`, or not, and then the replay
+ * applies its marker from the staged files like any other.
+ *
+ * It must be settled here, between the listing of the parts and the replay, because a block number says whose part it is
+ * only until the next one is handed out: the open numbers from the highest block that is listed (load_parts), so a COMMIT
+ * that did not get as far as its parts' names leaves its numbers to whatever is published next. That is usually the flush
+ * of a segment the replay seals, and it may come long before the commit point reaches the marker. A replica that asked only
+ * then took the flushed part for the COMMIT's, reported the marker applied and lacked an acknowledged large write, with no
+ * error: promoted, it answered without the write, and a copy made from it lacked it too (tests/test_replica.c, case BR).
+ *
+ * Both answers are saved before anything is published, or a second restart would ask again and find the number taken. A
+ * `doing` is always a committed marker's (the leader and the replica both write it after the commit point passed it), so
+ * calling it done here, before the replay gets to it, is the state a crash right after `done` was saved leaves. Afterwards
+ * no question is left in this process: one COMMIT at a time goes from `doing` to `done` (a leader's under publish_lock, a
+ * replica's under apply_mu), and one that fails in between fails the engine. */
+int rs_settle_doing(eng *db)
+{
+    struct rstate rs = {0};
+    int rc = rs_load(db, &rs);
+    if (rc == 0 && rs.doing_pos) {
+        bool listed = rs_doing_listed(db, &rs);
+        if (listed) {
+            /* A name that this open finds may be in the page cache only (a kill between the rename and its fsync), and
+             * unsynced names reach the disk in any order: `done` on disk without the parts would lose them. */
+            if (db->opt.fsync && eng_test_mutant != MUT_REPLICA_DOING_NO_DIRSYNC)
+                rc = eng_sync_dir(db, "fsync of the directory before RSTATE calls a COMMIT done");
+            rs.done = MAX(rs.done, rs.doing_pos);
+        }
+        rs.doing_pos = rs.doing_b0 = rs.doing_n = 0;
+        if (rc == 0 && eng_test_mutant != (listed ? MUT_REPLICA_DOING_NO_SAVE : MUT_REPLICA_DOING_NO_CLEAR))
+            rc = rs_save(db, &rs);
+    }
+    free(rs.drops);
+    return rc;
 }
 
 /* ---- the replica API of a COLD's apply (src/ecapply.h; r8h-apply builds on it) ---- */
@@ -1801,17 +1842,6 @@ static int apply_commit(eng *db, struct replica *rp, uint64_t seq, const wal_rec
     if (last <= rp->rs.done && eng_test_mutant != MUT_REPLICA_NO_DONE_SKIP) {
         apply_commit_sessions(db, m);
         return 0; /* a replay: its parts are listed */
-    }
-    if (rp->rs.doing_pos == last && eng_test_mutant != MUT_REPLICA_NO_DONE_SKIP && rs_committed(db, rp)) {
-        rp->rs.done = last;
-        rp->rs.doing_pos = rp->rs.doing_b0 = rp->rs.doing_n = 0;
-        int rc = rs_save(db, &rp->rs);
-        if (rc == 0) {
-            apply_commit_sessions(db, m);
-            if (ci < rp->ncm)
-                cm_remove(db, rp, ci, true);
-        }
-        return rc;
     }
     if (c->flush_through >= seq || c->nfiles == 0 || ci == rp->ncm || rp->cm[ci].nf != c->nfiles) {
         fprintf(stderr, "tsdb: %s: the COMMIT at position %" PRIu64 " (flush through %" PRIu64 ", segment %" PRIx64 ") is "
@@ -2284,7 +2314,7 @@ static int cold_oids(const mk_cold *c, uint8_t **out, uint32_t *n)
 /* A committed COLD (R8; design-cluster-data.md 2.3 step 6): carried out by ecapply_cold (r8h), which records it in
  * RSTATE (rs_cold_begin, rs_cold_done) and may let go of rp->mu (replica_mu_drop: RP_AGAIN when a cut came). Its
  * files are staged (cm_add held the position back until they were). A replay skips one at or below `done`; one in
- * `doing` is decided by what is listed (its swap takes no block numbers, so rs_committed cannot tell). */
+ * `doing` is decided by what is listed (its swap takes no block numbers, so rs_settle_doing cannot tell). */
 static int apply_cold(eng *db, struct replica *rp, uint64_t seq, const wal_rec *wr, const mk *m)
 {
     uint64_t last = wr->fno + wr->span - 1;
@@ -4310,8 +4340,8 @@ int jr_intent(eng *db, enum jr_kind kind, const void *arg)
  * log skips them; a leader publishes its own markers' effects without applying them, and records them the same way:
  * `doing` (the position and the first block) before parts_commit, `done` after it, a DROP with its `drops` entry after
  * its retire. Reopened as a replica (eng_open_replica on the same directory), the deposed leader then skips every
- * marker it published (its parts are listed: there are no staged files to apply them from) and settles one whose
- * publish a crash interrupted by its first block (rs_committed), as a replica does. All writes under publish_lock. */
+ * marker it published (its parts are listed: there are no staged files to apply them from), and the open has settled one
+ * whose publish a crash interrupted (rs_settle_doing), as for a replica. All writes under publish_lock. */
 /* A leader's replay start (D17) is the first position any open of its directory may replay. A writer's open skips the
  * segments up to RSTATE's `kept`, but the same directory reopened as a replica (a failover: cvol, demote) replays a
  * kept segment whose last position lies above its REPL floor (replica_open_log: a new leader may still cut there), and

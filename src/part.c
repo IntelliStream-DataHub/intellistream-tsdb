@@ -1883,8 +1883,10 @@ static bool intent_parse(char *buf, size_t len, char (**tmp)[96], char (**fin)[1
  * with a rename lost would leave the drop half done and nothing to finish it). intents_recover rolls a complete one
  * forward at the open: every listed name still there is renamed retired_<name> (an .ec part retired_<name>.ec, as
  * db_retire_locked does, so r7-gc's load at the listing owns it), a name already retired_ is done, a name with neither
- * was retired and its file deleted (its last reference went, or the graveyard) before the intent's unlink: blocks are
- * never reused, so no other part can carry that name. A torn one was never synced whole, so no rename followed it:
+ * was retired and its file deleted (its last reference went, or the graveyard) before the intent's unlink. No other part
+ * can carry that name: a process hands a block number out once, and an open, which counts on from the highest listed block
+ * and may so give a dropped part's number again, does it only after its intents are done. A torn one was never synced
+ * whole, so no rename followed it:
  * the drop never started and nothing is retired. Not covered, as for an insert's intent: an intent damaged on disk
  * after it was synced reads as torn; renames it already led to stay (they were synced before a crash only by luck).
  * One whose checksum holds but whose lines break the rules fails the open (damage). Drop intents are rolled forward

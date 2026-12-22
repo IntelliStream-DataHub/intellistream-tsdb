@@ -102,7 +102,8 @@ enum { MUT_NONE = 0, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MARKER_ROWS, MUT_
        MUT_RELOG_NOENDSYNC, MUT_RELOG_REFUSED, MUT_RELOG_NOSESS, MUT_RELOG_LATEDICTS, MUT_RELOG_KEEPFWAL,
        MUT_RELOG_NOFIRST, MUT_RELOG_OLDSESS, MUT_RELOG_SESSFIRST, MUT_RELOG_DIRECT, MUT_RELOG_CACHED, MUT_RELOG_DROPBAD,
        MUT_RELOG_SESSBAD, MUT_RELOG_SESSGONE, MUT_RELOG_ONCE,
-       MUT_HALT_FLUSH, MUT_HALT_NOSAVE, MUT_HALT_RESUME, MUT_SEAL_FORGET };
+       MUT_HALT_FLUSH, MUT_HALT_NOSAVE, MUT_HALT_RESUME, MUT_SEAL_FORGET,
+       MUT_REPLICA_DOING_NO_SAVE, MUT_REPLICA_DOING_NO_CLEAR, MUT_REPLICA_DOING_NO_DIRSYNC, MUT_REPLICA_DOING_FIRST };
 extern int eng_test_mutant;
 extern int (*eng_test_retire_fail)(const char *name); /* memtable.c: a test plants a failed unlink/rename */
 extern int eng_test_flusher_fail; /* db.c: tests: the next n flusher thread starts fail */
@@ -2074,6 +2075,9 @@ int jr_session(struct eng *db, const uint8_t session[16], uint64_t seq);
  * (a drop after their flush took their rows out of parts) and puts them on db->lk. */
 void jr_commit(struct eng *db, enum jr_kind kind, const void *arg);
 int jr_precommit(struct eng *db, size_t n);
+/* rs_settle_doing: the open, after it listed the parts and before anything can take a block number: a COMMIT that a crash
+ * left as `doing` in RSTATE becomes done or not done, on disk (replica.c). Nothing to do without RSTATE. */
+int rs_settle_doing(struct eng *db);
 int leader_rs_drop(struct eng *db, int64_t ts);
 int leader_rs_open(struct eng *db);
 int leader_rs_kept(struct eng *db, uint64_t seq, uint64_t fno_end);

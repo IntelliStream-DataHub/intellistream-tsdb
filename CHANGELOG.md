@@ -51,6 +51,20 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
 
 ### Fixed
 
+- **A server could silently lack a delete, a replace or a large insert after it crashed as the leader** (clusters, 0.11.0
+  to 0.13.0). When a volume's leader lost power or was killed in the instant between noting that it was about to publish such
+  a write (a delete or a replace of any size) and naming the write's files, it could take another file for them when it came
+  back as a follower: one it had just written itself while it recovered. It then reported the write as applied and did not
+  have it, with no error. If it was made leader later, every answer missed the write (after a delete, the deleted rows were
+  back), and a copy rebuilt from it missed it too. It now decides which it was before it writes any file. The crash has to
+  fall into a few milliseconds while small writes wait to be stored, so this should be rare; a review with Specular found
+  it, and a test that cuts the power at every step of such a write reproduces it.
+  - **To check a volume that had such a crash:** only the leader answers reads, so make each copy the leader in turn
+    (`tsdb cluster volume transfer`) and compare the answers for the time ranges that were deleted, replaced or loaded in
+    bulk around the crash. Nothing on the disk says that a write is missing, and the upgrade does not bring it back.
+  - **To repair a wrong copy:** make a good copy the leader, stop the wrong copy's server, wait until
+    `tsdb cluster status volume V` no longer lists it under `isr`, run `tsdb cluster replica reset` for it, and start the
+    server again: it gets a new copy from the leader. (The reset is refused while the copy leads or is in sync.)
 - **Rows twice, or lost, after an outage and a power cut.** When a volume came back from a storage outage, `tsdbd
   --health-domain` (and `tsdb_volume_reopen`) wrote the rows it had in memory into a new WAL segment and then removed the old
   ones. A power cut or a kill in between left both: a counter then counted those rows twice, and a series that keeps several
