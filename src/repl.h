@@ -264,7 +264,8 @@ uint64_t repl_applied_floor(const struct repl *r);
  * the record, a pending ISR request and the leave mark move with their members. REPL_E_INVALID: a bad map, this
  * replica not kept (a removed replica's core is closed instead), or, on a leader, a removed member that its record
  * has in the ISR with no pending request of its own that drops it (the metadata group never removes an ISR member, so
- * that leader is deposed: the driver reopens the core). A leader that accepts a change removing a member of its
+ * that leader was deposed: the driver, whose record then has a later epoch, makes the core step down first, with a
+ * REFUSE of that epoch). A leader that accepts a change removing a member of its
  * record's ISR (its shrink was applied, the record not yet adopted) moves no commit point and asks for no ISR change
  * until it has adopted a record of the new set version: a deposed leader with a pending shrink would otherwise count
  * without a member the next epoch fenced. A follower whose leader was removed forgets it (waits for a later epoch).

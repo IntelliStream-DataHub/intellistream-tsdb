@@ -4369,6 +4369,7 @@ void repld_init(tsdb *t, const char *dir)
                : !strcmp(mu, "stampdeposed")   ? RM_STAMPDEPOSED
                : !strcmp(mu, "appendanyleader") ? RM_APPENDANYLEADER
                : !strcmp(mu, "heldanyleader")  ? RM_HELDANYLEADER
+               : !strcmp(mu, "setnodepose")    ? RM_SETNODEPOSE
                : !strcmp(mu, "snapnoleftovers") ? RM_SNAPNOLEFTOVERS
                : !strcmp(mu, "snapstalekeep")  ? RM_SNAPSTALEKEEP
                : !strcmp(mu, "snapkeepdiverged") ? RM_SNAPKEEPDIVERGED

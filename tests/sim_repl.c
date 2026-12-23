@@ -257,7 +257,7 @@ static struct sim {
         uint64_t acked, refused, unknown, promotions, stale, none, resigns, cuts, isr, crashes, wipes, parts, pauses,
             moves, msgs, applied, waits, refuses, xcuts, ack_isr1, ack_isrn, wiped_acked, wipe_leader,
             fence_rep_out, deg_runs, deg_ok, trims, snaps, lies, floors, adds, removes, resets, mvdone, reconfs,
-            restarts, xver, leaves, leavereq, replays, planned, xfers, xready, xdone, xcancels, xdrainout, xcap,
+            setdeposed, xver, leaves, leavereq, replays, planned, xfers, xready, xdone, xcancels, xdrainout, xcap,
             xrefused, xfailover, metachg, xstalls, xlate, xlatecuts, xstale;
     } st, tot;
 } S;
@@ -1473,12 +1473,19 @@ static void fail_pending(struct node *nd)
     nd->npend = 0;
 }
 
-/* A META of a newer set version (D8): the driver maps the members by node (old_of) and reconfigures its core; a core
- * that refuses (a deposed leader with a removed member in its ISR) is restarted in the current set. Returns whether
- * the META may be handed over. */
-static int node_reconfig(int i, uint64_t cv, uint64_t nv)
+/* A META of a newer set version (D8): the driver maps the members by node (old_of) and reconfigures its core. A leader
+ * whose META is of a later epoch steps down first, as server/rset.c has it: it may still believe in an ISR with a member
+ * that is gone. After that no core has a reason to refuse. */
+static void node_reconfig(int i, uint64_t cv, uint64_t nv, const struct smsg *sm)
 {
     struct node *nd = &S.node[i];
+    if (repl_is_leader(nd->r) && sm->m.epoch > repl_epoch(nd->r)) {
+        struct repl_msg m = {.type = REPL_M_REFUSE, .from = REPL_META, .to = i, .epoch = sm->m.epoch, .leader = -1,
+                             .set_version = cv};
+        repl_recv(nd->r, &m);
+        drive(i, sm);
+        S.st.setdeposed++;
+    }
     int old_of[NM], n = S.nmemv[nv], self = idx_in(nv, nd->nid);
     for (int k = 0; k < n; k++)
         old_of[k] = idx_in(cv, S.memv[nv][k]);
@@ -1489,17 +1496,9 @@ static int node_reconfig(int i, uint64_t cv, uint64_t nv)
         repl_set_version(nd->r, nv);
         S.st.reconfs++;
         trace("node %d: set version %" PRIu64 " -> %" PRIu64, i, cv, nv);
-        return 1;
+        return;
     }
-    S.st.restarts++;
-    trace("node %d: refuses set version %" PRIu64 ", restarted", i, nv);
-    repl_free(nd->r);
-    nd->r = NULL;
-    nd->sync_busy = 0;
-    nd->snap_src = 0;
-    fail_pending(nd);
-    node_open(i);
-    return nd->r && nv == S.setv;
+    violation("node %d: its core refuses set version %" PRIu64 " (%d)", i, nv, rc);
 }
 
 /* An empty append that the leader's driver, not its core, sends: repld probes a replica whose disk is full that way, at
@@ -1540,8 +1539,8 @@ static void node_recv(int i, struct smsg *sm)
         uint64_t cv = repl_get_set_version(nd->r);
         if (m->set_version < cv)
             return; /* an older copy of the record */
-        if (m->set_version > cv && !node_reconfig(i, cv, m->set_version))
-            return;
+        if (m->set_version > cv)
+            node_reconfig(i, cv, m->set_version, sm);
     }
     uint64_t d0 = repl_dropped(nd->r);
     repl_recv(nd->r, m);
@@ -2467,10 +2466,10 @@ int main(int argc, char **argv)
     if (!quiet)
         printf("set changes: %" PRIu64 " adds, %" PRIu64 " removes, %" PRIu64 " resets, %" PRIu64 " moves done (%"
                PRIu64 " leaves told, %" PRIu64 " leave requests), %" PRIu64 " reconfigurations, %" PRIu64
-               " cores restarted, %" PRIu64 " messages of another set version dropped, %" PRIu64 " replay starts raised, %"
+               " by a leader that stepped down first, %" PRIu64 " messages of another set version dropped, %" PRIu64 " replay starts raised, %"
                PRIu64 " planned transfers off a leaving leader\n",
                S.tot.adds, S.tot.removes, S.tot.resets, S.tot.mvdone, S.tot.leaves, S.tot.leavereq, S.tot.reconfs,
-               S.tot.restarts, S.tot.xver, S.tot.replays, S.tot.planned);
+               S.tot.setdeposed, S.tot.xver, S.tot.replays, S.tot.planned);
     /* Always printed: the soak judges the transfers' coverage from it. */
     printf("transfers: %" PRIu64 " started, %" PRIu64 " READY, %" PRIu64 " done, %" PRIu64 " cancelled before READY, %"
            PRIu64 " drains timed out, %" PRIu64 " hard caps, %" PRIu64 " writes refused while held, %" PRIu64

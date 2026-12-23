@@ -85,6 +85,11 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   that the cluster had just given up, but that was heard once more at that very moment, got a new permission to answer
   reads (a lease, 2 s), and its volumes got new leaders without waiting for the end of it. If it was also stuck, so that it
   did not notice, reads on it lacked the newest rows. No write was lost (found in a review with Specular).
+- **A server that was cut off for a while could stop one of its volumes until it was restarted** (clusters, 0.11.0 to 0.13.0).
+  It happened when it had led the volume, and the others elected a new leader and replaced one more copy of the volume while
+  it was away. Coming back it heard of both at once and took that for damage. No data was lost, but the volume was one copy
+  short until somebody restarted that server or, with a spare server, until the cluster made another copy. It now steps
+  down and catches up by itself (found in a review with Specular).
 - **A server could silently lack a delete, a replace or a large insert after it crashed as the leader** (clusters, 0.11.0
   to 0.13.0). When a volume's leader lost power or was killed in the instant between noting that it was about to publish such
   a write (a delete or a replace of any size) and naming the write's files, it could take another file for them when it came

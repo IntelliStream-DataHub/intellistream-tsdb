@@ -137,6 +137,22 @@ again:
         s->defer_said = n->set_version;
         return 1;
     }
+    if (repl_is_leader(rv->core) && n->epoch > repl_epoch(rv->core) && G.mutant != RM_SETNODEPOSE) {
+        /* This leader was replaced and heard of neither the fence nor the record of it: this one, which holds a set
+         * change as well, is the first (it was cut off meanwhile). A member that is gone may be in the ISR it still
+         * believes in, and a leader refuses that change (src/repl.h). So it steps down first, as at the fence it missed
+         * (Specular's D-15, test_cluster setcutoff). */
+        say("volume %" PRIu32 ": replica set version %" PRIu64 " comes with epoch %" PRIu64 ": this leader of epoch %"
+            PRIu64 " steps down first", rv->number, n->set_version, n->epoch, repl_epoch(rv->core));
+        struct repl_msg m = {.type = REPL_M_REFUSE, .from = REPL_META, .to = rv->self, .epoch = n->epoch, .leader = -1};
+        rset_stamp(rv, &m);
+        repl_recv(rv->core, &m);
+        drain(rv);
+        if (rv->failed || !rv->core || !s->pending)
+            return 1;
+        if (s->next_gen != gen)
+            goto again;
+    }
     int old_of[REPL_MAX_NODES];
     for (uint32_t i = 0; i < n->nrep; i++) {
         old_of[i] = -1;
@@ -178,8 +194,9 @@ again:
     if (rc == REPL_E_PENDING)
         return 1; /* the next tick */
     if (rc != REPL_OK) {
-        /* a leader whose record's ISR holds a removed member: the group never removes an ISR member, so this leader
-         * was deposed (src/repl.h). The volume stops (LOCAL_FAULT) and is opened again at the next start. */
+        /* a leader whose record's ISR holds a removed member, in a record of its own epoch: the group never removes an
+         * ISR member (src/repl.h), so its records contradict each other. The volume stops (LOCAL_FAULT) and is opened
+         * again at the next start. */
         say("volume %" PRIu32 ": the core refuses replica set version %" PRIu64 " (%d)", rv->number, n->set_version, rc);
         s->pending = 0;
         vol_fail(rv, "a replica set change the core refused");

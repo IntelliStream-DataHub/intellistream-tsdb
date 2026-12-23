@@ -308,7 +308,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `tsdb cluster replica reset`), `server/cvolset_mgr.c` (the push's RESET and UNNAMED, the start sweep),
   `server/cset.c` (REPLICA_RESET on the Raft leader, refused for the leader and ISR members; the `setop_file` test hook
   for ADD/REMOVE). Tests: `test_cluster addreplica setnext addswitch removereplica removeindex removedown setstale
-  setchurn resetlost voterreplay`, `test_cvolfs` setpower; `make rset-mutants` (tests/rset_mutants.sh). `TSDB_REPLD_TEST=keepall` keeps every
+  setchurn resetlost setcutoff voterreplay`, `test_cvolfs` setpower; `make rset-mutants` (tests/rset_mutants.sh). `TSDB_REPLD_TEST=keepall` keeps every
   leader segment, for the tests that fill a learner from the log (a fresh learner otherwise gets a snapshot, below).
   `src/marker.c`, `src/marker.h`: the marker payloads (one encoder and
   decoder; `MK_COLD` = 11, `MK_GC` = 12, `MK_DIGEST` = 13, `MK_UNSETTLE` = 14, `MK_DROP_OBJ` = 15 = `MK_TYPE_LAST`;
@@ -1621,7 +1621,9 @@ cgroup, so `nice` does not keep your work out of its way.
   exactly REPLICA_ADD, REPLICA_REMOVE and REPLICA_RESET and by nothing else; every replication message carries it and a
   receiver drops (and counts) another version's (a FENCE excepted); the driver adopts a new version only on the volume's
   thread, with the core's actions drained (`REPL_E_PENDING`), remapping its per-index state by node AND rid in the same
-  step, and hands the core only records of the core's own version (`repl_dropped_meta`); a leader whose change removes a
+  step, and hands the core only records of the core's own version (`repl_dropped_meta`); a leader that hears of a later
+  epoch and a set change in one record (it was cut off) steps down before the set change, which its core would refuse
+  (`test_cluster setcutoff`, mutant `setnodepose`); a leader whose change removes a
   member of its record's ISR commits nothing until it adopts the new record. A removed or reset member's directory is
   set aside by rename (`.removed-<rid>`, `.stale-<rid>`, `.lost-<rid>`) with a root fsync before anything relies on it;
   a `v<N>` the record does not name is never opened, and one that is missing while the group recorded an open of it is

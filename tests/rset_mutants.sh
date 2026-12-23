@@ -11,7 +11,8 @@
 # resetinisr (proposed for an ISR member) and resetsamerid (the reset keeps the rid: it never applies) resetlost. And
 # setoldofnode (rset.c: a reset member mapped to its old index, its old ack carried over) and lostasstale (cvolset.c: a
 # reset seen while running sets the old v<N> aside as stale-, not lost-) resetlost. And setkeepleave (rset.c: a set
-# with no member moving in keeps the core's leaving member, after a cancel whose DROP_MEMBER(0) was lost) movecancel.
+# with no member moving in keeps the core's leaving member, after a cancel whose DROP_MEMBER(0) was lost) movecancel;
+# setnodepose (rset.c: a leader that was replaced does not step down before a set change of a later epoch) setcutoff.
 # And, in server/cluster.c (hand_out), a running member made a voter whose state is rebuilt from the log: copyrebuild
 # (the copy it publishes goes back), volrebuild (the volume manager is given an older state's records), bothrebuild
 # (both: it deletes a replica the group names) voterreplay.
@@ -30,6 +31,7 @@ table=(
     "setnextstale|setnext|the leader's set change line does not name servers|no 1 lines with \"replica set version [0-9]+ -> [0-9]+\" in"
     "setoldofnode|resetlost|the leader's set change lines name server [0-9]+ \\(node [0-9]+\\) new"
     "lostasstale|resetlost|pass 2: server [0-9]+ holds v1.stale-"
+    "setnodepose|setcutoff|replaced as the leader while it was cut off, stopped the volume at a replica set change"
     "setkeepleave|movecancel|A back in the ISR after the cancel whose DROP_MEMBER\\(0\\) was lost"
     "copyrebuild|voterreplay|the copy it publishes went back while its state replayed"
     "volrebuild|voterreplay|its volume manager was given the records of an older state"

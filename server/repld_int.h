@@ -287,6 +287,8 @@ enum {
                           * (lateappend) */
     RM_HELDANYLEADER,    /* a write held below min_isr is answered once ANY record names enough members, also one that
                           * names another leader (forceheld) */
+    RM_SETNODEPOSE,      /* rset.c: a replaced leader applies a set change of a later epoch without stepping down first
+                          * (setcutoff) */
     RM_HISTDROP          /* the oldest epoch is forgotten once there are as many as REPL stores (manyepochs) */
 };
 

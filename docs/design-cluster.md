@@ -1427,7 +1427,10 @@ protocol is version 8 with R8's frame check; D9, an older cluster is initialised
 `replaces`; one move per volume. The driver (`server/rset.c`) adopts a new version on the volume's thread: it waits while
 this member is not named, while a snapshot is being installed or a test file holds it, remaps by node and rid (a reset
 member is a new one), drains the core's actions, calls `repl_reconfig`, remaps its own per-index state and logs "replica
-set version A -> B" and the new set with the acks it carried over; a message of another version is dropped and counted. The volume
+set version A -> B" and the new set with the acks it carried over; a message of another version is dropped and counted. A
+leader that was cut off can hear of its successor and of a set change in one and the same record: it steps down first (a
+REFUSE of the record's epoch to its core), because a leader's core refuses to lose a member of its ISR and the driver
+would stop the volume for that (mutant `setnodepose`). The volume
 manager (`server/cvolset.c`, `cvolset_mgr.c`; D12, D13): a replica removed by a committed REMOVE closes its driver and
 engine, renames `v<N>` to `v<N>.removed-<rid>`, syncs the root and deletes it in the background (the owner's decision: a
 removed member is never in the ISR, so the ISR members hold every committed position); at prepare a `v<N>` whose REPL
@@ -1435,7 +1438,7 @@ holds another rid than the record's is set aside as `v<N>.stale-<rid>` (`v<N>.lo
 neither is ever deleted by tsdb, and a line names it) and never opened, so a server that was down through a REMOVE and
 is added again later starts fresh; a `v<N>` that is missing while the group recorded an open of that replica is refused
 with a line that names `tsdb cluster replica reset`, never made again by itself (an unmounted disk looks the same).
-Tests: `test_cluster addreplica removereplica removeindex removedown setstale resetlost setchurn addswitch`,
+Tests: `test_cluster addreplica removereplica removeindex removedown setstale resetlost setcutoff setchurn addswitch`,
 `test_cvolfs` (power loss at every step of a set-aside), `make rset-mutants`.
 
 ### 8.4 Priorities
