@@ -411,7 +411,8 @@ struct cluster_vol_rec {
 /* Called on the cluster thread after the metadata copy changed, once the copy holds this run's incarnation (so it
  * holds every REPLICA_OPEN committed before this start), with every replicated volume that names this server (`self`)
  * as a replica, ascending by number (at most CLUSTER_REPORT_VOLS; past that a line is logged); it must copy what it
- * keeps and not block. */
+ * keeps and not block. A volume that is no longer in the list was taken from this server and its v<N> is deleted, so
+ * the lists are of states that never go back (as the copy below). */
 typedef void (*cluster_vol_watch_fn)(void *arg, uint32_t self, const struct cluster_vol_rec *v, uint32_t n);
 void cluster_set_volume_watch(cluster_vol_watch_fn fn, void *arg);
 
@@ -427,7 +428,9 @@ void cluster_del_settings_watch(cluster_settings_watch_fn fn, void *arg);
  * thread, no lock, never blocks) returns the current one with a reference, NULL before this server holds an
  * initialised copy or after cluster_stop; every get is paired with one cluster_copy_put(). A snapshot never changes
  * and lives until its last reference goes; holding one does not hold the cluster thread up (it is only memory). It is
- * as stale as any copy: leaders check epochs (design-cluster.md 2.4). A get and a put each write two shared counters
+ * as stale as any copy: leaders check epochs (design-cluster.md 2.4), but within a process it never goes back, except
+ * for a restore of the group (a higher restore generation): while a member made a voter builds its state again from the
+ * Raft log, the last snapshot stays (hand_out, cluster.c). A get and a put each write two shared counters
  * (cache lines every reader shares): a hot path (s2e's per-request routing) keeps a snapshot per thread and gets a new
  * one only when cluster_copy_builds() moved, so that per request it only reads a shared line.
  * Member states (to settle in S3/s2e, nothing proposes them yet): TOPOLOGY's alive and cluster_vol_owner take META_UP

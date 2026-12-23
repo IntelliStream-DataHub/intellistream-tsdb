@@ -96,6 +96,14 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   is always the same in a container. If the power failed while data was being stored, and again soon after the restart, a file of
   the second run could take the place of one from the first. A restart now clears the leftovers for good before it writes
   anything, and never puts a file in the place of one that is there.
+- **A server deleted its copy of a volume when it was made a voter while it ran** (clusters). A cluster has a few voters,
+  which decide on its settings and on where the volumes are. When one is lost, another server can take its place without a
+  restart. That server then reads the cluster's history again from the beginning, and until it was through it acted on what
+  it read: at a point from before a volume was placed on it, it took the volume for one that was taken away and deleted its copy.
+  The other copies were not touched, and the server then reported the volume as faulty (`tsdb cluster status`). After a
+  minute the cluster made a new copy on another server if it had one to spare; else the volume had one copy too few until
+  an operator ran `tsdb cluster replica reset`. The server's settings could also jump back for a moment. It now keeps
+  what it knows until it has read up to there. A review with Specular found this too.
 - **Copies kept for a day were deleted at a restart** (clusters with erasure-coded storage). A replica keeps the files that a
   settle replaced for a day (`settle_keep_s`), as a second copy to fall back on. After a restart it deleted at once those
   that it had already compared with the settled data, because it worked out their time before it had set its clock. No rows

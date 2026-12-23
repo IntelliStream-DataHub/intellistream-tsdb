@@ -22647,6 +22647,138 @@ static void scen_removereplica(void)
            " rows\n", R, rows);
 }
 
+/* n entries in the metadata log, from CHURNERS clients of server 0 (a user's change is answered on a 100 ms tick, and
+ * once every member has it: one client takes half a minute for 300). Each grants its own user a right and revokes it. */
+#define CHURNERS 8
+struct churner {
+    int k, rounds, rc;
+};
+static void *churn_run(void *arg)
+{
+    struct churner *h = arg;
+    char name[16];
+    snprintf(name, sizeof name, "churn%d", h->k);
+    tsdbc *c = NULL;
+    h->rc = tsdbc_connect_auth("127.0.0.1", cports[0], "root", "root-pw", &c);
+    for (int i = 0; i < h->rounds && h->rc == 0; i++)
+        if ((h->rc = tsdbc_grant(c, name, TSDB_SEL_PREFIX, "c.", TSDB_RIGHT_READ)) == 0)
+            h->rc = tsdbc_revoke(c, name, TSDB_SEL_PREFIX, "c.", TSDB_RIGHT_READ);
+    tsdbc_close(c);
+    return NULL;
+}
+static void churn_users(int n)
+{
+    struct churner h[CHURNERS];
+    pthread_t th[CHURNERS];
+    for (int k = 0; k < CHURNERS; k++) {
+        h[k] = (struct churner){.k = k, .rounds = (n + 2 * CHURNERS - 1) / (2 * CHURNERS)};
+        if (pthread_create(&th[k], NULL, churn_run, &h[k]) != 0)
+            die("pthread_create");
+    }
+    for (int k = 0; k < CHURNERS; k++) {
+        pthread_join(th[k], NULL);
+        if (h[k].rc != 0)
+            die("churn%d: %s", k, ers(h[k].rc));
+    }
+}
+
+/* voterreplay (Specular's MC-8): a server that holds a replica is made a voter while it runs. Its state machine is
+ * built again from the start of the Raft log (core_boot; no snapshot yet) and passes through every state the group
+ * left behind, the ones from before the replica was placed there among them: the first append is 256 entries, and the
+ * replica is added after that. The published copy and the volume manager used to be handed those states, and the
+ * manager took "the copy does not name this server" for a removal: it renamed and deleted v1, the copy of a volume
+ * the group went on counting in its ISR. Nothing older than what the process handed out before may go out (hand_out,
+ * server/cluster.c). The settings, changed twice after the 256th entry, tell on the copy alone: a server that publishes
+ * an older one logs their change back. push_every_apply=1 on server 1 offers the manager every state the replay stops
+ * at, where the 100 ms duty would hit the window by chance. Mutants (TSDB_CLUSTER_MUTANT): copyrebuild (the copy is
+ * published while it is behind), volrebuild (the push goes out), bothrebuild (both: the old behaviour). */
+static void scen_voterreplay(void)
+{
+    scenario("voterreplay");
+    envs[0] = "setop_file=1";
+    envs[1] = "push_every_apply=1";
+    users_cluster(NULL, 0);
+    tsdbc *r0 = login_on(0, "root", "root-pw");
+    int rc;
+    for (int k = 0; k < CHURNERS; k++) {
+        char name[16];
+        snprintf(name, sizeof name, "churn%d", k);
+        if ((rc = tsdbc_user_create(r0, name, "churn-pw", 0, 0)) != 0)
+            die("create %s: %s", name, ers(rc));
+    }
+    uint32_t num = 0; /* on server 0, the only member yet */
+    if ((rc = vol_add(0, "plant", 1, &num)) != 0 || num != 1)
+        die("volume add: %s, number %" PRIu32, cluster_strerror(rc), num);
+    churn_users(160);
+    /* server 1 watches (its copy comes from the stream), and this run's incarnation of it goes into the log below the
+     * 256th entry: the replay passes it there. The replica, above that entry, comes after it. */
+    node_add(0, 1);
+    await_view(1, p_users_caught_up, NULL, "users caught up");
+    struct view v;
+    view(0, &v);
+    if (v.m.applied >= 256)
+        die("server 1 joined at entry %" PRIu64 ", not below the first append's 256", v.m.applied);
+    view_free(&v);
+    churn_users(112);
+    view(0, &v);
+    if (v.m.applied <= 256)
+        die("the log ends at entry %" PRIu64 ", within the first append's 256", v.m.applied);
+    view_free(&v);
+    tsdb_sid id = rep_series(r0, rep_names[0], "plant", 30000);
+    int64_t t = 1000;
+    uint64_t rows = set_write(r0, id, &t, 3, 1);
+    char res[512], op[64], args[PATH_MAX + 256], out[8192], p0[META_ADDR_MAX];
+    snprintf(op, sizeof op, "add 1 %" PRIu32, ids[1]);
+    set_op(1, op, res, sizeof res);
+    if (!strstr(res, "proposed"))
+        die("add: %s", res);
+    await_isr(0, "plant", 2, 60000, "the replica on server 1 filled and joined");
+    peer_of(0, p0, sizeof p0);
+    for (int mb = 110; mb <= 120; mb += 10) { /* settings versions 2 and 3 */
+        snprintf(args, sizeof args, "cluster settings set %s rebuild_mb_s=%d --secret-file %s", p0, mb, secret_path);
+        if (cli_run(args, NULL, out, sizeof out) != 0)
+            die("settings set rebuild_mb_s=%d: %s", mb, out);
+    }
+    await_log(1, "settings updated (version 3)", 10000, "the settings reached server 1's copy");
+    int nset = log_count(1, "settings updated (version");
+    view(0, &v);
+    uint64_t before = v.m.applied; /* all of it is in server 1's log once it is a voter */
+    view_free(&v);
+    node_add(0, 2); /* servers 1 and 2 become voters: server 1's core replays from entry 1 */
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    for (uint64_t t0 = now_ms();; usleep(20000)) { /* a rebuilt state is shown as stale until it is back */
+        view(1, &v);
+        int back = !v.st.stale && v.m.applied > before;
+        view_free(&v);
+        if (back)
+            break;
+        if (now_ms() - t0 > 20000)
+            die("server 1 made a voter: its state is not back at entry %" PRIu64 " after 20 s", before);
+    }
+    /* both replicas acknowledge these: whatever the manager was told meanwhile has been carried out or refused */
+    rows += set_write(r0, id, &t, 3, 1);
+    if (log_has(1, "this server's replica was removed from the replica set"))
+        die("server 1 made a voter: it removed its replica of plant, which the group names, while its state replayed");
+    if (log_has(1, "the latest push does not name this server"))
+        die("server 1 made a voter: its volume manager was given the records of an older state");
+    if (log_count(1, "settings updated (version") != nset)
+        die("server 1 made a voter: the copy it publishes went back while its state replayed (%d changes of the"
+            " settings logged, %d before)", log_count(1, "settings updated (version"), nset);
+    if (!log_has(1, "its metadata state is rebuilt from the Raft log"))
+        die("server 1 made a voter: its replay never stopped at an older state, so nothing was tested");
+    await_isr(0, "plant", 2, 20000, "after the promotion");
+    if ((uint64_t)rows_of(r0, id) != rows)
+        die("the leader reads %d rows, not %" PRIu64, rows_of(r0, id), rows);
+    tsdbc_close(r0);
+    stop_all();
+    uint64_t wantr[REP_NAMES] = {rows, 0, 0, 0};
+    int s[2] = {0, 1};
+    rep_same_on(s, 2, wantr, "after a clean stop");
+    printf("  server 1 made a voter, its state replayed from entry 1: it kept its replica (%" PRIu64
+           " rows), its records and its settings\n", rows);
+}
+
 /* removesnap: a replica removed while it waits for a snapshot (its source stalls: TSDB_REPLD_TEST=snapsrcstall, the
  * receiver's stall timer is 30 s) leaves no v1.snap: the close of its driver ends the volume's snapshot jobs
  * (rsnap_closed), whose worker removes the directory. Before, nothing ticked the job of a closed driver, and no open of
@@ -52083,7 +52215,7 @@ int main(int argc, char **argv)
                {"slowinstall", scen_slowinstall},
                {"ids", scen_ids},           {"watch", scen_watch},     {"stall", scen_stall},
                {"witness", scen_witness},   {"users", scen_users}, {"login", scen_login}, {"userimport", scen_userimport},
-               {"userstale", scen_userstale}, {"userpromote", scen_userpromote}, {"userreplay", scen_userreplay},
+               {"userstale", scen_userstale}, {"userpromote", scen_userpromote}, {"userreplay", scen_userreplay}, {"voterreplay", scen_voterreplay},
                {"userlease", scen_userlease},   {"flags", scen_flags},     {"hbsections", scen_hbsections},
                {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},

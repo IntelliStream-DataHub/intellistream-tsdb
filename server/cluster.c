@@ -1472,6 +1472,8 @@ static struct {
     uint64_t uw_rgen;        /* the restore generation of the copy at uw_at */
     uint64_t uw_seen;        /* C.sm.applied at the last users_push (the loop pushes when it moved) */
     int uw_said;
+    uint64_t out_at, out_rgen; /* the newest state handed out (hand_out): its applied index and restore generation */
+    int out_any, out_held;     /* something was handed out; the state is being held now (said once per rebuild) */
 
     uint64_t next_hb, next_manage, next_duty, watch_conn, watch_next_try;
     int balance_armed, balance_override, balance_was_rebuilding, balance_cap_logged;
@@ -1600,7 +1602,8 @@ static struct {
                           * user named probe-drop through cluster_user_propose from another thread (test_cluster users) */
     int push_every_apply; /* TSDB_CLUSTER_TEST push_every_apply=1: the users watch is given the copy at every loop pass
                            * that applied something, as while a read barrier waits (test_cluster userreplay: a held
-                           * older list would otherwise go out only if a heartbeat fell inside the replay) */
+                           * older list would otherwise go out only if a heartbeat fell inside the replay), and the
+                           * volume manager its records (voterreplay, for the same reason) */
     int ul_tick_stale;   /* TSDB_CLUSTER_TEST ul_tick_stale=1: the 100 ms duty does not move cluster_user_propose's address
                           * once it names a leader; only a role change does (test_cluster userlease: a new leader that
                           * sent its own users' change to the deposed one would do so every time, not in a 100 ms window) */
@@ -1894,7 +1897,10 @@ enum cl_mutant {
                                * as the new leader's time to hear them (leader_settled) */
     CLM_UNHEARDOLD = 48,      /* promo_step keeps p->old in g.reply[] on META_GR_UNHEARD (failoverhb) */
     CLM_PROMOOUTPICK = 49,    /* promo_step treats META_OUT as routable/live alongside UP/DRAINING (failoverhb) */
-    CLM_REPORTSMAPPLIED = 50  /* users_enforced_applied reports C.sm.applied even when users_push failed (userstale) */
+    CLM_REPORTSMAPPLIED = 50, /* users_enforced_applied reports C.sm.applied even when users_push failed (userstale) */
+    CLM_COPYREBUILD = 51,     /* the copy is published while C.sm is rebuilt below it (hand_out; voterreplay) */
+    CLM_VOLREBUILD = 52,      /* the volume manager is given the records of such a state (voterreplay) */
+    CLM_BOTHREBUILD = 53      /* both: a running member made a voter deletes a replica the group names (voterreplay) */
 };
 
 static int cl_mutant(void);
@@ -2532,6 +2538,9 @@ static int cl_mutant(void)
             : !strcmp(e, "unheardold")      ? CLM_UNHEARDOLD
             : !strcmp(e, "promooutpick")    ? CLM_PROMOOUTPICK
             : !strcmp(e, "reportsmapplied") ? CLM_REPORTSMAPPLIED
+            : !strcmp(e, "copyrebuild")     ? CLM_COPYREBUILD
+            : !strcmp(e, "volrebuild")      ? CLM_VOLREBUILD
+            : !strcmp(e, "bothrebuild")     ? CLM_BOTHREBUILD
                                             : CLM_NONE;
         atomic_store_explicit(&m, v, memory_order_relaxed);
     }
@@ -2914,12 +2923,47 @@ void cluster_del_settings_watch(cluster_settings_watch_fn fn, void *arg)
     pthread_mutex_unlock(&g_sw_mu);
 }
 
+/* Whether C.sm may leave the cluster thread: become the published copy, or go to the volume manager. Not while it is
+ * older than a state this process handed out before.
+ *
+ * The group's metadata only moves forward, but this server's state machine does not. A member made a voter while it
+ * runs starts its Raft core (core_boot; reseed_self inside it), and the state is built again from the snapshot, or from
+ * nothing, by replaying the log in batches: C.sm stands at states the group left behind long ago, for a loop pass or
+ * for seconds. Handing those out took back what the rest of the process had acted on. The worst: a state from before
+ * a replica was placed here does not name this server for the volume, neither in the push nor in the copy that the
+ * manager checks the push against (removed_here, cvolset_mgr.c), so the manager took it for a removal and deleted v<N>,
+ * a copy the group went on counting (Specular's MC-8; test_cluster voterreplay). Settings, backup pins, epochs and
+ * leaders went back as well.
+ *
+ * Holding delays nothing: such a state has no entry that was not handed out already. The rule is users_push's (A32)
+ * and state_after's: a restore, with its higher generation, is the one way the group itself goes back, and it passes.
+ * A process that starts has handed out nothing, so a restarted voter's replay is not held; its volumes wait for its own
+ * incarnation (vol_watch_duty). `mutant` names the planted bug that lets this caller pass. */
+static int hand_out(int mutant)
+{
+    if (C.out_any &&
+        (C.sm.restore_gen < C.out_rgen || (C.sm.restore_gen == C.out_rgen && C.sm.applied < C.out_at))) {
+        if (!C.out_held)
+            say("its metadata state is rebuilt from the Raft log and stands at index %" PRIu64 ": this server goes on"
+                " with the copy it has, index %" PRIu64 ", until the log is back there", C.sm.applied, C.out_at);
+        C.out_held = 1;
+        return cl_mutant() == mutant || cl_mutant() == CLM_BOTHREBUILD;
+    }
+    C.out_any = 1;
+    C.out_at = C.sm.applied;
+    C.out_rgen = C.sm.restore_gen;
+    C.out_held = 0;
+    return 1;
+}
+
+/* Gives the settings watches the settings of the published copy (g_set_last, copy_publish), never C.sm's own: a state
+ * that is being rebuilt has older ones. */
 static void settings_watch_duty(void)
 {
-    if (!C.sm.initialised || !C.sm.settings_version)
+    if (!g_set_seen || !g_set_ver)
         return;
-    uint64_t ver = C.sm.settings_version;
-    struct meta_settings snap = C.sm.set;
+    uint64_t ver = g_set_ver;
+    struct meta_settings snap = g_set_last;
     struct {
         cluster_settings_watch_fn fn;
         void *arg;
@@ -2953,19 +2997,18 @@ static void copy_publish(void)
 {
     if (cc_retired.v)
         cc_reclaim();
-    if (!C.sm.initialised || (C.hold_copy && access(C.holdcopyfile, F_OK) == 0))
+    if (!C.sm.initialised || (C.hold_copy && access(C.holdcopyfile, F_OK) == 0) || !hand_out(CLM_COPYREBUILD))
         return;
-    if (!g_set_seen) {
-        g_set_seen = 1;
-        g_set_ver = C.sm.settings_version;
-        g_set_last = C.sm.set;
-    } else if (C.sm.settings_version != g_set_ver) {
+    if (g_set_seen && C.sm.settings_version != g_set_ver) {
         char diff[512];
         meta_settings_diff_fmt(&g_set_last, &C.sm.set, diff, sizeof diff);
         say("settings updated (version %" PRIu64 "): %s", C.sm.settings_version, diff[0] ? diff : "(unchanged)");
-        g_set_ver = C.sm.settings_version;
-        g_set_last = C.sm.set;
     }
+    /* Always the settings of the state just handed out, the same version or not: settings_watch_duty gives these to a
+     * watch, and after a disaster restore an equal version may stand for other settings. */
+    g_set_seen = 1;
+    g_set_ver = C.sm.settings_version;
+    g_set_last = C.sm.set;
     if (C.sm.set.young_high_pct >= 10 && C.sm.set.young_high_pct <= 99 &&
         atomic_load_explicit(&g_young_high_pct, memory_order_relaxed) != C.sm.set.young_high_pct) {
         atomic_store_explicit(&g_young_high_pct, C.sm.set.young_high_pct, memory_order_release);
@@ -10152,6 +10195,10 @@ static void vol_watch_duty(void)
     const struct meta_member *me = meta_member(&C.sm, C.id);
     if (!me || me->incarnation != C.incarnation)
         return;
+    /* Nor a state older than one handed out before: a member made a voter while it runs replays the log past its own
+     * incarnation too (it was up long before), and only this holds what follows. */
+    if (!hand_out(CLM_VOLREBUILD))
+        return;
     g_vwatch_applied = C.sm.applied;
     static struct cluster_vol_rec recs[CLUSTER_REPORT_VOLS], prev[CLUSTER_REPORT_VOLS];
     static uint32_t said_over, nprev, nlast;
@@ -12783,6 +12830,8 @@ static void *cluster_main(void *arg)
         if (C.sm.applied != C.uw_seen &&
             (C.push_every_apply || atomic_load_explicit(&g_uw_want, memory_order_relaxed) > C.uw_at))
             users_push();
+        if (C.push_every_apply) /* tests: the 100 ms duty falls into this pass, wherever a replay stands */
+            vol_watch_duty();
         if (atomic_exchange_explicit(&C.gasp_req, 0, memory_order_acq_rel))
             send_failstop_beat(now);
         if (C.gasp_wait_ns && now >= C.gasp_wait_deadline)

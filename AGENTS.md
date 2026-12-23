@@ -300,7 +300,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `tsdb cluster replica reset`), `server/cvolset_mgr.c` (the push's RESET and UNNAMED, the start sweep),
   `server/cset.c` (REPLICA_RESET on the Raft leader, refused for the leader and ISR members; the `setop_file` test hook
   for ADD/REMOVE). Tests: `test_cluster addreplica setnext addswitch removereplica removeindex removedown setstale
-  setchurn resetlost`, `test_cvolfs` setpower; `make rset-mutants` (tests/rset_mutants.sh). `TSDB_REPLD_TEST=keepall` keeps every
+  setchurn resetlost voterreplay`, `test_cvolfs` setpower; `make rset-mutants` (tests/rset_mutants.sh). `TSDB_REPLD_TEST=keepall` keeps every
   leader segment, for the tests that fill a learner from the log (a fresh learner otherwise gets a snapshot, below).
   `src/marker.c`, `src/marker.h`: the marker payloads (one encoder and
   decoder; `MK_COLD` = 11, `MK_GC` = 12, `MK_DIGEST` = 13, `MK_UNSETTLE` = 14, `MK_DROP_OBJ` = 15 = `MK_TYPE_LAST`;
@@ -1541,6 +1541,14 @@ cgroup, so `nice` does not keep your work out of its way.
   a `v<N>` the record does not name is never opened, and one that is missing while the group recorded an open of it is
   refused, never made again by itself. One move per volume; a move's shrink never takes the ISR below the size it had
   before the new member joined (`repl_leave`, `min_isr`).
+  **"Not named" is a removal only in a state that is not older than one handed out before** (`hand_out`, `server/cluster.c`):
+  a member made a voter while it runs starts its Raft core and builds `C.sm` again from the snapshot or from nothing, batch
+  by batch, and a state from before a replica was placed here names it nowhere, so the manager deleted a `v<N>` that the group
+  counted (Specular MC-8). Whatever leaves the cluster thread (the published copy, the volume watch; the settings watch
+  takes the published copy's; the users watch has the same rule of its own, `users_push`) compares (`restore_gen`,
+  `applied`) with the newest it gave out, and waits; only a restore goes back. A new consumer of `C.sm` in another thread
+  needs `hand_out` or the published copy. `test_cluster voterreplay` (hook `push_every_apply=1`), mutants `copyrebuild
+  volrebuild bothrebuild` in `make rset-mutants`.
 - **Cluster failure handling, stripe rebuilds, and backpressure (R9)** (`server/meta.c`, `server/pout.c`, `server/place.c`,
   `server/sfill.c`, `server/sreconcile.c`, `server/repld.c`, `server/tsdbd.c`, `src/ecgcmk.c`, `server/chunksrv.c`):
   - **Every chunk delete is a committed `MK_GC`, releases included** (E14, D12): partial fills on a displaced
