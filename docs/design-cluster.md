@@ -813,9 +813,13 @@ at once; the Raft leader sees the volume reported failed in the next heartbeat a
   (`eng_leader_commit_held`, then `eng_leader_commit`), and an operation waits for it last, with no lock held
   (`leader_answer`). So a read may show a write that is not answered yet, as it always may between the commit point and
   the answer. An idempotent write sent again is not told "done" from its session record while the leader would refuse it
-  as a new one (`leader_seen`): after a restart below `min_isr` that record says no more than "committed". With `min_isr` 3 and two of three
-  servers down the Raft group has no quorum either, so no change of the ISR commits at all (`test_cluster minisr`
-  takes one replica away, `isr` kills one and restarts it).
+  as a new one (`leader_seen`): after a restart below `min_isr` that record says no more than "committed".
+  The ISR that counts is the leader's own: the record must name this member as the leader, at the epoch its core is in
+  (`may_answer_locked`). A leader that was cut off and replaced by `volume force-leader` found two members in the ISR of
+  its successor's record, took them for its own ISR grown back, and answered OK a write that neither had (Specular D-6;
+  `test_cluster forceheld`, mutant `heldanyleader`). With `min_isr` 3 and two of three servers down the Raft group has
+  no quorum either, so no change of the ISR commits at all (`test_cluster minisr` takes one replica away, `isr` kills
+  one and restarts it).
 - **A large write's files** (§5.2 step 3) go out at once and are waited for under one deadline per `COMMIT`: 3 s or
   twice `isr_lag_ms`, whichever is more, plus a second per 32 MiB; a peer that leaves the ISR meanwhile is no longer
   waited for (it fetches the files when it comes back). Waiting 30 s per file, as R3's first driver did, held

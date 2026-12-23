@@ -138,6 +138,11 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   from it while that server waited, every request it made was turned away until it was restarted. An insert sent a second
   time with the same session number is also no longer told "done" while there are too few copies, and neither is
   `tsdb cluster volume salvage`.
+- **A write could be confirmed and then lost after `tsdb cluster volume force-leader`** (clusters with `min_isr` above 1).
+  A leader without enough up-to-date copies holds back the answer to a write that was under way. If that leader was then
+  cut off from the others, and you made another server the leader by force, the old leader could come back, see that the
+  volume had enough copies again, and confirm the write. But those copies belonged to the new leader and did not hold it.
+  The old leader now confirms nothing once it has been replaced: the client is told that the outcome is unknown.
 - **After a change of leader, a healthy copy could stay out of step** (clusters). A leader that had just been replaced could,
   for the blink of an eye, send its last write to the other servers as if it came from the new leader. A server that heard
   that before it heard of the change itself then listened to the wrong server until the next change of leader. No confirmed

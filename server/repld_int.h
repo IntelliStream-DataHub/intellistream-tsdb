@@ -284,6 +284,8 @@ enum {
                           * epoch until the demote (lateappend) */
     RM_APPENDANYLEADER,  /* an APPEND is taken from any member that sends it, not from the record's leader only
                           * (lateappend) */
+    RM_HELDANYLEADER,    /* a write held below min_isr is answered once ANY record names enough members, also one that
+                          * names another leader (forceheld) */
     RM_HISTDROP          /* the oldest epoch is forgotten once there are as many as REPL stores (manyepochs) */
 };
 

@@ -2416,7 +2416,7 @@ static void log_start_check(struct rvol *rv)
 }
 
 static int isr_short_locked(const struct rvol *rv);
-
+static int may_answer_locked(const struct rvol *rv);
 
 /* TSDB_REPLD_TEST=keepall is lifted while <dir>/keepoff exists (test_cluster addswitch: a log start pinned at 1 also
  * pins the class switches' replay floor, so the scenario lifts it once its learner's own ack holds the log) */
@@ -2866,7 +2866,7 @@ static void exec(struct rvol *rv, struct repl_action *a)
         if (!db)
             break;
         if (rv->mode == M_WRITER) {
-            if (isr_short_locked(rv) && G.mutant != RM_ACKBELOWMINISR) {
+            if (!may_answer_locked(rv) && G.mutant != RM_ACKBELOWMINISR) {
                 if (a->pos > rv->held_commit)
                     rv->held_commit = a->pos; /* handed over by isr_meta once the ISR is back at min_isr */
                 if (G.mutant != RM_SNAPNOHELD)
@@ -3074,6 +3074,21 @@ static int isr_short_locked(const struct rvol *rv)
     return G.mutant != RM_NOMINISR && rv->rec.min_isr > 1 && rv->rec.nisr < rv->rec.min_isr;
 }
 
+/* Whether the writer may answer its clients up to the core's commit point (rv->mu held): with a min_isr, only while
+ * the record says that this member leads, at the core's epoch, with enough members in the ISR. The ISR of a record
+ * that names another leader, or a later epoch, says who holds THAT leader's log: a leader that was cut off and
+ * replaced (`volume force-leader`) found two members in it, took them for its own ISR grown back, and answered OK a
+ * write that neither of them had (Specular's D-6). A replaced leader's waiters are told INDETERMINATE when it is
+ * deposed; one that leads the later epoch itself answers after the META that tells the core (isr_meta). */
+static int may_answer_locked(const struct rvol *rv)
+{
+    if (isr_short_locked(rv))
+        return 0;
+    if (rv->rec.min_isr <= 1 || G.mutant == RM_NOMINISR || G.mutant == RM_HELDANYLEADER)
+        return 1; /* one copy is enough: whatever the core commits was promised no more */
+    return rv->core && repl_is_leader(rv->core) && rv->rec.epoch == repl_epoch(rv->core);
+}
+
 /* rv->rec = *r (rv->mu held, or the volume not yet listed), with G.nshort kept: the write path's check of min_isr
  * (repld_isr_short, every write request) takes no lock while no volume is short (r3d-isr review M3) */
 void rec_set(struct rvol *rv, const struct cluster_vol_rec *r)
@@ -3094,6 +3109,8 @@ static void isr_meta(struct rvol *rv)
 {
     if (rv->mode != M_WRITER || rv->failed)
         return;
+    if (!isr_short_locked(rv) && !may_answer_locked(rv))
+        return; /* another leader's ISR: nothing is said about it, and what is held stays held */
     if (isr_short_locked(rv)) {
         if (!rv->short_said)
             say("volume %" PRIu32 ": an ISR of %" PRIu32 " members, below min_isr %" PRIu32
@@ -4351,6 +4368,7 @@ void repld_init(tsdb *t, const char *dir)
                : !strcmp(mu, "snapsetfrozen")  ? RM_SNAPSETFROZEN
                : !strcmp(mu, "stampdeposed")   ? RM_STAMPDEPOSED
                : !strcmp(mu, "appendanyleader") ? RM_APPENDANYLEADER
+               : !strcmp(mu, "heldanyleader")  ? RM_HELDANYLEADER
                : !strcmp(mu, "snapnoleftovers") ? RM_SNAPNOLEFTOVERS
                : !strcmp(mu, "snapstalekeep")  ? RM_SNAPSTALEKEEP
                : !strcmp(mu, "snapkeepdiverged") ? RM_SNAPKEEPDIVERGED

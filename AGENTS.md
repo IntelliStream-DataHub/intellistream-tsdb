@@ -1337,7 +1337,9 @@ cgroup, so `nice` does not keep your work out of its way.
 - **Below `min_isr` a leader works on and holds its answers** (`src/memtable.c`; design-cluster.md 5.1). Two points: the
   commit point (`lead_commit`: what the whole ISR holds) drives everything in the engine, as on every replica (visible
   rows, flushes, dictionary records, drops, a snapshot's cut); the answer point (`lead_ack`) is how far a client may be
-  told "done", and stays behind while the ISR is short (`eng_leader_commit_held`; `eng_leader_commit` moves both). A call
+  told "done", and stays behind while the ISR is short (`eng_leader_commit_held`; `eng_leader_commit` moves both), or
+  while the record names another leader or epoch than the core's, whose ISR says nothing about this log
+  (`may_answer_locked`; `test_cluster forceheld`, mutant `heldanyleader`). A call
   that saw its records committed notes the position (`leader_owe`) and passes its result through `leader_answer` as its
   LAST step (an inline test of `db->jr`: every one-row insert of a plain engine passes it), **with no engine lock held**:
   the ISR may come back only through a snapshot, whose cut and barrier take `flush_lock` and every dictionary's lock, so a
