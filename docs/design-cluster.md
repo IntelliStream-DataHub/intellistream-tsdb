@@ -1313,6 +1313,13 @@ position is not retained, and installs it. As it runs:
    The same holds for the replica set: a stopped replica applies no set change any more, so it asks by the newest record
    it was given (`rset_newest`), else a replica added or removed meanwhile left it refused as stale for good
    (`divergeset`, mutant `snapsetfrozen`).
+   A copy is never installed below the receiver's fence. When a promotion to epoch e + 1 is given up after this
+   replica saved the fence and before the leader of epoch e heard of it, no copy of that leader can be installed. A
+   running replica answers the leader's next message with `REFUSE`, and the leader steps down; a replica that stopped,
+   or that was refused at its open, has no core to answer, and fetched whole copies and threw them away for as long as
+   that leader led (Specular's D-39). It now sends the same `REFUSE` itself (`fenced_above` in `server/rsnap.c`,
+   `rd_tell_fence`), once a second, and asks for a copy only when its record's epoch has reached the fence
+   (`divergefence` and `refusedfence`, mutants `stopfencemute` and `refusedfencemute`).
 4. **Catch-up and join** as written above, from the log at P + 1 out of the leader's retained segments.
 
 Measured on the build machine (one NVMe, 146 M rows, 1 GB in 147 parts): a make takes 0.44 s with the files cached and

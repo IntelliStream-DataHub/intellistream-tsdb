@@ -799,11 +799,15 @@ cgroup, so `nice` does not keep your work out of its way.
   `log_end_of`, `repld_end_refuses`, one rule for the manifest, the check before the close and the one after it): it asks at once,
   still in the ISR, and the leader counts on what it acknowledged under the same rid (`test_cluster divergeack`); it asks
   with the record's epoch, never the one its driver stopped in, and by the newest record, never the set it stopped with
-  (`rset_newest`, `test_cluster divergeset`). A leader below `min_isr` can make a
+  (`rset_newest`, `test_cluster divergeset`). A replica that is stopped or was refused at its open, and is fenced above
+  the epoch of its leader (a promotion that was given up), asks for no copy, which could not be installed: it sends the
+  REFUSE that a running core would (`fenced_above`, `rd_tell_fence`; `test_cluster divergefence refusedfence`), and the
+  leader steps down. A leader below `min_isr` can make a
   snapshot too, cut at its commit point (its writers' answers wait elsewhere, `leader_answer`; `test_cluster
   divergeheld`). `snapinst_leftovers` runs `snap_leftovers` at `cvolfs_prepare`. Crash points `snap-received`, `snap-swapped`, `snap-halfswap`; STATUS `snap.*` and the metrics
   `tsdb_snapshot_*` (docs/metrics.md). Tests: `test_cluster snapxfer snaplarge snapnospace snapbusy snapsrckill snaplost
-  snapstall snapcatch snapkill snappower snapfence snapdiverged divergeack divergeheld divergeset addsnap keepcap`, `test_cvolfs`; mutants through
+  snapstall snapcatch snapkill snappower snapfence snapdiverged divergeack divergeheld divergeset divergefence refusedfence
+  addsnap keepcap`, `test_cvolfs`; mutants through
   `make repld-mutants` (`snapnoverify snapsamelink snapnospacecheck snapsrcpromoting snapnosrcmax snapsharedmax
   snapnodonebits snapmakedown snapnowaitdone snapnostale snapnostall snapnosrcdown snapstalekeep snapinstallstale
   snapservebeforeopen snapkeepdiverged snapsetnodefer snapclosekeep snapdropafter snapnoendafter snapnofence

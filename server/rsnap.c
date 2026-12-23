@@ -161,6 +161,7 @@ struct rvs {
     uint32_t vol;
     uint64_t retry_at, tick_ms;
     int said_space, said_wait, said_stale;
+    uint64_t said_fence; /* the fence that fenced_above said last */
     int pin_dirty; /* 1 if a pin sync ran while the engine was quiesced/absent and must be retried */
     /* Persistent receiver rebuild progress across RS_STALL_MS (30 s) abandon/retry loops (R14, §14.4 15-min stall):
      * stays active from first rsnap_need() until install succeeds, volume joins ISR / leaves M_REPLICA, or closes. */
@@ -703,11 +704,40 @@ static void rsnap_need_inner(uint32_t vol, uint32_t node, const struct cluster_v
     }
 }
 
+/* 1: this member is fenced at `fence`, above the epoch of its leader, so no copy that leader makes can be installed
+ * here (the epoch promised not to follow must stay refused). It happens when a promotion was given up after this
+ * member had saved the new epoch's fence and before the leader heard of it. A running replica then answers the leader's
+ * next message with REFUSE, the leader steps down, and the next epoch is at the fence or above. A replica that stopped
+ * or was refused at its open answers nothing: it fetched whole copies from that leader and threw each away, as long as
+ * the leader led (Specular's D-39). So it says the same here, once a second until its record has a new epoch, and asks
+ * for a copy only then. `held` is let go of meanwhile. */
+static int fenced_above(const struct cluster_vol_rec *r, uint64_t fence, pthread_mutex_t *held)
+{
+    if (fence <= r->epoch)
+        return 0;
+    uint32_t vol = r->number, leader = r->leader;
+    uint64_t epoch = r->epoch;
+    pthread_mutex_lock(&S.mu);
+    struct rvs *v = vs_get(vol);
+    int say_it = v->said_fence != fence;
+    v->said_fence = fence;
+    pthread_mutex_unlock(&S.mu);
+    rd_tell_fence(r, fence, held);
+    if (say_it)
+        say("volume %" PRIu32 ": needs a copy, and is fenced at epoch %" PRIu64 ", above epoch %" PRIu64
+            " of its leader (node %" PRIu32 "): tells the leader to step down and asks the next one", vol, fence, epoch,
+            leader);
+    return 1;
+}
+
 void repld_snap_request_refused(const struct cluster_vol_rec *r, const char *disk_root)
 {
     if (!r || !r->leader || r->leader == G.self)
         return;
     if (repld_ensure_links(r) != 0)
+        return;
+    if (G.mutant != RM_REFUSEDFENCEMUTE &&
+        fenced_above(r, snapinst_fence(disk_root && disk_root[0] ? disk_root : G.dir, r->number), NULL))
         return;
     rsnap_need_inner(r->number, r->leader, r, r->epoch, disk_root, NULL, 1);
 }
@@ -747,6 +777,9 @@ void rsnap_need(struct rvol *rv, int src)
      * stays the one it stopped in: ask with the metadata record's. With the old one every leader elected since refused
      * the request as stale, and the replica was not rebuilt until a restart. */
     uint64_t ep = rv->core && (!rv->failed || G.mutant == RM_SNAPDEADEPOCH) ? rv->epoch : r->epoch;
+    /* a stopped replica takes no FENCE any more, so the one it holds is the one the install would check */
+    if (rv->failed && G.mutant != RM_STOPFENCEMUTE && fenced_above(r, rv->st.fence, &rv->mu))
+        return;
     /* and it has no ticks (rsnap_tick: the stall timer), so this call, once a second, looks at a transfer's age itself:
      * a source that went silent, or restarted and leads again, held its rebuild up until the replica's restart */
     rsnap_need_inner(rv->number, r->rep[src].node, r, ep, rv->disk_root, &rv->snap_said,

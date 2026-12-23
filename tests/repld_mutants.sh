@@ -69,6 +69,8 @@
 # write lost) and snapdeadepoch (it asks a new leader with the epoch it stopped in) divergeack; snapnoheld (a leader below
 # min_isr cuts its snapshots below the commit point it holds back) and snapstopnostall (no stall timer for the transfer
 # of a stopped replica) divergeheld; snapsetfrozen (a stopped replica asks with the set it stopped with) divergeset;
+# stopfencemute and refusedfencemute (a replica that is stopped, or was refused at its open, with a fence above its
+# leader's epoch does not tell the leader, and fetches copies it may not install) divergefence and refusedfence;
 # snapnoleftovers (no leftovers at prepare) snapkill; noenginepath
 # (cvol_install refuses a refused volume with no engine) snaprefused; installhbok (heartbeat reports OK instead of
 # RECOVERING during an install/reopen) snapcatch. A floor below
@@ -167,6 +169,8 @@ table=(
     "snapnoheld|divergeheld|every copy the leader offers ends before the log of the replica that diverged"
     "snapstopnostall|divergeheld|the replica that diverged waits for a source that went silent"
     "snapsetfrozen|divergeset|a replica that stopped before the replica set changed is not rebuilt"
+    "stopfencemute|divergefence|the replica fenced above its leader's epoch is not rebuilt"
+    "refusedfencemute|refusedfence|the replica fenced above its leader's epoch is not rebuilt"
     "snapnoleftovers|snapkill|after the crash at snap-halfswap the receiver (fetched a copy again|still has)|the receiver restarted after its crash joins the ISR"
     "noenginepath|snaprefused|never installed a snapshot via no-engine path"
     "installhbok|snapcatch|STATUS did not report CL_HEALTH_RECOVERING"

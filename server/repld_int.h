@@ -282,6 +282,8 @@ enum {
     RM_SNAPNOHELD,       /* repld.c: a commit point held below min_isr is not told to the snapshot's cut (divergeheld) */
     RM_SNAPSTOPNOSTALL,  /* rsnap.c: a replica that has stopped waits for ever for a source that stalls (divergeheld) */
     RM_SNAPSETFROZEN,    /* rset.c: a replica that has stopped asks with the replica set it stopped with (divergeset) */
+    RM_STOPFENCEMUTE,    /* rsnap.c: a stopped replica fenced above its leader's epoch asks for copies (divergefence) */
+    RM_REFUSEDFENCEMUTE, /* rsnap.c: so does a replica that was refused at its open (refusedfence) */
     RM_STAMPDEPOSED,     /* a leader whose core has already followed a newer epoch sends its writer's bytes under that
                           * epoch until the demote (lateappend) */
     RM_APPENDANYLEADER,  /* an APPEND is taken from any member that sends it, not from the record's leader only
@@ -432,6 +434,7 @@ void post(struct rvol *rv, int kind, uint32_t node, const void *p, size_t n);
 /* REPL saved with the core's fence, led and floor, the driver's log start and epoch history (rv->mu held; let go of
  * for the write) */
 int save_repl(struct rvol *rv, uint64_t fence, uint64_t led, uint64_t floor);
+void rd_tell_fence(const struct cluster_vol_rec *rec, uint64_t fence, pthread_mutex_t *held);
 /* rv->rec = *r with G.nshort kept (rv->mu held, or the volume not yet listed) */
 void rec_set(struct rvol *rv, const struct cluster_vol_rec *r);
 /* carries out the core's queued actions (rv->mu held, the volume's thread; let go of around an APPLY or a SAVE) */

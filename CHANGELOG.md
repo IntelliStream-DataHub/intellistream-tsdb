@@ -105,6 +105,12 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   about it, because a copy was on its way: the volume stayed a copy short, and could not be moved or balanced, until an
   operator cancelled the move. A copy that has failed for a minute now ends the move, and the volume gets another one; a
   damaged one is thrown away and made again (found in a review with Specular).
+- **A server could fetch the same volume over and over and never use it** (clusters, 0.11.0 to 0.13.0). When the cluster
+  begins to elect a new leader for a volume and gives up half way, one server may have promised already not to follow
+  the old leader any more. If that server's copy then broke, it asked the old leader for a new one, had to refuse it
+  because of its promise, and asked again at once: the whole volume went over the network each time, and the volume stayed
+  one copy short. It now tells the leader, which steps down; the next leader's copy is taken (found in a review with
+  Specular).
 - **A server that was cut off for a while could stop one of its volumes until it was restarted** (clusters, 0.11.0 to 0.13.0).
   It happened when it had led the volume, and the others elected a new leader and replaced one more copy of the volume while
   it was away. Coming back it heard of both at once and took that for damage. No data was lost, but the volume was one copy

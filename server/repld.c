@@ -856,6 +856,37 @@ static void send_msg(struct rvol *rv, const struct repl_msg *m)
     pthread_mutex_lock(&rv->mu);
 }
 
+/* Tells the leader of `rec` that this member is fenced at `fence`, above the epoch it leads: the REFUSE that a running
+ * replica's core answers an APPEND of an older epoch with. For a replica that has none: it stopped, or its volume was
+ * refused at its open (rsnap.c). The leader steps down on it (msg_refused lets one epoch above its own pass), and the
+ * group elects the next one at `fence` or above. `held`, or NULL, is let go of for the send, as in send_msg. */
+void rd_tell_fence(const struct cluster_vol_rec *rec, uint64_t fence, pthread_mutex_t *held)
+{
+    struct repl_msg m = {.type = REPL_M_REFUSE, .from = -1, .to = -1, .epoch = fence, .leader = -1};
+    m.set_version = rec->set_version;
+    for (uint32_t k = 0; k < rec->nrep; k++) {
+        if (rec->rep[k].node == G.self)
+            m.from = (int)k;
+        else if (rec->rep[k].node == rec->leader)
+            m.to = (int)k;
+    }
+    if (m.from < 0 || m.to < 0)
+        return;
+    uint32_t node = rec->leader;
+    uint8_t b[RW_HEAD + RW_CHECK];
+    size_t n = rw_encode_msg(b, sizeof b, rec->number, &m, NULL, 0, 0, NULL, 0);
+    if (held)
+        pthread_mutex_unlock(held);
+    if (n && pl_send_enter()) {
+        struct plink *l = link_of(node, 0);
+        if (l)
+            plink_send(l, RW_T_MSG, b, n, 0); /* lost: the caller says it again */
+        pl_send_leave();
+    }
+    if (held)
+        pthread_mutex_lock(held);
+}
+
 static void cvol_close(uint32_t v);
 
 /* slowack (tests): the ACK reports the highest durable end an ACK of SLOW_ACK_MS ago had, never more than it has now
@@ -2342,6 +2373,20 @@ static void plant_diverge(struct rvol *rv)
     snprintf(f, sizeof f, "%s/diverge.%" PRIu32, G.dir, rv->number);
     if (access(f, F_OK) != 0)
         return;
+    /* <dir>/plantfence: a FENCE for the next epoch comes first, of a promotion that is given up and that nobody else
+     * hears of (test_cluster divergefence) */
+    char ff[sizeof G.dir + 32];
+    snprintf(ff, sizeof ff, "%s/plantfence", G.dir);
+    if (rv->core && access(ff, F_OK) == 0) {
+        unlink(ff);
+        struct repl_msg m = {.type = REPL_M_FENCE, .from = REPL_META, .to = rv->self, .leader = -1};
+        m.epoch = repl_epoch(rv->core) + 1;
+        rset_stamp(rv, &m);
+        rv->fence_from = 0;
+        repl_recv(rv->core, &m);
+        drain(rv);
+        say("test: volume %" PRIu32 ": planted a fence at epoch %" PRIu64, rv->number, rv->st.fence);
+    }
     pthread_mutex_unlock(&rv->mu);
     unlink(f);
     struct eng *db = tsdb_cvol_ref(G.t, rv->number);
@@ -4401,6 +4446,8 @@ void repld_init(tsdb *t, const char *dir)
                : !strcmp(mu, "snapnoheld")     ? RM_SNAPNOHELD
                : !strcmp(mu, "snapstopnostall") ? RM_SNAPSTOPNOSTALL
                : !strcmp(mu, "snapsetfrozen")  ? RM_SNAPSETFROZEN
+               : !strcmp(mu, "stopfencemute")  ? RM_STOPFENCEMUTE
+               : !strcmp(mu, "refusedfencemute") ? RM_REFUSEDFENCEMUTE
                : !strcmp(mu, "stampdeposed")   ? RM_STAMPDEPOSED
                : !strcmp(mu, "appendanyleader") ? RM_APPENDANYLEADER
                : !strcmp(mu, "heldanyleader")  ? RM_HELDANYLEADER

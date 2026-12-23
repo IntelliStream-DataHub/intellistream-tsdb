@@ -78,6 +78,17 @@ static int repl_read(const char *vdir, struct replfile_state *st)
     return rc == 0 ? 1 : rc;
 }
 
+uint64_t snapinst_fence(const char *root, uint32_t number)
+{
+    char vdir[PATH_MAX];
+    struct replfile_state st = {0};
+    if ((size_t)snprintf(vdir, sizeof vdir, "%s/v%" PRIu32, root, number) >= sizeof vdir || repl_read(vdir, &st) <= 0)
+        return 0;
+    uint64_t fence = st.fence;
+    replfile_state_free(&st);
+    return fence;
+}
+
 #ifdef TSDB_TEST_HOOKS
 /* the whole of a small file (DIVERGED), malloc'd; NULL when missing */
 static uint8_t *file_read(const char *path, size_t *n)

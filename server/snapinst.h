@@ -13,6 +13,9 @@
  * the volume (a line said why). */
 int snapinst_leftovers(const char *root, uint32_t number);
 
+/* The fence in the REPL of <root>/v<number>, for a volume that is not open; 0 when there is none that can be read */
+uint64_t snapinst_fence(const char *root, uint32_t number);
+
 /* What an install did (STATUS, the log, tests) */
 struct snapinst_result {
     int installed, stale;      /* swapped in; refused: fenced above the snapshot's epoch, or P at or below the log end
