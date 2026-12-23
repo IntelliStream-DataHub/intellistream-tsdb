@@ -1907,7 +1907,8 @@ enum cl_mutant {
     CLM_BOTHREBUILD = 53,     /* both: a running member made a voter deletes a replica the group names (voterreplay) */
     CLM_SILENTLEAD = 54,      /* a leader that is up and does not name its volume is never taken as resigned */
     CLM_OWNFENCE = 55,        /* the Raft leader renews its own lease while a promotion waits for its answer (ownlease) */
-    CLM_OWNSTALE = 56         /* ... and while it reports itself the writer of a volume another leads (staleraft) */
+    CLM_OWNSTALE = 56,        /* ... and while it reports itself the writer of a volume another leads (staleraft) */
+    CLM_OPENSPIN = 57         /* a leader elected while it is DOWN is replaced at every round, by itself (openspin) */
 };
 
 static int cl_mutant(void);
@@ -2524,6 +2525,7 @@ static int cl_mutant(void)
             : !strcmp(e, "silentlead")    ? CLM_SILENTLEAD
             : !strcmp(e, "ownfence")      ? CLM_OWNFENCE
             : !strcmp(e, "ownstale")      ? CLM_OWNSTALE
+            : !strcmp(e, "openspin")      ? CLM_OPENSPIN
             : !strcmp(e, "fencelease")    ? CLM_FENCELEASE
             : !strcmp(e, "oldpass")       ? CLM_OLDPASS
             : !strcmp(e, "movegiveup")    ? CLM_MOVEGIVEUP
@@ -8276,6 +8278,7 @@ struct vstate {
     uint64_t fail_epoch, fail_version;  /* a move given up for this basis: the shrink goes ahead */
     uint32_t forced_node;               /* force-leader, so that the promotion's log line can compare */
     uint64_t forced_epoch;
+    uint64_t down_epoch;                /* promo_step: the last epoch given to a member that was DOWN (0: none) */
     uint32_t resign_from;               /* a RESIGN of the record's leader heard since the last duty round */
     uint64_t resign_epoch;
 };
@@ -11571,7 +11574,10 @@ static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now
             C.hold_grant_ms);
     } else
         grant_propose(&g, since(now, p->t0));
-    const struct vstate *fs = vs_find(p->vol);
+    struct vstate *fs = vs_find(p->vol);
+    const struct meta_member *gm = meta_member(&C.sm, g.leader);
+    if (fs)
+        fs->down_epoch = gm && gm->state == META_DOWN ? g.new_epoch : 0; /* down_elected */
     if (fs && fs->forced && fs->forced_node == g.leader && fs->forced_epoch == p->epoch)
         say("volume %" PRIu32 ": forced leader %" PRIu32 " ends at %" PRIu64 ", the last shrink's commit point is "
             "%" PRIu64 ": %s", p->vol, g.leader, best, v->isr_commit,
@@ -11720,6 +11726,27 @@ static uint64_t leader_deposed(const struct meta_volume *v, uint64_t now, struct
     return 0;
 }
 
+/* 1: this Raft leader itself gave epoch v->epoch to v's leader although it was DOWN, and it is heard: a server that came
+ * back and stays DOWN until its other volumes are open. It was the best there was, so electing it again would only
+ * burn epochs, one every duty round, each with a Raft entry and an fsync of its REPL (Specular's D-10, test_cluster
+ * openspin); it is judged like a leader that is up (leader_deposed). 0 once another ISR member that is up holds the
+ * volume open: clients are sent to that one, and to a DOWN leader never. */
+static int down_elected(const struct meta_volume *v, uint64_t now)
+{
+    const struct vstate *vs = vs_find(v->number);
+    if (!vs || vs->down_epoch != v->epoch || !heard_fresh(v->leader, now) || cl_mutant() == CLM_OPENSPIN)
+        return 0;
+    for (uint32_t i = 0; i < v->nisr; i++) {
+        const struct heard *h = v->isr[i] == v->leader ? NULL : heard_get(v->isr[i]);
+        if (!h || !heard_fresh(v->isr[i], now) || !promo_routable(meta_member(&C.sm, v->isr[i]), 0))
+            continue;
+        for (uint32_t k = 0; k < h->nvols; k++)
+            if (h->vols[k].v.volume == v->number && h->vols[k].v.health != CL_HEALTH_LOCAL_FAULT)
+                return 0;
+    }
+    return 1;
+}
+
 static void promote_duty(uint64_t now)
 {
     static struct cluster_report own;
@@ -11779,7 +11806,8 @@ static void promote_duty(uint64_t now)
         if (!p) {
             const struct meta_member *m = meta_member(&C.sm, v->leader);
             uint8_t reason = 0;
-            if (m && m->state == META_DOWN)
+            const int back = m && m->state == META_DOWN && down_elected(v, now);
+            if (m && m->state == META_DOWN && !back)
                 reason = META_GR_UNHEARD;
             else if (m && (m->state == META_DRAINING || m->state >= META_OUT) && psettled &&
                      !heard_fresh(v->leader, now) &&
@@ -11794,7 +11822,7 @@ static void promote_duty(uint64_t now)
                 vs->resigned = 0;
             }
             uint64_t idle_ms = 0;
-            if (!reason && m && (m->state == META_UP || m->state == META_DRAINING || m->state == META_OUT) &&
+            if (!reason && m && (m->state == META_UP || m->state == META_DRAINING || m->state == META_OUT || back) &&
                 heard_fresh(v->leader, now) && (idle_ms = leader_deposed(v, now, &own, &have_own)) != 0) {
                 say("volume %" PRIu32 ": leader %" PRIu32 " of epoch %" PRIu64 " is up but has not led it for %llu ms "
                     "(deposed by a fence no promotion followed, or it has not opened it); taken as its resignation",

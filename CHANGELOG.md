@@ -71,6 +71,10 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   a volume hung: a volume it had to hand over got no new leader for as long as the thread hung, and, if it had been
   replaced before it came to lead the metadata, it could answer reads without the newest rows. Both take several
   faults at once (found in a review with Specular).
+- **A volume's only possible leader was elected about five times a second while it started** (clusters, 0.11.0 to 0.13.0). When
+  the last server that holds all of a volume's rows comes back, it is chosen as its leader at once, but counts as down
+  until it has opened its other volumes, which can take minutes. For that time the cluster chose it again and again,
+  each time with writes to disk on several servers. It is now chosen once (found in a review with Specular).
 - **A server could silently lack a delete, a replace or a large insert after it crashed as the leader** (clusters, 0.11.0
   to 0.13.0). When a volume's leader lost power or was killed in the instant between noting that it was about to publish such
   a write (a delete or a replace of any size) and naming the write's files, it could take another file for them when it came
