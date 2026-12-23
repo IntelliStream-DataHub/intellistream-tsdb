@@ -136,8 +136,14 @@ bool ecdigest_job_file(const char *name); /* digest_<key>_<z>, or its .tmp */
 int ecdigest_job_check(struct eng *db, const ecd_job *j, ec_ldigest *got, size_t *bad);
 /* the job file (tmp, fdatasync, rename, directory fsync: fail-stop), replacing an earlier form of it */
 int ecdigest_job_write(struct eng *db, const ecd_job *j);
+/* Lists the directory's job files if nobody has yet (eckeep_jobs_load). Whoever writes a job file calls it first, holding
+ * no engine lock: that listing, which eckeep's thread otherwise does at some moment after the open, removes every
+ * digest_*.tmp as the rest of a crash, the one being written included, and the write then fails (a replica's COLD apply
+ * right after its open did: an engine failed with EIO on a healthy disk). */
+void ecdigest_jobs_ready(struct eng *db);
 /* A replica's COLD apply (src/ecapply.c): prebind writes the unarmed digest_<key>_<z> job file durably BEFORE
- * cold_intent (called under publish_lock/latest_rw/db->lock; takes no engine or eckeep locks itself) so a crash
+ * cold_intent (called under publish_lock/latest_rw/db->lock; takes no engine or eckeep locks itself: the caller ran
+ * ecdigest_jobs_ready before it took them) so a crash
  * anywhere from cold_intent onward already binds the exact retired set; register loads it into eckeep after renames
  * (replacing any stale unarmed entry from a crashed pre-intent attempt); abort drops a pre-written/stale unarmed job
  * when no intent was written. cold_rebind remains as a fallback for older/unwritten intents. */
@@ -189,11 +195,14 @@ enum {
     ECDIGEST_MUT_ANYZ,        /* digestanyz: a DIGEST takes every retired copy of its key, bound to its Z or not */
     ECDIGEST_MUT_NOSUPERSEDE, /* digestnosupersede: copies whose DIGEST can no longer come are held forever */
     ECDIGEST_MUT_CORRUPTROT,  /* digestcorruptrot: a digest that fails on a copy with valid checksums counts as rot */
+    ECDIGEST_MUT_NOTREADY,    /* digestnotready: a job file is written before the directory's jobs were listed */
 };
 extern int ecdigest_mutant;
 /* test hook: the next replica job check hashes the value of its first row changed by one bit, as a retired copy whose
  * rows differ from the leader's with valid checksums would (test_ecapply digest, test_cluster ecdigest) */
 extern atomic_bool ecdigest_test_alter;
+/* test hook: runs with a job file's .tmp written and synced, before its rename (test_ecapply jobsweep) */
+extern void (*_Atomic ecdigest_test_tmp_hook)(struct eng *db, const char *tmp);
 /* test seam (tests/test_ecapply.c reencode): retry budget in ms for synchronous replica MK_DIGEST on retired .ec
  * (< 0 uses the 30 s default). */
 extern _Atomic int64_t ecdigest_test_retry_ms;

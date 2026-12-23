@@ -705,6 +705,7 @@ static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
     uint64_t gen = replica_mu_drop(db);
     const uint64_t tft = atomic_load(&ecapply_test_ft);
     rc = replica_flush_through(db, tft ? tft : c->flush_through); /* planted coldnoflushthrough there: the active one */
+    ecdigest_jobs_ready(db); /* here, with no lock held: the job file below is written under publish_lock and db->lock */
     uint8_t *seen = calloc(c->nobjs ? c->nobjs : 1, 1);
     if (!seen && rc == 0)
         rc = TSDB_ERR_NOMEM;

@@ -2367,6 +2367,68 @@ static void test_digest(void)
            "counted lost\n");
 }
 
+static atomic_int tmp_hook_ran;
+/* somebody lists the directory's job files just now, as the digest thread does at a moment of its own after an open */
+static void list_now(struct eng *db, const char *tmp)
+{
+    (void)tmp;
+    atomic_fetch_add(&tmp_hook_ran, 1);
+    eckeep_jobs_load(db);
+}
+
+/* The first listing of the job files removes every digest_*.tmp as the rest of a crash. It must be over before a job file
+ * is written: it took the .tmp of a COLD applied right after the replica's open, the apply failed ("not written: No
+ * such file or directory") and the engine with it. The digest thread is held before its listing, which the hook then
+ * asks for between a .tmp and its rename: nothing is left to list there. The same for a leader's re-encode job (mutant
+ * digestnotready). */
+static void test_jobsweep(void)
+{
+    lt L;
+    rt R;
+    rec_reset();
+    if (!start("jobsweep", &L))
+        return;
+    make_replica(&L, &R);
+    eccold_cut c;
+    workload(&L, &c, true);
+    uint64_t last = LAST;
+    lstop(&L);
+    atomic_store(&eckeep_test_hold_load, true);
+    atomic_store(&tmp_hook_ran, 0);
+    if (ropen(&L, &R, 0) == 0) {
+        atomic_store(&ecdigest_test_tmp_hook, list_now);
+        CHECK(feed(&R, last) == 0);
+        atomic_store(&ecdigest_test_tmp_hook, NULL);
+        atomic_store(&eckeep_test_hold_load, false);
+        CHECK(atomic_load(&tmp_hook_ran) >= 1);
+        CHECK(eng_check(R.db) == 0);
+        CHECK(!atomic_load(&R.db->diverged));
+        CHECK(settled_of_key(R.dir) >= 1);
+        CHECK(copies_are(&R, ECKEEP_MATCHED, 20000, "jobsweep"));
+        rstop(&R);
+    } else {
+        CHECK(0);
+    }
+    atomic_store(&eckeep_test_hold_load, false);
+    lclose(&L);
+
+    rec_reset();
+    atomic_store(&eckeep_test_hold_load, true);
+    atomic_store(&tmp_hook_ran, 0);
+    if (start("jobsweepldr", &L)) {
+        const char name[1][256] = {"settled_p1_1_1_1.part"};
+        atomic_store(&ecdigest_test_tmp_hook, list_now);
+        CHECK(ecdigest_leader_reencode_prebind(L.db, 1, 7, name, 1) == 0);
+        atomic_store(&ecdigest_test_tmp_hook, NULL);
+        CHECK(atomic_load(&tmp_hook_ran) == 1);
+        char jp[PATH_MAX + 64];
+        snprintf(jp, sizeof jp, "%s/digest_1_7", L.dir);
+        CHECK(job_flags(jp) == (long)ECDJ_LEADER);
+        lclose(&L);
+    }
+    atomic_store(&eckeep_test_hold_load, false);
+}
+
 /* the child under crashfs (root = the replica's directory) of digestpower: the replica, applied through the COLD,
  * applies its DIGEST with the keep thread paused (the job is armed, never run) and loses power as it exits */
 static int digest_power_child(const char *root, uint64_t last, uint64_t cpos)
@@ -3889,6 +3951,7 @@ int main(int argc, char **argv)
                  {"tamper", test_tamper}, {"leader", test_leader},
                  {"badft", test_badft}, {"leaderpower", test_leaderpower}, {"power", test_power},
                  {"recover", test_recover}, {"recpower", test_recpower}, {"digest", test_digest},
+                 {"jobsweep", test_jobsweep},
                  {"digestpower", test_digestpower}, {"degraded", test_degraded}, {"unsettle", test_unsettle},
                  {"reencode", test_reencode}, {"cold_summary", test_cold_summary},
                  {"reencode_summary", test_reencode_summary}};

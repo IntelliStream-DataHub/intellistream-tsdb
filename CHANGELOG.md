@@ -67,6 +67,12 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   is enough for 17 servers; a larger cluster gets one line in the log that names the size to set. In a cluster of up to 3
   servers nothing changes. A connection that cannot use RDMA is now tried again after a growing pause, up to two
   seconds, and says so once a minute.
+- **A copy could stop with "Input/output error" right after its server started, on a healthy disk** (clusters with
+  erasure-coded volumes, 0.11.0 to 0.13.0). When a copy opens, a background thread removes the temporary files of digest
+  jobs that a crash left behind. If the copy applied a "settled" record of its log at that very moment, the thread could
+  take the file that the apply was just writing. The log line is "the digest job digest_... was not written: No such file or
+  directory"; the copy then took no more writes until the server was restarted or the copy rebuilt. Nothing was lost: the
+  other copies went on. The clean-up is now over before such a file is written.
 - **A volume could stay one copy short for ever after two servers died** (clusters, 0.11.0 to 0.13.0). When a server is
   gone for good, the cluster copies its volumes to others. If the server that received such a copy died too before the
   copy was complete, it was never given up, because a copy was on its way to it: that volume, and every other volume with a

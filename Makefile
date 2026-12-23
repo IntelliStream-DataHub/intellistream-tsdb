@@ -844,6 +844,7 @@ test-units-b5:
 	$(if $(EC_OBJ),$(MUT) --name test_ecapply_sharedy --list "applyshared openshared dropshared droppending relink pendlate" -- ./$(B)/test_ecapply --case sharedy --mutant @M@ @D@) # a late part that two COLDs carry along
 	$(if $(EC_OBJ),$(MUT) --name test_ecapply --grep 'OLD COPY UNDER THE INTENT' --list "oldsettled" -- ./$(B)/test_ecapply --case recover --mutant @M@ @D@) # an older part's settled_ file under an own part's name
 	$(if $(EC_OBJ),$(MUT) --name test_ecapply_digest --list "digestnocompare digestanyz digestnosupersede digestnocrcwalk digestrotmatches digestnojobremove keepnoclock" -- ./$(B)/test_ecapply --case digest --mutant @M@ @D@) # r8j: each planted bug of a replica's digest job must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_ecapply_jobsweep --grep 'was not written: No such file' --list "digestnotready" -- ./$(B)/test_ecapply --case jobsweep --mutant @M@ @D@) # a digest job written before the listing that removes leftover .tmp files
 	$(if $(EC_OBJ),$(MUT) --name test_ecapply_digestpower --list "digestjobnosync" -- ./$(B)/test_ecapply --case digestpower --mutant @M@ @D@) # r8j: the job file written without its fdatasync must fail it
 test-units-b8:
 	$(if $(EC_OBJ),$(MUT) --name test_ecapply --list "pposignored leaderswapnors pposafterswap mergekept notfoundzero noorder" -- ./$(B)/test_ecapply --mutant @M@ @D@) # each planted bug of a replica's COLD apply must fail it (part 2 of 3)

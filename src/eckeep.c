@@ -38,6 +38,7 @@
 
 int eckeep_mutant;
 atomic_bool eckeep_test_pause;
+atomic_bool eckeep_test_hold_load;
 unsigned eckeep_digest_mb_s = 64;
 atomic_bool eckeep_test_exit_released;
 
@@ -672,6 +673,12 @@ static void *keep_main(void *arg)
     eng *db = arg;
     struct eckeep_eng *k = keep_of(db);
     setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 19); /* this thread only */
+    for (bool stop = false; atomic_load(&eckeep_test_hold_load) && !stop;) { /* tests: somebody else lists first */
+        nanosleep(&(struct timespec){0, 1000000}, NULL);
+        pthread_mutex_lock(&k->mu);
+        stop = k->stop;
+        pthread_mutex_unlock(&k->mu);
+    }
     eckeep_jobs_load(db); /* after the open listed its parts: every settled_ file has its entry */
     pthread_mutex_lock(&k->mu);
     while (!k->stop) {

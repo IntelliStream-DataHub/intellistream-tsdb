@@ -1914,7 +1914,10 @@ cgroup, so `nice` does not keep your work out of its way.
     `settled_` files in an unarmed `digest_<key>_<z>` job file, `ecdigest_apply` arms it (`ECDJ_ARMED`, superseding
     earlier unarmed jobs of the key below `z` as `ECDJ_SUPERSEDED`), and `eckeep`'s thread verifies granule checksums
     and digests: a match writes `ECDJ_MATCHED` before release at `settle_keep_s` (unlink + `eng_sync_dir`, job file
-    removed after its last copy). For **D25 rot** (`ECKEEP_ROT`: logged, `eckeep_copies_lost++`, `.ec` served, released
+    removed after its last copy). Whoever writes a job file calls `ecdigest_jobs_ready` first, with no engine lock held
+    (`cold_apply` before `publish_lock`, the leader's prebind): the one listing of the directory's jobs removes every
+    `digest_*.tmp` as a crash's rest, and run beside a write it took that write's file and failed the engine
+    (`test_ecapply --case jobsweep`, mutant `digestnotready`). For **D25 rot** (`ECKEEP_ROT`: logged, `eckeep_copies_lost++`, `.ec` served, released
     at deadline), leader/single-server byte-digest checks (`digest_part`) trigger it when the chunk object matches its
     record while the kept `settled_` copy fails its checksums, whereas replica `MK_DIGEST` jobs (`ecdigest_job_check`)
     verify the retired copies' checksums against `MK_DIGEST` without re-reading the chunk object (failing checksums or a
