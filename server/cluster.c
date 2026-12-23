@@ -1909,7 +1909,8 @@ enum cl_mutant {
     CLM_OWNFENCE = 55,        /* the Raft leader renews its own lease while a promotion waits for its answer (ownlease) */
     CLM_OWNSTALE = 56,        /* ... and while it reports itself the writer of a volume another leads (staleraft) */
     CLM_OPENSPIN = 57,        /* a leader elected while it is DOWN is replaced at every round, by itself (openspin) */
-    CLM_DOWNPASS = 58         /* promo_step takes DOWN for the end of the old leader's lease (downlease) */
+    CLM_DOWNPASS = 58,        /* promo_step takes DOWN for the end of the old leader's lease (downlease) */
+    CLM_LEASENOCAND = 59      /* no lease for the old leader of a promotion that has nobody to promote (openlease) */
 };
 
 static int cl_mutant(void);
@@ -2528,6 +2529,7 @@ static int cl_mutant(void)
             : !strcmp(e, "ownstale")      ? CLM_OWNSTALE
             : !strcmp(e, "openspin")      ? CLM_OPENSPIN
             : !strcmp(e, "downpass")      ? CLM_DOWNPASS
+            : !strcmp(e, "leasenocand")   ? CLM_LEASENOCAND
             : !strcmp(e, "fencelease")    ? CLM_FENCELEASE
             : !strcmp(e, "oldpass")       ? CLM_OLDPASS
             : !strcmp(e, "movegiveup")    ? CLM_MOVEGIVEUP
@@ -11341,11 +11343,19 @@ static void on_fence(struct conn *c, struct rd *r)
         g_fence_fn(g_fence_arg, vol, fence, c->id);
 }
 
+static int promo_candidate(const struct promo *p);
+
 /* on_hb, and heartbeat for this server: no lease for `node` while a promotion away from it waits for its answer, nor
  * while it reports itself the writer (OWNER) of a replicated volume whose record names another leader (stale reads,
  * r3e-leases F5): its driver reports OWNER only while its core leads (repld_leading), so a deposed writer that has not
  * yet heard of its fence, or a Raft leader elected after the promotion with no promotion state of its own, still gives
- * it no lease */
+ * it no lease.
+ * The lease is one for the whole server, so the first case holds it back only once another member answered the fence:
+ * then the promotion waits for the end of that lease and takes the volume away. With nobody to promote it would go on
+ * for as long as `node` does not answer, which one that has not opened the volume yet cannot, and all that time `node`
+ * would serve none of the volumes that it does have open, nor could another server take them, for it is up and leads
+ * them (Specular's D-34, test_cluster openlease). The promotion never relies on this: it looks at the last lease that
+ * was given (promote_safe_ns), and one more before the first answer only makes it wait that much longer. */
 static int promo_holds_lease(uint32_t node)
 {
     const struct heard *h = heard_get(node);
@@ -11359,6 +11369,8 @@ static int promo_holds_lease(uint32_t node)
     for (size_t i = 0; i < g_npromo && cl_mutant() != CLM_FENCELEASE; i++) {
         const struct promo *p = &g_promo[i];
         if (p->old != node || p->reason == META_GR_FENCED || (node == C.id && cl_mutant() == CLM_OWNFENCE))
+            continue;
+        if (!promo_candidate(p) && cl_mutant() != CLM_LEASENOCAND)
             continue;
         for (uint32_t k = 0; k < p->nfenced; k++)
             if (p->fenced[k] == node && !p->replied[k])

@@ -66,6 +66,12 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   another volume's long recovery, and all that time the volume took no writes and answered no reads although its other
   copies were ready. The cluster now picks another leader when a server has been back for ten seconds without a word
   about a volume it should lead (found in a review with Specular).
+- **While a server opened one volume, it refused to answer for the others** (clusters, 0.11.0 to 0.13.0). It happened
+  when the server had just started again and held the only copy of the volume that it was opening. Nobody else could
+  lead that volume, but the cluster went on asking, and for as long as it asked it did not allow the server to answer
+  any reads: not for its other volumes either, although they were open, and no other server could take them over. Opening
+  a volume can take minutes on a slow disk. The cluster now holds reads back only when another server is ready to take
+  the volume (found in a review with Specular).
 - **While a server opened one volume, its other volumes heard no news from the cluster** (clusters, 0.11.0 to 0.13.0). Opening
   a volume can take minutes (a slow disk, a long log to replay). For that time a volume that was open already did not
   hear that its server had been made its leader, so it had none, and a leader did not hear that a dead server had left

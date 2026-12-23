@@ -853,6 +853,12 @@ at once; the Raft leader sees the volume reported failed in the next heartbeat a
   within the node timeout: it is never DOWN, and it cannot resign before it has opened the volume, which a slow disk or
   another volume's long recovery can put off for minutes. The wait is longer because a server that was given a volume
   a moment ago says the same of it.
+  The promotion that follows keeps the read lease from the old leader until it answers the fence (§6.2), and that lease
+  is one for the whole server. So it is kept back only once another member answered and there is somebody to promote
+  (`promo_candidate` in `promo_holds_lease`): a server that holds the only copy of a volume, and takes long to open it,
+  goes on serving its other volumes, which nobody else could take over either (Specular D-34; `test_cluster openlease`,
+  mutant `leasenocand`). No promotion depends on what is kept back: it waits for the last lease that was given to run
+  out (`promote_safe_ns`).
 - **Records reach the open volumes whatever the volume manager is doing** (`feed_main` in `server/cvol.c`). The manager
   opens and closes volumes one after the other, and one open can take minutes. The new records of the volumes that are
   open go to their drivers on a thread of their own: else a server elected leader meanwhile never hears of it and is

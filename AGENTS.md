@@ -594,7 +594,10 @@ cgroup, so `nice` does not keep your work out of its way.
   leader gives itself a lease on the terms of everyone else's (`promo_holds_lease(C.id)` in `heartbeat`, after its own
   report); `openspin`: a leader elected while it was DOWN (back, its other volumes still opening, nobody else in the
   ISR) is not elected again at every round (`down_elected`); `downlease`: DOWN is no proof that a lease is over
-  (`promo_step` waits for `promote_safe_ns`: a heartbeat before DOWN is applied gets a new one); `forcestale`: a Raft leader answers `volume force-leader` with CLUSTER_ERR_STATE, "try
+  (`promo_step` waits for `promote_safe_ns`: a heartbeat before DOWN is applied gets a new one); `openlease`: a
+  promotion keeps the lease from the old leader, one lease for all its volumes, only once another member answered the
+  fence (`promo_candidate` in `promo_holds_lease`: with nobody to promote, a server that opens the only copy of one
+  volume goes on serving the others); `forcestale`: a Raft leader answers `volume force-leader` with CLUSTER_ERR_STATE, "try
   again", until it has applied an entry of its term, its record being behind its log till then, made with
   `TSDB_CLUSTER_TEST hold_apply_file`: no batch applied while `<state-dir>/holdapply` exists). The metadata state (NODE, IDENT,
   `raft/`, snapshot, `copy`, `retired`) lives in `--state-dir` on a local file system; log syncs and snapshot writes run on a disk worker thread (`dw_*`), never on
