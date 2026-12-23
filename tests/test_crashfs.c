@@ -44,6 +44,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/magic.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #endif
@@ -842,6 +843,10 @@ static long anon_kb(void)
 static int child_manyops_rss(const char *dir, bool sibling)
 {
     enum { WARM = 10000, N = 60000, LIMIT_KB = 1024 };
+#ifdef PR_SET_THP_DISABLE
+    /* where huge pages are "always", one more small allocation can add 2 MiB at once: twice the limit, and no growth */
+    (void)prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
+#endif
     int dfd = open(dir, O_RDONLY | O_DIRECTORY);
     if (dfd < 0)
         return 3;

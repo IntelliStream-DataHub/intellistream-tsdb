@@ -626,7 +626,8 @@ endif
 	B=$(B) tests/test_fs_warning.sh
 	./$(B)/test_limits $(SCRATCH)
 	./$(B)/test_qfeatures $(SCRATCH)
-	$(MUT) --name test_qfeatures --rc 1 --grep 'checks failed' --list "rsgap rsdup rsnobefore vfreplaced vfround vfnan flstats flprio noplace unknown flushmode emptyok rscuts" -- ./$(B)/test_qfeatures @D@ --mutant @M@ # a gap filled over, the wrong one of two readings at a time, no reading before the range, a replaced value back through the filter, int64 bounds and ends rounded to double, a NaN let in by the statistics, the first of equal timestamps by chance, rows of one timestamp out of order beside a deletion, a first value lost to a later interval, subnormal values compared as 0, a wrong filter let through where there are no rows, a callback that reads the cut of the query that called it
+	$(MUT) --name test_qfeatures --rc 1 --grep 'checks failed' --list "rsgap rsdup rsnobefore vfreplaced vfround vfnan flstats flprio noplace unknown flushmode emptyok" -- ./$(B)/test_qfeatures @D@ --mutant @M@ # a gap filled over, the wrong one of two readings at a time, no reading before the range, a replaced value back through the filter, int64 bounds and ends rounded to double, a NaN let in by the statistics, the first of equal timestamps by chance, rows of one timestamp out of order beside a deletion, a first value lost to a later interval, subnormal values compared as 0, a wrong filter let through where there are no rows
+	$(MUT) --name test_qfeatures --rc 1 --grep 'checks failed|AddressSanitizer: heap-use-after-free' --list "rscuts" -- ./$(B)/test_qfeatures @D@ --mutant @M@ # a callback that reads the cut of the query that called it: a wrong answer, or ASan finds the freed cut first
 	./$(B)/test_small_parts $(SCRATCH)
 	./$(B)/test_classes $(SCRATCH)
 	./$(B)/test_follow $(SCRATCH)

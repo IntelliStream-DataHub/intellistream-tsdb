@@ -92,7 +92,8 @@ NEAR int vf_resolve_near(const tsdb_value_filter *in, int type, vfilter *f, cons
     if (in->kind == TSDB_FILTER_INT) {
         f->ilo = in->imin;
         f->ihi = in->imax;
-        if (vf_test_mutant == VF_MUT_ROUND && llabs(f->ilo) < INT64_MAX && llabs(f->ihi) < INT64_MAX) /* planted */
+        const int64_t lim = INT64_C(1) << 62; /* the planted conversion back is defined for these: UBSan must not end it */
+        if (vf_test_mutant == VF_MUT_ROUND && f->ilo > -lim && f->ilo < lim && f->ihi > -lim && f->ihi < lim)
             f->ilo = (int64_t)(double)f->ilo, f->ihi = (int64_t)(double)f->ihi;
     } else {
         double lo = in->min, hi = in->max;

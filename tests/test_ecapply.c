@@ -441,6 +441,17 @@ static int settle_key(eng *db, int64_t key)
     return rc;
 }
 
+static size_t retired_names(const char *dir, char (*out)[256], size_t cap);
+
+/* The settle's kept source was compared with its object: until then the key is no candidate for a re-encode, and the
+ * thread that does it may come late */
+static void settled_checked(lt *L)
+{
+    char s0[8][256];
+    size_t n = retired_names(L->dir, s0, 8);
+    CHECK(n == 1 && eckeep_test_wait(L->db, s0[0], 20000) == ECKEEP_MATCHED);
+}
+
 static int chunks(const lt *L)
 {
     int n = 0;
@@ -3324,11 +3335,7 @@ static void test_reencode(void)
         CHECK(rows(L.db, L.s[0], 0, 0, 100, 1.0f) == 0);
         CHECK(eng_optimize(L.db) == 0);
         CHECK(settle_key(L.db, KEY) == 0);
-        {
-            char s0[8][256];
-            size_t ns0 = retired_names(L.dir, s0, 8);
-            CHECK(ns0 == 1 && eckeep_test_wait(L.db, s0[0], 20000) == ECKEEP_MATCHED);
-        }
+        settled_checked(&L);
         CHECK(rows(L.db, L.s[0], 0, 100, 100, 101.0f) == 0);
         CHECK(rows(L.db, L.s[0], 0, 200, 100, 201.0f) == 0);
         part *ec[8], *plain[8], *sel[16];
@@ -3501,11 +3508,7 @@ static void test_reencode(void)
         CHECK(rows(L.db, L.s[0], 0, 0, 200, 1.0f) == 0);
         CHECK(eng_optimize(L.db) == 0);
         CHECK(settle_key(L.db, KEY) == 0);
-        {
-            char s0[8][256];
-            size_t ns0 = retired_names(L.dir, s0, 8);
-            CHECK(ns0 == 1 && eckeep_test_wait(L.db, s0[0], 20000) == ECKEEP_MATCHED);
-        }
+        settled_checked(&L);
         CHECK(rows(L.db, L.s[0], 0, 200, 100, 201.0f) == 0);
         part *ec[8], *plain[8], *sel[16];
         size_t ne = parts_of(L.db, KEY, ec, 8, true);
@@ -3746,6 +3749,7 @@ static void test_reencode_summary(void)
     CHECK(rows(L.db, L.s[0], 0, 0, 180, 5.0f) == 0);
     CHECK(eng_optimize(L.db) == 0);
     CHECK(settle_key(L.db, KEY) == 0);
+    settled_checked(&L);
     part *ec[8];
     size_t ne = parts_of(L.db, KEY, ec, 8, true);
     CHECK(ne == 1 && !gix_may_have_summary(ec[0]));
@@ -3810,6 +3814,7 @@ static void test_reencode_summary(void)
         CHECK(rows(L2.db, L2.s[0], 0, 0, 30, 1.0f) == 0);
         CHECK(eng_optimize(L2.db) == 0);
         CHECK(settle_key(L2.db, KEY) == 0);
+        settled_checked(&L2);
         CHECK(rows(L2.db, L2.s[0], 0, 30, 30, 31.0f) == 0);
         CHECK(eng_flush(L2.db) == 0); /* materialize the young .part outside the .ec part */
         tsdb_summary_policy p2 = {.summarize_after_ms = 3 * DAY_MS, .interval_ms = 60000};
