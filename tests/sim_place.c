@@ -1736,6 +1736,10 @@ static void check_place_output(struct sim *s, const struct place_in *in, const s
                 const struct sim_obj *o = &sv->objs[oi];
                 if (o->state != OBJ_LIVE || o->stripe_version >= p->version)
                     continue;
+                /* The holder lost its last disk after the report that this rests on, and its silence is not noticed yet:
+                 * the report was true, and no planner can know better. (Its loss is repaired like any other later.) */
+                if (!hn->alive && o->disk_lost[p->pos][holder - 1])
+                    continue;
                 if (!(o->chunk_nodes[p->pos] & hbit)) {
                     sim_fail(s, "STRIPE_WHOLE before barrier: vol %" PRIu32 " pos %" PRIu32 " holder %" PRIu32
                                 " missing oid %" PRIu64 " (obj_ver=%" PRIu64 " < V=%" PRIu64 ")",
