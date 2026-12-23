@@ -3363,14 +3363,14 @@ jepsen-cluster-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashf
 # against the normal tsdbd: a short run of the kill, partition and pause nemeses (JEPSEN_SANITIZE_SECONDS). The objects
 # of the sanitized builds go to build-jc-tsan/ and build-jc-asan/.
 JEPSEN_SANITIZE_SECONDS ?= 45
-jepsen-cluster-sanitized: $(B)/tsdbd
+jepsen-cluster-sanitized: $(B)/tsdbd $(B)/tsdb
 	$(MAKE) B=build-jc-tsan ARCH= CFLAGS="-O1 -g -fsanitize=thread -fno-omit-frame-pointer" LDFLAGS="-fsanitize=thread" \
 	    build-jc-tsan/jepsen_cluster
 	$(MAKE) B=build-jc-asan ARCH= CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
 	    LDFLAGS="-fsanitize=address,undefined" build-jc-asan/jepsen_cluster
 	@set -e; for k in tsan asan; do \
 	    out=$$(TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1 \
-	        TSDBD=./$(B)/tsdbd ./build-jc-$$k/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR)-$$k --nemesis kill,partition,pause \
+	        TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb ./build-jc-$$k/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR)-$$k --nemesis kill,partition,pause \
 	        --seconds $(JEPSEN_SANITIZE_SECONDS) 2>&1) && rc=0 || rc=$$?; \
 	    if [ $$rc -ne 0 ] || echo "$$out" | grep -qE 'WARNING: ThreadSanitizer|ERROR: AddressSanitizer|runtime error'; then \
 	        echo "jepsen-cluster-sanitized ($$k): rc $$rc"; echo "$$out" | tail -n 40; exit 1; fi; \
@@ -3502,6 +3502,7 @@ check-site:
 test: test-gate-lists
 test-gate-lists:
 	tests/test_gate_lists.sh $(SCRATCH)
+	tests/rewind_mutants.sh --sites
 test: test-gate-rules
 test-gate-rules:
 	tests/test_gate_rules.sh $(SCRATCH)

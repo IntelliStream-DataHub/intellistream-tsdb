@@ -88,6 +88,18 @@ run_class_mutants() {
     }
 }
 
+# The rare part of the coverage floor (sim_place.c): over all the seeds of the outputs on stdin, at least one cancelled log
+# move whose new copy had failed on a live server (the third number of lcan=). One process of a soak may see none.
+need_rare() {
+    awk -v what="$1" '
+        match($0, /lcan=[0-9]+\/[0-9]+\/[0-9]+/) { split(substr($0, RSTART + 5, RLENGTH - 5), a, "/"); n += a[3]; seen++ }
+        END {
+            if (!seen) { print "sim_place.sh: no lcan= in the output of " what > "/dev/stderr"; exit 1 }
+            if (!n) { print "sim_place.sh: " what ": no cancelled move whose new copy had failed (coverage floor)" \
+                          > "/dev/stderr"; exit 1 }
+        }'
+}
+
 run_parallel_batch() {
     local extra_flag=$1 seeds=$2 jobs=$3 first=$4
     local chunk=$(( (seeds + jobs - 1) / jobs ))
@@ -108,6 +120,7 @@ run_parallel_batch() {
     done
     for p in $(jobs -p); do wait "$p" || rc=1; done
     cat "$dir"/*.log
+    [ "$seeds" -lt 1000 ] || cat "$dir"/*.log | need_rare "$seeds seeds from $first" || rc=1
     rm -rf "$dir"
     trap - EXIT INT TERM
     return "$rc"
@@ -115,8 +128,11 @@ run_parallel_batch() {
 
 case $mode in
 quick)
-    "$B"/sim_place --seeds 200 || exit 1
-    "$B"/sim_place --classes --seeds 200 || exit 1
+    for c in "" --classes; do
+        out=$("$B"/sim_place $c --seeds 200) || { echo "$out"; exit 1; }
+        echo "$out"
+        need_rare "sim_place $c --seeds 200" <<< "$out" || exit 1
+    done
     # Regression seeds past the first 200: a delayed STRIPE_WHOLE committed after an m+1 fault took its new holder
     # down (the volume below k by the faults; allow_below_k at the commit). Each must still take that path
     # (wdead > 0): a change to the simulator moves its random stream, and a seed that no longer reaches the path

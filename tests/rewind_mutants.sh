@@ -3,6 +3,8 @@
 # Mutation run for the directory scans: every `rewinddir(` in src/, server/, and tools/ is replaced with `(void)0;`,
 # one at a time, and the test suite must fail (a dup shares its offset with the underlying fd, so a scan without
 # rewinddir misses entries once an earlier scan moved the offset). Usage: tests/rewind_mutants.sh NEWDIR
+#        tests/rewind_mutants.sh --sites     (checks the list EQUIVALENT below against the sources and builds nothing:
+#                                             `make test` runs it, so that a site that goes does not wait a week)
 #
 # Builds a copy of HEAD in NEWDIR (which must not exist: nothing is deleted), with build/libcrashfs.so (without it
 # crashfs-based tests skip or fail on the clean tree, and every mutant would "die" of that), runs every test once on
@@ -16,8 +18,8 @@
 # equivalent site is killed, or if any EQUIVALENT entry no longer matches a discovered site.
 set -uo pipefail
 
-dir=${1:?usage: rewind_mutants.sh NEWDIR}
-[ ! -e "$dir" ] || { echo "rewind_mutants: $dir exists" >&2; exit 2; }
+dir=${1:?usage: rewind_mutants.sh NEWDIR | --sites}
+[ "$dir" = --sites ] || [ ! -e "$dir" ] || { echo "rewind_mutants: $dir exists" >&2; exit 2; }
 root=$(cd "$(dirname "$0")/.." && pwd) || exit 2
 
 # Safe process termination helpers (explicitly refuse pid 0, -1, or non-numeric values).
@@ -99,12 +101,16 @@ trap 'cleanup_all; exit 130' INT
 trap 'cleanup_all; exit 143' TERM
 trap 'cleanup_all; exit 129' HUP
 
-mkdir -p "$dir" || exit 2
-dir=$(cd "$dir" && pwd) || exit 2
-(cd "$root" && git archive HEAD) | tar -x -C "$dir" || exit 2
-cd "$dir" || exit 2
-export TMPDIR=$dir/scratch
-mkdir -p "$TMPDIR"
+if [ "$dir" = --sites ]; then
+    cd "$root" || exit 2
+else
+    mkdir -p "$dir" || exit 2
+    dir=$(cd "$dir" && pwd) || exit 2
+    (cd "$root" && git archive HEAD) | tar -x -C "$dir" || exit 2
+    cd "$dir" || exit 2
+    export TMPDIR=$dir/scratch
+    mkdir -p "$TMPDIR"
+fi
 
 cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 6)
 : "${JOBS:=$cpus}"
@@ -454,29 +460,10 @@ mutate_site() {
     awk -v mode=mutate -v target_line="$line" -v target_occ="$occ" "$AWK_C_SCAN" "$src" >"$dst"
 }
 
-# Sites whose rewinddir is equivalent (fd opened just before and never scanned, or scan result unused/redundant/dead):
-# - src/chunkstore.c:dir_scan_volume: vfd opened in vol_get 9 lines prior, never scanned
-# - src/chunkstore.c:scan_volumes: st->dirfd opened in store_open immediately prior, never scanned
-# - src/feedfile.c:feed_dir_state: in feed_open_reconcile db->dirfd is fresh; in feed_dir_enable readdir fields (any_fwal, junk) are unread
-# - src/part.c:intents_recover#1: immediately overwritten by intents_recover#2 (top of the 2-pass loop) before any readdir(d)
-# - src/snapshot.c:link_parts: inside `if (snap_mutant == SNAP_MUT_CARRYSETTLED)`, dead code in normal runs
-# - src/snapshot.c:rm_dir_depth: unobservable under quiescent local-FS tests (dfd opened at entry; pass 0 reads/unlinks all entries and fsyncs, so pass 1 sees an empty dir)
-# - src/snapshot.c:inst_verify_files: sdfd opened in snap_install 10 lines prior, never scanned
-# - src/volumes.c:engine_file_find: fd opened in volume_dir_prepare 4 lines prior, never scanned
-# - src/volumes.c:up_scan: d->dirfd opened in up_open immediately prior, never scanned
-# - tools/dump.c:vol_drop: fd opened 17 lines prior, never scanned
-EQUIVALENT="
-src/chunkstore.c:dir_scan_volume
-src/chunkstore.c:scan_volumes
-src/feedfile.c:feed_dir_state
-src/part.c:intents_recover#1
-src/snapshot.c:link_parts
-src/snapshot.c:rm_dir_depth
-src/snapshot.c:inst_verify_files
-src/volumes.c:engine_file_find
-src/volumes.c:up_scan
-tools/dump.c:vol_drop
-"
+# Sites whose rewinddir is equivalent, as file:function (or file:function#N), one per line, each with its reason in a
+# comment here. None today: since every scan of a shared descriptor opens its own (dir_open_own, src/compat.h), the one
+# rewinddir left is the second pass of intents_recover, which test_drops needs.
+EQUIVALENT=""
 
 is_eq() {
     local id=$1 e
@@ -546,6 +533,7 @@ if [ "$stale_eq" -ne 0 ]; then
     echo "rewind_mutants: FAILED (stale EQUIVALENT list)" >&2
     exit 1
 fi
+[ "$dir" != --sites ] || { echo "rewind_mutants: $nsites rewinddir site(s), the EQUIVALENT list matches them"; exit 0; }
 
 # Ordered roughly fastest-first; test_volumes last (it has a minor-fault threshold sensitive to heavy parallel load).
 T="test_compat test_flush_tail test_graveyard test_follow test_recover test_ecgc test_keep test_fno test_failstop test_feedstore test_export test_ecswap test_chunk test_drops test_tsdb test_delete test_damage test_snapshot test_ecapply test_intents test_classes test_replica test_volumes"

@@ -225,6 +225,7 @@ if [ $mode = step ]; then
     t0=$(date +%s)
     # a short TMPDIR: unix socket paths (outagefs control sockets of the release-gates rules test) are limited to 107 bytes
     stmp=$(mktemp -d /var/tmp/wg.XXXXXX) || { echo "STEP $STEP rc=2 t=0s :: no tmp dir"; exit 2; }
+    chmod 755 "$stmp" # another uid gets through it: test_cli_users runs the CLI as root on a directory of uid 4242
     ( cd "$t/src" && TMPDIR=$stmp bash -c "$cmd" ) < /dev/null; rc=$?
     rm -rf "$stmp"
     echo "STEP $STEP rc=$rc t=$(( $(date +%s) - t0 ))s"

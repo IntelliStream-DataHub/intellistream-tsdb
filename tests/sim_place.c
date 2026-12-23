@@ -5828,12 +5828,15 @@ int main(int argc, char **argv)
         printf("SURVIVED %s after %" PRIu64 " seeds (first=%" PRIu64 ")\n", mutant_name, seeds, first);
         return 0;
     }
-    /* Coverage floor on multi-seed honest runs so silent regressions that stop exercising key paths fail loudly. */
+    /* Coverage floor on multi-seed honest runs so silent regressions that stop exercising key paths fail loudly.
+     * failed_cancels is rare (about 1 seed in 40): a process of a soak that got 75 seeds saw none of them 1 time in 7
+     * without anything being wrong, so one process must have it only from 1000 seeds on, and tests/sim_place.sh requires
+     * it of the 200 fixed seeds of `quick` and of all processes of a soak together. */
     if (seeds >= 50 && ticks >= 400) {
         if (!cov.objs_settled || !cov.deg_settled || !cov.fills_done || !cov.gc_releases || !cov.log_moves ||
             !cov.guards_active || !cov.guards_passed || !cov.holds_applied || !cov.returns_after_out ||
             !cov.stripe_returns || !cov.log_cancels || !cov.gone_cancels ||
-            !cov.failed_cancels || !cov.m_faults || !cov.op_destroyed || !cov.props_lost ||
+            (seeds >= 1000 && !cov.failed_cancels) || !cov.m_faults || !cov.op_destroyed || !cov.props_lost ||
             !cov.props_delayed) {
             fprintf(stderr,
                     "sim_place: coverage floor failed over %" PRIu64 " seeds (settled=%" PRIu64 " deg=%" PRIu64
