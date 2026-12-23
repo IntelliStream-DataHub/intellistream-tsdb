@@ -24,7 +24,10 @@
  *   4. remove: once A is out of the ISR, REPLICA_REMOVE(V, epoch, A); A's server removes its directory (r4-setchg).
  * `--cancel` before A left the ISR runs the same steps with B in A's place (B shrunk out first when it joined, then
  * REPLICA_REMOVE of B) and sends DROP_MEMBER with node 0 (repl_leave(-1)), so A is not left `leaving`. A cancel lives
- * in this Raft leader's memory: a new one resumes the move forwards (the operator cancels again).
+ * in this Raft leader's memory: a new one resumes the move forwards (the operator cancels again). The volume's leader
+ * does remember whom it was told to drop, B for a cancel, and never asks a leaving member back into the ISR. So a Raft
+ * leader that resumes a move whose B is not in the ISR says every second that nobody leaves, or the move would wait for
+ * B for ever (Specular's D-36, test_cluster moveforget).
  *
  * Crash points (crashpt.h): move-added when this Raft leader first sees the move's REPLICA_ADD applied, move-shrunk
  * when it first sees A out of the ISR, before its REMOVE is proposed.
@@ -33,7 +36,8 @@
  * in-sync copy allowed for the slot B is to fill: the core's own min_isr check would otherwise hold it back), movenoreplaces
  * (only moves this Raft leader started are driven: the record's `replaces` is forgotten after an election),
  * moveremovebeforeshrink (REMOVE of A while it is in the ISR: meta refuses it), moveleaderfirst (REMOVE of the
- * leader's replica without a transfer: refused by meta), movenominisr (DROP_MEMBER with min_isr 0).
+ * leader's replica without a transfer: refused by meta), movenominisr (DROP_MEMBER with min_isr 0), movekeepleave (a
+ * resumed move does not say that nobody leaves).
  *
  * A move this Raft leader proposed is in g_mv before its REPLICA_ADD applies: until the record shows it (`seen`) the
  * duty does not take a record without it for the move's end, and after ADD_WAIT_NS unseen the entry goes as "not
@@ -42,7 +46,8 @@
  * TSDB_CMOVE_TEST (tests only, comma-separated): duty_at_propose=1 runs the duty right after the admin op proposes the
  * ADD, so the round before the ADD applies is never missed (test_cluster move*); cancel_lose_leave=1 sends a cancel's
  * REMOVE without its DROP_MEMBER(0), as if that frame were lost (test_cluster movecancel: the volume leader must stop
- * the old member `leaving` from the record alone); hold_shrink=PATH, last, holds the shrink step while PATH exists
+ * the old member `leaving` from the record alone); hold_remove=PATH holds a cancel's last step, the REMOVE of the new
+ * member, while PATH exists (test_cluster moveforget); hold_shrink=PATH, last, holds the shrink step while PATH exists
  * (test_cluster movelag).
  *
  * The test hook TSDB_CLUSTER_TEST vol_trace=1 (cmove_trace) appends a line to <state-dir>/voltrace for every applied
@@ -64,7 +69,15 @@
 #define STEP_NS (1000 * MS) /* each step's command or proposal again while its condition holds */
 #define ADD_WAIT_NS (10000 * MS) /* a proposed move whose ADD the record has not shown by then was not applied */
 
-enum { MM_NONE = 0, MM_SHRINKFIRST, MM_NOREPLACES, MM_REMOVEBEFORESHRINK, MM_LEADERFIRST, MM_NOMINISR };
+enum {
+    MM_NONE = 0,
+    MM_SHRINKFIRST,
+    MM_NOREPLACES,
+    MM_REMOVEBEFORESHRINK,
+    MM_LEADERFIRST,
+    MM_NOMINISR,
+    MM_KEEPLEAVE
+};
 static int mv_mutant(void)
 {
 #ifdef TSDB_TEST_HOOKS
@@ -77,6 +90,7 @@ static int mv_mutant(void)
             : !strcmp(e, "moveremovebeforeshrink") ? MM_REMOVEBEFORESHRINK
             : !strcmp(e, "moveleaderfirst")        ? MM_LEADERFIRST
             : !strcmp(e, "movenominisr")           ? MM_NOMINISR
+            : !strcmp(e, "movekeepleave")          ? MM_KEEPLEAVE
                                                    : MM_NONE;
         if (m != MM_NONE)
             cl_say("MUTANT %s (tests only)", e);
@@ -106,10 +120,12 @@ static atomic_ulong n_started, n_done, n_cancelled;
 
 /* TSDB_CMOVE_TEST: hold_shrink=PATH (test_cluster movelag): the shrink step waits while PATH exists, so a test can make
  * another member lag after the learner joined and before the move asks for the ISR without the old member;
- * duty_at_propose=1: cmove_admin runs the duty at once after its proposal; cancel_lose_leave=1: see the header */
+ * duty_at_propose=1: cmove_admin runs the duty at once after its proposal; cancel_lose_leave=1 and hold_remove=PATH:
+ * see the header */
 static struct {
     int read, duty_at_propose, cancel_lose_leave;
-    const char *hold; /* the cluster thread's */
+    const char *hold;     /* the cluster thread's */
+    char hold_remove[512]; /* "": none */
 } T;
 static void test_read(void)
 {
@@ -125,7 +141,15 @@ static void test_read(void)
     const char *h = strstr(e, "hold_shrink=");
     if (h && h[12])
         T.hold = h + 12;
+    h = strstr(e, "hold_remove=");
+    if (h)
+        snprintf(T.hold_remove, sizeof T.hold_remove, "%.*s", (int)strcspn(h + 12, ","), h + 12);
 #endif
+}
+static int remove_held(void)
+{
+    test_read();
+    return T.hold_remove[0] && access(T.hold_remove, F_OK) == 0;
 }
 static int shrink_held(void)
 {
@@ -222,6 +246,14 @@ static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
         m->min_isr = v->nisr; /* the last size seen before b joined */
         m->have_min = 1;
         m->step = ST_CATCHUP;
+        /* A move that this Raft leader did not start: the one before it may have been cancelling, and the volume's
+         * leader still have b as the member that leaves (it goes by the record alone only once b is out of it). Such a
+         * member is never asked back into the ISR, so b would never join. Said again every second: the frame can be
+         * lost, and it changes nothing for a leader that nobody is leaving. */
+        if (!m->mine && v->leader && mut != MM_KEEPLEAVE && due(m, now)) {
+            m->sent_ns = now;
+            drop_member(v, 0, 0);
+        }
         return;
     }
     if (!m->have_min) /* resumed after the join: the replication factor (every member but b) */
@@ -234,7 +266,7 @@ static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
     uint32_t out = m->cancel ? m->b : m->a;
     if (m->cancel && !b_in) {
         m->step = ST_REMOVE;
-        if (due(m, now)) {
+        if (due(m, now) && !remove_held()) {
             m->sent_ns = now;
             test_read();
             if (v->leader && !T.cancel_lose_leave) /* the test hook models a lost frame (test_cluster movecancel) */

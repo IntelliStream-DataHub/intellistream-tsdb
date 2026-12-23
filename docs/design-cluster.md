@@ -385,6 +385,13 @@ in (a cancel's DROP_MEMBER(0) is not resent after the REMOVE applied). A move a 
 waits for the ISR without A to reach the replication factor (the original leader's smaller pre-join size is not in
 the record), so with another member down it waits until that member is back. Crash points `move-added` and `move-shrunk`; STATUS lists the moves running with step and age.
 
+*A cancel that its Raft leader did not live to finish* (Specular's D-36). The cancel is in that Raft leader's memory
+only, and the next one resumes the move forwards. The volume leader does remember: after the cancel's DROP_MEMBER{B}
+it counts B as leaving, never asks it back into the ISR, and forgets that by itself only once the record has no B. A
+resumed move whose B is not in the ISR therefore sends DROP_MEMBER{0}, nobody leaves, every second until B has joined;
+0.13.0 did not, and the volume kept its extra copy and its move for ever, with no other move or balancing of it.
+`test_cluster moveforget`, mutant `movekeepleave`.
+
 ### 3.3 Routing and names
 
 - **By id**: the volume number is `TSDB_SID_VOLUME(id)`; TOPOLOGY says who leads it. Nothing else is needed.
