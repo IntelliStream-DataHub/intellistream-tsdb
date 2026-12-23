@@ -66,7 +66,7 @@ make jepsen-cluster       # 5 tsdbd (a proxy of the harness in front of every pe
                           # on every member; tests/jepsen/cluster_users.h, what it does not cover: docs/tasks/users-stale-answers.md; --auth runs the other
                           # workloads with a login too), and kv-via (kv's volume of 3 replicas with every client on a random member, so
                           # the operations are forwarded; check 6 read-your-writes on the connection of an acknowledged write, and the
-                          # nemesis fwdstall: a non-leader holds its forwards for 2 s, check 7 "old frame": no write held that long may
+                          # nemesis fwdstall: a non-leader holds its forwards for 1.8 s, check 7 "old frame": no write held that long may
                           # be acknowledged; JEPSEN_VIA_NEMESES, default fwdstall, runs it as an extra loop; the selftest plants fwdoldframe and
                           # TSDB_REPLICA_READS=1 with no mutant; kv-via costs one more run of JEPSEN_SECONDS per nemesis and backend
                           # on top of kv, which already roams and forwards: JEPSEN_CLUSTER_WORKLOADS leaves it out);

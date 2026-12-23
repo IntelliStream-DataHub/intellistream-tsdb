@@ -4351,7 +4351,12 @@ static void scen_userstale(void)
 
     /* A member whose users_push failed (failpush_file) must report its enforced users index (uw_at), not C.sm.applied,
      * in heartbeats: a create through leader server 0 must wait until server 2's failpush clears and its watch takes
-     * the new user (catches TSDB_CLUSTER_MUTANT=reportsmapplied). */
+     * the new user (catches TSDB_CLUSTER_MUTANT=reportsmapplied). Servers 0 and 1 have just been resumed: a user made
+     * and dropped first, answered only once a leader leads and every member has the change, so that no election is part of
+     * the create that is timed below (it took the 1.5 s of the hold by itself, and the mutant passed every other run). */
+    if ((rc = tsdbc_user_create(r0, "after_pause", "pw", 0, 0)) != 0 ||
+        (rc = tsdbc_user_drop(r0, "after_pause")) != 0)
+        die("a user made and dropped after the pause of servers 0 and 1: %s", ers(rc));
     put_file("failpush", "", fp, sizeof fp);
     {
         pthread_t ul_thr;
@@ -8377,6 +8382,9 @@ static void scen_stallstop(void)
  * it, while the writes never pause, joins the ISR again while they go on. The leader's fast path kept the peer's cursor at the live end, moving
  * sent_ms with every record, so the restarted replica refused every APPEND for the gap and the driver never moved the
  * cursor back to what it held (mutant fastride): in that run a replica's log stayed where it died for 30 minutes.
+ * "Never pause" is up to the disk: one write that takes 50 ms lets the old rule act, and on a server where some do the
+ * mutant's replica was back after 6 to 9 s. TSDB_REPLD_TEST=steadysend has the leader see its last send as new from then on
+ * (the file <dir>/steadysend).
  *
  * rejoinsteady: the same with two writers (a write always in flight) and the restarted replica's ACKs reporting what
  * it had 100 ms before (TSDB_REPLD_TEST=slowack: a far replica, always a few writes behind the leader's end). A
@@ -8399,7 +8407,10 @@ static void rejoin_run(const char *name, int how)
 {
     scenario(name);
     for (int i = 0; i < 3; i++) {
-        penv[i] = how == REJ_SLOW ? "TSDB_REPLD_TEST=slowread" : how == REJ_LATE ? "TSDB_REPLD_TEST=latetick" : NULL;
+        penv[i] = how == REJ_SLOW   ? "TSDB_REPLD_TEST=slowread"
+                  : how == REJ_LATE ? "TSDB_REPLD_TEST=latetick"
+                  : how == REJ_GAP  ? "TSDB_REPLD_TEST=steadysend"
+                                    : NULL;
         start(i);
     }
     init_cluster(0, 600);
@@ -8460,6 +8471,14 @@ static void rejoin_run(const char *name, int how)
         r0 += __atomic_load_n(&f[k].rounds, __ATOMIC_RELAXED);
     if (how == REJ_STEADY)
         penv[R] = "TSDB_REPLD_TEST=slowack";
+    if (how == REJ_GAP) {
+        char sf[PATH_MAX + 80];
+        server_dir(L, sf, sizeof sf);
+        strcat(sf, "/steadysend");
+        FILE *fp = fopen(sf, "w");
+        if (!fp || fclose(fp) != 0)
+            die("create %s", sf);
+    }
     start(R);
     t0 = now_ms();
     int rounds = 0;
@@ -17708,10 +17727,14 @@ static void scen_ecslow(void)
     printf("  skipped: this build has no erasure codec (x86-64 only)\n");
     return;
 #else
-    static char dpath[PATH_MAX + 64], denv[PATH_MAX + 128];
+    static char dpath[PATH_MAX + 64], hpath[PATH_MAX + 64], denv[2 * PATH_MAX + 256];
     snprintf(dpath, sizeof dpath, "%s/read_delay.cfg", base);
     unlink(dpath);
-    snprintf(denv, sizeof denv, "TSDB_CHUNKPEER_TEST=read_delay=%s", dpath);
+    /* No re-encode in this scenario (held while the file exists): these settings settle a day in several objects, and
+     * the policy combined those of a day with more than four while the phases below count chunk reads. Its own reads
+     * were counted too (a sweep of 160 windows read 485 chunks, the next one 837), so an honest run could fail. */
+    put_file("hold_reencode", "", hpath, sizeof hpath);
+    snprintf(denv, sizeof denv, "TSDB_CHUNKPEER_TEST=read_delay=%s TSDB_REENCODE_HOLD=%s", dpath, hpath);
     for (int i = 0; i < 6; i++) {
         penv[i] = denv;
         start(i);
@@ -17877,23 +17900,56 @@ static void scen_ecslow(void)
             printf("  baseline: %" PRIu64 " chunk reads (slow target server %d node %" PRIu32 ": %" PRIu64 " reads)\n",
                    base_reads, slow_srv, slow_node, slow_best);
 
-            /* Phase 2: 5% token bucket cap (6 delayed reads < 8 -> no read-avoid; hedges on slow_node capped at
-             * 1 + slow_reads/20 and total reads bounded by accounted hedges + 5% cache variance; kills hedgeall). */
+            /* Phase 2: 5% token bucket cap (at most 6 delayed reads in 10 s < 8 -> no read-avoid; hedges on slow_node
+             * capped at 1 + slow_reads/20 and total reads bounded by accounted hedges + 5% cache variance; kills
+             * hedgeall). The cap is checked after every query of the sweep, not only at its end: at the end the reads
+             * of the whole sweep had earned a cap of 4 to 11, more than six delayed reads can hedge, and hedgeall
+             * passed. The delays come one at a time, each once the one before it was used. The case is proven once a
+             * hedge went out and a later delayed read was refused one, which shows as a query that waited its whole
+             * delay out; reads that cross a cell never race a hedge, so a burst of six may not get there, and the next
+             * burst waits until the slow node's timeouts are out of read-avoid's 10 s window. */
             uint64_t p2_r0 = ecslow_metric_sum(mbuf, "tsdb_chunk_reads_total", e.stripe, e.nstripe);
             uint64_t p2_sr0 = ecslow_metric_peer(mbuf, "tsdb_chunk_reads_total", slow_node);
             uint64_t p2_h0 = ecslow_metric_peer(mbuf, "tsdb_chunk_read_hedges_total", slow_node);
             uint64_t p2_allh0 = ecslow_metric_sum(mbuf, "tsdb_chunk_read_hedges_total", e.stripe, e.nstripe);
-            ecslow_write_delay(dpath, slow_node, 550, 6);
+            int delays = 1, burst = 1, refused = 0;
+            uint64_t armed_at = p2_sr0; /* the slow node's reads when the current delay was written */
+            ecslow_write_delay(dpath, slow_node, 550, 1);
             for (int wi = 0; wi < ECS_WINS; wi++) {
                 int g = worder[wi];
                 int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
                 for (int s = 0; s < ECS_SERIES; s++) {
                     struct ecb_sum a;
+                    uint64_t q0 = now_ms();
                     if ((rc = ecslow_read_win(c, ide[s], ws, we, &a)) != 0 || a.n != oracle[s][g].n ||
                         a.h != oracle[s][g].h)
                         die("ecslow: phase2 s=%d g=%d: %s", s, g, ers(rc));
+                    uint64_t took = now_ms() - q0;
+                    metrics_get(mport[L], mbuf, sizeof mbuf);
+                    uint64_t sr = ecslow_metric_peer(mbuf, "tsdb_chunk_reads_total", slow_node);
+                    uint64_t hs = ecslow_metric_peer(mbuf, "tsdb_chunk_read_hedges_total", slow_node) - p2_h0;
+                    if (hs > 1u + (sr - p2_sr0) / 20u)
+                        die("ecslow: %" PRIu64 " hedges on slow node exceeded 5%% token bucket cap %" PRIu64 " after %"
+                            PRIu64 " slow reads, %d of them delayed (hedgeall?)", hs, 1u + (sr - p2_sr0) / 20u,
+                            sr - p2_sr0, delays);
+                    if (sr == armed_at)
+                        continue; /* no read of the slow node yet: the delay still waits for one */
+                    if (hs >= 1 && took >= 500)
+                        refused++;
+                    if ((hs >= 1 && refused) || delays == 24)
+                        continue;
+                    if (++burst > 6) {
+                        usleep(10500000);
+                        burst = 1;
+                    }
+                    delays++;
+                    armed_at = sr;
+                    /* the hook counts the reads of one line of the file: a delay of another length is a new line */
+                    ecslow_write_delay(dpath, slow_node, 550 + delays, 1);
                 }
             }
+            if (!refused)
+                die("ecslow: %d delayed reads and none was refused a hedge (the case proved nothing)", delays);
             usleep(700000); /* let any late primary finish and record */
             metrics_get(mport[L], mbuf, sizeof mbuf);
             uint64_t p2_reads = ecslow_metric_sum(mbuf, "tsdb_chunk_reads_total", e.stripe, e.nstripe) - p2_r0;
@@ -17908,13 +17964,14 @@ static void scen_ecslow(void)
                    p2_reads, base_reads, (double)p2_reads / (double)base_reads, p2_hedges, max_slow_hedges,
                    p2_slow_reads, p2_other_hedges, p2_avoid);
             if (p2_avoid != 0)
-                die("ecslow: entered read-avoid after only 6 delayed reads");
+                die("ecslow: entered read-avoid after at most 6 delayed reads in 10 s");
             if (p2_hedges == 0)
                 die("ecslow: no hedge launched during delayed reads");
             if (p2_hedges > max_slow_hedges)
                 die("ecslow: %" PRIu64 " hedges on slow node exceeded 5%% token bucket cap %" PRIu64 " (%" PRIu64
                     " slow reads; hedgeall?)",
                     p2_hedges, max_slow_hedges, p2_slow_reads);
+            printf("  bucket phase: %d delayed reads, %" PRIu64 " hedged, %d waited out\n", delays, p2_hedges, refused);
             uint64_t max_p2_reads = base_reads + 4u * p2_all_hedges + (base_reads * 5u) / 100u;
             if (p2_reads > max_p2_reads)
                 die("ecslow: total chunk reads %" PRIu64 " exceeded bound %" PRIu64
@@ -27362,6 +27419,27 @@ static void move_servers(const struct meta_volume *v, int L, struct mv_servers *
     }
 }
 
+/* B (s->X) will be paused: it must not take the Raft leader, and the move's duty, with it. The Raft leader moves off B by
+ * a pause of B until another server leads. */
+static void move_raft_off_x(struct mv_servers *s, const char *what)
+{
+    int B = s->X;
+    if (s->R != B)
+        return;
+    pause_server(B, 1);
+    uint64_t t0 = now_ms();
+    while ((s->R = leader_of(s->L)) == B || s->R < 0)
+        if (now_ms() - t0 > 30000)
+            die("%s: no Raft leader but server %d 30 s after it was paused", what, B);
+        else
+            usleep(100000);
+    pause_server(B, 0);
+    if (s->O[0] == s->R) {
+        int k = s->O[0];
+        s->O[0] = s->O[1], s->O[1] = k;
+    }
+}
+
 /* STATUS of server i, the Raft leader that runs a move: `running` 1: a line "move volume 1 node a -> node b: " names the
  * move; 0: no move runs and the counters say `done` moves done and none cancelled (condition wait: the duty counts a
  * move at the round that sees the REMOVE applied, which may follow the watch's record) */
@@ -27392,7 +27470,9 @@ static void move_status(int i, uint32_t a, uint32_t b, int running, uint64_t don
 
 /* move: under 4 writers a replica A (not the leader) moves to X through `tsdb cluster volume move`; every committed
  * record keeps the ISR without A at least as large as before X joined (move_watch); at the end A's directory is gone,
- * X is in the ISR and the three members hold the same rows, every acknowledged one. Mutants moveshrinkfirst (A shrunk
+ * X is in the ISR and the three members hold the same rows, every acknowledged one. X is stopped for the first seconds of
+ * the move: it otherwise joined within the second between two steps of the move, and then moveshrinkfirst had nothing to
+ * shrink too early (it passed 1 run of 7). Mutants moveshrinkfirst (A shrunk
  * out before X joined), moveremovebeforeshrink (REMOVE of an ISR member: refused by meta, the move never ends) */
 static void scen_move(void)
 {
@@ -27403,8 +27483,9 @@ static void scen_move(void)
     set_cenv = NULL;
     struct mv_servers s;
     move_servers(&v, L, &s);
+    move_raft_off_x(&s, "move");
     int A = s.O[1], B = s.X, W = s.O[0];
-    await_isr(0, "plant", 3, 10000, "every replica up");
+    await_isr(0, "plant", 3, 20000, "every replica up");
     struct mv_run r;
     move_writers(&r, L, L, 0);
     move_refused(s.R, A, B, 0, 0, "--log is required");
@@ -27416,9 +27497,12 @@ static void scen_move(void)
     peer_of(s.R, p, sizeof p);
     snprintf(args, sizeof args, "cluster volume move %s 1 --log --from %" PRIu32 " --to %" PRIu32 " --secret-file %s",
              p, ids[A], ids[B], secret_path);
+    pause_server(B, 1); /* X cannot join before the move has taken its steps for some seconds */
     if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "proposed"))
         die("tsdb %s: %s", args, out);
     printf("  %s", out);
+    usleep(4000000);
+    pause_server(B, 0);
     struct mv_watch x = {.a = ids[A], .b = ids[B]};
     await_move(W, &x, 0, 90000, "move");
     move_status(s.R, ids[A], ids[B], 0, 1, "move");
@@ -27682,22 +27766,8 @@ static void scen_movecancel(void)
     set_cenv = NULL;
     struct mv_servers s;
     move_servers(&v, L, &s);
-    int B = s.X;
-    if (s.R == B) { /* X lags out by a pause below: it must not take the Raft leader (and the move's duty) with it */
-        pause_server(B, 1);
-        uint64_t t0 = now_ms();
-        while ((s.R = leader_of(L)) == B || s.R < 0)
-            if (now_ms() - t0 > 30000)
-                die("movecancel: no Raft leader but server %d 30 s after it was paused", B);
-            else
-                usleep(100000);
-        pause_server(B, 0);
-        if (s.O[0] == s.R) {
-            int k = s.O[0];
-            s.O[0] = s.O[1], s.O[1] = k;
-        }
-    }
-    int A = s.O[0], C = s.O[1];
+    move_raft_off_x(&s, "movecancel"); /* X lags out by a pause below */
+    int A = s.O[0], B = s.X, C = s.O[1];
     await_isr(0, "plant", 3, 10000, "every replica up");
     struct mv_run r;
     move_writers(&r, L, L, 1);

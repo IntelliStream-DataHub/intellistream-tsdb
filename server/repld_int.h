@@ -398,6 +398,8 @@ struct repld_g {
                          test_cluster transferraftdrain: a drain the Raft leader's kill leaves behind) */
     int slow_ack;     /* TSDB_REPLD_TEST=slowack: a replica's ACK reports the durable end it had SLOW_ACK_MS ago (a far
                        * replica: what it reports trails the leader's end even while it keeps up) */
+    int steady_send;  /* TSDB_REPLD_TEST=steadysend: while <dir>/steadysend exists the last send to a peer is never old
+                       * enough for a resync by RESEND_MS alone, as under writes that never pause (rejoin) */
     int set_drain_wait; /* TSDB_REPLD_TEST=setdrainwait: pauses a volume's first set-change drain in this process for
                          * up to 10 s, until a record of another set version comes (rset.c; test_cluster setnext) */
     int set_stale;    /* TSDB_REPLD_TEST=setstale: while <dir>/setstale exists, a set change is not applied (rset.c) */

@@ -1084,7 +1084,7 @@ Through the entry node, end to end (S2-2, s2h-via). `tsdbc-bench via` sends the 
 member that forwards it (`test_cluster viabench` runs it in a few seconds). jepsen-cluster's workload `kv-via` is kv on
 3 replicas with every client on a random member, so most operations are forwarded, and checks read-your-writes (check 6:
 the read on the connection of an acknowledged write sees it or newer). Its nemesis `fwdstall` makes a member that does not
-lead hold its forwards for 2 s (`TSDBD_TEST_FWD_STALL`, a file in its directory) and requires that no write that began in
+lead hold its forwards for 1.8 s (`TSDBD_TEST_FWD_STALL`, a file in its directory) and requires that no write that began in
 that window, lasted 1.3 s or more and was acknowledged (check 7, "old frame"). `make jepsen-cluster-selftest` plants
 `TSDBD_FWD_MUTANT=fwdoldframe` (check 7 must fail) and replicas that answer reads (`TSDB_REPLICA_READS=1`, no mutant:
 a replica applies at the commit point, after the leader's acknowledgement, so check 6 must fail; this proves check 6

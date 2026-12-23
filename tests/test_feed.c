@@ -16,9 +16,10 @@
  *    of a record; a feed of large writes alone keeps its bounds; empty segments; a volume that came back from an outage.
  *  - live: three writers (small and large inserts, replaces, deletes, drops), flushes and merges, and two readers.
  *  - power: a script of every operation under crashfs (tearing), the power lost before every tracked operation, for odd
- *    seeds again during the open that follows. After it the model of the whole feed must be what tsdb holds, the limit
- *    must be the last RETENTION event's, no commit may be there twice, every link must be named by a marker, and what a
- *    consumer had read before the loss must still be there, the same.
+ *    seeds again during the open that follows. The states with a drop or a new limit in a segment that is not sealed yet
+ *    (the next open has to do it again) also lose power at every step of that open. After it the model of the whole feed
+ *    must be what tsdb holds, the limit must be the last RETENTION event's, no commit may be there twice, every link must
+ *    be named by a marker, and what a consumer had read before the loss must still be there, the same.
  *  - cleaner: the same for a cleaner that removes segments and links.
  *  - upgrade: a feed of 0.13.0 (requires=feed alone) begins anew at the first writer's open.
  *
@@ -1597,6 +1598,55 @@ static int judge(const char *dir, const char *ack, bool clean, char *why, size_t
     return *why != 0;
 }
 
+/* What the next open may have to do again: 1: a segment not sealed yet (wal_) holds a DROP marker, 2: a RETENTION one. */
+static int redo_left(const char *dir)
+{
+    int left = 0;
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (!wal_file_name(e->d_name))
+            continue;
+        char p[2 * PATH_MAX];
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        FILE *f = fopen(p, "rb");
+        static uint8_t b[1 << 20];
+        size_t n = f ? fread(b, 1, sizeof b, f) : 0, pos = 0, len;
+        if (f)
+            fclose(f);
+        wal_rec r;
+        for (uint64_t q = strtoull(e->d_name + 4, NULL, 16); (len = wal_record(b + pos, n - pos, q, pos, &r)); pos += len)
+            if (r.kind == WAL_KIND_MARKER)
+                left |= r.mtype == MK_DROP ? 1 : r.mtype == MK_RETENTION ? 2 : 0;
+    }
+    if (d)
+        closedir(d);
+    return left;
+}
+
+/* Power lost at every step of the open of `img` (the tree a first loss left), one copy of it per step, until an open got
+ * through. The second losses of the sweep below are one drawn step per case: of 2800 cases one hit the steps between the
+ * sealing of a segment and the end of the drop it asks for (mutant sealfirst), and none in a build with other timing. */
+static int sweep_reopen(const char *img, const char *work, const char *ack, int w)
+{
+    char why[256];
+    for (int s = 1; s < 1000; s++) {
+        sh("rm -rf '%s'%s", work, "");
+        sh("cp -a '%s' '%s'", img, work);
+        int st = run_child("--child-open", work, ack, s, 1, -1, NULL);
+        if (st != 99 && st != 0)
+            snprintf(why, sizeof why, "the child exited with %d", st);
+        else if (!judge(work, ack, false, why, sizeof why)) {
+            if (st == 0)
+                return 0;
+            continue;
+        }
+        printf("  power lost before operation %d and again before operation %d of the next open: %s\n", w, s, why);
+        return 1;
+    }
+    printf("  an open of more than 1000 steps after a loss before operation %d\n", w);
+    return 1;
+}
+
 /* One worker of the sweep: every step w with w % n == k. Exit 0, or 1 with its lines printed. */
 static int sweep_worker(bool clean, int k, int n, int seeds, int last)
 {
@@ -1605,7 +1655,9 @@ static int sweep_worker(bool clean, int k, int n, int seeds, int last)
     snprintf(work, sizeof work, "%s/power-%d", S, k);
     snprintf(ack, sizeof ack, "%s/power-ack-%d", S, k);
     snprintf(count, sizeof count, "%s/power-undo-%d", S, k);
-    int bad = 0;
+    int bad = 0, reopened[2] = {0};
+    char img[PATH_MAX + 8];
+    snprintf(img, sizeof img, "%s/power-img-%d", S, k);
     const char *at = getenv("TSDB_FEED_AT"); /* "STEP SEED": that case alone, its tree kept after each stage */
     int aw = 0, as = 0;
     if (at && sscanf(at, "%d %d", &aw, &as) != 2)
@@ -1636,12 +1688,23 @@ static int sweep_worker(bool clean, int k, int n, int seeds, int last)
                 bad++;
                 continue;
             }
+            /* the first two states of each kind: the later ones have it done, up to the segment's sealing */
+            const int redo = !clean && !at && seed == 0 ? redo_left(work) : 0;
+            const bool again = (redo & 1 && reopened[0] < 2) || (redo & 2 && reopened[1] < 2);
+            if (again) {
+                sh("rm -rf '%s'%s", img, "");
+                sh("cp -a '%s' '%s'", work, img);
+            }
             if (judge(work, ack, clean, why, sizeof why)) {
                 printf("  power lost before operation %d (seed %d): %s\n", w, seed, why);
                 bad++;
+            } else if (again) {
+                reopened[0] += redo & 1;
+                reopened[1] += redo >> 1;
+                bad += sweep_reopen(img, work, ack, w);
             }
         }
-    sh("rm -rf '%s'%s", work, "");
+    sh("rm -rf '%s' '%s'", work, img);
     fflush(stdout);
     return bad || failures ? 1 : 0;
 }

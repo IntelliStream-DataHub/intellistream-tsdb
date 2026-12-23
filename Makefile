@@ -785,7 +785,8 @@ test-units-i:
 	$(MUT) --name test_feed --rc 1 --grep 'AN EMPTY SEGMENT KEPT' --list "keepempty" -- env TSDB_FEED_ONLY=empty ./$(B)/test_feed --mutant @M@ @D@
 	$(MUT) --name test_feed --rc 1 --grep 'HALF A WRITE TAKEN FOR ALL OF IT' --list "endgroup" -- env TSDB_FEED_ONLY=edges ./$(B)/test_feed --mutant @M@ @D@
 	$(MUT) --name test_feed --rc 1 --grep 'GAP NOT TOLD' --list "nofloor" -- env TSDB_FEED_ONLY=edges ./$(B)/test_feed --mutant @M@ @D@
-	$(MUT) --name test_feed --rc 1 --grep 'FEED DIFFERS' --list "norecover intentearly nodropredo dropall sealfirst" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'FEED DIFFERS' --list "norecover intentearly nodropredo dropall" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'again before operation [0-9]* of the next open: .* DIFFERS' --list "sealfirst" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
 	$(MUT) --name test_feed --rc 1 --grep 'LIMIT DIFFERS' --list "noretredo" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
 	$(MUT) --name test_feed --rc 1 --grep 'COMMIT TWICE' --list "twice" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
 	$(MUT) --name test_feed --rc 1 --grep 'STRAY LINK' --list "noorphans" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@

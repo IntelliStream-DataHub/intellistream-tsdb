@@ -90,7 +90,7 @@
  *    write or newer (a read answered by a lagging replica fails it: the run under
  *    TSDB_REPLICA_READS=1, a test hook that lets replicas with a lease answer reads, must fail, selftest);
  *  7 old frame: nemesis fwdstall steers the writers to a random member that does not lead kvr and makes it hold its
- *    next forwards (the hook file `fwd-stall` in its directory, TSDBD_TEST_FWD_STALL) for 2 s, beyond the 1 s forward
+ *    next forwards (the hook file `fwd-stall` in its directory, TSDBD_TEST_FWD_STALL) for 1.8 s, beyond the 1 s forward
  *    age, so a frame the entry sent late would be a write the client has long given up on: no write that begins in the
  *    window and lasts 1.3 s or more may be acknowledged by it (TSDBD_FWD_MUTANT=fwdoldframe must fail, selftest). The
  *    run also fails when no write, read and read-your-writes read went through a member that does not lead kvr, and
@@ -3621,8 +3621,11 @@ static void nem_pause(void)
 /* fwdstall (kv-via): the entry node of some client holds every forward before its send (the test hook
  * TSDBD_TEST_FWD_STALL: while the file exists the node stalls there) for longer than fwd_max_age (1 s). A request that
  * reached it meanwhile is too old when the stall ends and must be answered UNAVAILABLE, definitely not applied, and
- * never sent late (check 7 of check_hist). The round is a failure when no write was held a second at the node. */
-#define STALL_HOLD_MS 2000
+ * never sent late (check 7 of check_hist). The round is a failure when no write was held a second at the node.
+ * The hold must end before the entry's own limit for getting a frame written (--fwd-wait-ms, 2 s): past it the entry
+ * takes back a frame that its link has not written yet, so an old frame that a bug sends is mostly not sent at all, and
+ * check 7 has nothing to find (with a hold of 2 s the fwdoldframe mutant passed every run on fast servers). */
+#define STALL_HOLD_MS 1800
 static unsigned fwdstall_once(void)
 {
     int i = rnd_range(0, nn - 1), l = atomic_load(&kv_leader);

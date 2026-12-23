@@ -86,7 +86,9 @@
  * read take SLOW_READ_MS more (a slow disk or NFS); `slowtick` has a writer's catch-up step take SLOW_TICK_MS at every
  * tick it runs (tickwall); `latetick` has every tick of a writer take LATE_TICK_MS more (rejoinlate); `drainhold` keeps
  * a transfer's drain from READY while <dir>/drainhold exists (rtransfer.c, transferraftdrain); `slowack` has a replica's ACKs report the durable end it had
- * SLOW_ACK_MS before (a far replica: always a few writes behind the leader's end while it keeps up); `latebytes` holds
+ * SLOW_ACK_MS before (a far replica: always a few writes behind the leader's end while it keeps up); `steadysend` has
+ * the last send to a peer count as new while <dir>/steadysend exists, as under writes that never pause (rejoin);
+ * `latebytes` holds
  * the writer's first rows record written while <dir>/latebytes exists in op_bytes, after its write(), until a demote has
  * begun (deposetail); `lateappend` holds one, and the demote, until the core follows a newer epoch (lateappend), and
  * `oldsender` then sends it under that epoch, as versions before may_append_locked() did.
@@ -394,6 +396,8 @@ static void damaged_leader_sync_locked(struct rvol *rv)
     if (move_active || rset_drop_nomove(rv))
         return;
 
+    if (G.mutant == RM_SETKEEPLEAVE)
+        return; /* the leaving member that the mutant keeps at a set change (rset.c) would be cleared here instead */
     int lv = repl_leaving(rv->core);
     if (lv >= 0 && (uint32_t)lv < rv->rec.nrep && (!rv->peer[lv].damaged || !peer_in_isr_locked(rv, lv))) {
         if (!rv->peer[lv].damaged)
@@ -888,6 +892,17 @@ void rd_tell_fence(const struct cluster_vol_rec *rec, uint64_t fence, pthread_mu
 }
 
 static void cvol_close(uint32_t v);
+
+/* steadysend (tests): while <dir>/steadysend exists the last send to a peer is never old, whatever the disk does to the
+ * writes (test_cluster rejoin) */
+static int steady_send(void)
+{
+    char f[sizeof G.dir + 16];
+    if (!G.steady_send)
+        return 0;
+    snprintf(f, sizeof f, "%s/steadysend", G.dir);
+    return access(f, F_OK) == 0;
+}
 
 /* slowack (tests): the ACK reports the highest durable end an ACK of SLOW_ACK_MS ago had, never more than it has now
  * (a lower durable end is always true). Coalesces multiple ACKs within the same millisecond so high write rates
@@ -2880,7 +2895,8 @@ static void exec(struct rvol *rv, struct repl_action *a)
              * slow peer is not sent its backlog twice */
             int lost = p->ahead_ms && now - p->ahead_ms >= LOST_MS && now - p->wrote_ms >= LOST_MS &&
                        G.mutant != RM_FASTRIDE;
-            if (a->msg.prev_pos < p->sent && (now - p->sent_ms >= RESEND_MS || lost || !p->heard)) {
+            int quiet = now - p->sent_ms >= RESEND_MS && !steady_send();
+            if (a->msg.prev_pos < p->sent && (quiet || lost || !p->heard)) {
                 p->sent = a->msg.prev_pos ? rec_start(rv, a->msg.prev_pos + 1) - 1 : 0;
                 if (p->sent > a->msg.prev_pos)
                     p->sent = a->msg.prev_pos;
@@ -4565,6 +4581,7 @@ void repld_init(tsdb *t, const char *dir)
     G.slow_tick = te && strstr(te, "slowtick");
     G.late_tick = te && strstr(te, "latetick");
     G.slow_ack = te && strstr(te, "slowack");
+    G.steady_send = te && strstr(te, "steadysend");
     G.drain_hold = te && strstr(te, "drainhold");
     if (te && strstr(te, "fullafteradmit") && !G.mutant)
         G.mutant = RM_FULLAFTERADMIT;
