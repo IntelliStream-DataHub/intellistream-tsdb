@@ -39840,6 +39840,164 @@ static void scen_logbackduring(void)
            A, B, rows);
 }
 
+/* gonetarget's waits: plant has three copies in the ISR, none of them on `gone1` or `gone2`, and nothing moves */
+static void gone_await_whole(int via, struct meta_volume *v, int gone1, int gone2, const char *why)
+{
+    for (uint64_t t0 = now_ms();; usleep(100000)) {
+        int filling = 0;
+        if (vol_rec(via, "plant", v)) {
+            for (uint32_t k = 0; k < v->nrep; k++)
+                filling += v->rep[k].learner || v->rep[k].replaces;
+            if (v->nrep == 3 && v->nisr == 3 && !filling && rep_index(v, gone1) < 0 && (gone2 < 0 || rep_index(v, gone2) < 0))
+                return;
+        }
+        if (now_ms() - t0 > 60000)
+            die("gonetarget: plant is a copy short 60 s after %s (%" PRIu32 " replicas, %" PRIu32 " in the ISR, %d "
+                "filling)", why, v->nrep, v->nisr, filling);
+    }
+}
+
+static void gone_await_out(int via, int srv, const char *what)
+{
+    for (uint64_t t0 = now_ms();; usleep(100000)) {
+        struct view vw;
+        view(via, &vw);
+        const struct meta_member *mb = meta_member(&vw.m, ids[srv]);
+        int st = mb ? (int)mb->state : -1;
+        view_free(&vw);
+        if (st == META_OUT)
+            return;
+        if (now_ms() - t0 > 40000)
+            die("gonetarget: server %d, %s, died 40 s ago (rebuild_after_s 6) and is not OUT (state %d): every volume with "
+                "a copy on it stays a copy short", srv, what, st);
+    }
+}
+
+/* gonetarget (Specular's D-16 and D-17): servers that die for good while they fill a copy. replicas=3 on 5 servers.
+ *   1. A replica's server A dies and goes OUT, and the volume moves to a spare B, whose syncs are held so that its copy
+ *      can not join; B dies too. B must go OUT like any other server, the move to it must be cancelled, and the last
+ *      spare C must get the copy. The target of a move was never OUT, so every volume with a copy on B stayed one copy
+ *      short for ever (mutants of TSDB_PLACE_MUTANT: targetkept; deadtarget, B is OUT and the move goes on).
+ *   2. A and B are back, with nothing. C's copy falls out of the ISR and is reset, and C dies while the reset copy
+ *      fills. Another server must get the copy: a learner counted as a running move wherever it was (deadlearner). */
+static void scen_gonetarget(void)
+{
+    scenario("gonetarget");
+    init_rebuild_after_s = 6;
+    init_out_guard_pct = 60; /* B is one of four that are not OUT: no mass failure */
+    for (int i = 0; i < 5; i++)
+        penv[i] = "TSDB_REPLD_TEST=synchold";
+    struct meta_volume v = {0};
+    for (int i = 0; i < 5; i++)
+        start(i);
+    init_cluster(0, 600);
+    init_rebuild_after_s = init_out_guard_pct = 0;
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    unsigned want = 5; /* two of them die: the metadata group must keep its quorum */
+    await_view(0, p_voters, &want, "five voters");
+    uint32_t num = 0;
+    int rc;
+    if ((rc = vol_add(0, "plant", 3, &num)) != 0 || num != 1)
+        die("gonetarget: volume add plant: %s, number %" PRIu32, cluster_strerror(rc), num);
+    if (!vol_rec(0, "plant", &v))
+        die("gonetarget: no record of plant");
+    for (uint32_t k = 0; k < v.nrep; k++)
+        await_open_gen(0, "plant", server_of(v.rep[k].node), 1, 0);
+    await_isr(0, "plant", 3, 15000, "plant 3/3 in the ISR");
+    if (!vol_rec(0, "plant", &v) || server_of(v.leader) < 0)
+        die("gonetarget: plant has no leader");
+    int L = server_of(v.leader), A = -1, B = -1, C = -1, spare[2], ns = 0;
+    char hold[5][PATH_MAX + 128];
+    for (int i = 0; i < 5; i++) {
+        server_dir(i, hold[i], PATH_MAX + 80);
+        strcat(hold[i], "/synchold");
+        if (rep_index(&v, i) < 0 && ns < 2)
+            spare[ns++] = i;
+        else if (i != L)
+            A = i;
+    }
+    if (ns != 2 || A < 0)
+        die("gonetarget: %d spare servers, A %d", ns, A);
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "plant", 30000);
+    int64_t t = 1000;
+    uint64_t rows = set_write(c, id, &t, 3, 0);
+
+    /* 1. A dies; the move's new copy can not join, on either spare */
+    touch_file(hold[spare[0]]);
+    touch_file(hold[spare[1]]);
+    stop(A, SIGKILL);
+    for (uint64_t t0 = now_ms(); B < 0; usleep(50000)) {
+        for (int i = 0; i < 2 && vol_rec(L, "plant", &v); i++) {
+            const struct meta_replica *r = rep_of(&v, spare[i]);
+            if (r && r->learner && r->replaces == ids[A])
+                B = spare[i], C = spare[1 - i];
+        }
+        if (now_ms() - t0 > 40000)
+            die("gonetarget: no move of plant away from server %d, dead for 40 s", A);
+    }
+    rows += set_write(c, id, &t, 1, 0);
+    stop(B, SIGKILL);
+    if (vol_rec(L, "plant", &v) && meta_volume_in_isr(&v, ids[B]))
+        die("gonetarget: server %d joined the ISR with its syncs held", B);
+    if (unlink(hold[C]) != 0 || unlink(hold[B]) != 0)
+        die("gonetarget: unlink synchold: %s", strerror(errno));
+    gone_await_out(L, B, "which plant was moving to"); /* THE CHECK (targetkept) */
+    gone_await_whole(L, &v, A, B, "the server it was moving to went OUT"); /* THE CHECK (deadtarget) */
+    if (rep_index(&v, C) < 0)
+        die("gonetarget: three copies, and none on server %d", C);
+    printf("  gonetarget: server %d died while it filled a copy for dead server %d: OUT, the move cancelled, the copy on "
+           "server %d (ok)\n", B, A, C);
+
+    /* 2. the reset copy of C: never full again */
+    start(A);
+    start(B);
+    struct state_want up_a = {ids[A], META_UP, 1}, up_b = {ids[B], META_UP, 1};
+    await_view(L, p_member_state, &up_a, "server A back UP");
+    await_view(L, p_member_state, &up_b, "server B back UP");
+    touch_file(hold[C]);
+    rows += set_write(c, id, &t, 1, 0);
+    await_isr(L, "plant", 2, 20000, "server C out of the ISR");
+    if (!vol_rec(L, "plant", &v) || !rep_of(&v, C))
+        die("gonetarget: server %d has no copy of plant", C);
+    uint64_t oldrid = rep_of(&v, C)->rid;
+    char pl[META_ADDR_MAX], args[PATH_MAX * 2 + 512], out[8192];
+    peer_of(L, pl, sizeof pl);
+    snprintf(args, sizeof args, "cluster replica reset %s 1 %" PRIu32 " --secret-file %s", pl, ids[C], secret_path);
+    if ((rc = cli_run(args, NULL, out, sizeof out)) != 0)
+        die("gonetarget: the reset of server %d: exit %d: %s", C, rc, out);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        const struct meta_replica *r = vol_rec(L, "plant", &v) ? rep_of(&v, C) : NULL;
+        if (r && r->rid != oldrid && r->learner && !r->replaces)
+            break;
+        if (now_ms() - t0 > 10000)
+            die("gonetarget: the reset of server %d did not apply", C);
+    }
+    stop(C, SIGKILL);
+    unlink(hold[C]);
+    gone_await_out(L, C, "whose copy was reset");
+    gone_await_whole(L, &v, C, -1, "the server of its reset copy went OUT"); /* THE CHECK (deadlearner) */
+
+    rows += set_write(c, id, &t, 1, 0);
+    tsdbc_close(c);
+    for (uint32_t k = 0; k < v.nrep; k++) {
+        int s = server_of(v.rep[k].node);
+        tsdbc *cr = client(s);
+        int got = -1;
+        for (uint64_t t0 = now_ms(); (got = rows_of(cr, id)) != (int)rows && now_ms() - t0 < 15000;)
+            usleep(50000);
+        if (got != (int)rows)
+            die("gonetarget: server %d has %d rows, not %" PRIu64, s, got, rows);
+        tsdbc_close(cr);
+    }
+    for (int i = 0; i < 5; i++)
+        penv[i] = NULL;
+    stop_all();
+    printf("  gonetarget: server %d died while its reset copy filled: OUT, and the copy on another server; %" PRIu64
+           " rows on all three (ok)\n", C, rows);
+}
+
 /* R14 (r14-settings, D25): live cluster settings via `tsdb cluster settings show|set`, settings_version CAS,
  * D25 init-only whitelist, live consumer updates (rebuild_mb_s on active R4 snapshot, scrubd without TSDB_SCRUB_TEST,
  * live disk_stall_s probe threshold under outagefs), and per-member change logging.
@@ -53464,7 +53622,7 @@ int main(int argc, char **argv)
                {"ecback", scen_ecback}, {"ecbackempty", scen_ecbackempty}, {"ecbackgc", scen_ecbackgc}, {"scrub", scen_scrub},
                {"scrubrepair", scen_scrubrepair}, {"disks", scen_disks}, {"twodisks", scen_twodisks}, {"placeclass", scen_placeclass},
                {"diskstall", scen_diskstall}, {"diskeio", scen_diskeio}, {"diskout", scen_diskout},
-               {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
+               {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring}, {"gonetarget", scen_gonetarget},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
                {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade},
                {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"salvagebackup", scen_salvagebackup}, {"storagegw", scen_storagegw}, {"clusterui", scen_clusterui}, {"iostat", scen_iostat}, {"coordinator", scen_coordinator}};

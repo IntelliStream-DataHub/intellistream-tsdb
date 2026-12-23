@@ -124,6 +124,9 @@ enum place_mutant {
     PLACE_MUT_PARTIAL_DEL_NOW = 17,/* R9 r9-return: delete B's partial chunks at STRIPE_SET, not by MK_GC release */
     PLACE_MUT_USE_CHANGE = 18,     /* R13 r13-sim: rebuild EC stripe position onto a non-storage / compute-only node */
     PLACE_MUT_WHOLE_NO_LIVE = 19,  /* 0.12: emit STRIPE_WHOLE without checking holder is META_UP/heard_fresh/!pend_gone */
+    PLACE_MUT_TARGET_KEPT = 20,    /* a server that a volume moves to never goes OUT, however long it is dead */
+    PLACE_MUT_DEAD_TARGET = 21,    /* a move to a server that is out of the cluster goes on for ever */
+    PLACE_MUT_DEAD_LEARNER = 22,   /* a learner on a server that is out of the cluster counts as a running move */
 };
 
 /* Active `node replace OLD NEW` intent (r9-ops records; place_plan sends each of OLD's positions to NEW). */

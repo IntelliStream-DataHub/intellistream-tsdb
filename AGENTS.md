@@ -1789,6 +1789,12 @@ cgroup, so `nice` does not keep your work out of its way.
     partial fills on the displaced replacement are released only via committed `MK_GC_RELEASE` once the returned holder
     reaches `WHOLE`. For an unjoined log move whose returning replica is UP, healthy, and covered by retained segments
     (`log_start <= 1 || log_end >= log_start`), `place_return` emits `PLACE_PROP_MOVE_CANCEL` (`cmove_cancel_auto`).
+    A server that dies for good while it fills a copy (Specular's D-16, D-17): a move's target goes OUT like any other
+    server, `place_cancel_gone` then cancels the move (target OUT or DESTROYED, not in the ISR; an operator's move too),
+    and a learner that moves in for nobody (`replica reset`) counts as a move only while its server is in the cluster
+    (`rep_filling`), else the volume stayed a copy short for ever (`test_cluster gonetarget`; mutants `targetkept` in
+    `test_pout`, `deadtarget deadlearner` in `test_place`, the first two in `sim_place` as well, all three in
+    `make return-mutants`).
     `tests/test_place.c` (`--mutant takebackwhole`), `tests/sim_place.c` / `tests/sim_place.sh` (`takebackwhole
     partialdelnow`), `test_cluster ecbackduring ecbackafterwhole logbackduring`, and `make return-mutants`
     (`takebackwhole partialdelnow`).

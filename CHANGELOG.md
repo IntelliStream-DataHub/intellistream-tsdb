@@ -54,6 +54,12 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
 
 ### Fixed
 
+- **A volume could stay one copy short for ever after two servers died** (clusters, 0.11.0 to 0.13.0). When a server is
+  gone for good, the cluster copies its volumes to others. If the server that received such a copy died too before the
+  copy was complete, it was never given up, because a copy was on its way to it: that volume, and every other volume with a
+  copy on that server, waited for it until an operator stepped in. The same happened to a copy that was being rebuilt
+  after `replica reset`. Such a server is now given up after `rebuild_after_s` like any other, the unfinished copy is
+  cancelled, and another server gets it (found in a review with Specular).
 - **A volume could be left without a leader while the server that led it started again** (clusters, 0.11.0 to 0.13.0). A
   leader that was killed and came back within three seconds was never taken for down, and the cluster waited for it to
   say that it no longer led. It says so once it has opened the volume, which can take minutes on a slow disk or behind

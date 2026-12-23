@@ -1197,6 +1197,99 @@ static void test_r9_return(void)
     meta_free(&sm);
 }
 
+/* 10b. Servers that die for good while they fill a copy (Specular's D-16 and D-17): the volume must get its third copy on
+ * another one. A move whose new server is out of the cluster is cancelled (mutant `deadtarget`), and a copy that was
+ * reset on a server that is out now is placed again (mutant `deadlearner`). */
+static void test_gone_while_filling(void)
+{
+    struct meta_state sm;
+    struct place_member pm[5];
+    struct place_out out;
+    struct meta_entry e;
+    int res[4] = {0};
+    uint32_t reps[3] = {1, 2, 3}, isr12[2] = {1, 2}, isr124[3] = {1, 2, 4};
+    init_cluster_state(&sm, 5, NULL, pm, 2);
+    add_vol(&sm, 1, "gone", reps, 3, 0, 0, NULL);
+    set_member_state(&sm, 3, META_DOWN);
+    set_member_state(&sm, 3, META_OUT);
+    set_isr(&sm, 1, isr12, 2);
+    meta_entry_init(&e);
+    meta_op_replica_add(&e, 1, meta_volume(&sm, 1)->epoch, 4, 7777, 3);
+    CHECK(apply_entry(&sm, &e, res, 4) == META_OK && res[0] == META_OK, "add learner 4 replacing 3");
+
+    /* the new server is away, and may come back: the move waits for it */
+    set_member_state(&sm, 4, META_DOWN);
+    struct place_in in = make_in(&sm, pm, 5);
+    place_out_init(&out);
+    place_plan(&in, &out);
+    CHECK(out.nprops == 0, "move to node 4, which is DOWN: must wait (got %u props)", out.nprops);
+    place_out_free(&out);
+
+    /* out of the cluster: cancelled, and nothing else before the record shows that */
+    set_member_state(&sm, 4, META_OUT);
+    place_out_init(&out);
+    place_plan(&in, &out);
+    CHECK(out.nprops == 1 && out.props[0].kind == PLACE_PROP_MOVE_CANCEL && out.props[0].volume == 1 &&
+              out.props[0].node == 4 && out.props[0].other_node == 3 && !out.props[0].is_return,
+          "move to node 4, which is OUT: want one MOVE_CANCEL (got %u props)", out.nprops);
+    place_out_free(&out);
+
+    /* its copy in the ISR: may be the newest there is, never taken out of the record */
+    set_isr(&sm, 1, isr124, 3);
+    place_out_init(&out);
+    place_plan(&in, &out);
+    CHECK(out.nprops == 0, "node 4 is OUT and in the ISR: must not cancel (got %u props)", out.nprops);
+    place_out_free(&out);
+
+    /* it joined and left the ISR (a full replica now, no learner): cancelled as well */
+    set_isr(&sm, 1, isr12, 2);
+    CHECK(!meta_replica(meta_volume(&sm, 1), 4)->learner, "node 4 joined, so it is no learner");
+    place_out_init(&out);
+    place_plan(&in, &out);
+    CHECK(out.nprops == 1 && out.props[0].kind == PLACE_PROP_MOVE_CANCEL && out.props[0].node == 4,
+          "node 4 is OUT and has left the ISR: want one MOVE_CANCEL (got %u props)", out.nprops);
+    place_out_free(&out);
+
+    /* with node 4 out of the record, node 3's place goes to the server that is left */
+    meta_entry_init(&e);
+    meta_op_replica_remove(&e, 1, meta_volume(&sm, 1)->epoch, 4);
+    CHECK(apply_entry(&sm, &e, res, 4) == META_OK && res[0] == META_OK, "remove node 4");
+    place_out_init(&out);
+    place_plan(&in, &out);
+    CHECK(out.nprops == 1 && out.props[0].kind == PLACE_PROP_REPLICA_ADD && out.props[0].node == 5 &&
+              out.props[0].other_node == 3,
+          "after the cancel: want node 5 in for node 3 (got %u props)", out.nprops);
+    place_out_free(&out);
+    meta_free(&sm);
+
+    /* A copy that was reset: a learner that moves in for nobody. */
+    init_cluster_state(&sm, 5, NULL, pm, 2);
+    add_vol(&sm, 1, "reset", reps, 3, 0, 0, NULL);
+    set_isr(&sm, 1, isr12, 2);
+    meta_entry_init(&e);
+    meta_op_replica_reset(&e, 1, meta_volume(&sm, 1)->epoch, 3, 8888);
+    CHECK(apply_entry(&sm, &e, res, 4) == META_OK && res[0] == META_OK && meta_replica(meta_volume(&sm, 1), 3)->learner,
+          "reset node 3's copy");
+    in = make_in(&sm, pm, 5);
+    for (int down = 0; down < 2; down++) {
+        if (down)
+            set_member_state(&sm, 3, META_DOWN);
+        place_out_init(&out);
+        place_plan(&in, &out);
+        CHECK(out.nprops == 0, "reset copy on node 3, which is %s: is being filled (got %u props)", down ? "DOWN" : "UP",
+              out.nprops);
+        place_out_free(&out);
+    }
+    set_member_state(&sm, 3, META_OUT);
+    place_out_init(&out);
+    place_plan(&in, &out);
+    CHECK(out.nprops == 1 && out.props[0].kind == PLACE_PROP_REPLICA_ADD && out.props[0].other_node == 3 &&
+              (out.props[0].node == 4 || out.props[0].node == 5),
+          "reset copy on node 3, which is OUT: want another server in for it (got %u props)", out.nprops);
+    place_out_free(&out);
+    meta_free(&sm);
+}
+
 /* 11. Pure greedy balancer (r9-balance; D19, §3.2, §6.2, E9, E51):
  *   (a) 5-node cluster with 18 replicas=3 volumes gains 6th node -> moves bounded by 5% concurrent,
  *       add-before-drop only (never REPLICA_REMOVE), converges to exact 9 per node & balanced leaders;
@@ -1937,6 +2030,7 @@ int main(int argc, char **argv)
     test_sender_reachability();
     test_r13_capability_class_and_fill();
     test_r9_return();
+    test_gone_while_filling();
     test_balance();
     test_r10_converting();
     test_scale_100nodes_1000vols();

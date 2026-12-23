@@ -685,6 +685,14 @@ A log position whose learner has not yet joined the ISR is taken back by cancell
 log_end >= log_start`, carried in `HBS_VOLUMES`, E29). If the member comes back before the metadata committed the
 reassignment, it keeps the position.
 
+**A server that dies while it fills a copy** (0.13.0 left the volume a copy short for ever, Specular's D-16 and D-17). The
+target of a log move goes `OUT` like any other server; the planner spared it, for the move's sake, and with it every
+other volume that had a copy there. Once it is `OUT` or `DESTROYED` and its copy is not in the ISR, `place_cancel_gone`
+cancels the move (an operator's too), and the old member's place is planned again. A copy in the ISR stays: it may hold
+the newest rows. A learner that moves in for nobody (a copy that was reset) counts as a move under way only while its
+server is in the cluster (`rep_filling`); after that it is a lost copy like any other. `test_cluster gonetarget`,
+`test_place`, `test_pout`, `sim_place`; mutants `targetkept deadtarget deadlearner`.
+
 `tsdb cluster node replace OLD NEW` (`server/cnode.c`, `META_OP_NODE_REPLACE` persisting `replaced_by` across Raft
 failover) assigns OLD's positions to NEW directly while holding OLD: filled once, by 1x copy where OLD's chunks are
 readable and by decode otherwise; no headroom on the survivors, no second move. `--cancel` clears `replaced_by` and

@@ -11,13 +11,13 @@
  *   - percentage mass-OUT guard (> out_guard_pct of non-OUT/non-DESTROYED members DOWN, crossing member's down_since,
  *     exact 25% boundary not guarded, OUT/DESTROYED excluded from denominator, guard bound passed log line once)
  *   - single-rack mass-OUT guard (full rack DOWN with >= 2 configured racks, bounded by out_guard_hold_s)
- *   - safety exclusions (last ISR member never OUT while merely DOWN under a guard; mid-move target never OUT)
+ *   - the safety exclusion (last ISR member never OUT while merely DOWN under a guard), and that a move's target has none
  *   - per-replica LOCAL_FAULT escalation (UP member reporting fault >= failstop_out_s emits PLACE_PROP_REPLICA_ADD
  *     with replaces = faulted node, one per volume, skipped while already moving or member DOWN/stale)
  *   - determinism / purity and NULL/uninitialized safety
  *
- * Run with `--mutant <name>` for each of the 5 planted mutants (noguard, guardunbounded, holdignored,
- * openingunbounded, failstopslow); every mutant must fail the suite.
+ * Run with `--mutant <name>` for each of the 6 planted mutants (noguard, guardunbounded, holdignored,
+ * openingunbounded, failstopslow, targetkept); every mutant must fail the suite.
  */
 #include "meta.h"
 #include "place.h"
@@ -50,6 +50,8 @@ static int parse_mutant(const char *name)
         return PLACE_MUT_NO_GUARD;
     if (!strcmp(name, "guardunbounded"))
         return PLACE_MUT_GUARD_UNBOUNDED;
+    if (!strcmp(name, "targetkept"))
+        return PLACE_MUT_TARGET_KEPT;
     if (!strcmp(name, "holdignored"))
         return PLACE_MUT_HOLD_IGNORED;
     if (!strcmp(name, "openingunbounded"))
@@ -556,7 +558,8 @@ static void test_rack_guard(void)
     printf("  rack_guard ok\n");
 }
 
-/* 7. Safety exclusions: never OUT last ISR member while merely DOWN under a guard; never OUT mid-move target. */
+/* 7. Safety exclusion: never OUT last ISR member while merely DOWN under a guard. A move's target is no exception (it was
+ * one: Specular's D-16). Catches `targetkept`. */
 static void test_safety_exclusions(void)
 {
     struct place_settings set;
@@ -593,7 +596,7 @@ static void test_safety_exclusions(void)
         meta_free(&sm);
     }
 
-    /* Mid-move target (learner with replaces != 0): never OUT; move source CAN go OUT. */
+    /* Mid-move target (learner with replaces != 0): goes OUT like any other server, and so does the move's source. */
     {
         struct meta_state sm;
         make_cluster(&sm, 5, NULL, &set);
@@ -605,12 +608,17 @@ static void test_safety_exclusions(void)
         meta_op_replica_add(&e, 1, 1, 5, 999, 3); /* node 5 moving in to replace node 3 */
         apply_one(&sm, &e, &idx);
 
-        /* Node 5 (target) DOWN past rebuild_after_s: must NOT go OUT. */
+        /* Node 5 (target) DOWN: not before rebuild_after_s, and then OUT; place_plan cancels the move after that. */
         mark_down(&sm, &idx, 5, META_DOWN_TIMEOUT, 10000);
         struct place_out out;
-        run_pout(&sm, NULL, 0, 20000, &set, &out);
+        run_pout(&sm, NULL, 0, 15000, &set, &out);
         if (find_member_prop(&out, 5, META_OUT))
-            die("safety: proposed OUT for mid-move target (node 5)");
+            die("safety: proposed OUT for mid-move target (node 5) 5 s after it went down (rebuild_after_s 6)");
+        place_out_free(&out);
+        run_pout(&sm, NULL, 0, 20000, &set, &out);
+        if (!find_member_prop(&out, 5, META_OUT))
+            die("safety: mid-move target (node 5) stays DOWN past rebuild_after_s: every volume with a copy on it stays "
+                "a copy short");
         place_out_free(&out);
 
         /* Reset node 5 UP, take node 3 (source) DOWN past rebuild_after_s: CAN go OUT. */

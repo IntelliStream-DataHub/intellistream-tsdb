@@ -12,6 +12,7 @@
  *   - holdignored      (PLACE_MUT_HOLD_IGNORED):      ignores member hold_until_ms
  *   - openingunbounded (PLACE_MUT_OPENING_UNBOUNDED): holds OUT forever while opening, ignoring opening_hold_s
  *   - failstopslow     (PLACE_MUT_FAILSTOP_SLOW):     uses rebuild_after_s instead of failstop_out_s
+ *   - targetkept       (PLACE_MUT_TARGET_KEPT):       never OUT for a server that a volume is moving to
  */
 #include "place.h"
 
@@ -37,6 +38,8 @@ static int pout_mutant(const struct place_in *in)
         return PLACE_MUT_OPENING_UNBOUNDED;
     if (!strcmp(e, "failstopslow"))
         return PLACE_MUT_FAILSTOP_SLOW;
+    if (!strcmp(e, "targetkept"))
+        return PLACE_MUT_TARGET_KEPT;
 #endif
     return PLACE_MUT_NONE;
 }
@@ -333,10 +336,13 @@ void pout_plan(const struct place_in *in, struct place_out *out)
             if (in->now_ms < due_ms)
                 continue;
 
-            /* Safety exclusions: never OUT a mid-move target; never OUT the last ISR member while merely DOWN under a
-             * guard (even after the guard bound passes). */
-            if (is_mid_move_target(sm, m->id))
+            /* A server that a volume is moving to goes OUT like any other: place.c cancels that move then. It was
+             * spared, for the move's sake, and so one move to a server that died kept every volume with a copy there
+             * one copy short for ever (Specular's D-16; mutant `targetkept`). */
+            if (mut == PLACE_MUT_TARGET_KEPT && is_mid_move_target(sm, m->id))
                 continue;
+            /* Safety exclusion: never OUT the last ISR member while merely DOWN under a guard (even after the guard
+             * bound passes). */
             if (guarded && m->down_reason != META_DOWN_FAILSTOP && is_last_isr_member(sm, m->id))
                 continue;
 

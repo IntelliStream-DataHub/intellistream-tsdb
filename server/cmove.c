@@ -486,7 +486,7 @@ const char *cmove_start_auto(uint32_t vol, uint32_t from, uint32_t to, uint64_t 
     return NULL;
 }
 
-const char *cmove_cancel_auto(uint32_t vol, uint32_t from, uint32_t to, uint64_t now)
+const char *cmove_cancel_auto(uint32_t vol, uint32_t from, uint32_t to, uint64_t now, const char *why)
 {
     if (!cl_leading())
         return "not the Raft leader";
@@ -500,8 +500,8 @@ const char *cmove_cancel_auto(uint32_t vol, uint32_t from, uint32_t to, uint64_t
     const struct meta_replica *in = moving_in(v);
     if (!in || in->node != to || in->replaces != from)
         return "no such move is running";
-    if (!in->learner || meta_volume_in_isr(v, to))
-        return "too late: the learner has already joined the ISR";
+    if (meta_volume_in_isr(v, to)) /* one that joined and left again (its server died) can be taken back */
+        return "too late: the new node is in the ISR";
     struct mv *m = mv_find(vol);
     if (!m && !(m = mv_new(vol, from, to, in->rid, now)))
         return "too many moves under way";
@@ -515,7 +515,7 @@ const char *cmove_cancel_auto(uint32_t vol, uint32_t from, uint32_t to, uint64_t
     m->said_shrunk = 0;
     m->seen = 1;
     cl_say("volume %" PRIu32 ": move from node %" PRIu32 " to node %" PRIu32
-           " cancelled automatically (returned replica can catch up)", vol, from, to);
+           " cancelled automatically (%s)", vol, from, to, why);
     return NULL;
 }
 
