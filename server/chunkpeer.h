@@ -221,6 +221,7 @@ enum {
     CP_MUT_HEDGECORRUPT = 9,      /* hedgecorrupt: report a hedge timeout as CORRUPT instead of UNAVAILABLE (breaks E15) */
     CP_MUT_READ_FROM_FILLING = 10,/* readfromfilling: reads a filling holder B for an unfilled object < V */
     CP_MUT_CONVSTOP = 11,         /* convstop: a stop waits for a conversion's step however long that waits for replicas */
+    CP_MUT_PUTNOFLAG = 12,        /* putnoflag: a put's pool tasks do not know that the settle they put for was given up */
 };
 extern int chunkpeer_mutant;
 extern uint32_t chunkpeer_test_list_max; /* entries per page of list_names (test_chunkpeer: pagination) */

@@ -638,9 +638,9 @@ endif
 	$(if $(EC_OBJ),$(MUT) --name test_chunk --fail --grep 'stream put .* differ from chunk_encode' --list "streamreread" -- ./$(B)/test_chunk --quick --mutant @M@ @D@) # pinned to its oracle's line
 	./$(B)/test_chunksrv $(SCRATCH)
 	$(if $(EC_OBJ),for c in header full; do ./$(B)/test_chunksrv $(SCRATCH) --net --check $$c || exit 1; done) # its peer links at the other check levels
-	$(if $(EC_OBJ),$(MUT) --name test_chunksrv --list "chunknofence chunkselfraise putokearly nocellcheck storeforeign nometacheck sumsonly noreqcheck noopmatch norespcheck" -- ./$(B)/test_chunksrv --quick --mutant @M@ @D@) # each planted bug must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_chunksrv --list "chunknofence chunkselfraise putokearly nocellcheck storeforeign nometacheck sumsonly noreqcheck noopmatch norespcheck nogiveup listnograce" -- ./$(B)/test_chunksrv --quick --mutant @M@ @D@) # each planted bug must fail it
 	./$(B)/test_chunkpeer $(SCRATCH)
-	$(if $(EC_OBJ),$(MUT) --name test_chunkpeer --list "ownepoch nosumcmp staleraise delbeforegc sticky unsuredown hedgeall noavoid hedgecorrupt readfromfilling" -- ./$(B)/test_chunkpeer --mutant @M@ @D@) # each planted bug must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_chunkpeer --list "ownepoch nosumcmp staleraise delbeforegc sticky unsuredown hedgeall noavoid hedgecorrupt readfromfilling putnoflag" -- ./$(B)/test_chunkpeer --mutant @M@ @D@) # each planted bug must fail it
 	./$(B)/test_chunkrepair $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_chunkrepair --list "repairnolive repairnosums repairownepoch" -- ./$(B)/test_chunkrepair --mutant @M@ @D@) # each planted bug must fail it
 	./$(B)/test_chunk_heal $(SCRATCH)
@@ -823,7 +823,7 @@ test-units-b3:
 	./$(B)/test_ecunsettle $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_ecunsettle --list "unsettlenodecodecheck unsettlerank" -- ./$(B)/test_ecunsettle --quick --mutant @M@ @D@) # R15 r15-reverse: each planted bug must fail it
 	./$(B)/test_ecgc $(SCRATCH)
-	$(if $(EC_OBJ),$(MUT) --name test_ecgc --list "gcunlinkfirst gcunrefleak gcnohold sweeplive sweepinflight sweepforeign unlistednoop noretrytimer gcuncommitted gcnamedorphan gcsuspendignored holdatretire gcreplicanoop releasenomark" -- ./$(B)/test_ecgc --quick --mutant @M@ @D@) # each planted bug must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_ecgc --list "gcunlinkfirst gcunrefleak gcnohold sweeplive sweepinflight sweepforeign unlistednoop noretrytimer gcuncommitted gcnamedorphan gcsuspendignored holdatretire gcreplicanoop releasenomark gcnogiveup" -- ./$(B)/test_ecgc --quick --mutant @M@ @D@) # each planted bug must fail it
 test-units-b4:
 	./$(B)/test_settle $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "ecrankdown settlenocheck settletwopass settlebusy coarsewhole" -- ./$(B)/test_settle --quick --mutant @M@ @D@) # each planted bug must fail it
@@ -834,6 +834,7 @@ test-units-b4:
 	$(if $(EC_OBJ),$(MUT) --name test_settle --grep 'OLD COPY UNDER THE INTENT' --list "oldsettled oldnosync" -- ./$(B)/test_settle --quick --case reencode --mutant @M@ @D@) # the same in a re-encode, and that file's removal not synced before the intent
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "nohaltstop" -- ./$(B)/test_settle --quick --case halt --mutant @M@ @D@) # a halt stops the settle
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "backoffhour" -- ./$(B)/test_settle --quick --case backoff --mutant @M@ @D@) # a transient refusal is retried in seconds, not an hour
+	$(if $(EC_OBJ),$(MUT) --name test_settle --grep "FAIL putstop" --list "putnogiveup" -- ./$(B)/test_settle --quick --case putstop --mutant @M@ @D@) # a stop ends the put its settle waits in
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "afterignored highnotoldest settledegraded" -- ./$(B)/test_settle --quick --case r15policy --mutant @M@ @D@) # R15 settle policy (tier_after_s, tier_high_pct, k'+m UP) must fail it
 test-units-b5:
 	./$(B)/test_eccold $(SCRATCH)
@@ -914,7 +915,7 @@ CLUSTER_SCEN_2 := jointpause loopstall leasestale staleraft resign refused cut c
     fwdload fwdqcap viabench ccstress minisr minisrconv closegone writersync shipstall keepcap snapxfer snaplarge snapnospace \
     snapbusy snapsrckill snaplost snapstall rejoin rejoinsteady rejoinslow tickwall rejoinlate keepfloor \
     reopenhold backpressure stallstop inboxshared idleseal chunksrv ecadd margins copycaught
-CLUSTER_SCEN_3 := ecbasic ecopendown ecslow ec16 ec8 ecgc ecdegraded unsettle reencode reencodesum redund r4stubs r9stubs opening failgasp faultreason addreplica setnext addswitch removereplica removeindex removedown setstale setchurn resetlost setcutoff \
+CLUSTER_SCEN_3 := ecbasic ecopendown ecdepose ecslow ec16 ec8 ecgc ecdegraded unsettle reencode reencodesum redund r4stubs r9stubs opening failgasp faultreason addreplica setnext addswitch removereplica removeindex removedown setstale setchurn resetlost setcutoff \
     volcmd transfer transferslow transferlag transferhold transfergrant transferadmin transferstale \
     transfermarkers transferkill transferraftkill transferraftdrain balance balancetwo balancecut balancehb \
     snapcatch snaprefused snapkill snappower snapfence snapdiverged divergeack divergeheld divergeset divergefence refusedfence addsnap classfailover removesnap removeinst move movelag \
@@ -1799,6 +1800,8 @@ ecgc-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	@$(if $(EC_OBJ),true,echo "ecgc-mutants: this build has no erasure codec (NO_EC=1): ecgc skips, nothing to plant"; false)
 	$(MUT) --name ecgc --list "gcsuspendignored gcreplicanoop" -- env TSDB_ECGC_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ ecgc
+	$(MUT) --name ecdepose --grep "a replica again only after" --list "listnograce" -- env TSDB_CHUNKSRV_MUTANT=@M@ \
+	    TSDB_ECGC_MUTANT=gcnogiveup TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ ecdepose # both remedies off
 # p3-cut: backup cut & EC GC backup-pin planted bugs (cutnolink, cutpastp, gcunderpin), each must fail test_bkcut
 .PHONY: bkcut-mutants
 bkcut-mutants: $(B)/test_bkcut

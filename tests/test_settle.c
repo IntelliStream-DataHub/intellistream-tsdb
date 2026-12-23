@@ -2382,6 +2382,86 @@ out:
            "provider's epoch; provider 0 or not writable: nothing put or deleted; a failed attach keeps the entry\n");
 }
 
+/* A stripe member that never answers a put: it waits until the thread's work is given up (as the chunk server's client
+ * does), or, with a planted bug, until its own timeout. */
+static atomic_int hang_entered, hang_given_up, hang_timed_out;
+static int r_put_hang(void *ctx, const uint8_t oid[16], const chunk_geom *g, uint64_t epoch, const chunk_put_src *src,
+                      uint64_t *sums)
+{
+    (void)ctx, (void)oid, (void)g, (void)epoch, (void)src, (void)sums;
+    atomic_fetch_add(&hang_entered, 1);
+    for (int i = 0; i < 1000; i++) {
+        if (eng_abandoned()) {
+            atomic_fetch_add(&hang_given_up, 1);
+            return TSDB_ERR_UNAVAILABLE;
+        }
+        sleep_ms(10);
+    }
+    atomic_fetch_add(&hang_timed_out, 1);
+    return TSDB_ERR_UNAVAILABLE;
+}
+
+/* A stop of the engine ends the put that its settle waits in: a close (a deposed leader's, before it can be a replica)
+ * waits for the settle, and a stripe member that is dead or hangs held it for the put's whole timeout of 30 s
+ * (mutant putnogiveup). Nothing was swapped, so the engine's next open has every row in its parts. */
+static void putstop_case(void)
+{
+    where w;
+    fresh("putstop", &w);
+    tier_env(&w, 3600, 86400, 0);
+    atomic_store(&NOW, 1000);
+    atomic_store(&ecgc_test_manual, true);
+    REC = coldops_dir;
+    REC.name = "hang", REC.put_stream = r_put_hang, REC.obj_open = r_open, REC.del = r_del, REC.list_names = r_list;
+    REC.owner = r_owner, REC.see_epoch = r_see, REC.epoch = r_epoch, REC.writable = r_writable;
+    REC.all_up = r_all_up, REC.ctx_free = r_free;
+    REC.put_stream_pos = NULL, REC.obj_open_pos = NULL, REC.chunk_info = NULL;
+    static rec r;
+    memset(&r, 0, sizeof r);
+    r.want = 2;
+    atomic_store(&PROV[0], 2);
+    atomic_store(&hang_entered, 0), atomic_store(&hang_given_up, 0), atomic_store(&hang_timed_out, 0);
+    eopts e = {.merge_threads = 0, .classes = 0};
+    tsdb_options o;
+    opts_of(&e, &o);
+    tier *t = NULL;
+    eng *db = NULL;
+    CHECK(tier_open(w.db, &o, &t) == 0);
+    if (t)
+        CHECK(rec_open(t, w.db, 0, &r, NULL, &db) == 0);
+    uint32_t s;
+    acc want = {0};
+    if (db) {
+        CHECK(eng_series(db, "s", TSDB_FLOAT32, &s) == 0);
+        two_parts(db, s, 0);
+        want = digest(db, "s");
+        atomic_store(&NOW, 3 * DAY); /* due: the settle thread takes the key */
+        for (int i = 0; i < 2000 && !atomic_load(&hang_entered); i++)
+            sleep_ms(10);
+        CHECK(atomic_load(&hang_entered) >= 1);
+        eng_halt(db);
+        if (!atomic_load(&hang_given_up))
+            fprintf(stderr, "FAIL putstop: the engine's stop waited for the member's timeout\n");
+        CHECK(atomic_load(&hang_given_up) >= 1 && atomic_load(&hang_timed_out) == 0);
+        CHECK(same(digest(db, "s"), want));
+        CHECK(eng_close(db) == 0);
+        db = NULL;
+        CHECK(count_names(w.db, "", ".ec") == 0 && count_names(w.db, "settled_", "") == 0);
+        atomic_store(&NOW, 1000 + 3 * DAY);
+        REC.put_stream = r_put; /* the member answers again: the next open settles the key */
+        CHECK(rec_open(t, w.db, 0, &r, NULL, &db) == 0);
+    }
+    if (db) {
+        CHECK(wait_settled(db, 0, 20000));
+        CHECK(same(digest(db, "s"), want));
+        CHECK(eng_close(db) == 0);
+    }
+    if (t)
+        tier_put(t);
+    atomic_store(&ecgc_test_manual, false);
+    printf("  putstop: a stop ends the settle's put that waits for a stripe member; the next open settles the key\n");
+}
+
 /* ------------------------------------------------------------ R10 re-encode */
 
 static int reencode_key(eng *db, int64_t key, size_t *got)
@@ -4111,6 +4191,7 @@ int main(int argc, char **argv)
     RUN(gcpaths);
     RUN(gcpower);
     RUN(coldops);
+    RUN(putstop);
     RUN(reencode);
     RUN(r15policy);
     RUN(workers);

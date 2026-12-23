@@ -244,7 +244,9 @@ enum { SETTLE_MUT_NONE = 0, SETTLE_MUT_RANKDOWN, SETTLE_MUT_NOCHECK, SETTLE_MUT_
        SETTLE_MUT_AFTERIGNORED, SETTLE_MUT_HIGHNOTOLDEST, SETTLE_MUT_SETTLEDEGRADED,
        /* backoffhour (test_settle --case backoff): a transient refusal (UNAVAILABLE) backs the key off for the hour of
         * a real failure, as before ecpolicy_settle_refused */
-       SETTLE_MUT_BACKOFFHOUR };
+       SETTLE_MUT_BACKOFFHOUR,
+       /* putnogiveup (test_settle --case putstop): a stop of the engine does not reach the put its settle waits in */
+       SETTLE_MUT_PUTNOGIVEUP };
 extern int settle_mutant;
 int settle_mutant_parse(const char *name); /* -1 when unknown */
 /* For tests: the streaming xxh64 the fill hashes the object with, fed lens[0..n) bytes of buf in turn (it must equal

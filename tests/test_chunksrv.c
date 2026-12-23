@@ -2752,6 +2752,30 @@ static void test_read_down_fastfail(void)
     printf("  read-down fastfail: SUMS=%ld ms, READ=%ld ms, EPOCH=%ld ms (timeout 10000 ms)\n", sums_ms, read_ms,
            epoch_ms);
 
+    /* The clean-up's questions as well (ecgcmk.c: orphan listings, deletes, a released holder's deletes): the one worker
+     * of the server asks for every volume, and a deposed leader waits for it (mutant listnograce). */
+    static const struct {
+        const char *name;
+        uint8_t op;
+    } gcops[] = {{"LIST", CS_OP_LIST}, {"DEL", CS_OP_DEL}, {"DEL_REL", CS_OP_DEL_REL}};
+    for (size_t i = 0; i < sizeof gcops / sizeof *gcops; i++) {
+        struct cs_req gr = {.op = gcops[i].op, .volume = 1, .epoch = 4, .len = 16};
+        memset(gr.vuuid, 0x22, 16);
+        memset(gr.oid, 0x33, 16);
+        body = NULL;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        rc = chunksrv_call(a, 2, &gr, 10000, &prc, &body, &bl);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        free(body);
+        long ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+        if (rc != TSDB_ERR_UNAVAILABLE || ms >= 2000) {
+            fprintf(stderr, "FAIL read-down: a %s to a dead member: %d after %ld ms, want UNAVAILABLE at once\n",
+                    gcops[i].name, rc, ms);
+            CHECK(rc == TSDB_ERR_UNAVAILABLE && ms < 2000);
+            break; /* each costs its whole timeout then */
+        }
+    }
+
     /* A member that stays down past the reconnect grace (counted from when its link dropped, not per call) costs
      * nothing per call: every degraded object open asks it, and must not wait CS_READ_DOWN_MS on it each time. */
     nanosleep(&(struct timespec){0, 300 * 1000000L}, NULL);
@@ -3248,6 +3272,8 @@ struct abort_call_arg {
     int rc_put;
     int64_t ms_call;
     int64_t ms_put;
+    int timeout_ms;
+    const volatile int *flag; /* the callers' abandon flag (cur_abandon), or NULL */
 };
 
 struct abort_hold_ctx {
@@ -3296,9 +3322,10 @@ static void *abort_call_thr(void *arg)
     int32_t erc = 0;
     uint8_t *body = NULL;
     size_t bl = 0;
+    cur_abandon = x->flag;
     atomic_fetch_add(&x->entered, 1);
     int64_t t0 = t_mono_ms();
-    x->rc_call = chunksrv_call_kind(x->a, 2, x->kind, &r, 30000, &erc, &body, &bl);
+    x->rc_call = chunksrv_call_kind(x->a, 2, x->kind, &r, x->timeout_ms, &erc, &body, &bl);
     x->ms_call = t_mono_ms() - t0;
     free(body);
     return NULL;
@@ -3307,18 +3334,24 @@ static void *abort_call_thr(void *arg)
 static void *abort_put_thr(void *arg)
 {
     struct abort_call_arg *x = arg;
+    cur_abandon = x->flag;
     atomic_fetch_add(&x->entered, 1);
     int64_t t0 = t_mono_ms();
-    x->rc_put = chunksrv_put_remote(x->a, 2, &x->m, x->fd, 0, x->sum, 30000);
+    x->rc_put = chunksrv_put_remote(x->a, 2, &x->m, x->fd, 0, x->sum, x->timeout_ms);
     x->ms_put = t_mono_ms() - t0;
     return NULL;
 }
 
 /* Shutdown abort: chunksrv_abort_calls() must wake outbound chunk RPCs and remote puts promptly both when waiting for
- * a down peer's link AND when already in flight waiting on pd->cv (reply wait / queued bulk put job). */
-static void test_abort_calls(void)
+ * a down peer's link AND when already in flight waiting on pd->cv (reply wait / queued bulk put job).
+ * give_up: the same four waits, ended instead by the abandon flag of the threads that wait, the server's other calls
+ * untouched: what a closing engine does to its clean-up's round and to its settle's put (mutant nogiveup). */
+static void test_abort_calls(bool give_up)
 {
     char err[256] = "";
+    int flag = 0;
+    const char *how = give_up ? "give_up" : "abort_calls";
+    int tmo = give_up ? 8000 : 30000; /* what a wait that nothing ends costs the planted bug's run */
     /* Part 1: down peer (waiting-for-link paths in send_until and put_remote). */
     struct chunksrv *a = chunksrv_open(NULL, 0, err, sizeof err);
     struct chunksrv *b = chunksrv_open(NULL, 0, err, sizeof err);
@@ -3357,6 +3390,8 @@ static void test_abort_calls(void)
         .m = {.volume = 1, .epoch = 1, .pos = 0, .g = {.k = 1, .m = 2, .cell = 4096, .len = 4096}},
         .op = CS_OP_READ,
         .kind = PL_KIND_CHUNKR,
+        .timeout_ms = tmo,
+        .flag = give_up ? &flag : NULL,
     };
     pthread_t t1, t2;
     CHECK(pthread_create(&t1, NULL, abort_call_thr, &arg) == 0);
@@ -3365,30 +3400,36 @@ static void test_abort_calls(void)
         nanosleep(&(struct timespec){0, 5 * 1000000L}, NULL);
     CHECK(atomic_load(&arg.entered) == 2);
     nanosleep(&(struct timespec){0, 100 * 1000000L}, NULL);
-    chunksrv_abort_calls(a);
+    if (give_up)
+        __atomic_store_n(&flag, 1, __ATOMIC_RELEASE);
+    else
+        chunksrv_abort_calls(a);
     pthread_join(t1, NULL);
     pthread_join(t2, NULL);
     CHECK(arg.rc_call == TSDB_ERR_UNAVAILABLE && arg.ms_call >= 50 && arg.ms_call < 3000);
     CHECK(arg.rc_put == TSDB_ERR_UNAVAILABLE && arg.ms_put >= 50 && arg.ms_put < 3000);
 
-    /* Subsequent call after abort returns immediately. */
+    /* Subsequent call after abort returns immediately (give_up: of a thread whose flag is up). */
     struct cs_req r = {.op = CS_OP_READ, .volume = 1, .pos = 0};
     int32_t erc = 0;
     uint8_t *body = NULL;
     size_t bl = 0;
     int64_t t0 = t_mono_ms();
-    CHECK(chunksrv_call_kind(a, 2, PL_KIND_CHUNKR, &r, 30000, &erc, &body, &bl) == TSDB_ERR_UNAVAILABLE);
+    cur_abandon = give_up ? &flag : NULL;
+    CHECK(chunksrv_call_kind(a, 2, PL_KIND_CHUNKR, &r, tmo, &erc, &body, &bl) == TSDB_ERR_UNAVAILABLE);
+    cur_abandon = NULL;
     CHECK(t_mono_ms() - t0 < 500);
     free(body);
 
     if (fd >= 0)
         close(fd);
     chunksrv_close(a);
+    __atomic_store_n(&flag, 0, __ATOMIC_RELEASE);
 
     /* Part 2: live peer withholding replies (exercises pd->aborted + pd->cv wakeup for in-flight RPC and queued bulk
      * put job, plus put_job_done cleanup after early abort). */
     char dir[PATH_MAX], st[PATH_MAX + 16];
-    fresh("abort_live", dir, sizeof dir);
+    fresh(give_up ? "giveup_live" : "abort_live", dir, sizeof dir);
     mkstore(dir, 0, 2, true, st, sizeof st);
     b = open1(st);
     a = chunksrv_open(NULL, 0, err, sizeof err);
@@ -3435,6 +3476,8 @@ static void test_abort_calls(void)
         .sum = cs_sums_hash(c.sums, c.ncells),
         .op = CS_OP_OBJLIST,
         .kind = PL_KIND_CHUNK,
+        .timeout_ms = tmo,
+        .flag = give_up ? &flag : NULL,
     };
     CHECK(pthread_create(&t1, NULL, abort_call_thr, &live) == 0);
     CHECK(pthread_create(&t2, NULL, abort_put_thr, &live) == 0);
@@ -3457,7 +3500,10 @@ static void test_abort_calls(void)
     CHECK(atomic_load(&live.entered) == 2);
     nanosleep(&(struct timespec){0, 150 * 1000000L}, NULL);
 
-    chunksrv_abort_calls(a);
+    if (give_up)
+        __atomic_store_n(&flag, 1, __ATOMIC_RELEASE);
+    else
+        chunksrv_abort_calls(a);
     pthread_join(t1, NULL);
     pthread_join(t2, NULL);
     CHECK(live.rc_call == TSDB_ERR_UNAVAILABLE && live.ms_call >= 100 && live.ms_call < 2500);
@@ -3476,7 +3522,7 @@ static void test_abort_calls(void)
     chunksrv_close(b);
     pthread_cond_destroy(&hold.cv);
     pthread_mutex_destroy(&hold.mu);
-    printf("  abort_calls: down(CHUNKR %lld ms, PUT %lld ms) live(RPC %lld ms, PUT %lld ms)\n",
+    printf("  %s: down(CHUNKR %lld ms, PUT %lld ms) live(RPC %lld ms, PUT %lld ms)\n", how,
            (long long)arg.ms_call, (long long)arg.ms_put, (long long)live.ms_call, (long long)live.ms_put);
 }
 
@@ -3568,7 +3614,8 @@ int main(int argc, char **argv)
     test_rdcache();
     test_rebuild_and_parallel_puts();
     test_scrub_pause_per_store();
-    test_abort_calls();
+    test_abort_calls(false);
+    test_abort_calls(true);
 out:
     if (fails == 0) {
         char cmd[PATH_MAX + 16];

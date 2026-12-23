@@ -66,6 +66,13 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   another volume's long recovery, and all that time the volume took no writes and answered no reads although its other
   copies were ready. The cluster now picks another leader when a server has been back for ten seconds without a word
   about a volume it should lead (found in a review with Specular).
+- **After a change of leader, the old leader could be missing as a copy for half a minute** (clusters with erasure-coded
+  storage, 0.11.0 to 0.13.0). It happened while a server that stores a part of the volume's settled data was dead or
+  hung. A leader that is replaced closes the volume and opens it again as an ordinary copy, but first it waited for
+  its background clean-up, which was asking the dead server for a list of files and gave it up to 30 seconds to answer.
+  All that time the volume had one copy less, and with another copy away it took no writes. The clean-up, and a settle
+  that is uploading, now stop waiting when the volume closes: in our test the old leader is back in a few
+  milliseconds. The clean-up also no longer waits 30 seconds for each question to a server that is known to be gone.
 - **While a server opened one volume, it refused to answer for the others** (clusters, 0.11.0 to 0.13.0). It happened
   when the server had just started again and held the only copy of the volume that it was opening. Nobody else could
   lead that volume, but the cluster went on asking, and for as long as it asked it did not allow the server to answer

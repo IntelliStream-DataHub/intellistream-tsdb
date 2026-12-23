@@ -32,6 +32,7 @@ int main(void)
 
 #include "chunkpeer.h"
 #include "chunksrv.h"
+#include "internal.h"
 #include "tsdb.h"
 
 static int fails;
@@ -70,6 +71,7 @@ struct fake {
     atomic_int read_delay_stripe[NM + 1]; /* >=0: apply read_delay_ms only on this stripe index; <0: all stripes */
     atomic_uint fail_cell;               /* cell size used with read_fail_stripe / read_delay_stripe */
     atomic_int net_calls;
+    atomic_uint puts, puts_given_up;     /* bit i: a put reached member i; ... while its thread's abandon flag was up */
     void (*after_del_rel)(uint32_t node, const struct cs_req *r);
     pthread_cond_t hcv;
     struct chunkpeer_view view;
@@ -151,6 +153,9 @@ static int f_put(void *arg, uint32_t node, const struct cs_put_meta *m, int fd, 
     (void)arg, (void)sum, (void)tmo;
     if (node == 0 || node > NM || (atomic_load(&F.down) >> node & 1))
         return TSDB_ERR_UNAVAILABLE;
+    atomic_fetch_or(&F.puts, 1u << node);
+    if (eng_abandoned())
+        atomic_fetch_or(&F.puts_given_up, 1u << node);
     int pdms = atomic_load(&F.put_delay_ms[node]);
     if (pdms > 0) {
         struct timespec ts = {pdms / 1000, (long)(pdms % 1000) * 1000000L};
@@ -1259,6 +1264,22 @@ static void test_parallel_put(void)
         atomic_store(&F.put_delay_ms[i], 0);
     chunk_report rep;
     CHECK(read_back(ctx, &o, &rep) == 0 && rep.decoded_cells == 0);
+
+    /* The settle's abandon flag goes with its put to every thread that uploads a position (settle_put_as: a put waits
+     * for stripe members and must end when the engine stops), and stays with none of them (mutant putnoflag). */
+    const unsigned all = ((1u << (o.g.k + o.g.m)) - 1u) << 1; /* position i is member i + 1's; a small object has fewer */
+    static const int up = 1;
+    atomic_store(&F.puts, 0), atomic_store(&F.puts_given_up, 0);
+    cur_abandon = &up;
+    CHECK(put(ctx, &o, 5) == 0); /* the fake network only notes the flag */
+    cur_abandon = NULL;
+    if (atomic_load(&F.puts) != all || atomic_load(&F.puts_given_up) != all)
+        fprintf(stderr, "FAIL parallel_put: the settle's flag reached the puts of members %#x of %#x\n",
+                atomic_load(&F.puts_given_up), atomic_load(&F.puts));
+    CHECK(atomic_load(&F.puts) == all && atomic_load(&F.puts_given_up) == all);
+    atomic_store(&F.puts, 0), atomic_store(&F.puts_given_up, 0);
+    CHECK(put(ctx, &o, 5) == 0);
+    CHECK(atomic_load(&F.puts) == all && atomic_load(&F.puts_given_up) == 0);
     /* Repeated opens exercise pooled fan_run with both expect!=NULL and expect==NULL. */
     for (int i = 0; i < 20; i++) {
         cold_obj *h = NULL;

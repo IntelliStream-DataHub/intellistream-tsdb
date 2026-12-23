@@ -78,6 +78,7 @@ static const struct {
     {"holdatretire", GC_MUT_HOLDATRET},
     {"gcreplicanoop", GC_MUT_REPLICANOOP},
     {"releasenomark", GC_MUT_RELEASE_NOMARK},
+    {"gcnogiveup", GC_MUT_NOGIVEUP},
 };
 
 static const char *mutant_name(int m)
@@ -1264,6 +1265,23 @@ static int mc_release_pos(void *ctx, uint32_t pos, uint32_t node, uint64_t ver, 
     atomic_store(&MC.rel_last_mk_pos, mk_pos);
     return MC.rel_pos_rc;
 }
+/* A stripe member that never answers: the listing waits until the thread's work is given up (as the chunk server's client
+ * does), or, with a planted bug, until its own timeout. */
+static atomic_int hang_entered, hang_given_up, hang_timed_out;
+static int mc_list_hang(void *ctx, chunk_list_fn fn, void *fctx)
+{
+    (void)ctx, (void)fn, (void)fctx;
+    atomic_fetch_add(&hang_entered, 1);
+    for (int i = 0; i < 1000; i++) {
+        if (eng_abandoned()) {
+            atomic_fetch_add(&hang_given_up, 1);
+            return TSDB_ERR_UNAVAILABLE;
+        }
+        nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
+    }
+    atomic_fetch_add(&hang_timed_out, 1);
+    return TSDB_ERR_UNAVAILABLE;
+}
 static cold_ops MC_OPS;
 
 static void make_cluster_dir(const char *dir)
@@ -1750,6 +1768,50 @@ static void live_by_sv_apply_gap_case(void)
     printf("  live_by_sv_apply_gap: listed -> retired -> mid-apply(UNAVAILABLE) -> GCMK -> DONE(0) OK\n");
 }
 
+static void *gc_round_thr(void *arg)
+{
+    ecgc_tier_work(arg);
+    return (void *)cur_abandon; /* the worker goes on with other engines: no flag may stay behind */
+}
+
+/* A deposed leader closes its engine, and the close waits for the clean-up's round (ecgc_eng_stop). A round that asks a
+ * stripe member that is dead or hangs must be ended by the stop, not by the member's timeout: the volume had no replica
+ * here for up to 30 s (test_cluster ecdepose; mutant gcnogiveup). */
+static void stop_midcall_case(void)
+{
+    char dir[PATH_MAX];
+    fresh("cg_stop", dir, sizeof dir);
+    make_cluster_dir(dir);
+    mock_jr mj = {0};
+    struct jr_ops jops = {0};
+    h x = {0};
+    atomic_store(&MC.suspended, false);
+    meta_cluster_open_allow(true);
+    CHECK(open_cluster_leader(&x, dir, 1, &mj, &jops) == 0);
+    if (x.db) {
+        write_day(x.db, 0);
+        atomic_store(&hang_entered, 0), atomic_store(&hang_given_up, 0), atomic_store(&hang_timed_out, 0);
+        MC_OPS.list_names = mc_list_hang;
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, gc_round_thr, x.t) == 0);
+        for (int i = 0; i < 2000 && !atomic_load(&hang_entered); i++)
+            nanosleep(&(struct timespec){0, 5 * 1000000L}, NULL);
+        CHECK(atomic_load(&hang_entered) == 1);
+        CHECK(eng_close(x.db) == 0);
+        x.db = NULL;
+        void *left = NULL;
+        CHECK(pthread_join(th, &left) == 0);
+        MC_OPS.list_names = coldops_dir.list_names;
+        if (!atomic_load(&hang_given_up))
+            fprintf(stderr, "FAIL stop_midcall: the engine's close waited for the member's timeout\n");
+        CHECK(atomic_load(&hang_given_up) == 1 && atomic_load(&hang_timed_out) == 0);
+        CHECK(left == NULL);
+        h_close(&x);
+    }
+    meta_cluster_open_allow(false);
+    printf("  stop_midcall: a close ends the clean-up's round that waits for a stripe member\n");
+}
+
 static void run(void)
 {
     hold_case(0);
@@ -1766,6 +1828,7 @@ static void run(void)
     gcmk_power_case();
     cluster_gc_case();
     live_by_sv_apply_gap_case();
+    stop_midcall_case();
 }
 #endif
 

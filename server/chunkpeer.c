@@ -49,7 +49,7 @@ int chunkpeer_mutant_parse(const char *name)
 {
     static const char *const names[] = {"none",        "ownepoch",   "nosumcmp",   "staleraise",     "delbeforegc",
                                         "sticky",      "unsuredown", "hedgeall",   "noavoid",        "hedgecorrupt",
-                                        "readfromfilling", "convstop"};
+                                        "readfromfilling", "convstop",  "putnoflag"};
     for (size_t i = 0; i < sizeof names / sizeof *names; i++)
         if (!strcmp(name, names[i]))
             return (int)i;
@@ -255,6 +255,7 @@ struct put_batch {
     pthread_cond_t cv;
     unsigned done;
     struct chunkpeer *cp;
+    const volatile int *abandon; /* the settle's abandon flag, for the pool threads that put for it */
     uint32_t volume;
     uint64_t epoch;
     const uint8_t *vuuid;
@@ -287,7 +288,11 @@ static void put_pos_work(void *arg)
 {
     put_pos_job *j = arg;
     put_batch *b = j->b;
+    /* a pool thread: it takes the flag of the settle it puts for, and gives it back before the next job */
+    if (chunkpeer_mutant != CP_MUT_PUTNOFLAG)
+        cur_abandon = b->abandon;
     put_pos_run(b, j->i);
+    cur_abandon = NULL;
     pthread_mutex_lock(&b->mu);
     b->done++;
     pthread_cond_signal(&b->cv);
@@ -378,6 +383,7 @@ static int p_put_stream_pos(void *ctx, const uint8_t oid[16], const chunk_geom *
         pthread_mutex_init(&b.mu, NULL);
         pthread_cond_init(&b.cv, NULL);
         b.cp = cp;
+        b.abandon = cur_abandon;
         b.volume = p->volume;
         b.epoch = epoch;
         b.vuuid = p->vuuid;

@@ -162,6 +162,8 @@ enum {
     GC_MUT_BEFORE_DIGEST,  /* gcbeforedigest: emits MK_GC for re-encode retired objects before leader digest matches */
     /* P3 (E42) planted bug: */
     GC_MUT_UNDERPIN,       /* gcunderpin: ignores backup pin and emits MK_GC / sweeps while pinned */
+    /* the clean-up's worker and a stop of the engine: */
+    GC_MUT_NOGIVEUP,       /* gcnogiveup: a stop does not reach the call a round waits in (a stripe member's answer) */
 };
 extern int ecgc_mutant;
 int ecgc_mutant_parse(const char *name); /* GC_MUT_* or -1 */

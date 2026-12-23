@@ -750,9 +750,13 @@ cgroup, so `nice` does not keep your work out of its way.
   copy), the leader commits `MK_GC_RELEASE` (`CP_RELEASE_GC`), issues guarded `CS_OP_DEL_REL` (verifying `caught_up`,
   whole state, exact `set_ver`, and server-side `rel_guard` before every delete), and commits `MK_GC_RELEASE_DONE`.
   `tests/test_ecgc.c` (mutants `gcunlinkfirst gcunrefleak gcnohold sweeplive sweepinflight sweepforeign unlistednoop
-  noretrytimer gcuncommitted gcnamedorphan gcsuspendignored holdatretire gcreplicanoop releasenomark`), `test_cluster ecgc`,
-  `test_cluster ecwhole`, `make ecgc-mutants` (`gcsuspendignored gcreplicanoop`), and `make whole-mutants`
-  (`wholeearly releasenomark readfromfilling`).
+  noretrytimer gcuncommitted gcnamedorphan gcsuspendignored holdatretire gcreplicanoop releasenomark
+  gcnogiveup`), `test_cluster ecgc`, `test_cluster ecwhole`, `make ecgc-mutants` (`gcsuspendignored gcreplicanoop`, and
+  the loop `ecdepose` below), and `make whole-mutants` (`wholeearly releasenomark readfromfilling`). A close of the engine
+  waits for the clean-up's round (`ecgc_eng_stop`), and a deposed leader closes before it is a replica again: so
+  `ecgcmk_work` runs with `cur_abandon` = the engine's `give_up`, which `ecgcmk_stop` raises, and a call to a stripe
+  member that is dead or hangs ends within 50 ms (it held the reopen for up to 30 s; `test_cluster ecdepose` reads the
+  time from the old leader's log line, `test_ecgc` `stop_midcall_case`).
 - `src/snapshot.[ch]` (R4 D3, D4; design-cluster.md 5.2-5.3, 8.1): the make side of a leader's snapshot. `snap_make`
   takes the cut P (the commit point) under `flush_lock` then `publish_lock` with no I/O (the part list, the memtables'
   segments and S, RSTATE, the COMMIT markers' files), releases both, hard links every part before it reads any (by its
@@ -864,7 +868,9 @@ cgroup, so `nice` does not keep your work out of its way.
   volume would admit its COLD marker before any put (`eng_leader_admits`, `jr_ops.admit_probe`: below min_isr no
   orphans; `test_eccold --case down`, mutant `noadmitprobe`). `tests/test_settle.c` (mutants `ecrankdown settlenocheck
   settletwopass settlebusy coarsewhole`; the failure paths' handoffs `gcskip* gccommitted gcdouble` (gcpaths), `gcearly
-  nullnosync syncfailgo` (gcpower, crashfs), `nohaltstop` (halt)); `tests/test_settle_oracle.c` against an unsettled
+  nullnosync syncfailgo` (gcpower, crashfs), `nohaltstop` (halt), `putnogiveup` (putstop: `settle_put_as` runs the put,
+  and only the put, with `cur_abandon` = the engine's `give_up`, raised by `ecsettle_eng_stop`)); `tests/test_settle_oracle.c`
+  against an unsettled
   twin (`tests/oracle_mutants.sh`: a mutant counts as caught only by its own line).
 - `src/tiers.[ch]`, `src/tier.[ch]`, `src/tierctl.[ch]`, `src/tiersalv.[ch]`, `src/tier_health.c`, `src/tierfill.[ch]`,
   `src/tierscrub.[ch]`, `src/ecpart.[ch]`, `src/eccache.[ch]`, `src/ecswap.[ch]`, `src/ecskip.h`, `src/eckeep.[ch]`
@@ -1007,8 +1013,12 @@ cgroup, so `nice` does not keep your work out of its way.
   stable and reads answer `UNAVAILABLE`), listens once a member, follows the
   members (`chunksrv_keep_peers` stops those that left); EC cluster volumes are production in 0.11.0 (no `--ec-experimental`
   flag). `TSDB_CHUNKSRV_TEST` is its test hook for `test_cluster chunksrv`. `tests/test_chunksrv.c` (mutants
-  `chunknofence chunkselfraise putokearly nocellcheck storeforeign nometacheck sumsonly noreqcheck noopmatch norespcheck`),
-  `test_peerlink chunk`, fuzz-replframe mode 9. Open: a store that hangs (not fails) in
+  `chunknofence chunkselfraise putokearly nocellcheck storeforeign nometacheck sumsonly noreqcheck noopmatch norespcheck
+  nogiveup listnograce`; in tsdbd `TSDB_CHUNKSRV_MUTANT`), `test_peerlink chunk`, fuzz-replframe mode 9. The client side:
+  a call or a remote put gives up once its thread's abandon flag is up (`call_over`: `cur_abandon`, looked at every 50 ms,
+  since nobody signals it), and READ, SUMS, EPOCH, LIST, DEL and DEL_REL (`op_fails_fast`) wait for a dead link only a
+  short grace counted from the drop (`CS_READ_DOWN_MS`), never their whole timeout; a new op whose caller must not hang on
+  one dead member belongs there. Open: a store that hangs (not fails) in
   fdatasync holds the backend's fence mutex and stalls every request (R13's health domains).
 - `src/chunkmove.[ch]` (R13 `r13-lmove`; E50, §15.3, D18): local chunk moves between two stores of one backend
   (`chunk_move(be, id, from, to, opts)`): raises the volume's fence on `to` first (refuses `CHUNK_ERR_EPOCH_UNSURE`),
@@ -1118,8 +1128,9 @@ cgroup, so `nice` does not keep your work out of its way.
   `CHUNK_ST_DOWN` erasure unless B reported the object filled for `(pos, set_ver)`; `eccache_reopen_vol` and filled-table
   purge run on stripe transitions), `CS_OP_DEL_REL` with server-side `cp_rel_guard`, and `CP_WHOLE_PROPOSED` /
   `CP_RELEASE_GC`. `tests/test_chunkpeer.c`
-  (mutants `ownepoch nosumcmp staleraise delbeforegc sticky unsuredown hedgeall noavoid hedgecorrupt readfromfilling`),
-  `tests/test_sfill.c` (mutants `fillnocheck fillfewerk fillsurvivortrust wholeearly`), `test_cluster ecbasic|ec16|ecwhole`,
+  (mutants `ownepoch nosumcmp staleraise delbeforegc sticky unsuredown hedgeall noavoid hedgecorrupt readfromfilling
+  putnoflag`: a put's pool threads take over the settle's abandon flag and give it back), `tests/test_sfill.c`
+  (mutants `fillnocheck fillfewerk fillsurvivortrust wholeearly`), `test_cluster ecbasic|ec16|ecwhole`,
   `make chunkpeer-mutants` (`ownepoch staleraise`), and `make whole-mutants` (`wholeearly releasenomark readfromfilling`).
 - `src/ecdiverge.[ch]` (R8 r8i; D8, D23, E26): durable `DIVERGED` file in the volume directory (48-byte offset-bound
   xxh64 records, torn tail cut after `tail_confirm`, damage fails open, `fdatasync` + `eng_sync_dir` on first record
@@ -2165,7 +2176,8 @@ cgroup, so `nice` does not keep your work out of its way.
   abandoned through `tsdb_set_abandon_flag` (a thread-local pointer set by the request's thread): `mem_insert` checks it
   before the WAL append (after the fence wait), `parts_publish` and `delete.c` check it under `publish_lock` before
   `parts_commit` (never inside `parts_commit`: a flush carries other writers' acknowledged rows); a helper thread that
-  one day publishes must be given the flag explicitly. `tests/jepsen/outagefs.c` (`liboutagefs.so`, stacks with
+  one day publishes must be given the flag explicitly. The same flag ends the waits of the engine's own workers at a stop
+  (the clean-up's round and a settle's put, above). `tests/jepsen/outagefs.c` (`liboutagefs.so`, stacks with
   crashfs) is the fault shim; `test_outage` and jepsen's `outage` nemesis use it. mmap page faults are not gated by
   the shim. Not built yet: mountinfo discovery, parking and BUSY, a per-volume bounded queue, SIGTERM with a stuck call,
   metrics, the volumes cache, parallel open.

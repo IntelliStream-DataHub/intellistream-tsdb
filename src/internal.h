@@ -3056,7 +3056,11 @@ static inline uint64_t eng_visible(struct eng *db)
  * durable: in mem_insert before the WAL append, and under publish_lock before block numbers are given out. A step
  * already past its check completes. The pointer is thread-local, which is right only because every such step runs
  * on the request thread (scheduler helpers never publish): a path that publishes from a helper thread has to pass the
- * flag on explicitly. Embedded use never sets it, so nothing is abandoned there. */
+ * flag on explicitly. Embedded use never sets it, so nothing is abandoned there.
+ * Two workers of the engine set it as well, around what they ask of a cluster volume's stripe members: the clean-up
+ * (ecgcmk_work) and a settle's put (settle_put_as). Their flag is raised when the engine stops, and the chunk server's
+ * client (server/chunksrv.c call_over) then gives up a call it waits in: a close must not wait for a member that is
+ * dead or hangs. */
 extern __thread const volatile int *cur_abandon;
 static inline int eng_abandoned(void)
 {

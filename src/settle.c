@@ -127,7 +127,8 @@ int settle_mutant_parse(const char *name)
                                         "gcskipswap", "gcskipdiscard", "gccommitted", "gcdouble", "gcearly",
                                         "nullnosync",  "syncfailgo",  "nohaltstop",
                                         "reencodedroptomb", "reencoderankdown", "reencodemarkunavail",
-                                        "afterignored", "highnotoldest", "settledegraded", "backoffhour"};
+                                        "afterignored", "highnotoldest", "settledegraded", "backoffhour",
+                                        "putnogiveup"};
     if (strcmp(name, "droptomb") == 0)
         return SETTLE_MUT_DROPTOMB;
     for (int i = 0; i < (int)(sizeof names / sizeof *names); i++)
@@ -327,6 +328,7 @@ struct ecsettle_eng {
     eccold_deg_wait deg;  /* R9 (E10): degraded-settle wait tracking (protected by deg.mu) */
     unsigned active;      /* protected by tier->settle->mu: workers currently inside settle_engine(db) */
     union { atomic_bool stopping; uint64_t stopping_word_; }; /* ecsettle_eng_stop ran: a settle of this engine unwinds */
+    union { int give_up; uint64_t give_up_word_; }; /* the same as the abandon flag of a put (__atomic builtins only) */
     atomic_uint_fast32_t fill_pct;        /* R15 D6: last sampled volume fs used % (0..100) */
     atomic_int_fast64_t fill_sample_ms;   /* R15 D6: eng_mono_ms() of last fstatvfs sample (0: none yet) */
     union { atomic_bool fill_sampled; uint64_t fill_sampled_word_; }; /* true once at least one sample stored fill_pct */
@@ -848,12 +850,19 @@ static int settle_put_as(eng *db, part *p, ec_record *r, uint64_t *epoch_out, ui
         }
     }
 #endif
+    /* A put waits for stripe members, and a stop of the engine (ecsettle_eng_stop waits for this settle) must not: it
+     * raises the flag, and the put fails as for a member that is away. Around the put only: what a settle does after it
+     * (the cut, the marker, the swap) looks at the stop itself, at the steps where it may still turn back. */
+    const volatile int *was = cur_abandon;
+    if (settle_mutant != SETTLE_MUT_PUTNOGIVEUP)
+        cur_abandon = &db->ecstate->settle->give_up;
     if (posmask && cv->ops->put_stream_pos)
         rc = cv->ops->put_stream_pos(cv->ctx, r->oid, &g, r->writer_epoch, &src, posmask, &written, r->sums);
     else if (posmask && (posmask & full) != full)
         rc = TSDB_ERR_UNAVAILABLE;
     else
         rc = cv->ops->put_stream(cv->ctx, r->oid, &g, r->writer_epoch, &src, r->sums);
+    cur_abandon = was;
     if (rc == 0 && fail_at == SETTLE_FAIL_PUT) {
         int frc = atomic_load(&settle_test_fail_rc);
         rc = frc ? frc : TSDB_ERR_IO;
@@ -1882,6 +1891,7 @@ void ecsettle_eng_stop(eng *db)
         return;
     struct ecsettle_eng *se = db->ecstate->settle;
     atomic_store_explicit(&se->stopping, true, memory_order_release);
+    __atomic_store_n(&se->give_up, 1, __ATOMIC_RELEASE); /* a put that waits for a stripe member ends now */
     struct ecsettle_tier *st = db->tier ? db->tier->settle : NULL;
     if (!st)
         return;
