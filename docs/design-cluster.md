@@ -841,6 +841,13 @@ at once; the Raft leader sees the volume reported failed in the next heartbeat a
   open it **resigns** (`RESIGN(v, e)` to the metadata group) and follows; the metadata group promotes as for a dead
   leader (§6.2), at e+1, and the restarted server may be chosen again under the new epoch. It happens before the
   node timeout would, so a quick restart costs one promotion, not 3 s.
+- **A leader that is up and does not lead** (`leader_deposed` in `server/cluster.c`) counts as resigned too, so that a
+  volume never waits for a word nobody will say. Two cases: its report says it follows the epoch it should lead (a
+  fence deposed it and no promotion came of it; after 3 s, `test_cluster cutstuck`), or its report does not name the
+  volume at all (after 10 s, `silentlead`, mutant `silentlead`). The second is a server that was killed and came back
+  within the node timeout: it is never DOWN, and it cannot resign before it has opened the volume, which a slow disk or
+  another volume's long recovery can put off for minutes. The wait is longer because a server that was given a volume
+  a moment ago says the same of it.
 - **The serving loop's stamp** (closed the known gap of step 1, 2026-11-16). Heartbeats are still sent by the
   cluster thread (`server/cluster.c`, its own poll loop), but the loop that serves the volumes stores a monotonic
   stamp every round and every tick (`cluster_loop_stamp`, at least once a second), and the cluster thread sends no

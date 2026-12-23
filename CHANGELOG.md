@@ -54,6 +54,12 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
 
 ### Fixed
 
+- **A volume could be left without a leader while the server that led it started again** (clusters, 0.11.0 to 0.13.0). A
+  leader that was killed and came back within three seconds was never taken for down, and the cluster waited for it to
+  say that it no longer led. It says so once it has opened the volume, which can take minutes on a slow disk or behind
+  another volume's long recovery, and all that time the volume took no writes and answered no reads although its other
+  copies were ready. The cluster now picks another leader when a server has been back for ten seconds without a word
+  about a volume it should lead (found in a review with Specular).
 - **A server could silently lack a delete, a replace or a large insert after it crashed as the leader** (clusters, 0.11.0
   to 0.13.0). When a volume's leader lost power or was killed in the instant between noting that it was about to publish such
   a write (a delete or a replace of any size) and naming the write's files, it could take another file for them when it came

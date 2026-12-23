@@ -1904,7 +1904,8 @@ enum cl_mutant {
     CLM_REPORTSMAPPLIED = 50, /* users_enforced_applied reports C.sm.applied even when users_push failed (userstale) */
     CLM_COPYREBUILD = 51,     /* the copy is published while C.sm is rebuilt below it (hand_out; voterreplay) */
     CLM_VOLREBUILD = 52,      /* the volume manager is given the records of such a state (voterreplay) */
-    CLM_BOTHREBUILD = 53      /* both: a running member made a voter deletes a replica the group names (voterreplay) */
+    CLM_BOTHREBUILD = 53,     /* both: a running member made a voter deletes a replica the group names (voterreplay) */
+    CLM_SILENTLEAD = 54       /* a leader that is up and does not name its volume is never taken as resigned */
 };
 
 static int cl_mutant(void);
@@ -2518,6 +2519,7 @@ static int cl_mutant(void)
             : !strcmp(e, "probelate")     ? CLM_PROBELATE
             : !strcmp(e, "probeinit")     ? CLM_PROBEINIT
             : !strcmp(e, "deposedstuck")  ? CLM_DEPOSEDSTUCK
+            : !strcmp(e, "silentlead")    ? CLM_SILENTLEAD
             : !strcmp(e, "fencelease")    ? CLM_FENCELEASE
             : !strcmp(e, "oldpass")       ? CLM_OLDPASS
             : !strcmp(e, "movegiveup")    ? CLM_MOVEGIVEUP
@@ -8265,8 +8267,8 @@ struct vstate {
     uint32_t promo;                     /* 1 + the index of its promotion in g_promo: a hint promo_find checks */
     uint8_t cut_held, dep_seen, cut_failed, forced, resigned;
     uint64_t cut_epoch, cut_version, cut_ns; /* cut_move: when a shrink of this basis was first held */
-    uint32_t dep_leader;                /* leader_deposed: since when this leader of this epoch does not lead */
-    uint64_t dep_epoch, dep_ns;
+    uint32_t dep_leader;                /* leader_deposed: since when this leader of this epoch does not lead, or */
+    uint64_t dep_epoch, dep_ns;         /* names no such volume */
     uint64_t fail_epoch, fail_version;  /* a move given up for this basis: the shrink goes ahead */
     uint32_t forced_node;               /* force-leader, so that the promotion's log line can compare */
     uint64_t forced_epoch;
@@ -11658,12 +11660,18 @@ static int cut_move(const struct meta_volume *v, const struct cluster_isr_req *q
  * Once that has lasted DEPOSED_HOLD_NS with no promotion under way it counts as a resignation: the group fences
  * again and may pick the old leader itself at a new epoch. A restarted leader's own RESIGN takes far less. A leader that
  * reports PROMOTING to the record's epoch is not deposed however long its promotion takes (shipping the log, the EPOCH
- * marker's commit, a reopen of seconds on a large volume or a loaded host: review F3, test_cluster promoteslow). *own is
- * this server's report, gathered at most once per call (the driver's state, cut_move's way). */
+ * marker's commit, a reopen of seconds on a large volume or a loaded host: review F3, test_cluster promoteslow).
+ * A leader that is heard and does not name the volume at all does not lead it either: it was killed and is back before
+ * the group took it for down, and its manager has not come to the volume yet (a slow disk, another volume's long
+ * recovery), so nobody resigns. That counts after ABSENT_HOLD_NS, longer, because it is also what a server says of a
+ * volume it has only just been given (test_cluster silentlead). A report that is full may only have had no room for it.
+ * Returns for how many ms it has not led once that is long enough, else 0. *own is this server's report, gathered at
+ * most once per call (the driver's state, cut_move's way). */
 #define DEPOSED_HOLD_NS (3000 * MS)
-static int leader_deposed(const struct meta_volume *v, uint64_t now, struct cluster_report *own, int *have_own)
+#define ABSENT_HOLD_NS (10000 * MS)
+static uint64_t leader_deposed(const struct meta_volume *v, uint64_t now, struct cluster_report *own, int *have_own)
 {
-    int role = -1;
+    int role = -1, absent = 0;
     uint64_t pepoch = 0;
     if (v->leader == C.id) {
         if (!*have_own) {
@@ -11675,23 +11683,29 @@ static int leader_deposed(const struct meta_volume *v, uint64_t now, struct clus
         for (uint32_t i = 0; i < own->nvols && i < CLUSTER_REPORT_VOLS; i++)
             if (own->vols[i].volume == v->number)
                 role = own->vols[i].role, pepoch = own->vols[i].epoch;
+        absent = role < 0 && g_reporter && own->nvols < CLUSTER_REPORT_VOLS;
     } else if (heard_fresh(v->leader, now)) {
         const struct heard *h = heard_get(v->leader);
         for (uint32_t i = 0; h && i < h->nvols; i++)
             if (h->vols[i].v.volume == v->number)
                 role = h->vols[i].v.role, pepoch = h->vols[i].v.epoch;
+        absent = role < 0 && h && h->nvols < CLUSTER_REPORT_VOLS;
     }
+    if (cl_mutant() == CLM_SILENTLEAD)
+        absent = 0;
     struct vstate *vs = vs_find(v->number);
     if (!vs)
         return 0;
     if (role == CL_ROLE_PROMOTING && pepoch != v->epoch)
         role = CL_ROLE_NONE; /* promoting to an older epoch: the record moved past it */
-    if (role != CL_ROLE_NONE || cl_mutant() == CLM_DEPOSEDSTUCK) {
+    if ((role != CL_ROLE_NONE && !absent) || cl_mutant() == CLM_DEPOSEDSTUCK) {
         vs->dep_seen = 0;
         return 0;
     }
-    if (vs->dep_seen && vs->dep_leader == v->leader && vs->dep_epoch == v->epoch)
-        return since(now, vs->dep_ns) >= DEPOSED_HOLD_NS;
+    if (vs->dep_seen && vs->dep_leader == v->leader && vs->dep_epoch == v->epoch) {
+        const uint64_t for_ns = since(now, vs->dep_ns);
+        return for_ns >= (absent ? ABSENT_HOLD_NS : DEPOSED_HOLD_NS) ? for_ns / MS : 0;
+    }
     vs->dep_seen = 1, vs->dep_leader = v->leader, vs->dep_epoch = v->epoch, vs->dep_ns = now;
     return 0;
 }
@@ -11769,11 +11783,12 @@ static void promote_duty(uint64_t now)
                     reason = META_GR_RESIGNED;
                 vs->resigned = 0;
             }
+            uint64_t idle_ms = 0;
             if (!reason && m && (m->state == META_UP || m->state == META_DRAINING || m->state == META_OUT) &&
-                heard_fresh(v->leader, now) && leader_deposed(v, now, &own, &have_own)) {
+                heard_fresh(v->leader, now) && (idle_ms = leader_deposed(v, now, &own, &have_own)) != 0) {
                 say("volume %" PRIu32 ": leader %" PRIu32 " of epoch %" PRIu64 " is up but has not led it for %llu ms "
-                    "(deposed by a fence no promotion followed); taken as its resignation", v->number, v->leader,
-                    v->epoch, (unsigned long long)(DEPOSED_HOLD_NS / MS));
+                    "(deposed by a fence no promotion followed, or it has not opened it); taken as its resignation",
+                    v->number, v->leader, v->epoch, (unsigned long long)idle_ms);
                 reason = META_GR_RESIGNED;
             }
             if (!reason)

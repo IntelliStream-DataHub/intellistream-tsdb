@@ -585,7 +585,9 @@ cgroup, so `nice` does not keep your work out of its way.
   for thousands of seeds; `make meta-mutants` plants bugs in meta.c and requires test_meta (its unit tests or the simulator's checker) to catch each);
   `tests/test_cluster.c`: tsdbd end to end (init, node add, leader killed, restart, witness, flags, retired, stalled
   disk, power loss under crashfs; `lease` and `hungloop` the leases and the serving loop's stamp, whose mutants
-  `make lease-mutants` plants; `forcestale`: a Raft leader answers `volume force-leader` with CLUSTER_ERR_STATE, "try
+  `make lease-mutants` plants; `silentlead`: a leader that is heard and names no such volume in its report
+  (killed, back within the node timeout, its volume not open yet) counts as resigned after `ABSENT_HOLD_NS`, 10 s, as
+  one that reports itself a follower does after 3 s (`leader_deposed`; `cutstuck`); `forcestale`: a Raft leader answers `volume force-leader` with CLUSTER_ERR_STATE, "try
   again", until it has applied an entry of its term, its record being behind its log till then, made with
   `TSDB_CLUSTER_TEST hold_apply_file`: no batch applied while `<state-dir>/holdapply` exists). The metadata state (NODE, IDENT,
   `raft/`, snapshot, `copy`, `retired`) lives in `--state-dir` on a local file system; log syncs and snapshot writes run on a disk worker thread (`dw_*`), never on
