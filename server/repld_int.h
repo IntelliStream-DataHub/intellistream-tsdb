@@ -166,6 +166,7 @@ struct rvol {
      * go by APPLY): the engine is told of the commit point at once (eng_leader_commit_held) and may answer up to it
      * only when the ISR is back at min_isr; until then the position is kept here */
     uint64_t held_commit;
+    uint64_t core_epoch, core_isr_version; /* the record that the core was last given (IN_META); `rec` may be newer */
     uint64_t rec_push; /* the push of the newest record taken (struct cluster_vol_rec push) */
     uint64_t hold_pos; /* TSDB_REPLD_TEST=applyhold: the highest APPLY position held back (0: none) */
     int short_said;
@@ -287,6 +288,12 @@ enum {
                           * (lateappend) */
     RM_HELDANYLEADER,    /* a write held below min_isr is answered once ANY record names enough members, also one that
                           * names another leader (forceheld) */
+    RM_HELDANYMEMBER,    /* a write held below min_isr is answered once the record's ISR is large enough, whether or not
+                          * its members have the write (forcedown) */
+    RM_HELDNORECHECK,    /* held answers are looked at again at a META only, not when a member's ACK comes
+                          * (forceback) */
+    RM_HELDEARLY,        /* ... and also before the core has the record that lets them go: the client is told OK and its
+                          * next write is refused; naps in between (minisr) */
     RM_SETNODEPOSE,      /* rset.c: a replaced leader applies a set change of a later epoch without stepping down first
                           * (setcutoff) */
     RM_HISTDROP          /* the oldest epoch is forgotten once there are as many as REPL stores (manyepochs) */

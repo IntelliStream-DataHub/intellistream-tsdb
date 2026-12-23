@@ -27,7 +27,10 @@
 # its uncommitted tail stops the volume) deposetail (knob latebytes); stampdeposed (a leader whose core follows a newer
 # epoch already sends its writer's bytes under that epoch until its demote) and appendanyleader (a replica takes an
 # APPEND from a member that does not lead its epoch) lateappend (knobs lateappend, oldsender); heldanyleader
-# (a write held below min_isr is answered once any record names enough members, a successor's too) forceheld.
+# (a write held below min_isr is answered once any record names enough members, a successor's too) forceheld;
+# heldanymember (... or an ISR in which force-leader has put a member that lacks the write) forcedown; heldnorecheck
+# (what is held is looked at again when a record comes, not when that member has got the write) forceback; heldearly
+# (... and also before the core has that record: told OK, and the next write is refused) minisr.
 # Three are tsdbd's, read by
 # it under the same name: nomoved (a write to a non-leader refused UNAVAILABLE, not MOVED) failover; deposemoved (a
 # write of unknown outcome on a deposed leader refused, not its connection closed, D12) writerdepose; leadnow (a read
@@ -133,6 +136,9 @@ table=(
     "stampdeposed|lateappend|server [0-9]+, no longer the leader of la, sent a record under its successor's epoch"
     "appendanyleader|lateappend|server [0-9]+ does not follow the leader of epoch [0-9]+: a row is not in its log"
     "heldanyleader|forceheld|the replaced leader took its successor's ISR for its own: "
+    "heldanymember|forcedown|the leader being replaced took the forced replica for a holder of its write: "
+    "heldearly|minisr|a write once the replicas are back: "
+    "heldnorecheck|forceback|a held write is not answered 20 s after every member of the ISR could get it"
     "divergeisr|diverged|heartbeat never reported volume 1 LOCAL_FAULT"
     "snapnoverify|snapxfer|the copy with a flipped byte was not refused"
     "snapsamelink|snaplarge|a large insert of 2000000 rows during a snapshot: kinds 2 and 5 moved .* no more than one bucket"

@@ -817,9 +817,14 @@ at once; the Raft leader sees the volume reported failed in the next heartbeat a
   The ISR that counts is the leader's own: the record must name this member as the leader, at the epoch its core is in
   (`may_answer_locked`). A leader that was cut off and replaced by `volume force-leader` found two members in the ISR of
   its successor's record, took them for its own ISR grown back, and answered OK a write that neither had (Specular D-6;
-  `test_cluster forceheld`, mutant `heldanyleader`). With `min_isr` 3 and two of three servers down the Raft group has
-  no quorum either, so no change of the ISR commits at all (`test_cluster minisr` takes one replica away, `isr` kills
-  one and restarts it).
+  `test_cluster forceheld`, mutant `heldanyleader`). And every member of that ISR must have the held position
+  (`repl_peer_match`): an ISR that the leader itself made grow has it, but `force-leader` first adds its replica in a
+  record of the OLD epoch that still names the old leader (6.2), and promotes it in the next one. A leader that got the
+  first record without the fence counted that replica, answered OK, and the promotion threw the write away (Specular
+  D-33; `forcedown`, mutant `heldanymember`). If the replica gets the write before it is promoted, its ACK lets the
+  answer go, with no new record (`forceback`, mutant `heldnorecheck`). With `min_isr` 3 and two of three servers down
+  the Raft group has no quorum either, so no change of the ISR commits at all (`test_cluster minisr` takes one replica
+  away, `isr` kills one and restarts it).
 - **A large write's files** (§5.2 step 3) go out at once and are waited for under one deadline per `COMMIT`: 3 s or
   twice `isr_lag_ms`, whichever is more, plus a second per 32 MiB; a peer that leaves the ISR meanwhile is no longer
   waited for (it fetches the files when it comes back). Waiting 30 s per file, as R3's first driver did, held

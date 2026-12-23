@@ -2416,7 +2416,7 @@ static void log_start_check(struct rvol *rv)
 }
 
 static int isr_short_locked(const struct rvol *rv);
-static int may_answer_locked(const struct rvol *rv);
+static int may_answer_locked(const struct rvol *rv, uint64_t pos);
 
 /* TSDB_REPLD_TEST=keepall is lifted while <dir>/keepoff exists (test_cluster addswitch: a log start pinned at 1 also
  * pins the class switches' replay floor, so the scenario lifts it once its learner's own ack holds the log) */
@@ -2866,9 +2866,9 @@ static void exec(struct rvol *rv, struct repl_action *a)
         if (!db)
             break;
         if (rv->mode == M_WRITER) {
-            if (!may_answer_locked(rv) && G.mutant != RM_ACKBELOWMINISR) {
+            if (!may_answer_locked(rv, a->pos) && G.mutant != RM_ACKBELOWMINISR) {
                 if (a->pos > rv->held_commit)
-                    rv->held_commit = a->pos; /* handed over by isr_meta once the ISR is back at min_isr */
+                    rv->held_commit = a->pos; /* handed over by isr_meta once an ISR of min_isr members has it */
                 if (G.mutant != RM_SNAPNOHELD)
                     eng_leader_commit_held(db, a->pos); /* the engine and its snapshots go on; the answers wait */
                 break;
@@ -3074,19 +3074,35 @@ static int isr_short_locked(const struct rvol *rv)
     return G.mutant != RM_NOMINISR && rv->rec.min_isr > 1 && rv->rec.nisr < rv->rec.min_isr;
 }
 
-/* Whether the writer may answer its clients up to the core's commit point (rv->mu held): with a min_isr, only while
- * the record says that this member leads, at the core's epoch, with enough members in the ISR. The ISR of a record
- * that names another leader, or a later epoch, says who holds THAT leader's log: a leader that was cut off and
- * replaced (`volume force-leader`) found two members in it, took them for its own ISR grown back, and answered OK a
- * write that neither of them had (Specular's D-6). A replaced leader's waiters are told INDETERMINATE when it is
- * deposed; one that leads the later epoch itself answers after the META that tells the core (isr_meta). */
-static int may_answer_locked(const struct rvol *rv)
+/* Whether the writer may answer its clients up to position `pos`, which the core has committed (rv->mu held): with a
+ * min_isr, only while the record says that this member leads, at the core's epoch, with enough members in the ISR, and
+ * every one of them has `pos`.
+ *
+ * The record's leader and epoch: the ISR of a record that names another leader, or a later epoch, says who holds THAT
+ * leader's log. A leader that was cut off and replaced (`volume force-leader`) found two members in it, took them for
+ * its own ISR grown back, and answered OK a write that neither of them had (Specular's D-6). A replaced leader's
+ * waiters are told INDETERMINATE when it is deposed; one that leads the later epoch itself answers after the META that
+ * tells the core (isr_meta).
+ *
+ * What the members have: an ISR that this leader made grow has every committed position (the core adds a member only
+ * at the commit point), but `volume force-leader` also adds one, in a record of the OLD epoch that still names the old
+ * leader, just before the promotion. That member may lack what was committed by a smaller ISR, and it is the next
+ * leader: the write answered on the strength of its name was thrown away by the promotion (Specular's D-33,
+ * test_cluster forcedown). Every member, not min_isr of them: any one of the ISR may lead next. */
+static int may_answer_locked(const struct rvol *rv, uint64_t pos)
 {
     if (isr_short_locked(rv))
         return 0;
     if (rv->rec.min_isr <= 1 || G.mutant == RM_NOMINISR || G.mutant == RM_HELDANYLEADER)
         return 1; /* one copy is enough: whatever the core commits was promised no more */
-    return rv->core && repl_is_leader(rv->core) && rv->rec.epoch == repl_epoch(rv->core);
+    if (!rv->core || !repl_is_leader(rv->core) || rv->rec.epoch != repl_epoch(rv->core))
+        return 0;
+    for (uint32_t i = 0; pos && i < rv->rec.nisr && G.mutant != RM_HELDANYMEMBER; i++) {
+        int k = node_index(rv, rv->rec.isr[i]); /* rv->rec is of the core's replica set: a newer one waits in rset.c */
+        if (k < 0 || repl_peer_match(rv->core, k) < pos)
+            return 0;
+    }
+    return 1;
 }
 
 /* rv->rec = *r (rv->mu held, or the volume not yet listed), with G.nshort kept: the write path's check of min_isr
@@ -3102,15 +3118,24 @@ void rec_set(struct rvol *rv, const struct cluster_vol_rec *r)
     full_sync_locked(rv);
 }
 
-/* After a META on the writer (rv->mu held): says when the ISR fell below min_isr and when it is back, and hands a
- * held commit point to the engine once it is, which lets the answers go (every member of the larger ISR has the held
- * positions: the core grows the ISR only by a member at the commit point). */
+/* The core has been given the driver's record: its IN_META is not still in the inbox */
+static int core_has_rec(const struct rvol *rv)
+{
+    return rv->core_epoch == rv->rec.epoch && rv->core_isr_version == rv->rec.isr_version;
+}
+
+/* After a META on the writer, and in every round of vol_main while a commit point is held (rv->mu held): says when the
+ * ISR fell below min_isr and when it is back, and hands the held commit point to the engine once every member of an ISR
+ * of min_isr members has it, which lets the answers go. That is so at the META, for an ISR that this leader made grow;
+ * a member that force-leader added has it only later, if this leader stays: then its ACK comes and no META. The rounds
+ * wait for the META of a new record (core_has_rec): until then the core refuses writes, and a client that has just been
+ * told OK would be refused its next one (test_cluster minisr, mutant heldearly). */
 static void isr_meta(struct rvol *rv)
 {
     if (rv->mode != M_WRITER || rv->failed)
         return;
-    if (!isr_short_locked(rv) && !may_answer_locked(rv))
-        return; /* another leader's ISR: nothing is said about it, and what is held stays held */
+    if (!isr_short_locked(rv) && !may_answer_locked(rv, rv->held_commit))
+        return; /* another leader's ISR, or a member without the held writes: nothing is said, and they stay held */
     if (isr_short_locked(rv)) {
         if (!rv->short_said)
             say("volume %" PRIu32 ": an ISR of %" PRIu32 " members, below min_isr %" PRIu32
@@ -3178,6 +3203,8 @@ static void handle(struct rvol *rv, struct item *it)
         m.meta = vmeta_of(rv);
         m.epoch = m.meta.epoch;
         rset_stamp(rv, &m);
+        rv->core_epoch = m.meta.epoch;
+        rv->core_isr_version = m.meta.isr_version;
         repl_recv(rv->core, &m);
         drain(rv);
         isr_meta(rv);
@@ -3773,6 +3800,14 @@ static void *vol_main(void *arg)
     pthread_mutex_lock(&rv->mu);
     while (!rv->stop) {
         drain(rv);
+        if (rv->held_commit && G.mutant != RM_HELDNORECHECK && (core_has_rec(rv) || G.mutant == RM_HELDEARLY)) {
+            isr_meta(rv);
+            if (G.mutant == RM_HELDEARLY && !rv->held_commit) {
+                pthread_mutex_unlock(&rv->mu);
+                nanosleep(&(struct timespec){0, 300000000}, NULL);
+                pthread_mutex_lock(&rv->mu);
+            }
+        }
         if (rv->failed) {
             if (!rv->div_rebuild && !rv->demote_failed) {
                 pthread_cond_wait(&rv->cv, &rv->mu);
@@ -4369,6 +4404,9 @@ void repld_init(tsdb *t, const char *dir)
                : !strcmp(mu, "stampdeposed")   ? RM_STAMPDEPOSED
                : !strcmp(mu, "appendanyleader") ? RM_APPENDANYLEADER
                : !strcmp(mu, "heldanyleader")  ? RM_HELDANYLEADER
+               : !strcmp(mu, "heldanymember")  ? RM_HELDANYMEMBER
+               : !strcmp(mu, "heldnorecheck")  ? RM_HELDNORECHECK
+               : !strcmp(mu, "heldearly")      ? RM_HELDEARLY
                : !strcmp(mu, "setnodepose")    ? RM_SETNODEPOSE
                : !strcmp(mu, "snapnoleftovers") ? RM_SNAPNOLEFTOVERS
                : !strcmp(mu, "snapstalekeep")  ? RM_SNAPSTALEKEEP

@@ -178,7 +178,10 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   A leader without enough up-to-date copies holds back the answer to a write that was under way. If that leader was then
   cut off from the others, and you made another server the leader by force, the old leader could come back, see that the
   volume had enough copies again, and confirm the write. But those copies belonged to the new leader and did not hold it.
-  The old leader now confirms nothing once it has been replaced: the client is told that the outcome is unknown.
+  The old leader now confirms nothing once it has been replaced: the client is told that the outcome is unknown. The
+  same could happen a moment earlier, while the change was still under way: the server you chose is added to the volume's
+  up-to-date copies just before it takes over, and the old leader, if it heard of that first, counted it as a copy that
+  holds the write. A leader now confirms a write it held back only when every up-to-date copy really has it.
 - **After a change of leader, a healthy copy could stay out of step** (clusters). A leader that had just been replaced could,
   for the blink of an eye, send its last write to the other servers as if it came from the new leader. A server that heard
   that before it heard of the change itself then listened to the wrong server until the next change of leader. No confirmed

@@ -1348,7 +1348,10 @@ cgroup, so `nice` does not keep your work out of its way.
   rows, flushes, dictionary records, drops, a snapshot's cut); the answer point (`lead_ack`) is how far a client may be
   told "done", and stays behind while the ISR is short (`eng_leader_commit_held`; `eng_leader_commit` moves both), or
   while the record names another leader or epoch than the core's, whose ISR says nothing about this log
-  (`may_answer_locked`; `test_cluster forceheld`, mutant `heldanyleader`). A call
+  (`may_answer_locked`; `test_cluster forceheld`, mutant `heldanyleader`), or while a member of that ISR lacks the held
+  position (`force-leader` adds its replica in a record of the old epoch, before the promotion: `forcedown`,
+  `forceback`, mutants `heldanymember heldnorecheck`; looked at again in every round of `vol_main`, for an ACK brings no record, but
+  never before the core has the driver's record: mutant `heldearly`). A call
   that saw its records committed notes the position (`leader_owe`) and passes its result through `leader_answer` as its
   LAST step (an inline test of `db->jr`: every one-row insert of a plain engine passes it), **with no engine lock held**:
   the ISR may come back only through a snapshot, whose cut and barrier take `flush_lock` and every dictionary's lock, so a
