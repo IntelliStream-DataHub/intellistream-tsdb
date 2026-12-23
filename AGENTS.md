@@ -307,7 +307,10 @@ cgroup, so `nice` does not keep your work out of its way.
   `stale-<rid>`, or `lost-<rid>` after a reset this server saw; a missing v<N> with a recorded open is refused naming
   `tsdb cluster replica reset`), `server/cvolset_mgr.c` (the push's RESET and UNNAMED, the start sweep),
   `server/cset.c` (REPLICA_RESET on the Raft leader, refused for the leader and ISR members; the `setop_file` test hook
-  for ADD/REMOVE). Tests: `test_cluster addreplica setnext addswitch removereplica removeindex removedown setstale
+  for ADD/REMOVE). A volume that the records no longer name is forgotten by the manager only under `M.op` and never while
+  a snapshot's install has it (`MV_INSTALL`): the install would still put its v<N> in place, with nobody left to remove it
+  (`test_cluster removeinst`, `TSDB_CVOL_MUTANT=removeinst` in `make repld-mutants`, hook `TSDB_REPLD_TEST=snapinstdelay=MS`).
+  Tests: `test_cluster addreplica setnext addswitch removereplica removeindex removedown setstale
   setchurn resetlost setcutoff voterreplay`, `test_cvolfs` setpower; `make rset-mutants` (tests/rset_mutants.sh). `TSDB_REPLD_TEST=keepall` keeps every
   leader segment, for the tests that fill a learner from the log (a fresh learner otherwise gets a snapshot, below).
   `src/marker.c`, `src/marker.h`: the marker payloads (one encoder and

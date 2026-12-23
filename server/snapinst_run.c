@@ -19,8 +19,9 @@
  * before the volume is closed), snapkeepdiverged (the old directory's DIVERGED copied into the new one); rsnap.c has
  * snapinstallstale (with the check after the close), cvol.c snapservebeforeopen; snapdropafter (a copy not installed
  * left for the worker's removal after the hand-back), snapnoendafter (P not compared with the stopped driver's log end),
- * snapnofence (with rsnap.c: a copy below the fence installed). Test hook: TSDB_REPLD_TEST=snapclosedelay=MS waits MS
- * before the close. Crash point snap-halfswap: between the swap's two renames (v<N>.old, v<N>.snap, no v<N>).
+ * snapnofence (with rsnap.c: a copy below the fence installed). Test hooks: TSDB_REPLD_TEST=snapclosedelay=MS waits MS
+ * before the close, snapinstdelay=MS after it, with the volume taken. Crash point snap-halfswap: between the swap's two
+ * renames (v<N>.old, v<N>.snap, no v<N>).
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -223,6 +224,14 @@ static int inst_body(struct inst *in, const struct snap_ident *id, int had_engin
 static int inst_fn(void *ctx, const struct snap_ident *id, int had_engine, const struct repld_end *end)
 {
     struct inst *in = ctx;
+#ifdef TSDB_TEST_HOOKS
+    const char *te = getenv("TSDB_REPLD_TEST"), *cd = te ? strstr(te, "snapinstdelay=") : NULL;
+    if (cd) { /* the volume is the install's (MV_INSTALL) for this long (test_cluster removeinst) */
+        unsigned ms = (unsigned)strtoul(cd + strlen("snapinstdelay="), NULL, 10);
+        say("TEST: volume %" PRIu32 ": the install waits %u ms with the volume taken (snapinstdelay)", in->number, ms);
+        usleep((useconds_t)ms * 1000);
+    }
+#endif
     int rc = inst_body(in, id, had_engine, end);
     if (in->out->installed || G.mutant == RM_SNAPDROPAFTER)
         return rc;

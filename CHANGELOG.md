@@ -131,6 +131,11 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   because of its promise, and asked again at once: the whole volume went over the network each time, and the volume stayed
   one copy short. It now tells the leader, which steps down; the next leader's copy is taken (found in a review with
   Specular).
+- **A removed copy could stay on the disk for ever** (clusters, 0.11.0 to 0.13.0). When a volume's copy is removed from a
+  server, the server deletes its files. If that server was just then putting a freshly fetched copy of the volume in
+  place, it forgot the volume first and finished the new copy after that: a whole copy that nobody used and nothing
+  deleted, until the next restart of the server. The removal now waits until the new copy is in place and then deletes
+  it. No data was wrong; it only took up space (found in a review with Specular).
 - **A server that was cut off for a while could stop one of its volumes until it was restarted** (clusters, 0.11.0 to 0.13.0).
   It happened when it had led the volume, and the others elected a new leader and replaced one more copy of the volume while
   it was away. Coming back it heard of both at once and took that for damage. No data was lost, but the volume was one copy

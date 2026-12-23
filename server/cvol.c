@@ -62,7 +62,8 @@
  * DIVERGED file: a fresh copy is not the diverged one).
  * Mutants (TSDB_CVOL_MUTANT, tests only): `noopengen` opens the engine before REPLICA_OPEN commits; `anynonce` opens
  * under a record of the right generation whatever its nonce; `salvagestop` leaves a salvage that waits for a replica to
- * itself when the server stops (cvol_stop; test_cluster salvage, step 11); the others are in cvolfs.h (`samerid`,
+ * itself when the server stops (cvol_stop; test_cluster salvage, step 11); `removeinst` forgets a removed replica while
+ * a snapshot's install has its volume (test_cluster removeinst); the others are in cvolfs.h (`samerid`,
  * `replnonce`, `nononce`, `trustunsure`, `tornstale`, `nodirsync`). Test switch: TSDB_CLUSTER_TEST stale_first_watch=1
  * lowers this server's open generations in the first push of its metadata copy by one (a copy one REPLICA_OPEN
  * behind, as when the log catch-up after a restart applies in steps).
@@ -186,7 +187,7 @@ static struct {
     uint32_t nvols;
     int writes;  /* TSDB_CLUSTER_WRITES=1 */
     int replica_reads; /* TSDB_REPLICA_READS=1: a replica with a lease answers reads (tests only, until REPLICA_OK) */
-    int mutant;  /* 1 noopengen, 3 anynonce, 4 refusedsilent (the others are cvolfs.h's) */
+    int mutant;  /* 1 noopengen, 3 anynonce, 4 refusedsilent, 5 salvagestop, 6 removeinst (the others are cvolfs.h's) */
     bool divergeisr; /* TSDB_REPLD_MUTANT=divergeisr: the planted "DIVERGED stays healthy" skips this report too */
     int stale_first; /* TSDB_CLUSTER_TEST stale_first_watch=1, until the first push */
     unsigned unreach_ms; /* UNREACH_MS, or TSDB_CVOL_TEST unreach_ms=N (tests only: a report later than the leader's
@@ -939,14 +940,20 @@ static void *mgr_main(void *arg)
                 M.vols[k].unnamed = 1, gone[ngone++] = M.vols[k].number;
         }
         pthread_mutex_unlock(&M.mu);
-        for (uint32_t k = 0; k < ngone; k++)
-            if (cvolset_record(CVS_UNNAMED, gone[k], NULL) == CVS_AGAIN) { /* a committed removal (cvolset_mgr.c) */
-                pthread_mutex_lock(&M.mu);
-                struct mvol *gm = mv_get(gone[k]);
-                int gst = gm ? gm->state : MV_NONE;
-                pthread_mutex_unlock(&M.mu);
+        for (uint32_t k = 0; k < ngone; k++) {
+            pthread_mutex_lock(&M.op); /* as for a named one: no install or reopen takes the volume in between */
+            pthread_mutex_lock(&M.mu);
+            struct mvol *gm = mv_get(gone[k]);
+            int gst = gm ? gm->state : MV_NONE;
+            int held = gst == MV_INSTALL && M.mutant != 6;
+            if (held)
+                gm->unnamed = 0; /* looked at again once the install hands the volume back (it sets M.dirty) */
+            pthread_mutex_unlock(&M.mu);
+            /* Forgotten now, the install would still put its new v<N> in place, and nobody would ever remove it */
+            if (!held && cvolset_record(CVS_UNNAMED, gone[k], NULL) == CVS_AGAIN) /* a committed removal (cvolset_mgr.c) */
                 forget(gone[k], gst);
-            }
+            pthread_mutex_unlock(&M.op);
+        }
         pthread_mutex_lock(&M.mu);
         M.synced = 1;
         if (n)
@@ -1225,6 +1232,7 @@ int cvol_start(tsdb *t, const char *dir)
                : mu && !strcmp(mu, "anynonce")      ? 3
                : mu && !strcmp(mu, "refusedsilent") ? 4
                : mu && !strcmp(mu, "salvagestop")   ? 5
+               : mu && !strcmp(mu, "removeinst")    ? 6
                                                     : 0;
     M.feedbymgr = mu && !strcmp(mu, "feedbymgr");
     cvolfs_test_mutant = !mu                         ? CVOLFS_MUT_NONE
