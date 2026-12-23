@@ -246,6 +246,41 @@ static inline void sn_add(size_t *len, size_t cap, int r)
         *len += (size_t)r < cap - *len ? (size_t)r : cap - *len - 1;
 }
 
+/* No file may have the name settled_<source> when a swap writes its intent: recovery takes that name for a rename which
+ * the swap did (`renamed` in ecswap_recover and ecapply_recover). An older one can be there: of an earlier part with the
+ * source's name, whose .ec was dropped, in a directory of a release before the block floors of src/fno.c; or left by an
+ * unsettle that a crash cut short. With one, a swap that a drop had beaten, and a power cut had stopped before its intent
+ * was gone, was rolled forward at the next open: the dropped rows were back. The rename would have replaced the file
+ * anyway. The directory is synced before the caller writes the intent: a power cut can keep the intent's name and undo an
+ * unlink that came before it, and then the old file is there again (test_settle --case reencode). Such files are rare, so
+ * one more fsync under the locks is too. Caller holds publish_lock and db->lock. */
+int ecswap_settled_clear_locked(eng *db, part *const *in, size_t n)
+{
+    char name[sizeof in[0]->name + 16];
+    bool removed = false;
+    for (size_t i = 0; i < n && eng_test_mutant != MUT_SWAP_OLDSETTLED; i++) {
+        if (atomic_load(&in[i]->ec))
+            continue; /* a re-encode's .ec source is renamed to retired_ */
+        settled_of(in[i]->name, name, sizeof name);
+        if (faccessat(db->dirfd, name, F_OK, 0) != 0) {
+            if (errno == ENOENT)
+                continue;
+            fprintf(stderr, "tsdb: %s: lookup of %s: %s: no settle\n", db->dir, name, strerror(errno));
+            return TSDB_ERR_IO;
+        }
+        fprintf(stderr, "tsdb: %s: %s is of an older part than the %s that settles now: removed\n", db->dir, name,
+                in[i]->name);
+        eckeep_unsettle_locked(db, name); /* nor may the new file take over what is known of the old one */
+        if (unlinkat(db->dirfd, name, 0) != 0 && errno != ENOENT) {
+            fprintf(stderr, "tsdb: %s: removing %s: %s: no settle\n", db->dir, name, strerror(errno));
+            return TSDB_ERR_IO;
+        }
+        removed = true;
+    }
+    return removed && eng_test_mutant != MUT_SWAP_OLDNOSYNC ?
+               eng_sync_dir(db, "fsync of the directory after removing an older part's settled_ file") : 0;
+}
+
 static int intent_write(eng *db, const char *intent, part **in, part **ec, const char *const *pend, size_t n)
 {
     size_t cap = 64, len = 0; /* the lines' own lengths: no bound on a name's length is assumed */
@@ -489,15 +524,22 @@ int ec_swap_commit(eng *db, part **in, part **ec, size_t n)
             return rc;
         }
     }
-    if (rc == 0 && !early && (rc = intent_write(db, intent, in, ec, NULL, n)) != 0) {
-        pthread_mutex_unlock(&db->publish_lock);
-        free(at);
-        if (logged)
-            return swap_refuse_logged(db, "its intent could not be written");
-        if (rc != TSDB_ERR_NOMEM || settle_mutant == SETTLE_MUT_GCDOUBLE) /* NOMEM: nothing written, the caller
-                                                                           * cleans up (ecswap.h), never both */
-            swap_discard(db, NULL, ec, n);
-        return rc;
+    if (rc == 0 && !early) {
+        pthread_mutex_lock(&db->lock);
+        rc = ecswap_settled_clear_locked(db, in, n);
+        pthread_mutex_unlock(&db->lock);
+        if (rc == 0)
+            rc = intent_write(db, intent, in, ec, NULL, n);
+        if (rc) {
+            pthread_mutex_unlock(&db->publish_lock);
+            free(at);
+            if (logged)
+                return swap_refuse_logged(db, "its intent could not be written");
+            if (rc != TSDB_ERR_NOMEM || settle_mutant == SETTLE_MUT_GCDOUBLE) /* NOMEM: nothing written, the caller
+                                                                               * cleans up (ecswap.h), never both */
+                swap_discard(db, NULL, ec, n);
+            return rc;
+        }
     }
     if (rc == 0 && !early && ecswap_mutant != SWAP_MUT_NODIRSYNC &&
         eng_sync_dir(db, "fsync of the directory after writing a settle's intent") != 0)
@@ -789,7 +831,8 @@ int ec_swap_reencode(eng *db, part **in, size_t nin, part *out)
     bool renamed = false;
     bool wrote_intent = false;
     if (ok && !early) {
-        rc = intent_write_reencode(db, intent, in, nin, out, NULL);
+        if ((rc = ecswap_settled_clear_locked(db, in, nin)) == 0)
+            rc = intent_write_reencode(db, intent, in, nin, out, NULL);
         if (rc == 0) {
             wrote_intent = true;
             if (ecswap_mutant != SWAP_MUT_NODIRSYNC &&

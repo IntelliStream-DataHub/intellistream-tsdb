@@ -63,6 +63,10 @@ int ec_swap_salvage(eng *db, part **in, size_t n, bool no_lgen_mut);
 int ec_swap_salvage_at(eng *db, part **in, size_t n, bool no_lgen_mut, uint64_t salvage_pos, bool cluster_drop_obj,
                        bool clear_hold, size_t *shadowed_out);
 
+/* Before the intent of a swap or a cold apply that renames the parts in[0 .. n) (an .ec one aside) to settled_<name>: older
+ * files of those names go, durably (src/ecswap.c says why). publish_lock and db->lock held. 0, or TSDB_ERR_IO: no intent. */
+int ecswap_settled_clear_locked(eng *db, part *const *in, size_t n);
+
 /* The open's recovery of the v4 intent `name` (its whole text in buf[0 .. len), which may be changed). 0: done, and
  * intents_recover unlinks the intent (and syncs the directory); else the open fails with it. */
 int ecswap_recover(eng *db, const char *name, char *buf, size_t len);

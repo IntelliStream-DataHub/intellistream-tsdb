@@ -822,6 +822,8 @@ test-units-b4:
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "reencodedroptomb reencoderankdown reencodemarkunavail" -- ./$(B)/test_settle --quick --case reencode --mutant @M@ @D@) # R10 re-encode mutants must fail it
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "gcskipput gcskipindex gcskipopen gcskipelse gcskipswap gcskipdiscard gccommitted gcdouble" -- ./$(B)/test_settle --quick --case gcpaths --mutant @M@ @D@) # each failure path's handoff (int-h)
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "gcearly nullnosync syncfailgo" -- ./$(B)/test_settle --quick --case gcpower --mutant @M@ @D@) # the handoff after the directory sync, never on a failed engine
+	$(if $(EC_OBJ),$(MUT) --name test_settle --grep 'DROPPED ROWS BACK' --list "oldsettled" -- ./$(B)/test_settle --quick --case oldsettled --mutant @M@ @D@) # an older part's settled_ file under the name of a part that settles
+	$(if $(EC_OBJ),$(MUT) --name test_settle --grep 'OLD COPY UNDER THE INTENT' --list "oldsettled oldnosync" -- ./$(B)/test_settle --quick --case reencode --mutant @M@ @D@) # the same in a re-encode, and that file's removal not synced before the intent
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "nohaltstop" -- ./$(B)/test_settle --quick --case halt --mutant @M@ @D@) # a halt stops the settle
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "backoffhour" -- ./$(B)/test_settle --quick --case backoff --mutant @M@ @D@) # a transient refusal is retried in seconds, not an hour
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "afterignored highnotoldest settledegraded" -- ./$(B)/test_settle --quick --case r15policy --mutant @M@ @D@) # R15 settle policy (tier_after_s, tier_high_pct, k'+m UP) must fail it
@@ -830,6 +832,7 @@ test-units-b5:
 	$(if $(EC_OBJ),$(MUT) --name test_eccold --list "cutnogate cutnowait ttlsettling cutnorotate fencekeyonly stripewaitfenced pposswapnone pposswapafter jrbarge degtwo degnoupcheck degnopositions noadmitprobe" -- ./$(B)/test_eccold --mutant @M@ @D@) # each planted bug of the leader's gate and cut must fail it
 	./$(B)/test_ecapply $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_ecapply --list "recnodirsync v5nodirsync coldnoflushthrough ycold ecabovey" -- ./$(B)/test_ecapply --mutant @M@ @D@) # each planted bug of a replica's COLD apply must fail it (part 1 of 3)
+	$(if $(EC_OBJ),$(MUT) --name test_ecapply --grep 'OLD COPY UNDER THE INTENT' --list "oldsettled" -- ./$(B)/test_ecapply --case recover --mutant @M@ @D@) # an older part's settled_ file under an own part's name
 	$(if $(EC_OBJ),$(MUT) --name test_ecapply_digest --list "digestnocompare digestanyz digestnosupersede digestnocrcwalk digestrotmatches digestnojobremove keepnoclock" -- ./$(B)/test_ecapply --case digest --mutant @M@ @D@) # r8j: each planted bug of a replica's digest job must fail it
 	$(if $(EC_OBJ),$(MUT) --name test_ecapply_digestpower --list "digestjobnosync" -- ./$(B)/test_ecapply --case digestpower --mutant @M@ @D@) # r8j: the job file written without its fdatasync must fail it
 test-units-b8:

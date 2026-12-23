@@ -80,13 +80,16 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   a reopen or a restart brings it back.
 - **Old data under the name of new data, after a restart.** The files of a database have numbers in their names, and a
   restart used to count on from the files it found. After retention or `drop_before` had removed the newest ones, new files
-  got names that had been used before. Two things went wrong with that:
+  got names that had been used before. Three things went wrong with that:
   - A follower (a read-only copy of tsdb that reads along in the same directory) kept answering with the rows that were dropped,
     and never showed the new ones that had taken their name.
   - When storage came back from an outage without one of its files, the loss could go unreported: the file written next had
     taken the lost one's name, so nothing seemed to be missing.
+  - With erasure-coded storage, a power cut soon after a drop could bring the dropped rows back, or leave the volume so that it
+    did not open.
 
-  The numbers are now kept on the disk, so no name is used twice.
+  The numbers are now kept on the disk, so no name is used twice, and a file that an older release left behind is removed
+  before it can be taken for a new one.
   0.13.0 can still open the database. **Restart followers once after the first start with this version** (and again after
   going back to 0.13.0 and forward): until then one may hold on to a file from before.
 - **Copies kept for a day were deleted at a restart** (clusters with erasure-coded storage). A replica keeps the files that a

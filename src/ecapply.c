@@ -884,7 +884,8 @@ static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
     }
     if (rc == 0 && state == CS_APPLY) {
         size_t ntot = n + nown + nret_ec;
-        if (nown || nret_ec) {
+        rc = ecswap_settled_clear_locked(db, own, nown);
+        if (rc == 0 && (nown || nret_ec)) {
             char jfile[64];
             rc = ecdigest_cold_prebind_ex(db, c->key, c->z, own, nown, ret_ec, nret_ec, jfile, sizeof jfile);
             job_written = rc == 0 && jfile[0] != '\0';

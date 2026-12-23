@@ -1740,7 +1740,8 @@ static void mid_exit(eng *db, int which)
 }
 /* The template of the recovery cases: the leader settled (one object, one Y), the replica applied through cpos - 1 and
  * closed, then killed in its apply of the COLD right after the .ec renames (cold-mid-intent): the intent durable, N
- * renamed, Y and R not. Without crashfs every byte the child wrote is on disk for the cases. */
+ * renamed, Y and R not. Without crashfs every byte the child wrote is on disk for the cases. Beside the own parts lie
+ * files settled_<name> of older parts: the recovery would take them for renames of this apply, so they must be gone. */
 static bool mid_template(lt *L, uint64_t *last, uint64_t *cpos)
 {
     rt R;
@@ -1759,6 +1760,16 @@ static bool mid_template(lt *L, uint64_t *last, uint64_t *cpos)
     if (pid == 0) {
         if (ropen(L, &R, *cpos - 1) != 0)
             _exit(2);
+        part *own[8];
+        size_t nown = parts_of(R.db, KEY, own, 8, false);
+        for (size_t i = 0; i < nown; i++) {
+            char old[sizeof own[i]->name + 16];
+            snprintf(old, sizeof old, "settled_%s", own[i]->name);
+            int fd = openat(R.db->dirfd, old, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+            if (fd < 0 || write(fd, "old", 3) != 3 || close(fd) != 0)
+                _exit(3);
+        }
+        unref_all(own, nown);
         atomic_store(&ecapply_crash_hook, mid_exit);
         (void)replica_apply(R.db, *last);
         _exit(5);
@@ -1770,6 +1781,11 @@ static bool mid_template(lt *L, uint64_t *last, uint64_t *cpos)
     char rep[PATH_MAX + 8];
     snprintf(rep, sizeof rep, "%s/rep", L->root);
     CHECK(count_names(rep, "txn_") == 1);
+    if (settled_of_key(rep) != 0) {
+        fprintf(stderr, "FAIL cold apply: OLD COPY UNDER THE INTENT: %d settled_ files before its renames\n",
+                settled_of_key(rep));
+        failures++;
+    }
     return st == 99;
 }
 /* the intent in dir: its N and Y names renamed back to their temporaries (nothing renamed, as a cut right after the
@@ -3634,6 +3650,10 @@ int main(int argc, char **argv)
         int m = ecapply_mutant_parse(mutant), dm = m < 0 ? ecdigest_mutant_parse(mutant) : -1;
         if (dm > 0) { /* r8j's: digestskip (a replica's compare skipped) */
             ecdigest_mutant = dm;
+            m = 0;
+        }
+        if (m < 0 && !strcmp(mutant, "oldsettled")) { /* older settled_ files stay (src/ecswap.c) */
+            eng_test_mutant = MUT_SWAP_OLDSETTLED;
             m = 0;
         }
         if (m < 0 && !strcmp(mutant, "keepnoclock")) {

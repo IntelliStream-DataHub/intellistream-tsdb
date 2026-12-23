@@ -1620,7 +1620,13 @@ cgroup, so `nice` does not keep your work out of its way.
     passed and the swap stands (a drop after it retires only the `.ec` parts), and a missing source then proves nothing;
     nothing renamed with every tmp and source present rolls forward, with one missing rolls back; damage (a sealed
     intent that breaks the name rules, an `.ec` under no name while its source is still `.part`, a source under
-    `retired_` and not `settled_` although the swap renamed, a lookup error that is not ENOENT) fails the open with the intent kept. The directory is synced before the intent is unlinked, as every
+    `retired_` and not `settled_` although the swap renamed, a lookup error that is not ENOENT) fails the open with the intent kept.
+    So no `settled_<P>.part` may exist when a swap that renames `P.part` writes its intent (an unsettle that a crash cut
+    short, or a block number that a release up to 0.13.0 used twice, left one, perhaps under a name that only a later merge
+    makes): after a drop of `P` and a power cut the next open would take it for the swap's own rename and bring the dropped
+    rows back, or fail. `ecswap_settled_clear_locked` removes it and syncs the directory first, in the settle, the re-encode
+    and a replica's cold apply (`test_settle --case oldsettled` and `reencode`, `test_ecapply --case recover`; mutants
+    `oldsettled`, `oldnosync`). The directory is synced before the intent is unlinked, as every
     rolled-forward intent now is (`tests/test_intents.c`). On a cluster EC volume (R8) `ecapply_swap_pre` sets
     `*logged` (so a refusal from there on fails the engine and never hands objects to `r7-gc` or the caller: mutant
     `swaploggedgc`), records `PPOS` for every `.ec` name at `Z` (`src/ppos.h`, never after the renames: mutants
