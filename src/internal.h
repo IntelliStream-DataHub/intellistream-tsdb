@@ -2629,7 +2629,9 @@ struct eng {
     /* CLOCK (retention.c): the durable floor of now across opens, FNO's two-slot scheme. Stored by the flusher
      * (ret_clock_tick) and by the close after it is joined, never by a query: no lock of its own. -1: no file. */
     int clk_fd, clk_slot;
-    int clk_ready; /* ret_clock_init ran: an open refused before it never writes CLOCK (a refused open changes no file) */
+    /* ret_clock_init ran: an open refused before it never writes CLOCK (a refused open changes no file), and a deadline
+     * is not counted from a now that is not there yet (src/eckeep.c, whose thread may run before) */
+    union { atomic_int clk_ready; uint64_t clk_ready_word_; };
     int64_t clk_saved; /* what ret_open read (INT64_MIN: no file); ret_clock_init takes it */
     int64_t clk_saved_exact; /* exact newest now from that slot (INT64_MIN if CLK_F_EXACT absent) */
     uint64_t clk_saved_flags; /* that slot's CLK_F_* (log time, a lead, a test clock's time line) */

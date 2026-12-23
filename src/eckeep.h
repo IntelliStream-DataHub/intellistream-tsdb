@@ -121,6 +121,7 @@ enum {
     ECKEEP_MUT_ORPHANNOW,     /* orphannow: an orphan is released at once, not keep_s after it was found */
     ECKEEP_MUT_NOHALTSTOP,    /* nohaltstop: eng_halt leaves the digest thread running (src/db.c) */
     ECKEEP_MUT_FULLNORELEASE, /* fullnorelease: matched retired parts are not released early while disk_full (R13) */
+    ECKEEP_MUT_KEEPNOCLOCK,   /* keepnoclock: keep_s counts from the open's now before the clock is set (a replica's: 0) */
 };
 extern int eckeep_mutant;
 #endif

@@ -1729,7 +1729,9 @@ cgroup, so `nice` does not keep your work out of its way.
     `unsettlenodecodecheck`, `unsettlerank`), `tests/test_ecdigest.c` (mutants `digestbytes digestnotomb
     digestnoretention digestbelowtrue digestnots digestfreezerows digestlocalbelow`), `test_ecapply --case digest|digestpower`
     (mutants `digestnocompare digestanyz digestnosupersede digestnocrcwalk digestrotmatches digestnojobremove
-    digestjobnosync`), `test_keep` (mutants `divergemem clearcluster releasenosync rotdiverges`).
+    digestjobnosync keepnoclock`), `test_keep` (mutants `divergemem clearcluster releasenosync rotdiverges`). A copy's
+    deadline is counted through `keep_until` (`src/eckeep.c`), never from `eng_now_ms` directly: jobs load, and the
+    digest thread runs, before `ret_clock_init` has set a replica's clock.
   - **Chunks are deleted at the last reference.** A retired `.ec` keeps its `retired_` name until every chunk of its
     object is gone, and nothing is deleted while any `.ec` part of the object is open (`part_open_ec` -> `ecgc_hold`,
     `part_unref` -> `ecgc_last_unref`, O(1) holds in the tier keyed by part pointer and `(volume, oid)`). On a single

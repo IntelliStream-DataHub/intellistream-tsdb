@@ -88,6 +88,18 @@ struct eckeep_eng {
 
 static struct eckeep_eng *keep_of(eng *db) { return db->ecstate ? db->ecstate->keep : NULL; }
 
+/* From when a copy may go whose check is over: keep_s from now. A replica's open loads its jobs, and its thread may
+ * finish one, before ret_clock_init: now is 0 then, and 0 + keep_s lies decades back, so that the first purge took the
+ * copies that were to stay for a day. KEEP_NO_CLOCK is never due; the first purge that meets it counts from its own
+ * now (eckeep_purge_entry: no purge runs before the clock is set). */
+#define KEEP_NO_CLOCK INT64_MAX
+static int64_t keep_until(eng *db, const struct eckeep_eng *k)
+{
+    if (!atomic_load(&db->clk_ready) && eckeep_mutant != ECKEEP_MUT_KEEPNOCLOCK)
+        return KEEP_NO_CLOCK;
+    return eng_now_ms(db) + k->keep_ms;
+}
+
 /* ------------------------------------------------------------ xxh64 over pieces (the same as xxh64() in one call) */
 
 #define P1 11400714785074694791ULL
@@ -485,7 +497,7 @@ static int digest(eng *db, struct eckeep_eng *k, const char *name, int64_t *dead
     if (keyed)
         return R_HOLD;
     if (!p) {
-        *deadline = eckeep_mutant == ECKEEP_MUT_ORPHANNOW ? 0 : eng_now_ms(db) + k->keep_ms;
+        *deadline = eckeep_mutant == ECKEEP_MUT_ORPHANNOW ? 0 : keep_until(db, k);
         return R_ORPHAN;
     }
     int res = digest_part(db, k, p, name, deadline);
@@ -622,7 +634,7 @@ static void run_job(eng *db, struct eckeep_eng *k, kjob *jp)
                 rc == TSDB_ERR_CORRUPT ? "fail their checksums (rot)" : "are missing (no match was recorded)");
         st = ECKEEP_ROT;
     }
-    int64_t deadline = eng_now_ms(db) + k->keep_ms;
+    int64_t deadline = keep_until(db, k);
     pthread_mutex_lock(&k->mu);
     jp = find_job(k, j.file);
     if (!jp)
@@ -837,6 +849,8 @@ bool eckeep_purge_entry(eng *db, const graveyard_entry *e, bool all, int64_t now
     pthread_mutex_lock(&k->mu);
     kick(db, k);
     kent *x = find(k, e->name);
+    if (x && x->deadline == KEEP_NO_CLOCK)
+        x->deadline = wall + k->keep_ms;
     bool early = x && x->status == ECKEEP_MATCHED && atomic_load_explicit(&db->disk_full, memory_order_acquire) &&
                  eckeep_mutant != ECKEEP_MUT_FULLNORELEASE && !eng_disk_fill_no_release();
     if (x && !x->busy && (wall >= x->deadline || early) &&
@@ -1045,7 +1059,7 @@ void eckeep_supersede(eng *db, int64_t key, uint64_t z)
     struct eckeep_eng *k = keep_of(db);
     if (!k || ecdigest_mutant == ECDIGEST_MUT_NOSUPERSEDE)
         return;
-    int64_t deadline = eng_now_ms(db) + k->keep_ms;
+    int64_t deadline = keep_until(db, k);
     pthread_mutex_lock(&k->mu);
     for (size_t i = 0; i < k->nj; i++) {
         kjob *x = &k->jobs[i];
@@ -1116,7 +1130,7 @@ static int add_job(eng *db, ecd_job *j, bool replace_unarmed)
                   : (j->flags & ECDJ_ROT)     ? ECKEEP_ROT
                   : (j->flags & ECDJ_SUPERSEDED) ? ECKEEP_ORPHAN
                                                  : ECKEEP_PENDING;
-        int64_t deadline = eng_now_ms(db) + k->keep_ms;
+        int64_t deadline = keep_until(db, k);
         for (size_t i = 0; i < j->nnames; i++) {
             kent *e = find(k, j->names[i]); /* none: released before (its job had matched) */
             if (e) {

@@ -2027,7 +2027,8 @@ static bool rot_copy(rt *R, const char *name)
 /* The replica's retired copies wait for the leader's DIGEST. Modes:
  * digest: applied through the COLD only, they are held, bound by the unarmed job file the COLD wrote (flags 0), also
  *   across a restart (never ORPHAN); the DIGEST applied with the keep thread paused arms the job (durable before the
- *   apply goes on), which a restart loads and digests: MATCHED (flag written), the volume not DIVERGED.
+ *   apply goes on), which a restart loads and digests: MATCHED (flag written), the volume not DIVERGED. Another restart
+ *   leaves the copies there for keep_s (mutant keepnoclock).
  * digestalter: the copy's rows differ from the leader's with valid checksums (hook ecdigest_test_alter): DIVERGED and
  *   the copies kept (mutant digestnocompare).
  * supersede: a DIGEST of a later Z of the key arrives first (the COLD's leader was deposed before its DIGEST): the
@@ -2089,6 +2090,24 @@ static void test_digest(void)
             CHECK(job_flags(jp) >= 0 && (job_flags(jp) & ECDJ_MATCHED));
             CHECK(!atomic_load(&R.db->diverged));
             CHECK(p_holds(R.db) && d1_holds(R.db, true));
+            /* a restart does not cut their time short: the job is loaded as MATCHED before the open has set the clock,
+             * and the purges after it still leave the copies there, keep_s being an hour (mutant
+             * keepnoclock: gone at once) */
+            rstop(&R);
+            if (ropen(&L, &R, last) != 0) {
+                CHECK(0);
+                lclose(&L);
+                return;
+            }
+            uint64_t rounds = atomic_load(&R.db->st_flusher_rounds);
+            for (int i = 0; i < 2400 && atomic_load(&R.db->st_flusher_rounds) < rounds + 2; i++)
+                usleep(50000); /* a round a second, each with a purge */
+            CHECK(atomic_load(&R.db->st_flusher_rounds) >= rounds + 2);
+            if ((size_t)settled_of_key(R.dir) != n)
+                fprintf(stderr, "digest: %d of %zu matched copies left after a restart, long before their time\n",
+                        settled_of_key(R.dir), n);
+            CHECK((size_t)settled_of_key(R.dir) == n);
+            CHECK(copies_are(&R, ECKEEP_MATCHED, 300, "digest: matched before the restart"));
             /* the release: with keep_s 0 the open of a MATCHED job releases its copies without a second digest, and
              * the job file goes after the last one (mutant digestnojobremove) */
             rstop(&R);
@@ -3615,6 +3634,10 @@ int main(int argc, char **argv)
         int m = ecapply_mutant_parse(mutant), dm = m < 0 ? ecdigest_mutant_parse(mutant) : -1;
         if (dm > 0) { /* r8j's: digestskip (a replica's compare skipped) */
             ecdigest_mutant = dm;
+            m = 0;
+        }
+        if (m < 0 && !strcmp(mutant, "keepnoclock")) {
+            eckeep_mutant = ECKEEP_MUT_KEEPNOCLOCK;
             m = 0;
         }
         if (m < 0) {

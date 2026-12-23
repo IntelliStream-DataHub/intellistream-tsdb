@@ -78,6 +78,10 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   more than one WAL segment, or had also lost entries of `SERIES`, the volume could be left so that it did not open again.
   `tsdb_volume_resume` now refuses a volume whose reopen failed (`TSDB_ERR_INVALID`): its log and its threads are gone, only
   a reopen or a restart brings it back.
+- **Copies kept for a day were deleted at a restart** (clusters with erasure-coded storage). A replica keeps the files that a
+  settle replaced for a day (`settle_keep_s`), as a second copy to fall back on. After a restart it deleted at once those
+  that it had already compared with the settled data, because it worked out their time before it had set its clock. No rows
+  were lost by this.
 - **Built from source:** `make` in a directory that already held an older build could leave parts of `tsdbd` as they were, and
   the server then took good erasure-coded data for damaged. `make` now compiles those parts again when a header of the
   engine changes; for a `tsdbd` built that way before, run `make clean` once.
