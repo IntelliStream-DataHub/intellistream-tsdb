@@ -86,7 +86,10 @@ void mt_ref(memtable *m) { atomic_fetch_add(&m->refs, 1); }
 /* The series array of a memtable that sees a million series is 40 MB, and mt_reserve_to grows it under buf_lock, which
  * every append and lookup takes. realloc and the memset of the new tail touched every page there (about 9 ms, twice,
  * right after a flush began a new memtable and the first rows with high ids arrived); a mapping is zero already,
- * mremap moves page tables instead of copying, and the pages are touched one by one as series are added. */
+ * mremap moves page tables instead of copying, and the pages are touched one by one as series are added.
+ * Small pages only, and said so: where transparent huge pages are "always" (the default of RHEL and AlmaLinux) the kernel
+ * gives 2 MiB for the first touch of any 2 MiB of an anonymous mapping, asked or not. A few high series ids then made
+ * hundreds of MB resident, and each such touch cleared 2 MiB under buf_lock. mremap keeps the advice. */
 #define MT_S_MAP_MIN ((size_t)1 << 20)
 #define MT_PAGE ((size_t)4096)
 static size_t mt_s_bytes(uint32_t cap) { return ((size_t)cap * sizeof(mt_series) + MT_PAGE - 1) & ~(MT_PAGE - 1); }
@@ -115,6 +118,9 @@ static int mt_s_grow(memtable *m, uint32_t cap)
         } else {
             p = mmap(NULL, mt_s_bytes(cap), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (p != MAP_FAILED) {
+#ifdef MADV_NOHUGEPAGE
+                (void)madvise(p, mt_s_bytes(cap), MADV_NOHUGEPAGE); /* EINVAL: a kernel without huge pages */
+#endif
                 if (m->scap)
                     memcpy(p, m->s, (size_t)m->scap * sizeof *m->s);
                 free(m->s);

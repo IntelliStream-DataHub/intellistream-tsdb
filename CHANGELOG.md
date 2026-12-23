@@ -290,6 +290,12 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   thread closed the pool and a third had a query running, kept every Python thread waiting until that query was done.
 - **Pulsar sink, the README:** it said that a message delivered twice is always harmless. That is so for the series that the sink
   creates. A series made beforehand without unique timestamps counts such a point twice.
+- **Much more memory than planned on RHEL and AlmaLinux** (0.10.0 to 0.13.0). A database keeps a small record in memory for each
+  series that has rows not yet written to a file. The table of these records is mostly empty, and only the parts in use
+  should take memory. Linux can hand out memory in pieces of 2 MiB ("transparent huge pages") instead of 4 KiB, and on RHEL
+  and AlmaLinux it does so by default: 64 series spread over a large table took 122 MB there, now less than 1 MB. Each such
+  piece was also cleared while every other write waited. Other systems, and servers set to `madvise` as
+  docs/cluster-operations.md recommends, were not affected.
 - **Built from source:** `make` in a directory that already held an older build could leave parts of `tsdbd` as they were, and
   the server then took good erasure-coded data for damaged. `make` now compiles those parts again when a header of the
   engine changes; for a `tsdbd` built that way before, run `make clean` once.

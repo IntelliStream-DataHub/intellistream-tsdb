@@ -270,8 +270,9 @@ cgroup, so `nice` does not keep your work out of its way.
 - `src/part.c`: part files, the writer, atomic commits (intent files). `src/gindex.c`: the packed granule
   index (`gix_encode`, `gix_parse`; the readers `gx_*` and `gx_load` are inline in `internal.h`).
 - `src/insert.c`: sorting and writing batches. `src/memtable.c`: WAL and memtable. Nothing that holds `buf_lock` may
-  touch a large block of fresh memory (the series array is a lazily touched mapping, `mt_s_grow`, intentionally left
-  on 4 KiB pages without `MADV_HUGEPAGE` so sparse high-id writes never blow up RSS by 512x), and big buffers freed on
+  touch a large block of fresh memory (the series array is a lazily touched mapping, `mt_s_grow`, kept on 4 KiB
+  pages with `MADV_NOHUGEPAGE` so sparse high-id writes never blow up RSS by 512x, which merely not asking for huge pages
+  did not do where the kernel's setting is `always`, the default of RHEL and AlmaLinux), and big buffers freed on
   the flush path go through `tsdb_free_big` / `tsdb_zap_slices_pg` (`src/compat.h`, 2 MiB interior-aligned
   `MADV_DONTNEED` slices so THPs are zapped without splitting PMDs): a `munmap`
   or a memset of tens of MB stalls every append and lookup for ms (`tests/test_flush_tail.c`). `src/fno.c`: the `FNO` file (the
