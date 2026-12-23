@@ -119,6 +119,26 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   unfinished write was thrown away, or while another file of the same name was taking its place, could also be counted as
   there when it was not. And on the leader, when an old log file was removed at the very moment of the second settle, the
   file could go with it, and no server could be given a fresh copy of the volume until that part of the log was gone too.
+- **An acknowledged write could be lost when a damaged copy was replaced too early** (clusters with erasure-coded storage).
+  A server that finds its copy of a volume different from the others' stops using it and asks the leader for a fresh one.
+  It got one at once, as the leader's confirmed data stood at that moment. If the server had just confirmed a write that
+  was still on its way to the third server, the fresh copy did not hold that write, but the leader still counted the old
+  confirmation. If the leader and the third server then both went away, the write was lost.
+  A fresh copy is now taken only if it holds everything the server has confirmed. And when the leader changed while the
+  server was waiting, every request to the new leader was turned away until the server was restarted; that is fixed too.
+- **A volume with too few copies could stay read-only for good** (clusters). A volume can ask for a least number of
+  up-to-date copies (`min_isr`). When it has fewer, it takes no new writes, and a write that was under way gets its answer
+  only when enough copies are back. Such a waiting write also blocked the leader from making a fresh copy of the volume.
+  If a server needed a fresh copy to come back, both waited for each other until the leader was restarted. Now only the
+  answer waits, and the leader goes on with its work. The same server also gave up on a sender that had gone silent only
+  if it was still running normally; now it always does, and asks again. And if a copy was added to the volume or removed
+  from it while that server waited, every request it made was turned away until it was restarted. An insert sent a second
+  time with the same session number is also no longer told "done" while there are too few copies, and neither is
+  `tsdb cluster volume salvage`.
+- **A server could not be stopped while it salvaged a volume** (clusters with erasure-coded storage). When another copy of
+  the volume did not answer, `tsdb cluster volume salvage` waited for it, and a normal stop of the server (SIGTERM) waited
+  for the salvage, without an end. The stop now ends the wait, and the command reports that the outcome is unknown. The
+  server's log has a line with the position of each drop, so you can look it up afterwards.
 - **A copy that had been away for long could refuse to start for good** (clusters). A server that comes back asks the leader
   where its own log stops matching. If the leader had been rebuilt from a snapshot in the meantime, it no longer knew the
   time the returning server spoke of and answered as if the two had nothing in common. The returning copy of the volume

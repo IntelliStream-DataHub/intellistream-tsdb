@@ -56,7 +56,11 @@
 # install) addsnap; snapclosekeep (a removed replica's snapshot job left, its v1.snap with it) removesnap; after review: snapdropafter (a copy not installed removed by the worker after the volume went back:
 # the prepare's leftovers race it) and snapnofence (a copy below the receiver's fence installed) snapfence;
 # snapnoendafter (P not compared with the stopped driver's log end) snapcatch; snapdivlogend (a DIVERGED rebuild
-# compared with the log it replaces) snapdiverged; snapnoleftovers (no leftovers at prepare) snapkill; noenginepath
+# wants a copy above the log it replaces) snapdiverged; snapdivold (it takes one older than that log: an acknowledged
+# write lost) and snapdeadepoch (it asks a new leader with the epoch it stopped in) divergeack; snapnoheld (a leader below
+# min_isr cuts its snapshots below the commit point it holds back) and snapstopnostall (no stall timer for the transfer
+# of a stopped replica) divergeheld; snapsetfrozen (a stopped replica asks with the set it stopped with) divergeset;
+# snapnoleftovers (no leftovers at prepare) snapkill; noenginepath
 # (cvol_install refuses a refused volume with no engine) snaprefused; installhbok (heartbeat reports OK instead of
 # RECOVERING during an install/reopen) snapcatch. A floor below
 # P cannot be planted: replfile_save refuses a floor lowered, and the core
@@ -142,6 +146,11 @@ table=(
     "snapnoendafter|snapcatch|a replica in the ISR (installed a copy|took a copy at or below the log end its stopped driver)"
     "snapnofence|snapfence|the old leader's copy was installed on a receiver fenced at [0-9]+ above its epoch"
     "snapdivlogend|snapdiverged|the DIVERGED replica whose log reaches the leader's P (was not rebuilt|refused a copy as stale)"
+    "snapdivold|divergeack|an acknowledged write is gone: server [0-9]+ leads"
+    "snapdeadepoch|divergeack|every replica back in the ISR, A with a fresh copy"
+    "snapnoheld|divergeheld|every copy the leader offers ends before the log of the replica that diverged"
+    "snapstopnostall|divergeheld|the replica that diverged waits for a source that went silent"
+    "snapsetfrozen|divergeset|a replica that stopped before the replica set changed is not rebuilt"
     "snapnoleftovers|snapkill|after the crash at snap-halfswap the receiver (fetched a copy again|still has)|the receiver restarted after its crash joins the ISR"
     "noenginepath|snaprefused|never installed a snapshot via no-engine path"
     "installhbok|snapcatch|STATUS did not report CL_HEALTH_RECOVERING"

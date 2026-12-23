@@ -636,6 +636,7 @@ static int log_has(int i, const char *needle)
 
 static uint32_t isr_of(int via, const char *name, uint64_t *version);
 static void await_isr(int via, const char *name, uint32_t n, int ms, const char *what);
+static void touch_file(const char *path);
 static uint64_t tr_count(int i, int which);
 
 /* stops every live server in parallel (SIGTERM, status 0) and starts a new scenario in its own directory */
@@ -7770,8 +7771,10 @@ static void scen_minisr(void)
         if (u[0].reason != TSDB_WHY_UNREACHABLE)
             die("a write below min_isr was refused with reason %u, not UNREACHABLE", u[0].reason);
     }
-    if (rows_of(c, id) != 2)
-        die("the leader reads %d rows after the refused writes, not 2", rows_of(c, id));
+    /* three: the write that waits for its answer is committed (every member of the ISR has it), so it is read here as it
+     * is on the replicas; none of the refused ones is */
+    if (rows_of(c, id) != 3)
+        die("the leader reads %d rows after the refused writes, not 3", rows_of(c, id));
     { /* tsdbc_state always sends create = 1: for a name that has its code it is a read, served (fwd-series review) */
         uint32_t again = 0;
         if ((rc = tsdbc_state(c, stid, "running", &again)) != 0 || again != code)
@@ -9721,6 +9724,247 @@ static void scen_snapdiverged(void)
     rep_same(n, "snapdiverged: after a clean stop");
     printf("  a DIVERGED replica was rebuilt by a snapshot (also with its log at the leader's P), joined the ISR and"
            " holds the same %" PRIu64 " rows\n", n[0]);
+}
+
+/* divergeack (Specular D-4): a replica that has acknowledged a write turns DIVERGED while the leader still counts on
+ * that acknowledgement. It asks for a snapshot at once and must not take one that is older than its log: the leader's
+ * lies below the write as long as that is not committed. The replica opened again below what it had acknowledged, under
+ * the same instance id; the leader answered the write on the strength of the old acknowledgement, and a failover to
+ * that replica lost the row (mutant snapdivold).
+ * Three replicas and two witnesses; B's syncs are held, so the write stays unanswered with A's acknowledgement in; A
+ * diverges; B's syncs go on, the write is answered; the leader and B die. B is back and leads the next epoch: A, whose
+ * driver stopped in the old one, must ask the new leader with the new one, or it is refused for good (snapdeadepoch) */
+static int wal_holds_ts(int i, int64_t want);
+static void scen_divergeack(void)
+{
+    scenario("divergeack");
+    for (int i = 3; i < 5; i++) { /* a majority of the metadata group without L and B */
+        is_witness[i] = 1;
+        xargs[i] = "--peer-port 0";
+        char wdir[PATH_MAX + 160];
+        snprintf(wdir, sizeof wdir, "%s/n%d", base, i);
+        if (mkdir(wdir, 0755) != 0)
+            die("mkdir %s: %s", wdir, strerror(errno));
+    }
+    init_isr_lag_ms = 12000; /* room for a snapshot and the kills while the leader still has A in the ISR */
+    for (int i = 0; i < 5; i++) {
+        penv[i] = i < 3 ? "TSDB_REPLD_TEST=synchold,plantdiverge,noclock" : NULL;
+        start(i);
+    }
+    init_cluster(0, 600);
+    init_isr_lag_ms = 0;
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    unsigned want = 5;
+    await_view(0, p_voters, &want, "five voters (two witnesses)");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "da", 3, &num)) != 0 || num != 1)
+        die("volume add da: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "da", i, 1, 0);
+    struct meta_volume v;
+    if (!vol_rec(0, "da", &v))
+        die("no record of da");
+    int L = server_of(v.leader);
+    if (L < 0 || L > 2)
+        die("the leader of da is node %u", v.leader);
+    int A = (L + 1) % 3, B = (L + 2) % 3;
+    await_isr(L, "da", 3, 30000, "every replica in the ISR before the writes");
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "da", 30000);
+    int64_t t = 1000;
+    float val = 1;
+    uint64_t rows = 0;
+    for (int k = 0; k < 50; k++, rows++, t++)
+        if ((rc = tsdbc_insert_series(c, id, &t, &val, 1)) != 0)
+            die("a write with every replica up: %s", ers(rc));
+    if ((rc = tsdbc_flush(c)) != 0)
+        die("flush: %s", ers(rc));
+    tsdbc_close(c);
+
+    /* B's syncs held: the write is in every log, durable on L and A, and not committed */
+    char hold[PATH_MAX + 64];
+    server_dir(B, hold, sizeof hold);
+    snprintf(hold + strlen(hold), sizeof hold - strlen(hold), "/synchold");
+    FILE *fp = fopen(hold, "w");
+    if (!fp)
+        die("create %s", hold);
+    fclose(fp);
+    struct rep_writer w = {cports[L], id, 5000000, 1, 0, 0, 0, 0};
+    pthread_t th;
+    if (pthread_create(&th, NULL, rep_write_thread, &w) != 0)
+        die("pthread_create");
+    uint64_t t0 = now_ms();
+    while (!wal_holds_ts(A, 5000000) || !wal_holds_ts(B, 5000000)) {
+        if (now_ms() - t0 > 10000)
+            die("the write did not reach both replicas in 10 s");
+        usleep(5000);
+    }
+    usleep(200000); /* A's sync and its acknowledgement: a millisecond or two */
+    if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
+        die("the write was answered with B's sync held: %s", ers(w.rc));
+    if (isr_of(L, "da", NULL) != 3)
+        die("the ISR shrank before A diverged");
+
+    touch_plant(A, num);
+    await_log(A, "stopped: the volume is DIVERGED", 20000, "the planted DIVERGED did not stop A");
+    /* the first request is usually lost on a link still connecting, and repeated after 2 s */
+    int early = 0;
+    for (t0 = now_ms(); !(early = log_has(A, "snapshot installed: P")) &&
+                        !log_has(A, "is older than this stopped replica's log and is not taken");
+         usleep(20000))
+        if (now_ms() - t0 > 10000)
+            die("the DIVERGED replica was offered no snapshot in 10 s");
+    if (early)
+        usleep(500000); /* it opens again */
+    if (unlink(hold) != 0)
+        die("unlink %s", hold);
+    await_writer(&w, th, 5000, "the held write once B's syncs go on");
+    rows++;
+    uint32_t nisr = isr_of(L, "da", NULL);
+    stop(L, SIGKILL);
+    stop(B, SIGKILL);
+    if (nisr != 3)
+        die("the ISR had %" PRIu32 " members at the kill: the leader dropped A first, the test shows nothing", nisr);
+
+    /* A may be the leader now, if it still holds what it acknowledged; else nobody is until B is back */
+    int W = -1;
+    for (t0 = now_ms(); W < 0 && now_ms() - t0 < 12000; usleep(50000))
+        if (vol_rec(3, "da", &v) && v.leader == ids[A] && log_has(A, "leads epoch "))
+            W = A;
+    if (W < 0) {
+        start(B);
+        for (t0 = now_ms(); W < 0; usleep(50000)) {
+            if (vol_rec(3, "da", &v) && v.leader && v.leader != ids[L] && server_of(v.leader) == B &&
+                log_has(B, "leads epoch "))
+                W = B;
+            if (now_ms() - t0 > 30000)
+                die("B back with the acknowledged row was not promoted in 30 s (leader %u)", v.leader);
+        }
+    }
+    c = client(W);
+    tsdbc_set_retry(c, 20000);
+    int got = rows_of(c, id);
+    if ((uint64_t)got != rows)
+        die("an acknowledged write is gone: server %d leads and reads %d rows, not %" PRIu64 " (%s)", W, got, rows,
+            early ? "the DIVERGED replica had installed a snapshot while it was in the ISR" : "no early snapshot");
+    tsdbc_close(c);
+    start(L);
+    if (W == A)
+        start(B);
+    isr_settled(W, "da", 3, 60000, "every replica back in the ISR, A with a fresh copy");
+    c = client(W);
+    if ((rc = tsdbc_insert_series(c, id, &t, &val, 1)) != 0)
+        die("a write after A's rebuild: %s", ers(rc));
+    rows++;
+    tsdbc_close(c);
+    isr_settled(W, "da", 3, 60000, "the write is on every replica");
+    stop_all();
+    uint64_t wantr[REP_NAMES] = {rows, 0, 0, 0};
+    rep_same(wantr, "divergeack: after a clean stop");
+    printf("  a replica that diverged right after it acknowledged a write kept its old copy while it was in the ISR; "
+           "every server holds the same %" PRIu64 " rows\n", rows);
+}
+
+/* divergeheld (review of D-4): the replica that diverged after its acknowledgement is needed for min_isr. The leader's
+ * commit point passes the write once the silent replica has left the ISR, but it is held back from the writer, as the
+ * ISR is too small now. The leader's snapshots must go up to it all the same: the replica takes none that ends before
+ * its own log (divergeack), so it never came back, the ISR never grew, and the volume took no write any more (mutant
+ * snapnoheld). The first source goes silent after GO, still the leader: a replica that has stopped has no ticks, and
+ * must leave that source all the same (mutant snapstopnostall). */
+static void scen_divergeheld(void)
+{
+    scenario("divergeheld");
+    init_min_isr = 3;
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=synchold,plantdiverge,noclock,snapsrcstall,snapstallms=3000";
+        start(i);
+    }
+    init_cluster(0, 600);
+    init_min_isr = 0;
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "dh", 3, &num)) != 0 || num != 1)
+        die("volume add dh: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "dh", i, 1, 0);
+    struct meta_volume v = {0};
+    if (!vol_rec(0, "dh", &v) || v.min_isr != 3)
+        die("dh has no record or min_isr %" PRIu32 ", not 3", v.min_isr);
+    int L = server_of(v.leader);
+    if (L < 0 || L > 2)
+        die("the leader of dh is node %u", v.leader);
+    int A = (L + 1) % 3, B = (L + 2) % 3;
+    await_isr(L, "dh", 3, 30000, "every replica in the ISR before the writes");
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "dh", 30000);
+    int64_t t = 1000;
+    float val = 1;
+    uint64_t rows = 0;
+    for (int k = 0; k < 20; k++, rows++, t++)
+        if ((rc = tsdbc_insert_series(c, id, &t, &val, 1)) != 0)
+            die("a write with every replica up: %s", ers(rc));
+    tsdbc_close(c);
+
+    /* B's syncs held: A acknowledges the write, nobody commits it, and A diverges */
+    char hold[PATH_MAX + 64];
+    server_dir(B, hold, sizeof hold);
+    strcat(hold, "/synchold");
+    touch_file(hold);
+    struct rep_writer w = {cports[L], id, 5000000, 1, 0, 0, 0, 0};
+    pthread_t th;
+    if (pthread_create(&th, NULL, rep_write_thread, &w) != 0)
+        die("pthread_create");
+    for (uint64_t t0 = now_ms(); !wal_holds_ts(A, 5000000) || !wal_holds_ts(B, 5000000); usleep(5000))
+        if (now_ms() - t0 > 10000)
+            die("the write did not reach both replicas in 10 s");
+    usleep(200000); /* A's sync and its acknowledgement: a millisecond or two */
+    touch_plant(A, num);
+    await_log(A, "stopped: the volume is DIVERGED", 20000, "the planted DIVERGED did not stop A");
+    await_log(L, "below min_isr 3: writes are refused", 30000, "the silent replica left in the ISR");
+    for (uint64_t t0 = now_ms();; usleep(20000)) { /* B alone back would make the ISR whole while A is counted still */
+        int in = 0;
+        if (vol_rec(L, "dh", &v))
+            for (uint32_t k = 0; k < v.nisr; k++)
+                in |= v.isr[k] == ids[A];
+        if (!in)
+            break;
+        if (now_ms() - t0 > 30000)
+            die("the replica that diverged is still in the ISR after 30 s");
+    }
+    if (unlink(hold) != 0)
+        die("unlink %s", hold);
+    for (uint64_t t0 = now_ms(); !log_has(A, "snapshot installed: P"); usleep(50000)) {
+        if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
+            die("the write was answered below min_isr: %s", ers(w.rc));
+        if (now_ms() - t0 <= 40000)
+            continue;
+        if (log_has(L, "ignores GO (snapsrcstall)"))
+            die("the replica that diverged waits for a source that went silent, 40 s now");
+        die("every copy the leader offers ends before the log of the replica that diverged: not rebuilt in 40 s");
+    }
+    if (!log_has(L, "ignores GO (snapsrcstall)"))
+        die("no source went silent: the run shows nothing of the stall timer");
+    await_writer(&w, th, 30000, "the write held below min_isr, once the rebuilt replica is back");
+    rows++;
+    isr_settled(L, "dh", 3, 60000, "every replica back in the ISR");
+    c = client(L);
+    tsdbc_set_retry(c, 20000);
+    if ((rc = tsdbc_insert_series(c, id, &t, &val, 1)) != 0)
+        die("a write after the rebuild: %s", ers(rc));
+    rows++;
+    tsdbc_close(c);
+    isr_settled(L, "dh", 3, 60000, "the write is on every replica");
+    stop_all();
+    uint64_t wantr[REP_NAMES] = {rows, 0, 0, 0};
+    rep_same(wantr, "divergeheld: after a clean stop");
+    printf("  a replica that diverged was rebuilt with a write that its leader held back below min_isr, past a source that"
+           " went silent; the write was answered then\n");
 }
 
 /* snapkill: the receiver killed at snap-received (files in, nothing installed) and at snap-swapped (after the swap's
@@ -22271,6 +22515,63 @@ static void scen_addreplica(void)
            " rows the others hold\n", X, rows);
 }
 
+
+/* divergeset (review of D-4): the replica set changes while a replica is stopped (DIVERGED) and waits for its copy. Its
+ * thread applies no set change any more, and it went on asking with the version of the set it had stopped with: the
+ * leader refused every request as stale, and the replica was not rebuilt until its server was restarted (mutant
+ * snapsetfrozen). The first source goes silent after GO, so the stopped replica is there without a copy while a fourth
+ * member is added. */
+static void scen_divergeset(void)
+{
+    scenario("divergeset");
+    for (int i = 0; i < 4; i++)
+        penv[i] = "TSDB_REPLD_TEST=plantdiverge,snapsrcstall,snapstallms=4000";
+    struct meta_volume v;
+    int L = set_setup(4, &v, 0), X = -1, A = -1;
+    for (int i = 0; i < 4; i++) {
+        if (rep_index(&v, i) < 0)
+            X = i;
+        else if (i != L)
+            A = i;
+    }
+    if (X < 0 || A < 0)
+        die("plant has a replica on every server, or on its leader only");
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "plant", 30000);
+    int64_t t = 1000;
+    uint64_t rows = set_write(c, id, &t, 5, 1);
+    await_isr(0, "plant", 3, 10000, "every replica up");
+
+    touch_plant(A, 1);
+    await_log(A, "stopped: the volume is DIVERGED", 20000, "the planted DIVERGED did not stop the replica");
+    await_log(L, "ignores GO (snapsrcstall)", 20000, "the stopped replica's first request");
+    char res[512], op[64], line[128];
+    uint64_t sv0 = v.set_version;
+    snprintf(op, sizeof op, "add 1 %" PRIu32, ids[X]);
+    set_op(4, op, res, sizeof res);
+    if (!strstr(res, "proposed"))
+        die("add: %s", res);
+    await_member(0, "plant", X, 1, 4, 10000, &v);
+    if (log_has(A, "snapshot installed: P"))
+        die("the stopped replica had its copy before the set changed: the run shows nothing");
+    snprintf(line, sizeof line, "replica set version %" PRIu64 " -> %" PRIu64, sv0, v.set_version);
+    await_log_count(L, line, 1, 30000);
+    for (uint64_t t0 = now_ms(); !log_has(A, "snapshot installed: P"); usleep(50000))
+        if (now_ms() - t0 > 40000)
+            die("a replica that stopped before the replica set changed is not rebuilt: 40 s after the leader took the new"
+                " set");
+    await_isr(0, "plant", 4, 60000, "the rebuilt replica and the added one in the ISR");
+    rows += set_write(c, id, &t, 2, 0); /* committed by four */
+    if ((uint64_t)rows_of(c, id) != rows)
+        die("the leader reads %d rows, not %" PRIu64, rows_of(c, id), rows);
+    tsdbc_close(c);
+    stop_all();
+    uint64_t want[REP_NAMES] = {rows, 0, 0, 0};
+    int s[4] = {0, 1, 2, 3};
+    rep_same_on(s, 4, want, "divergeset: after a clean stop");
+    printf("  a replica that had stopped as DIVERGED was rebuilt although the replica set changed meanwhile: four members"
+           " with the same %" PRIu64 " rows\n", rows);
+}
 
 /* the lowest (lo) or highest WAL segment number in server i's v1 (UINT64_MAX / 0 when it has none). Position 1 (the
  * open marker of a young volume) need not be in segment 1: the open as the leader and the reopen as the writer each
@@ -41372,6 +41673,9 @@ static void scen_adopt(void)
  *       watchers {3, 4}. Write rows, kill & destroy both watchers (Raft keeps 3/3 quorum), run `volume salvage`:
  *       prints whole log group destroyed and the unaccounted positions above the last settled object. */
 #ifdef TSDB_EC
+/* The server that leads `vname` now: the one the record names, once it has said so in its log since its last start. (A
+ * log goes on across restarts, and a server that led epoch E before one can not lead it again: it resigns. Its old line
+ * made the caller send a salvage to a server that was not the leader yet.) */
 static int salvage_leader_of(const char *vname, uint32_t num, int via, struct meta_volume *out)
 {
     for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -41380,7 +41684,7 @@ static int salvage_leader_of(const char *vname, uint32_t num, int via, struct me
             if (s >= 0 && pids[s] > 0 && !stopped[s]) {
                 char lead[96];
                 snprintf(lead, sizeof lead, "volume %" PRIu32 ": leads epoch %" PRIu64 " ", num, out->epoch);
-                if (log_has(s, lead))
+                if (log_count_from(s, lead, log_mark[s]))
                     return s;
             }
         }
@@ -41489,11 +41793,13 @@ static void scen_salvage(void)
         }
         xargs[i] = xa[i];
         snprintf(penv_buf[i], sizeof penv_buf[i],
-                 "TSDB_SETTLE_HOLD=%s TSDB_ECGC_TEST=poll_ms=200,lifetime_s=0", hold_path);
+                 "TSDB_SETTLE_HOLD=%s TSDB_ECGC_TEST=poll_ms=200,lifetime_s=0 TSDB_REPLD_TEST=synchold", hold_path);
         penv[i] = penv_buf[i];
         start(i);
     }
+    init_isr_lag_ms = 60000; /* step 11: the silent replica stays in the ISR until the leader has stopped */
     init_cluster(0, 600);
+    init_isr_lag_ms = 0;
     for (int i = 1; i < 4; i++)
         node_add(0, i);
     unsigned three = 3;
@@ -41584,6 +41890,41 @@ static void scen_salvage(void)
     int settled_ec = salvage_ec_parts(sv_nvme[L], num);
     printf("  phase 1: settled %d full-width 2+1 .ec parts (%d chunks on 3 stores)\n", settled_ec,
            salvage_chunks(sv_hdd, 4, num));
+
+    /* sv21b, of the same servers, with one old day: for step 11 */
+    uint32_t numb = 0;
+    for (uint64_t t0 = now_ms(); (rc = vol_add_ec(0, "sv21b", 0, 2, 1, &numb, etxt, sizeof etxt)) != 0; usleep(100000))
+        if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+            die("salvage: ec=2+1 add sv21b: %s (%s)", cluster_strerror(rc), etxt);
+    struct meta_volume evb;
+    int Lb = salvage_leader_of("sv21b", numb, 0, &evb);
+    await_isr(0, "sv21b", 2, 30000, "sv21b ISR=2");
+    if (evb.nrep != 2)
+        die("salvage: sv21b has %u log replicas, wanted 2", evb.nrep);
+    tsdbc_close(c);
+    c = client(Lb);
+    tsdbc_set_retry(c, 30000);
+    tsdb_sid s_b = ecb_series(c, "sv.b", "sv21b");
+    for (size_t j = 0; j < NROWS; j++)
+        tsbuf[j] = day0 + (int64_t)j * 1000LL; /* the values: day 1's */
+    for (size_t off = 0; off < NROWS; off += 2000) {
+        if (off == NROWS / 2)
+            usleep(400000); /* two flushes, as above */
+        size_t cnt = NROWS - off < 2000 ? NROWS - off : 2000;
+        if ((rc = tsdbc_insert_series(c, s_b, tsbuf + off, vbuf + off, cnt)) != 0)
+            die("salvage: insert into sv21b: %s", ers(rc));
+    }
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        int ec0 = salvage_ec_parts(sv_nvme[R0], numb), ec1 = salvage_ec_parts(sv_nvme[R1], numb);
+        if (ec0 >= 1 && ec1 >= 1 && salvage_live_parts(sv_nvme[R0], numb) == 0 &&
+            salvage_live_parts(sv_nvme[R1], numb) == 0 && salvage_chunks(sv_hdd, 4, numb) == ec0 * 3)
+            break;
+        if (now_ms() - t0 > 120000)
+            die("salvage: sv21b did not settle in 120 s (ec=%d/%d)", ec0, ec1);
+    }
+    tsdbc_close(c);
+    c = client(L);
+    tsdbc_set_retry(c, 30000);
 
     /* Hold further settles, then write young data into a fresh partition (stays as unsettled .part / WAL). */
     touch_file(hold_path);
@@ -41858,6 +42199,48 @@ static void scen_salvage(void)
     free(tsbuf);
     free(vbuf);
     printf("  after salvage + GC + restart: lost keys gone on all members, young + new writes intact (ok)\n");
+
+    /* 11. A stop of the leader while a salvage waits for a silent replica (its syncs are held; isr_lag_ms keeps it in the
+     * ISR for a minute): the marker is in the log and can not reach its commit point. The stop waits for the salvage, and
+     * nothing would end that wait once the cluster thread is gone: the server hung on SIGTERM for as long as the replica
+     * was silent (repld_end_waits; mutant TSDB_CVOL_MUTANT=salvagestop). The operator is told that the outcome is
+     * unknown, never "dropped". (A salvage that is committed but not answered, below min_isr: test_eccold salvage; here
+     * min_isr is 1.) */
+    await_isr(R0, "sv21b", 2, 60000, "sv21b ISR=2 before its salvage");
+    Lb = salvage_leader_of("sv21b", numb, R0, &evb);
+    int Fb = Lb == R0 ? R1 : R0;
+    if (salvage_ec_parts(sv_nvme[Lb], numb) < 1)
+        die("salvage: sv21b lost its settled part before its salvage");
+    char synchold[PATH_MAX + 160], pb[META_ADDR_MAX], marked[64];
+    snprintf(synchold, sizeof synchold, "%s/synchold", sv_nvme[Fb]);
+    touch_file(synchold);
+    peer_of(Lb, pb, sizeof pb);
+    snprintf(args, sizeof args, "cluster volume salvage %s sv21b --secret-file %s", pb, secret_path);
+    FILE *cf = cli_start(args);
+    snprintf(marked, sizeof marked, "/v%" PRIu32 ": salvage: the drop of ", numb); /* sv21's salvage has such a line too */
+    await_log(Lb, marked, 30000, "sv21b's salvage in the log");
+    struct pollfd cp = {.fd = fileno(cf), .events = POLLIN};
+    if (poll(&cp, 1, 500) != 0) {
+        size_t k = fread(out, 1, sizeof out - 1, cf);
+        out[k] = '\0';
+        die("salvage: the operator was answered before the replica had the drop: %s", out);
+    }
+    if (salvage_ec_parts(sv_nvme[Lb], numb) < 1)
+        die("salvage: sv21b's part was dropped before the replica had the marker");
+    signal_child(pids[Lb], SIGTERM);
+    int wst = 0;
+    pid_t wp = 0;
+    for (uint64_t t0 = now_ms(); (wp = waitpid(pids[Lb], &wst, WNOHANG)) == 0; usleep(20000))
+        if (now_ms() - t0 > 30000) /* THE CHECK: below isr_lag_ms */
+            die("salvage: server %d does not stop: its salvage still waits for the silent replica", Lb);
+    if (wp != pids[Lb] || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0)
+        die("salvage: server %d did not stop cleanly on SIGTERM (status 0x%x)", Lb, wst);
+    pids[Lb] = 0;
+    if (cli_finish(cf, out, sizeof out) == 0 || strstr(out, "dropped"))
+        die("salvage: the operator was told that sv21b's salvage succeeded: %s", out);
+    if (unlink(synchold) != 0)
+        die("unlink %s", synchold);
+    printf("  a salvage that waits for a silent replica: the leader stops, the operator is not told \"dropped\" (ok)\n");
 
     /* Phase 2: whole log group destroyed (5 nodes: 3 voters 0..2 hdd-only, 2 watchers 3..4 nvme+hdd; log group of 2+1
      * lands on {3, 4}; destroy both -> Raft keeps 3/3 quorum -> volume salvage reports unaccounted log positions). */
@@ -52334,7 +52717,7 @@ int main(int argc, char **argv)
                {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
-               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
+               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
                {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
                {"leasedown", scen_leasedown}, {"leasequorum", scen_leasequorum}, {"hardslot", scen_hardslot},
                {"repcheck", scen_repcheck}, {"rdma", scen_rdma}, {"openfast", scen_openfast},

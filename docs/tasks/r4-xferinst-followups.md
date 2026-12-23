@@ -16,7 +16,7 @@ in `tests/repld_mutants.sh`.
 Fixed: `demote()` (`server/repld.c`) marks `rv->demote_failed = 1` when reopening as a replica fails after freeing the
 old core. Once the failed replica is removed from the ISR, `vol_main()` calls `rsnap_rebuild()` (using `rv->rec.epoch`
 when `!rv->core`), and `w_install()` / `repld_close_end()` treat the out-of-ISR failed-demote log as replaceable
-(`log_end = 0`, matching DIVERGED rebuilds; `snap_install` still enforces `P >= keep.floor` from `REPL` on disk) so
+(`log_end = 0`, as DIVERGED rebuilds did until 2026-12-23, see design-cluster.md 8.1 step 3; `snap_install` still enforces `P >= keep.floor` from `REPL` on disk) so
 the replica recovers cleanly without a restart. Covered by `test_cluster snaprefused` Part 2.
 
 ## A swap that is done but whose cleanup failed counts as failed — Done

@@ -163,7 +163,8 @@ struct rvol {
     uint32_t fence_from; /* the Raft leader whose FENCE the core is answering (its reply goes there) */
     /* min_isr after the append: a write admitted while the ISR was large enough, whose commit point is reached only
      * after a shrink below min_isr, is not acknowledged (the core's REPLY waits the same way, but the writer's waiters
-     * go by APPLY): the commit point is held here and handed to the engine once the ISR is back at min_isr */
+     * go by APPLY): the engine is told of the commit point at once (eng_leader_commit_held) and may answer up to it
+     * only when the ISR is back at min_isr; until then the position is kept here */
     uint64_t held_commit;
     uint64_t hold_pos; /* TSDB_REPLD_TEST=applyhold: the highest APPLY position held back (0: none) */
     int short_said;
@@ -257,7 +258,7 @@ enum {
     RM_SNAPDROPAFTER,    /* snapinst_run.c: a copy not installed is left for w_drop, after the volume went back (F1) */
     RM_SNAPNOENDAFTER,   /* snapinst_run.c: P is not compared with the log end the closed driver left */
     RM_SNAPNOFENCE,      /* rsnap.c, snapinst_run.c: a copy of an epoch below the receiver's fence is installed */
-    RM_SNAPDIVLOGEND,    /* rsnap.c, repld.c: a DIVERGED rebuild compares P with the log end it replaces */
+    RM_SNAPDIVLOGEND,    /* repld.c: a DIVERGED rebuild wants a P above the log end it replaces, as a running replica does */
     RM_SNAPNOLEFTOVERS,  /* snapinst.c: what an install left at a crash is not finished or undone at prepare */
     RM_NOMSGCHECK,       /* repld.c: a peer message is handed to the core unchecked (msg_refused: metadata-only types,
                           * an ACK beyond the log, records unlike their descriptors) */
@@ -274,6 +275,11 @@ enum {
     RM_FULLAFTERADMIT,   /* r9-full: refuses FULL after WAL append/commit instead of before (full) */
     RM_YOUNGLB,          /* r12-young: damaged follower leaves ISR even when (nisr - 1) < min_isr (youngscrub) */
     RM_SHIPDEAD,         /* bulk_out queues part files to a non-ISR replica whose link is down (shipdown) */
+    RM_SNAPDIVOLD,       /* repld.c: a DIVERGED replica takes a copy older than what it acknowledged (divergeack) */
+    RM_SNAPDEADEPOCH,    /* rsnap.c: a DIVERGED replica asks with the epoch it stopped in, not the record's (divergeack) */
+    RM_SNAPNOHELD,       /* repld.c: a commit point held below min_isr is not told to the snapshot's cut (divergeheld) */
+    RM_SNAPSTOPNOSTALL,  /* rsnap.c: a replica that has stopped waits for ever for a source that stalls (divergeheld) */
+    RM_SNAPSETFROZEN,    /* rset.c: a replica that has stopped asks with the replica set it stopped with (divergeset) */
     RM_HISTDROP          /* the oldest epoch is forgotten once there are as many as REPL stores (manyepochs) */
 };
 
@@ -386,6 +392,7 @@ struct repld_g {
 #define rec_set rd_rec_set
 #define drain rd_drain
 #define vol_fail rd_vol_fail
+#define log_end_of rd_log_end_of
 
 extern struct repld_g G;
 
@@ -408,6 +415,9 @@ void rec_set(struct rvol *rv, const struct cluster_vol_rec *r);
 void drain(struct rvol *rv);
 /* the volume stops: reported LOCAL_FAULT, quiesced (rv->mu held) */
 void vol_fail(struct rvol *rv, const char *why);
+/* what a snapshot that is to replace the volume's log is compared with (rv->mu held; repld_end_refuses) */
+struct repld_end; /* repld.h */
+void log_end_of(const struct rvol *rv, struct repld_end *e);
 
 /* Internal helper (repld.c -> rsnap.c): ensure peerlink and peer entry exist for all replicas in `r`. */
 int repld_ensure_links(const struct cluster_vol_rec *r);

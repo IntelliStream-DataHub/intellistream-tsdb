@@ -2788,6 +2788,8 @@ static void exec(struct rvol *rv, struct repl_action *a)
             if (isr_short_locked(rv) && G.mutant != RM_ACKBELOWMINISR) {
                 if (a->pos > rv->held_commit)
                     rv->held_commit = a->pos; /* handed over by isr_meta once the ISR is back at min_isr */
+                if (G.mutant != RM_SNAPNOHELD)
+                    eng_leader_commit_held(db, a->pos); /* the engine and its snapshots go on; the answers wait */
                 break;
             }
             crash_point(CP_ACKED_BEFORE_OK); /* the replicas acknowledged; no client has its answer yet */
@@ -3005,8 +3007,8 @@ void rec_set(struct rvol *rv, const struct cluster_vol_rec *r)
 }
 
 /* After a META on the writer (rv->mu held): says when the ISR fell below min_isr and when it is back, and hands a
- * held commit point to the engine once it is (every member of the larger ISR has the held positions: the core grows
- * the ISR only by a member at the commit point). */
+ * held commit point to the engine once it is, which lets the answers go (every member of the larger ISR has the held
+ * positions: the core grows the ISR only by a member at the commit point). */
 static void isr_meta(struct rvol *rv)
 {
     if (rv->mode != M_WRITER || rv->failed)
@@ -3490,6 +3492,32 @@ static int demote_fn(void *ctx, struct eng **old, struct eng **neu)
     return replica_demote(old, dc->floor, demote_between, neu);
 }
 
+/* A failed step-down has no core, so no log end to compare with: its log, a former leader's, is replaced whole once the
+ * record has the replica out of the ISR, and by nothing before (unknown). A DIVERGED replica keeps its core, which
+ * nothing moves any more: the end and the epoch of the log it stopped with, at or above all that it acknowledged. */
+void log_end_of(const struct rvol *rv, struct repld_end *e)
+{
+    *e = (struct repld_end){.pos = REPLD_END_UNKNOWN};
+    if (!rv->core) {
+        if (rv->failed && rv->demote_failed && !rset_in_isr(rv))
+            *e = (struct repld_end){.whole = true};
+        return;
+    }
+    e->pos = repl_durable_end(rv->core);
+    e->whole = rv->failed && rv->div_rebuild && G.mutant != RM_SNAPDIVLOGEND;
+    for (size_t i = 0; i < rv->nhist && rv->hist[i].start <= e->pos; i++)
+        e->epoch = rv->hist[i].epoch;
+    if (e->whole && G.mutant == RM_SNAPDIVOLD)
+        e->pos = e->epoch = 0;
+}
+
+int repld_end_refuses(const struct repld_end *e, uint64_t p, uint64_t p_epoch)
+{
+    if (e->pos == REPLD_END_UNKNOWN)
+        return 1;
+    return e->whole ? !repl_log_as_new(p_epoch, p, e->epoch, e->pos) : p <= e->pos;
+}
+
 /* The core stepped down (a FENCE or REFUSE with a higher epoch, a REPLY REPL_MOVED; design-cluster.md 6.3) while this
  * node was the writer or promoting: the writer is deposed (its waiting writers end indeterminate, D12: tsdbd closes
  * their connections; new writes are refused), its engine closed without a flush and the directory opened as a replica,
@@ -3498,14 +3526,6 @@ static int demote_fn(void *ctx, struct eng **old, struct eng **neu)
  * of across the swap and the core's build (both read the engine: buf_lock is above rv->mu). While it runs rv->core is
  * NULL: op_admit refuses, op_synced and the heartbeat's ISR requests skip it, and the engine is a replica's from the
  * swap on, which calls no jr hook. */
-static int rvol_in_isr(const struct rvol *rv)
-{
-    for (uint32_t k = 0; k < rv->rec.nisr; k++)
-        if (rv->rec.isr[k] == G.self)
-            return 1;
-    return 0;
-}
-
 static void demote(struct rvol *rv)
 {
     struct repl *old = rv->core;
@@ -4236,6 +4256,11 @@ void repld_init(tsdb *t, const char *dir)
                : !strcmp(mu, "snapnoendafter") ? RM_SNAPNOENDAFTER
                : !strcmp(mu, "snapnofence")    ? RM_SNAPNOFENCE
                : !strcmp(mu, "snapdivlogend")  ? RM_SNAPDIVLOGEND
+               : !strcmp(mu, "snapdivold")     ? RM_SNAPDIVOLD
+               : !strcmp(mu, "snapdeadepoch")  ? RM_SNAPDEADEPOCH
+               : !strcmp(mu, "snapnoheld")     ? RM_SNAPNOHELD
+               : !strcmp(mu, "snapstopnostall") ? RM_SNAPSTOPNOSTALL
+               : !strcmp(mu, "snapsetfrozen")  ? RM_SNAPSETFROZEN
                : !strcmp(mu, "snapnoleftovers") ? RM_SNAPNOLEFTOVERS
                : !strcmp(mu, "snapstalekeep")  ? RM_SNAPSTALEKEEP
                : !strcmp(mu, "snapkeepdiverged") ? RM_SNAPKEEPDIVERGED
@@ -4892,10 +4917,10 @@ int repld_close(uint32_t v)
     return rc;
 }
 
-int repld_close_end(uint32_t v, uint64_t *log_end)
+int repld_close_end(uint32_t v, struct repld_end *end)
 {
-    if (log_end)
-        *log_end = REPLD_END_UNKNOWN;
+    if (end)
+        *end = (struct repld_end){.pos = REPLD_END_UNKNOWN};
     pthread_mutex_lock(&G.mu);
     struct rvol *rv = NULL;
     for (uint32_t i = 0; i < G.nvols && !rv; i++)
@@ -4929,14 +4954,10 @@ int repld_close_end(uint32_t v, uint64_t *log_end)
         if (rv->isr_full)
             __atomic_add_fetch(&G.nfull_isr, -1, __ATOMIC_RELEASE);
         rv->isr_full = 0;
-        /* the driver is joined: nothing appends from here on, so this end is the one an install must stay above (a
-         * DIVERGED replica's log, or a failed-demote replica already out of the ISR, is replaced whole: 0, while
-         * snap_install still enforces P >= keep.floor from REPL on disk) */
-        if (log_end && rv->failed &&
-            ((rv->div_rebuild && G.mutant != RM_SNAPDIVLOGEND) || (rv->demote_failed && !rvol_in_isr(rv))))
-            *log_end = 0;
-        else if (log_end && rv->core)
-            *log_end = repl_durable_end(rv->core);
+        /* the driver is joined: nothing appends from here on, so this end is the one the install compares with
+         * (repld_end_refuses; snap_install also enforces P >= keep.floor from REPL on disk) */
+        if (end)
+            log_end_of(rv, end);
         pthread_mutex_unlock(&rv->mu);
         say("volume %" PRIu32 ": driver stopped (the replica is closed)", v);
     }
@@ -4974,6 +4995,22 @@ void repld_wake_vol(uint32_t v)
         return;
     post(rv, IN_WAKE, 0, NULL, 0);
     vol_put(rv);
+}
+
+void repld_end_waits(void)
+{
+    for (uint32_t i = 0;; i++) { /* the manager may still unlist a volume: one passed over is found by the next call */
+        pthread_mutex_lock(&G.mu);
+        const bool more = i < G.nvols;
+        const uint32_t vol = more ? G.vols[i]->number : 0;
+        pthread_mutex_unlock(&G.mu);
+        if (!more)
+            break;
+        struct eng *db = tsdb_cvol_ref(G.t, vol);
+        if (db && eng_jr(db)) /* a leader's */
+            eng_leader_depose(db);
+        tsdb_cvol_unref(&db);
+    }
 }
 
 void repld_stop(void)

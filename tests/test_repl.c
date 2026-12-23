@@ -26,6 +26,7 @@
  *               nothing unapplied (idle when it went away) it takes such an append, whose epoch the leader does not
  *               know, for what it is (MUT(71): it stopped as "the log differs"), and goes on from the log where the
  *               leader's begins right behind its own.
+ *   log_as_new  which of two logs may replace the other: the last epoch decides, then the end
  *   idle_shrink a member that stops acknowledging leaves the ISR after isr_lag although nothing is written (MUT(40):
  *               only a member behind the log end isr_lag ago went, so an idle volume kept a dead member, and min_isr
  *               never refused), and stays out until it answers again (MUT(67): its last match was enough, so it
@@ -541,6 +542,28 @@ static void below_start(void)
         CHECK(repl_failed(r), "%s of another epoch at the log start was accepted", k ? "a prev_pos" : "a record");
         repl_free(r);
     }
+}
+
+/* Which of two logs may replace the other (repl_log_as_new, asked before a snapshot replaces the log of a replica that
+ * has stopped): the last epoch decides, the length only within one epoch. */
+static void log_as_new(void)
+{
+    static const struct {
+        uint64_t epoch, end, than_epoch, than_end;
+        int as_new;
+        const char *what;
+    } t[] = {
+        {3, 52, 3, 53, 0, "a copy one record short of an acknowledged one, in the same epoch"},
+        {3, 53, 3, 53, 1, "a copy that ends where the log does"},
+        {3, 54, 3, 53, 1, "a longer copy of the same epoch"},
+        {4, 54, 3, 90, 1, "a shorter copy of a later epoch: the longer log's tail was never committed"},
+        {2, 90, 3, 53, 0, "a longer copy of an older epoch: it may lack what the later epoch wrote"},
+        {1, 1, 0, 0, 1, "any copy against an empty log"},
+        {0, 0, 0, 0, 1, "an empty copy against an empty log"},
+    };
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++)
+        CHECK(!repl_log_as_new(t[i].epoch, t[i].end, t[i].than_epoch, t[i].than_end) == !t[i].as_new,
+              "%s is %s", t[i].what, t[i].as_new ? "refused" : "taken");
 }
 
 /* A replica that was away while the rest went through epochs 3 and 4 and through a snapshot: the leader's log starts at
@@ -2337,6 +2360,7 @@ int main(int argc, char **argv)
     follower_damage();
     below_start();
     old_epoch();
+    log_as_new();
     open_hold();
     cut_applied();
     sync_cut();

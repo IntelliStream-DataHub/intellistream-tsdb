@@ -5762,10 +5762,8 @@ int eng_series_set_summary(eng *db, uint32_t sid, const tsdb_summary_policy *pol
     return leader_outcome(db, worked, series_set_summary_impl(db, sid, pol, false, 0));
 }
 
-int eng_series_summary_lock_iv(eng *db, uint32_t sid, int64_t locked_iv)
+static int series_summary_lock_impl(eng *db, uint32_t sid, int64_t locked_iv)
 {
-    if (!db || locked_iv <= 0)
-        return TSDB_ERR_INVALID;
     int stype = eng_series_type(db, sid);
     if (stype < 0)
         return TSDB_ERR_NOTFOUND;
@@ -5845,6 +5843,15 @@ int eng_series_summary_lock_iv(eng *db, uint32_t sid, int64_t locked_iv)
 out_unlock:
     pthread_mutex_unlock(&db->lossy_lock);
     return rc;
+}
+
+/* Its only caller (an import) refuses a leader's engine; the last step is the same as its neighbours' all the same */
+int eng_series_summary_lock_iv(eng *db, uint32_t sid, int64_t locked_iv)
+{
+    if (!db || locked_iv <= 0)
+        return TSDB_ERR_INVALID;
+    const bool worked = eng_check(db) == 0;
+    return leader_outcome(db, worked, series_summary_lock_impl(db, sid, locked_iv));
 }
 
 int eng_series_summary_get(eng *db, uint32_t sid, tsdb_summary_policy *out)

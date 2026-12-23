@@ -111,7 +111,9 @@ enum { MUT_NONE = 0, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MARKER_ROWS, MUT_
        MUT_LEADER_NAME_PID, MUT_REPLICA_CUT_SHARED, MUT_REPLICA_APPLY_SHARED, MUT_REPLICA_OPEN_SHARED,
        MUT_REPLICA_STAGE_UNSEEN, MUT_LEADER_DROP_SHARED, MUT_LEADER_DROP_PENDING, MUT_LEADER_RELINK,
        MUT_REPLICA_STAGE_STALE, MUT_LEADER_PEND_LATE, MUT_LEADER_POS_LEFT, MUT_LEADER_MARKED_GOES_ON,
-       MUT_LEADER_MARKED_RC, MUT_LEADER_PREPARE_LATE, MUT_SPLIT_REFUSED, MUT_MANIFEST_RC };
+       MUT_LEADER_MARKED_RC, MUT_LEADER_PREPARE_LATE, MUT_SPLIT_REFUSED, MUT_MANIFEST_RC,
+       MUT_LEADER_ONE_POINT, MUT_LEADER_ANSWER_HELD, MUT_LEADER_BATCH_ANSWER, MUT_LEADER_SEEN_HELD,
+       MUT_LEADER_SALVAGE_ANSWER };
 extern int eng_test_mutant;
 /* tests: the next allocation of this step (TF_*; TF_NONE: none) of an operation of engine eng_test_fail_db fails, once.
  * The engine is named because a harness applies a leader's records to a replica on the leader's own thread. Set the
@@ -2073,7 +2075,8 @@ int leader_marked(struct eng *db, int rc, const char *what);
 /* The same rule for a call whose steps fail the engine by themselves and know only "I/O error" (the appends to SERIES,
  * STATES and LOSSY, whose marker lies some calls below). `worked`: eng_check() was 0 when the call began. A leader's
  * engine that failed during the call may have failed behind the call's committed marker, so its TSDB_ERR_IO is
- * TSDB_ERR_INDETERMINATE; every other code, and a call on an engine that had failed before, stays what it is. */
+ * TSDB_ERR_INDETERMINATE; every other code, and a call on an engine that had failed before, stays what it is.
+ * It is the last step of these calls, so it is also where their answer waits (leader_answer). */
 int leader_outcome(struct eng *db, bool worked, int rc);
 /* JR_RETENTION's `arg`, under ret_lock: the record that goes to RETENTION at `off` once its marker is committed */
 struct jr_ret_arg {
@@ -2177,6 +2180,31 @@ int eng_leader_attach(struct eng *db, const struct jr_ops *ops);
  * lease. A hint only (the admit itself decides); takes no engine lock. */
 int eng_leader_admits(struct eng *db);
 void eng_leader_commit(struct eng *db, uint64_t pos);
+/* Two points, the same but for a leader whose ISR is below min_isr. The commit point (lead_commit) is what the whole
+ * ISR holds: the engine's own work goes by it, as every replica's does (rows become visible, memtables are flushed,
+ * dictionary records are written, a snapshot is cut there). The answer point (lead_ack) is how far clients may be told
+ * "done". eng_leader_commit moves both; eng_leader_commit_held moves the first alone, and the eng_leader_commit that
+ * follows once the ISR is back at min_isr lets the answers go.
+ * No engine lock is held while an answer waits, and this is why there are two: the ISR may come back only through a
+ * snapshot, whose cut takes flush_lock and every dictionary's lock. While one point served for both, a flush, a drop or
+ * a new series that waited below min_isr held one of those locks, and no snapshot could be made until the leader was
+ * restarted; and one cut at the answer point ended before what a stopped (DIVERGED) replica had acknowledged, which
+ * takes no such copy. */
+void eng_leader_commit_held(struct eng *db, uint64_t pos);
+/* A call that appended records up to pos and saw them committed, and whose client is told so, notes it here (this
+ * thread, this engine); the last step of the call, with every engine lock let go of, passes its result through
+ * leader_answer: a success waits for the answer point (0, or TSDB_ERR_INDETERMINATE once the leader is deposed or the
+ * engine failed), anything else is returned at once. A call that noted nothing (a read of a name that exists, any
+ * engine that is not a leader's) is never held. leader_owed_take is for a write that another thread carried out
+ * (insert.c, p2_run_batch): that thread takes the position and the write's own thread notes it. */
+void leader_owe(struct eng *db, uint64_t pos);
+uint64_t leader_owed_take(struct eng *db);
+int leader_answer_owed(struct eng *db, int rc);
+static inline int leader_answer(struct eng *db, int rc);
+/* The answer to an idempotent write whose session record says that it was done: 0, or TSDB_ERR_UNAVAILABLE while a
+ * leader would not take it as a new write. A record that a restarted leader replayed says "committed", which below
+ * min_isr is less than an answer promises; the client asks again. */
+int leader_seen(struct eng *db);
 uint64_t eng_wal_durable_fno(struct eng *db);
 void eng_leader_depose(struct eng *db);
 /* The driver's replay floor (repl_replay_floor; 0: unknown): no replica may replay a position below it. A partition-class
@@ -2778,6 +2806,7 @@ struct eng {
     uint64_t idle_rows, idle_seq; /* the flusher's: the active memtable as it last saw it changed (rows, wal_seq) */
     int64_t idle_since;      /* and when (mono ms) */
     atomic_uint_fast64_t lead_commit; /* with jr: the commit point (eng_leader_commit), a position */
+    atomic_uint_fast64_t lead_ack;    /* with jr: the answer point (eng_leader_commit_held), at or below lead_commit */
     atomic_bool lead_deposed;         /* with jr: eng_leader_depose was called */
     pthread_mutex_t lead_mu;          /* a leaf: waits for the commit point (lead_cv), its moves, depose, eng_fail */
     pthread_cond_t lead_cv;
@@ -3010,6 +3039,9 @@ uint64_t jr_part_pos(struct eng *db);
  * (repld.c's admithold holds the admit of one kind) */
 extern __thread uint16_t eng_admit_marker;
 static inline const struct jr_ops *eng_jr(struct eng *db) { return __atomic_load_n(&db->jr, __ATOMIC_ACQUIRE); }
+/* Every write of every engine ends here, a plain engine's one-row insert of some 70 ns too: only a leader's looks for
+ * what it noted (leader_owe). An engine that is a leader's stays one (db->jr is set once), so no note is missed. */
+static inline int leader_answer(struct eng *db, int rc) { return eng_jr(db) ? leader_answer_owed(db, rc) : rc; }
 static inline uint64_t eng_visible(struct eng *db)
 {
     uint64_t v = db->wal_enabled && db->opt.wal_sync_ms == 0 ? atomic_load(&db->wal_durable) : UINT64_MAX;
@@ -3180,6 +3212,7 @@ void lw_leave_batch(struct eng *db, lw_fence **fs, size_t n);
 void lw_fence_free(lw_fence *f);
 struct jr_p2_group *jr_p2_group_new(void);
 void jr_p2_group_free(struct jr_p2_group *g);
+size_t jr_p2_test_queued(struct jr_p2_group *g); /* tests: the large inserts that wait to be committed by another's thread */
 int part_list_push(part_list *l, part *p);
 int parts_publish(struct eng *db, part **ps, size_t n);
 

@@ -67,13 +67,15 @@ int cvol_vol_has_lost_ec(uint32_t v);
 struct snap_ident;
 /* The install of a received snapshot of replicated volume v (server/snapinst.c; the snapshot worker, no lock held; R4
  * D5, D6): takes the volume from the manager (requests UNAVAILABLE RECOVERING), stops its driver and closes its engine
- * when one is open, then calls fn(ctx, id, had_engine, log_end) with the identity REPL carries (the record's) and the
- * stopped driver's log end (repld_close_end; REPLD_END_UNKNOWN with no engine or no core), and hands the
+ * when one is open, then calls fn(ctx, id, had_engine, end) with the identity REPL carries (the record's) and the
+ * end of the stopped driver's log (repld_close_end; its pos is REPLD_END_UNKNOWN with no engine or no core), and hands the
  * volume back to be prepared and opened again as a new record would be (a new open generation, REPLICA_OPEN waited
  * for) whatever fn returned. CVOL_NOT_TAKEN without calling fn: not this manager's volume, being installed, or
  * stopping. */
 #define CVOL_NOT_TAKEN (-1000)
-int cvol_install(uint32_t v, int (*fn)(void *ctx, const struct snap_ident *id, int had_engine, uint64_t log_end),
+struct repld_end; /* repld.h */
+int cvol_install(uint32_t v,
+                 int (*fn)(void *ctx, const struct snap_ident *id, int had_engine, const struct repld_end *end),
                  void *ctx);
 
 /* P3 (E42, §14.3): non-blocking volume backup execution on the volume leader (bk_cut + BACKUP_PIN + bkcopy).

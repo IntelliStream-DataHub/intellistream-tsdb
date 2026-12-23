@@ -78,7 +78,8 @@ mode=${1:-quick}
 #     verified (seed 1463), 70 an empty append at its applied end verifies that tail (only the driver sends one there), 71
 #     such an append stops a replica with nothing unapplied, since it names no epoch (seed 1855). All four: test_repl's
 #     `old_epoch`; 70 is caught there alone (the simulator's driver_probe sends that append, but 20,000 seeds never had
-#     it meet a tail that differs from the leader's log).
+#     it meet a tail that differs from the leader's log). 72 compares two logs by their ends alone: test_repl's
+#     `log_as_new` (the simulator's replicas never stop for good).
 # Equivalent, so not run: 11 and 25 alone (above); 24 (cut() rounds up: the next question cuts further); 30 (no
 # prev_epoch check while following: the simulator never reaches it; test_repl's `follower_damage` is its check);
 # 37 (unanswered members wait for the lag rule: slower, not wrong; test_repl's `unanswered` scenario catches it).
@@ -99,7 +100,7 @@ scenarios="30:follower_damage 34:promote 35:sync_cut 36:trim 36:cut_applied 37:u
            47:snapshot 48:leave 49:leave 50:target 51:hold 52:hold 53:hold 54:reconfig 55:unans_remap 56:join_remap
            57:busy_drop 58:replay_floor 59:below_start 32:below_start 33:below_start
            64:ack_bound 65:stale_replay 66:stale_rid 67:idle_shrink 8:stale_epoch
-           68:old_epoch 69:old_epoch 70:old_epoch 71:old_epoch"
+           68:old_epoch 69:old_epoch 70:old_epoch 71:old_epoch 72:log_as_new"
 
 # One planted bug (tools/mutants.sh runs them in parallel, each in a scratch directory of its own, and asks this
 # script, with --mutant-verify, whether it was killed): "sim:M[@N]" is the simulator with MUT(M) for N seeds (the

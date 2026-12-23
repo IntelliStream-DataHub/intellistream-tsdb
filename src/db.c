@@ -2275,10 +2275,12 @@ static int write_rows(eng *db, int type, const uint32_t *series, uint32_t cs, co
         sess_tab_lock_session(db, idemp->session, &sg);
         if (sess_tab_seen(db->sess, idemp->session, idemp->seq)) {
             sess_tab_unlock_session(db->sess, &sg);
-            return 0;
+            return leader_seen(db);
         }
     }
     rc = write_rows_inner(db, type, series, cs, ts, v, n, ucls, gen, write_flags);
+    /* before the session is let go of: the same write sent again waits there, and is not answered ahead of this one */
+    rc = leader_answer(db, rc);
     if (idemp) {
         if (rc == 0)
             sess_tab_record(db->sess, idemp->session, idemp->seq);
@@ -2431,7 +2433,7 @@ int eng_drop_before(eng *db, int64_t ts)
         rc = leader_marked(db, rc, "a drop after its committed marker");
     if (serial)
         jr_serial_unlock(db);
-    return rc;
+    return leader_answer(db, rc);
 }
 
 /* The part of tsdb_drop_before after the flush: retires every partition that ends at or before ts. A replica runs

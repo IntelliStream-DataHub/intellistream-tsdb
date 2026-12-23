@@ -61,6 +61,7 @@
 #include "pace.h"
 #include "peerlink.h"
 #include "repld.h"
+#include "rset.h"
 #include "rsnap.h"
 #include "crashpt.h"
 #include "cvol.h"
@@ -617,6 +618,16 @@ void rsnap_collect_peers(uint32_t *keep, uint32_t *nkeep, uint32_t keep_cap)
     pthread_mutex_unlock(&S.mu);
 }
 
+/* S.mu held. Nothing has arrived for `ms`. The clock is read here, under the mutex that last_ms is written under: with a
+ * time taken before the lock, a link thread that stored last_ms while the caller waited for it left it later than "now",
+ * and the unsigned difference called a transfer that moves stalled. */
+static int silent_for(const struct rjob *j, uint64_t ms) { return ms_now() - j->last_ms >= ms; }
+
+static int dst_stalled(const struct rjob *j)
+{
+    return j->state != S_PREP && j->state != S_COMPLETE && G.mutant != RM_SNAPNOSTALL && silent_for(j, S.stall_ms);
+}
+
 static void rsnap_need_inner(uint32_t vol, uint32_t node, const struct cluster_vol_rec *rec, uint64_t epoch,
                              const char *disk_root, int *said_flag, int check_stall)
 {
@@ -633,11 +644,10 @@ static void rsnap_need_inner(uint32_t vol, uint32_t node, const struct cluster_v
     if (j) {
         if (j->peer != node)
             dst_abandon(j, "the notice names another source (a new leader)", 1);
-        else if (check_stall && now - j->last_ms >= S.stall_ms && j->state != S_PREP && j->state != S_COMPLETE &&
-                 G.mutant != RM_SNAPNOSTALL)
+        else if (check_stall && dst_stalled(j))
             dst_abandon(j, "nothing arrived for 30 s (the stall timer)", 1);
-        else if (j->state == S_ASKED && j->fd < 0 && now - j->last_ms >= RS_ASK_AGAIN_MS) {
-            j->last_ms = now;
+        else if (j->state == S_ASKED && j->fd < 0 && silent_for(j, RS_ASK_AGAIN_MS)) {
+            j->last_ms = ms_now();
             j->set_version = rec->set_version, j->epoch = epoch;
             rs_send_req(node, j->vol, j->set_version, j->epoch, j->req);
         }
@@ -702,13 +712,10 @@ void repld_snap_request_refused(const struct cluster_vol_rec *r, const char *dis
     rsnap_need_inner(r->number, r->leader, r, r->epoch, disk_root, NULL, 1);
 }
 
-static int rsnap_rv_in_isr(const struct rvol *rv)
-{
-    for (uint32_t k = 0; k < rv->rec.nisr; k++)
-        if (rv->rec.isr[k] == G.self)
-            return 1;
-    return 0;
-}
+/* The record a snapshot request goes by. A replica that has stopped takes no set change any more: with the version of
+ * the set it stopped with, the leader refused every request as stale once a replica was added, removed or reset, until
+ * a restart (test_cluster divergeset). A running replica's is the core's. */
+static const struct cluster_vol_rec *need_rec(const struct rvol *rv) { return rv->failed ? rset_newest(rv) : &rv->rec; }
 
 void rsnap_rebuild(struct rvol *rv)
 {
@@ -719,10 +726,11 @@ void rsnap_rebuild(struct rvol *rv)
         if (access(hp, F_OK) != 0)
             return;
     }
-    if (rv->demote_failed && !rv->div_rebuild && rsnap_rv_in_isr(rv))
+    if (rv->demote_failed && !rv->div_rebuild && rset_in_isr(rv))
         return; /* wait until this failed replica is removed from the ISR before replacing its log */
-    for (uint32_t k = 0; k < rv->rec.nrep; k++)
-        if (rv->rec.rep[k].node == rv->rec.leader && rv->rec.leader != G.self) {
+    const struct cluster_vol_rec *r = need_rec(rv); /* rsnap_need takes an index of the same record */
+    for (uint32_t k = 0; k < r->nrep; k++)
+        if (r->rep[k].node == r->leader && r->leader != G.self) {
             rsnap_need(rv, (int)k);
             return;
         }
@@ -731,12 +739,18 @@ void rsnap_rebuild(struct rvol *rv)
 void rsnap_need(struct rvol *rv, int src)
 {
     pthread_once(&hooks_once, hooks_read);
-    if (src < 0 || (uint32_t)src >= rv->rec.nrep || rv->mode != M_REPLICA ||
+    const struct cluster_vol_rec *r = need_rec(rv);
+    if (src < 0 || (uint32_t)src >= r->nrep || rv->mode != M_REPLICA ||
         (rv->failed && !rv->div_rebuild && !rv->demote_failed))
         return;
-    /* Without a core (failed demote), rv->epoch is stale (the deposed epoch); ask with the metadata record's epoch. */
-    uint64_t ep = rv->core ? rv->epoch : rv->rec.epoch;
-    rsnap_need_inner(rv->number, rv->rec.rep[src].node, &rv->rec, ep, rv->disk_root, &rv->snap_said, 0);
+    /* A replica that has stopped (DIVERGED; a failed demote, which has no core either) follows no leader, so rv->epoch
+     * stays the one it stopped in: ask with the metadata record's. With the old one every leader elected since refused
+     * the request as stale, and the replica was not rebuilt until a restart. */
+    uint64_t ep = rv->core && (!rv->failed || G.mutant == RM_SNAPDEADEPOCH) ? rv->epoch : r->epoch;
+    /* and it has no ticks (rsnap_tick: the stall timer), so this call, once a second, looks at a transfer's age itself:
+     * a source that went silent, or restarted and leads again, held its rebuild up until the replica's restart */
+    rsnap_need_inner(rv->number, r->rep[src].node, r, ep, rv->disk_root, &rv->snap_said,
+                     rv->failed && G.mutant != RM_SNAPSTOPNOSTALL);
 }
 
 /* the space a snapshot of `total` bytes needs free beside the live volumes (D5, on the disk of v<N>: R13 D14) */
@@ -754,6 +768,20 @@ static int space_ok(const char *root, uint64_t total, uint64_t *avail)
     return *avail >= need;
 }
 
+/* 1: this replica has stopped for good (DIVERGED) and the copy is older than the log it stopped with. Asked as soon as
+ * SNAPMAN is there, so that no file is sent for nothing; install() asks again, for a replica that stops meanwhile. */
+static int dst_older(uint32_t vol, const struct snap_man *m, struct repld_end *e)
+{
+    struct rvol *rv = vol_find(vol);
+    if (!rv)
+        return 0;
+    pthread_mutex_lock(&rv->mu);
+    log_end_of(rv, e);
+    pthread_mutex_unlock(&rv->mu);
+    vol_put(rv);
+    return e->whole && repld_end_refuses(e, m->p, m->p_epoch);
+}
+
 /* SNAPMAN is in and synced (the link's thread; the caller's busy on j is let go of here): read it, check the space,
  * GO or refused */
 static void dst_man(struct rjob *j)
@@ -766,6 +794,8 @@ static void dst_man(struct rjob *j)
     for (size_t i = 0; rc == 0 && i < m.nfiles; i++)
         if (!m.files[i].link)
             total += m.files[i].size, nfiles++;
+    struct repld_end end;
+    int older = rc == 0 && dst_older(j->vol, &m, &end);
     uint8_t *fdone = rc == 0 ? calloc(m.nfiles ? m.nfiles : 1, 1) : NULL;
     if (rc == 0 && !fdone)
         rc = TSDB_ERR_NOMEM;
@@ -773,13 +803,22 @@ static void dst_man(struct rjob *j)
     pthread_mutex_lock(&S.mu);
     j->busy--;
     pthread_cond_broadcast(&S.cv);
-    if (j->dead || rc != 0 || !space)
+    if (j->dead || rc != 0 || older || !space)
         free(fdone), fdone = NULL;
     if (j->dead) {
         snap_man_free(&m);
     } else if (rc != 0) {
         snap_man_free(&m);
         dst_abandon(j, rc == TSDB_ERR_NOMEM ? "out of memory" : "its SNAPMAN does not read", 1);
+    } else if (older) {
+        say("volume %" PRIu32 ": the snapshot from node %" PRIu32 " is older than this stopped replica's log and is not"
+            " taken: P %" PRIu64 " of epoch %" PRIu64 ", the log ends at %" PRIu64 " of epoch %" PRIu64
+            " (asked again)", j->vol, j->peer, m.p, m.p_epoch, end.pos, end.epoch);
+        STAT(refused_stale, 1);
+        snap_man_free(&m);
+        rs_send(j->peer, RS_T_DONE, j->vol, j->req, -1);
+        vs_get(j->vol)->retry_at = ms_now() + RS_BUSY_WAIT_MS; /* the leader's commit point is on its way there */
+        job_drop(j);
     } else if (!space) {
         struct rvs *v = vs_get(j->vol);
         if (!v->said_space)
@@ -1291,12 +1330,13 @@ void rsnap_in(struct rvol *rv, uint32_t node, const uint8_t *p, size_t n) { (voi
 
 void rsnap_tick(struct rvol *rv)
 {
-    uint64_t now = ms_now();
     int in_isr = 0;
     for (uint32_t k = 0; k < rv->rec.nisr; k++)
         if (rv->rec.isr[k] == G.self)
             in_isr = 1;
     pthread_mutex_lock(&S.mu);
+    uint64_t now = ms_now(); /* under S.mu: a job's own times are set under it, and one later than `now` reads as an age
+                              * of 2^64 ms */
     struct rvs *v = vs_get(rv->number);
     if (v->dst_active &&
         (rv->mode != M_REPLICA || (in_isr && !rv->div_rebuild && !job_find(R_DST, rv->number, 0)))) {
@@ -1391,8 +1431,7 @@ void rsnap_tick(struct rvol *rv)
         if (j->role == R_DST) {
             if (rv->mode != M_REPLICA)
                 dst_abandon(j, "this member is no longer a replica", 1);
-            else if (now - j->last_ms >= S.stall_ms && j->state != S_PREP && j->state != S_COMPLETE &&
-                     G.mutant != RM_SNAPNOSTALL)
+            else if (dst_stalled(j))
                 dst_abandon(j, "nothing arrived for 30 s (the stall timer)", 1);
             continue;
         }
@@ -1682,7 +1721,8 @@ static struct rsnap rs_installing = {"install"};
  * (removed by w_drop) unless the install took it or left a SNAPDONE for snap_leftovers to finish. */
 static void install(struct rjob *j)
 {
-    uint64_t log_end = 0, fence = 0, t0 = ms_now();
+    struct repld_end end = {0};
+    uint64_t fence = 0, t0 = ms_now();
     int drv = 0, stale = 0;
     const struct snap_man *m = &j->man;
     /* TSDB_REPLD_TEST=snapblind with <dir>/snapblind (test_cluster snapcatch): this check does not see the log end, as
@@ -1695,24 +1735,14 @@ static void install(struct rjob *j)
         pthread_mutex_lock(&rv->mu);
         if ((rv->core || rv->demote_failed) && !rv->stop) {
             drv = 1;
-            /* a DIVERGED replica's log, or a failed-demote replica already out of the ISR, is replaced whole
-             * (log_end = 0; snap_install still enforces P >= keep.floor). If a failed-demote replica is still in
-             * the ISR, refuse as stale until the leader removes it. */
-            if (rv->failed && rv->demote_failed && !rv->div_rebuild && !rv->core && rsnap_rv_in_isr(rv)) {
-                stale = 1;
-            } else {
-                log_end = (rv->failed && rv->div_rebuild && G.mutant != RM_SNAPDIVLOGEND) ||
-                          (rv->failed && rv->demote_failed && !rv->core)
-                              ? 0
-                              : repl_durable_end(rv->core);
-                if (blind)
-                    log_end = 0;
-                fence = rv->st.fence;
-                stale = (m->p <= log_end && G.mutant != RM_SNAPINSTALLSTALE) ||
-                        (fence > m->p_epoch && G.mutant != RM_SNAPNOFENCE);
-                if (!stale && G.mutant != RM_SNAPSETNODEFER)
-                    rv->snap = &rs_installing; /* in the hold of the check (review F3): no set change between the two */
-            }
+            log_end_of(rv, &end); /* unknown, which refuses, for a failed demote still in the ISR */
+            if (blind && end.pos != REPLD_END_UNKNOWN)
+                end = (struct repld_end){0};
+            fence = rv->st.fence;
+            stale = (repld_end_refuses(&end, m->p, m->p_epoch) && G.mutant != RM_SNAPINSTALLSTALE) ||
+                    (fence > m->p_epoch && G.mutant != RM_SNAPNOFENCE);
+            if (!stale && G.mutant != RM_SNAPSETNODEFER)
+                rv->snap = &rs_installing; /* in the hold of the check (review F3): no set change between the two */
         }
         pthread_mutex_unlock(&rv->mu);
     }
@@ -1721,7 +1751,7 @@ static void install(struct rjob *j)
     if (stale) {
         say("volume %" PRIu32 ": the snapshot from node %" PRIu32 " is stale and not installed: P %" PRIu64 " of epoch %"
             PRIu64 ", this replica's log ends at %" PRIu64 ", fenced at %" PRIu64 " (asked again)", j->vol, j->peer,
-            m->p, m->p_epoch, log_end, fence);
+            m->p, m->p_epoch, end.pos == REPLD_END_UNKNOWN ? 0 : end.pos, fence);
         STAT(refused_stale, 1);
         pthread_mutex_lock(&S.mu);
         vs_get(j->vol)->retry_at = 0;

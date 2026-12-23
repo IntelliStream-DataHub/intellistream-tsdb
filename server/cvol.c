@@ -48,21 +48,22 @@
  * driver was closed and before the volume was opened again (a set change or a reset during the transfer): a fresh
  * learner opens an empty engine and asks from it (the first path), and a volume refused at start never asks; it is
  * not driven by a test (a requester without a driver is R4's open item, docs/tasks/r4-xferinst-followups.md). The
- * install compares P with the log end the joined driver left (repld_close_end): the driver appends until it is
+ * install compares the copy with the log the joined driver left (repld_close_end): the driver appends until it is
  * stopped, and the manager's M.op can hold the install that long. Either way the volume then goes through
  * steps 1-3 again as for a new record (MV_REPREP: cvolfs_prepare, whose snapinst_leftovers finishes what a crash left,
  * a new open generation, REPLICA_OPEN waited for, repld_open with the installed REPL's log start, floor and history),
  * whether the install was done, refused or failed: nothing is served from the volume before that open is recorded.
  * The install's fn removes a copy it did not install before the hand-back (or leaves it with its SNAPDONE for
  * snap_leftovers): the prepare that follows runs snap_leftovers on v<N>.snap, which must not meet a removal by
- * another thread. While MV_INSTALL and MV_REPREP the heartbeat reports the volume OK with its old open generation (a
- * DIVERGED replica being rebuilt too, its driver gone): it is out of the ISR, so nothing counts on it, but STATUS
- * and the topology say OK for the length of the install.
+ * another thread. While MV_INSTALL and MV_REPREP the heartbeat reports the volume RECOVERING with its old open
+ * generation. A DIVERGED replica may still be in the ISR then (it asks as soon as it stops): the leader still counts
+ * on what it acknowledged, which is why a copy older than its log is never taken (repld_end_refuses).
  * tsdb_cvol_replace never opens the installed directory, so it carries no DIVERGED over (the snapshot holds no
  * DIVERGED file: a fresh copy is not the diverged one).
  * Mutants (TSDB_CVOL_MUTANT, tests only): `noopengen` opens the engine before REPLICA_OPEN commits; `anynonce` opens
- * under a record of the right generation whatever its nonce; the others are in cvolfs.h (`samerid`, `replnonce`,
- * `nononce`, `trustunsure`, `tornstale`, `nodirsync`). Test switch: TSDB_CLUSTER_TEST stale_first_watch=1
+ * under a record of the right generation whatever its nonce; `salvagestop` leaves a salvage that waits for a replica to
+ * itself when the server stops (cvol_stop; test_cluster salvage, step 11); the others are in cvolfs.h (`samerid`,
+ * `replnonce`, `nononce`, `trustunsure`, `tornstale`, `nodirsync`). Test switch: TSDB_CLUSTER_TEST stale_first_watch=1
  * lowers this server's open generations in the first push of its metadata copy by one (a copy one REPLICA_OPEN
  * behind, as when the log catch-up after a restart applies in steps).
  */
@@ -159,7 +160,6 @@ static struct {
     uint32_t storage_warned[CLUSTER_REPORT_VOLS];
     uint32_t nstorage_warned;
     int salvage_active;
-    pthread_cond_t salvage_cv;
     int restore_active;
     pthread_cond_t restore_cv;
     uint32_t restore_busy[CLUSTER_REPORT_VOLS];
@@ -188,7 +188,7 @@ static struct {
     int sweep_hold_file;  /* TSDB_CVOL_TEST sweep_hold_file=1 (tests only: pause before startup sweep) */
     struct bkcopy *bkcopy; /* P3: background volume backup copy worker (backup_max=1, backup_mb_s=100) */
 } M = {.op = PTHREAD_MUTEX_INITIALIZER, .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER,
-       .salvage_cv = PTHREAD_COND_INITIALIZER, .restore_cv = PTHREAD_COND_INITIALIZER};
+       .restore_cv = PTHREAD_COND_INITIALIZER};
 
 #define say cvolfs_say
 
@@ -1161,6 +1161,7 @@ int cvol_start(tsdb *t, const char *dir)
     M.mutant = mu && !strcmp(mu, "noopengen")       ? 1
                : mu && !strcmp(mu, "anynonce")      ? 3
                : mu && !strcmp(mu, "refusedsilent") ? 4
+               : mu && !strcmp(mu, "salvagestop")   ? 5
                                                     : 0;
     cvolfs_test_mutant = !mu                         ? CVOLFS_MUT_NONE
                          : !strcmp(mu, "samerid")     ? CVOLFS_MUT_SAMERID
@@ -1236,10 +1237,11 @@ int cvol_start(tsdb *t, const char *dir)
     return 0;
 }
 
-int cvol_install(uint32_t v, int (*fn)(void *ctx, const struct snap_ident *id, int had_engine, uint64_t log_end),
+int cvol_install(uint32_t v,
+                 int (*fn)(void *ctx, const struct snap_ident *id, int had_engine, const struct repld_end *end),
                  void *ctx)
 {
-    uint64_t log_end = REPLD_END_UNKNOWN;
+    struct repld_end end = {.pos = REPLD_END_UNKNOWN};
     struct snap_ident id = {0};
     pthread_mutex_lock(&M.op);
     pthread_mutex_lock(&M.mu);
@@ -1269,10 +1271,10 @@ int cvol_install(uint32_t v, int (*fn)(void *ctx, const struct snap_ident *id, i
     pthread_mutex_unlock(&M.mu);
     cluster_beat_soon();
     if (st == MV_OPEN)
-        repld_close_end(v, &log_end); /* the driver stopped (no REPL save, no append after this) and the engine
-                                       * closed: no read of the old copy */
+        repld_close_end(v, &end); /* the driver stopped (no REPL save, no append after this) and the engine closed:
+                                   * no read of the old copy */
     pthread_mutex_unlock(&M.op);
-    int rc = fn(ctx, &id, st == MV_OPEN, log_end); /* fn leaves nothing of the copy for after the hand-back below */
+    int rc = fn(ctx, &id, st == MV_OPEN, &end); /* fn leaves nothing of the copy for after the hand-back below */
     if (rc == 0)
         scrubd_vol_reset(v);
     pthread_mutex_lock(&M.op);
@@ -1620,9 +1622,7 @@ static void *cvol_salvage_worker(void *arg)
 finish:
     done(cb_arg, out_rc, msg);
     pthread_mutex_lock(&M.mu);
-    M.salvage_active--;
-    if (M.salvage_active == 0)
-        pthread_cond_broadcast(&M.salvage_cv);
+    M.salvage_active--; /* cvol_stop polls it */
     pthread_mutex_unlock(&M.mu);
     return NULL;
 }
@@ -1658,8 +1658,6 @@ static void cvol_salvage_run(void *arg, const struct cluster_salvage_req *req, c
         free(j);
         pthread_mutex_lock(&M.mu);
         M.salvage_active--;
-        if (M.salvage_active == 0)
-            pthread_cond_broadcast(&M.salvage_cv);
         pthread_mutex_unlock(&M.mu);
         done(cb_arg, CLUSTER_ERR_STATE, "volume salvage: cannot spawn worker thread");
         return;
@@ -2514,10 +2512,10 @@ struct cvol_restore_inst_ctx {
     char err[256];
 };
 
-static int cvol_restore_inst_fn(void *ctx, const struct snap_ident *id, int had_engine, uint64_t log_end)
+static int cvol_restore_inst_fn(void *ctx, const struct snap_ident *id, int had_engine, const struct repld_end *end)
 {
     (void)had_engine;
-    (void)log_end;
+    (void)end;
     struct cvol_restore_inst_ctx *ic = ctx;
     return restore_install_vol(ic->root, ic->cmd->volume, ic->cmd->restore_dir, ic->cmd->restore_uuid,
                                ic->cmd->epoch, id, ic->err, sizeof ic->err);
@@ -2659,8 +2657,13 @@ void cvol_stop(void)
     pthread_mutex_lock(&M.mu);
     M.stop = 1;
     pthread_cond_signal(&M.cv);
-    while (M.salvage_active > 0)
-        pthread_cond_wait(&M.salvage_cv, &M.mu);
+    while (M.salvage_active > 0) { /* one that waits for replicas would wait for ever: nothing brings them back now */
+        pthread_mutex_unlock(&M.mu);
+        if (M.mutant != 5)
+            repld_end_waits();
+        usleep(20000);
+        pthread_mutex_lock(&M.mu);
+    }
     while (M.restore_active > 0)
         pthread_cond_wait(&M.restore_cv, &M.mu);
     pthread_mutex_unlock(&M.mu);

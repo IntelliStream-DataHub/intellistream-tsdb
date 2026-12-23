@@ -757,6 +757,7 @@ test-units-h4:
 	$(MUT) --name test_replica --list "b0off leaderlinknosync notfoundsealed nosweep linkbyname leadernoprune nocutgen dropunheld rowsholdmu promotenoapplymu replicadropsfloor replaykeptearly" -- ./$(B)/test_replica --mutant @M@ @D@
 	TEST_REPLICA_ATOMIC_ONLY=1 $(MUT) --name test_replica --rc 1 --grep 'CHECK failed: atomic_load\(&r\.bad\)' --list "applysplit" -- ./$(B)/test_replica --mutant @M@ @D@ # case N: a row record made visible in two steps must be seen half
 test-units-h5:
+	TEST_REPLICA_ANSWERS=1 $(MUT) --name test_replica --rc 1 --grep '^LA: ' --list "onepoint answerheld batchanswer seenheld" -- ./$(B)/test_replica --mutant @M@ @D@ # below min_isr only the answers wait, and with no lock
 	TEST_REPLICA_MARKED=1 $(MUT) --name test_replica --rc 1 --grep '^(LM|LP): |CHECK failed' --list "leadposleft markedgoeson markedrc preparelate manifestrc" -- ./$(B)/test_replica --mutant @M@ @D@ # what a leader does when a step after (or before) its marker fails
 	$(MUT) --name test_replica --list "leaderpruneall notelate switchunattached freshunattached replicadropsfiles replaystartlog replaystarthigh replaystartunsaved replayleadnofloor replayopennone replayopennofloor roseqtails roonetail ropendropflush droplatesave" -- ./$(B)/test_replica --mutant @M@ @D@
 test-units-i:
@@ -835,7 +836,7 @@ test-units-b4:
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "afterignored highnotoldest settledegraded" -- ./$(B)/test_settle --quick --case r15policy --mutant @M@ @D@) # R15 settle policy (tier_after_s, tier_high_pct, k'+m UP) must fail it
 test-units-b5:
 	./$(B)/test_eccold $(SCRATCH)
-	$(if $(EC_OBJ),$(MUT) --name test_eccold --list "cutnogate cutnowait ttlsettling cutnorotate fencekeyonly stripewaitfenced pposswapnone pposswapafter jrbarge degtwo degnoupcheck degnopositions noadmitprobe" -- ./$(B)/test_eccold --mutant @M@ @D@) # each planted bug of the leader's gate and cut must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_eccold --list "cutnogate cutnowait ttlsettling cutnorotate fencekeyonly stripewaitfenced pposswapnone pposswapafter jrbarge degtwo degnoupcheck degnopositions noadmitprobe salvageanswer" -- ./$(B)/test_eccold --mutant @M@ @D@) # each planted bug of the leader's gate and cut must fail it
 	./$(B)/test_ecapply $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_ecapply --list "recnodirsync v5nodirsync coldnoflushthrough ycold ecabovey" -- ./$(B)/test_ecapply --mutant @M@ @D@) # each planted bug of a replica's COLD apply must fail it (part 1 of 3)
 	$(if $(EC_OBJ),$(MUT) --name test_ecapply_sharedy --list "applyshared openshared dropshared droppending relink pendlate" -- ./$(B)/test_ecapply --case sharedy --mutant @M@ @D@) # a late part that two COLDs carry along
@@ -915,7 +916,7 @@ CLUSTER_SCEN_2 := jointpause loopstall leasestale resign refused cut cuthold dep
 CLUSTER_SCEN_3 := ecbasic ecopendown ecslow ec16 ec8 ecgc ecdegraded unsettle reencode reencodesum redund r4stubs r9stubs opening failgasp faultreason addreplica setnext addswitch removereplica removeindex removedown setstale setchurn resetlost \
     volcmd transfer transferslow transferlag transferhold transfergrant transferadmin transferstale \
     transfermarkers transferkill transferraftkill transferraftdrain balance balancetwo balancecut balancehb \
-    snapcatch snaprefused snapkill snappower snapfence snapdiverged addsnap classfailover removesnap move movelag \
+    snapcatch snaprefused snapkill snappower snapfence snapdiverged divergeack divergeheld divergeset addsnap classfailover removesnap move movelag \
     moveleader moverep0 moveraft movekill movecancel moveold ackdurable writerfail writerfailq diverged \
     writerdepose lease hungloop leasedown leasequorum hardslot repcheck rdma openfast
 CLUSTER_SCEN_4 := outtimer outback outguard outhold outopening outfailstop replfault pace downkeep downbudget holdkeep outmove ecout metrics progress full fullnonisr shipdown ecrebuild ecwhole \
@@ -1668,7 +1669,7 @@ repld-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb $(B)/libcrashfs.so
 	    refusedsilent divergeisr snapnoverify snapsamelink snapnospacecheck snapsrcpromoting snapnosrcmax snapsharedmax \
 	    snapnodonebits snapmakedown snapnowaitdone snapnostale snapnostall snapnosrcdown \
 	    snapstalekeep snapinstallstale snapservebeforeopen snapkeepdiverged snapsetnodefer snapclosekeep \
-	    snapdropafter snapnoendafter snapnofence snapdivlogend snapnoleftovers noenginepath installhbok replaystartlog nomsgcheck nometarefuse bulkframes \
+	    snapdropafter snapnoendafter snapnofence snapdivlogend snapdivold snapdeadepoch snapnoheld snapstopnostall snapsetfrozen snapnoleftovers noenginepath installhbok replaystartlog nomsgcheck nometarefuse bulkframes \
 	    metafenceonly noepochbound nodescepoch nodesccmp checknocmp checkshort checklate downnocap keepafterout shipdead
 # r9-retain: DOWN/held retention budget mutants (server/retain.c, server/repld.c; tests/repld_mutants.sh)
 retain-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
@@ -1824,13 +1825,16 @@ salvage-backup-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	@$(if $(EC_OBJ),true,echo "salvage-backup-mutants: this build has no erasure codec (NO_EC=1): salvagebackup skips, nothing to plant"; false)
 	$(MUT) --name salvage-overwrite --list "salvageoverwrite" -- env TSDB_SALVAGE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb $(if $(filter /%,$(B)),,$(CURDIR)/)$(B)/test_cluster @D@ salvagebackup
-# r14-salvage: node destroyed (salvageheard) and volume salvage (salvagenotlost) planted bugs must fail test_cluster salvage
+# r14-salvage: planted bugs of node destroyed (salvageheard), of volume salvage (salvagenotlost) and of a server's stop
+# during one (salvagestop) must fail test_cluster salvage
 .PHONY: salvage-mutants
 salvage-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	@$(if $(EC_OBJ),true,echo "salvage-mutants: this build has no erasure codec (NO_EC=1): salvage skips, nothing to plant"; false)
 	$(MUT) --name salvage-heard --list "salvageheard" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ salvage
 	$(MUT) --name salvage-notlost --list "salvagenotlost" -- env TSDB_SALVAGE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ salvage
+	$(MUT) --name salvage-stop --grep 'does not stop' --list "salvagestop" -- env TSDB_CVOL_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ salvage
 # r10-unsettle: cluster MK_UNSETTLE planted bugs in tsdbd (TSDB_ECUNSETTLE_MUTANT), each must fail test_cluster unsettle
 .PHONY: unsettle-mutants

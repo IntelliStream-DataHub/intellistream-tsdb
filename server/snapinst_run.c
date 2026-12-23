@@ -114,7 +114,7 @@ struct inst {
     struct snapinst_result *out;
 };
 
-static int inst_body(struct inst *in, const struct snap_ident *id, int had_engine, uint64_t log_end)
+static int inst_body(struct inst *in, const struct snap_ident *id, int had_engine, const struct repld_end *end)
 {
     char vdir[PATH_MAX];
     snprintf(vdir, sizeof vdir, "%s/v%" PRIu32, in->root, in->number);
@@ -144,13 +144,13 @@ static int inst_body(struct inst *in, const struct snap_ident *id, int had_engin
     /* requirement 1 after the close: the driver ran on while the install waited for M.op and for its join, and a log
      * it extended past P from a new leader holds positions the copy would truncate (rsnap.c checked before) */
     if (had_engine && G.mutant != RM_SNAPINSTALLSTALE && G.mutant != RM_SNAPNOENDAFTER &&
-        (log_end == REPLD_END_UNKNOWN || in->p <= log_end)) {
-        if (log_end == REPLD_END_UNKNOWN)
+        repld_end_refuses(end, in->p, in->p_epoch)) {
+        if (end->pos == REPLD_END_UNKNOWN)
             say("volume %" PRIu32 ": the snapshot is stale and not installed after the close: P %" PRIu64 ", the closed"
                 " driver had no log to compare it with (asked again)", in->number, in->p);
         else
             say("volume %" PRIu32 ": the snapshot is stale and not installed after the close: P %" PRIu64 ", this"
-                " replica's log ended at %" PRIu64 " when its driver stopped (asked again)", in->number, in->p, log_end);
+                " replica's log ended at %" PRIu64 " when its driver stopped (asked again)", in->number, in->p, end->pos);
         replfile_state_free(&keep);
         in->out->stale = 1;
         return 1;
@@ -209,10 +209,10 @@ static int inst_body(struct inst *in, const struct snap_ident *id, int had_engin
 /* inst_body, then what it did not install is removed here, before cvol_install hands the volume back: the prepare that
  * follows runs snap_leftovers on v<N>.snap, and a removal by rsnap's worker during it (exists, then an open that
  * fails) refused the volume until a restart (review F1). A copy with its SNAPDONE stays for snap_leftovers. */
-static int inst_fn(void *ctx, const struct snap_ident *id, int had_engine, uint64_t log_end)
+static int inst_fn(void *ctx, const struct snap_ident *id, int had_engine, const struct repld_end *end)
 {
     struct inst *in = ctx;
-    int rc = inst_body(in, id, had_engine, log_end);
+    int rc = inst_body(in, id, had_engine, end);
     if (in->out->installed || G.mutant == RM_SNAPDROPAFTER)
         return rc;
     char done[PATH_MAX + 16];

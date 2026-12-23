@@ -4178,6 +4178,8 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
         sess_tab_unpin(db->sess, fno);
     }
     free(sessions);
+    if (rc == 0) /* published now, answered by leader_answer */
+        leader_owe(db, fno);
     lead_pos = rc == 0 ? fno : 0;
     return rc;
 }
@@ -4325,6 +4327,8 @@ static int leader_drop(eng *db, int64_t ts)
     if (fno == 0) /* a backstop: never retire without the marker */
         return TSDB_ERR_IO;
     rc = leader_marker_wait(db, fno, "a DROP marker was appended but its commit point did not come");
+    if (rc == 0)
+        leader_owe(db, fno);
     lead_drop_pos = rc == 0 ? fno : 0;
     return rc;
 }
@@ -4371,7 +4375,12 @@ int jr_markers(eng *db, const mk *m, size_t n, const char *what)
         return rc;
     if (eng_test_mutant == MUT_LEADER_DICT_EARLY) /* planted: the record goes to the file before the commit point */
         return 0;
-    return leader_marker_wait(db, last, what);
+    rc = leader_marker_wait(db, last, what);
+    /* The caller writes the record now and lets go of its lock; its client's answer waits after that (leader_answer).
+     * A CLASS marker is no client's: the write that made it has a later position of its own. */
+    if (rc == 0 && m[0].type != MK_CLASS)
+        leader_owe(db, last);
+    return rc;
 }
 
 static int jr_dict(eng *db, uint16_t type, uint32_t id, const char *name, size_t len, int vtype, uint8_t flags)
@@ -4429,6 +4438,8 @@ int jr_session(eng *db, const uint8_t session[16], uint64_t seq)
         if (db->sess)
             sess_tab_pin(db->sess, last);
         rc = leader_marker_wait(db, last, what);
+        if (rc == 0)
+            leader_owe(db, last);
         if (db->sess) {
             if (rc == 0)
                 sess_tab_commit_pin(db->sess, last, session, seq);
@@ -4470,7 +4481,9 @@ static int leader_retention(eng *db, const struct jr_ret_arg *ra)
 int leader_outcome(eng *db, bool worked, int rc)
 {
     const bool unknown = worked && rc == TSDB_ERR_IO && eng_jr(db) && eng_check(db) != 0;
-    return unknown && eng_test_mutant != MUT_LEADER_MARKED_RC ? TSDB_ERR_INDETERMINATE : rc;
+    if (unknown && eng_test_mutant != MUT_LEADER_MARKED_RC)
+        rc = TSDB_ERR_INDETERMINATE;
+    return leader_answer(db, rc);
 }
 
 int leader_marked(eng *db, int rc, const char *what)

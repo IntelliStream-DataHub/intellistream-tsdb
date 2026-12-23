@@ -774,14 +774,20 @@ cgroup, so `nice` does not keep your work out of its way.
   before it says GO. `snapinst_run.c` takes the volume from the manager (`cvol_install`: RECOVERING, driver stopped, engine
   closed), reads the old REPL as `keep` only then, runs `snap_install`, and the manager opens the volume as a new record
   (new open generation, REPLICA_OPEN waited for); P at or below the stopped driver's log end, or an epoch below the fence,
-  is "stale and not installed", checked before and after the close. `snapinst_leftovers` runs `snap_leftovers` at
-  `cvolfs_prepare`. Crash points `snap-received`, `snap-swapped`, `snap-halfswap`; STATUS `snap.*` and the metrics
+  is "stale and not installed", checked before and after the close. A replica that stopped as DIVERGED (or a failed
+  step-down) has its log replaced whole, by a copy that is as new as that log (`repl_log_as_new`: last epoch, then end;
+  `log_end_of`, `repld_end_refuses`, one rule for the manifest, the check before the close and the one after it): it asks at once,
+  still in the ISR, and the leader counts on what it acknowledged under the same rid (`test_cluster divergeack`); it asks
+  with the record's epoch, never the one its driver stopped in, and by the newest record, never the set it stopped with
+  (`rset_newest`, `test_cluster divergeset`). A leader below `min_isr` can make a
+  snapshot too, cut at its commit point (its writers' answers wait elsewhere, `leader_answer`; `test_cluster
+  divergeheld`). `snapinst_leftovers` runs `snap_leftovers` at `cvolfs_prepare`. Crash points `snap-received`, `snap-swapped`, `snap-halfswap`; STATUS `snap.*` and the metrics
   `tsdb_snapshot_*` (docs/metrics.md). Tests: `test_cluster snapxfer snaplarge snapnospace snapbusy snapsrckill snaplost
-  snapstall snapcatch snapkill snappower snapfence snapdiverged addsnap keepcap`, `test_cvolfs`; mutants through
+  snapstall snapcatch snapkill snappower snapfence snapdiverged divergeack divergeheld divergeset addsnap keepcap`, `test_cvolfs`; mutants through
   `make repld-mutants` (`snapnoverify snapsamelink snapnospacecheck snapsrcpromoting snapnosrcmax snapsharedmax
   snapnodonebits snapmakedown snapnowaitdone snapnostale snapnostall snapnosrcdown snapstalekeep snapinstallstale
   snapservebeforeopen snapkeepdiverged snapsetnodefer snapclosekeep snapdropafter snapnoendafter snapnofence
-  snapdivlogend snapnoleftovers`; each pinned to its FAIL line in `tests/repld_mutants.sh`). Not built: the receive-side
+  snapdivlogend snapdivold snapdeadepoch snapnoheld snapstopnostall snapsetfrozen snapnoleftovers`; each pinned to its FAIL line in `tests/repld_mutants.sh`). Not built: the receive-side
   rate limit, reuse of files the receiver holds (D4). An EC volume's `.ec` parts travel with their PPOS
   records (snap-ec, `src/snapshot.[ch]` above).
 - `server/repld_int.h` (r4-iface): the replication driver's structs (`rvol`, `rpeer`, `item`, `G`) and the few helpers
@@ -911,7 +917,8 @@ cgroup, so `nice` does not keep your work out of its way.
   parts via `ec_swap_salvage_at` (`ecgc_retire_locked_at` gated on all replicas applying past `MK_DROP_OBJ`, logging a
   warning when a dropped part shadowed lower blocks), and `ec_salvage_apply` applies committed `MK_DROP_OBJ` on
   followers and replay. Crash point `CP_SALVAGE_AFTER_MARKER` (`salvage-after-marker`); `CLUSTER_OP_VOLUME_SALVAGE = 27`
-  (`tsdb cluster volume salvage`); `test_cluster salvage`, `make salvage-mutants` (`salvageheard`, `salvagenotlost`).
+  (`tsdb cluster volume salvage`); `test_cluster salvage`, `make salvage-mutants` (`salvageheard`, `salvagenotlost`,
+  `salvagestop`).
 - `server/creport.[ch]` (R14 `r14-report`, `r14-progress`; §14.4, D22, D23): cluster heartbeat-section registry
   (`creport_section` / `creport_sec_encode_all` / `creport_sec_decode_into`) and cluster Prometheus metrics registry
   (`creport_metric_collector`, rendering immutable snapshots off cluster locks in `server/metrics.c`, exporting 55
@@ -1323,6 +1330,23 @@ cgroup, so `nice` does not keep your work out of its way.
   rows, a refusal of the next that means "send it again" (UNAVAILABLE, READONLY) is INDETERMINATE. `test_replica`
   `case_leader_marked`, `case_lead_pos_left` (`TEST_REPLICA_MARKED=1` alone; mutants `leadposleft markedgoeson markedrc
   preparelate manifestrc`; hook `eng_test_fails`), `test_cvol` `test_split` (mutant `splitrefused`).
+- **Below `min_isr` a leader works on and holds its answers** (`src/memtable.c`; design-cluster.md 5.1). Two points: the
+  commit point (`lead_commit`: what the whole ISR holds) drives everything in the engine, as on every replica (visible
+  rows, flushes, dictionary records, drops, a snapshot's cut); the answer point (`lead_ack`) is how far a client may be
+  told "done", and stays behind while the ISR is short (`eng_leader_commit_held`; `eng_leader_commit` moves both). A call
+  that saw its records committed notes the position (`leader_owe`) and passes its result through `leader_answer` as its
+  LAST step (an inline test of `db->jr`: every one-row insert of a plain engine passes it), **with no engine lock held**:
+  the ISR may come back only through a snapshot, whose cut and barrier take `flush_lock` and every dictionary's lock, so a
+  wait under one of them stops the volume for good. A new operation that appends a marker for a client needs both
+  (`leader_outcome` does the second for the dictionaries); an idempotent write keeps its session locked until it is
+  answered, and one whose session record says "done" is answered by `leader_seen`, never "done" below `min_isr`.
+  `jr_markers` notes by itself; `jr_markers_append` / `jr_markers_wait` do not, because their callers work in the
+  background, but for a salvage, whose operator is told "dropped" or "restored" (`salv_answer` in src/ecsalvage.c).
+  Whatever a server's stop joins before `repld_stop` must not wait for either point by itself: nothing moves them once
+  the cluster thread is gone (`repld_end_waits`, called by `cvol_stop` while a salvage runs).
+  `test_replica` `case_leader_answers` (`TEST_REPLICA_ANSWERS=1` alone; every kind of operation; mutants `onepoint
+  answerheld batchanswer seenheld`), `test_eccold --case salvage` (mutant `salvageanswer`), `test_cluster minisr`,
+  `divergeheld`, `salvage` (step 11: the stop; mutant `salvagestop`).
 - **Volumes** are added only by an operator (`tsdb <dir> volume add`, `tsdb_volume_add[_dir]`) or by embedded
   `tsdb_series_at` with `create_volumes` (tsdbd and the CLI set it to 0: a client naming an unknown path gets
   `TSDB_ERR_NOTFOUND`, and no directory or file is made). Every add checks the path (`path_valid`: absolute, no
@@ -1721,7 +1745,8 @@ cgroup, so `nice` does not keep your work out of its way.
     the down mask changes or goes stale), writes `k'+m-1` positions, records `positions`, verifies every written position
     is UP in the current epoch right before `MK_COLD` (`TSDB_ECCOLD_TEST=pause_pre_marker=PATH` test hook), and notifies
     `sreconcile_note_missing` after `lw_leave`. `tests/test_eccold.c` (mutants
-    `cutnogate cutnowait ttlsettling cutnorotate fencekeyonly stripewaitfenced pposswapnone pposswapafter jrbarge degtwo degnoupcheck degnopositions`), `test_cluster ecdegraded`, `make degsettle-mutants`.
+    `cutnogate cutnowait ttlsettling cutnorotate fencekeyonly stripewaitfenced pposswapnone pposswapafter jrbarge degtwo degnoupcheck degnopositions
+    noadmitprobe salvageanswer`), `test_cluster ecdegraded`, `make degsettle-mutants`.
   - **Startup and return chunk reconciliation** (R9, r9-reconcile; `server/sreconcile.[ch]`, `server/sfill.[ch]`,
     `server/chunksrv.[ch]` `CS_OP_GCPENDING` (op 9) / `CS_OP_RECONCILE` (op 10), `server/chunkpeer_cluster.c`;
     design-cluster-data.md §5.2, E10, E14, E27, E28; D14, D15): on every member start and return (`DOWN -> UP`,
@@ -1901,7 +1926,8 @@ cgroup, so `nice` does not keep your work out of its way.
     while `cvol_vol_has_lost_ec` (cached on `parts_gen`/`applied`/`stripe_version`) holds and resumes after salvage;
     `eccache_set_corrupt_hook` + `agg_worker`/`multi.c` cold-error propagation cover `sched.c` helpers. Crash point
     `salvage-after-marker` (`CP_SALVAGE_AFTER_MARKER`); tests `test_cluster salvage` (in `CLUSTER_SCEN_4`) and
-    `make salvage-mutants` (`salvageheard` via `TSDB_CLUSTER_MUTANT`, `salvagenotlost` via `TSDB_SALVAGE_MUTANT`).
+    `make salvage-mutants` (`salvageheard` via `TSDB_CLUSTER_MUTANT`, `salvagenotlost` via `TSDB_SALVAGE_MUTANT`,
+    `salvagestop` via `TSDB_CVOL_MUTANT`).
     Answers do not change (`tests/test_settle_oracle.c`).
 - **NFS followers.** MANIFEST is rewritten in place with a checksum, never
   renamed. Replaced parts are renamed to `retired_*` and deleted after
@@ -2234,7 +2260,8 @@ cgroup, so `nice` does not keep your work out of its way.
   waits there with no other lock, `lt_end` takes `pmu` under `latest_rw`) and the warmer's hint mutex are leaves. A leader's
   `lead_mu` (its commit point, `eng_leader_wait`; src/memtable.c) is a leaf: `eng_fail` takes it last to wake the
   waiters; a wait for the commit point may hold `flush_lock`, `cls_rw` or `jr_serial`, because the commit point moves on
-  positions already appended and needs no engine lock. A leader's `links_mu` (the links of its markers' files,
+  positions already appended and needs no engine lock (a wait for the answer point, `leader_answer`, holds none). A
+  leader's `links_mu` (the links of its markers' files,
   src/replica.c) comes below every other lock and above `lead_mu` only; it is held across unlinks. A driver's `jr_ops.admit` runs under `buf_lock`, so `buf_lock` >
   the driver's core mutex > `lead_mu`, `fail_lock` (under its mutex the driver may call `eng_leader_commit`,
   `eng_leader_depose`, `eng_fail`, which take only those; `eng_leader_depose` takes no `buf_lock`: admit may call it).

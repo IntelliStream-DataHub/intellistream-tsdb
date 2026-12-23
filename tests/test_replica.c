@@ -39,6 +39,7 @@
  */
 #define _GNU_SOURCE
 #include "replica.h"
+#include "snapshot.h"
 #include "marker.h"
 #include "ecapply.h"
 #include "eccold.h"
@@ -2699,6 +2700,7 @@ typedef struct xport {
     uint64_t synced_last;  /* the last position jr_ops.synced reported */
     size_t synced_bad;     /* reports that went back, or that were not the durable end at the time */
     size_t tear;           /* the ship reads the newest segment short by this many bytes (a write still in flight) */
+    atomic_bool isr_short; /* the ISR is below min_isr: the commit point moves, no answer goes (LA) */
 } xport;
 
 static int cmp_u64(const void *a, const void *b)
@@ -2876,7 +2878,7 @@ static void xp_bytes(void *ctx, eng *db, uint64_t seq, uint64_t off, const void 
         x->bytes_fresh = true;
     }
     if (!x->manual)
-        eng_leader_commit(db, last);
+        (atomic_load(&x->isr_short) ? eng_leader_commit_held : eng_leader_commit)(db, last);
 }
 
 static void xp_synced(void *ctx, eng *db, uint64_t last)
@@ -8296,6 +8298,279 @@ static void case_leader_marked(void)
            "marker stops, the outcome unknown\n");
 }
 
+/* LA: below min_isr a leader's operation is carried out and its answer waits, with no engine lock held. Every kind of
+ * operation that a client waits for is held between the two (the commit point has passed its record, the ISR is short):
+ * the locks that a flush and a snapshot take must be free, a flush and a snapshot (cut at the end of the log) must go
+ * through, the replica that applies the same records must answer the same, and the client must not have its answer.
+ * It comes when the ISR is back, or "outcome unknown" when the leader is deposed first. Until 2026-12-23 one point
+ * served for both, and an operation that waited kept its locks: no snapshot could be made, although a member that needs
+ * one may be what the ISR waits for. Mutants: onepoint (as it was), answerheld (answered at the commit point),
+ * batchanswer (a large insert that another thread committed is answered at the commit point), seenheld (the second try
+ * of an idempotent write is told "done" below min_isr). */
+enum { LA_SMALL, LA_LARGE, LA_REPLACE, LA_DELETE, LA_SESSION, LA_DROP, LA_RETENTION, LA_SERIES, LA_STATE,
+       LA_LOSSY_CREATE, LA_LOSSY_SET, LA_LOSSY_RULE, LA_LOSSY_RULE_DROP, LA_SUM_SET, LA_SUM_RULE, LA_SUM_RULE_DROP,
+       LA_N };
+static const char *const la_names[LA_N] = {
+    "a small insert", "a large insert", "a replace", "a delete", "a delete of nothing with a session", "a drop",
+    "a retention limit", "a new series", "a new state", "a new lossy series", "a lossy setting", "a lossy rule",
+    "a lossy rule's drop", "a summary policy", "a summary rule", "a summary rule's drop"};
+
+typedef struct la_job {
+    xport *x;
+    struct lm_ids id;
+    int k, rc;
+    const tsdb_write_idemp *idemp;
+    atomic_bool done;
+} la_job;
+
+static atomic_int LA_GATE; /* 1: a marker's wait (jr_ops.wait) does not return */
+static atomic_int LA_WAITS; /* the waits that a gate has held */
+
+static int la_wait(void *ctx, eng *db, uint64_t last)
+{
+    if (atomic_load(&LA_GATE))
+        atomic_fetch_add(&LA_WAITS, 1);
+    while (atomic_load(&LA_GATE))
+        usleep(1000);
+    return xp_wait(ctx, db, last);
+}
+
+static int la_probe(void *ctx, eng *db) /* as the driver's: no write is taken while the ISR is short */
+{
+    (void)db;
+    return atomic_load(&((xport *)ctx)->isr_short) ? TSDB_ERR_UNAVAILABLE : 0;
+}
+
+static void *la_main(void *arg)
+{
+    la_job *j = arg;
+    eng *ld = j->x->ld;
+    const tsdb_lossy l0 = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = T0 + 20 * DAY_MS};
+    const tsdb_summary_policy sp = {.summarize_after_ms = 4 * DAY_MS, .interval_ms = 300000};
+    int64_t ts[NT];
+    float v[NT];
+    for (int i = 0; i < NT; i++)
+        ts[i] = T0 + 1000LL * i, v[i] = 5000.0f + (float)i;
+    uint32_t n;
+    uint64_t r;
+    int rc = TSDB_ERR_INVALID;
+    cur_write_idemp = j->idemp;
+    switch (j->k) {
+    case LA_SMALL: rc = eng_insert_series(ld, TSDB_FLOAT32, 0, ts, v, 5); break;
+    case LA_LARGE: rc = eng_insert_series(ld, TSDB_FLOAT32, 0, ts, v, NT); break;
+    case LA_REPLACE: rc = eng_replace_range(ld, TSDB_FLOAT32, 0, T0, T0 + 9000, ts, v, 9); break;
+    case LA_DELETE: rc = eng_delete_range(ld, 0, T0, T0 + 5000); break;
+    case LA_SESSION: rc = eng_delete_range(ld, 0, T0 + 50 * DAY_MS, T0 + 51 * DAY_MS); break;
+    case LA_DROP: rc = eng_drop_before(ld, T0 + 10 * DAY_MS); break;
+    case LA_RETENTION: rc = eng_set_retention(ld, 1, 60 * DAY_MS); break;
+    case LA_SERIES: rc = eng_series(ld, "la/new", TSDB_FLOAT64, &n); break;
+    case LA_STATE: rc = eng_state(ld, "la-off", true, &n); break;
+    case LA_LOSSY_CREATE: rc = eng_series_create_lossy(ld, "la/newlossy", TSDB_FLOAT64, 0, &l0, &n); break;
+    case LA_LOSSY_SET: rc = eng_series_set_lossy(ld, j->id.lossy, &l0, NULL); break;
+    case LA_LOSSY_RULE: rc = eng_lossy_rule_add(ld, 1, TSDB_LOSSY_SEL_PREFIX, "lar/", &l0, 0, &r); break;
+    case LA_LOSSY_RULE_DROP: rc = eng_lossy_rule_drop(ld, j->id.rule); break;
+    case LA_SUM_SET: rc = eng_series_set_summary(ld, j->id.plain, &sp); break;
+    case LA_SUM_RULE: rc = eng_summary_rule_add(ld, 1, TSDB_LOSSY_SEL_PREFIX, "las/", &sp, 0, &r); break;
+    case LA_SUM_RULE_DROP: rc = eng_summary_rule_drop(ld, j->id.sum_rule); break;
+    }
+    cur_write_idemp = NULL;
+    j->rc = rc;
+    atomic_store(&j->done, true);
+    return NULL;
+}
+
+/* n operations, each on its thread, come to where their answers wait (the write wait hook says so). False, with a line,
+ * when one has its answer or they do not get there. */
+static bool la_held(la_job *j, int n, const char *what)
+{
+    for (int i = 0; i < 5000; i++) {
+        for (int k = 0; k < n; k++)
+            if (atomic_load(&j[k].done)) {
+                fprintf(stderr, "LA: %s was answered (%d) below min_isr\n", what, j[k].rc);
+                failures++;
+                return false;
+            }
+        if (atomic_load(&HOOK_N) >= n)
+            return true;
+        usleep(2000);
+    }
+    fprintf(stderr, "LA: %s does not get to its answer below min_isr\n", what);
+    failures++;
+    return false;
+}
+
+/* What a flush and a snapshot need is free, and both go through; a flush waiting for good would hang the test, so the
+ * commit point and the locks are looked at first. */
+static bool la_goes_on(xport *x, const char *what)
+{
+    eng *ld = x->ld;
+    if (eng_leader_commit_pos(ld) < ld_last(x)) {
+        fprintf(stderr, "LA: %s holds the commit point back below min_isr\n", what);
+        failures++;
+        return false;
+    }
+    struct {
+        pthread_mutex_t *m;
+        const char *name;
+    } l[] = {{&ld->flush_lock, "flush_lock"}, {&ld->series.append_lock, "SERIES' lock"},
+             {&ld->states.append_lock, "STATES' lock"}, {&ld->lossy_lock, "lossy_lock"}, {&ld->ret_lock, "ret_lock"},
+             {&ld->class_lock, "class_lock"}, {&ld->publish_lock, "publish_lock"}};
+    struct timespec t;
+    bool ok = true;
+    for (size_t i = 0; i < sizeof l / sizeof l[0]; i++) {
+        clock_gettime(CLOCK_REALTIME, &t);
+        t.tv_sec += 5; /* another thread of the engine may have it for a moment */
+        if (pthread_mutex_timedlock(l[i].m, &t) == 0) {
+            pthread_mutex_unlock(l[i].m);
+        } else {
+            fprintf(stderr, "LA: %s waits for its answer below min_isr with %s\n", what, l[i].name);
+            failures++;
+            ok = false;
+        }
+    }
+    clock_gettime(CLOCK_REALTIME, &t);
+    t.tv_sec += 5;
+    if (pthread_rwlock_timedwrlock(&ld->cls_rw, &t) == 0) {
+        pthread_rwlock_unlock(&ld->cls_rw);
+    } else {
+        fprintf(stderr, "LA: %s waits for its answer below min_isr with cls_rw\n", what);
+        failures++;
+        ok = false;
+    }
+    if (!ok)
+        return false;
+    CHECK_EQ(eng_flush(ld), 0);
+    struct snap_info si = {0};
+    CHECK_EQ(snap_make(ld, "snap_la", &si), 0);
+    CHECK_EQ(si.p, ld_last(x));
+    char p[PATH_MAX + 32];
+    snprintf(p, sizeof p, "%s/snap_la", x->ldir);
+    CHECK_EQ(snap_release(p), 0);
+    CHECK_EQ(xp_pump(x, ld_last(x)), 0);
+    if (!xp_same(x, what)) { /* the leader answers as the replicas do, which apply up to the commit point */
+        failures++;
+        return false;
+    }
+    return true;
+}
+
+static void la_start(xport *x, struct lm_ids *id)
+{
+    xp_start(x, "lans");
+    XOPS.wait = la_wait;
+    XOPS.admit_probe = la_probe;
+    lm_setup(x, id);
+    xp_step(x, "LA: one record of each kind");
+    set_count_hook(x->ld);
+}
+
+static void case_leader_answers(void)
+{
+    xport x;
+    pthread_t th[4];
+    for (int k = 0; k < LA_N; k++)
+        for (int depose = 0; depose < 2; depose++) {
+            tsdb_write_idemp w = {.session = "la-session", .seq = 7};
+            la_job j = {.x = &x, .k = k, .idemp = k == LA_SESSION ? &w : NULL};
+            la_start(&x, &j.id);
+            uint64_t before = ld_last(&x);
+            atomic_store(&x.isr_short, true);
+            CHECK_EQ(pthread_create(&th[0], NULL, la_main, &j), 0);
+            bool ok = la_held(&j, 1, la_names[k]) && la_goes_on(&x, la_names[k]);
+            CHECK(ld_last(&x) > before);
+            if (ok && atomic_load(&j.done)) { /* after the flush and the snapshot still */
+                fprintf(stderr, "LA: %s was answered (%d) below min_isr\n", la_names[k], j.rc);
+                failures++;
+                ok = false;
+            }
+            atomic_store(&x.isr_short, false);
+            if (depose && ok)
+                eng_leader_depose(x.ld);
+            else
+                eng_leader_commit(x.ld, ld_last(&x));
+            pthread_join(th[0], NULL);
+            CHECK_EQ(j.rc, depose && ok ? TSDB_ERR_INDETERMINATE : 0);
+            CHECK_EQ(eng_check(x.ld), 0);
+            xp_stop(&x);
+            if (!ok)
+                return; /* the rest would only take time */
+        }
+
+    /* A class switch is no client's: nothing waits for an answer, and the next operation of the thread owes nothing */
+    la_job a[3] = {{.x = &x}};
+    la_start(&x, &a[0].id);
+    atomic_store(&x.isr_short, true);
+    CHECK_EQ(eng_class_switch(x.ld, 1, 2, NULL), 0);
+    uint32_t code;
+    CHECK_EQ(eng_state(x.ld, "lm-on", true, &code), 0); /* a name that is there: a read */
+    CHECK_EQ(atomic_load(&HOOK_N), 0);
+    xp_stop(&x);
+
+    /* Large inserts that one thread commits for the others: the first is kept in its marker's wait until two more are
+     * queued, so one of these commits both */
+    la_start(&x, &a[0].id);
+    atomic_store(&x.isr_short, true);
+    atomic_store(&LA_GATE, 1);
+    for (int i = 0; i < 3; i++) {
+        a[i] = (la_job){.x = &x, .k = LA_LARGE};
+        CHECK_EQ(pthread_create(&th[i], NULL, la_main, &a[i]), 0);
+        for (int t = 0; t < 5000 && (i == 0 ? atomic_load(&LA_WAITS) == 0
+                                            : jr_p2_test_queued(x.ld->p2_grp) < (size_t)i); t++)
+            usleep(2000);
+        CHECK_EQ(jr_p2_test_queued(x.ld->p2_grp), (size_t)i);
+    }
+    atomic_store(&LA_GATE, 0);
+    bool ok = la_held(a, 3, "one of three large inserts committed together") &&
+              la_goes_on(&x, "one of three large inserts committed together");
+    atomic_store(&x.isr_short, false);
+    eng_leader_commit(x.ld, ld_last(&x));
+    for (int i = 0; i < 3; i++) {
+        pthread_join(th[i], NULL);
+        CHECK_EQ(a[i].rc, 0);
+    }
+    xp_step(&x, "LA: three large inserts");
+    xp_stop(&x);
+    if (!ok)
+        return;
+
+    /* An idempotent write sent again: while the first waits for its answer the second waits too, and one whose session
+     * record says "done" (a leader that was restarted has it from its log) is not told so below min_isr */
+    for (int k = LA_SMALL; k <= LA_DELETE; k++) {
+        tsdb_write_idemp w = {.session = "la-again", .seq = 3};
+        la_start(&x, &a[0].id);
+        a[1] = a[0] = (la_job){.x = &x, .k = k, .idemp = &w, .id = a[0].id};
+        atomic_store(&x.isr_short, true);
+        CHECK_EQ(pthread_create(&th[0], NULL, la_main, &a[0]), 0);
+        ok = la_held(a, 1, la_names[k]);
+        CHECK_EQ(pthread_create(&th[1], NULL, la_main, &a[1]), 0);
+        usleep(50000); /* time to be answered wrongly: a right one passes however long it is */
+        if (ok && (atomic_load(&a[0].done) || atomic_load(&a[1].done))) {
+            fprintf(stderr, "LA: %s sent again was answered below min_isr, the first of it not\n", la_names[k]);
+            failures++;
+        }
+        atomic_store(&x.isr_short, false);
+        eng_leader_commit(x.ld, ld_last(&x));
+        pthread_join(th[0], NULL);
+        pthread_join(th[1], NULL);
+        CHECK(a[0].rc == 0 && a[1].rc == 0);
+        uint64_t end = ld_last(&x);
+        atomic_store(&x.isr_short, true);
+        la_main(&a[1]);
+        if (a[1].rc != TSDB_ERR_UNAVAILABLE) {
+            fprintf(stderr, "LA: %s sent again below min_isr was answered %d from its session record\n", la_names[k],
+                    a[1].rc);
+            failures++;
+        }
+        atomic_store(&x.isr_short, false);
+        la_main(&a[1]);
+        CHECK_EQ(a[1].rc, 0);
+        CHECK_EQ(ld_last(&x), end); /* none was written twice */
+        xp_step(&x, "LA: a write sent again");
+        xp_stop(&x);
+    }
+    printf("  below min_isr a leader carries out what is committed and holds only the answers, with no lock\n");
+}
+
 static void stop_flusher(eng *db) /* eng_halt's first step: no flush of the flusher's own from here on */
 {
     pthread_mutex_lock(&db->buf_lock);
@@ -9450,6 +9725,10 @@ static int mutant_of(const char *m)
                         : strcmp(m, "markedrc") == 0 ? MUT_LEADER_MARKED_RC
                         : strcmp(m, "preparelate") == 0 ? MUT_LEADER_PREPARE_LATE
                         : strcmp(m, "manifestrc") == 0 ? MUT_MANIFEST_RC
+                        : strcmp(m, "onepoint") == 0 ? MUT_LEADER_ONE_POINT
+                        : strcmp(m, "answerheld") == 0 ? MUT_LEADER_ANSWER_HELD
+                        : strcmp(m, "batchanswer") == 0 ? MUT_LEADER_BATCH_ANSWER
+                        : strcmp(m, "seenheld") == 0 ? MUT_LEADER_SEEN_HELD
                         : strcmp(m, "markersplit") == 0 ? MUT_LEADER_MARKERS_SPLIT
                         : strcmp(m, "switchunattached") == 0 ? MUT_LEADER_SWITCH_UNATTACHED
                         : strcmp(m, "replicadropsfloor") == 0 ? MUT_REPLICA_KEEP_FLOOR
@@ -11619,6 +11898,13 @@ int main(int argc, char **argv)
         printf("test_replica (after the marker): %s\n", failures ? "FAILED" : "ok");
         return failures != 0;
     }
+    if (getenv("TEST_REPLICA_ANSWERS")) { /* the commit point and the answers below min_isr, alone (a quick run) */
+        case_leader_answers();
+        if (failures == 0)
+            sh("rm -rf '%s'", S);
+        printf("test_replica (answers below min_isr): %s\n", failures ? "FAILED" : "ok");
+        return failures != 0;
+    }
     if (getenv("TEST_REPLICA_BENCH")) {
         int reps = atoi(getenv("TEST_REPLICA_BENCH"));
         size_t mem = getenv("BENCH_MEM_ROWS") ? strtoull(getenv("BENCH_MEM_ROWS"), NULL, 10) : 4000000;
@@ -11898,6 +12184,7 @@ int main(int argc, char **argv)
     case_leader_abandon();
     case_lead_pos_left();
     case_leader_marked();
+    case_leader_answers();
     case_delete_reopen_race();
     case_close_bound();
     case_depose();

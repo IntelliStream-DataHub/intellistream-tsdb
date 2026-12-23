@@ -1751,6 +1751,7 @@ int eccold_salvage_replace(struct eng *db, struct part *old_p, const struct ec_r
         rc = TSDB_ERR_IO;
         goto done;
     }
+    leader_owe(db, pos); /* the operator is told "restored" at the end of the salvage (ecsalvage.c, salv_answer) */
 
     /* Release the retired lost object from need_digest so MK_GC collects surviving chunks once replicas pass MK_COLD. */
     uint8_t ret1[1][16];

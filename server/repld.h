@@ -73,6 +73,11 @@ unsigned repld_isr_requests(struct cluster_isr_req *out, unsigned max);
 unsigned repld_unreachable(struct cluster_unreach *out, unsigned max, uint32_t after_ms);
 /* Stops every driver thread and the links (before the handle is closed). */
 void repld_stop(void);
+/* A server stop that waits for a salvage worker before repld_stop (cvol_stop calls this again and again meanwhile):
+ * deposes the leaders' engines now, as repld_stop does a moment later. The cluster thread is gone, so the ISR changes no
+ * more, and a worker that waits for the commit point, or for its answer below min_isr, would never end. Its operator is
+ * told "outcome unknown". */
+void repld_end_waits(void);
 /* Wakes volume v's replication driver thread (e.g. when scrubd marks young damage). Any thread; no-op if absent. */
 void repld_wake_vol(uint32_t v);
 /* Closes one volume's driver and engine (a replica the record no longer names, or one reset: server/cvolset_mgr.c): its
@@ -80,10 +85,21 @@ void repld_wake_vol(uint32_t v);
  * a vol_find reference (a link thread, the cluster thread, a worker, the snapshot worker) gives it back. 0 (also when
  * none was open), the manager's thread. */
 int repld_close(uint32_t v);
-/* repld_close, and *log_end the replica's durable log end once its driver was joined (nothing appends after it): 0 for a
- * DIVERGED replica that asked for its rebuild, REPLD_END_UNKNOWN when no driver or no core was there (cvol_install) */
+/* The end of a replica's log, for the snapshot that is to replace it. */
 #define REPLD_END_UNKNOWN UINT64_MAX
-int repld_close_end(uint32_t v, uint64_t *log_end);
+struct repld_end {
+    uint64_t pos;   /* its durable end; REPLD_END_UNKNOWN: no driver or no core was there */
+    uint64_t epoch; /* the epoch of the record at pos (0: an empty log) */
+    bool whole;     /* the replica has stopped for good (DIVERGED, a failed step-down): its log is replaced whole */
+};
+/* 1: a copy that ends at p, with a record of p_epoch, must not replace that log. A running replica asked because it is
+ * behind: it wants more than it has. One that has stopped takes any copy that is as new as its log, by the rule of an
+ * election (repl_log_as_new), and no older one: it opens again under the same instance id, and the leader may still
+ * count on every position it acknowledged (Specular D-4: a copy cut below an acknowledged write that was not committed
+ * yet; the leader answered that write on the strength of the old acknowledgement, and a failover lost it). */
+int repld_end_refuses(const struct repld_end *e, uint64_t p, uint64_t p_epoch);
+/* repld_close, and *end the replica's log end once its driver was joined (nothing appends after it; cvol_install) */
+int repld_close_end(uint32_t v, struct repld_end *end);
 /* After repld_stop: closes the engines of the volumes the driver stopped on a failure (D13), whose close fails by
  * design; tsdb_close then reports the other volumes' errors only. */
 void repld_close_failed(void);

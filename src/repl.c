@@ -1578,6 +1578,13 @@ unsigned long repl_debug(const struct repl *r, char *buf, unsigned long cap)
     return pos;
 }
 
+int repl_log_as_new(uint64_t epoch, uint64_t end, uint64_t than_epoch, uint64_t than_end)
+{
+    if (epoch != than_epoch && !MUT(72))
+        return epoch > than_epoch;
+    return end >= than_end;
+}
+
 int repl_is_leader(const struct repl *r) { return r->leading; }
 uint64_t repl_epoch(const struct repl *r) { return r->epoch; }
 uint64_t repl_written(const struct repl *r) { return r->written; }

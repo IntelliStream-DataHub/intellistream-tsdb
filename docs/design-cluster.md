@@ -803,9 +803,17 @@ at once; the Raft leader sees the volume reported failed in the next heartbeat a
   the metadata group committed it (mutant `commitpastremoved`). A grow (§8.1 step 5) takes the same path.
   **Below `min_isr`** a leader refuses writes before the engine (`UNAVAILABLE`, WHY `unreachable`, retry after 1 s) and
   keeps serving reads. A write admitted while the ISR was large enough but committed after a shrink below `min_isr` is
-  not answered until the ISR grows back: the writer's waits go by the commit point the driver hands the engine
-  (`eng_leader_commit`), so the driver holds that point while the record's ISR is short (`ackbelowminisr`; the core's
-  own `min_isr` check only held its REPLY, which the engine does not wait for). With `min_isr` 3 and two of three
+  not answered until the ISR grows back (mutant `ackbelowminisr`; the core's own `min_isr` check only held its REPLY,
+  which the engine does not wait for). *Corrected 2026-12-23:* only the answer is held. The driver used to keep the whole
+  commit point from the engine, so everything in it that waits for that point waited too, with its locks: a flush, a
+  drop, a new series. A snapshot needs those locks, and a member that can come back only through one (it stopped, or was
+  away for longer than the log is kept) never came back: the ISR stayed short for ever, until the leader was restarted.
+  Now the engine has two points. The commit point moves as on every replica: rows up to it are visible, memtables are
+  flushed, dictionaries written, snapshots cut there. The answer point follows once the ISR is back at `min_isr`
+  (`eng_leader_commit_held`, then `eng_leader_commit`), and an operation waits for it last, with no lock held
+  (`leader_answer`). So a read may show a write that is not answered yet, as it always may between the commit point and
+  the answer. An idempotent write sent again is not told "done" from its session record while the leader would refuse it
+  as a new one (`leader_seen`): after a restart below `min_isr` that record says no more than "committed". With `min_isr` 3 and two of three
   servers down the Raft group has no quorum either, so no change of the ISR commits at all (`test_cluster minisr`
   takes one replica away, `isr` kills one and restarts it).
 - **A large write's files** (§5.2 step 3) go out at once and are waited for under one deadline per `COMMIT`: 3 s or
@@ -1222,6 +1230,24 @@ position is not retained, and installs it. As it runs:
    The reopen is a new open (a new generation, served only after REPLICA_OPEN). A copy whose P is not above the receiver's
    log end, or whose epoch is below the receiver's fence, is refused as stale, before and after the volume is closed,
    and asked for again.
+   *Corrected 2026-12-23: a replica that has stopped as DIVERGED* asks for its rebuild at once, while it is still in the
+   ISR, and its log is replaced whole. It used to take any copy. But the leader still counts on every position the
+   replica has acknowledged, under the instance id the rebuilt replica keeps, and its commit point may lie below them: a
+   copy cut there left the replica without a write that the leader then committed on the strength of the old ACK, and a
+   failover to that replica lost it. The copy must now be **as new as the log it replaces**, compared as in an election:
+   the later last epoch, or the same one and an end at or above the log's (`repl_log_as_new`). Such a copy holds all
+   that the replica acknowledged to any leader. A live leader always gets there: its log holds what the replica
+   acknowledged to it, and its commit point passes that, or its own first record, at the latest once the silent replica
+   has left the ISR, also when that takes the ISR below `min_isr` (5.1: the answers wait, the commit point does not):
+   the replica may be the one that the ISR waits for. An older copy is refused as soon as SNAPMAN has arrived, before
+   any other file is sent. The request
+   names the epoch of the metadata record, not the one the replica's driver stopped in: after a change of leader the
+   new one refused the old epoch as stale, every second, until the replica's server was restarted. (`log_end_of`,
+   `repld_end_refuses` in `server/repld.c`; `test_cluster divergeack`, mutants `snapdivold` and `snapdeadepoch`;
+   `divergeheld`, mutants `snapnoheld` and, for the stall timer of a stopped replica's transfer, `snapstopnostall`.)
+   The same holds for the replica set: a stopped replica applies no set change any more, so it asks by the newest record
+   it was given (`rset_newest`), else a replica added or removed meanwhile left it refused as stale for good
+   (`divergeset`, mutant `snapsetfrozen`).
 4. **Catch-up and join** as written above, from the log at P + 1 out of the leader's retained segments.
 
 Measured on the build machine (one NVMe, 146 M rows, 1 GB in 147 parts): a make takes 0.44 s with the files cached and

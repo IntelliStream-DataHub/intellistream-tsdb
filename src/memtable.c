@@ -2101,7 +2101,8 @@ static void lead_now_advance_locked(eng *db, uint64_t commit_pos)
     }
 }
 
-void eng_leader_commit(eng *db, uint64_t pos)
+/* The commit point, and with `answer` the answer point too, up to pos (internal.h, eng_leader_commit_held) */
+static void leader_commit_to(eng *db, uint64_t pos, bool answer)
 {
     pthread_mutex_lock(&db->lead_mu);
     uint64_t cur = atomic_load(&db->lead_commit);
@@ -2109,9 +2110,20 @@ void eng_leader_commit(eng *db, uint64_t pos)
         atomic_store(&db->lead_commit, pos);
         cur = pos;
     }
+    if (answer && pos > atomic_load(&db->lead_ack)) /* after lead_commit: never above it */
+        atomic_store(&db->lead_ack, pos);
     lead_now_advance_locked(db, cur);
     pthread_cond_broadcast(&db->lead_cv);
     pthread_mutex_unlock(&db->lead_mu);
+}
+
+void eng_leader_commit(eng *db, uint64_t pos) { leader_commit_to(db, pos, true); }
+
+void eng_leader_commit_held(eng *db, uint64_t pos)
+{
+    if (eng_test_mutant == MUT_LEADER_ONE_POINT) /* planted: the commit point stays with the answers, as it did */
+        return;
+    leader_commit_to(db, pos, eng_test_mutant == MUT_LEADER_ANSWER_HELD); /* planted: answered all the same */
 }
 
 uint64_t eng_wal_durable_fno(eng *db) { return atomic_load(&db->wal_durable); }
@@ -2125,9 +2137,10 @@ void eng_leader_depose(eng *db)
     pthread_mutex_unlock(&db->lead_mu);
 }
 
-int eng_leader_wait(eng *db, uint64_t pos, bool hook)
+/* Waits until *point (lead_commit or lead_ack) is at pos or past it */
+static int leader_wait_point(eng *db, atomic_uint_fast64_t *point, uint64_t pos, bool hook)
 {
-    if (atomic_load(&db->lead_commit) >= pos)
+    if (atomic_load(point) >= pos)
         return 0;
     void (*fn)(void *, int) = NULL;
     void *ctx = NULL;
@@ -2140,7 +2153,7 @@ int eng_leader_wait(eng *db, uint64_t pos, bool hook)
     }
     int rc = 0;
     pthread_mutex_lock(&db->lead_mu);
-    while (atomic_load(&db->lead_commit) < pos) {
+    while (atomic_load(point) < pos) {
         /* eng_fail and eng_leader_depose broadcast under lead_mu after their store: no wake-up is lost */
         if (atomic_load(&db->lead_deposed) || eng_check(db)) {
             rc = TSDB_ERR_INDETERMINATE;
@@ -2153,6 +2166,45 @@ int eng_leader_wait(eng *db, uint64_t pos, bool hook)
         fn(ctx, -1);
     return rc;
 }
+
+int eng_leader_wait(eng *db, uint64_t pos, bool hook) { return leader_wait_point(db, &db->lead_commit, pos, hook); }
+
+/* What the call this thread runs still waits for before its client is answered (leader_owe). One engine at a time: a
+ * request that writes to several volumes finishes with one (its leader_answer) before it begins with the next. */
+static __thread struct {
+    eng *db;
+    uint64_t pos;
+} lead_owed;
+
+void leader_owe(eng *db, uint64_t pos)
+{
+    if (atomic_load(&db->lead_ack) >= pos)
+        return; /* as good as always: the two points are one unless the ISR is below min_isr */
+    if (lead_owed.db != db) /* what a call on another engine left behind (it failed, or a background thread's) */
+        lead_owed.db = db, lead_owed.pos = 0;
+    lead_owed.pos = MAX(lead_owed.pos, pos);
+}
+
+uint64_t leader_owed_take(eng *db)
+{
+    uint64_t pos = lead_owed.db == db ? lead_owed.pos : 0;
+    if (pos)
+        lead_owed.db = NULL, lead_owed.pos = 0;
+    return pos;
+}
+
+int leader_answer_owed(eng *db, int rc)
+{
+    const uint64_t pos = leader_owed_take(db); /* whatever the result: the next call starts with nothing noted */
+    if (rc != 0 || pos == 0)
+        return rc;
+    /* A server thread is held, for as long as the ISR is short: reported like a wait for the commit point, so that
+     * tsdbd starts another worker. The commit point passed pos, so the minimum changes nothing for this call's own
+     * records; it keeps a note left by an engine whose memory db took over from waiting for a position db never has. */
+    return leader_wait_point(db, &db->lead_ack, MIN(pos, atomic_load(&db->lead_commit)), true);
+}
+
+int leader_seen(eng *db) { return eng_test_mutant == MUT_LEADER_SEEN_HELD ? 0 : eng_leader_admits(db); }
 
 /* ---------------------------------------------------------------- writes */
 
@@ -2687,9 +2739,9 @@ int mem_insert_ex(eng *db, const uint32_t *series, uint32_t cs, const int64_t *t
      * wait holds a server thread for a replica's round trip and fdatasync (about one fdatasync longer than a write on
      * a plain engine), so it is reported through the write wait hook like a fence wait: tsdbd starts another worker
      * rather than run out of them while writes wait for replicas. Deposed or failed: TSDB_ERR_INDETERMINATE (the batch
-     * is in the log, and a replica may have it). */
-    if (rc == 0 && eng_jr(db) && counted)
-        rc = eng_leader_wait(db, lsn, true);
+     * is in the log, and a replica may have it). Below min_isr the answer waits longer: write_rows, by leader_answer. */
+    if (rc == 0 && eng_jr(db) && counted && (rc = eng_leader_wait(db, lsn, true)) == 0)
+        leader_owe(db, lsn);
     if (pinned) {
         if (rc == 0)
             sess_tab_commit_pin(db->sess, lsn, idemp->session, idemp->seq);

@@ -19,6 +19,13 @@ int rset_change(struct rvol *rv, const struct cluster_vol_rec *r);
 int rset_apply(struct rvol *rv);
 /* 1 if a replica set change is waiting for rset_apply(), 0 otherwise. rv->mu held. */
 int rset_pending(const struct rvol *rv);
+/* The newest record this driver was given: the one of a set change that waits, else rv->rec. For a replica that has
+ * stopped (rv->failed), whose thread applies no set change any more: rv->rec stays at the set it stopped with, and what
+ * it asks the leader for must name the set, the epoch and the leader of now. Its indexes are the record's own, never
+ * the core's. rv->mu held, and the pointer good no longer than that. */
+const struct cluster_vol_rec *rset_newest(const struct rvol *rv);
+/* 1 if that record has this server in the ISR */
+int rset_in_isr(const struct rvol *rv);
 /* peer messages dropped for another set version (the trace line) */
 uint64_t rset_dropped(const struct rvol *rv);
 /* A peer message of this volume, decoded and checked to be from `from` to this replica: 1 to hand it to the core, 0 to

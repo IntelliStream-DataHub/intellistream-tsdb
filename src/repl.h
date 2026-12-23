@@ -301,6 +301,12 @@ int repl_isr_why(const struct repl *r);
  * not clear it: committed state at a cut P above everything written is safe to install. */
 int repl_snapshot_wanted(const struct repl *r, uint64_t p);
 
+/* 1 if a log whose last record is of `epoch` at `end` is as new as one that ends with than_epoch at than_end: Raft's
+ * comparison of two logs. A later last epoch wins whatever the lengths: that epoch's leader decided what lies below
+ * its first record, and what the other log holds beyond was never committed. In one epoch there is one leader, so the
+ * longer log holds the shorter one. */
+int repl_log_as_new(uint64_t epoch, uint64_t end, uint64_t than_epoch, uint64_t than_end);
+
 /* Introspection, for drivers and checkers. */
 int repl_is_leader(const struct repl *r);
 uint64_t repl_epoch(const struct repl *r);

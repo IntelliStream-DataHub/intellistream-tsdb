@@ -275,6 +275,29 @@ bool ec_eng_has_lost_obj(eng *db, ec_salvage_pos_fn pos_fn, void *pos_ctx)
 #endif
 }
 
+#ifdef TSDB_EC
+/* The last step of a salvage, with every lock, pin and reference but the caller's let go of: "dropped" or "restored" is
+ * an answer like that of a write, so it waits until the ISR is back at min_isr (leader_answer; test_eccold salvage).
+ * The markers are committed and carried out by now either way. TSDB_ERR_INDETERMINATE, with nothing in `why`, when the
+ * leader was deposed (or the server stopped) meanwhile: the next leader may not hold the markers. */
+static int salv_answer(eng *db, int rc)
+{
+    if (eng_test_mutant == MUT_LEADER_SALVAGE_ANSWER) { /* planted: answered at the commit point */
+        leader_owed_take(db);
+        return rc;
+    }
+    return leader_answer(db, rc);
+}
+
+/* From here on the drop may happen whatever the operator is told: a salvage that ends "outcome unknown" (deposed, the
+ * server stopped) has this line in the log of the server that led, with the position to look for on the next leader. */
+static void salv_say_marked(const eng *db, size_t n, uint64_t pos)
+{
+    fprintf(stderr, "tsdb: %s: salvage: the drop of %zu lost object(s) is in the log at position %" PRIu64
+                    ", and is done once the replicas have it\n", db->dir, n, pos);
+}
+#endif
+
 int ec_salvage_leader(eng *db, ec_salvage_pos_fn pos_fn, void *pos_ctx, bool force, ec_salvage_report *rep, char *why,
                       size_t wn)
 {
@@ -555,6 +578,8 @@ int ec_salvage_leader(eng *db, ec_salvage_pos_fn pos_fn, void *pos_ctx, bool for
             if (rc == 0 && pos == 0)
                 rc = TSDB_ERR_INVALID;
             if (rc == 0)
+                salv_say_marked(db, batch, pos);
+            if (rc == 0)
                 rc = jr_markers_wait(db, pos, "a DROP_OBJ marker was appended but its commit point did not come");
             if (rc == 0) {
                 committed = true;
@@ -562,6 +587,7 @@ int ec_salvage_leader(eng *db, ec_salvage_pos_fn pos_fn, void *pos_ctx, bool for
                 if (lh)
                     lh(db);
                 rc = retire_grouped(db, lost + off, batch, pos, true, did_retire, &shadowed);
+                leader_owe(db, pos); /* the operator is told "dropped" by salv_answer */
             } else if (pos == 0) {
                 atomic_store_explicit(&db->unsettle_hold_pos, 0, memory_order_release);
             }
@@ -610,7 +636,7 @@ unpin:
 
     if (rc != 0 && why && wn && why[0] == '\0')
         snprintf(why, wn, "volume salvage failed: %s", tsdb_strerror(rc));
-    return rc;
+    return salv_answer(db, rc);
 #endif
 }
 
@@ -1144,6 +1170,8 @@ int ec_salvage_from_backup_leader(eng *db, ec_salvage_pos_fn pos_fn, void *pos_c
             if (rc == 0 && pos == 0)
                 rc = TSDB_ERR_INVALID;
             if (rc == 0)
+                salv_say_marked(db, batch, pos);
+            if (rc == 0)
                 rc = jr_markers_wait(db, pos, "a DROP_OBJ marker was appended but its commit point did not come");
             if (rc == 0) {
                 committed = true;
@@ -1151,6 +1179,7 @@ int ec_salvage_from_backup_leader(eng *db, ec_salvage_pos_fn pos_fn, void *pos_c
                 if (lh)
                     lh(db);
                 rc = retire_grouped(db, to_drop + off, batch, pos, true, did_retire, &shadowed);
+                leader_owe(db, pos); /* as in ec_salvage_leader */
             } else if (pos == 0) {
                 atomic_store_explicit(&db->unsettle_hold_pos, 0, memory_order_release);
             }
@@ -1230,7 +1259,7 @@ cleanup:
 
     if (rc != 0 && why && wn && why[0] == '\0')
         snprintf(why, wn, "volume salvage --from-backup failed: %s", tsdb_strerror(rc));
-    return rc;
+    return salv_answer(db, rc);
 #endif
 }
 

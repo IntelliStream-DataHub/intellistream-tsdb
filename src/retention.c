@@ -1049,7 +1049,7 @@ static int ret_set(eng *db, uint32_t series, int64_t limit_ms, bool apply, uint6
          * committed by now, so nothing here may make the call look refused. */
         rc = leader_marked(db, manifest_publish_done(db), "publishing MANIFEST after a limit's committed marker");
     }
-    return rc;
+    return apply ? rc : leader_answer(db, rc);
 }
 
 int eng_set_retention(eng *db, uint32_t series, int64_t limit_ms)

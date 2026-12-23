@@ -236,7 +236,7 @@ int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int6
         sess_tab_lock_session(db, idemp->session, &sg);
         if (sess_tab_seen(db->sess, idemp->session, idemp->seq)) {
             sess_tab_unlock_session(db->sess, &sg);
-            return 0;
+            return leader_seen(db);
         }
     }
 
@@ -423,8 +423,10 @@ int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int6
                 sess_tab_record(db->sess, idemp->session, idemp->seq);
             }
         }
-        sess_tab_unlock_session(db->sess, &sg);
     }
+    rc = leader_answer(db, rc); /* before the session is let go of, as in write_rows */
+    if (idemp)
+        sess_tab_unlock_session(db->sess, &sg);
     free(all.p);
     free(rows.p);
     return rc;

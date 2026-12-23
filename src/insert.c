@@ -751,6 +751,7 @@ struct jr_p2_job {
     bool done;
     bool retry;
     bool become_leader;
+    uint64_t owed; /* what this job's answer waits for (leader_owe), when another thread committed it */
     pthread_cond_t cv;
 };
 
@@ -774,6 +775,16 @@ void jr_p2_group_free(struct jr_p2_group *g)
         return;
     pthread_mutex_destroy(&g->mu);
     free(g);
+}
+
+size_t jr_p2_test_queued(struct jr_p2_group *g)
+{
+    size_t n = 0;
+    pthread_mutex_lock(&g->mu);
+    for (const struct jr_p2_job *j = g->head; j; j = j->next)
+        n++;
+    pthread_mutex_unlock(&g->mu);
+    return n;
 }
 
 /* Executes one Phase 2 group commit for `first` plus any queued waiters in `g` (up to P2_MAX_JOBS / P2_MAX_PARTS).
@@ -922,9 +933,13 @@ static void p2_run_batch(eng *db, struct jr_p2_group *g, struct jr_p2_job *first
     if (published)
         manifest_publish(db); /* once for the entire committed batch, outside jr_serial */
 
+    /* The marker was this thread's, the answers are the jobs' own: each waits for it on its own thread (leader_answer) */
+    const uint64_t owed = leader_owed_take(db);
+
     /* Wake all waiters and hand off leadership baton if more jobs arrived while we ran. */
     pthread_mutex_lock(&g->mu);
     for (size_t i = 0; i < nj; i++) {
+        jobs[i]->owed = eng_test_mutant == MUT_LEADER_BATCH_ANSWER && jobs[i] != first ? 0 : owed;
         if (!jobs[i]->retry)
             jobs[i]->rc = rc;
         jobs[i]->done = true;
@@ -1032,6 +1047,8 @@ int insert_rows_leader_parallel_ex(eng *db, int type, const uint32_t *series, ui
         lw_fence_free(&job.fence); /* free __thread fence table on the owning thread */
         rc = job.rc;
         retry = job.retry;
+        if (rc == 0 && !retry && job.owed)
+            leader_owe(db, job.owed);
     } else {
         /* Fallback when p2_grp is absent or insert spans > P2_MAX_PARTS partitions. */
         lw_fence f;

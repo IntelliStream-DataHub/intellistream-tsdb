@@ -267,6 +267,20 @@ void rset_stamp(struct rvol *rv, struct repl_msg *m) { m->set_version = repl_get
 
 int rset_pending(const struct rvol *rv) { return rv->set && rv->set->pending ? 1 : 0; }
 
+const struct cluster_vol_rec *rset_newest(const struct rvol *rv)
+{
+    return rset_pending(rv) && G.mutant != RM_SNAPSETFROZEN ? &rv->set->next : &rv->rec;
+}
+
+int rset_in_isr(const struct rvol *rv)
+{
+    const struct cluster_vol_rec *r = rset_newest(rv);
+    for (uint32_t k = 0; k < r->nisr; k++)
+        if (r->isr[k] == G.self)
+            return 1;
+    return 0;
+}
+
 uint64_t rset_dropped(const struct rvol *rv) { return rv->set ? rv->set->dropped : 0; }
 
 /* DROP_MEMBER (D11; cmove.c): {epoch, node, arg = Raft term << 8 | min_isr}; node 0 cancels (repl_leave(-1)). Only the
