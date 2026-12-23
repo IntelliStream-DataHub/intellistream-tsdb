@@ -1905,7 +1905,9 @@ enum cl_mutant {
     CLM_COPYREBUILD = 51,     /* the copy is published while C.sm is rebuilt below it (hand_out; voterreplay) */
     CLM_VOLREBUILD = 52,      /* the volume manager is given the records of such a state (voterreplay) */
     CLM_BOTHREBUILD = 53,     /* both: a running member made a voter deletes a replica the group names (voterreplay) */
-    CLM_SILENTLEAD = 54       /* a leader that is up and does not name its volume is never taken as resigned */
+    CLM_SILENTLEAD = 54,      /* a leader that is up and does not name its volume is never taken as resigned */
+    CLM_OWNFENCE = 55,        /* the Raft leader renews its own lease while a promotion waits for its answer (ownlease) */
+    CLM_OWNSTALE = 56         /* ... and while it reports itself the writer of a volume another leads (staleraft) */
 };
 
 static int cl_mutant(void);
@@ -2520,6 +2522,8 @@ static int cl_mutant(void)
             : !strcmp(e, "probeinit")     ? CLM_PROBEINIT
             : !strcmp(e, "deposedstuck")  ? CLM_DEPOSEDSTUCK
             : !strcmp(e, "silentlead")    ? CLM_SILENTLEAD
+            : !strcmp(e, "ownfence")      ? CLM_OWNFENCE
+            : !strcmp(e, "ownstale")      ? CLM_OWNSTALE
             : !strcmp(e, "fencelease")    ? CLM_FENCELEASE
             : !strcmp(e, "oldpass")       ? CLM_OLDPASS
             : !strcmp(e, "movegiveup")    ? CLM_MOVEGIVEUP
@@ -9442,11 +9446,6 @@ static void heartbeat(uint64_t now)
         return; /* the serving loop hangs: this server is not heard, not even by itself, and its lease runs out */
     uint64_t rep_applied = users_enforced_applied();
     heard_set(C.id, now, C.incarnation, rep_applied, C.adv, C.padv);
-    if (core_lease_until(now)) { /* the Raft leader's own lease */
-        const struct meta_settings *s = settings();
-        heard_get(C.id)->answered_ns = now;
-        lease_extend(cluster_lease_end(now, s->lease_ms, s->drift_ppm));
-    }
     frame_begin(&C.fb, F_HB);
     put32(&C.fb, C.id);
     put64(&C.fb, C.incarnation);
@@ -9490,6 +9489,15 @@ static void heartbeat(uint64_t now)
         getstr(&me, skip, sizeof skip);
         getstr(&me, skip, sizeof skip);
         heard_sections(heard_get(C.id), &me, now);
+    }
+    /* the Raft leader's own lease, on the terms of everyone else's (on_hb) and so only after its own report above: none
+     * while it says it is the writer of a volume that another leads (it would answer reads without the new leader's
+     * rows), none while a promotion away from it waits for its answer (a stuck driver never gives one, and the
+     * promotion goes ahead only once its last lease has run out). Specular's D-12 and D-11. */
+    if (core_lease_until(now) && !promo_holds_lease(C.id)) {
+        const struct meta_settings *s = settings();
+        heard_get(C.id)->answered_ns = now;
+        lease_extend(cluster_lease_end(now, s->lease_ms, s->drift_ppm));
     }
 #ifdef TSDB_TEST_HOOKS
     if (C.live_objs_test == 2) {
@@ -11327,22 +11335,24 @@ static void on_fence(struct conn *c, struct rd *r)
         g_fence_fn(g_fence_arg, vol, fence, c->id);
 }
 
-/* on_hb: no lease for `node` while a promotion away from it waits for its answer, nor while it reports itself the
- * writer (OWNER) of a replicated volume whose record names another leader (stale reads, r3e-leases F5): its driver
- * reports OWNER only while its core leads (repld_leading), so a deposed writer that has not yet heard of its fence, or a
- * Raft leader elected after the promotion with no promotion state of its own, still gives it no lease */
+/* on_hb, and heartbeat for this server: no lease for `node` while a promotion away from it waits for its answer, nor
+ * while it reports itself the writer (OWNER) of a replicated volume whose record names another leader (stale reads,
+ * r3e-leases F5): its driver reports OWNER only while its core leads (repld_leading), so a deposed writer that has not
+ * yet heard of its fence, or a Raft leader elected after the promotion with no promotion state of its own, still gives
+ * it no lease */
 static int promo_holds_lease(uint32_t node)
 {
     const struct heard *h = heard_get(node);
     for (uint32_t i = 0; h && i < h->nvols; i++) {
         const struct cluster_vol_report *r = &h->vols[i].v;
         const struct meta_volume *v = r->role == CL_ROLE_OWNER ? meta_volume(&C.sm, r->volume) : NULL;
-        if (v && v->kind == META_VOL_REPLICATED && v->leader != node && cl_mutant() != CLM_LEASESTALE)
+        if (v && v->kind == META_VOL_REPLICATED && v->leader != node && cl_mutant() != CLM_LEASESTALE &&
+            !(node == C.id && cl_mutant() == CLM_OWNSTALE))
             return 1;
     }
     for (size_t i = 0; i < g_npromo && cl_mutant() != CLM_FENCELEASE; i++) {
         const struct promo *p = &g_promo[i];
-        if (p->old != node || p->reason == META_GR_FENCED)
+        if (p->old != node || p->reason == META_GR_FENCED || (node == C.id && cl_mutant() == CLM_OWNFENCE))
             continue;
         for (uint32_t k = 0; k < p->nfenced; k++)
             if (p->fenced[k] == node && !p->replied[k])
