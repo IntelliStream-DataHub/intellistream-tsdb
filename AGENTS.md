@@ -1294,6 +1294,22 @@ cgroup, so `nice` does not keep your work out of its way.
   the active memtable after it, or a large insert lands under older memtable
   rows. Parts already listed are never discarded after a failure
   (`db_add_parts` cannot fail). `test_failstop` and `jepsen --nemesis eio`.
+- **After a leader's marker there is no plain error** (`leader_marked`, src/replica.c). Once the marker of an operation is
+  committed every replica carries it out, whatever the leader does. A leader whose own step then fails (the publish of a
+  large insert, delete or replace, a drop's retire, the record or table of RETENTION or CLASSES) fails its engine and
+  answers `TSDB_ERR_INDETERMINATE` (tsdbd closes the connection), never NOMEM, IO or ABANDONED, which say "nothing
+  happened": a leader that went on answers otherwise than its replicas, and its next RETENTION or CLASSES record names an
+  offset where they have something else (they stop as CORRUPT). A function that stops the engine itself (SERIES, STATES
+  and LOSSY do, on a failed write) turns its IO into INDETERMINATE with `leader_outcome`. So whatever can fail for want
+  of memory or a descriptor comes BEFORE the marker (`ret_open_locked`, `cls_open_locked`, `append_locked`'s buffer),
+  where a failure is a plain refusal. A MANIFEST that could not be built for want of memory after the change is durable
+  and in force is no failure of the change (`manifest_publish_done`: 0; followers see it with the next one).
+  `lead_pos`, the marker's position kept for the publish on the same thread, belongs to one operation: `jr_intent`
+  clears it, or a delete that matches no part records another volume's position as `done` and a later replica skips
+  COMMITs silently. The same holds for a call over several cluster volumes (`insert_slots`): once one volume has its
+  rows, a refusal of the next that means "send it again" (UNAVAILABLE, READONLY) is INDETERMINATE. `test_replica`
+  `case_leader_marked`, `case_lead_pos_left` (`TEST_REPLICA_MARKED=1` alone; mutants `leadposleft markedgoeson markedrc
+  preparelate manifestrc`; hook `eng_test_fails`), `test_cvol` `test_split` (mutant `splitrefused`).
 - **Volumes** are added only by an operator (`tsdb <dir> volume add`, `tsdb_volume_add[_dir]`) or by embedded
   `tsdb_series_at` with `create_volumes` (tsdbd and the CLI set it to 0: a client naming an unknown path gets
   `TSDB_ERR_NOTFOUND`, and no directory or file is made). Every add checks the path (`path_valid`: absolute, no

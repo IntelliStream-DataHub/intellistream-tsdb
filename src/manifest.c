@@ -77,7 +77,7 @@ int manifest_publish(eng *db)
     pthread_mutex_lock(&db->manifest_lock);
     pthread_mutex_lock(&db->lock);
     size_t cap = 256 + db->nparts * 112, len = 0;
-    char *buf = malloc(cap);
+    char *buf = eng_test_fails(db, TF_MANIFEST) ? NULL : malloc(cap);
     if (!buf) {
         pthread_mutex_unlock(&db->lock);
         pthread_mutex_unlock(&db->manifest_lock);
@@ -136,6 +136,12 @@ int manifest_publish(eng *db)
         eng_fail(db, "MANIFEST rewrite", err);
     pthread_mutex_unlock(&db->manifest_lock);
     return rc;
+}
+
+int manifest_publish_done(eng *db)
+{
+    int rc = manifest_publish(db);
+    return rc == TSDB_ERR_NOMEM && eng_test_mutant != MUT_MANIFEST_RC ? 0 : rc;
 }
 
 int graveyard_add(eng *db, const char *name, int kind, int64_t deadline)

@@ -3213,8 +3213,8 @@ int eng_series_set_lossy_preflight(eng *db, uint32_t sid, const tsdb_lossy *loss
     return 0;
 }
 
-static int eng_series_set_lossy_impl(eng *db, uint32_t sid, const tsdb_lossy *lossy, int64_t *eff_from_ts,
-                                     bool publish_manifest)
+static int series_set_lossy_steps(eng *db, uint32_t sid, const tsdb_lossy *lossy, int64_t *eff_from_ts,
+                                  bool publish_manifest)
 {
     bool need_write = false;
     int64_t noop_ft = INT64_MIN;
@@ -3407,6 +3407,13 @@ static int eng_series_set_lossy_impl(eng *db, uint32_t sid, const tsdb_lossy *lo
             *eff_from_ts = ft;
     }
     return rc;
+}
+
+static int eng_series_set_lossy_impl(eng *db, uint32_t sid, const tsdb_lossy *lossy, int64_t *eff_from_ts,
+                                     bool publish_manifest)
+{
+    const bool worked = eng_check(db) == 0;
+    return leader_outcome(db, worked, series_set_lossy_steps(db, sid, lossy, eff_from_ts, publish_manifest));
 }
 
 int eng_series_set_lossy(eng *db, uint32_t sid, const tsdb_lossy *lossy, int64_t *eff_from_ts)
@@ -4299,7 +4306,9 @@ int eng_lossy_rule_add(eng *db, uint32_t volume, uint32_t sel_kind, const char *
     int rc = eng_lossy_rule_validate(sel_kind, pattern, cfg, flags, &norm_kind, norm_pat, &norm_len, &qcfg);
     if (rc != 0)
         return rc;
-    return lossy_rule_add_impl(db, norm_kind, norm_pat, norm_len, cfg->from_ts, &qcfg, flags, false, 0, 0, 0, rule_id);
+    const bool worked = eng_check(db) == 0; /* leader_outcome: the rule's marker precedes its record, in all of these */
+    rc = lossy_rule_add_impl(db, norm_kind, norm_pat, norm_len, cfg->from_ts, &qcfg, flags, false, 0, 0, 0, rule_id);
+    return leader_outcome(db, worked, rc);
 }
 
 static int lossy_rule_drop_impl(eng *db, uint64_t rule_id, bool is_replica, uint32_t rep_end_id, uint64_t rep_off)
@@ -4393,7 +4402,8 @@ out_unlock:
 
 int eng_lossy_rule_drop(eng *db, uint64_t rule_id)
 {
-    return lossy_rule_drop_impl(db, rule_id, false, 0, 0);
+    const bool worked = eng_check(db) == 0;
+    return leader_outcome(db, worked, lossy_rule_drop_impl(db, rule_id, false, 0, 0));
 }
 
 int eng_lossy_rule_list(eng *db, uint32_t volume, tsdb_lossy_rule *out, size_t cap, size_t *count)
@@ -5748,7 +5758,8 @@ out_unlock:
 
 int eng_series_set_summary(eng *db, uint32_t sid, const tsdb_summary_policy *pol)
 {
-    return series_set_summary_impl(db, sid, pol, false, 0);
+    const bool worked = eng_check(db) == 0;
+    return leader_outcome(db, worked, series_set_summary_impl(db, sid, pol, false, 0));
 }
 
 int eng_series_summary_lock_iv(eng *db, uint32_t sid, int64_t locked_iv)
@@ -6099,7 +6110,9 @@ int eng_summary_rule_add(eng *db, uint32_t volume, uint32_t sel_kind, const char
                                        &norm_len);
     if (rc != 0)
         return rc;
-    return summary_rule_add_impl(db, norm_kind, norm_pat, norm_len, pol, flags, false, 0, 0, 0, rule_id);
+    const bool worked = eng_check(db) == 0;
+    rc = summary_rule_add_impl(db, norm_kind, norm_pat, norm_len, pol, flags, false, 0, 0, 0, rule_id);
+    return leader_outcome(db, worked, rc);
 }
 
 static int summary_rule_drop_impl(eng *db, uint64_t rule_id, bool is_replica, uint32_t rep_end_id, uint64_t rep_off)
@@ -6199,7 +6212,8 @@ out_unlock:
 
 int eng_summary_rule_drop(eng *db, uint64_t rule_id)
 {
-    return summary_rule_drop_impl(db, rule_id, false, 0, 0);
+    const bool worked = eng_check(db) == 0;
+    return leader_outcome(db, worked, summary_rule_drop_impl(db, rule_id, false, 0, 0));
 }
 
 int eng_summary_rule_list(eng *db, uint32_t volume, tsdb_summary_rule *out, size_t cap, size_t *count)

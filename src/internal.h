@@ -110,8 +110,16 @@ enum { MUT_NONE = 0, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MARKER_ROWS, MUT_
        MUT_FLOOR_ONECOPY, MUT_FLOOR_AFTERFAIL, MUT_FLOOR_MARKERALONE, MUT_FLOOR_BEHIND, MUT_SWAP_OLDSETTLED, MUT_SWAP_OLDNOSYNC,
        MUT_LEADER_NAME_PID, MUT_REPLICA_CUT_SHARED, MUT_REPLICA_APPLY_SHARED, MUT_REPLICA_OPEN_SHARED,
        MUT_REPLICA_STAGE_UNSEEN, MUT_LEADER_DROP_SHARED, MUT_LEADER_DROP_PENDING, MUT_LEADER_RELINK,
-       MUT_REPLICA_STAGE_STALE, MUT_LEADER_PEND_LATE };
+       MUT_REPLICA_STAGE_STALE, MUT_LEADER_PEND_LATE, MUT_LEADER_POS_LEFT, MUT_LEADER_MARKED_GOES_ON,
+       MUT_LEADER_MARKED_RC, MUT_LEADER_PREPARE_LATE, MUT_SPLIT_REFUSED, MUT_MANIFEST_RC };
 extern int eng_test_mutant;
+/* tests: the next allocation of this step (TF_*; TF_NONE: none) of an operation of engine eng_test_fail_db fails, once.
+ * The engine is named because a harness applies a leader's records to a replica on the leader's own thread. Set the
+ * engine before the step. */
+enum { TF_NONE = 0, TF_DROP_RETIRE, TF_CLASS_RECORDS, TF_DELETE_PUBLISH, TF_RETENTION_TABLE, TF_MANIFEST };
+extern atomic_int eng_test_fail_step;
+extern const struct eng *eng_test_fail_db;
+bool eng_test_fails(const struct eng *db, int step);
 extern int (*eng_test_retire_fail)(const char *name); /* memtable.c: a test plants a failed unlink/rename */
 extern int eng_test_flusher_fail; /* db.c: tests: the next n flusher thread starts fail */
 extern bool eng_test_close_nosave; /* volumes.c: tests: tsdb_close leaves an engine whose reopen failed as a kill would. A
@@ -2055,6 +2063,18 @@ struct jr_ops {
     void (*seg_done)(void *ctx, struct eng *db, uint64_t seq);
 };
 int jr_intent(struct eng *db, enum jr_kind kind, const void *arg);
+/* The rule for what follows a leader's marker: once it is committed every replica carries it out, whatever the leader
+ * does, so a leader that cannot do its own part may not go on as if nothing had happened, and may not tell the client
+ * that nothing did. A caller passes the result of the step after its marker through here: 0 stays 0, and so does any
+ * code of an engine that is not a leader's; a failure of a leader's fails the engine (`what` names the step; only a
+ * reopen, which takes the log from the replicas, puts the two in step again) and becomes TSDB_ERR_INDETERMINATE. What
+ * can fail for lack of memory or of a file descriptor belongs before the marker, where a failure is a plain refusal. */
+int leader_marked(struct eng *db, int rc, const char *what);
+/* The same rule for a call whose steps fail the engine by themselves and know only "I/O error" (the appends to SERIES,
+ * STATES and LOSSY, whose marker lies some calls below). `worked`: eng_check() was 0 when the call began. A leader's
+ * engine that failed during the call may have failed behind the call's committed marker, so its TSDB_ERR_IO is
+ * TSDB_ERR_INDETERMINATE; every other code, and a call on an engine that had failed before, stays what it is. */
+int leader_outcome(struct eng *db, bool worked, int rc);
 /* JR_RETENTION's `arg`, under ret_lock: the record that goes to RETENTION at `off` once its marker is committed */
 struct jr_ret_arg {
     uint32_t series;
@@ -2337,6 +2357,9 @@ typedef struct graveyard_entry {
 int graveyard_add(struct eng *db, const char *name, int kind, int64_t deadline);
 
 int manifest_publish(struct eng *db);
+/* manifest_publish for a caller whose change is durable and in force already: no memory for the text of MANIFEST is no
+ * failure of the change (followers see it with the next publish). TSDB_ERR_IO, and the engine has failed, otherwise. */
+int manifest_publish_done(struct eng *db);
 int follow_refresh(struct eng *db);
 /* MANIFEST's counts of SERIES and STATES records, when it is valid and its writer synced them before it counted them
  * (no `fsync 0`); else TSDB_ERR_NOTFOUND */

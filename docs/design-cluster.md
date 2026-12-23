@@ -756,7 +756,9 @@ and every marker in it is applied durably, and keeps sealed segments for catch-u
   (`jr_markers`), then the file; the record is held in memory until then, and a new id is not visible. A replica
   applies RETENTION and CLASS records by offset and skips an offset below its file's end (a replay), so a deposed
   leader's record that reached its file uncommitted would hide the next leader's different record at that offset;
-  deposed while it waits, the leader answers `TSDB_ERR_INDETERMINATE` and its file stays as it was.
+  deposed while it waits, the leader answers `TSDB_ERR_INDETERMINATE` and its file stays as it was. What the leader's own
+  write needs (the open file, memory) is there before the marker, where its lack is a plain refusal; a write that fails
+  after the commit point fails the engine (the replicas have the record), and the answer is INDETERMINATE too.
 - **Users**: in the metadata group (C22).
 
 ### 5.6 Merges

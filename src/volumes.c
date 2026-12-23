@@ -4243,11 +4243,22 @@ static int insert_slots(tsdb *t, int type, const tsdb_sid *series, const int64_t
         partcap_test_after_precheck(partcap_test_after_precheck_arg);
     if (rc == 0) {
         bool prev_skip = partcap_set_skip(true);
+        bool applied = false; /* a volume of the batch has its rows */
         for (size_t v = 0; rc == 0 && v < nv; v++)
-            if (vols[v])
+            if (vols[v]) {
                 rc = eng_insert_ex(vols[v], type, ls + cnt[v], lt + cnt[v], lv + cnt[v] * w, cnt[v + 1] - cnt[v],
                                    write_flags);
+                applied |= rc == 0;
+            }
         partcap_set_skip(prev_skip);
+        /* Two cluster volumes led here are written one after the other, and the second leader may refuse by then (its
+         * lease lapsed, a transfer drains it, it was deposed, the disk is full). UNAVAILABLE and READONLY (which tsdbd
+         * turns into MOVED) tell the client "nothing was written, send it again", and a client did: the increments of a
+         * counter in the first volume then counted twice (Specular D-24). The outcome is unknown instead. An error that
+         * no retry changes (a row below a summary's horizon) keeps its code: the client must learn why. */
+        if (applied && t->cluster && eng_test_mutant != MUT_SPLIT_REFUSED &&
+            (rc == TSDB_ERR_UNAVAILABLE || rc == TSDB_ERR_READONLY || rc == TSDB_ERR_ABANDONED))
+            rc = TSDB_ERR_INDETERMINATE;
     }
 cleanup:
     for (size_t ti = 0; ti < nrefd; ti++)

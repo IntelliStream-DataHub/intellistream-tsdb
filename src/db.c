@@ -2055,7 +2055,9 @@ static int dict_get_hook(eng *db, series_dict *d, const char *what, const char *
      * one knows none, and the first eng_fail names the failure. */
     if (rc == TSDB_ERR_IO && create && !db->opt.read_only && errno != 0)
         eng_fail(db, what, errno);
-    return rc;
+    /* The engine worked when a creation began (above). A leader's marker of the name is committed before the record is
+     * written, so the replicas may have the name although this append failed. */
+    return leader_outcome(db, create, rc);
 }
 
 static int dict_get(eng *db, series_dict *d, const char *what, const char *name, bool create, int type, uint8_t flags,
@@ -2423,6 +2425,10 @@ int eng_drop_before(eng *db, int64_t ts)
         feed_rwunlock(db);
     if (rc == 0 && eng_jr(db))
         rc = leader_rs_drop(db, ts); /* RSTATE says the DROP is done (replica.c) */
+    /* On a leader the marker is committed: the replicas drop these partitions. A leader that kept them (no memory for
+     * the list of them) went on serving what the replicas had dropped, and its answers changed at the next failover */
+    if (marked)
+        rc = leader_marked(db, rc, "a drop after its committed marker");
     if (serial)
         jr_serial_unlock(db);
     return rc;
@@ -2472,7 +2478,7 @@ static int drop_collect_locked(eng *db, int64_t ts, part ***out, size_t *nout)
         *out = NULL;
         return 0;
     }
-    part **ps = malloc(n * sizeof *ps);
+    part **ps = eng_test_fails(db, TF_DROP_RETIRE) ? NULL : malloc(n * sizeof *ps);
     if (!ps)
         return TSDB_ERR_NOMEM;
     for (size_t i = 0, j = 0; i < db->nparts; i++) {
@@ -2642,7 +2648,7 @@ int drop_retire(eng *db, int64_t ts)
     if ((rc = eng_sync_dir(db, "fsync of the directory after retiring dropped parts")) != 0)
         return rc; /* failed since the flush, here or elsewhere: the intent stays, the open finishes the drop */
     drop_intent_done(db, intent);
-    return manifest_publish(db);
+    return manifest_publish_done(db);
 
 fail_unlocked:
     /* Remove any durable stale drop intent and sync the directory BEFORE clearing drop_pending/drop_settled, so no

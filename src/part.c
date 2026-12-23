@@ -650,6 +650,16 @@ out:
 
 __thread uint64_t cur_fno_lo, cur_fno_hi;
 int eng_test_mutant;
+atomic_int eng_test_fail_step;
+const eng *eng_test_fail_db;
+
+bool eng_test_fails(const eng *db, int step)
+{
+    if (__builtin_expect(atomic_load(&eng_test_fail_step) != step, 1) || db != eng_test_fail_db)
+        return false;
+    atomic_store(&eng_test_fail_step, TF_NONE);
+    return true;
+}
 
 static void pw_header(const part_writer *w, part_header *h)
 {

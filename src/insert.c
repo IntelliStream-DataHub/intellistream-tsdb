@@ -713,12 +713,11 @@ static int parts_publish_ex(eng *db, part **ps, size_t n, struct jr_staged *stag
         db_add_parts(db, ps, n); /* published (clears pub_active): whatever happens to MANIFEST, do not discard */
     } else {
         db_pub_end(db);
-        if (eng_jr(db)) {
-            /* a leader: the COMMIT marker is committed, so the replicas list these files; a leader without them would
-             * answer otherwise, and a later COMMIT's `done` would pass this one for good (an ex-leader reopened as a
-             * replica skips it). Only a reopen, which takes the log from the replicas, is safe: fail-stop. */
-            eng_fail(db, "a publish after its committed COMMIT marker", rc == TSDB_ERR_ABANDONED ? ECANCELED : EIO);
-        }
+        /* a leader: the COMMIT marker is committed, so the replicas list these files; a leader without them would
+         * answer otherwise, and a later COMMIT's `done` would pass this one for good (an ex-leader reopened as a
+         * replica skips it). Fail-stop, and the outcome is unknown to the client: the write will be there after a
+         * failover. */
+        rc = leader_marked(db, rc, "a publish after its committed COMMIT marker");
     }
     pthread_mutex_unlock(&db->publish_lock);
     if (rc == 0 && do_manifest)

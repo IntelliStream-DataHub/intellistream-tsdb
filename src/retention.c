@@ -113,6 +113,8 @@ static int64_t ret_tab_limit(const ret_table *t, uint32_t series)
 
 static int ret_put_locked(eng *db, uint32_t series, int64_t limit)
 {
+    if (eng_test_fails(db, TF_RETENTION_TABLE))
+        return TSDB_ERR_NOMEM;
     atomic_fetch_add(&db->ret_gen, 1);
     ret_table *t = atomic_load_explicit(&db->ret_tab, memory_order_relaxed);
     if (series == RET_ALL_SERIES) {
@@ -868,6 +870,25 @@ static int ret_same_at(eng *db, uint64_t off, uint32_t series, int64_t limit_ms)
     return TSDB_ERR_CORRUPT;
 }
 
+/* RETENTION open for appending, its name durable (ret_lock held). */
+static int ret_open_locked(eng *db)
+{
+    if (db->ret_fd >= 0)
+        return 0;
+    bool existed = faccessat(db->dirfd, RET_FILE, F_OK, 0) == 0;
+    int fd = openat(db->dirfd, RET_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return TSDB_ERR_IO;
+    db->ret_fd = fd;
+    /* The file's name must be durable before a record in it is acknowledged. The directory is shared with every
+     * other group-committed fsync of the engine, and the kernel reports a failed one once: a raw fsync here could
+     * take the report from another caller, or fail with nobody told (and the next call, finding ret_fd open,
+     * would skip the fsync and call the name durable). eng_sync_dir fails the engine and orders the callers. */
+    if (!existed && db->opt.fsync && eng_sync_dir(db, "fsync of the directory after making RETENTION") != 0)
+        return TSDB_ERR_IO;
+    return 0;
+}
+
 /* The limit's record goes to RETENTION at ret_off. A replica (apply: the leader's RETENTION record, which names the
  * offset it has there): a record at an offset the file is past was applied before a restart, one beyond the end means
  * this replica lacks records the leader has. */
@@ -895,6 +916,15 @@ static int ret_set_locked(eng *db, uint32_t series, int64_t limit_ms, bool apply
         pthread_mutex_unlock(&db->ret_lock);
         return TSDB_ERR_IO;
     }
+    /* RETENTION is open before the limit's marker goes out: a file that cannot be opened (no descriptor left) is then a
+     * plain refusal. Opened after the marker, it left the replicas with a limit the leader did not have, and the
+     * leader's next limit named the same offset: every replica found another record there and stopped (Specular D-20;
+     * mutant preparelate). A file made here and left empty by a refused marker is the same as none. */
+    const bool late = eng_test_mutant == MUT_LEADER_PREPARE_LATE;
+    if (!late && (rc = ret_open_locked(db)) != 0) {
+        pthread_mutex_unlock(&db->ret_lock);
+        return rc;
+    }
     /* A leader's RETENTION marker names the record's offset, so it is appended under ret_lock (ret_lock > the WAL writer
      * role), and the record goes to the file only once the marker is committed (design-cluster.md 5.4): a deposed
      * leader must not keep a record the new leader's file has something else at. */
@@ -907,24 +937,9 @@ static int ret_set_locked(eng *db, uint32_t series, int64_t limit_ms, bool apply
         pthread_mutex_unlock(&db->ret_lock);
         return rc;
     }
-    if (db->ret_fd < 0) {
-        bool existed = faccessat(db->dirfd, RET_FILE, F_OK, 0) == 0;
-        db->ret_fd = openat(db->dirfd, RET_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-        if (db->ret_fd < 0) {
-            if (feed) /* the marker is in the log: only an open, which writes the record, may go on */
-                eng_fail(db, "opening RETENTION after a limit's marker", errno);
-            pthread_mutex_unlock(&db->ret_lock);
-            return TSDB_ERR_IO;
-        }
-        /* The file's name must be durable before a record in it is acknowledged. The directory is shared with every
-         * other group-committed fsync of the engine, and the kernel reports a failed one once: a raw fsync here could
-         * take the report from another caller, or fail with nobody told (and the next call, finding ret_fd open,
-         * would skip the fsync and call the name durable). eng_sync_dir fails the engine and orders the callers. */
-        if (!existed && db->opt.fsync &&
-            eng_sync_dir(db, "fsync of the directory after making RETENTION") != 0) {
-            pthread_mutex_unlock(&db->ret_lock);
-            return TSDB_ERR_IO;
-        }
+    if (late && (rc = ret_open_locked(db)) != 0) {
+        pthread_mutex_unlock(&db->ret_lock);
+        return rc;
     }
     uint8_t rec[RET_REC];
     memcpy(rec + 4, &series, 4);
@@ -939,8 +954,9 @@ static int ret_set_locked(eng *db, uint32_t series, int64_t limit_ms, bool apply
         db->ret_broken = true; /* the file may end in a torn record: append no more */
         if (feed)
             eng_fail(db, "writing RETENTION after a limit's marker", w == RET_REC ? errno : ENOSPC);
+        rc = apply ? TSDB_ERR_IO : leader_marked(db, TSDB_ERR_IO, "writing RETENTION after a limit's committed marker");
         pthread_mutex_unlock(&db->ret_lock);
-        return TSDB_ERR_IO;
+        return rc;
     }
     db->ret_off += RET_REC;
     /* One section (ret_lock > latest_rw > db->lock): the limit and, if it lowers the series' cutoff, the entries that
@@ -990,6 +1006,14 @@ static int ret_set_locked(eng *db, uint32_t series, int64_t limit_ms, bool apply
             lt_retention_lowered(db, &lsec, series, oldc);
     }
     lt_end(db, &lsec);
+    if (rc != 0) {
+        /* The record is durable and the limit is not in force (no memory for the table): the next open would find it, so
+         * the call may not be answered as refused and the engine may not go on beside its own file, as with LOSSY. */
+        db->ret_broken = true;
+        if (eng_test_mutant != MUT_LEADER_MARKED_GOES_ON)
+            eng_fail(db, "putting a durable RETENTION record in force", ENOMEM);
+        rc = apply ? TSDB_ERR_IO : leader_marked(db, TSDB_ERR_IO, "putting a durable RETENTION record in force");
+    }
     if (rc == 0 && !apply)
         jr_commit(db, JR_RETENTION, &series);
     pthread_mutex_unlock(&db->ret_lock);
@@ -1021,7 +1045,9 @@ static int ret_set(eng *db, uint32_t series, int64_t limit_ms, bool apply, uint6
         pthread_mutex_lock(&db->lock);
         pthread_cond_broadcast(&db->merge_cv); /* expired rows may be there to drop now */
         pthread_mutex_unlock(&db->lock);
-        rc = manifest_publish(db); /* a new MANIFEST version: followers read RETENTION again */
+        /* a new MANIFEST version: followers read RETENTION again. The limit is durable, in force and, on a leader,
+         * committed by now, so nothing here may make the call look refused. */
+        rc = leader_marked(db, manifest_publish_done(db), "publishing MANIFEST after a limit's committed marker");
     }
     return rc;
 }

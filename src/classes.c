@@ -479,6 +479,23 @@ int cls_test_apply(eng *db, uint32_t s, int64_t from, int c)
     return rc;
 }
 
+/* Opens CLASSES for appending, its name durable. class_lock held. A failed open is the caller's refusal (nothing relies
+ * on the file yet); a failed directory fsync has failed the engine. A file made here and left empty by a refused marker
+ * is the same as none (cls_load). */
+static int cls_open_locked(eng *db)
+{
+    if (db->cls_fd >= 0)
+        return 0;
+    bool existed = faccessat(db->dirfd, CLS_FILE, F_OK, 0) == 0;
+    int fd = openat(db->dirfd, CLS_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return TSDB_ERR_IO;
+    db->cls_fd = fd;
+    if (!existed && db->opt.fsync)
+        return eng_sync_dir(db, "fsync of the directory after creating CLASSES");
+    return 0;
+}
+
 /* Appends and syncs records, then applies them in memory. Caller holds class_lock. Fail-stop: the WAL's rows
  * are mapped through these records, by flushes now and by a replay later. A leader's records are markers first, and
  * reach the file once the commit point passed them (design-cluster.md 5.4): here, under flush_lock (a switch) or in
@@ -495,27 +512,26 @@ static int append_locked(eng *db, const cls_rec *r, size_t n)
         return rc;
     if (db->cls_broken)
         return TSDB_ERR_IO;
+    /* The file and the memory of the records come before their markers: once those are committed the replicas have the
+     * records, and a leader that then gave up for lack of memory named the same offset for its next ones, where every
+     * replica found these and stopped as damaged (Specular D-22; mutant preparelate does both after the markers) */
+    const bool late = eng_test_mutant == MUT_LEADER_PREPARE_LATE;
+    if (!late && (rc = cls_open_locked(db)) != 0)
+        return rc;
+    uint8_t *buf = late || eng_test_fails(db, TF_CLASS_RECORDS) ? NULL : malloc(n * CLS_REC);
+    if (!buf && !late)
+        return TSDB_ERR_NOMEM;
     if (eng_test_mutant == MUT_LEADER_CLASS_MARKER_LATE && late_armed && eng_jr(db) && !db->rp && late_r == NULL &&
         (late_r = malloc(n * sizeof *r)) != NULL) {
         memcpy(late_r, r, n * sizeof *r);
         late_n = n, late_off = db->cls_off;
     } else if ((rc = cls_markers(db, r, n, db->cls_off)) != 0) {
+        free(buf);
         return rc;
     }
-    if (db->cls_fd < 0) {
-        bool existed = faccessat(db->dirfd, CLS_FILE, F_OK, 0) == 0;
-        db->cls_fd = openat(db->dirfd, CLS_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-        if (db->cls_fd < 0) {
-            int err = errno;
-            db->cls_broken = true;
-            eng_fail(db, "open of CLASSES", err);
-            return TSDB_ERR_IO;
-        }
-        if (!existed && db->opt.fsync && (rc = eng_sync_dir(db, "fsync of the directory after creating CLASSES")))
-            return rc;
-    }
-    uint8_t *buf = malloc(n * CLS_REC);
-    if (!buf)
+    if (late && (rc = cls_open_locked(db)) != 0)
+        return rc;
+    if (late && (eng_test_fails(db, TF_CLASS_RECORDS) || !(buf = malloc(n * CLS_REC))))
         return TSDB_ERR_NOMEM;
     for (size_t i = 0; i < n; i++) {
         uint8_t *rec = buf + i * CLS_REC;
@@ -543,17 +559,19 @@ static int append_locked(eng *db, const cls_rec *r, size_t n)
     if (err) {
         db->cls_broken = true; /* the file may end in a torn record: append no more */
         eng_fail(db, "write or fsync of CLASSES", err);
-        return TSDB_ERR_IO;
+        return leader_marked(db, TSDB_ERR_IO, "writing CLASSES after a switch's committed marker");
     }
     db->cls_off += len;
     pthread_mutex_lock(&db->cls_mu);
     for (size_t i = 0; rc == 0 && i < n; i++)
         rc = apply_locked(db, r[i].series, r[i].from, r[i].cls);
     pthread_mutex_unlock(&db->cls_mu);
-    if (rc) /* in the file but not in memory: flushes would map rows unlike a replay */
+    if (rc) { /* in the file but not in memory: flushes would map rows unlike a replay */
         eng_fail(db, "applying a CLASSES record", ENOMEM);
+        return leader_marked(db, TSDB_ERR_IO, "applying a CLASSES record after its committed marker");
+    }
     atomic_fetch_add(&db->st_class_switches, n);
-    return rc;
+    return 0;
 }
 
 /* ----------------------------------------------------------- the choice */

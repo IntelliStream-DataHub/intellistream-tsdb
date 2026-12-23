@@ -119,6 +119,25 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   unfinished write was thrown away, or while another file of the same name was taking its place, could also be counted as
   there when it was not. And on the leader, when an old log file was removed at the very moment of the second settle, the
   file could go with it, and no server could be given a fresh copy of the volume until that part of the log was gone too.
+- **A server short of memory or file handles could part from its copies** (clusters). A leader first writes a change to
+  the shared log, and once enough copies have it, every copy carries it out. When the leader then failed to do its own
+  part, because it had no memory left or could not open a file, it sometimes just answered with an error and went on:
+  - After a failed change of a retention limit, or of how a series is partitioned, the next such change stopped every copy
+    of the volume ("its history is not the leader's").
+  - After a failed `drop_before` the leader went on answering with rows that the copies had removed.
+  - After a failed large insert, delete or replace on one volume, a copy of **another** volume on the same server could
+    later skip acknowledged large writes without an error, once that server had been the leader and become a copy again.
+
+  What can run short is now made ready before the change goes into the log, so that a failure changes nothing anywhere.
+  If a step still fails afterwards, that copy of the volume stops and another server takes over, and the client's connection
+  is closed: the outcome is unknown, where it used to be told that nothing was written. An embedded database or single
+  server that cannot put a limit in force after storing it now stops as well (it said "failed", and applied the limit
+  at the next start).
+- **An insert that was half written was reported as not written** (clusters). One insert call can hold rows of several
+  volumes, which are written one after the other. If a later volume refused, the answer was "not written, try again",
+  although the first volumes had their rows: sent again, increments of a counter there counted twice. The connection is now
+  closed (outcome unknown), as for any write whose result cannot be told. An insert with an idempotency key can be sent
+  again safely, as before.
 - **Copies kept for a day were deleted at a restart** (clusters with erasure-coded storage). A replica keeps the files that a
   settle replaced for a day (`settle_keep_s`), as a second copy to fall back on. After a restart it deleted at once those
   that it had already compared with the settled data, because it worked out their time before it had set its clock. No rows

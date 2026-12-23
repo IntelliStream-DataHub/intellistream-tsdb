@@ -334,7 +334,7 @@ int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int6
     }
     pthread_mutex_lock(&db->publish_lock);
     if (rc == 0)
-        rc = range_partitions(db, series, start, end, &now, &nn);
+        rc = eng_test_fails(db, TF_DELETE_PUBLISH) ? TSDB_ERR_NOMEM : range_partitions(db, series, start, end, &now, &nn);
     for (size_t i = 0, j = 0; rc == 0 && i < nn; i++) { /* both sorted */
         while (j < nb && before[j] < now[i])
             j++;
@@ -396,7 +396,7 @@ int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int6
         if (pub)
             db_pub_end(db);
         if (marked)
-            eng_fail(db, "a publish after its committed COMMIT marker", rc == TSDB_ERR_ABANDONED ? ECANCELED : EIO);
+            rc = leader_marked(db, rc, "a publish after its committed COMMIT marker");
     }
     pthread_mutex_unlock(&db->publish_lock);
     lw_leave(db, &f); /* published (newer small writes win from now on) or failed */

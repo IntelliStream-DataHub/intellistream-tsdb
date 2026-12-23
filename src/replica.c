@@ -3767,11 +3767,16 @@ static int leader_marker_wait(eng *db, uint64_t last, const char *what)
 }
 
 /* The position of the marker this thread's write appended and saw committed (leader_commit, leader_drop), which the
- * publish that follows on the same thread records in the leader's RSTATE (jr_precommit, jr_commit, leader_rs_drop) */
+ * publish that follows on the same thread records in the leader's RSTATE (jr_precommit, jr_commit, leader_rs_drop).
+ * It belongs to one operation: jr_intent clears it when the next one begins, because a publish that failed past its
+ * marker leaves it set, that volume alone fails, and the thread goes on with others. A delete that matches no part
+ * appends no marker, and found the position left there: it recorded another volume's position as `done` in its own
+ * RSTATE, and once this directory was a replica again every COMMIT up to there was skipped, silently (Specular D-19;
+ * test_replica case_lead_pos_left, mutant leadposleft). */
 static __thread uint64_t lead_pos, lead_drop_pos;
-/* The engine whose next parts_commit on this thread commits lead_pos's files: armed by jr_precommit, used once. lead_pos
- * alone stays set after a publish that failed past its marker (that volume fails; the thread serves others), and a
- * flush of another volume on this thread would record its parts at that position instead of its memtable's. */
+/* The engine whose next parts_commit on this thread commits lead_pos's files: armed by jr_precommit, used once. A flush
+ * of another volume that runs on this thread before the next operation begins (above) would otherwise record its parts
+ * at that position instead of its memtable's. */
 static __thread eng *lead_armed;
 
 uint64_t jr_part_pos(eng *db)
@@ -4468,8 +4473,25 @@ static int leader_retention(eng *db, const struct jr_ret_arg *ra)
     return jr_markers(db, &m, 1, "a RETENTION marker was appended but its commit point did not come");
 }
 
+int leader_outcome(eng *db, bool worked, int rc)
+{
+    const bool unknown = worked && rc == TSDB_ERR_IO && eng_jr(db) && eng_check(db) != 0;
+    return unknown && eng_test_mutant != MUT_LEADER_MARKED_RC ? TSDB_ERR_INDETERMINATE : rc;
+}
+
+int leader_marked(eng *db, int rc, const char *what)
+{
+    if (rc == 0 || !eng_jr(db))
+        return rc;
+    if (eng_test_mutant != MUT_LEADER_MARKED_GOES_ON)
+        eng_fail(db, what, rc == TSDB_ERR_NOMEM ? ENOMEM : rc == TSDB_ERR_ABANDONED ? ECANCELED : EIO);
+    return eng_test_mutant == MUT_LEADER_MARKED_RC ? rc : TSDB_ERR_INDETERMINATE;
+}
+
 int jr_intent(eng *db, enum jr_kind kind, const void *arg)
 {
+    if (kind == JR_COMMIT && eng_test_mutant != MUT_LEADER_POS_LEFT)
+        lead_pos = 0; /* what an earlier operation of this thread left; before anything that returns */
     if (!eng_jr(db))
         return 0;
     switch (kind) {
