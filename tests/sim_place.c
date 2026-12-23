@@ -217,6 +217,7 @@ struct sim_cov {
     uint64_t stripe_returns;
     uint64_t log_cancels;
     uint64_t gone_cancels; /* of these: the new server was out of the cluster */
+    uint64_t failed_cancels; /* and: the new copy had failed (LOCAL_FAULT) on a server that is UP */
     uint64_t op_replace;
     uint64_t op_drain;
     uint64_t op_destroyed;
@@ -738,6 +739,31 @@ static const struct meta_replica *chk_gone_target(const struct meta_state *sm, c
         const struct meta_member *mb = meta_member(sm, v->rep[k].node);
         if (v->rep[k].replaces && (!mb || mb->state >= META_OUT) && !meta_volume_in_isr(v, v->rep[k].node))
             return &v->rep[k];
+    }
+    return NULL;
+}
+
+/* The replica of `v` that moves to an UP server whose copy of `v` has failed for failstop_out_s, not in the ISR: NULL
+ * if none. A server that an operator holds or prepares is left alone, as everywhere. */
+static const struct meta_replica *chk_failed_target(const struct meta_state *sm, const struct place_in *in,
+                                                    const struct meta_volume *v)
+{
+    for (uint32_t k = 0; v->kind == META_VOL_REPLICATED && k < v->nrep; k++) {
+        const struct meta_replica *r = &v->rep[k];
+        const struct meta_member *mb = meta_member(sm, r->node);
+        if (!r->replaces || meta_volume_in_isr(v, r->node) || !mb || mb->state != META_UP ||
+            (mb->hold_until_ms && in->now_ms < mb->hold_until_ms) ||
+            (sm->prepared_node == mb->id && sm->prepared_until_ms > in->now_ms))
+            continue;
+        for (uint32_t i = 0; i < in->nmembers; i++) {
+            const struct place_member *pm = &in->members[i];
+            if (pm->id != mb->id || pm->heard_age_ms == UINT64_MAX ||
+                (sm->set.node_timeout_ms && pm->heard_age_ms >= sm->set.node_timeout_ms))
+                continue;
+            for (uint32_t j = 0; j < pm->nfaults && j < PLACE_FAULTS_MAX; j++)
+                if (pm->faults[j].volume == v->number && pm->faults[j].fault_s >= in->set.failstop_out_s)
+                    return r;
+        }
     }
     return NULL;
 }
@@ -1615,17 +1641,20 @@ static void check_place_output(struct sim *s, const struct place_in *in, const s
             whole_mask[p->volume - 1] |= (1u << p->pos);
     }
 
-    /* A move to a server that is out of the cluster ends by nothing else: each round must cancel it. */
+    /* A move to a server that is out of the cluster, or to a copy that has failed, ends by nothing else: each round
+     * must cancel it. */
     for (uint32_t vi = 0; vi < sm->nvolumes; vi++) {
         const struct meta_volume *v = &sm->volumes[vi];
-        const struct meta_replica *gone = chk_gone_target(sm, v);
+        const struct meta_replica *gone = chk_gone_target(sm, v), *failed = gone ? NULL : chk_failed_target(sm, in, v);
+        if (failed)
+            gone = failed;
         int cancelled = !gone;
         for (uint32_t i = 0; i < out->nprops && !cancelled; i++)
             cancelled = out->props[i].kind == PLACE_PROP_MOVE_CANCEL && out->props[i].volume == v->number &&
                         out->props[i].node == gone->node;
         if (!cancelled) {
-            sim_fail(s, "vol %" PRIu32 " still moves to node %" PRIu32 ", which is out of the cluster", v->number,
-                     gone->node);
+            sim_fail(s, "vol %" PRIu32 " still moves to node %" PRIu32 ", %s", v->number, gone->node,
+                     failed ? "where its copy has failed" : "which is out of the cluster");
             return;
         }
     }
@@ -1758,10 +1787,12 @@ static void check_place_output(struct sim *s, const struct place_in *in, const s
             continue;
         }
 
-        /* Rule 2b: MOVE_CANCEL when the new server is out of the cluster (its copy not in the ISR), or (r9-return) only
-         * for an unjoined learner when returning replica is UP & can catch up. */
+        /* Rule 2b: MOVE_CANCEL when the new server is out of the cluster or its copy has failed (and is not in the
+         * ISR), or (r9-return) only for an unjoined learner when returning replica is UP & can catch up. */
         if (p->kind == PLACE_PROP_MOVE_CANCEL) {
             const struct meta_replica *rb = meta_replica(v, p->node), *gone = chk_gone_target(sm, v);
+            if (!gone)
+                gone = chk_failed_target(sm, in, v);
             const struct meta_member *ma = meta_member(sm, p->other_node);
             if (gone && gone == rb && rb->replaces == p->other_node)
                 continue;
@@ -3774,8 +3805,9 @@ static void deliver_inflight(struct sim *s)
         } else if (p->kind == PLACE_PROP_MOVE_CANCEL) {
             const struct meta_volume *v = meta_volume(&s->sm, p->volume);
             const struct meta_replica *rb = v ? meta_replica(v, p->node) : NULL;
-            if (v && rb && (rb->learner || chk_gone_target(&s->sm, v) == rb) && rb->replaces == p->other_node &&
-                !meta_volume_in_isr(v, p->node)) {
+            const struct sim_node *bn = sim_node_by_id_c(s, p->node);
+            if (v && rb && (rb->learner || chk_gone_target(&s->sm, v) == rb || (bn && bn->fault_vol == v->number)) &&
+                rb->replaces == p->other_node && !meta_volume_in_isr(v, p->node)) {
                 meta_op_replica_remove(&e, p->volume, v->epoch, p->node);
                 emit = 1;
             }
@@ -3828,7 +3860,11 @@ static void deliver_inflight(struct sim *s)
                           p->is_return ? "return " : "", p->volume, p->pos, p->node, p->other_node, p->margin);
             } else if (p->kind == PLACE_PROP_MOVE_CANCEL) {
                 s->cov.log_cancels++;
-                s->cov.gone_cancels += !p->is_return;
+                s->cov.gone_cancels += !p->is_return && p->reason != META_DOWN_FAULT;
+                s->cov.failed_cancels += p->reason == META_DOWN_FAULT;
+                struct sim_node *bn = sim_node_by_id(s, p->node);
+                if (bn && bn->fault_vol == p->volume) /* the failed copy is gone with its place in the record */
+                    bn->fault_vol = bn->fault_ticks = 0;
                 sim_trace(s, "applied MOVE_CANCEL vol=%" PRIu32 " from=%" PRIu32 " cancel_learner=%" PRIu32, p->volume,
                           p->other_node, p->node);
             } else if (p->kind == PLACE_PROP_STRIPE_WHOLE) {
@@ -4520,14 +4556,22 @@ static void sim_step_events(struct sim *s, uint32_t total_ticks)
             sim_trace(s, "FAULT fail-stop id=%" PRIu32, id);
         }
     } else if (ev < 44) {
-        /* Per-replica LOCAL_FAULT on an UP server (D6). */
+        /* Per-replica LOCAL_FAULT on an UP server (D6): a copy of a volume that does not move, or the copy that a move
+         * is filling, which is rare: every third time it is looked for. */
         uint32_t id = 1 + rng_u32(&s->r, s->nnodes);
+        for (uint32_t vi = 0; s->tick % 3 == 0 && vi < s->sm.nvolumes; vi++)
+            for (uint32_t k = 0; k < s->sm.volumes[vi].nrep; k++)
+                if (s->sm.volumes[vi].rep[k].replaces &&
+                    !meta_volume_in_isr(&s->sm.volumes[vi], s->sm.volumes[vi].rep[k].node))
+                    id = s->sm.volumes[vi].rep[k].node;
         struct sim_node *n = sim_node_by_id(s, id);
         const struct meta_member *mb = meta_member(&s->sm, id);
         if (n && n->alive && !n->destroyed && n->fault_vol == 0 && mb && mb->state == META_UP) {
             for (uint32_t vi = 0; vi < s->sm.nvolumes; vi++) {
                 const struct meta_volume *v = &s->sm.volumes[vi];
-                if (meta_replica(v, id) && !chk_vol_has_move(v) && v->nisr > v->min_isr) {
+                const struct meta_replica *r = meta_replica(v, id);
+                int filling = r && r->replaces && !meta_volume_in_isr(v, id);
+                if (r && (filling || !chk_vol_has_move(v)) && v->nisr > v->min_isr) {
                     n->fault_vol = v->number;
                     n->fault_ticks = 1;
                     s->cov.repl_faults++;
@@ -5031,6 +5075,7 @@ static int run_seed(uint64_t seed, uint32_t ticks, int mutant, const char *mutan
         total_cov->stripe_returns += s->cov.stripe_returns;
         total_cov->log_cancels += s->cov.log_cancels;
         total_cov->gone_cancels += s->cov.gone_cancels;
+        total_cov->failed_cancels += s->cov.failed_cancels;
         total_cov->op_replace += s->cov.op_replace;
         total_cov->op_drain += s->cov.op_drain;
         total_cov->op_destroyed += s->cov.op_destroyed;
@@ -5787,16 +5832,19 @@ int main(int argc, char **argv)
     if (seeds >= 50 && ticks >= 400) {
         if (!cov.objs_settled || !cov.deg_settled || !cov.fills_done || !cov.gc_releases || !cov.log_moves ||
             !cov.guards_active || !cov.guards_passed || !cov.holds_applied || !cov.returns_after_out ||
-            !cov.stripe_returns || !cov.log_cancels || !cov.gone_cancels || !cov.m_faults || !cov.op_destroyed || !cov.props_lost ||
+            !cov.stripe_returns || !cov.log_cancels || !cov.gone_cancels ||
+            !cov.failed_cancels || !cov.m_faults || !cov.op_destroyed || !cov.props_lost ||
             !cov.props_delayed) {
             fprintf(stderr,
                     "sim_place: coverage floor failed over %" PRIu64 " seeds (settled=%" PRIu64 " deg=%" PRIu64
                     " fills=%" PRIu64 " gc=%" PRIu64 " logmoves=%" PRIu64 " guards=%" PRIu64 "/%" PRIu64
-                    " holds=%" PRIu64 " returns=%" PRIu64 " sret=%" PRIu64 " lcan=%" PRIu64 "/%" PRIu64 " m=%" PRIu64
+                    " holds=%" PRIu64 " returns=%" PRIu64 " sret=%" PRIu64 " lcan=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                    " m=%" PRIu64
                     " dst=%" PRIu64 " lost=%" PRIu64 " dly=%" PRIu64 ")\n",
                     seeds, cov.objs_settled, cov.deg_settled, cov.fills_done, cov.gc_releases, cov.log_moves,
                     cov.guards_active, cov.guards_passed, cov.holds_applied, cov.returns_after_out, cov.stripe_returns,
-                    cov.log_cancels, cov.gone_cancels, cov.m_faults, cov.op_destroyed, cov.props_lost, cov.props_delayed);
+                    cov.log_cancels, cov.gone_cancels, cov.failed_cancels, cov.m_faults, cov.op_destroyed,
+                    cov.props_lost, cov.props_delayed);
             return 1;
         }
         if (use_classes && (!cov.cls_disk_down || !cov.cls_disk_out || !cov.cls_disk_recover || !cov.cls_disk_add ||
@@ -5815,12 +5863,13 @@ int main(int argc, char **argv)
     printf("sim_place%s: %" PRIu64 " seeds ok (first=%" PRIu64 " ticks=%" PRIu32
            " settled=%" PRIu64 " deg=%" PRIu64 " fills=%" PRIu64 " wdead=%" PRIu64 " gc=%" PRIu64 " logmoves=%" PRIu64
            " guards=%" PRIu64 "/%" PRIu64 " holds=%" PRIu64 " returns=%" PRIu64 " sret=%" PRIu64 " lcan=%" PRIu64
-           "/%" PRIu64 " ops[rep=%" PRIu64 " drn=%" PRIu64 " dst=%" PRIu64 " mov=%" PRIu64 " add=%" PRIu64 "]"
+           "/%" PRIu64 "/%" PRIu64 " ops[rep=%" PRIu64 " drn=%" PRIu64 " dst=%" PRIu64 " mov=%" PRIu64 " add=%" PRIu64 "]"
            " faults[m=%" PRIu64 " m1=%" PRIu64 " fs=%" PRIu64 " rf=%" PRIu64 " dk=%" PRIu64 " op=%" PRIu64 "]"
            " net[lost=%" PRIu64 " dly=%" PRIu64 "]",
            use_classes ? " --classes" : "", seeds, first, ticks, cov.objs_settled, cov.deg_settled, cov.fills_done,
            cov.whole_dead, cov.gc_releases, cov.log_moves, cov.guards_active, cov.guards_passed, cov.holds_applied,
-           cov.returns_after_out, cov.stripe_returns, cov.log_cancels, cov.gone_cancels, cov.op_replace, cov.op_drain, cov.op_destroyed,
+           cov.returns_after_out, cov.stripe_returns, cov.log_cancels, cov.gone_cancels, cov.failed_cancels,
+           cov.op_replace, cov.op_drain, cov.op_destroyed,
            cov.op_move_pos, cov.op_node_add, cov.m_faults, cov.mplus1_faults, cov.failstops, cov.repl_faults,
            cov.disk_losses, cov.slow_opens, cov.props_lost, cov.props_delayed);
     if (use_classes) {

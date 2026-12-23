@@ -100,6 +100,11 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   that volume again until an operator cancelled once more. The order is now taken back and the move finishes. The same
   happened when the server that was to keep its copy died while the move was being cancelled: the cancel waited for that
   copy. Once the server counts as lost, the cancel is now dropped and the move finishes (found in a review with Specular).
+- **A new copy that broke while it was being made was never replaced** (clusters, 0.11.0 to 0.13.0). When the cluster copies
+  a volume to another server and that new copy fails or turns out to be damaged before it is complete, nothing was done
+  about it, because a copy was on its way: the volume stayed a copy short, and could not be moved or balanced, until an
+  operator cancelled the move. A copy that has failed for a minute now ends the move, and the volume gets another one; a
+  damaged one is thrown away and made again (found in a review with Specular).
 - **A server that was cut off for a while could stop one of its volumes until it was restarted** (clusters, 0.11.0 to 0.13.0).
   It happened when it had led the volume, and the others elected a new leader and replaced one more copy of the volume while
   it was away. Coming back it heard of both at once and took that for damage. No data was lost, but the volume was one copy

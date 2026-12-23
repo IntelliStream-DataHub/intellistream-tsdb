@@ -816,7 +816,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `server/cluster_int.h`: what `ctransfer.c`, `cmove.c`, `cset.c`, `cnode.c` and `cheal.c` (the Raft leader's side) need of `cluster.c` (`cl_*`:
   the clock, this node, the leader's peer, a proposal and its reply, the duty hooks, reported volume health) and the entry points `cluster.c` calls;
   all of it runs on the cluster thread only (`cheal.c` uses a private leaf lock only to hand its blocked-volume snapshot to the metrics collector).
-  `server/cheal.c` (R12, r12-heal; PLAN.md D8): automatic healing of `CL_HEALTH_DAMAGED` replicas on the Raft leader (`cheal_duty`: planned transfer via `ctransfer.c` for a DAMAGED leader to a healthy non-DAMAGED ISR member, `REPLICA_RESET` for a DAMAGED non-leader non-ISR replica while healthy non-DAMAGED ISR `>= min_isr`, one rebuild at a time, 10 min per-volume cooldown with exponential failure/recurrence backoff up to 1 h, `tsdb_cluster_auto_resets_total{why}` and `tsdb_cluster_heal_blocked{volume,why}` via `creport.h`; `TSDB_CLUSTER_TEST` `heal_off=1`, `heal_cooldown_ms=N`; `TSDB_CLUSTER_MUTANT` `healleader`, `healbelowmin`, `healrepeat`; `test_cluster scrubheal`, `make heal-mutants`). R4's wire pieces: admin ops 10 to 12
+  `server/cheal.c` (R12, r12-heal; PLAN.md D8): automatic healing of `CL_HEALTH_DAMAGED` replicas on the Raft leader (`cheal_duty`: planned transfer via `ctransfer.c` for a DAMAGED leader to a healthy non-DAMAGED ISR member, `REPLICA_RESET` for a DAMAGED non-leader non-ISR replica while healthy non-DAMAGED ISR `>= min_isr`, one rebuild at a time, 10 min per-volume cooldown with exponential failure/recurrence backoff up to 1 h, `tsdb_cluster_auto_resets_total{why}` and `tsdb_cluster_heal_blocked{volume,why}` via `creport.h`; `TSDB_CLUSTER_TEST` `heal_off=1`, `heal_cooldown_ms=N`; `TSDB_CLUSTER_MUTANT` `healleader`, `healbelowmin`, `healrepeat`, `healskipmove`; `test_cluster scrubheal movedamaged`, `make heal-mutants`). R4's wire pieces: admin ops 10 to 12
   (`CLUSTER_OP_VOLUME_TRANSFER`, `_VOLUME_MOVE`, `_REPLICA_RESET` in `cluster.h`), the Raft leader's command to a volume's member
   (`F_VOLCMD`, `CL_VOLCMD_*`) and the member's READY, link kind 5, peer protocol 7 for these, 8 now.
 - `src/coldops.h`, `src/coldops_dir.c` (R8, E22): the cold ops of one volume (put, open/read, delete, list, owner,
@@ -1807,7 +1807,9 @@ cgroup, so `nice` does not keep your work out of its way.
     and a learner that moves in for nobody (`replica reset`) counts as a move only while its server is in the cluster
     (`rep_filling`), else the volume stayed a copy short for ever (`test_cluster gonetarget`; mutants `targetkept` in
     `test_pout`, `deadtarget deadlearner` in `test_place`, the first two in `sim_place` as well, all three in
-    `make return-mutants`).
+    `make return-mutants`). A move whose new copy has been LOCAL_FAULT for `failstop_out_s` is cancelled the same way
+    (D-37; mutant `faulttarget`, `test_cluster movefault`), and a DAMAGED one is reset by `cheal.c` and the move goes on
+    with the new copy (mutant `healskipmove`, `test_cluster movedamaged`).
     `tests/test_place.c` (`--mutant takebackwhole`), `tests/sim_place.c` / `tests/sim_place.sh` (`takebackwhole
     partialdelnow`), `test_cluster ecbackduring ecbackafterwhole logbackduring`, and `make return-mutants`
     (`takebackwhole partialdelnow`).

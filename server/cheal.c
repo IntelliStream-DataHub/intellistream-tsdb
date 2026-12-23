@@ -27,6 +27,7 @@
  *                   directly (meta.c:2058 still refuses it at apply, so the leader never transfers or heals)
  *   - healbelowmin: skips the remaining healthy non-DAMAGED ISR >= min_isr check before resetting
  *   - healrepeat:   skips cooldown and exponential backoff (allows immediate repeat resets)
+ *   - healskipmove: never resets the damaged copy that a move is filling
  */
 #include <inttypes.h>
 #include <pthread.h>
@@ -96,6 +97,7 @@ enum heal_mutant_kind {
     HM_HEALLEADER = 1,
     HM_HEALBELOWMIN = 2,
     HM_HEALREPEAT = 3,
+    HM_HEALSKIPMOVE = 4,
 };
 static int g_mutant;
 
@@ -216,6 +218,8 @@ void cheal_start(void)
             g_mutant = HM_HEALBELOWMIN;
         else if (!strcmp(m, "healrepeat"))
             g_mutant = HM_HEALREPEAT;
+        else if (!strcmp(m, "healskipmove"))
+            g_mutant = HM_HEALSKIPMOVE;
         if (g_mutant != HM_NONE)
             cl_say("MUTANT %s (tests only)", m);
     }
@@ -282,12 +286,19 @@ static int is_rep_damaged(const struct meta_volume *v, const struct meta_replica
     return 1;
 }
 
-/* 1 if another replica of `v` (other than `skip_node`) is rebuilding as a learner, or any replica is in a move. */
+/* 1 if another replica of `v` (other than `skip_node`) is rebuilding as a learner or moves in for a member. When it is
+ * skip_node's own copy that moves in, the damaged copy is the only one being filled, and nothing else mends it: it is
+ * kept out of the ISR while it is damaged, and the move waits for it to join. Its reset keeps the record's `replaces`,
+ * so the move goes on with the new copy (cmove.c). Taken for a move that must not be disturbed, it left the volume as
+ * it was until an operator cancelled the move (Specular's D-37; mutant `healskipmove`). */
 static int any_other_learner_or_move(const struct meta_volume *v, uint32_t skip_node)
 {
-    for (uint32_t i = 0; i < v->nrep; i++)
-        if (v->rep[i].replaces || (v->rep[i].learner && v->rep[i].node != skip_node))
+    for (uint32_t i = 0; i < v->nrep; i++) {
+        if (v->rep[i].node == skip_node && !(g_mutant == HM_HEALSKIPMOVE && v->rep[i].replaces))
+            continue;
+        if (v->rep[i].replaces || v->rep[i].learner)
             return 1;
+    }
     return 0;
 }
 
@@ -524,7 +535,7 @@ void cheal_duty(uint64_t now)
             continue;
         }
 
-        /* One rebuild at a time per volume (never overlap with another rebuilding learner or an active move). */
+        /* One rebuild at a time per volume (never overlap with another rebuilding learner or another copy's move). */
         if (any_other_learner_or_move(v, target))
             continue;
 

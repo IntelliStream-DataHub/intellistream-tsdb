@@ -693,6 +693,15 @@ the newest rows. A learner that moves in for nobody (a copy that was reset) coun
 server is in the cluster (`rep_filling`); after that it is a lost copy like any other. `test_cluster gonetarget`,
 `test_place`, `test_pout`, `sim_place`; mutants `targetkept deadtarget deadlearner`.
 
+**A copy that breaks while it is filled** (Specular's D-37). A copy that fails anywhere else is replaced by a move,
+and a damaged one is reset; both left a copy alone that was itself part of a move, which waited for it to join. A copy
+that has reported `LOCAL_FAULT` for `failstop_out_s` now ends the move like a server that is gone
+(`place_cancel_gone`, reason `META_DOWN_FAULT`), and the old member's place is planned again. A `DAMAGED` one is reset
+by `cheal.c` as if it were no part of a move: the record keeps its `replaces`, and `cmove.c` goes on with the new
+copy. The planner does not remember where a copy failed, so it may pick the same server again; a server whose disk is
+bad is left out by its disk's state. `test_cluster movefault movedamaged`, `test_place`, `sim_place`; mutants
+`faulttarget healskipmove`.
+
 `tsdb cluster node replace OLD NEW` (`server/cnode.c`, `META_OP_NODE_REPLACE` persisting `replaced_by` across Raft
 failover) assigns OLD's positions to NEW directly while holding OLD: filled once, by 1x copy where OLD's chunks are
 readable and by decode otherwise; no headroom on the survivors, no second move. `--cancel` clears `replaced_by` and
@@ -817,7 +826,8 @@ destroyed and the highest known log position whose unsettled writes cannot be ac
   member away past `isr_lag`) a damaged follower may join, one at a time, else the volume would refuse every write
   with nothing able to heal it (cheal needs healthy ISR `>= min_isr`; `test_cluster youngscrub` step 4b). On the Raft
   leader, `server/cheal.c` (`cheal_duty`, D8) heals `DAMAGED` replicas automatically — planned transfer via `ctransfer`
-  if the damaged replica leads, then `REPLICA_RESET` once out of the ISR while healthy non-DAMAGED ISR `>= min_isr`
+  if the damaged replica leads, then `REPLICA_RESET` once out of the ISR while healthy non-DAMAGED ISR `>= min_isr`, also
+  of the copy that a move is filling (but of no other copy while a move runs)
   (setting the old directory aside as `v<N>.lost-<rid>`, never deleted automatically, with 10 min per-volume cooldown
   backing off to 1 h, and exporting `tsdb_cluster_auto_resets_total{why}` and `tsdb_cluster_heal_blocked{volume,why}`).
   Partition-level repair of a damaged young part (design-cluster.md §8.5) remains deferred in favor of D8's whole-replica

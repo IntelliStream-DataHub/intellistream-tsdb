@@ -31,6 +31,7 @@
  * A cancel gives way when it can not end: B is in the ISR and A is not, and A's server is out of the cluster. A does
  * not come back, so the ISR without B never has its old size again. The move then goes on and removes A (Specular's
  * D-38, test_cluster movecanceldead).
+ * B's copy can be reset while it fills (a damaged one is, by cheal.c): the move goes on with the new copy.
  *
  * Crash points (crashpt.h): move-added when this Raft leader first sees the move's REPLICA_ADD applied, move-shrunk
  * when it first sees A out of the ISR, before its REMOVE is proposed.
@@ -348,6 +349,15 @@ void cmove_duty(uint64_t now)
             continue;
         }
         struct mv *m = &g_mv[i];
+        if (in && m->seen && in->node == m->b && in->replaces == m->a) { /* the same move, b's copy was reset */
+            cl_say("volume %" PRIu32 ": node %" PRIu32 "'s copy was reset (replica %016" PRIx64
+                   "): the move from node %" PRIu32 " goes on with it", m->vol, m->b, in->rid, m->a);
+            m->rid = in->rid;
+            m->joined = m->said_shrunk = 0;
+            m->sent_ns = 0;
+            i++;
+            continue;
+        }
         if (!m->seen && v && !in && since(now, m->t0) < ADD_WAIT_NS) { /* proposed here, not applied yet */
             i++;
             continue;

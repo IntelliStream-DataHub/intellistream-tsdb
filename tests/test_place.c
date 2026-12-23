@@ -1262,6 +1262,34 @@ static void test_gone_while_filling(void)
     place_out_free(&out);
     meta_free(&sm);
 
+    /* D-37: the new server is up, and its copy of this volume has failed. Nothing else can replace that copy while the
+     * move runs, so the move ends once the fault has lasted failstop_out_s (mutant faulttarget). */
+    init_cluster_state(&sm, 5, NULL, pm, 2);
+    add_vol(&sm, 1, "failed", reps, 3, 0, 0, NULL);
+    set_isr(&sm, 1, isr12, 2);
+    meta_entry_init(&e);
+    meta_op_replica_add(&e, 1, meta_volume(&sm, 1)->epoch, 4, 7777, 3);
+    CHECK(apply_entry(&sm, &e, res, 4) == META_OK && res[0] == META_OK, "add learner 4 replacing 3 again");
+    pm[3].nfaults = 1;
+    for (int k = 0; k < 4; k++) {
+        /* 0: too short; 1: long enough; 2: of another volume; 3: the copy joined the ISR meanwhile */
+        pm[3].faults[0] = (struct place_vol_fault){.volume = k == 2 ? 2 : 1, .fault_s = k ? 60 : 59};
+        if (k == 3)
+            set_isr(&sm, 1, isr124, 3);
+        in = make_in(&sm, pm, 5);
+        place_out_init(&out);
+        place_plan(&in, &out);
+        if (k == 1)
+            CHECK(out.nprops == 1 && out.props[0].kind == PLACE_PROP_MOVE_CANCEL && out.props[0].volume == 1 &&
+                      out.props[0].node == 4 && out.props[0].other_node == 3 && !out.props[0].is_return &&
+                      out.props[0].reason == META_DOWN_FAULT && out.props[0].version == 7777,
+                  "node 4's copy failed 60 s ago: want one MOVE_CANCEL (got %u props)", out.nprops);
+        else
+            CHECK(out.nprops == 0, "a fault that must not end the move (case %d): got %u props", k, out.nprops);
+        place_out_free(&out);
+    }
+    meta_free(&sm);
+
     /* A copy that was reset: a learner that moves in for nobody. */
     init_cluster_state(&sm, 5, NULL, pm, 2);
     add_vol(&sm, 1, "reset", reps, 3, 0, 0, NULL);

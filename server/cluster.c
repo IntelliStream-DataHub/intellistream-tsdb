@@ -12075,8 +12075,9 @@ static uint32_t apply_place_props(const struct place_out *out, uint64_t now, uin
                 started++;
         } else if (p->kind == PLACE_PROP_MOVE_CANCEL) {
             const char *why = cmove_cancel_auto(p->volume, p->other_node, p->node, now,
-                                                p->is_return ? "returned replica can catch up"
-                                                             : "the new node is out of the cluster");
+                                                p->is_return                   ? "returned replica can catch up"
+                                                : p->reason == META_DOWN_FAULT ? "the new node's copy has failed"
+                                                                               : "the new node is out of the cluster");
             if (!why) {
                 started++;
             } else if (why != cmove_err_already_proposed) {

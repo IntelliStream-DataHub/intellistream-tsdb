@@ -13,12 +13,12 @@ B=${B:-build}
 mode=${1:-quick}
 
 # Active planted mutants present in server/place.c, server/pout.c, server/balance.c, and tests/sim_place.c:
-#   place.c   (r9-plan, r9-return): orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive takebackwhole partialdelnow deadtarget
+#   place.c   (r9-plan, r9-return): orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive takebackwhole partialdelnow deadtarget faulttarget
 #   place.c   (r13-place, r13-sim): loghdd mixstripe placefull usechange
 #   pout.c    (r9-out):             noguard guardunbounded holdignored openingunbounded failstopslow targetkept
 #   balance.c (r9-balance):         balanceunbounded
 #   sim_place (r9-sim):             deleteunmarked belowk
-mutants_active="orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive noguard guardunbounded holdignored openingunbounded failstopslow deleteunmarked belowk takebackwhole partialdelnow balanceunbounded targetkept deadtarget"
+mutants_active="orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive noguard guardunbounded holdignored openingunbounded failstopslow deleteunmarked belowk takebackwhole partialdelnow balanceunbounded targetkept deadtarget faulttarget"
 mutants_classes="loghdd mixstripe placefull usechange twoperserver"
 
 PLACE_MUTANT_SEEDS=${PLACE_MUTANT_SEEDS:-2000}
@@ -55,6 +55,7 @@ case $mode in
     partialdelnow)    pat='chunk deleted (without committed MK_GC|before current holder reported whole)' ;;
     targetkept)       pat='(DOWN member .* not marked OUT at rebuild_after_s|mass-OUT guard held member .* past bound|not marked OUT at failstop_out_s)' ;;
     deadtarget)       pat='still moves to node [0-9]+, which is out of the cluster' ;;
+    faulttarget)      pat='still moves to node [0-9]+, where its copy has failed' ;;
     balanceunbounded) pat='exceeded 25% plan cap' ;;
     loghdd)           pat='(R13 log capability/class|HDD-only node|from fast node .* to HDD-only)' ;;
     mixstripe)        pat='(mixed disk classes|across disk classes)' ;;
