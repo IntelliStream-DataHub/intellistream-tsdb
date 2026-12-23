@@ -1908,7 +1908,8 @@ enum cl_mutant {
     CLM_SILENTLEAD = 54,      /* a leader that is up and does not name its volume is never taken as resigned */
     CLM_OWNFENCE = 55,        /* the Raft leader renews its own lease while a promotion waits for its answer (ownlease) */
     CLM_OWNSTALE = 56,        /* ... and while it reports itself the writer of a volume another leads (staleraft) */
-    CLM_OPENSPIN = 57         /* a leader elected while it is DOWN is replaced at every round, by itself (openspin) */
+    CLM_OPENSPIN = 57,        /* a leader elected while it is DOWN is replaced at every round, by itself (openspin) */
+    CLM_DOWNPASS = 58         /* promo_step takes DOWN for the end of the old leader's lease (downlease) */
 };
 
 static int cl_mutant(void);
@@ -2526,6 +2527,7 @@ static int cl_mutant(void)
             : !strcmp(e, "ownfence")      ? CLM_OWNFENCE
             : !strcmp(e, "ownstale")      ? CLM_OWNSTALE
             : !strcmp(e, "openspin")      ? CLM_OPENSPIN
+            : !strcmp(e, "downpass")      ? CLM_DOWNPASS
             : !strcmp(e, "fencelease")    ? CLM_FENCELEASE
             : !strcmp(e, "oldpass")       ? CLM_OLDPASS
             : !strcmp(e, "movegiveup")    ? CLM_MOVEGIVEUP
@@ -11057,8 +11059,9 @@ static void propose_isr(uint64_t now)
 /* ------------------------------------------------------------------ promotion (design-cluster.md 6.2, r3e-failover)
  *
  * The Raft leader keeps, in memory, one promotion per replicated volume whose leader is gone: the record leader DOWN
- * (UNHEARD: member_states marks timeout-DOWN only after promote_safe_ns so its lease has run out; a META_DOWN_FAILSTOP
- * member is marked DOWN immediately on its last-gasp beat and waits for promote_safe_ns in promo_step), its heartbeat
+ * (UNHEARD: member_states proposes timeout-DOWN only after promote_safe_ns, but a heartbeat that comes in before that is
+ * applied gets a new lease, from this Raft leader or from the one before it, so promo_step waits for promote_safe_ns
+ * whatever the state says; test_cluster downlease, failgasp), its heartbeat
  * reporting the volume LOCAL_FAULT (FENCED, D13: the driver stopped it and the volume answers UNAVAILABLE, never a
  * read), or its RESIGN of the record's epoch (RESIGNED: a restarted leader never resumes, `led` in REPL). It sends
  * FENCE(v, e+1) to every ISR member (resent every PROMO_RESEND_NS until it answers; this server's own through the
@@ -11469,10 +11472,13 @@ static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now
             old_ok = 1;
     }
     const struct meta_member *om = meta_member(&C.sm, p->old);
-    int fs_down = om && om->state == META_DOWN && om->down_reason == META_DOWN_FAILSTOP &&
-                  cl_mutant() != CLM_FAILSTOPPROMO;
-    if (!old_ok && (!om || om->state == META_DESTROYED || (om->state == META_DOWN && !fs_down) ||
-                    now >= promote_safe_ns(p->old) || cl_mutant() == CLM_OLDPASS))
+    /* DOWN is no proof that its lease is over: it may have been heard, and given one, after DOWN was proposed (Specular's
+     * D-13), and a fail-stop's last beat says DOWN at once */
+    int down_pass = om && om->state == META_DOWN &&
+                    (cl_mutant() == CLM_DOWNPASS ||
+                     (cl_mutant() == CLM_FAILSTOPPROMO && om->down_reason == META_DOWN_FAILSTOP));
+    if (!old_ok && (!om || om->state == META_DESTROYED || down_pass || now >= promote_safe_ns(p->old) ||
+                    cl_mutant() == CLM_OLDPASS))
         old_ok = 1;
     if (!nrep) {
         if (!p->said && since(now, p->t0) >= PROMO_WAIT_NS && p->reason != META_GR_PLANNED) {

@@ -1102,7 +1102,9 @@ client's final value.
 
 A leader serves reads while it holds a **lease**: each heartbeat answer from the Raft leader extends it to
 `send time + lease_ms × (1 − drift)` on the leader's monotonic clock (`lease_ms` 2 s, drift from A5). The Raft leader
-does not promote another leader for the volume before `lease_ms × (1 + drift)` after the last answer it gave, and
+does not promote another leader for the volume before `lease_ms × (1 + drift)` after the last answer it gave (unless the
+old leader answered its fence, or reported the volume failed), whatever the member's state says: a server can be heard,
+and be given a lease, after it was proposed DOWN (`test_cluster downlease`; 0.13.0 took DOWN for the end), and
 `node_timeout` (3 s) is longer than the lease anyway. A leader whose lease ran out answers reads with UNAVAILABLE and
 retry, and the client refreshes TOPOLOGY. So while the Raft majority is lost, no leader reads are served after
 `lease_ms`; clients that accept it read with `REPLICA_OK` (§7.2). A read lease granted by
