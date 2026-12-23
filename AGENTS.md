@@ -274,7 +274,7 @@ cgroup, so `nice` does not keep your work out of its way.
   the flush path go through `tsdb_free_big` / `tsdb_zap_slices_pg` (`src/compat.h`, 2 MiB interior-aligned
   `MADV_DONTNEED` slices so THPs are zapped without splitting PMDs): a `munmap`
   or a memset of tens of MB stalls every append and lookup for ms (`tests/test_flush_tail.c`). `src/fno.c`: the `FNO` file (the
-  durable bound of the WAL's log numbers). `src/replfile.c`: a replica directory's REPL file (rid, open generation and its
+  durable bound of the WAL's log numbers, and the floors of the block and segment numbers in file names). `src/replfile.c`: a replica directory's REPL file (rid, open generation and its
   nonce (format 2), fence, `led`, epoch history, log start, commit floor; FNO's two-slot scheme; a load with one bad slot is "unsure": the
   open generation skips a belt and the caller takes fence, `led` and log start from the metadata group, never from the
   surviving slot (the `unsure` flag is stored by the next save and cleared only by one with `led` = `fence`: a restart does not make the older
@@ -1171,7 +1171,8 @@ cgroup, so `nice` does not keep your work out of its way.
 
 - **Last write wins.** Among parts, a higher block number is newer; memtables
   are newer than every part. Block numbers are assigned, files renamed and parts
-  listed in one step under `publish_lock` (`parts_publish`, `mt_flush`).
+  listed in one step under `publish_lock` (`parts_publish`, `mt_flush`), the
+  numbers from `block_take` and nowhere else.
   Allocating a block number anywhere else lets a merge span a part that is
   still in flight and resurrect older values. Because memtable rows rank above
   parts, a large insert, replace or delete registers its keys (`lw_fence`: a
@@ -1329,6 +1330,38 @@ cgroup, so `nice` does not keep your work out of its way.
   across two; the limit; `requires=`; mutations: numbers restarting from parts, the bound from MANIFEST, a segment
   unlinked before `FNO` holds its end, a marker replayed as rows). The jepsen rot nemesis leaves `FNO` alone: no
   workload there sees a number handed out twice.
+- **A number in a file name is used once**, whatever a drop removed before a restart (`src/fno.c`). The names
+  `p<key>_<block>_<block>_<level>.part` and `wal_<seq>.log` outlive their files in others' memory: a follower holds the
+  dropped part open under it, the report after an outage asks whether "that part" is there, a settle's recovery takes
+  `settled_<name>` for its own rename. Up to 0.13.0 an open counted both numbers from the files it found, so they went
+  back. Now each slot of `FNO` carries a floor for both, in the same disk sector behind the 32 bytes that 0.13.0 reads:
+  - Blocks: `block_take`, under `publish_lock`, stores the floor 4096 ahead (`FNO_BLOCK_LEAD`), so one `fdatasync` serves
+    that many parts and a crash leaves a gap; a writer's clean close stores the exact number.
+  - Segments: `fno_require`'s second number, in the store that comes before a segment goes anyway; exact. A replica's
+    segments are numbered by its leader and are never recorded or taken from there.
+  - An open that begins above what `FNO` says stores that at once (`fno_open_floors`): what told it (a file's name, a
+    damaged slot, the engine before a reopen) need not be there the next time. It runs once nothing can refuse the open any
+    more. For a directory that 0.13.0 wrote last (it zeroes the floors it does not know) `load_parts` also counts the numbers
+    in the names of `retired_*` and `settled_*` files and of the change feed's links, and `wal_open_numbers` what a drop's
+    marker in the feed tells: before the replay, whose parts must lie above it (`drop_redo`).
+  - Until `fno_open_floors` has run the engine is not `fno_ready`: no number is handed out, no close writes `FNO`, and
+    `graveyard_purge` removes nothing. So an open that is refused, or cut, leaves the next one everything it needs to find
+    out the same: the names of the old files, and a damaged slot (by which a feed knows that it needs a new `feed_id`).
+  - One damaged slot: blocks and log numbers skip 2^40, segments 1024 (`FNO_SEQ_BELT`), counted from the highest number
+    that anything on the disk names. 1024 is enough only while the slots are not further apart, so an open leaves the floors
+    in both, not further apart than those skips (`slot_behind`): where one slot alone has them (0.13.0 wrote the other),
+    `fno_open_floors` stores at once, over the slot without them, unless the log numbers of the two lie further apart than
+    that skip (then over the other, and again); where one is far behind (an outage took the storage back) it stores again.
+  - A store after one that failed is refused under `fno_lock` (`eng_check`): the thread that waited for the lock would
+    otherwise sync again, get a 0 that proves nothing, and remove a segment or name a part.
+  - No number reaches `FNO_BOUND_MAX` (segments: `FNO_SEQ_MAX`, above those of a cluster's last epoch): the store that
+    would record it fails the engine, and a file name with a number beyond it is not counted.
+  - `eng_reopen` hands the old engine's numbers to the new one (`open_min_block`, `wal_seq_min`): the storage may have lost
+    the newest `FNO` too.
+  `tests/test_names.c` (every case above, followers, the outage report, power lost at every step with each unsynced
+  directory operation undone alone; mutants `noload noblock offone closeseq noseq nobelt nonames nomarker markeralone
+  noreopen behind noopen oneslot farslot keepnewest onecopy afterfail earlypurge`; `test_feedstore` and `test_replica --mutant earlyready`).
+  `eng_test_no_floors` gives the old numbering, for the rules that must hold on directories of older releases.
 - **Retained segments** (change feed, `docs/design-cdc.md` 2.2, 2.6, 2.13; `src/feed.h`). With a feed on (a `FEED` file and
   `requires=feed` in META; both are made by `tsdb DIR feed enable` or `tsdb_feed_enable`, root volume first, FEEDSLOTS between)
   a WAL segment the engine is done with is renamed `fwal_<seq>.log` (flush, open, close) instead of unlinked; with it off
@@ -1394,8 +1427,9 @@ cgroup, so `nice` does not keep your work out of its way.
   only once the commit floor the driver saved covers its end (`lrq`, `leader_replay_floor`): the same directory
   reopened as a replica at that floor replays it (`test_replica` LR and PL, mutants `replayleadnofloor replayopennone
   replayopennofloor`).
-  **A block number names a part only until the next one is handed out.** An open counts on from the highest listed block,
-  so a publish that a crash cut short leaves its numbers to whatever is published next. RSTATE's `doing` (a COMMIT's
+  **Whether a COMMIT's parts got their names is asked at the open and nowhere else.** Up to 0.13.0 an open counted on from
+  the highest listed block, so a publish that a crash cut short left its numbers to whatever was published next; `FNO`'s
+  floor ends that, but not at the first open of a directory that such a release wrote. RSTATE's `doing` (a COMMIT's
   position, first block and number of parts, saved before its parts are named, by a leader and a replica alike) is
   therefore settled by the open itself (`rs_settle_doing`, src/replica.c): after the parts are listed and before anything
   can publish, the directory synced before `done` is saved. Never ask later, in the replay, whether "that block is listed":
@@ -1804,7 +1838,8 @@ cgroup, so `nice` does not keep your work out of its way.
 - **NFS followers.** MANIFEST is rewritten in place with a checksum, never
   renamed. Replaced parts are renamed to `retired_*` and deleted after
   `obsolete_part_lifetime_s`, never unlinked at once: a follower on another
-  host may still have them mapped.
+  host may still have them mapped. A follower knows a part by its name and a
+  segment by its number, so neither is ever used again (`FNO`'s floors).
 - **The granule index** is read in place from the part's mapping: readers use `gx_count`, `gx_ts`,
   `gx_series`, `gx_load(p, i, GW_*, &g)` (only the groups they need) or `granule_read_at`, never a
   `struct granule` array on disk (that 192-byte struct is the decoded form; there is no `p->g`). A new

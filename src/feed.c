@@ -255,7 +255,7 @@ int eng_feed_new_id(eng *db)
             uint64_t next = db->fno_next;
             pthread_mutex_unlock(&db->buf_lock);
             if (rc == 0)
-                rc = fno_require(db, next);
+                rc = fno_require(db, next, 0);
         }
     }
     pthread_mutex_unlock(&db->flush_lock);

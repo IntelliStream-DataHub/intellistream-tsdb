@@ -1074,8 +1074,22 @@ void tsdb_test_before_parts(void (*fn)(void *), void *arg)
  * that a merged part covers (a crash between publishing the merged part and
  * deleting its sources leaves both on disk). */
 
+/* The highest block number in the name of a file that was a part and is not listed any more (retired_, settled_, or the
+ * change feed's link to a large insert's part), 0 for any other name. */
+static uint64_t gone_part_block(const char *name)
+{
+    int64_t partition;
+    uint64_t lo, hi;
+    const char *p = strncmp(name, "retired_", 8) == 0 || strncmp(name, "settled_", 8) == 0 ? name + 8 : NULL;
+    if ((!p && !feed_link_file(name, NULL, &p)) || (!part_file_name(p) && !ec_file_name(p)) ||
+        sscanf(p, "p%" SCNd64 "_%" SCNu64 "_%" SCNu64 "_", &partition, &lo, &hi) != 3 || hi >= FNO_BOUND_MAX - 1)
+        return 0; /* (never handed out: the floor above it, hi + 1, would be past the limit; block_take) */
+    return hi;
+}
+
 static int load_parts(eng *db, bool read_only, uint64_t min_block)
 {
+    uint64_t max_block = 0; /* of every name in the directory */
     DIR *d = dir_open_own(db->dirfd);
     if (!d)
         return TSDB_ERR_IO;
@@ -1086,6 +1100,10 @@ static int load_parts(eng *db, bool read_only, uint64_t min_block)
      * NFS server must not look like a directory with fewer parts) */
     for (errno = 0; (e = readdir(d)) != NULL; errno = 0) {
         const char *name = e->d_name;
+        /* FNO has the floor of the block numbers, unless a release before the floors wrote it last: the names still on
+         * disk then tell of the parts that a drop, a merge or a settle took. */
+        if (eng_test_mutant != MUT_FLOOR_NONAMES)
+            max_block = MAX(max_block, gone_part_block(name));
         /* Only names the engine writes: a volume may be a directory with the user's own files in it
          * (tsdb_volume_add_dir), and their tmp_notes.txt or retired_old.csv is not ours to delete. */
         if (part_tmp_name(name) || ec_tmp_name(name) || meta_tmp_name(name) || sess_tmp_name(name) ||
@@ -1101,12 +1119,12 @@ static int load_parts(eng *db, bool read_only, uint64_t min_block)
             continue;
         }
         if (strncmp(name, "retired_", 8) == 0 && part_file_name(name + 8)) {
-            /* replaced before the last shutdown: followers may still read it */
-            if (!read_only && db->opt.obsolete_part_lifetime_s <= 0) {
-                unlinkat(db->dirfd, name, 0); /* no lifetime: nobody is promised the file */
-            } else if (!read_only && db->ngraveyard < 1u << 20) {
+            /* replaced before the last shutdown: followers may still read it. Without a lifetime nobody is promised the
+             * file, but it stays until the number in its name is in FNO as well (graveyard_purge): were it removed here and
+             * the open refused, or the power lost, the next open would hand the number out again. */
+            if (!read_only && db->ngraveyard < 1u << 20) {
                 rc = graveyard_add(db, name, GY_PART,
-                                   eng_mono_ms() + (int64_t)db->opt.obsolete_part_lifetime_s * 1000);
+                                   eng_mono_ms() + (int64_t)MAX(db->opt.obsolete_part_lifetime_s, 0) * 1000);
                 if (rc)
                     break;
             }
@@ -1176,7 +1194,6 @@ static int load_parts(eng *db, bool read_only, uint64_t min_block)
     if (db->nparts)
         qsort(db->parts, db->nparts, sizeof *db->parts, part_qsort_cmp);
     size_t kept = 0, total = db->nparts;
-    uint64_t max_block = 0;
     for (size_t i = 0; i < total; i++) {
         part *p = db->parts[i];
         part *cover = kept ? db->parts[kept - 1] : NULL;
@@ -1217,6 +1234,7 @@ int eng_open(const char *dir, const tsdb_options *opts, eng **out) { return eng_
 
 /* eng_open_min_block: optional minimum starting block number for the next eng_open on this thread (consumed at start). */
 static __thread uint64_t open_min_block;
+static __thread uint64_t open_min_seq; /* the same for the number of its WAL segment (eng_reopen) */
 
 void eng_open_min_block(uint64_t min_block) { open_min_block = min_block; }
 
@@ -1260,6 +1278,13 @@ int eng_reopen(eng *old, const char *dir, const tsdb_options *opts, sched *qs, e
     open_check = check; /* taken by the open; cleared below when it failed before that */
     open_check_arg = arg;
     adopt_from = old;
+    /* The storage may have lost anything of the last moments, the newest store of FNO as well: the numbers go on from the
+     * old engine's all the same. Else the replay's flush could take the number of a part that was lost, and with it its
+     * name, by which `check` would find it there: the loss would go unreported. */
+    if (eng_test_mutant != MUT_FLOOR_NOREOPEN) {
+        open_min_block = atomic_load(&old->next_block);
+        open_min_seq = old->wal_seq + 1;
+    }
     int rc;
     if (old->lockfd < 0) {
         rc = eng_open_sched(dir, opts, qs, out);
@@ -1268,6 +1293,7 @@ int eng_reopen(eng *old, const char *dir, const tsdb_options *opts, sched *qs, e
         if (fd < 0) {
             open_check = NULL;
             adopt_from = NULL;
+            open_min_block = open_min_seq = 0;
             return TSDB_ERR_IO;
         }
         adopt_lockfd = fd;
@@ -1296,8 +1322,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     replica_want = false;
     bool leader = leader_want;
     leader_want = false;
-    uint64_t min_block = open_min_block;
-    open_min_block = 0;
+    uint64_t min_block = open_min_block, min_seq = open_min_seq;
+    open_min_block = open_min_seq = 0;
     simd_init();
     /* 64-byte aligned: the hot fields of the write path are laid out in whole cache lines (internal.h, buf_lock) */
     _Static_assert(_Alignof(eng) == 64, "eng is aligned to a cache line");
@@ -1350,6 +1376,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         return TSDB_ERR_INVALID;
     }
     db->wal_enabled = !ro && db->opt.wal_sync_ms >= 0 && !replica;
+    db->wal_seq_min = min_seq;
     db->latest_cache_asked = db->opt.latest_cache; /* replica_promote opens the writer with it */
     if (replica)
         db->opt.latest_cache = 0; /* its parts arrive whole (COMMIT): no fold lists to build the table from */
@@ -1610,6 +1637,9 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         ecsettle_eng_ready(db); /* R7: the settle thread may take this engine from here on */
         ecgc_eng_ready(db);     /* R8: the GC worker may take this cluster EC engine from here on */
     }
+    if (!ro && db->opt.obsolete_part_lifetime_s <= 0) /* what earlier processes retired: nobody is promised the files, and
+                                                       * FNO has the numbers of their names now (load_parts) */
+        graveyard_purge(db, false);
     if (old_eng) {
         /* Commit name ownership transfer: db now owns [0..adopted_*); old_eng skips freeing them. */
         db->series.keep_prefix = 0;

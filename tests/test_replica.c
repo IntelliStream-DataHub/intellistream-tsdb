@@ -1832,8 +1832,20 @@ static void case_open_checks(void)
         CHECK(atomic_load(&db->st_wal_syncs) >= 3);
         eng_close(db);
     }
-    /* a floor beyond the log */
-    CHECK_EQ(open_replica(dir, end + 5, &db) != 0, true);
+    /* a floor beyond the log: refused, and the next open finds what this one found, FNO and the files that a drop retired
+     * (nobody is promised them, but their names tell of block numbers; mutant earlyready) */
+    CHECK(sh("cp '%s/FNO' '%s/FNO.aside' && echo x > '%s/retired_p0_900_900_0.part'", dir, dir, dir) == 0);
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.merge_threads = 0;
+    o.create_volumes = 0;
+    o.wal_sync_ms = 0;
+    o.obsolete_part_lifetime_s = 0;
+    CHECK_EQ(eng_open_replica(dir, &o, end + 5, &db) != 0, true);
+    if (sh("cmp -s '%s/FNO' '%s/FNO.aside' && test -e '%s/retired_p0_900_900_0.part'", dir, dir, dir) != 0) {
+        fprintf(stderr, "J: a refused open of a replica wrote FNO or REMOVED A RETIRED FILE\n");
+        failures++;
+    }
     /* segment 2 gone: positions 13..24 are missing, the open must not claim them */
     seg_file(p, sizeof p, dir, 2);
     CHECK_EQ(unlink(p), 0);
@@ -5824,7 +5836,8 @@ static void case_rstate_crash(void)
 
 /* ------------------------------------------------------------ BR: a block number taken again after a crash
  * RSTATE's `doing` names a COMMIT by its position and by the first block its parts were about to take. A crash before the
- * parts are named leaves that number free, and the next open hands it out again: to whatever is published first. Asked
+ * parts are named leaves that number free, and in a directory without FNO's floors (0.13.0 and before; the rounds with
+ * eng_test_no_floors) the next open hands it out again: to whatever is published first. Asked
  * only when the replay reached the marker, "is that block listed?" took a flushed segment's part for the COMMIT's own: the
  * replica passed the marker, reported it applied and lacked an acknowledged large write, silently; promoted, it would have
  * answered without it (Specular's finding D-1, 2026-12-22). The open settles the question now, before any number is handed
@@ -6123,7 +6136,15 @@ static void case_block_reuse(void)
     snprintf(cp, sizeof cp, "%s/brcopy", S);
     snprintf(win, sizeof win, "%s/brwin", S);
     int crashes = 0;
-    for (int v = 0; v < BR_VARIANTS; v++) {
+    /* A volume whose FNO keeps no floor for its block numbers (written by 0.13.0 or before) hands out W's number again:
+     * the three variants. With the floor nobody gets a number that a file has had, whatever the crash (the round after
+     * them). (One that W had only written into RSTATE, and not taken yet, may go to another part: the open settles the
+     * record, by the files, before it hands out any.) */
+    for (int round = 0; round <= BR_VARIANTS; round++) {
+        const int v = round % BR_VARIANTS;
+        const bool floors = round == BR_VARIANTS;
+        eng_test_no_floors = !floors;
+        floors ? setenv("TEST_REPLICA_BR_FLOORS", "1", 1) : unsetenv("TEST_REPLICA_BR_FLOORS");
         char vs[8];
         snprintf(vs, sizeof vs, "%d", v);
         setenv("TEST_REPLICA_BR_W", vs, 1);
@@ -6214,20 +6235,28 @@ static void case_block_reuse(void)
         }
         if (failures)
             return;
-        if (!retaken || !listed)
+        if (!nfree || !listed || (!floors && !retaken))
             fprintf(stderr, "BR: %s: %d crashes left W's number free (%d taken again), %d left W listed and not `done`: the "
                             "scenario was not reached\n", BR_NAME[v], nfree, retaken, listed);
-        CHECK(retaken > 0 && listed > 0);
-        if (v == BR_DELETE && !failures) {
+        CHECK(nfree > 0 && listed > 0);
+        if (floors && retaken)
+            fprintf(stderr, "BR: %s: W's number was TAKEN AGAIN after %d of %d crashes, in spite of FNO's floor\n", BR_NAME[v],
+                    retaken, nfree);
+        CHECK(floors ? retaken == 0 : retaken > 0);
+        if (v == BR_DELETE && !floors && !failures) {
             br_power_open(win, "", wfloor, wm, wwant);
             if (!failures)
                 br_power_open(win, fin, wfloor, wm, wwant);
         }
         if (failures)
-            return;
+            break;
     }
+    eng_test_no_floors = false;
+    if (failures)
+        return;
     printf("  power lost at each of %d steps while a large write is published beside a flush, and in the open after it: the "
-           "deposed leader, a replica now, lists the committed large write once\n", crashes);
+           "deposed leader, a replica now, lists the committed large write once, and with FNO's floor nobody else gets a "
+           "block number that a file has had\n", crashes);
 }
 
 /* ------------------------------------------------------------ N: review round 2 (drop ordering, staged files, promotion) */
@@ -8979,6 +9008,7 @@ static int mutant_of(const char *m)
                         : strcmp(m, "walsequnlocked") == 0 ? MUT_REPLICA_WALSEQ_UNLOCKED
                         : strcmp(m, "cutwalsequnlocked") == 0 ? MUT_REPLICA_CUT_WALSEQ_UNLOCKED
                         : strcmp(m, "ropendropflush") == 0 ? MUT_REPLICA_OPEN_DROP_FLUSH
+                        : strcmp(m, "earlyready") == 0 ? MUT_FLOOR_EARLYREADY
                         : strcmp(m, "droplatesave") == 0 ? MUT_REPLICA_DROP_LATE_SAVE : 0;
 }
 
@@ -11035,6 +11065,7 @@ int main(int argc, char **argv)
         return powerr_child(argv[2], argv[3]);
     }
     if (argc >= 4 && (strcmp(argv[1], "--powerbr") == 0 || strcmp(argv[1], "--powerbo") == 0)) {
+        eng_test_no_floors = getenv("TEST_REPLICA_BR_FLOORS") == NULL;
         if (argc >= 5)
             eng_test_mutant = mutant_of(argv[4]);
         return strcmp(argv[1], "--powerbr") == 0 ? powerbr_child(argv[2], argv[3]) : powerbo_child(argv[2], argv[3]);

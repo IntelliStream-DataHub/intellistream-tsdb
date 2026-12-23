@@ -640,9 +640,10 @@ open, a cluster replica keeps `tmp_*` files that a marker above the commit floor
 
 *Added 2026-12-22* (a review with Specular, finding D-1). Whether a crash came before or after a `COMMIT`'s parts got
 their names is asked **at the open and nowhere else**. Before the names, the leader and every replica save `doing` in RSTATE:
-the marker's position, the first block number its parts are about to take, and how many they are. A block number says whose
-part it is only until the next one is handed out, and an open counts on from the highest block it finds listed: a `COMMIT`
-that did not get to its names leaves its numbers to whatever is published next. So the open looks for those blocks right
+the marker's position, the first block number its parts are about to take, and how many they are. Up to 0.13.0 a
+block number said whose part it was only until the next one was handed out: an open counted on from the highest block it found
+listed, so a `COMMIT` that did not get to its names left its numbers to whatever was published next. (`FNO` holds a floor for the
+block numbers now, so an open goes on above them; the first open of a directory from before has none.) So the open looks for those blocks right
 after it listed the parts (all or none are there: the intent files ran before) and saves the answer in RSTATE, `done` or not
 begun, before anything can publish; when the answer is `done` it first syncs the directory, whose newest names may be in the
 page cache only (`rs_settle_doing`, `src/replica.c`). Until then the question was asked when the replay reached the marker.
@@ -1532,7 +1533,7 @@ applies to memory as to the rest.
 | WAL record version 2 with `fno` and `commit_ms` (design-cdc.md §2.1), format 9 | **yes** | The record is the replication unit. Changing it after the freeze would be a break. Shared with the change feed. |
 | Marker records (kind 1) in the WAL; replay skips kinds it does not need | **yes** (the kind field; the cluster's kinds come later) | A 1.0 replay must not choke on a kind it does not know in a cluster volume it should not open anyway; a single server writes only rows (and feed markers). |
 | A position range `fno_lo, fno_hi` in the part header, covered by its checksum (0 when unknown; a merge takes the min and max), and `written_ms`; **the range covers the rows records a part holds, never markers** (settled in S0) | **yes** | The cold move (§9.3), partial rebuild and the change feed need to know what a part holds; a part claiming the numbers of markers it does not hold could make a rebuild skip a CLASS or RETENTION marker. |
-| `FNO`, two checksummed slots in every volume: the durable bound of the numbers (design-cdc.md §2.1), written before a segment is unlinked | **yes** | The log's numbers never go back across opens whatever was removed; MANIFEST cannot hold the bound (unsynced, rewritten in place). |
+| `FNO`, two checksummed slots in every volume: the durable bound of the numbers, since after 0.13.0 also of the block and segment numbers in file names (design-cdc.md §2.1), written before a segment is unlinked | **yes** | The log's numbers never go back across opens whatever was removed; MANIFEST cannot hold the bound (unsynced, rewritten in place). |
 | META `requires=<feature>,...`: an open refuses a feature it does not know | **yes** | A 1.0 server must refuse a cluster volume (and any later feature) instead of opening and writing it. |
 | `wal_seq` with an epoch in the high bits | no | Segment numbers are 64-bit already; a single server's epoch is 0. |
 | REPL, the slot index, `.cold` index files | no | New files in cluster volumes only, behind `requires=cluster`. |

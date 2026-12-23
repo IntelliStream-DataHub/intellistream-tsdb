@@ -199,7 +199,7 @@ tsdb's values cost 2.5 to 11 bits each (bench/hydraulic/README.md:98-148), befor
 
 | piece | what it does | where |
 |---|---|---|
-| Log positions (`fno`) | every WAL record takes numbers that never go back across opens; durable bound in `FNO` | AGENTS.md "Log numbers"; src/fno.c |
+| Log positions (`fno`) | every WAL record takes numbers that never go back across opens; durable bound in `FNO` (which also keeps the block and segment numbers in file names from coming twice) | AGENTS.md "Log numbers"; src/fno.c |
 | Change feed, step F1 | `FEED`, `FEEDSLOTS`, `requires=feed`, retained segments `fwal_<seq>.log`, a cleaner thread with age, size and free-space limits (24 h, 64 GiB, 10% by default) | src/feed.h:25-29; src/feedclean.c; include/tsdb.h:410 |
 | Change feed, reading | direct-commit markers, the reader, `FEED_SUBSCRIBE` / `FEED_INFO` (protocol 18), all clients | docs/feed.md; src/feedlog.c, src/feedread.c |
 | Change feed, slots, followers, Pulsar source, HA | **designed, not built** (F4, F5, F9, H1, H2) | docs/design-cdc.md |

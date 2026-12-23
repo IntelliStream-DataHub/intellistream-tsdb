@@ -448,6 +448,8 @@ int replica_open_log(eng *db, uint64_t floor, int (*cut_tails)(eng *))
     }
     if (rc == 0 && cutany && db->opt.fsync && tsdb_fsync(db->dirfd) != 0)
         rc = TSDB_ERR_IO;
+    if (rc == 0 && eng_test_mutant == MUT_FLOOR_EARLYREADY)
+        rc = fno_open_floors(db, 0); /* planted: before the checks below */
     for (size_t k = 0; k < nseg && rc == 0; k++)
         rc = segs_push(rp, segs[k].seq, segs[k].fno_first, segs[k].end);
     if (rc) {
@@ -531,6 +533,10 @@ int replica_open_log(eng *db, uint64_t floor, int (*cut_tails)(eng *))
     }
     if ((rc = rs_load(db, &rp->rs)) == 0)
         rc = open_scan(db, rp);
+    /* Nothing refuses the open any more, and the apply below takes block numbers. Not the segments' numbers: those are the
+     * leader's. */
+    if (rc == 0)
+        rc = fno_open_floors(db, 0);
     if (rc)
         return rc;
     pthread_mutex_lock(&rp->mu);
@@ -1598,10 +1604,11 @@ static bool rs_doing_listed(eng *db, const struct rstate *rs)
 /* The open settles a COMMIT that a crash left as `doing`: published, and then it is `done`, or not, and then the replay
  * applies its marker from the staged files like any other.
  *
- * It must be settled here, between the listing of the parts and the replay, because a block number says whose part it is
- * only until the next one is handed out: the open numbers from the highest block that is listed (load_parts), so a COMMIT
- * that did not get as far as its parts' names leaves its numbers to whatever is published next. That is usually the flush
- * of a segment the replay seals, and it may come long before the commit point reaches the marker. A replica that asked only
+ * It must be settled here, between the listing of the parts and the replay, because in a directory that a release without
+ * FNO's floors wrote (src/fno.c) a block number says whose part it is only until the next one is handed out: the open
+ * numbers from the highest block that is listed (load_parts), so a COMMIT that did not get as far as its parts' names
+ * leaves its numbers to whatever is published next. That is usually the flush of a segment the replay seals, and it may
+ * come long before the commit point reaches the marker. A replica that asked only
  * then took the flushed part for the COMMIT's, reported the marker applied and lacked an acknowledged large write, with no
  * error: promoted, it answered without the write, and a copy made from it lacked it too (tests/test_replica.c, case BR).
  *
@@ -3576,7 +3583,7 @@ int replica_promote(eng **dbp, uint64_t epoch_pos, eng **out)
         rc = TSDB_ERR_IO;
     uint64_t end = db->fno_next;
     if (rc == 0)
-        rc = fno_require(db, end); /* the epoch's segment holds it too; the bound is not left to that */
+        rc = fno_require(db, end, 0); /* the epoch's segment holds it too; the bound is not left to that */
     /* no COMMIT is waiting (ncm == 0): every file still staged was sent after its marker was applied, or for one that
      * never came, and the old leader sends nothing more */
     for (size_t i = rp->nstg; rc == 0 && i-- > 0 && eng_test_mutant != MUT_REPLICA_NO_STAGE_ORPHANS;) {

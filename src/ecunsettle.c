@@ -460,7 +460,9 @@ static int prepare_unsettle_parts(eng *db, part **in, size_t n, bool rank_mut, b
         snprintf(orig_part, sizeof orig_part, "%.*s.part", (int)(elen - 3), in[i]->name);
         snprintf(settled_name, sizeof settled_name, "settled_%s", orig_part);
         if (rank_mut) {
-            uint64_t b = atomic_fetch_add(&db->next_block, 1);
+            uint64_t b;
+            if ((rc = block_take(db, 1, &b)) != 0)
+                break;
             snprintf(fin_name, sizeof fin_name, "p%" PRId64 "_%" PRIu64 "_%" PRIu64 "_%u.part", in[i]->partition, b, b,
                      in[i]->level);
         } else {

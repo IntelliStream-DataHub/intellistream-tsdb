@@ -2769,7 +2769,8 @@ static void wal_unlink_upto(eng *db, uint64_t seq, uint64_t fno_end, const fseg 
             const struct jr_ops *jr = eng_jr(db);
             if (jr && jr->seg_done) /* a leader's driver reads what it still has to send of it */
                 jr->seg_done(jr->ctx, db, s);
-            if (wal_retire_name(db, s, feed, s == seq ? info : NULL) != 0 && errno != ENOENT) {
+            const bool gone = wal_retire_name(db, s, feed, s == seq ? info : NULL) == 0;
+            if (!gone && errno != ENOENT) {
                 char name[64];
                 wal_name(name, sizeof name, s);
                 if (db->wal_unlink_next != s)
@@ -2780,8 +2781,9 @@ static void wal_unlink_upto(eng *db, uint64_t seq, uint64_t fno_end, const fseg 
             }
             wsegs_remove(db, s);
             /* A run (after a failure, or at an open that redid something): a later segment's DROP marker must not lose
-             * its wal_ name on disk while an earlier one, with rows it dropped, still has it: these would be replayed. */
-            if (feed && s < seq && db->opt.fsync && eng_sync_dir(db, "fsync of the directory between WAL segments") != 0) {
+             * its wal_ name on disk while an earlier one, with rows it dropped, still has it: these would be replayed.
+             * (Not for a number without a file: a damaged FNO slot leaves FNO_SEQ_BELT of them in a row.) */
+            if (gone && feed && s < seq && db->opt.fsync && eng_sync_dir(db, "fsync of the directory between WAL segments") != 0) {
                 db->wal_unlink_next = s + 1;
                 return;
             }
@@ -2832,7 +2834,7 @@ static void lk_unlink_upto(eng *db, uint64_t bound)
             if (db->wal_unlink_next != 0)
                 break;
         }
-        if (fno_require(db, db->lk[n].fno_end) != 0)
+        if (fno_require(db, db->lk[n].fno_end, s + 1) != 0)
             break; /* the engine failed */
         const struct jr_ops *jr = eng_jr(db);
         if (jr && jr->seg_done)
@@ -3125,8 +3127,9 @@ static int flush_waiting_collect(eng *db, memtable **retired, size_t *nretired, 
             cls_wal_tail_fold(db, wdead);
         int mrc = manifest_publish(db); /* fails the engine on error */
         free(pl.p);
-        if (mrc == 0) /* the numbers of the segment stay used after it is gone (fno.c) */
-            mrc = fno_require(db, m->fno_end);
+        if (mrc == 0) /* the numbers of the segment, and its own, stay used after it is gone (fno.c); a replica's segments
+                       * have its leader's numbers, and without a WAL there is no file with one */
+            mrc = fno_require(db, m->fno_end, db->wal_enabled && !db->rp ? m->wal_seq + 1 : 0);
         if (mrc == 0 && db->rp) /* a replica unlinks at or below its saved commit floor only (replica.c) */
             replica_flushed(db, m->wal_seq, m->fno_end);
         else if (mrc == 0 && eng_jr(db)) /* a leader keeps it for the replicas (eng_leader_keep) */
@@ -3284,7 +3287,7 @@ int wal_seal_markers(eng *db)
         pthread_mutex_unlock(&db->lock);
         rc = manifest_publish(db);
         if (rc == 0)
-            rc = fno_require(db, m->fno_end);
+            rc = fno_require(db, m->fno_end, m->wal_seq + 1);
         if (rc == 0)
             wal_unlink_upto(db, m->wal_seq, m->fno_end, NULL);
     }
@@ -3616,7 +3619,7 @@ int wal_check_segment(eng *db, wal_seg *s)
     if (rc)
         return rc;
     uint32_t count = eng_series_count(db);
-    s->fno_first = s->fno_end = 0;
+    s->fno_first = s->fno_end = s->drop_block = 0;
     while (rc == 0 && (rec = wal_record_x(buf + pos, len - pos, s->seq, pos, &wr, false)) != 0) {
         const uint8_t *r = wr.payload;
         if (wr.fno >= FNO_BOUND_MAX || wr.span >= FNO_BOUND_MAX - wr.fno) { /* numbers no writer could have given */
@@ -3635,6 +3638,10 @@ int wal_check_segment(eng *db, wal_seg *s)
         if (!s->fno_first)
             s->fno_first = wr.fno;
         s->fno_end = wr.fno + wr.span;
+        mk m;
+        if (wr.kind == WAL_KIND_MARKER && wr.mtype == MK_DROP && mk_decode(wr.payload, wr.n, &m) == 0 &&
+            m.u.drop.block < FNO_BOUND_MAX) /* (one past the limit is none the engine gave) */
+            s->drop_block = MAX(s->drop_block, m.u.drop.block); /* (a cluster leader's holds 0; damage: the replay says so) */
         if (wr.kind == WAL_KIND_COL) {
             wal_col_rows cr = {0};
             rc = wal_col_decode(wr.payload, wr.n, NULL, &cr);
@@ -3743,7 +3750,7 @@ bool wal_file_name(const char *name)
  * and 1 + the largest part range (design-cdc.md 2.1). Numbers also go up from segment to segment. */
 int wal_open_numbers(eng *db, const wal_seg *segs, size_t nseg)
 {
-    uint64_t next = 1, prev_end = 0;
+    uint64_t next = 1, prev_end = 0, drop_block = 0, drop_rows = 0;
     for (size_t k = 0; k < nseg; k++) {
         if (segs[k].fno_first && segs[k].fno_first < prev_end) {
             fprintf(stderr, "tsdb: WAL segment %s starts at number %" PRIu64 ", below %" PRIu64
@@ -3754,6 +3761,13 @@ int wal_open_numbers(eng *db, const wal_seg *segs, size_t nseg)
         if (segs[k].fno_end)
             prev_end = segs[k].fno_end;
         next = MAX(next, segs[k].fno_end);
+        /* A drop with the change feed on: its marker holds the next block number of that moment. An open that finds the
+         * marker drops what lies below it once more (drop_redo): the parts of the replay, which come before that, must
+         * already lie above it. */
+        if (segs[k].drop_block) {
+            drop_block = MAX(drop_block, segs[k].drop_block);
+            drop_rows = segs[k].fno_end - 1;
+        }
     }
     for (size_t i = 0; i < db->nparts; i++)
         if (db->parts[i]->fno_hi)
@@ -3791,6 +3805,22 @@ int wal_open_numbers(eng *db, const wal_seg *segs, size_t nseg)
     atomic_store(&db->fno_durable, fno);
     db->fno_next = MAX(next, fno);
     db->fno_torn_open = torn;
+    /* The blocks go on from the floor: the parts on disk (load_parts) do not tell of one that a drop took, whose name a
+     * follower, an intent or a settled_ file may still know. Nothing of this open has taken a number yet (block_take). */
+    uint64_t block = MAX(atomic_load(&db->next_block), eng_test_mutant == MUT_FLOOR_NOLOAD ? 0 : atomic_load(&db->fno_block));
+    /* After its marker the drop flushed the rows before it to parts, which got the next numbers, and dropped them too. A
+     * release without floors left no other word of them: at least one row lies in each, and every row has a log number, also
+     * those whose segments the feed has renamed or removed. (With floors in both slots no such release has flushed.) */
+    if (!fno_floors_in_both(db) && drop_block && drop_rows < FNO_BOUND_MAX - drop_block &&
+        eng_test_mutant != MUT_FLOOR_MARKERALONE)
+        drop_block += drop_rows;
+    if (eng_test_mutant != MUT_FLOOR_NOMARKER)
+        block = MAX(block, drop_block);
+    if (torn && eng_test_mutant != MUT_FLOOR_NOBELT) /* the slot that is lost may have held a higher one than either tells */
+        block += FNO_BELT;
+    atomic_store(&db->next_block, block);
+    if (eng_test_mutant == MUT_FLOOR_EARLYREADY) /* planted: a close may write FNO before the open got as far as that */
+        db->fno_ready = true;
     if (torn) {
         /* A tear (a store the power loss cut) and damage at rest (rot, a misdirected write) look alike, and damage
          * may have hit the newest slot, whose segments are unlinked already: the number it held is lost, and the
@@ -3859,7 +3889,8 @@ int wal_open(eng *db, int (*before_replay)(eng *))
     for (errno = 0; (e = readdir(d)); errno = 0) { /* NULL with errno set is a read error, not the end */
         uint64_t seq;
         int consumed = 0;
-        if (fwal_file_name(e->d_name) && sscanf(e->d_name, "fwal_%" SCNx64 ".log", &seq) == 1)
+        if (fwal_file_name(e->d_name) && sscanf(e->d_name, "fwal_%" SCNx64 ".log", &seq) == 1 &&
+            seq < FNO_SEQ_MAX - 1)
             max_fwal = MAX(max_fwal, seq); /* retained for the feed: a new segment must never take its number */
         if (!wal_file_name(e->d_name) || sscanf(e->d_name, "wal_%" SCNx64 ".log%n", &seq, &consumed) != 1 ||
             e->d_name[consumed])
@@ -3912,10 +3943,25 @@ int wal_open(eng *db, int (*before_replay)(eng *))
         rc = wal_check_order(segs, nseg, parts_seq);
     if (rc == 0 && !ro)
         rc = wal_open_numbers(db, segs, nseg);
+    if (rc == 0 && !ro) {
+        /* The same for the segments: counted from the files alone the numbers went back once the parts and segments that
+         * had the highest were gone, and with them MANIFEST's wal_flushed, by which a follower lets go of the rows it
+         * read from a segment. (A replica's open does not come here: its segments are numbered by its leader.) */
+        uint64_t s = eng_test_mutant == MUT_FLOOR_NOLOAD ? 0 : atomic_load(&db->fno_seq);
+        if (db->fno_torn_open && eng_test_mutant != MUT_FLOOR_NOBELT)
+            s = MAX(s, db->wal_seq) + FNO_SEQ_BELT;
+        s = MAX(s, db->wal_seq_min);
+        if (s > db->wal_seq) {
+            db->wal_seq = db->active->wal_seq = s;
+            db->wal_open_removed = s - 1; /* nothing of what lies between is on disk */
+        }
+    }
     if (rc == 0 && !ro)
         rc = feed_open_numbers(db); /* enable or renew FEED before the first FNO store (and so before the replay) */
-    if (rc == 0 && before_replay)
+    if (rc == 0 && before_replay) /* the last checks that refuse an open: FNO, which tells of a damaged slot, waits for them */
         rc = before_replay(db);
+    if (rc == 0 && !ro)
+        rc = fno_open_floors(db, db->wal_seq);
     const bool fnote = !ro && atomic_load(&db->feed_on);
     if (rc == 0 && fnote) {
         uint64_t first = db->fno_next;
@@ -4098,9 +4144,9 @@ int wal_open(eng *db, int (*before_replay)(eng *))
             if (keep || (atomic_load(&db->feed_on) && len > 0)) /* also after a rename that failed: the next flush
                 * renames this one too, as it is, or, cut to nothing, unlinks it */
                 rc = wal_seal_replayed(db, segs[k].name, pos, len);
-            /* the numbers of the segment stay used once it is gone, markers included: FNO holds them first */
+            /* the numbers of the segment stay used once it is gone, markers included, and its own: FNO holds them first */
             if (rc == 0 && segs[k].fno_end)
-                rc = fno_require(db, segs[k].fno_end);
+                rc = fno_require(db, segs[k].fno_end, segs[k].seq + 1);
             if (rc == 0 && db->sess)
                 rc = sess_tab_save_eng(db, db->opt.fsync);
             /* A segment that cannot be unlinked or renamed stays, and so does every later one (the retained set stays
@@ -4158,8 +4204,10 @@ void wal_close(eng *db)
          * lower the log end after a reopen) */
         if (!db->rp && db->active && db->active->rows == 0 && db->nflushing == 0 && !eng_check(db) &&
             !eng_hands_off(db) && !lead_closing(db)) {
-            /* a clean close holds the exact next number; an empty segment carries none, so FNO must before it goes */
-            if (fno_require(db, db->fno_next) == 0) {
+            /* a clean close holds the exact next number; an empty segment carries none, so FNO must before it goes. Its
+             * own number is the next segment's again if nothing was ever written to it. */
+            const bool used = db->fno_next != db->active->fno_start && eng_test_mutant != MUT_FLOOR_CLOSESEQ;
+            if (fno_close(db, db->fno_next, db->wal_seq + used) == 0) {
                 char name[64];
                 wal_name(name, sizeof name, db->wal_seq);
                 /* With the feed on a segment that holds any record, a marker alone included (it adds no rows), is
@@ -4176,8 +4224,9 @@ void wal_close(eng *db)
      * log end fails a replica's open) */
     if (db->sess && db->dirfd >= 0 && !db->opt.read_only && !eng_check(db) && !eng_hands_off(db) && !lead_closing(db))
         (void)sess_tab_save_eng(db, db->opt.fsync);
-    if (db->wal_enabled && !eng_check(db) && !eng_hands_off(db) && !lead_closing(db))
-        fno_require(db, db->fno_next); /* a failure fails the engine; the segments stay and the open finds the end */
+    if (!db->rp && !db->opt.read_only && !eng_check(db) && !eng_hands_off(db) && !lead_closing(db))
+        fno_close(db, db->wal_enabled ? db->fno_next : 0, db->wal_seq); /* a failure fails the engine; the segments stay
+                                                                         * and the open finds the end */
     for (size_t i = 0; i < db->nflushing; i++)
         mt_unref(db->flushing[i]);
     db->nflushing = 0;

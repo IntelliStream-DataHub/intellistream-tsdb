@@ -754,6 +754,26 @@ static void test_new_id(void)
     CHECK(feed_cfg_read(db->dirfd, &c0) == 0 && c0.feed_id != c1.feed_id && fno_of(db) >= before);
     uint64_t torn_next = fno_of(db);
     CHECK(eng_close(db) == 0);
+    /* the same when the first open after the damage is refused because FEED cannot be written (a full disk; here a directory
+     * is in the way): that open's close leaves FNO alone. It wrote the numbers that had skipped ahead over the damaged slot,
+     * and no later open saw a reason to renew the feed_id. */
+    fd = open(p, O_WRONLY);
+    CHECK(fd >= 0 && pwrite(fd, junk, sizeof junk, 4096) == (ssize_t)sizeof junk);
+    close(fd);
+    char tmp[PATH_MAX + 64];
+    snprintf(tmp, sizeof tmp, "%s/FEED.tmp", dir);
+    CHECK(mkdir(tmp, 0755) == 0);
+    fprintf(stderr, "  (a feed that cannot be renewed is logged next, and then a torn FNO slot)\n");
+    CHECK(open_eng(dir, &db) != 0);
+    CHECK(rmdir(tmp) == 0);
+    CHECK(open_eng(dir, &db) == 0);
+    c1 = c0;
+    CHECK(feed_cfg_read(db->dirfd, &c0) == 0);
+    if (c0.feed_id == c1.feed_id) {
+        fprintf(stderr, "OLD FEED ID KEPT after an open that was refused\n");
+        failures++;
+    }
+    CHECK(eng_close(db) == 0);
     /* with the feed off a torn slot changes no feed_id: there is none */
     printf("  new-id: a new feed_id, numbers 2^40 higher, durable; a torn FNO slot at the open renews the feed_id "
            "(next %" PRIu64 ")\n", torn_next);
@@ -1305,7 +1325,7 @@ int main(int argc, char **argv)
         child_replay(argv[3]);
         return 6;
     }
-    /* `--mutant noseal|latefloor DIR`: a planted bug that one test must see (the Makefile expects the run to fail) */
+    /* `--mutant noseal|latefloor|earlyready DIR`: a planted bug that one test must see (the Makefile expects the run to fail) */
     const char *mutant = argc > 2 && strcmp(argv[1], "--mutant") == 0 ? argv[2] : NULL;
     const char *self = argv[0];
     if (mutant) {
@@ -1314,6 +1334,8 @@ int main(int argc, char **argv)
             setenv("FEEDSTORE_MUTANT", "noseal", 1);
         else if (strcmp(mutant, "latefloor") == 0)
             mutant_latefloor = true;
+        else if (strcmp(mutant, "earlyready") == 0)
+            eng_test_mutant = MUT_FLOOR_EARLYREADY;
         else
             return 2;
     }
@@ -1326,6 +1348,8 @@ int main(int argc, char **argv)
     if (mutant) {
         if (mutant_latefloor)
             test_floor_order(); /* the floor set after the unlinks */
+        else if (eng_test_mutant == MUT_FLOOR_EARLYREADY)
+            test_new_id(); /* a refused open that writes FNO at its close: the next one does not see what was damaged */
         else
             test_power_replay(); /* the replayed segment renamed without its fdatasync: only a power loss sees it */
         scratch_done(0); /* the planted bug is expected to fail: nothing to keep */

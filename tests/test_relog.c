@@ -776,7 +776,8 @@ static void same_start(void)
 }
 
 /* A reader has read a segment that holds a session's marker and no row. The writer closes, which removes that segment, and
- * the next one gives the number to a segment of its own: another file under the name, as after a re-log. */
+ * the next one gives the number to a segment of its own: another file under the name, as after a re-log. (The next writer
+ * is made to, by eng_test_no_floors: with FNO's floors none does this any more, and those of 0.13.0 and before did.) */
 static void markers_only(void)
 {
     char dir[DIR_MAX], root[PATH_MAX];
@@ -796,8 +797,10 @@ static void markers_only(void)
     o.read_only = 1;
     CHECK(tsdb_open(root, &o, &reader) == 0 && tsdb_series_lookup(reader, "dup", &reader_id) == 0);
     CHECK(tsdb_refresh(reader) == 0 && window(reader, reader_id, 0, 1000) == 20);
+    eng_test_no_floors = true;
     CHECK(tsdb_close(db) == 0);
     db = open_db(dir, 0, &s);
+    eng_test_no_floors = false;
     CHECK(db != NULL);
     if (!db)
         return;

@@ -519,14 +519,10 @@ int feed_open_finish(eng *db)
     for (size_t i = 0; i < r->nre && rc == 0; i++) /* in log order, which is the file's */
         if (feedlog_test_mutant != FL_MUT_NO_RET_REDO)
             rc = eng_retention_apply(db, r->re[i].series, r->re[i].limit_ms, r->re[i].record_off);
-    for (size_t i = 0; i < r->ndr && rc == 0; i++) {
-        /* block numbers are counted from the listed parts at an open, so a drop can make them go back: later parts must
-         * still get higher ones than the marker's for as long as an open reads it (drop_redo) */
-        if (atomic_load(&db->next_block) < r->dr[i].block)
-            atomic_store(&db->next_block, r->dr[i].block);
+    /* (Later parts have higher numbers than the marker's for as long as an open reads it: wal_open_numbers.) */
+    for (size_t i = 0; i < r->ndr && rc == 0; i++)
         if (feedlog_test_mutant != FL_MUT_NO_DROP_REDO)
             rc = drop_redo(db, r->dr[i].seq, r->dr[i].block, r->dr[i].ts);
-    }
     if (r->nin)
         qsort(r->in, r->nin, sizeof *r->in, cmp_intent);
     for (size_t i = 0; i < r->nin && rc == 0; i++)

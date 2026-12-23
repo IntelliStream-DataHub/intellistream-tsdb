@@ -261,10 +261,10 @@ static int cold_apply_summary(struct eng *db, uint64_t pos, const mk_cold *c)
         qsort(ord, n, sizeof *ord, by_lblock);
 
     pthread_mutex_lock(&db->publish_lock);
-    rc = eng_check(db) ? TSDB_ERR_IO : 0;
-    for (size_t i = 0; i < n && rc == 0; i++) {
+    uint64_t b = 0;
+    rc = eng_check(db) ? TSDB_ERR_IO : block_take(db, n, &b);
+    for (size_t i = 0; i < n && rc == 0; i++, b++) {
         cfile *x = ord[i];
-        uint64_t b = atomic_fetch_add(&db->next_block, 1);
         x->p->min_block = x->p->max_block = b;
         snprintf(x->fin, sizeof x->fin, "p%" PRId64 "_%" PRIu64 "_%" PRIu64 "_%u.part", x->p->partition, b, b,
                  x->p->level);
@@ -796,7 +796,9 @@ static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
             rc = cold_ec_write_at(db, x, inp_lo, inp_hi, inp_lvl);
             continue;
         }
-        uint64_t b = atomic_fetch_add(&db->next_block, 1);
+        uint64_t b;
+        if ((rc = block_take(db, 1, &b)) != 0)
+            break;
         if (x->kind == MK_FILE_EC) {
             rc = cold_ec_write(db, x, b);
         } else {

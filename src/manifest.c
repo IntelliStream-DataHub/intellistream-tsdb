@@ -203,8 +203,9 @@ void db_retire_unlisted_locked(eng *db, part *p)
  * the wall clock must not delete a part early that a follower on another host still reads (docs/ha.md, B6). */
 void graveyard_purge(eng *db, bool all)
 {
-    if (eng_check(db))
-        return; /* a failed engine writes nothing more; the next open collects them */
+    if (eng_check(db) || (!db->fno_ready && eng_test_mutant != MUT_FLOOR_EARLYPURGE))
+        return; /* a failed engine writes nothing more; the next open collects them. Nor does one whose open was refused
+                 * before it had its numbers: the names here may be all that tells which are used (src/fno.c) */
     int64_t now = mono_ms();
     pthread_mutex_lock(&db->lock);
     size_t kept = 0;
@@ -399,8 +400,9 @@ static int tail_segment_fd(eng *db, wal_tail *t, int fd, const char *name)
     /* A writer that came back from a storage outage wrote the segment again (wal_relog): the same name, another file, its
      * rows in another order and in records of another size. Read on at our offset, it could show rows we have a second time.
      * What we read stays as it is until MANIFEST, which comes with the end of that reopen, says that parts hold it.
-     * A segment that held markers alone gave us no row: then the new file is read from its start. (Such a number comes back
-     * without an outage too: a writer that closes removes the segment, and the next one may take its number.) */
+     * A segment that held markers alone gave us no row: then the new file is read from its start. (Up to 0.13.0 such a
+     * number could come back without an outage too: a writer that closed removed the segment, and the next one took its
+     * number.) */
     if (t->off && follow_test_mutant != 6) {
         uint8_t head[WAL_HDR];
         ssize_t got = pread(fd, head, sizeof head, 0);

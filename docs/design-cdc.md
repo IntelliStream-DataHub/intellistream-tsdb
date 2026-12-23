@@ -371,6 +371,15 @@ sync is skipped (a power loss is damage there already).
   `FNO`. A part's `fno_lo, fno_hi` cover the rows records it holds, never markers (a rebuild must not skip a marker
   a part seems to cover); at open they are an extra lower bound, never the main one. A part written by a large
   insert, replace or delete has no numbers (0, 0).
+- **The floors of the numbers in file names** (after 0.13.0). Each slot also holds the next block number (of
+  `p<key>_<block>_<block>_<level>.part`) and the next segment number (of `wal_<seq>.log`), with a generation and a checksum
+  of their own, right behind the slot in the same disk sector. An open used to count both from the files it found, so after a
+  drop of the newest parts a restart gave the same names to new data. The block floor is stored 4096 ahead, the segment's
+  exactly, with the store that comes before a segment goes anyway; a clean close makes both exact. 0.13.0 reads 32 bytes of a
+  slot and zeroes the rest, so it opens such a directory and the floors are gone after its second store; the next open by a
+  later version finds them again from the names on disk, those of `retired_` and `settled_` files and of the feed's links
+  included, and from the `block` of a DROP marker that it still has to replay past. A damaged slot:
+  blocks skip 2^40 like the log numbers, segments 1024. (src/fno.c, tests/test_names.c)
 - **Not done:** reserving ahead (writing `fno_next + R`) would save the sync but makes a gap at every reopen, which the
   cluster's log `[start, end]` and its epoch to first position history would then have to accept. Keeping the last
   segment instead does not work either: an empty segment carries no number.

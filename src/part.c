@@ -1609,9 +1609,13 @@ int parts_commit(eng *db, part **ps, size_t n)
         if (!ps[i]->pending)
             return TSDB_ERR_INVALID;
     /* block numbers in commit order: the caller publishes before anyone else commits */
+    uint64_t block;
+    int trc = block_take(db, n, &block);
+    if (trc)
+        return trc;
     for (size_t i = 0; i < n; i++) {
         part *p = ps[i];
-        p->min_block = p->max_block = atomic_fetch_add(&db->next_block, 1);
+        p->min_block = p->max_block = block + i;
         p->level = 0;
         snprintf(p->name, sizeof p->name, "p%" PRId64 "_%" PRIu64 "_%" PRIu64 "_0.part", p->partition, p->min_block,
                  p->max_block);

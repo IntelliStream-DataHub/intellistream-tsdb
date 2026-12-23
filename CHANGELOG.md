@@ -78,6 +78,17 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   more than one WAL segment, or had also lost entries of `SERIES`, the volume could be left so that it did not open again.
   `tsdb_volume_resume` now refuses a volume whose reopen failed (`TSDB_ERR_INVALID`): its log and its threads are gone, only
   a reopen or a restart brings it back.
+- **Old data under the name of new data, after a restart.** The files of a database have numbers in their names, and a
+  restart used to count on from the files it found. After retention or `drop_before` had removed the newest ones, new files
+  got names that had been used before. Two things went wrong with that:
+  - A follower (a read-only copy of tsdb that reads along in the same directory) kept answering with the rows that were dropped,
+    and never showed the new ones that had taken their name.
+  - When storage came back from an outage without one of its files, the loss could go unreported: the file written next had
+    taken the lost one's name, so nothing seemed to be missing.
+
+  The numbers are now kept on the disk, so no name is used twice.
+  0.13.0 can still open the database. **Restart followers once after the first start with this version** (and again after
+  going back to 0.13.0 and forward): until then one may hold on to a file from before.
 - **Copies kept for a day were deleted at a restart** (clusters with erasure-coded storage). A replica keeps the files that a
   settle replaced for a day (`settle_keep_s`), as a second copy to fall back on. After a restart it deleted at once those
   that it had already compared with the settled data, because it worked out their time before it had set its clock. No rows

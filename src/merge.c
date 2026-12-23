@@ -499,7 +499,12 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
     }
     if (rq && k == 1) {
         /* Strictly higher max_block ensures out deterministically sorts before and covers src[0] on crash recovery. */
-        uint64_t nb = atomic_fetch_add(&db->next_block, 1);
+        uint64_t nb;
+        int nrc = block_take(db, 1, &nb);
+        if (nrc) {
+            free(cur);
+            return nrc;
+        }
         max_block = nb > max_block ? nb : max_block + 1;
     }
     uint64_t wal_seq = 0, fno_lo = 0, fno_hi = 0;

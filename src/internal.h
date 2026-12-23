@@ -103,7 +103,11 @@ enum { MUT_NONE = 0, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MARKER_ROWS, MUT_
        MUT_RELOG_NOFIRST, MUT_RELOG_OLDSESS, MUT_RELOG_SESSFIRST, MUT_RELOG_DIRECT, MUT_RELOG_CACHED, MUT_RELOG_DROPBAD,
        MUT_RELOG_SESSBAD, MUT_RELOG_SESSGONE, MUT_RELOG_ONCE,
        MUT_HALT_FLUSH, MUT_HALT_NOSAVE, MUT_HALT_RESUME, MUT_SEAL_FORGET,
-       MUT_REPLICA_DOING_NO_SAVE, MUT_REPLICA_DOING_NO_CLEAR, MUT_REPLICA_DOING_NO_DIRSYNC, MUT_REPLICA_DOING_FIRST };
+       MUT_REPLICA_DOING_NO_SAVE, MUT_REPLICA_DOING_NO_CLEAR, MUT_REPLICA_DOING_NO_DIRSYNC, MUT_REPLICA_DOING_FIRST,
+       MUT_FLOOR_NOBLOCK, MUT_FLOOR_NOSEQ, MUT_FLOOR_NOLOAD, MUT_FLOOR_NOBELT, MUT_FLOOR_NONAMES, MUT_FLOOR_NOREOPEN,
+       MUT_FLOOR_NOOPEN, MUT_FLOOR_ONESLOT, MUT_FLOOR_EARLYPURGE, MUT_FLOOR_EARLYREADY, MUT_FLOOR_OFFONE,
+       MUT_FLOOR_CLOSESEQ, MUT_FLOOR_NOMARKER, MUT_FLOOR_FARSLOT, MUT_FLOOR_KEEPNEWEST,
+       MUT_FLOOR_ONECOPY, MUT_FLOOR_AFTERFAIL, MUT_FLOOR_MARKERALONE, MUT_FLOOR_BEHIND };
 extern int eng_test_mutant;
 extern int (*eng_test_retire_fail)(const char *name); /* memtable.c: a test plants a failed unlink/rename */
 extern int eng_test_flusher_fail; /* db.c: tests: the next n flusher thread starts fail */
@@ -2103,11 +2107,25 @@ int rs_kept_seq(struct eng *db, uint64_t *seq);
 #define FNO_LIMIT ((uint64_t)1 << 62)
 #define FNO_BELT ((uint64_t)1 << 40)
 #define FNO_BOUND_MAX (FNO_LIMIT - 2 * FNO_BELT)
+/* The same gap for the numbers of the WAL segments, small: wal_unlink_upto walks them one by one. The two slots are not
+ * further apart (fno_open_floors sees to it), and a flush, which ends one segment, makes one store. */
+#define FNO_SEQ_BELT 1024u
+/* Their limit: above every segment of a cluster's epochs (wal_<epoch << 40 | n>, epochs below 2^22), which FNO_BOUND_MAX is
+ * not. */
+#define FNO_SEQ_MAX (FNO_LIMIT - 2 * FNO_SEQ_BELT)
+struct fno_val { /* one slot */
+    uint64_t next, gen, block, seq; /* block, seq: the floors, 0 when a release without them wrote it */
+};
+bool fno_floors_in_both(const struct eng *db); /* whether both slots of FNO hold floors */
 int fno_create(int dirfd, uint64_t next, bool sync);
 bool fno_file_intact(int dirfd);
 void fno_slot_page(uint8_t *page, uint64_t next, uint64_t gen); /* 4096 bytes: a slot as FNO stores it */
 int fno_load(struct eng *db, uint64_t *next, uint64_t *gen, int *slot, bool *torn);
-int fno_require(struct eng *db, uint64_t v);
+int fno_require(struct eng *db, uint64_t v, uint64_t seq);
+int fno_open_floors(struct eng *db, uint64_t seq);
+int fno_close(struct eng *db, uint64_t v, uint64_t seq);
+int block_take(struct eng *db, uint64_t n, uint64_t *first); /* the only source of block numbers */
+extern bool eng_test_no_floors;
 #include "feed.h"
 #include "feedlog.h"
 void wal_row(const uint8_t *r, uint32_t *id, int64_t *ts, uint64_t *slot);
@@ -2244,6 +2262,7 @@ typedef struct wal_seg {
     uint64_t fno_first, fno_end; /* the first number of its first valid record (0: none) and where the numbers end */
     size_t end; /* a writer's open: where the valid records end, as wal_check_segment found */
     size_t len; /* and the segment's size */
+    uint64_t drop_block; /* the highest `block` of a drop's marker in it (the change feed's; 0: none) */
     char name[256];
 } wal_seg;
 /* In-memory index of non-empty WAL segments on a writer (ascending seq, strictly ascending first > 0), updated on
@@ -2460,7 +2479,7 @@ struct eng {
     int64_t *cap_pks;
     size_t *cap_cnts;
     size_t cap_n;
-    atomic_uint_fast64_t next_block;
+    atomic_uint_fast64_t next_block; /* handed out by block_take alone (fno.c) */
     atomic_uint tmp_counter;
     atomic_bool stop;
 
@@ -2563,6 +2582,9 @@ struct eng {
                                * jr, and decides nothing the replicas must carry out (a class switch: classes.c) */
     bool cluster_req;         /* META said requires=cluster: a cluster volume's (R7 never settles one: D1) */
     bool fno_torn_open;       /* the open found one FNO slot bad (the numbers skipped ahead by FNO_BELT) */
+    struct fno_val fno_slots[2]; /* what the slots of FNO hold (fno_lock; the open's fno_load), zeros for a bad one */
+    bool fno_ready;           /* the open has its numbers, and FNO holds them (fno_open_floors). Before that no number is
+                               * handed out, FNO is not written by a close and no old file is removed (graveyard_purge) */
     /* R8 (docs/design-cluster-data.md 2.3, E17): an erasure-coded cluster volume. ec_req: META said requires=ec, so
      * its WAL may hold the markers GC and DIGEST (an open without the word refuses them: mk_type_admitted; tier_req,
      * set by tier_engine_attach once META says requires=tier (the first attach writes the word after META was read;
@@ -2765,6 +2787,8 @@ struct eng {
     int fno_fd, fno_slot;
     uint64_t fno_gen;
     atomic_uint_fast64_t fno_durable;
+    atomic_uint_fast64_t fno_block, fno_seq; /* the floors FNO holds (0: none known); written under fno_lock */
+    uint64_t wal_seq_min; /* the open's: segment numbers start here at least (eng_reopen; what the old engine used) */
     pthread_mutex_t fno_lock; /* after dir_sync_lock, before fail_lock; held across the store's I/O */
     atomic_uint_fast64_t st_fno_syncs;
     atomic_uint_fast64_t wal_durable; /* the last position durable (with the WAL on: an fno; see eng_leader_commit) */
