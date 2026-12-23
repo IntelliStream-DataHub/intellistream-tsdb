@@ -107,7 +107,10 @@ enum { MUT_NONE = 0, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MARKER_ROWS, MUT_
        MUT_FLOOR_NOBLOCK, MUT_FLOOR_NOSEQ, MUT_FLOOR_NOLOAD, MUT_FLOOR_NOBELT, MUT_FLOOR_NONAMES, MUT_FLOOR_NOREOPEN,
        MUT_FLOOR_NOOPEN, MUT_FLOOR_ONESLOT, MUT_FLOOR_EARLYPURGE, MUT_FLOOR_EARLYREADY, MUT_FLOOR_OFFONE,
        MUT_FLOOR_CLOSESEQ, MUT_FLOOR_NOMARKER, MUT_FLOOR_FARSLOT, MUT_FLOOR_KEEPNEWEST,
-       MUT_FLOOR_ONECOPY, MUT_FLOOR_AFTERFAIL, MUT_FLOOR_MARKERALONE, MUT_FLOOR_BEHIND, MUT_SWAP_OLDSETTLED, MUT_SWAP_OLDNOSYNC };
+       MUT_FLOOR_ONECOPY, MUT_FLOOR_AFTERFAIL, MUT_FLOOR_MARKERALONE, MUT_FLOOR_BEHIND, MUT_SWAP_OLDSETTLED, MUT_SWAP_OLDNOSYNC,
+       MUT_LEADER_NAME_PID, MUT_REPLICA_CUT_SHARED, MUT_REPLICA_APPLY_SHARED, MUT_REPLICA_OPEN_SHARED,
+       MUT_REPLICA_STAGE_UNSEEN, MUT_LEADER_DROP_SHARED, MUT_LEADER_DROP_PENDING, MUT_LEADER_RELINK,
+       MUT_REPLICA_STAGE_STALE, MUT_LEADER_PEND_LATE };
 extern int eng_test_mutant;
 extern int (*eng_test_retire_fail)(const char *name); /* memtable.c: a test plants a failed unlink/rename */
 extern int eng_test_flusher_fail; /* db.c: tests: the next n flusher thread starts fail */
@@ -2010,8 +2013,8 @@ struct jr_ops {
     void *ctx;
     /* sends the pending file `file` (the leader's tmp name, `size` bytes, in the volume directory) to every replica of
      * the ISR, which stages and syncs it under `mname` (replica_stage): the name the marker carries, a part name
-     * p<partition>_<pid>_<n>_0.part (the partition is in no part file); returns when they have, or (a driver with
-     * ship_wait) once the file is queued to them */
+     * p<partition>_<tag>_<n>_0.part (the partition is in no part file; the tag is commit_tag below); returns when they
+     * have, or (a driver with ship_wait) once the file is queued to them */
     int (*ship)(void *ctx, struct eng *db, const char *file, const char *mname, uint64_t size);
     /* May be NULL. Called once after the last ship of a COMMIT (`failed`: a ship or a link failed, the COMMIT is not
      * appended): a driver whose ship only queues the file waits here for the COMMIT's files under one deadline (and
@@ -2211,7 +2214,7 @@ int eng_leader_keep_excess(struct eng *db, uint64_t normal_bytes, uint64_t norma
  * refuses (not leading, below min_isr) is simply not written. */
 void eng_leader_clock(struct eng *db, uint64_t now_every_ms, uint64_t idle_seal_ms);
 int leader_now_marker(struct eng *db);
-/* A file a COMMIT marker of this leader names (`name`: the marker's name, p<partition>_<pid>_<n>_0.part), for a replica
+/* A file a COMMIT marker of this leader names (`name`: the marker's name, p<partition>_<tag>_<n>_0.part), for a replica
  * that missed it: the leader keeps each hard linked as stage_<xxh64 of the name>.part (the name a replica stages it
  * under) from before its marker is appended until the retained segment that holds the marker goes (eng_leader_keep),
  * whatever merges did to the part since. `pos`: the marker's position; a link is served only for the marker that
@@ -2222,6 +2225,7 @@ int eng_leader_file_open(struct eng *db, uint64_t pos, const char *name);
  * flush_lock held); every stage_ file goes (eng_leader_attach: a writer keeps no stage of its own) */
 void leader_links_drop(struct eng *db, uint64_t fno_end);
 void leader_links_sweep(struct eng *db, bool stages);
+uint64_t leader_commit_tag(void); /* replica.c: a new commit_tag: random, never 0, 63 bits */
 /* replica.c, for a snapshot (src/snapshot.c): RSTATE's bytes as the leader holds it (publish_lock held; an empty one
  * without db->lrs) and its `done`; a copy of the entries of db->lf at or below position `hi` (takes lead_mu); a link's
  * name, as a stage_ link or as the keep_ file of its marker */
@@ -2714,6 +2718,10 @@ struct eng {
     bool wal_enabled;
     struct replica *rp; /* an engine opened as a replica (replica.c): the log arrives verbatim, rows apply at the commit point */
     const struct jr_ops *jr;   /* the replicated backend of a leader (jr_intent): eng_leader_attach, read with eng_jr */
+    uint64_t commit_tag;       /* with jr: a number drawn at random at the attach, in the name of every COMMIT file of this
+                                * leadership (jr_stage_prepare): a replica stages a file under its name, so the names of
+                                * two leaderships must not meet, and a pid and a counter do (a container's pid is always
+                                * the same, and the counter starts at 0 with each open). Written before `jr` is stored */
     struct rstate *lrs;        /* with jr: the leader's RSTATE (replica.c, leader_rs_open), written under publish_lock */
     size_t latest_cache_asked; /* the caller's opt.latest_cache (a replica runs with 0; replica_promote restores it) */
     struct lkseg {
@@ -2750,6 +2758,12 @@ struct eng {
     atomic_bool lead_deposed;         /* with jr: eng_leader_depose was called */
     pthread_mutex_t lead_mu;          /* a leaf: waits for the commit point (lead_cv), its moves, depose, eng_fail */
     pthread_cond_t lead_cv;
+    /* with jr: the links of the markers' files (src/replica.c). links_mu: held from the look whether a marker still names
+     * a stage_ link until the link is gone; above lead_mu, below every other lock. lpend: the names of the COLD that is on
+     * its way (one at a time: jr_serial), from before its links are made until its marker is noted or given up (lead_mu) */
+    pthread_mutex_t links_mu;
+    const uint64_t *lpend;
+    size_t nlpend;
     /* with jr: one large write at a time, lw_enter to lw_leave (marker order = block order), taken in turn (a ticket
      * lock: jr_serial_lock): with a plain mutex a thread writing back to back took it again before the woken waiter
      * ran, and starved the leader's settle at its gate (src/eccold.c) and the other large writers for tens of

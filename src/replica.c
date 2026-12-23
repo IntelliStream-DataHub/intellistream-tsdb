@@ -39,6 +39,7 @@
 #include "ecsalvage.h"
 #include "ecunsettle.h"
 #include "ppos.h"
+#include "replfile.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -976,8 +977,8 @@ static void stage_path(char *buf, size_t cap, uint64_t key) { snprintf(buf, cap,
 /* A committed COMMIT marker's file, kept as long as the segment that holds the marker (design-cluster.md 8.3): every
  * member keeps them, so whichever is promoted serves a laggard both the log and the files its markers name. The name
  * holds the marker's position, which no other marker ever has (the marker is committed: no cut goes below it), so a
- * file of an earlier leadership is never confused with one a later COMMIT links under the same stage_ key, as names
- * repeat across engines and processes (r3a2 R5). */
+ * file of an earlier leadership is never confused with one a later marker links under the same stage_ key, as names can
+ * repeat across leaderships (stage_other_needs, below; r3a2 R5). */
 static void keep_path(char *buf, size_t cap, uint64_t fno, uint64_t key)
 {
     snprintf(buf, cap, "keep_%016" PRIx64 "_%016" PRIx64 ".part", fno, key);
@@ -1008,14 +1009,20 @@ out:
     return ok;
 }
 
+int (*replica_test_apply_hook)(eng *db, int at); /* test hook: the applier's windows (RH_*, replica.h) */
+void (*replica_test_stage_hook)(eng *db);        /* test hook: a stager's window (replica.h) */
+#define RP_HOOK(db, at) (replica_test_apply_hook ? replica_test_apply_hook(db, at) : 0)
+
 /* A staged file whose marker is applied (or was published by this member as the leader) becomes keep_<fno>_<key>: the
- * stage_ name is free for the next marker that names the same key. */
-static void stage_to_keep(eng *db, uint64_t fno, uint64_t key)
+ * stage_ name is free for the next marker that names the same key. `shared`: a later marker needs that very file, or may
+ * (stage_other_needs): the name is left to it and the keep_ one is a second link. */
+static void stage_to_keep(eng *db, uint64_t fno, uint64_t key, bool shared)
 {
     char sp[40], kp[64];
     stage_path(sp, sizeof sp, key);
     keep_path(kp, sizeof kp, fno, key);
-    if (renameat(db->dirfd, sp, db->dirfd, kp) != 0)
+    if (shared ? linkat(db->dirfd, sp, db->dirfd, kp, 0) != 0 && errno != EEXIST /* linked before a crash */
+               : renameat(db->dirfd, sp, db->dirfd, kp) != 0)
         return; /* not there: nothing to keep */
     if (!links_keep(db, fno, key))
         unlinkat(db->dirfd, kp, 0);
@@ -1164,19 +1171,43 @@ static int cm_add(struct replica *rp, const wal_rec *wr, const mk *m)
     return 0;
 }
 
-/* forgets the i-th COMMIT marker: the files it staged are kept with its segment when it was applied (stage_to_keep),
- * removed when it was cut */
+/* Whether another remembered marker than the i-th needs the file staged under `key` as it is (rp->mu held). A marker's
+ * files are staged by their names, and two markers can name a file alike:
+ *  - the same file: a COLD carries the young parts above its .ec parts along unchanged (Y), so the settle or re-encode
+ *    of the key that follows can carry them again;
+ *  - different files: a COLD's names are block numbers of the leader's directory, which can repeat at the next leader,
+ *    and a log may still hold COMMITs of a version that named their files by the pid (now commit_tag). Then the staged
+ *    file is of one of them, and stage_keep_existing() lets it be the earlier one's. */
+static bool stage_other_needs(struct replica *rp, size_t i, uint64_t key)
+{
+    const struct rstg *s = stg_find(rp, key);
+    for (size_t c = 0; s && c < rp->ncm; c++)
+        for (uint32_t k = 0; c != i && k < rp->cm[c].nf; k++) {
+            const struct rcf *f = &rp->cm[c].f[k];
+            if (f->key == key && f->size == s->size && f->xxh == s->xxh)
+                return true;
+        }
+    return false;
+}
+
+/* forgets the i-th COMMIT or COLD marker: the files it staged are kept with its segment when it was applied
+ * (stage_to_keep), removed when it was cut. Either way a file that another marker needs stays staged: that marker may be
+ * acknowledged on the strength of it, and the leader that had the file may be gone. Without it the marker is lost with a
+ * promotion of this member, and a replica that comes to apply it stops ("is not staged"). */
 static void cm_remove(eng *db, struct replica *rp, size_t i, bool applied)
 {
     struct rcm *x = &rp->cm[i];
     for (uint32_t k = 0; k < x->nf; k++) {
         char sp[40];
+        const bool shared = eng_test_mutant != (applied ? MUT_REPLICA_APPLY_SHARED : MUT_REPLICA_CUT_SHARED) &&
+                            stage_other_needs(rp, i, x->f[k].key);
         stage_path(sp, sizeof sp, x->f[k].key);
         if (applied && eng_test_mutant != MUT_REPLICA_DROP_APPLIED_FILES && eng_test_mutant != MUT_REPLICA_KEEP_STAGED)
-            stage_to_keep(db, x->first, x->f[k].key);
-        else if (eng_test_mutant != MUT_REPLICA_KEEP_STAGED)
+            stage_to_keep(db, x->first, x->f[k].key, shared);
+        else if (!shared && eng_test_mutant != MUT_REPLICA_KEEP_STAGED)
             unlinkat(db->dirfd, sp, 0);
-        stg_del(rp, x->f[k].key);
+        if (!shared)
+            stg_del(rp, x->f[k].key);
     }
     free(x->f);
     memmove(x, x + 1, (rp->ncm - i - 1) * sizeof *x);
@@ -1235,6 +1266,39 @@ static void rp_lock(struct replica *rp)
     pthread_mutex_lock(&rp->mu);
     atomic_fetch_sub(&rp->mu_want, 1);
 }
+
+/* The file `was`, just named stage_<key>, goes into rp->stg, by which the positions that name it count as held here
+ * (cm_satisfied), only if the name still is that file: a cut or an apply that forgets another marker of the same name
+ * takes the name away (cm_remove), and another stager may have put other bytes there. cm_remove holds rp->mu and not
+ * stage_mu, so the look and the record are one step under rp->mu: a cut between the two left a record without a file,
+ * and its positions were acknowledged. A file not recorded is asked for again (replica_missing). The caller holds the
+ * file open, so its inode number is no other file's yet. (stage_mu held.) */
+static int stage_record(eng *db, struct replica *rp, const char *sp, const struct stat *was, uint64_t key, uint64_t len,
+                        uint64_t xx)
+{
+    struct stat st;
+    int rc = 0;
+    if (replica_test_stage_hook)
+        replica_test_stage_hook(db);
+    rp_lock(rp);
+    if (eng_test_mutant == MUT_REPLICA_STAGE_UNSEEN ||
+        (fstatat(db->dirfd, sp, &st, AT_SYMLINK_NOFOLLOW) == 0 && st.st_dev == was->st_dev && st.st_ino == was->st_ino))
+        rc = stg_put(rp, key, len, xx);
+    pthread_mutex_unlock(&rp->mu);
+    return rc;
+}
+
+/* The file under this name is about to be replaced (rp->mu held; stage_mu too): its record goes first. A marker that
+ * names the old file can arrive before stage_record notes the new one, and would be acknowledged for a file that is
+ * gone; without the record its file is asked for again. */
+static void stage_forget(struct replica *rp, uint64_t key)
+{
+    if (eng_test_mutant != MUT_REPLICA_STAGE_STALE)
+        stg_del(rp, key);
+}
+
+static int stage_name(eng *db, struct replica *rp, const char *tp, const char *sp, const struct stat *was, uint64_t key,
+                      uint64_t len, uint64_t xx);
 
 int replica_stage(eng *db, const char *name, const void *buf, size_t len)
 {
@@ -1319,13 +1383,22 @@ int replica_stage(eng *db, const char *name, const void *buf, size_t len)
     }
     if (io_obs && fd >= 0)
         io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
-    if (fd >= 0)
-        close(fd);
     if (rc) {
+        if (fd >= 0)
+            close(fd);
         unlinkat(db->dirfd, tp, 0);
         return rc;
     }
+    rc = stage_name(db, rp, tp, sp, &st_tmp, key, len, xx);
+    close(fd); /* only now (stage_record) */
+    return rc;
+}
 
+/* replica_stage's second half: the synced file tp takes the name sp and goes into rp->stg */
+static int stage_name(eng *db, struct replica *rp, const char *tp, const char *sp, const struct stat *was, uint64_t key,
+                      uint64_t len, uint64_t xx)
+{
+    int rc = 0;
     pthread_mutex_lock(&rp->stage_mu);
     rp_lock(rp);
     const struct rstg *old = stg_find(rp, key);
@@ -1333,6 +1406,8 @@ int replica_stage(eng *db, const char *name, const void *buf, size_t len)
         rc = 1; /* staged already by a concurrent worker */
     else if (old && stage_keep_existing(rp, key, old->size, old->xxh, len, xx))
         rc = TSDB_ERR_INVALID;
+    else
+        stage_forget(rp, key);
     pthread_mutex_unlock(&rp->mu);
     if (rc) {
         unlinkat(db->dirfd, tp, 0);
@@ -1352,15 +1427,8 @@ int replica_stage(eng *db, const char *name, const void *buf, size_t len)
     if (db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC &&
         eng_sync_dir(db, "fsync of the directory after naming a staged file") != 0)
         return TSDB_ERR_IO;
-    /* Record in rp->stg only if sp still names the inode we renamed into place (prevents an out-of-order stg_put
-     * if two concurrent callers staged different bytes under the same key). */
     pthread_mutex_lock(&rp->stage_mu);
-    struct stat st_cur;
-    if (fstatat(db->dirfd, sp, &st_cur, AT_SYMLINK_NOFOLLOW) == 0 && st_cur.st_ino == st_tmp.st_ino) {
-        rp_lock(rp);
-        rc = stg_put(rp, key, len, xx);
-        pthread_mutex_unlock(&rp->mu);
-    }
+    rc = stage_record(db, rp, sp, was, key, len, xx);
     pthread_mutex_unlock(&rp->stage_mu);
     return rc;
 }
@@ -1412,6 +1480,8 @@ int replica_stage_spilled(eng *db, const char *name, int fd, const char *tmp, si
         rc = 1; /* staged already */
     else if (old && stage_keep_existing(rp, key, old->size, old->xxh, len, xx))
         rc = TSDB_ERR_INVALID;
+    else
+        stage_forget(rp, key);
     pthread_mutex_unlock(&rp->mu);
     const bool sync = db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC;
     if (rc == 0 && sync && tsdb_fdatasync(fd) != 0)
@@ -1425,9 +1495,7 @@ int replica_stage_spilled(eng *db, const char *name, int fd, const char *tmp, si
         pthread_mutex_unlock(&rp->stage_mu);
         return rc == 1 ? 0 : rc;
     }
-    rp_lock(rp);
-    rc = stg_put(rp, key, len, xx);
-    pthread_mutex_unlock(&rp->mu);
+    rc = stage_record(db, rp, sp, &st, key, len, xx);
     pthread_mutex_unlock(&rp->stage_mu);
     return rc;
 }
@@ -1725,8 +1793,6 @@ int replica_flush_through(eng *db, uint64_t f)
     return replica_flush(db);
 }
 
-int (*replica_test_apply_hook)(eng *db, int at); /* test hook: the applier's windows (RH_*, replica.h) */
-#define RP_HOOK(db, at) (replica_test_apply_hook ? replica_test_apply_hook(db, at) : 0)
 
 /* Drops what a prepare made: the parts and their tmp_0_ links (the staged files stay for the marker, or went with a cut) */
 static void prep_discard(eng *db, part **ps, size_t n)
@@ -2000,7 +2066,9 @@ static int apply_drop(eng *db, struct replica *rp, uint64_t seq, const wal_rec *
 
 /* A COMMIT or COLD marker at or below RSTATE's `done` found by the open: its files, still staged (a crash between the
  * apply and stage_to_keep, or the stage_ links this member made as the leader before it was deposed), are kept with
- * its segment when they are what the marker names; anything else goes with the orphans below. */
+ * its segment when they are what the marker names; anything else goes with the orphans below. The stage_ name is left
+ * where it is: a marker further on, not read yet, may need the same file (stage_other_needs), and if none does it is
+ * such an orphan. */
 static void open_keep_done(eng *db, struct replica *rp, const wal_rec *wr, const mk *m)
 {
     size_t pos = 0;
@@ -2010,8 +2078,9 @@ static void open_keep_done(eng *db, struct replica *rp, const wal_rec *wr, const
         struct rstg *s = stg_find(rp, key);
         if (!s || s->size != f.size || s->xxh != f.xxh64 || eng_test_mutant == MUT_REPLICA_DROP_APPLIED_FILES)
             continue;
-        stg_del(rp, key);
-        stage_to_keep(db, wr->fno, key);
+        if (eng_test_mutant == MUT_REPLICA_OPEN_SHARED)
+            stg_del(rp, key);
+        stage_to_keep(db, wr->fno, key, eng_test_mutant != MUT_REPLICA_OPEN_SHARED);
     }
 }
 
@@ -3723,13 +3792,69 @@ uint64_t jr_part_pos(eng *db)
  * memory only: stage_ links of an earlier leadership are removed at attach (leader_links_sweep). The files of committed
  * markers of earlier leaderships (this member's own, or ones it applied as a replica) are keep_<fno>_<key>.part, kept
  * by every member with the marker's segment and served from the attach on (keep_path). */
+/* Whether a marker names this stage_ link: one that is noted, or the COLD on its way, whose links are made and whose
+ * marker is not in the log yet (lead_mu held). Two COLDs of a leadership can carry the same late part along
+ * (stage_other_needs, above): one link for both, which goes with the later one. A marker in the log without its link
+ * cannot be sent to a laggard, stops every snapshot while its segment is kept (snap_make finds no file), and is a
+ * position this member no longer holds when it is reopened as a replica. */
+static bool leader_link_used(const eng *db, uint64_t key)
+{
+    for (size_t i = 0; i < db->nlpend; i++)
+        if (db->lpend[i] == key && eng_test_mutant != MUT_LEADER_DROP_PENDING)
+            return true;
+    for (size_t i = 0; i < db->nlf; i++)
+        if (!db->lf[i].keep && db->lf[i].key == key)
+            return eng_test_mutant != MUT_LEADER_DROP_SHARED;
+    return false;
+}
+
+/* The links of a marker that was given up, but for those that another marker names */
 static void leader_links_unlink(eng *db, const uint64_t *keys, size_t n)
 {
+    pthread_mutex_lock(&db->links_mu);
     for (size_t i = 0; i < n; i++) {
         char sp[40];
+        pthread_mutex_lock(&db->lead_mu);
+        const bool used = leader_link_used(db, keys[i]);
+        pthread_mutex_unlock(&db->lead_mu);
+        if (used)
+            continue;
         stage_path(sp, sizeof sp, keys[i]);
         unlinkat(db->dirfd, sp, 0);
     }
+    pthread_mutex_unlock(&db->links_mu);
+}
+
+/* The names of the COLD that is about to make its links (NULL: noted, or given up). links_mu: a drop that found one of
+ * them without a marker has removed it before this returns, so the link made next is not the one it takes. */
+static void leader_links_pend(eng *db, const uint64_t *keys, size_t n)
+{
+    pthread_mutex_lock(&db->links_mu);
+    pthread_mutex_lock(&db->lead_mu);
+    db->lpend = keys;
+    db->nlpend = n;
+    pthread_mutex_unlock(&db->lead_mu);
+    pthread_mutex_unlock(&db->links_mu);
+}
+
+/* Links a marker's file as stage_<key>.part. A link that is there and is this very file (an earlier COLD carries the
+ * same late part) stays as it is: that marker names it, and must find it at any time and also when this one fails. Any
+ * other file under the name was left by a marker whose append failed, or by an earlier leadership. */
+static int leader_link_make(eng *db, const char *src, uint64_t key)
+{
+    char sp[40];
+    struct stat a, b;
+    stage_path(sp, sizeof sp, key);
+    if (eng_test_mutant == MUT_LEADER_RELINK)
+        unlinkat(db->dirfd, sp, 0);
+    if (linkat(db->dirfd, src, db->dirfd, sp, 0) == 0)
+        return 0;
+    if (errno != EEXIST || fstatat(db->dirfd, src, &a, AT_SYMLINK_NOFOLLOW) != 0)
+        return TSDB_ERR_IO;
+    if (fstatat(db->dirfd, sp, &b, AT_SYMLINK_NOFOLLOW) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+        return 0;
+    unlinkat(db->dirfd, sp, 0);
+    return linkat(db->dirfd, src, db->dirfd, sp, 0) == 0 ? 0 : TSDB_ERR_IO;
 }
 
 /* Room for a COMMIT's n links in db->lf, taken before its marker is appended: the note itself (leader_links_note, under
@@ -3776,6 +3901,9 @@ static void leader_links_note(eng *db, uint64_t fno, void *arg)
     for (size_t i = 0; i < ln->n; i++)
         db->lf[db->nlf++] = (struct lkfile){fno, ln->keys[i], false};
     db->rlf -= ln->n;
+    /* a COLD's: noted now, no longer pending. A drop of this very marker between the two would leave the links for good */
+    if (db->lpend == ln->keys && eng_test_mutant != MUT_LEADER_PEND_LATE)
+        db->lpend = NULL, db->nlpend = 0;
     pthread_mutex_unlock(&db->lead_mu);
 }
 
@@ -3786,6 +3914,7 @@ void leader_links_drop(eng *db, uint64_t fno_end)
     struct lkfile ents[64];
     for (;;) {
         size_t n = 0, k = 0;
+        pthread_mutex_lock(&db->links_mu);
         pthread_mutex_lock(&db->lead_mu);
         for (size_t i = 0; i < db->nlf; i++) {
             if (db->lf[i].fno < fno_end && n < 64)
@@ -3795,6 +3924,10 @@ void leader_links_drop(eng *db, uint64_t fno_end)
         }
         bool more = n == 64 && k < db->nlf;
         db->nlf = k;
+        for (size_t i = k = 0; i < n; i++) /* those that another marker names stay */
+            if (ents[i].keep || !leader_link_used(db, ents[i].key))
+                ents[k++] = ents[i];
+        n = k;
         pthread_mutex_unlock(&db->lead_mu);
         for (size_t i = 0; i < n; i++) { /* outside lead_mu, a leaf */
             char p[64];
@@ -3804,6 +3937,7 @@ void leader_links_drop(eng *db, uint64_t fno_end)
                 stage_path(p, sizeof p, ents[i].key);
             unlinkat(db->dirfd, p, 0);
         }
+        pthread_mutex_unlock(&db->links_mu);
         if (!more)
             return;
     }
@@ -3833,10 +3967,11 @@ void leader_links_sweep(eng *db, bool stages)
 }
 
 /* A file of the COMMIT marker at `pos`, by its name in the marker. Only a link this leadership noted for that very
- * marker, or a keep_ file named by that marker's position, is served: names repeat across engines in one process (the tmp counter starts at 0 at every open, a pid
- * repeats in a container), and a promoted leader keeps the replica-era segments, whose markers may name a file that a
- * COMMIT of this leadership links under the same key; serving that one would stall a replica's catch-up on a file
- * that fails its check, where NOTFOUND sends it to a snapshot (r3a2 R5). A link noted and then dropped with its
+ * marker, or a keep_ file named by that marker's position, is served: names can repeat across leaderships (a COLD's
+ * are block numbers; a COMMIT's held the pid before commit_tag, and such markers may still be in the log), and a
+ * promoted leader keeps the replica-era segments, whose markers may name a file that a marker of this leadership links
+ * under the same key; serving that one would stall a replica's catch-up on a file that fails its check, where NOTFOUND
+ * sends it to a snapshot (r3a2 R5). A link noted and then dropped with its
  * segment between the lookup and the open is ENOENT: NOTFOUND too. */
 void (*leader_test_marker_hook)(eng *db, uint64_t fno);
 
@@ -3872,6 +4007,18 @@ void jr_stage_abort(eng *db, struct jr_staged *st)
     memset(st, 0, sizeof *st);
 }
 
+/* 63 bits, so that a reader that takes the numbers of a part name as signed ones is right too */
+uint64_t leader_commit_tag(void)
+{
+    uint64_t t = replfile_new_rid(); /* /dev/urandom; 0: not there */
+    if (t == 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts); /* the clock differs between two leaderships where the pid does not */
+        t = (((uint64_t)ts.tv_sec << 30) ^ (uint64_t)ts.tv_nsec ^ ((uint64_t)getpid() << 40)) * 0x9e3779b97f4a7c15ull;
+    }
+    return (t >> 1) | 1;
+}
+
 int jr_stage_prepare(eng *db, part **ps, size_t n, struct jr_staged *out)
 {
     memset(out, 0, sizeof *out);
@@ -3903,21 +4050,16 @@ int jr_stage_prepare(eng *db, part **ps, size_t n, struct jr_staged *out)
             rc = TSDB_ERR_INVALID;
             break;
         }
-        snprintf(mname, sizeof mname, "p%" PRId64 "_%d_%u_0.part", p->partition, pid, cnt);
+        /* tmp_ names repeat (the pid and the counter begin anew), a marker's names must not: commit_tag */
+        snprintf(mname, sizeof mname, "p%" PRId64 "_%" PRIu64 "_%u_0.part", p->partition,
+                 eng_test_mutant == MUT_LEADER_NAME_PID ? (uint64_t)pid : db->commit_tag, cnt);
         mk_file f = {.name = mname, .name_len = (uint32_t)strlen(mname), .size = p->map_len,
                      .xxh64 = xxh64(p->map, p->map_len, 0), .header_check = p->index_hash};
         len += mk_file_put(files + len, &f);
         rc = jr->ship(jr->ctx, db, p->pending, mname, p->map_len);
         keys[i] = stage_key(mname);
-        if (rc == 0 && eng_test_mutant != MUT_LEADER_NO_HARDLINK) {
-            char sp[40];
-            stage_path(sp, sizeof sp, keys[i]);
-            unlinkat(db->dirfd, sp, 0); /* left by a marker whose append failed, or an earlier leadership */
-            if (linkat(db->dirfd, p->pending, db->dirfd, sp, 0) != 0)
-                rc = TSDB_ERR_IO;
-            else
-                linked = i + 1;
-        }
+        if (rc == 0 && eng_test_mutant != MUT_LEADER_NO_HARDLINK && (rc = leader_link_make(db, p->pending, keys[i])) == 0)
+            linked = i + 1;
     }
     if (jr->ship_wait) {
         int wr = jr->ship_wait(jr->ctx, db, rc != 0);
@@ -4052,34 +4194,34 @@ int jr_cold_ex(eng *db, mk *m, const char *const *src, size_t n, uint64_t *pos, 
     if (!jr || db->rp || !m || m->type != MK_COLD || n != m->u.cold.nfiles || n > MK_FILES_MAX || (n && !src))
         return TSDB_ERR_INVALID;
     uint64_t *keys = calloc(n ? n : 1, sizeof *keys);
+    size_t nkeys = 0;
     if (!keys)
         return TSDB_ERR_NOMEM;
     int rc = 0;
-    size_t fp = 0, linked = 0;
-    for (size_t i = 0; i < n && rc == 0; i++) {
-        mk_file f;
-        char mname[64];
-        if (!mk_cold_file_next(&m->u.cold, &fp, &f) || f.name_len == 0 || f.name_len >= sizeof mname || !src[i]) {
-            rc = TSDB_ERR_INVALID;
+    mk_file f;
+    char mname[64];
+    size_t fp = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!mk_cold_file_next(&m->u.cold, &fp, &f) || f.name_len == 0 || f.name_len >= sizeof mname || !src[i])
             break;
-        }
-        memcpy(mname, f.name, f.name_len);
-        mname[f.name_len] = '\0';
-        if (!part_file_name(mname) && !ec_file_name(mname)) {
-            rc = TSDB_ERR_INVALID; /* a replica stages neither (replica_stage) */
-            break;
-        }
-        rc = jr->ship(jr->ctx, db, src[i], mname, f.size);
+        snprintf(mname, sizeof mname, "%.*s", (int)f.name_len, f.name);
+        if (!part_file_name(mname) && !ec_file_name(mname))
+            break; /* a replica stages neither (replica_stage) */
         keys[i] = stage_key(mname);
-        if (rc == 0) { /* served to a replica that missed it, and found by this member reopened as one (as a COMMIT's) */
-            char sp[40];
-            stage_path(sp, sizeof sp, keys[i]);
-            unlinkat(db->dirfd, sp, 0);
-            if (linkat(db->dirfd, src[i], db->dirfd, sp, 0) != 0)
-                rc = TSDB_ERR_IO;
-            else
-                linked = i + 1;
-        }
+        nkeys++;
+    }
+    if (nkeys < n) {
+        free(keys);
+        return TSDB_ERR_INVALID;
+    }
+    leader_links_pend(db, keys, n); /* from here on a drop leaves these links alone */
+    fp = 0;
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        (void)mk_cold_file_next(&m->u.cold, &fp, &f);
+        snprintf(mname, sizeof mname, "%.*s", (int)f.name_len, f.name);
+        rc = jr->ship(jr->ctx, db, src[i], mname, f.size);
+        if (rc == 0) /* served to a replica that missed it, and found by this member reopened as one (as a COMMIT's) */
+            rc = leader_link_make(db, src[i], keys[i]);
     }
     if (jr->ship_wait) {
         int wr = jr->ship_wait(jr->ctx, db, rc != 0);
@@ -4091,7 +4233,8 @@ int jr_cold_ex(eng *db, mk *m, const char *const *src, size_t n, uint64_t *pos, 
     if (rc == 0)
         rc = leader_links_reserve(db, n);
     if (rc) {
-        leader_links_unlink(db, keys, linked);
+        leader_links_pend(db, NULL, 0);
+        leader_links_unlink(db, keys, n); /* those not made are not there; one that lost its marker meanwhile goes too */
         free(keys);
         return rc;
     }
@@ -4104,6 +4247,7 @@ int jr_cold_ex(eng *db, mk *m, const char *const *src, size_t n, uint64_t *pos, 
     uint64_t fno = 0, lst = 0;
     struct lnote ln = {keys, n};
     rc = wal_markers_mk_at(db, m, 1, &fno, &lst, leader_links_note, &ln);
+    leader_links_pend(db, NULL, 0); /* given up (a noted one is not pending any more) */
     if (appended_fno)
         *appended_fno = fno;
     if (fno && leader_test_marker_hook)

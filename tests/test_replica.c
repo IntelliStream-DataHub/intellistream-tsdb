@@ -6359,6 +6359,14 @@ static void case_restage(void)
     free(x.held);
 }
 
+/* the counter in a COMMIT file's name (p<partition>_<tag>_<n>_0.part) */
+static unsigned name_count(const char *name)
+{
+    unsigned n = 0;
+    CHECK_EQ(sscanf(name, "p%*[-0-9]_%*[0-9]_%u_0.part", &n), 1);
+    return n;
+}
+
 /* Reused part name across two pending COMMIT markers (e.g. leader reopen resets tmp_counter): if the later marker's
  * bytes were staged first under the shared stage_<key>.part name, staging the earlier marker's fetched bytes must
  * replace them (breaking the hold_cap/apply deadlock), while the reverse (a later marker overwriting an earlier
@@ -6383,11 +6391,7 @@ static void case_stage_reused_name_order(void)
     snprintf(name1, sizeof name1, "%s", x.held_name);
 
     /* Reset leader's tmp_counter to P1's part counter so P2 reuses the exact same part name with different bytes. */
-    int64_t pk1 = 0;
-    int ppid1 = 0;
-    unsigned cnt1 = 0;
-    CHECK_EQ(sscanf(name1, "p%" SCNd64 "_%d_%u_0.part", &pk1, &ppid1, &cnt1), 3);
-    atomic_store(&x.ld->tmp_counter, cnt1);
+    atomic_store(&x.ld->tmp_counter, name_count(name1));
     x.withhold = false;
     xp_rows(&x, 0, 10, 50, 3000); /* P2 > P1: stages P2's bytes into stage_<key>.part while P1 is still un-staged */
     uint64_t p2 = ld_last(&x);
@@ -6432,6 +6436,218 @@ static void case_stage_reused_name_order(void)
     CHECK(xp_same(&x, "SRO: after both applied"));
     free(b1);
     free(b2);
+    xp_stop(&x);
+}
+
+/* Two markers of the log name their files alike: the first of an earlier leader, the second of a later one (a COLD's
+ * names are block numbers of the leader's directory; a COMMIT's were p<K>_<pid>_<n>, whose pid and counter begin anew:
+ * in a container at every restart, elsewhere when a volume comes back to the process that led it). They share one staged
+ * name, stage_<key>, which holds the first marker's file: P1 is acknowledged on the strength of it. P2's file is still
+ * to come when the log is cut between the two, as a third leader does that never had P2. The cut must leave the file:
+ * P1 stays acknowledged, nobody is asked for a file again (the leader that had it may be gone), and P1 is applied,
+ * `reopen`: by the replica opened again. Mutant cutshared. */
+static void case_stage_shared(bool reopen)
+{
+    xport x;
+    char rd[PATH_MAX], name[64], name1[64];
+    uint64_t sz = 0, mpos = 0;
+    xp_start(&x, reopen ? "ksso" : "kss");
+    rdir(rd, sizeof rd, &x);
+    xp_rows(&x, 0, 0, 10, 100);
+    xp_step(&x, "SS: before");
+    x.noapply = true;
+    xp_rows(&x, 0, 5, 35, 2000);
+    uint64_t p1 = ld_last(&x);
+    snprintf(name1, sizeof name1, "%s", x.held_name);
+    CHECK_EQ(replica_durable_end(x.rep), p1); /* staged: acknowledged */
+    atomic_store(&x.ld->tmp_counter, name_count(name1));
+    x.withhold = true;
+    xp_rows(&x, 0, 10, 50, 3000);
+    uint64_t p2 = ld_last(&x);
+    CHECK(p2 > p1 && strcmp(x.held_name, name1) == 0);
+    CHECK_EQ(replica_durable_end(x.rep), p2 - 1);
+    CHECK_EQ(replica_cut(x.rep, p2 - 1), 0);
+    if (reopen)
+        xp_reopen(&x, rd, 0);
+    CHECK_EQ(replica_durable_end(x.rep), p2 - 1);
+    CHECK_EQ(replica_missing(x.rep, &mpos, name, sizeof name, &sz), 0);
+    CHECK_EQ(count_files(rd, "stage_"), 1);
+    CHECK_EQ(replica_apply(x.rep, p2 - 1), 0);
+    CHECK_EQ(replica_applied_end(x.rep), p2 - 1);
+    CHECK_EQ(count_files(rd, "stage_"), 0);
+    CHECK_EQ(count_files(rd, "keep_"), 1);
+    qctx q = {.n = 0};
+    CHECK_EQ(eng_query_raw_ex(x.rep, 0, T0 - 1000, T0 + 1000LL * (NT + 1), false, 0, qfn, &q), 0);
+    CHECK_EQ(q.n, 40);
+    CHECK(q.n == 40 && q.v[4] == 104.0f && q.v[5] == 2000.0f && q.v[39] == 2034.0f); /* P1's rows, none of P2's */
+    x.noship = true;
+    xp_stop(&x);
+}
+
+static uint64_t stage_race_cut;
+static int stage_race_fired;
+static void stage_race_hook(eng *db)
+{
+    stage_race_fired++;
+    CHECK_EQ(replica_cut(db, stage_race_cut), 0);
+}
+
+/* A cut between a stager's rename and its record. P1 and P2 name their files alike and neither file is here. P1's file
+ * arrives and has its name on disk; before the stager notes it, the volume's thread cuts P2 off, which takes that name
+ * away (nothing was recorded that says P1 needs it). The stager must not record a file that is gone: P1 would be
+ * acknowledged without it. The file is asked for again, and then all is as if there had been no cut. `spilled`: the
+ * large files' way in (replica_stage_spilled). Mutant stageunseen. */
+static void case_stage_cut_race(bool spilled)
+{
+    xport x;
+    char rd[PATH_MAX], name[64], name1[64];
+    uint64_t sz = 0, mpos = 0;
+    xp_start(&x, spilled ? "kscrs" : "kscr");
+    rdir(rd, sizeof rd, &x);
+    xp_rows(&x, 0, 0, 10, 100);
+    xp_step(&x, "SCR: before");
+    x.noapply = x.withhold = true;
+    xp_rows(&x, 0, 5, 35, 2000);
+    uint64_t p1 = ld_last(&x);
+    size_t n1 = x.held_len;
+    uint8_t *b1 = malloc(n1 ? n1 : 1);
+    CHECK(b1 != NULL && n1 > 0);
+    memcpy(b1, x.held, n1);
+    snprintf(name1, sizeof name1, "%s", x.held_name);
+    atomic_store(&x.ld->tmp_counter, name_count(name1));
+    xp_rows(&x, 0, 10, 50, 3000);
+    uint64_t p2 = ld_last(&x);
+    CHECK(p2 > p1 && strcmp(x.held_name, name1) == 0);
+    stage_race_cut = p2 - 1;
+    stage_race_fired = 0;
+    for (int again = 0; again < 2; again++) {
+        replica_test_stage_hook = again ? NULL : stage_race_hook;
+        if (spilled) {
+            char tmp[64];
+            int fd = replica_spill_open(x.rep, tmp, sizeof tmp);
+            CHECK(fd >= 0 && write(fd, b1, n1) == (ssize_t)n1);
+            CHECK_EQ(replica_stage_spilled(x.rep, name1, fd, tmp, n1), 0);
+            close(fd);
+        } else {
+            CHECK_EQ(replica_stage(x.rep, name1, b1, n1), 0);
+        }
+        replica_test_stage_hook = NULL;
+        CHECK_EQ(stage_race_fired, 1);
+        CHECK_EQ(replica_sync(x.rep), 0);
+        if (!again) {
+            CHECK_EQ(count_files(rd, "stage_"), 0);
+            CHECK(replica_durable_end(x.rep) < p1); /* no file, no acknowledgement */
+            CHECK_EQ(replica_missing(x.rep, &mpos, name, sizeof name, &sz), 1);
+            CHECK(mpos == p1 && strcmp(name, name1) == 0 && sz == n1);
+        }
+    }
+    CHECK_EQ(replica_durable_end(x.rep), p2 - 1);
+    CHECK_EQ(replica_apply(x.rep, p2 - 1), 0);
+    qctx q = {.n = 0};
+    CHECK_EQ(eng_query_raw_ex(x.rep, 0, T0 - 1000, T0 + 1000LL * (NT + 1), false, 0, qfn, &q), 0);
+    CHECK(q.n == 40 && q.v[4] == 104.0f && q.v[5] == 2000.0f && q.v[39] == 2034.0f);
+    free(b1);
+    x.noship = true;
+    xp_stop(&x);
+}
+
+static xport *STALE_X;
+static uint64_t stage_stale_p1;
+static void stage_stale_hook(eng *db)
+{
+    stage_race_fired++;
+    CHECK_EQ(xp_ship_logs(STALE_X), 0); /* P1 arrives and is synced */
+    CHECK(replica_durable_end(db) < stage_stale_p1);
+}
+
+/* A marker that arrives while its file is being replaced. P1's file is staged before P1's record is here (a leader sends
+ * the file first), then other bytes come under the same name (another leader's COLD: block numbers repeat), which take
+ * its place because nothing yet says that it is needed. P1's record arrives between the rename and the record of the new
+ * bytes: the old record must be gone by then, or P1 is acknowledged for a file that is not there any more. P1's file is
+ * asked for again. Mutant stagestale. */
+static void case_stage_stale(bool spilled)
+{
+    xport x;
+    char rd[PATH_MAX], name[64], name1[64];
+    uint64_t sz = 0, mpos = 0;
+    xp_start(&x, spilled ? "kssts" : "ksst");
+    rdir(rd, sizeof rd, &x);
+    xp_rows(&x, 0, 0, 10, 100);
+    xp_step(&x, "SST: before");
+    x.noapply = x.noship = true; /* the file is staged, the log stays with the leader */
+    xp_rows(&x, 0, 5, 35, 2000);
+    uint64_t p1 = stage_stale_p1 = ld_last(&x);
+    size_t n1 = x.held_len;
+    uint8_t *b1 = malloc(n1 ? n1 : 1), *b2 = malloc(n1 ? n1 : 1);
+    CHECK(b1 != NULL && b2 != NULL && n1 > 64);
+    memcpy(b1, x.held, n1);
+    memcpy(b2, x.held, n1);
+    b2[n1 / 2] ^= 1;
+    snprintf(name1, sizeof name1, "%s", x.held_name);
+    CHECK_EQ(count_files(rd, "stage_"), 1);
+    CHECK(replica_durable_end(x.rep) < p1);
+    STALE_X = &x;
+    stage_race_fired = 0;
+    replica_test_stage_hook = stage_stale_hook;
+    if (spilled) {
+        char tmp[64];
+        int fd = replica_spill_open(x.rep, tmp, sizeof tmp);
+        CHECK(fd >= 0 && write(fd, b2, n1) == (ssize_t)n1);
+        CHECK_EQ(replica_stage_spilled(x.rep, name1, fd, tmp, n1), 0);
+        close(fd);
+    } else {
+        CHECK_EQ(replica_stage(x.rep, name1, b2, n1), 0);
+    }
+    replica_test_stage_hook = NULL;
+    CHECK_EQ(stage_race_fired, 1);
+    CHECK_EQ(replica_sync(x.rep), 0);
+    CHECK(replica_durable_end(x.rep) < p1);
+    CHECK_EQ(replica_missing(x.rep, &mpos, name, sizeof name, &sz), 1);
+    CHECK(mpos == p1 && strcmp(name, name1) == 0 && sz == n1);
+    CHECK_EQ(replica_stage(x.rep, name1, b1, n1), 0); /* P1's own bytes, fetched, take the others' place */
+    CHECK_EQ(replica_sync(x.rep), 0);
+    CHECK_EQ(replica_durable_end(x.rep), p1);
+    x.noapply = x.noship = false;
+    xp_step(&x, "SST: applied");
+    free(b1);
+    free(b2);
+    xp_stop(&x);
+}
+
+/* Two leaderships of one volume never name a COMMIT's file alike, though they run under the same pid and count their
+ * files from the same number (two containers, or one process that leads a volume again): the name holds a number drawn
+ * at random at the attach. Mutant namepid (the pid again). */
+static void case_commit_names(void)
+{
+    xport x;
+    char name1[64];
+    uint64_t pos = 0;
+    eng *n = NULL;
+    xp_start(&x, "kcn");
+    xp_replace(&x, 0, 0, 40, 5, 100); /* a replace is a COMMIT however few rows it has */
+    CHECK_EQ(xp_pump(&x, ld_last(&x)), 0);
+    snprintf(name1, sizeof name1, "%s", x.held_name);
+    CHECK(part_file_name(name1));
+    CHECK_EQ(replica_epoch_begin(x.rep, 1, "node-b", &pos), 0);
+    CHECK_EQ(replica_sync(x.rep), 0);
+    CHECK_EQ(replica_apply(x.rep, pos), 0);
+    CHECK_EQ(replica_promote(&x.rep, pos, &n), 0);
+    if (n) {
+        eng *old = x.ld;
+        x.ld = n;
+        for (int k = 0; k < 2; k++) { /* 0: another member leads; 1: it leads again */
+            CHECK_EQ(eng_leader_attach(n, &XOPS), 0);
+            atomic_store(&n->tmp_counter, name_count(name1));
+            x.held_name[0] = 0;
+            xp_replace(&x, 0, 0, 40, 5, 200);
+            CHECK(part_file_name(x.held_name)); /* sent */
+            CHECK_EQ(name_count(x.held_name), name_count(name1));
+            CHECK(strcmp(x.held_name, name1) != 0);
+            snprintf(name1, sizeof name1, "%s", x.held_name);
+        }
+        x.ld = old;
+        eng_close(n);
+    }
     xp_stop(&x);
 }
 
@@ -8492,7 +8708,7 @@ static void case_hardlink(void)
     printf("  a leader keeps its COMMITs' files linked while their segment is retained; a power loss before the publish keeps them\n");
 }
 
-/* r3a2 R5: names of COMMIT files repeat across engines in one process (the tmp counter starts again at every open), so
+/* r3a2 R5: names of COMMIT files repeated across engines in one process (before commit_tag; a COLD's still can), so
  * a leader serves a link only for the marker position that named it in this leadership. A leader's first large insert
  * names N at P1; reopened (a new leadership in the same process), its first large insert names N again, at P2, with
  * other bytes. P2 gives the new bytes; P1 is NOTFOUND (the replica takes a snapshot), never the new file under the old
@@ -8535,8 +8751,10 @@ static void case_link_pos(void)
     CHECK(p1 != 0);
     CHECK(leader_file_is(x.ld, p1, n1, x.held, x.held_len));
     CHECK_EQ(eng_leader_file_open(x.ld, p1 + 1, n1), TSDB_ERR_NOTFOUND); /* no marker there names it */
+    const uint64_t tag1 = x.ld->commit_tag;
     eng_close(x.ld);
     xp_open_leader(&x);
+    x.ld->commit_tag = tag1; /* a leadership draws its own (case_commit_names); a log written before that repeats names */
     xp_rows(&x, 0, 0, 40, 5000); /* the same rows' keys, other values: the same partition, other bytes */
     xp_step(&x, "LP: second leadership");
     const uint64_t p2 = x.ld->nlf ? x.ld->lf[x.ld->nlf - 1].fno : 0;
@@ -8920,6 +9138,10 @@ static int mutant_of(const char *m)
                         : strcmp(m, "earlyseal") == 0 ? MUT_REPLICA_EARLY_SEAL
                         : strcmp(m, "nostagehold") == 0 ? MUT_REPLICA_NO_STAGE_HOLD
                         : strcmp(m, "cutnohold") == 0 ? MUT_REPLICA_CUT_NO_HOLD
+                        : strcmp(m, "cutshared") == 0 ? MUT_REPLICA_CUT_SHARED
+                        : strcmp(m, "stageunseen") == 0 ? MUT_REPLICA_STAGE_UNSEEN
+                        : strcmp(m, "stagestale") == 0 ? MUT_REPLICA_STAGE_STALE
+                        : strcmp(m, "namepid") == 0 ? MUT_LEADER_NAME_PID
                         : strcmp(m, "nocommitflush") == 0 ? MUT_REPLICA_NO_COMMIT_FLUSH
                         : strcmp(m, "nodoneskip") == 0 ? MUT_REPLICA_NO_DONE_SKIP
                         : strcmp(m, "keepstaged") == 0 ? MUT_REPLICA_KEEP_STAGED
@@ -11353,6 +11575,13 @@ int main(int argc, char **argv)
     case_drop_race();
     case_restage();
     case_stage_reused_name_order();
+    case_stage_shared(false);
+    case_stage_shared(true);
+    case_stage_cut_race(false);
+    case_stage_cut_race(true);
+    case_stage_stale(false);
+    case_stage_stale(true);
+    case_commit_names();
     case_stage_damage();
     case_leader_gate();
     case_leader_parallel_bulk();

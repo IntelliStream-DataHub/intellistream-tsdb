@@ -1425,6 +1425,24 @@ cgroup, so `nice` does not keep your work out of its way.
   The files of the committed COMMIT markers in kept segments stay with them on every member as `keep_<pos>_<key>.part`
   (a replica's apply and open rename the stage_ file; a leader serves them from its attach, by position, never by name
   alone; `test_replica keepfiles`, mutant `replicadropsfiles`).
+  **A replica stages a file under its name in the marker** (`stage_<xxh64 of the name>.part`), so two markers that name
+  their files alike share one staged file. A COMMIT's names are its leadership's own: `p<partition>_<commit_tag>_<n>_0.part`,
+  the tag drawn at random by `eng_leader_attach` (it was the pid, which a container has again after every restart, with `n`
+  from 0). A COLD's are block numbers of the leader's directory and can repeat at the next leader, older logs hold pid
+  names, and two COLDs of one leader name the very same file when both carry a late part (Y) along unchanged (a settle,
+  then a re-encode under the same Y). So whoever forgets a marker leaves a staged file that another one still needs
+  (`stage_other_needs`): a cut, an apply and the open's `open_keep_done` (these two make keep_ a second link, never a rename,
+  then), and the leader's `leader_links_drop`. Without that a position acknowledged on the strength of the file is gone
+  with it, or the replica stops at the second marker. A stager records its file (`stage_record`) only where the name
+  still is that file, looked at under the same hold of `rp->mu`: a cut takes `rp->mu`, not `stage_mu`; and before it
+  replaces a file its record goes (`stage_forget`), or a marker that arrives meanwhile is acknowledged for the old one. On
+  the leader a COLD's names are pending (`leader_links_pend`) from before its links are made until its marker is noted, so
+  the drop of an earlier marker's segment leaves them; whether a link is still used and its unlink are one hold of
+  `links_mu`; a link that is this very file already is never made anew (`leader_link_make`). A marker in the log without its
+  link stops every snapshot while its segment is kept. `test_replica` `case_commit_names`, `case_stage_shared`,
+  `case_stage_cut_race`, `case_stage_stale`, `test_ecapply` `sharedy`, mutants `namepid`, `cutshared`, `stageunseen`,
+  `stagestale`, `applyshared`, `openshared`, `dropshared`, `droppending`, `relink`,
+  `pendlate`.
   Kept segments (a leader's flushed ones, a promoted replica's, and a replica's flushed ones at or below its saved
   floor, `kept_save` by the applier under `apply_mu`, never `rp->mu`) are named in RSTATE (`kept`, saved before a drop
   can take their rows out of parts): a writer's open neither replays nor removes a segment at or below it, a replica's
@@ -2187,7 +2205,8 @@ cgroup, so `nice` does not keep your work out of its way.
   waits there with no other lock, `lt_end` takes `pmu` under `latest_rw`) and the warmer's hint mutex are leaves. A leader's
   `lead_mu` (its commit point, `eng_leader_wait`; src/memtable.c) is a leaf: `eng_fail` takes it last to wake the
   waiters; a wait for the commit point may hold `flush_lock`, `cls_rw` or `jr_serial`, because the commit point moves on
-  positions already appended and needs no engine lock. A driver's `jr_ops.admit` runs under `buf_lock`, so `buf_lock` >
+  positions already appended and needs no engine lock. A leader's `links_mu` (the links of its markers' files,
+  src/replica.c) comes below every other lock and above `lead_mu` only; it is held across unlinks. A driver's `jr_ops.admit` runs under `buf_lock`, so `buf_lock` >
   the driver's core mutex > `lead_mu`, `fail_lock` (under its mutex the driver may call `eng_leader_commit`,
   `eng_leader_depose`, `eng_fail`, which take only those; `eng_leader_depose` takes no `buf_lock`: admit may call it).
   A small write waiting for a large write's publish (the fence's cv, on `buf_lock`) holds no other lock and has

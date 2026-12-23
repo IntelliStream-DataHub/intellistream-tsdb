@@ -1319,7 +1319,13 @@ name when its marker is applied, a replica's open (a deposed leader's included) 
 or below RSTATE's `done` that match what the marker names, and the files go with their segment (`unlink_due`,
 `leader_unlink_due`). At the attach a leader serves the keep_ files it finds by position and key; the position in the
 name is what keeps r3a2 R5 (a file of an earlier leadership is never served for a later marker that names the same
-key). A replica's open also hands the segments it finds wholly in parts and applied to the same rule (before, a deposed
+key). (*2026-12-23*: a COMMIT's names no longer repeat across leaderships, they hold a number drawn at the attach instead of
+the pid. A COLD's still can, logs of older versions hold pid names, and two COLDs in a row carry the same Y part, name and
+bytes, when it stayed above the .ec parts. So a staged file goes only with the last marker that needs it: a cut leaves it
+(before, it took the file of an acknowledged COMMIT when a marker above it named its file alike), an apply and the open
+make the keep_ file a second link of it (before, a replica that held two such COLDs unapplied stopped at the second), and
+the leader's link goes with the last marker that names it, the COLD whose marker is not in the log yet included.)
+A replica's open also hands the segments it finds wholly in parts and applied to the same rule (before, a deposed
 writer's kept segments stayed until a promotion). `test_replica keepfiles` (mutant `replicadropsfiles`, also
 `TSDB_REPLD_MUTANT=replicadropsfiles` in tsdbd).
 

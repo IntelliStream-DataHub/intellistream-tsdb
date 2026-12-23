@@ -104,6 +104,21 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   minute the cluster made a new copy on another server if it had one to spare; else the volume had one copy too few until
   an operator ran `tsdb cluster replica reset`. The server's settings could also jump back for a moment. It now keeps
   what it knows until it has read up to there. A review with Specular found this too.
+- **An acknowledged large write could be lost after two changes of leader** (clusters). Large inserts, deletes and replaces
+  are sent to the other servers as files. Their names were made of the leader's process id and a number that starts at 0, so
+  two leaders could name their files alike (in containers, where the process id is always the same, this is likely). When
+  the second leader went away before its write was finished, a server that threw that unfinished write away could remove the
+  file of the first leader's write with it, although it had confirmed that one. Mostly it then fetched the file again; if the
+  server that had it was gone, the write was lost. The names now hold a random number, and a file that another write still
+  needs is left alone.
+- **A server that lagged behind could stop a volume after two settles of the same days** (clusters with erasure-coded storage).
+  Rows that arrive late stay in a file of their own when their days are settled, and that file is sent along with the settle.
+  When the days were settled or re-encoded again soon after, the same file was sent along again, and a server that had
+  confirmed both but carried out neither put the file away with the first and then missed it for the second: it stopped its
+  copy of the volume, or after a crash no longer held all it had confirmed. A file that arrived at the very moment an
+  unfinished write was thrown away, or while another file of the same name was taking its place, could also be counted as
+  there when it was not. And on the leader, when an old log file was removed at the very moment of the second settle, the
+  file could go with it, and no server could be given a fresh copy of the volume until that part of the log was gone too.
 - **Copies kept for a day were deleted at a restart** (clusters with erasure-coded storage). A replica keeps the files that a
   settle replaced for a day (`settle_keep_s`), as a second copy to fall back on. After a restart it deleted at once those
   that it had already compared with the settled data, because it worked out their time before it had set its clock. No rows

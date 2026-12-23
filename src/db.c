@@ -1433,6 +1433,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     pthread_mutex_init(&db->jr_serial.mu, NULL);
     pthread_cond_init(&db->jr_serial.cv, NULL);
     pthread_mutex_init(&db->lead_mu, NULL);
+    pthread_mutex_init(&db->links_mu, NULL);
     pthread_mutex_init(&db->lrq_mu, NULL);
     pthread_mutex_init(&db->wsegs_mu, NULL);
     pthread_cond_init(&db->lead_cv, NULL);
@@ -1900,6 +1901,7 @@ int eng_close(eng *db)
     pthread_mutex_destroy(&db->jr_serial.mu);
     pthread_cond_destroy(&db->jr_serial.cv);
     pthread_mutex_destroy(&db->lead_mu);
+    pthread_mutex_destroy(&db->links_mu);
     pthread_mutex_destroy(&db->lrq_mu);
     free(db->lrq);
     pthread_mutex_destroy(&db->wsegs_mu);

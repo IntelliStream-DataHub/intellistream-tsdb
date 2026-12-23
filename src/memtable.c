@@ -2061,6 +2061,7 @@ int eng_leader_attach(eng *db, const struct jr_ops *ops)
         return rc;
     /* an earlier leadership's links, or a promoted replica's stages: no marker here needs them; keep_ files are served */
     leader_links_sweep(db, eng_test_mutant != MUT_LEADER_NO_SWEEP);
+    db->commit_tag = leader_commit_tag(); /* seen by whoever sees jr, stored (release) below */
     pthread_mutex_lock(&db->lock); /* rows of positions below the log end at the attach are in no wtail entry */
     pthread_mutex_lock(&db->buf_lock);
     db->wtail_from = MAX(db->wtail_from, db->fno_next);

@@ -100,6 +100,9 @@ extern void (*replica_test_sync_hook)(struct eng *db); /* test hook: between a s
 enum { RH_COMMIT_FLUSHED, RH_COMMIT_OPEN, RH_COMMIT_PREPARED, RH_DROP, RH_CLASS, RH_ROWS_HELD, RH_ROWS_YIELD,
        RH_ROWS_SPLIT, RH_DROP_SAVED, RH_DROP_RETIRED };
 extern int (*replica_test_apply_hook)(struct eng *db, int at);
+/* test hook: a stager's file has its stage_ name and is not recorded yet; stage_mu held, rp->mu free (a hook of its
+ * own: stagers run beside the applier, on other threads) */
+extern void (*replica_test_stage_hook)(struct eng *db);
 extern void (*leader_test_marker_hook)(struct eng *db, uint64_t fno); /* test hook: a COMMIT's marker appended and
                                                                          * synced, before leader_commit goes on */
 int replica_read(struct eng *db, uint64_t from, uint8_t **buf, size_t *len, size_t cap, uint64_t *seq, uint64_t *off,
