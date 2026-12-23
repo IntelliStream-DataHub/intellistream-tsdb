@@ -73,10 +73,10 @@ unsigned repld_isr_requests(struct cluster_isr_req *out, unsigned max);
 unsigned repld_unreachable(struct cluster_unreach *out, unsigned max, uint32_t after_ms);
 /* Stops every driver thread and the links (before the handle is closed). */
 void repld_stop(void);
-/* A server stop that waits for a salvage worker before repld_stop (cvol_stop calls this again and again meanwhile):
- * deposes the leaders' engines now, as repld_stop does a moment later. The cluster thread is gone, so the ISR changes no
- * more, and a worker that waits for the commit point, or for its answer below min_isr, would never end. Its operator is
- * told "outcome unknown". */
+/* A server stop that waits for a worker before repld_stop, a salvage's (cvol_stop) or a conversion's (conv_stop in
+ * chunkpeer_cluster.c), calls this again and again meanwhile: deposes the leaders' engines now, as repld_stop does a moment
+ * later. The cluster thread is gone, so the ISR changes no more, and a worker that waits for the commit point, or for its
+ * answer below min_isr, would never end. A salvage's operator is told "outcome unknown". */
 void repld_end_waits(void);
 /* Wakes volume v's replication driver thread (e.g. when scrubd marks young damage). Any thread; no-op if absent. */
 void repld_wake_vol(uint32_t v);

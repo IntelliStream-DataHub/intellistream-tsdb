@@ -914,6 +914,11 @@ redundancy change is refused, and one already running pauses at its next key unt
   core (`repl_set_min_isr`, on replicas too: any of them may lead next). Up to 0.13.0 the core kept the one the volume
   was opened with: a volume converted from `min_isr` 3 on three replicas to two refused every write (`test_cluster
   minisrconv`, mutant `minisrkept`; `test_repl` `min_change`).
+- **Stopping during a conversion** (`conv_stop`, `server/chunkpeer_cluster.c`): a step waits for the commit point with no
+  deadline, and a server's stop joins the worker after the cluster thread. A step has a second to end; then
+  `repld_end_waits` deposes the leaders' engines and its wait answers `INDETERMINATE`. The marker stays in the log, the next
+  leader commits or cuts it, and `credund_duty` sends the work again. Up to 0.13.0 a server hung there when the other
+  servers were stopped too (`test_cluster convstop`, mutant `convstop`).
 - **Raft-leader driver & volume-leader worker** (`server/credund.c:1-852`, `server/chunkpeer_cluster.c:1856-2438`,
   `src/ecgc.c:1545`): `credund_admin` (`CLUSTER_OP_VOLUME_REDUNDANCY = 26`) and `credund_duty` drive the 5 phases on the
   cluster thread and resume cleanly across Raft leader failovers from durable `v->conv`. For `replicas -> ec`,

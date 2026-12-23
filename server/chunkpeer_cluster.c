@@ -2289,6 +2289,7 @@ static struct {
     pthread_cond_t cv;
     pthread_t thr;
     bool started, stop;
+    bool ended; /* conv_main is about to return: a stop waits for it on cv (conv_stop) */
     struct conv_req reqs[CONV_REQ_MAX];
     uint32_t nreqs;
 } CONV = {.mu = PTHREAD_MUTEX_INITIALIZER};
@@ -2584,6 +2585,8 @@ static void *conv_main(void *arg)
         while (!CONV.stop && CONV.nreqs == 0)
             pthread_cond_wait(&CONV.cv, &CONV.mu);
         if (CONV.stop) {
+            CONV.ended = true;
+            pthread_cond_broadcast(&CONV.cv);
             pthread_mutex_unlock(&CONV.mu);
             break;
         }
@@ -3136,6 +3139,7 @@ int sfill_cluster_start(struct tsdb *db, const char *state_dir)
     pthread_mutex_lock(&CONV.mu);
     tsdb_cond_init_mono(&CONV.cv);
     CONV.stop = false;
+    CONV.ended = false;
     CONV.nreqs = 0;
     pthread_mutex_unlock(&CONV.mu);
     if (pthread_create(&CONV.thr, NULL, conv_main, NULL) == 0) {
@@ -3150,25 +3154,49 @@ int sfill_cluster_start(struct tsdb *db, const char *state_dir)
     return 0;
 }
 
+/* Ends the conversion's worker. A step (eng_reencode, eng_unsettle_key) appends a marker and waits for the commit point with
+ * no deadline, and the worker looks at `stop` only between two steps. The cluster thread is gone by now, so the ISR changes no
+ * more: with the other replicas gone too (a whole cluster shut down) the commit point never comes, and a plain join hung
+ * the server. A step gets CONV_STOP_GRACE_MS to end by itself, as nearly all do; then the leaders' engines are deposed again
+ * and again, as repld_stop does a little later anyway, and the wait answers INDETERMINATE. That is safe: the marker is in the
+ * log, the next leader commits or cuts it, and the Raft leader sends the work again. */
+#define CONV_STOP_GRACE_MS 1000
+static void conv_stop(void)
+{
+    pthread_mutex_lock(&CONV.mu);
+    if (!CONV.started) {
+        pthread_mutex_unlock(&CONV.mu);
+        return;
+    }
+    CONV.stop = true;
+    pthread_cond_broadcast(&CONV.cv);
+    bool said = false;
+    while (!CONV.ended) {
+        if (tsdb_cond_timedwait_ms(&CONV.cv, &CONV.mu, said ? 20 : CONV_STOP_GRACE_MS) != ETIMEDOUT ||
+            chunkpeer_mutant == CP_MUT_CONVSTOP)
+            continue;
+        pthread_mutex_unlock(&CONV.mu);
+        if (!said)
+            fprintf(stderr, "tsdbd: a conversion's step has not ended %d ms into the stop: no longer waiting for its replicas "
+                            "(the conversion goes on once the cluster is up again)\n", CONV_STOP_GRACE_MS);
+        said = true;
+        repld_end_waits();
+        pthread_mutex_lock(&CONV.mu);
+    }
+    pthread_mutex_unlock(&CONV.mu);
+    pthread_join(CONV.thr, NULL);
+    pthread_cond_destroy(&CONV.cv);
+    pthread_mutex_lock(&CONV.mu);
+    CONV.started = false;
+    CONV.nreqs = 0;
+    pthread_mutex_unlock(&CONV.mu);
+}
+
 void sfill_cluster_stop(void)
 {
     if (!SF.started)
         return;
-    pthread_mutex_lock(&CONV.mu);
-    bool cstarted = CONV.started;
-    if (cstarted) {
-        CONV.stop = true;
-        pthread_cond_signal(&CONV.cv);
-    }
-    pthread_mutex_unlock(&CONV.mu);
-    if (cstarted) {
-        pthread_join(CONV.thr, NULL);
-        pthread_cond_destroy(&CONV.cv);
-        pthread_mutex_lock(&CONV.mu);
-        CONV.started = false;
-        CONV.nreqs = 0;
-        pthread_mutex_unlock(&CONV.mu);
-    }
+    conv_stop();
     disks_set_reconcile_kick(NULL);
     pthread_mutex_lock(&SF.mu);
     SF.stop = true;

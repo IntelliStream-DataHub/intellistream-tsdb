@@ -237,6 +237,10 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   the volume did not answer, `tsdb cluster volume salvage` waited for it, and a normal stop of the server (SIGTERM) waited
   for the salvage, without an end. The stop now ends the wait, and the command reports that the outcome is unknown. The
   server's log has a line with the position of each drop, so you can look it up afterwards.
+- **A server could hang when a whole cluster was stopped during a conversion** (`tsdb cluster volume redundancy`). A step of
+  the conversion waits until the other copies of the volume have it. When the other servers were stopped at the same
+  time, that never came, and the server ignored a normal stop (SIGTERM) until another server was started again. The stop
+  now gives such a step one second. The conversion goes on by itself once the cluster is up again.
 - **A copy that had been away for long could refuse to start for good** (clusters). A server that comes back asks the leader
   where its own log stops matching. If the leader had been rebuilt from a snapshot in the meantime, it no longer knew the
   time the returning server spoke of and answered as if the two had nothing in common. The returning copy of the volume

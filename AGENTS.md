@@ -418,8 +418,9 @@ cgroup, so `nice` does not keep your work out of its way.
   `conv-grow`/`conv-record`/`conv-drop`, E38 `cluster_versions_mixed()` pause hook, `test_cluster redund`,
   `make redund-mutants`: `dropearly`, `shrinkfirst`; a conversion changes `min_isr` with no new ISR, epoch or set version:
   the driver hands it to the running core of every member, `repl_set_min_isr`, `test_cluster minisrconv`, mutant
-  `minisrkept`, `test_repl` `min_change`); R13 (`r13-meta`): per-member registered disks (`META_DISKS_MAX = 64`:
-  `store_id`, `nvme`/`ssd`/`hdd`, `log`/`chunk`, size, sync_us, `UP`/`DOWN`/`OUT`/`DESTROYED`), declared `role`
+  `minisrkept`, `test_repl` `min_change`; a server's stop during a step: `conv_stop`, `test_cluster convstop`, mutant
+  `convstop` via `TSDB_CHUNKPEER_MUTANT` in `make redund-mutants`); R13 (`r13-meta`): per-member registered disks
+  (`META_DISKS_MAX = 64`: `store_id`, `nvme`/`ssd`/`hdd`, `log`/`chunk`, size, sync_us, `UP`/`DOWN`/`OUT`/`DESTROYED`), declared `role`
   (`both`/`compute`/`storage`) and computed `capability`, ops `STORE_ADD`/`STORE_CLASS`/`STORE_STATE`/`MEMBER_ROLE`,
   R12/R13/R9 settings (`META_SETTINGS_WORDS = 39`: `scrub_days`, `scrub_mb_s`, `scrub_out_count`, `log_on_hdd`,
   `young_warn_pct`, `young_move_pct`, `disk_stall_s`, `balance`), `cluster_member_disks()`; R14 (`r14-settings`, D25):
@@ -1376,7 +1377,8 @@ cgroup, so `nice` does not keep your work out of its way.
   `jr_markers` notes by itself; `jr_markers_append` / `jr_markers_wait` do not, because their callers work in the
   background, but for a salvage, whose operator is told "dropped" or "restored" (`salv_answer` in src/ecsalvage.c).
   Whatever a server's stop joins before `repld_stop` must not wait for either point by itself: nothing moves them once
-  the cluster thread is gone (`repld_end_waits`, called by `cvol_stop` while a salvage runs).
+  the cluster thread is gone (`repld_end_waits`, called by `cvol_stop` while a salvage runs and by `conv_stop` for a
+  conversion's step).
   `test_replica` `case_leader_answers` (`TEST_REPLICA_ANSWERS=1` alone; every kind of operation; mutants `onepoint
   answerheld batchanswer seenheld`), `test_eccold --case salvage` (mutant `salvageanswer`), `test_cluster minisr`,
   `divergeheld`, `salvage` (step 11: the stop; mutant `salvagestop`).

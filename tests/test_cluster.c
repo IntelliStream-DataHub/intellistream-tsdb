@@ -52024,6 +52024,129 @@ static void scen_backupconv(void)
 #endif
 }
 
+/* ---- convstop: a whole cluster stops while a step of a volume's conversion waits for its replicas ----
+ *
+ * An erasure-coded volume of two settled days is converted to 2 replicas. The other log replica's syncs are held (synchold)
+ * and isr_lag_ms keeps it in the ISR for a minute, so the marker of the first step (UNSETTLE) is in the leader's log and does
+ * not reach the commit point. Then the two other servers fall silent and the leader is told to stop, as when a whole
+ * cluster is shut down (they are paused, not killed: a server of this harness gets a new peer port at every start, and three
+ * of those would never find each other). The leader's stop joins the conversion's worker. With the others alive a new leader's
+ * first message ends the worker's wait after some seconds; with nobody left nothing did, and the server hung on SIGTERM until
+ * another one came back (conv_stop; mutant TSDB_CHUNKPEER_MUTANT=convstop). With all of them back the conversion ends and
+ * the rows are the ones that were written. */
+static void scen_convstop(void)
+{
+    scenario("convstop");
+#if !defined(TSDB_EC) || !defined(TSDB_TEST_HOOKS)
+    printf("  skipped: needs the erasure codec and TSDB_TEST_HOOKS\n");
+    return;
+#else
+    fwd_on = 1;
+    char args[PATH_MAX * 2 + 256], out[8192], hold[PATH_MAX + 32], text[256];
+    static char env[2 * PATH_MAX], xa[3][PATH_MAX + 256], hdd[3][PATH_MAX + 64];
+    const int64_t day0 = 1704067200000LL;
+    snprintf(hold, sizeof hold, "%s/conv_hold", base);
+    snprintf(env, sizeof env, "TSDB_REENCODE_HOLD=%s TSDB_ECGC_TEST=poll_ms=200,lifetime_s=0 TSDB_REPLD_TEST=synchold", hold);
+    for (int i = 0; i < 3; i++) {
+        snprintf(hdd[i], sizeof hdd[i], "%s/cs_hdd_%d", base, i);
+        disk_make(hdd[i], "hdd");
+        snprintf(xa[i], sizeof xa[i],
+                 "%s--disk %s:hdd --ec-settle-grace-s 0 --ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
+                 i >= 2 ? "--io epoll " : "", hdd[i]);
+        xargs[i] = xa[i];
+        penv[i] = env;
+    }
+    int idxs[3] = {0, 1, 2};
+    start_many(idxs, 3);
+    init_isr_lag_ms = 60000; /* the silent replica stays in the ISR until the leader has stopped */
+    init_fast(0);
+    init_isr_lag_ms = 0;
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned three = 3;
+    await_view(0, p_voters, &three, "three voters");
+    await_view(0, p_n_placeable, &three, "three placeable members");
+    uint32_t num = 0;
+    int rc;
+    for (uint64_t t0 = now_ms(); (rc = vol_add_ec(0, "csvol", 0, 2, 1, &num, text, sizeof text)) != 0; usleep(100000))
+        if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+            die("convstop: add csvol (2+1): %s (%s)", cluster_strerror(rc), text);
+    await_isr(0, "csvol", 2, 30000, "csvol ISR 2");
+    int L = find_vol_leader_idx(0, "csvol", 0, 3, NULL);
+    if (L < 0)
+        die("convstop: no leader of csvol");
+    bkc_write(L, "csvol", "cs.one", day0, 5.0f);
+    char young[1024];
+    for (uint64_t t0 = now_ms(); ecb_ec_parts(L, num) < 2 || ecb_live_parts(L, num, young, sizeof young) != 0; usleep(200000))
+        if (now_ms() - t0 > 90000)
+            die("convstop: the two days did not settle (%d .ec parts, young:%s)", ecb_ec_parts(L, num), young);
+    struct restore_qacc q;
+    bkc_read(L, "cs.one", &q);
+
+    /* 1. the conversion up to its data step, held there */
+    touch_file(hold);
+    char p0[META_ADDR_MAX];
+    peer_of(0, p0, sizeof p0);
+    snprintf(args, sizeof args, "cluster volume redundancy %s csvol replicas=2 --secret-file %s", p0, secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0)
+        die("convstop: volume redundancy replicas=2:\n%s", out);
+    struct meta_volume mv;
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(0, "csvol", &mv) && mv.conv.phase == META_CONV_REENCODE)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("convstop: the conversion did not reach REENCODE (phase %u)", mv.conv.phase);
+    }
+    await_isr(0, "csvol", 2, 30000, "csvol ISR 2 before the stop");
+    if (!vol_rec(0, "csvol", &mv) || (L = server_of(mv.leader)) < 0 || mv.nrep != 2)
+        die("convstop: csvol has no leader, or not 2 replicas");
+    const int F = server_of(mv.rep[0].node == mv.leader ? mv.rep[1].node : mv.rep[0].node);
+
+    /* 2. the other replica goes silent, the step begins and waits for it; every server goes, the leader last */
+    char synchold[PATH_MAX + 64];
+    server_dir(F, synchold, sizeof synchold);
+    snprintf(synchold + strlen(synchold), sizeof synchold - strlen(synchold), "/synchold");
+    touch_file(synchold);
+    if (unlink(hold) != 0)
+        die("unlink %s", hold);
+    sleep(5); /* the Raft leader sends the work again every second or two; the server's line below proves that it had begun */
+    if (ecb_ec_parts(L, num) < 2)
+        die("convstop: a step was applied before the replica had its marker");
+    for (int i = 0; i < 3; i++)
+        if (i != L)
+            pause_server(i, 1);
+    signal_child(pids[L], SIGTERM);
+    const uint64_t t0 = now_ms();
+    rc = await_exit(L, 30000); /* THE CHECK: below isr_lag_ms */
+    if (rc < 0)
+        die("convstop: server %d does not stop: its conversion still waits for the replicas", L);
+    if (rc != 0)
+        die("convstop: server %d did not stop cleanly on SIGTERM (status %d)", L, rc);
+    printf("  1. stopped in %" PRIu64 " ms while the conversion waited for silent replicas\n", now_ms() - t0);
+    if (!log_has(L, "a conversion's step has not ended"))
+        die("convstop: no step of the conversion was waiting when server %d stopped: this run shows nothing", L);
+
+    /* 3. all of them back: the marker commits or is cut, the conversion ends and no row is lost */
+    if (unlink(synchold) != 0)
+        die("unlink %s", synchold);
+    for (int i = 0; i < 3; i++)
+        if (i != L)
+            pause_server(i, 0);
+    const int via = L == 0 ? 1 : 0;
+    start(L);
+    for (uint64_t t1 = now_ms();; usleep(200000)) {
+        if (vol_rec(via, "csvol", &mv) && mv.conv.phase == META_CONV_NONE && mv.redundancy == META_RED_REPLICAS &&
+            mv.nstripe == 0 && mv.leader != 0)
+            break;
+        if (now_ms() - t1 > 120000)
+            die("convstop: the conversion did not end after the restart (phase %u, nstripe %u)", mv.conv.phase, mv.nstripe);
+    }
+    bkc_same(server_of(mv.leader), "cs.one", &q, "convstop, converted");
+    printf("  2. started again: the conversion ended, the rows are the same\n");
+    stop_all();
+#endif
+}
+
 /* ---- Helpers and scenario for scen_salvagebackup (P3 p3-salvage, §14.3, D21) ---- */
 #ifdef TSDB_EC
 struct sb_hash_acc {
@@ -54867,7 +54990,7 @@ int main(int argc, char **argv)
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring}, {"gonetarget", scen_gonetarget},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
                {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade},
-               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"salvagebackup", scen_salvagebackup}, {"storagegw", scen_storagegw}, {"clusterui", scen_clusterui}, {"iostat", scen_iostat}, {"coordinator", scen_coordinator}};
+               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"convstop", scen_convstop}, {"salvagebackup", scen_salvagebackup}, {"storagegw", scen_storagegw}, {"clusterui", scen_clusterui}, {"iostat", scen_iostat}, {"coordinator", scen_coordinator}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

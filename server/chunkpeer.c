@@ -49,7 +49,7 @@ int chunkpeer_mutant_parse(const char *name)
 {
     static const char *const names[] = {"none",        "ownepoch",   "nosumcmp",   "staleraise",     "delbeforegc",
                                         "sticky",      "unsuredown", "hedgeall",   "noavoid",        "hedgecorrupt",
-                                        "readfromfilling"};
+                                        "readfromfilling", "convstop"};
     for (size_t i = 0; i < sizeof names / sizeof *names; i++)
         if (!strcmp(name, names[i]))
             return (int)i;
