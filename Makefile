@@ -1724,7 +1724,7 @@ settings-mutants: $(B)/test_meta_mut $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(if
 	    TSDB_CLI=$(B)/tsdb $(if $(filter Darwin,$(UNAME_S)),,OUTAGEFS_LIB=$(B)/liboutagefs.so )./$(B)/test_cluster @D@ settings
 # R13 (r13-fill) per-disk fill marks, per-volume FULL scope, early retired release and merge hold mutants (TSDB_DISKS_MUTANT)
 diskfill-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
-	$(MUT) --name diskfill --uring --list "fullall fullmergeon$(if $(EC_OBJ), fullnorelease)" -- env TSDB_DISKS_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	$(MUT) --name diskfill --uring --list "waldecimal fullall fullmergeon$(if $(EC_OBJ), fullnorelease)" -- env TSDB_DISKS_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ diskfill
 
 # TIERS catalog, db_id binding, device isolation and crashfs mutants (src/tiers.c, src/volumes.c, tests/test_tiers.c)

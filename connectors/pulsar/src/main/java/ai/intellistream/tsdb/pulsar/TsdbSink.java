@@ -96,7 +96,8 @@ public class TsdbSink implements Sink<GenericObject> {
          * cumulatively: a skipped record, or one whose shard is faster, acknowledges every earlier record still
          * waiting for tsdb, and a crash then loses those. ATMOST_ONCE acknowledges before the sink has the record.
          * MANUAL leaves the acknowledgements to code the sink is not. Nothing is gained by any of them: tsdb's
-         * acknowledgement means durable and writes are idempotent, so at-least-once costs nothing. */
+         * acknowledgement means durable, and a repeated write changes nothing in a series with unique timestamps (all
+         * that the sink creates; README "Nothing is lost" names the exception). */
         ProcessingGuarantees g = rc != null ? rc.getProcessingGuarantees() : null;
         if (g != null && g != ProcessingGuarantees.ATLEAST_ONCE)
             throw new IllegalArgumentException("the tsdb sink runs only with --processing-guarantees ATLEAST_ONCE (the "
@@ -104,8 +105,8 @@ public class TsdbSink implements Sink<GenericObject> {
                             ? " (its cumulative acknowledgements could take messages off Pulsar before tsdb has them)"
                             : g == ProcessingGuarantees.ATMOST_ONCE
                                     ? " (it acknowledges messages before tsdb has them)" : "")
-                    + ": tsdb writes are idempotent (one value per series and time, the last written), so a "
-                    + "redelivered message changes nothing and ATLEAST_ONCE loses nothing");
+                    + ": ATLEAST_ONCE loses nothing, and a redelivered message changes nothing in a series that "
+                    + "keeps one value per time (every series the sink creates)");
         boolean ordered = rc != null && (Boolean.TRUE.equals(rc.getRetainOrdering())
                 || Boolean.TRUE.equals(rc.getRetainKeyOrdering()));
         boolean runtimeDeadLetter = rc != null && rc.getDeadLetterTopic() != null && !rc.getDeadLetterTopic().isEmpty();

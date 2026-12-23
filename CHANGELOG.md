@@ -48,6 +48,9 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
 - `tsdb_query_opts` and `tsdb_multi_query` grow (ABI 10): recompile what links libtsdb.
 - Rust: `QueryOpts` has a new public field `filter`; build it with `QueryOpts::asc()`, `QueryOpts::desc()` or
   `..Default::default()`. Java: the record `QueryOptions` has a fourth component, `filter`.
+- **Grouping by local day, week, month or year is faster**, about 3 to 7 times in our benchmark. Such a query first looks for the
+  newest row of the series, and it used to decode a large block of rows for that; now it begins with a small one. Any query
+  with a small limit that reads from the newest row backwards gains the same way. The answers are the same.
 
 ### Fixed
 
@@ -175,6 +178,14 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   settle replaced for a day (`settle_keep_s`), as a second copy to fall back on. After a restart it deleted at once those
   that it had already compared with the settled data, because it worked out their time before it had set its clock. No rows
   were lost by this.
+- **The disk numbers called old log files "young data"** (clusters). `tsdb_disk_bytes` on the metrics port splits a disk's use
+  by kind, and `retained` is the part of the log that is kept for the other servers. The numbers in the file names are
+  hexadecimal; files with a letter in their number were not recognized and counted as `young` instead. Only the split was
+  wrong: the marks at which a disk counts as filling or full use the total.
+- **Python: asking a pool for its size could stop the whole program.** `pool.connections` and `repr(pool)`, called while another
+  thread closed the pool and a third had a query running, kept every Python thread waiting until that query was done.
+- **Pulsar sink, the README:** it said that a message delivered twice is always harmless. That is so for the series that the sink
+  creates. A series made beforehand without unique timestamps counts such a point twice.
 - **Built from source:** `make` in a directory that already held an older build could leave parts of `tsdbd` as they were, and
   the server then took good erasure-coded data for damaged. `make` now compiles those parts again when a header of the
   engine changes; for a `tsdbd` built that way before, run `make clean` once.

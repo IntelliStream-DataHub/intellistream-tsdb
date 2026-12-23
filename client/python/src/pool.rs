@@ -185,8 +185,10 @@ impl Pool {
 
     /// Number of connections.
     #[getter]
-    fn connections(&self) -> usize {
-        self.pool.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, tc::Pool::size)
+    fn connections(&self, py: Python<'_>) -> usize {
+        // without the GIL, like every other use of this lock: a close() that waits for a running query makes new
+        // readers wait too, and a wait with the GIL held stops every thread of the process until that query ends
+        py.detach(|| self.pool.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, tc::Pool::size))
     }
 
     /// Closes every connection; later calls raise TsdbError (ERR_IO).
@@ -206,8 +208,8 @@ impl Pool {
         false
     }
 
-    fn __repr__(&self) -> String {
-        format!("Pool({:?}, connections={})", self.addr, self.connections())
+    fn __repr__(&self, py: Python<'_>) -> String {
+        format!("Pool({:?}, connections={})", self.addr, self.connections(py))
     }
 
     /// Runs many raw float32 queries over the connections at once.

@@ -608,6 +608,8 @@ int disks_mutant_parse(const char *name)
         return DISKS_MUT_ADOPT_LOGDIR;
     if (strcmp(name, "adoptnorebind") == 0)
         return DISKS_MUT_ADOPT_NOREBIND;
+    if (strcmp(name, "waldecimal") == 0)
+        return DISKS_MUT_WALDECIMAL;
     return -1;
 }
 
@@ -4449,13 +4451,20 @@ static int has_suffix(const char *s, const char *suf)
     return sl >= fl && strcmp(s + sl - fl, suf) == 0;
 }
 
+/* The number of a WAL segment, wal_<16 hex digits>.log (wal_name). It was read as decimal: a name with a digit from a to
+ * f was then no segment at all, and what the volume keeps of its log for the replicas counted as young data. */
 static int parse_wal_seq(const char *name, uint64_t *seq_out)
 {
-    if (strncmp(name, "wal_", 4) != 0 || !has_suffix(name, ".log"))
+    if (!wal_file_name(name))
         return 0;
     char *end = NULL;
+    int base = 16;
+#ifdef TSDB_TEST_HOOKS
+    if (disks_mutant() == DISKS_MUT_WALDECIMAL)
+        base = 10;
+#endif
     errno = 0;
-    unsigned long long v = strtoull(name + 4, &end, 10);
+    unsigned long long v = strtoull(name + 4, &end, base);
     if (errno != 0 || !end || strcmp(end, ".log") != 0)
         return 0;
     *seq_out = (uint64_t)v;

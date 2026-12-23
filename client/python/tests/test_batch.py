@@ -268,6 +268,65 @@ def test_pool_replaces_a_broken_connection(server, client):
 
 
 
+class HoldProxy(Proxy):
+    """A proxy that keeps the server's answers back while `go` is not set."""
+
+    def __init__(self, port):
+        self.go = threading.Event()
+        self.go.set()
+        super().__init__(port)
+
+    def pipe(self, x, y):
+        try:
+            while d := x.recv(65536):
+                self.go.wait()
+                y.sendall(d)
+        except OSError:
+            pass
+
+
+@pytest.mark.parametrize("look", [lambda p: p.connections, repr], ids=["connections", "repr"])
+def test_pool_size_never_stops_the_other_threads(server, client, look):
+    """pool.connections waited for a close(), which waits for a running query, and held the GIL meanwhile."""
+    ids, _, _ = fill(client)
+    proxy = HoldProxy(server.port)
+    ticks, stop, seen = [0], threading.Event(), []
+
+    def tick():
+        while not stop.wait(0.005):
+            ticks[0] += 1
+
+    def query():
+        try:
+            pool.query_raw_many([ids[0]])
+        except TsdbError:  # with the bug the answer comes too late: nothing could let it through
+            pass
+
+    def size():
+        n, t = ticks[0], time.monotonic()
+        look(pool)
+        seen.append((ticks[0] - n, time.monotonic() - t))
+
+    try:
+        pool = Pool("127.0.0.1", proxy.port, 1, timeout=5, retry=0)
+        proxy.go.clear()
+        threads = [threading.Thread(target=f, daemon=True) for f in (tick, query, pool.close, size)]
+        for t in threads:
+            t.start()
+            time.sleep(0.3)  # the query is on its way, then the close waits for it, then the size is asked for
+        proxy.go.set()
+        for t in threads[1:]:
+            t.join(60)
+            assert not t.is_alive()
+        ran, took = seen[0]
+        # a tick every 5 ms, so hundreds in a second; one or two pass before the GIL is taken for good, bug or not
+        assert took < 1 or ran >= 20, f"the other threads stood still: {ran} ticks in the {took:.1f} s of the call"
+    finally:
+        stop.set()
+        proxy.go.set()
+        proxy.close()
+
+
 def test_module_exports():
     assert tsdb_client.Pool is Pool and tsdb_client.BucketsMany is BucketsMany
 

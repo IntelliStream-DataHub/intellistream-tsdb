@@ -39791,6 +39791,41 @@ static void scen_diskfill(void)
     await_view(0, p_member_disks, &w1, "diskfill: node 1 disks");
     await_view(0, p_member_disks, &w2, "diskfill: node 2 disks");
 
+    /* 0. A volume's log segments: the newest is young data, the older ones are `retained` (kept for the replicas).
+     * Their numbers are hexadecimal; read as decimal, the ones with a letter counted as young. Planted in a set-aside
+     * directory, before the first volume, so that nothing else on the disk is retained. */
+    {
+        char pd[PATH_MAX + 32], pf[PATH_MAX + 96], mb[131072], key[160];
+        static const struct {
+            unsigned seq;
+            int size;
+        } seg[] = {{0x9, 100}, {0xa, 2000}, {0xf, 30000}, {0x10, 400000}};
+        snprintf(pd, sizeof pd, "%s/v9.stale-1", d0b);
+        if (mkdir(pd, 0755) != 0)
+            die("diskfill: mkdir %s: %s", pd, strerror(errno));
+        for (size_t i = 0; i < sizeof seg / sizeof seg[0]; i++) {
+            snprintf(pf, sizeof pf, "%s/wal_%016x.log", pd, seg[i].seq);
+            int fd = open(pf, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+            if (fd < 0 || ftruncate(fd, seg[i].size) != 0 || close(fd) != 0)
+                die("diskfill: %s: %s", pf, strerror(errno));
+        }
+        snprintf(key, sizeof key, "\ntsdb_disk_bytes{store=\"%s\",class=\"nvme\",use=\"retained\"} ", hex_b);
+        int64_t kept = -1;
+        for (uint64_t t0 = now_ms(); kept != 32100; usleep(100000)) {
+            metrics_get(mport0, mb, sizeof mb);
+            metrics_find_i64(mb, key, &kept);
+            if (now_ms() - t0 > 10000)
+                die("diskfill: segments 9, a, f and 10 of 100, 2000, 30000 and 400000 bytes: %" PRId64
+                    " bytes counted as retained, not 32100", kept);
+        }
+        for (size_t i = 0; i < sizeof seg / sizeof seg[0]; i++) {
+            snprintf(pf, sizeof pf, "%s/wal_%016x.log", pd, seg[i].seq);
+            unlink(pf);
+        }
+        if (rmdir(pd) != 0)
+            die("diskfill: rmdir %s: %s", pd, strerror(errno));
+    }
+
     /* Create V1 (EC 2+1 under TSDB_EC, else replicas=3) ensuring node 0 holds a replica of V1, then V2 (replicas=3)
      * so node 0 holds V1 on one NVMe disk (full_dir) and V2 on its second NVMe disk (free_dir). */
     uint32_t v1 = 0, v2 = 0;

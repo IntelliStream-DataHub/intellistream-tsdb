@@ -15,9 +15,11 @@ What it promises:
   With `--wal-sync-ms N` or `--no-fsync` tsdbd confirms inserts before they are
   on disk, and a crash of its host can lose points the sink has already
   acknowledged: run tsdbd behind this sink without those options. If the sink, tsdbd or Pulsar crashes, unacknowledged messages are delivered
-  again. Writing a point twice is harmless: tsdb keeps one value per series and
-  time, the last one written (but see the request timeout below for rewrites
-  of the same key).
+  again. For the series the sink creates itself, writing a point twice is
+  harmless: they keep one value per time, the last one written (but see the
+  request timeout below for rewrites of the same key). **A series that somebody
+  created before the sink used it, without the unique timestamps setting
+  (`--unique-ts`), keeps every row**, so a repeated point counts twice there.
 - **Order per series.** Points of one series are written in the order Pulsar
   delivered them, so a correction (same series and time, new value) wins over
   the value it corrects. A batch that fails is retried as it is, never
@@ -99,9 +101,9 @@ array of points, or one series with arrays: `{"series": "s", "ts": [1, 2],
    skips, or one whose connection was faster) would also take earlier messages
    off Pulsar that tsdb does not have yet, and a crash would lose them. With
    `ATMOST_ONCE` Pulsar acknowledges a message before tsdb has it. Nothing is
-   gained by either: tsdb confirms only what is on disk and keeps the last value
-   written per series and time, so a message delivered twice changes nothing,
-   and at-least-once loses nothing.
+   gained by either: tsdb confirms only what is on disk, so at-least-once loses
+   nothing, and a message delivered twice changes nothing in a series that keeps
+   one value per time (every series the sink creates).
 
 Note: the Pulsar 5.0 announcement says the v4 subscription types (Shared,
 Key_Shared, Failover, Exclusive) remain supported next to scalable topics;
@@ -213,7 +215,8 @@ not go to the dead-letter topic. If a message holds several points (the
 dropped. So the instances together must cover all series: when two sinks read the
 same topic, a series that neither of them takes is lost without an error. Give
 each series to exactly one instance (two instances that both take it would write
-it twice, which is harmless but wasteful). The sink counts what it drops in
+it twice: wasteful, and wrong for a series that keeps several rows per time,
+which would count it double). The sink counts what it drops in
 `tsdb_skipped_records` and `tsdb_skipped_points` and writes a log line the first
 time, and again at 10, 100, 1000... dropped points, with an example name, so a
 wrong selection is easy to see.

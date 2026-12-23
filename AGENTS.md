@@ -1029,7 +1029,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `tsdb_disk_bytes{store,class,use}`, `tsdb_disk_size_bytes{store,class}`, `tsdb_volume_full{volume}`, local
   `disk.<id>.*` / `vol.<N>.early_releases` / `vol.<N>.merges_held` and Raft leader `cluster.disks.<class>.*` in STATUS.
   Tests: `test_chunksrv` (`test_fill_mark`), `test_cluster diskfill`, `make diskfill-mutants`
-  (`TSDB_DISKS_MUTANT`: `fullall fullmergeon fullnorelease`).
+  (`TSDB_DISKS_MUTANT`: `waldecimal fullall fullmergeon fullnorelease`).
   R13 `r13-dev` (E12, E27, E54, `docs/design-cluster-data.md` §5.5, §15.6, `PLAN.md` D6/D19): per-disk `DOWN`/`OUT`
   timers on the Raft leader (`server/cluster.c` `propose_disks`, respecting `hold_until_ms`, mass-OUT guard,
   `failstop_out_s`, `rebuild_after_s`, and immediate `OUT` on `HBS_DISK_DF_DAMAGED` from `r12-chunk` daily damage >
