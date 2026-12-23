@@ -28,6 +28,9 @@
  * does remember whom it was told to drop, B for a cancel, and never asks a leaving member back into the ISR. So a Raft
  * leader that resumes a move whose B is not in the ISR says every second that nobody leaves, or the move would wait for
  * B for ever (Specular's D-36, test_cluster moveforget).
+ * A cancel gives way when it can not end: B is in the ISR and A is not, and A's server is out of the cluster. A does
+ * not come back, so the ISR without B never has its old size again. The move then goes on and removes A (Specular's
+ * D-38, test_cluster movecanceldead).
  *
  * Crash points (crashpt.h): move-added when this Raft leader first sees the move's REPLICA_ADD applied, move-shrunk
  * when it first sees A out of the ISR, before its REMOVE is proposed.
@@ -37,7 +40,7 @@
  * (only moves this Raft leader started are driven: the record's `replaces` is forgotten after an election),
  * moveremovebeforeshrink (REMOVE of A while it is in the ISR: meta refuses it), moveleaderfirst (REMOVE of the
  * leader's replica without a transfer: refused by meta), movenominisr (DROP_MEMBER with min_isr 0), movekeepleave (a
- * resumed move does not say that nobody leaves).
+ * resumed move does not say that nobody leaves), movekeepcancel (a cancel never gives way).
  *
  * A move this Raft leader proposed is in g_mv before its REPLICA_ADD applies: until the record shows it (`seen`) the
  * duty does not take a record without it for the move's end, and after ADD_WAIT_NS unseen the entry goes as "not
@@ -76,7 +79,8 @@ enum {
     MM_REMOVEBEFORESHRINK,
     MM_LEADERFIRST,
     MM_NOMINISR,
-    MM_KEEPLEAVE
+    MM_KEEPLEAVE,
+    MM_KEEPCANCEL
 };
 static int mv_mutant(void)
 {
@@ -91,6 +95,7 @@ static int mv_mutant(void)
             : !strcmp(e, "moveleaderfirst")        ? MM_LEADERFIRST
             : !strcmp(e, "movenominisr")           ? MM_NOMINISR
             : !strcmp(e, "movekeepleave")          ? MM_KEEPLEAVE
+            : !strcmp(e, "movekeepcancel")         ? MM_KEEPCANCEL
                                                    : MM_NONE;
         if (m != MM_NONE)
             cl_say("MUTANT %s (tests only)", e);
@@ -262,6 +267,15 @@ static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
         m->joined = 1;
         cl_say("volume %" PRIu32 ": node %" PRIu32 " joined the ISR (version %" PRIu64 "); the ISR keeps at least %"
                PRIu32 " members without node %" PRIu32, v->number, m->b, v->isr_version, m->min_isr, m->a);
+    }
+    if (m->cancel && b_in && !meta_volume_in_isr(v, m->a) && mut != MM_KEEPCANCEL) {
+        const struct meta_member *ma = meta_member(cl_meta(), m->a);
+        if (!ma || ma->state >= META_OUT) { /* OUT or DESTROYED: a does not come back to make up b's place in the ISR */
+            m->cancel = 0, m->sent_ns = 0, m->said_shrunk = 0;
+            cl_say("volume %" PRIu32 ": the cancel of the move from node %" PRIu32 " to node %" PRIu32
+                   " is dropped: node %" PRIu32 " is out of the cluster and node %" PRIu32
+                   " has the volume's data (the move finishes)", v->number, m->a, m->b, m->a, m->b);
+        }
     }
     uint32_t out = m->cancel ? m->b : m->a;
     if (m->cancel && !b_in) {

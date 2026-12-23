@@ -392,6 +392,19 @@ resumed move whose B is not in the ISR therefore sends DROP_MEMBER{0}, nobody le
 0.13.0 did not, and the volume kept its extra copy and its move for ever, with no other move or balancing of it.
 `test_cluster moveforget`, mutant `movekeepleave`.
 
+*A cancel whose old member dies* (Specular's D-38). A cancel after B joined takes B out of the ISR again, and like
+every shrink of a move only while that keeps `min_isr` members, the size before B joined. When A dies meanwhile, it
+falls out of the ISR and does not come back, so the ISR without B never has that size again. Once A is OUT or
+DESTROYED and B is in the ISR, the cancel is dropped, with a line in the log, and the move finishes: B is as good a
+copy as any, and A's slot is what it was to fill. While A is only DOWN the cancel waits: it may come back.
+`test_cluster movecanceldead`, mutant `movekeepcancel`.
+
+*Open: a resumed move that the ISR's size holds up* (Specular's D-18 and the first case of D-38). A Raft leader that
+resumes a move after B joined takes the replication factor for `min_isr`. If another member was away before the move
+began and stays away, the ISR without A never has that size, and the move (or a cancel, the same way) waits until that
+member is back or replaced. No copy is lost by it: every member that is up is in sync, and only the end of the move is
+late. Taking a smaller size would break the promise that a move never leaves fewer copies in sync than there were.
+
 ### 3.3 Routing and names
 
 - **By id**: the volume number is `TSDB_SID_VOLUME(id)`; TOPOLOGY says who leads it. Nothing else is needed.

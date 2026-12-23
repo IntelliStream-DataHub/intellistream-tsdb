@@ -580,11 +580,12 @@ cgroup, so `nice` does not keep your work out of its way.
   ADD of B with `replaces` A, wait for B in the ISR noting `min_isr`, a transfer first when A leads, DROP_MEMBER to the
   volume leader (`rset.c` -> `repl_leave(core, A, min_isr)`), REMOVE of A; resumed from the record by a new Raft leader;
   STATUS's `moves` counters and lines; crash points `move-added`, `move-shrunk`; TSDB_CLUSTER_MUTANT `moveshrinkfirst
-  movenoreplaces moveremovebeforeshrink moveleaderfirst movenominisr movekeepleave`, `make move-mutants` (tests/move_mutants.sh);
-  `test_cluster move|movelag|moveleader|moverep0|moveraft|movekill|movecancel|moveforget|moveold`, which follow every record of the volume
+  movenoreplaces moveremovebeforeshrink moveleaderfirst movenominisr movekeepleave movekeepcancel`, `make move-mutants` (tests/move_mutants.sh);
+  `test_cluster move|movelag|moveleader|moverep0|moveraft|movekill|movecancel|moveforget|movecanceldead|moveold`, which follow every record of the volume
   through `vol_trace` and require the ISR without A never smaller than before B joined; hooks TSDB_CMOVE_TEST
   `hold_remove=PATH`, `hold_shrink=PATH`; a cancel lives in its Raft leader's memory only, so one that resumes a move tells the volume
-  leader every second that nobody leaves until B is in the ISR); jepsen-cluster's `churn` nemesis moves kvr's replicas at random (the same ISR check over every node's voltrace when it runs alone). Users are the metadata group's: `tsdb cluster user ...`, logins on every member
+  leader every second that nobody leaves until B is in the ISR; it is dropped, and the move finishes, when A is OUT and only B is in
+  the ISR); jepsen-cluster's `churn` nemesis moves kvr's replicas at random (the same ISR check over every node's voltrace when it runs alone). Users are the metadata group's: `tsdb cluster user ...`, logins on every member
   (Login and rights, below; docs/cluster-preview.md "Logins"). `tests/test_meta.c`: the state machine and a simulator of it under real Raft cores (`make meta-soak`
   for thousands of seeds; `make meta-mutants` plants bugs in meta.c and requires test_meta (its unit tests or the simulator's checker) to catch each);
   `tests/test_cluster.c`: tsdbd end to end (init, node add, leader killed, restart, witness, flags, retired, stalled

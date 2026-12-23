@@ -97,8 +97,9 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   server that leads the cluster's metadata knows that `tsdb cluster volume move` was cancelled. If it died before the
   cancel was done, the next one went on with the move, as documented, but the volume's leader still kept the new copy
   out of the up-to-date copies as it had been told. So the move never ended, and the cluster could not move or balance
-  that volume again until an operator cancelled once more. The order is now taken back and the move finishes (found in a
-  review with Specular).
+  that volume again until an operator cancelled once more. The order is now taken back and the move finishes. The same
+  happened when the server that was to keep its copy died while the move was being cancelled: the cancel waited for that
+  copy. Once the server counts as lost, the cancel is now dropped and the move finishes (found in a review with Specular).
 - **A server that was cut off for a while could stop one of its volumes until it was restarted** (clusters, 0.11.0 to 0.13.0).
   It happened when it had led the volume, and the others elected a new leader and replaced one more copy of the volume while
   it was away. Coming back it heard of both at once and took that for damage. No data was lost, but the volume was one copy
