@@ -2437,8 +2437,12 @@ static void rep_setup(void)
         /* The leader promotes itself once its EPOCH marker commits. Before the workload starts a member that has not yet
          * heard the leader (a slow start of many nodes) may report it unreachable and the group moves the leadership
          * (PLANNED): MOVED, or no answer from the old leader, then re-reads the record and goes to the new leader, within
-         * the same bound. A setup that cannot create its series in 30 s is a harness failure (2), not a wrong answer. */
-        for (int64_t t1 = now_ms();; usleep(100000)) {
+         * the same bound. A setup that cannot create its series in 30 s is a harness failure (2), not a wrong answer;
+         * so is one whose leader changes again and again (its peer links never came up), after 3 minutes in all: with
+         * the 30 s alone, which every new leader gets, such a run sat here for hours and said nothing. */
+        int64_t t0 = now_ms();
+        int nlead = 0;
+        for (int64_t t1 = t0;; usleep(100000)) {
             tsdbc *c = NULL;
             tsdb_sid sid = 0;
             rc = connect_node(rep_leader, 1, &c);
@@ -2451,11 +2455,14 @@ static void rep_setup(void)
                     hist_sid[i] = sid;
                 break;
             }
-            if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_MOVED) || now_ms() - t1 > 30000)
-                die(2, "kv setup: cannot create %s in kvr on its leader (node %d): %s", names[i], rep_leader,
-                    tsdbc_strerror(rc));
-            if (rep_leader_refresh())
+            if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_MOVED) ||
+                now_ms() - t1 > 30000 || now_ms() - t0 > 180000)
+                die(2, "kv setup: cannot create %s in kvr on its leader (node %d, %d leader changes in %lld s): %s",
+                    names[i], rep_leader, nlead, (long long)(now_ms() - t0) / 1000, tsdbc_strerror(rc));
+            if (rep_leader_refresh()) {
                 t1 = now_ms(); /* a new leader: its own 30 s for its promotion */
+                nlead++;
+            }
         }
         if (i == 0)
             rep_setup_move();

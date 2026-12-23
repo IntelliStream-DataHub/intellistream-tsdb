@@ -223,6 +223,9 @@ struct pl_cfg {
 struct peerlink *peerlink_new(const struct pl_cfg *cfg);
 /* Process-wide RDMA upgrade configuration (tsdbd sets before starting peerlinks; tests override via pl_cfg.has_rdma). */
 void peerlink_set_rdma(const struct pl_rdma_cfg *cfg);
+/* The number of other servers this one has links to (the cluster's members but the destroyed ones; the cluster thread
+ * says it whenever the member list changes): the process-wide pools are divided among that many (plr_pool_expect). */
+void peerlink_rdma_expect(uint32_t npeers);
 /* Thread-safe snapshot of the process-wide RDMA setup (for monitoring UI). */
 struct pl_rdma_status {
     int set;         /* 1 after peerlink_set_rdma(non-NULL), 0 before or after peerlink_set_rdma(NULL) */
@@ -502,6 +505,8 @@ enum {
     PL_MUT_STOPJOBS = 41,         /* a stopped link keeps its queued bulk jobs (and their files) and takes new ones */
     PL_MUT_RDMA_GONOEOF = 42,     /* an acceptor in UP_A_WAIT_GO that stops drains its queue pair before the EOF */
     PL_MUT_RDMA_GONOBYTE = 43,    /* an acceptor whose upgrade failed in UP_A_WAIT_GO closes without the failure byte */
+    PL_MUT_RDMA_EAGERREDIAL = 44, /* a connection that ended before it was up resets the redial gap */
+    PL_MUT_RDMA_SAYALL = 45,      /* every refused upgrade writes its lines */
 };
 /* Queues any frame type (a link's own ones too) on an open link, for the tests that play a peer that holds the secret
  * and misbehaves. */

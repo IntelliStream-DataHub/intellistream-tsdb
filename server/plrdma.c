@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +55,11 @@ enum { WR_RECV = 1, WR_SEND = 2, WR_MARK = 3 };
                                          __ATOMIC_RELAXED)
 #define ST_SET(c, f, v) __atomic_store_n(&(c)->st.f, (uint64_t)(v), __ATOMIC_RELAXED)
 
+/* the slots of a connection: data receives, control receives, sends */
+struct win {
+    uint16_t d, k, s;
+};
+
 struct plr_pool {
     const struct plr_ops *ops;
     struct plr_pool_cfg cfg;
@@ -67,6 +73,14 @@ struct plr_pool {
     pthread_mutex_t mu; /* a leaf: the free list and the counters */
     uint32_t *free, nfree, nslots, lost, conns;
     uint32_t res_slots, res_conns; /* slots/conns reserved by in-flight CM upgrades before plr_conn_new_cm_sized */
+    /* plr_pool_expect (under mu): the connections to come in all (0: nobody said), the same with the spare ones, and
+     * what each gets without taking from another: the pool divided by them, at most the configured window */
+    uint32_t expect, plan;
+    struct win share;
+    /* 0, or the share's data slots << 16 | send slots while the free slots do not cover the connections still to come:
+     * every connection above it gives slots back as they come free (retire_rx, shrink_tx). Written under mu, read by
+     * the links' threads without it. */
+    _Atomic uint64_t shrink_to;
     void (*on_free)(void *arg, const void *slot, size_t n);
     void *on_free_arg;
 #ifdef TSDB_TEST_HOOKS
@@ -314,6 +328,65 @@ static void *plr_pool_mmap(size_t bytes, int try_hugetlb, size_t *mmap_bytes_out
     return mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 }
 
+static uint32_t win_n(const struct win *w) { return (uint32_t)w->d + w->k + w->s; }
+
+static struct win win_def(const struct plr_pool *p)
+{
+    return (struct win){p->cfg.data_slots, p->cfg.ctl_slots, p->cfg.send_slots};
+}
+
+/* The smallest window a connection runs with: slow (a credit comes back for every message), but it runs. The control
+ * slots are never fewer than configured: an rdma_cm OFFER names the pool's number before the connection exists. */
+static struct win win_min(const struct plr_pool *p)
+{
+    return (struct win){p->cfg.data_slots < 2 ? p->cfg.data_slots : 2, p->cfg.ctl_slots, 2};
+}
+
+void plr_pool_shape(uint32_t mb, struct plr_pool_cfg *pc)
+{
+    pc->pool_bytes = (size_t)mb << 20;
+    if (mb <= 2) { /* under an 8 MiB memlock limit */
+        pc->slot = 2048;
+        pc->data_slots = 4;
+        pc->ctl_slots = 4;
+        pc->send_slots = 8;
+    } else if (mb < 16) {
+        pc->slot = 8192;
+        pc->data_slots = 6;
+        pc->ctl_slots = 4;
+        pc->send_slots = 10;
+    } else if (mb >= 1024) { /* 4 MiB window, 4x fewer work requests than 64 KiB */
+        pc->slot = 262144;
+        pc->data_slots = 16;
+        pc->ctl_slots = 4;
+        pc->send_slots = 16;
+    } else if (mb >= 256) { /* 3 MiB window */
+        pc->slot = 131072;
+        pc->data_slots = 24;
+        pc->ctl_slots = 4;
+        pc->send_slots = 24;
+    } else if (mb >= 128) { /* 1 MiB window */
+        pc->slot = 65536;
+        pc->data_slots = 16;
+        pc->ctl_slots = 4;
+        pc->send_slots = 16;
+    } /* else the default: 32 KiB x 12 */
+    if (mb >= 64)
+        pc->min_conns = 56; /* until plr_pool_expect says how many links there are: 7 peers x 8 kinds */
+}
+
+uint32_t plr_pool_mb_for(uint32_t conns)
+{
+    for (uint32_t mb = 64; mb < 65536; mb++) {
+        struct plr_pool p = {.cfg = PLR_POOL_CFG_DEFAULT};
+        plr_pool_shape(mb, &p.cfg);
+        struct win min = win_min(&p);
+        if (p.cfg.pool_bytes / p.cfg.slot / win_n(&min) >= conns)
+            return mb;
+    }
+    return 65536;
+}
+
 struct plr_pool *plr_pool_open(const struct plr_ops *ops, const struct plr_pool_cfg *cfg_in, char *err, size_t errlen)
 {
     if (!ops) {
@@ -465,51 +538,102 @@ void plr_pool_test_on_free(struct plr_pool *p, void (*fn)(void *arg, const void 
     p->on_free_arg = arg;
 }
 
-static int headroom_allows(const struct plr_pool *p, uint32_t avail, uint32_t used_conns, uint32_t want, uint32_t def)
+/* the window of each of n connections that divide the pool evenly, between the smallest and the configured one */
+static struct win win_share(const struct plr_pool *p, uint32_t n)
+{
+    struct win def = win_def(p), min = win_min(p);
+    uint32_t per = p->nslots / n;
+    if (per >= win_n(&def))
+        return def;
+    if (per <= win_n(&min))
+        return min;
+    uint32_t room = per - def.k, d = room * def.d / ((uint32_t)def.d + def.s);
+    if (d < min.d)
+        d = min.d;
+    if (room - d < min.s)
+        d = room - min.s;
+    return (struct win){(uint16_t)d, def.k, (uint16_t)(room - d < def.s ? room - d : def.s)};
+}
+
+/* under mu, after every change of the free slots, the connections or the expectation */
+static void pool_note(struct plr_pool *p)
+{
+    uint64_t to = 0;
+    uint32_t used = p->conns + p->res_conns, avail = p->nfree > p->res_slots ? p->nfree - p->res_slots : 0;
+    if (used < p->expect && avail < (uint64_t)(p->expect - used) * win_n(&p->share) && plrdma_mutant != PLR_MUT_NOSHRINK)
+        to = (uint64_t)p->share.d << 16 | p->share.s;
+    atomic_store_explicit(&p->shrink_to, to, memory_order_relaxed);
+}
+
+uint32_t plr_pool_expect(struct plr_pool *p, uint32_t conns, uint32_t spare, struct plr_pool_plan *plan)
+{
+    pthread_mutex_lock(&p->mu);
+    p->expect = plrdma_mutant == PLR_MUT_NOSHARE ? 0 : conns;
+    p->plan = conns + spare;
+    p->share = conns ? win_share(p, p->plan) : win_def(p);
+    pool_note(p);
+    struct win min = win_min(p);
+    uint64_t need = (uint64_t)conns * win_n(&min);
+    *plan = (struct plr_pool_plan){p->nslots, p->share.d, p->share.k, p->share.s};
+    uint32_t fits = p->nslots / win_n(&min);
+    pthread_mutex_unlock(&p->mu);
+    return need > p->nslots ? fits : conns;
+}
+
+/* May a connection take `want` slots, more than the `unit` every connection has a claim to? Only when the pool still
+ * holds a unit for each of the others (pools without an expectation: cfg.min_conns, 0 for no such claim). */
+static int headroom_allows(const struct plr_pool *p, uint32_t avail, uint32_t used_conns, uint32_t want, uint32_t unit)
 {
     if (avail < want)
         return 0;
-    if (!p->cfg.min_conns || plrdma_mutant == PLR_MUT_NOHEADROOM)
+    uint32_t claims = p->expect ? p->plan : p->cfg.min_conns;
+    if (!claims || plrdma_mutant == PLR_MUT_NOHEADROOM)
         return 1;
-    return (used_conns + 1) + (avail - want) / def >= p->cfg.min_conns;
+    return (used_conns + 1) + (avail - want) / unit >= claims;
 }
 
-static int pool_take_sized(struct plr_pool *p, uint32_t *out, uint32_t want, uint32_t def, int *took_def)
+/* The window of the next connection, under mu: what it asked for (*w) when the others keep theirs, else the share (or
+ * the configured window while nobody said how many come), and with an expectation set the smallest one when not even the
+ * share is free: a link on few slots beats a link that is refused, and the wider ones are giving slots back meanwhile
+ * (shrink_to). Its slots, or 0 when it is refused. */
+static uint32_t win_pick(const struct plr_pool *p, uint32_t avail, uint32_t used_conns, struct win *w)
 {
-    *took_def = 0;
+    struct win unit = p->expect ? p->share : win_def(p), min = win_min(p);
+    if (win_n(w) > win_n(&unit) && !headroom_allows(p, avail, used_conns, win_n(w), win_n(&unit)))
+        *w = unit;
+    if (avail < win_n(w) && p->expect)
+        *w = min;
+    return avail >= win_n(w) ? win_n(w) : 0;
+}
+
+/* *w: the window asked for, and on 0 the one taken; `out` has room for the larger of it and the configured one */
+static int pool_take(struct plr_pool *p, uint32_t *out, struct win *w)
+{
     pthread_mutex_lock(&p->mu);
     uint32_t avail = p->nfree > p->res_slots ? p->nfree - p->res_slots : 0;
-    uint32_t used_conns = p->conns + p->res_conns;
-    uint32_t take = 0;
-    if (want > def) {
-        if (headroom_allows(p, avail, used_conns, want, def)) {
-            take = want;
-        } else if (avail >= def) {
-            take = def;
-            *took_def = 1;
-        }
-    } else if (avail >= want) {
-        take = want;
-    }
+    uint32_t take = win_pick(p, avail, p->conns + p->res_conns, w);
     if (take) {
         for (uint32_t i = 0; i < take; i++)
             out[i] = p->free[--p->nfree];
         p->conns++;
+        pool_note(p);
     }
     pthread_mutex_unlock(&p->mu);
     return take ? 0 : -1;
 }
 
-static int pool_take_cm(struct plr_pool *p, uint32_t *out, uint32_t want, uint32_t def, uint32_t *res_slots)
+/* exactly `want` slots, which an OFFER or ACCEPT may have named already: res_slots, what was reserved for them */
+static int pool_take_cm(struct plr_pool *p, uint32_t *out, uint32_t want, uint32_t *res_slots)
 {
     uint32_t res = res_slots ? *res_slots : 0;
     pthread_mutex_lock(&p->mu);
     uint32_t other_res = res && p->res_slots >= res ? p->res_slots - res : p->res_slots;
     uint32_t other_conns = res && p->res_conns > 0 ? p->res_conns - 1 : p->res_conns;
     uint32_t avail = p->nfree > other_res ? p->nfree - other_res : 0;
+    struct win unit = p->expect ? p->share : win_def(p);
     int ok = avail >= want;
-    if (ok && want > def)
-        ok = headroom_allows(p, avail, p->conns + other_conns, want, def);
+    if (ok && !res && want > win_n(&unit)) /* a reservation passed this check when it was made */
+        ok = headroom_allows(p, avail, p->conns + other_conns, want, win_n(&unit));
     if (!ok) {
         pthread_mutex_unlock(&p->mu);
         return -1;
@@ -522,12 +646,14 @@ static int pool_take_cm(struct plr_pool *p, uint32_t *out, uint32_t want, uint32
         p->res_conns--;
         *res_slots = 0;
     }
+    pool_note(p);
     pthread_mutex_unlock(&p->mu);
     return 0;
 }
 
-/* the slots of a connection whose queue pair is gone (lost: a drain that did not finish keeps them out for good) */
-static void pool_give(struct plr_pool *p, const uint32_t *s, uint32_t n, int lost)
+/* Slots back to the pool: of a connection whose queue pair is gone (conns 1; lost: a drain that did not finish keeps
+ * them out for good), or some of a live one that nothing posted names any more (conns 0). */
+static void pool_give(struct plr_pool *p, const uint32_t *s, uint32_t n, int lost, uint32_t conns)
 {
     if (!lost && p->on_free)
         for (uint32_t i = 0; i < n; i++)
@@ -538,7 +664,8 @@ static void pool_give(struct plr_pool *p, const uint32_t *s, uint32_t n, int los
     else
         for (uint32_t i = 0; i < n; i++)
             p->free[p->nfree++] = s[i];
-    p->conns--;
+    p->conns -= conns;
+    pool_note(p);
     pthread_mutex_unlock(&p->mu);
 }
 
@@ -617,29 +744,20 @@ static int resolve_conn_slots(const struct plr_pool *p, uint16_t req_d, uint16_t
 uint32_t plr_pool_reserve_slots(struct plr_pool *p, uint16_t req_data, uint16_t req_ctl, uint16_t req_send,
                                 uint16_t *out_data, uint16_t *out_ctl, uint16_t *out_send)
 {
-    uint16_t d, k, s;
-    resolve_conn_slots(p, req_data, req_ctl, req_send, &d, &k, &s);
-    uint32_t want = (uint32_t)d + k + s;
-    uint32_t def = (uint32_t)p->cfg.data_slots + p->cfg.ctl_slots + p->cfg.send_slots;
-    uint32_t reserved = 0;
+    struct win w;
+    resolve_conn_slots(p, req_data, req_ctl, req_send, &w.d, &w.k, &w.s);
     pthread_mutex_lock(&p->mu);
     uint32_t avail = p->nfree > p->res_slots ? p->nfree - p->res_slots : 0;
-    uint32_t used_conns = p->conns + p->res_conns;
-    if (want > def && !headroom_allows(p, avail, used_conns, want, def)) {
-        d = p->cfg.data_slots;
-        k = p->cfg.ctl_slots;
-        s = p->cfg.send_slots;
-        want = def;
-    }
-    if (avail >= want) {
-        p->res_slots += want;
+    uint32_t reserved = win_pick(p, avail, p->conns + p->res_conns, &w);
+    if (reserved) {
+        p->res_slots += reserved;
         p->res_conns++;
-        reserved = want;
+        pool_note(p);
     }
     pthread_mutex_unlock(&p->mu);
-    *out_data = d;
-    *out_ctl = k;
-    *out_send = s;
+    *out_data = w.d;
+    *out_ctl = w.k;
+    *out_send = w.s;
     return reserved;
 }
 
@@ -654,6 +772,7 @@ void plr_pool_unreserve_slots(struct plr_pool *p, uint32_t reserved)
         p->res_slots = 0;
     if (p->res_conns > 0)
         p->res_conns--;
+    pool_note(p);
     pthread_mutex_unlock(&p->mu);
 }
 
@@ -765,6 +884,30 @@ static int post_sends(struct plr_conn *c, const struct plr_send_wr *wrs, int cou
             return i;
     }
     return count;
+}
+
+#define SLOT_GONE UINT32_MAX /* c->slots[i]: given back to the pool before the connection's end */
+
+/* A live connection gives slots back (pool->shrink_to). No message says so and none is needed: a data slot whose bytes
+ * were read is simply not posted again and its credit not returned, so the peer's window ends up smaller by one; the
+ * send slots are this side's own business. Every link hears a PING or a PONG a second, so an idle one shrinks too. */
+static void retire_rx(struct plr_conn *c, uint32_t i)
+{
+    pool_give(c->pool, &c->slots[i], 1, 0, 0);
+    c->slots[i] = SLOT_GONE;
+    c->D--; /* maybe_credit's quarter is of the slots still posted: of the old ring it might never be reached again */
+}
+
+static void shrink_tx(struct plr_conn *c, uint16_t s)
+{
+    /* The ring loses its tail once nothing in flight lies there. Strictly below: the ring must not come out full, or
+     * no next send would be signalled and nothing would ever free it. */
+    if (c->s_head + c->s_n >= s && plrdma_mutant != PLR_MUT_SHRINKLIVE) {
+        c->sig_every = 1; /* until then every send is signalled, so that the head passes every position */
+        return;
+    }
+    pool_give(c->pool, c->slots + c->R + s, (uint32_t)(c->S - s), 0, 0);
+    c->S = s;
 }
 
 static void complete(struct plr_conn *c, const struct plr_wc *w, int closing, uint16_t *rx_repost, int *nrx)
@@ -933,7 +1076,8 @@ static void maybe_credit(struct plr_conn *c)
 {
     if (c->err || c->ended || !c->started)
         return;
-    int dthr = c->D / 4 ? c->D / 4 : 1, cthr = plrdma_mutant == PLR_MUT_CTLSTORM ? 1 : (c->K / 2 ? c->K / 2 : 1);
+    int win = plrdma_mutant == PLR_MUT_OLDQUARTER ? c->R - c->K : c->D;
+    int dthr = win / 4 ? win / 4 : 1, cthr = plrdma_mutant == PLR_MUT_CTLSTORM ? 1 : (c->K / 2 ? c->K / 2 : 1);
     if (c->owed_data < dthr && c->owed_ctl < cthr)
         return;
     int *cr = plrdma_mutant == PLR_MUT_NOCTL ? &c->cr_data : &c->cr_ctl;
@@ -970,6 +1114,7 @@ static ssize_t rd_read_locked(struct plr_conn *c, void *out, size_t n)
     int nrx = 0;
     size_t got = 0;
     int full_slot = 1;
+    uint64_t to = 0;
     while (got < n) {
         if (!c->rq_n) {
             if (got && !full_slot)
@@ -996,6 +1141,13 @@ static ssize_t rd_read_locked(struct plr_conn *c, void *out, size_t n)
             full_slot = (s->len >= c->room);
             c->rq_head = (uint16_t)((c->rq_head + 1) % c->R);
             c->rq_n--;
+            to = atomic_load_explicit(&c->pool->shrink_to, memory_order_relaxed);
+            if (to && c->D > (uint16_t)(to >> 16) && !c->err && !was_ctl) {
+                retire_rx(c, i);
+                if (plrdma_mutant == PLR_MUT_SHRINKCREDIT)
+                    c->owed_data++;
+                continue;
+            }
             if (!c->err) {
                 rx_repost[nrx++] = i;
                 if (nrx == PLR_BATCH_MAX) {
@@ -1012,6 +1164,9 @@ static ssize_t rd_read_locked(struct plr_conn *c, void *out, size_t n)
     if (nrx > 0 && !c->err)
         repost_batch(c, rx_repost, nrx);
     if (got) {
+        c->sig_every = c->S / 4 ? c->S / 4 : 1;
+        if (to && c->S > (uint16_t)to && !c->err)
+            shrink_tx(c, (uint16_t)to);
         if (c->owed_data >= 2)
             maybe_credit(c);
         ST_ADD(c, bytes_in, got);
@@ -1364,13 +1519,22 @@ static int drain(struct plr_conn *c)
     return 1;
 }
 
+/* the slots a connection still has (retire_rx left holes) go back at its end */
+static void conn_give(struct plr_conn *c, int lost)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < (uint32_t)c->R + c->S; i++)
+        if (c->slots[i] != SLOT_GONE)
+            c->slots[n++] = c->slots[i];
+    pool_give(c->pool, c->slots, n, lost, 1);
+    c->have_slots = 0;
+}
+
 static void conn_release(struct plr_conn *c)
 {
-    uint32_t n = (uint32_t)c->R + c->S;
     if (c->qp) {
         if (plrdma_mutant == PLR_MUT_NODRAIN) {
-            pool_give(c->pool, c->slots, n, 0); /* the mutant: back before anything the queue pair holds came back */
-            c->have_slots = 0;
+            conn_give(c, 0); /* the mutant: back before anything the queue pair holds came back */
             c->ops->qp_free(c->qp);
             if (c->cm_id) {
                 c->cm_ops->destroy(c->cm_id);
@@ -1386,10 +1550,9 @@ static void conn_release(struct plr_conn *c)
             if (!ok)
                 fprintf(stderr,
                         "peerlink: rdma: a queue pair did not drain within %d ms: its %u slots stay out of the pool\n",
-                        plrdma_drain_ms, (unsigned)n);
+                        plrdma_drain_ms, (unsigned)c->D + c->K + c->S);
             if (c->have_slots)
-                pool_give(c->pool, c->slots, n, !ok);
-            c->have_slots = 0;
+                conn_give(c, !ok);
         }
     }
     if (c->cm_id) {
@@ -1397,7 +1560,7 @@ static void conn_release(struct plr_conn *c)
         c->cm_id = NULL;
     }
     if (c->have_slots)
-        pool_give(c->pool, c->slots, n, 0);
+        conn_give(c, 0);
     if (c->mu_init)
         pthread_mutex_destroy(&c->mu);
     free(c->slots);
@@ -1459,35 +1622,28 @@ struct plr_conn *plr_conn_new_sized(struct plr_pool *p, uint16_t data_slots, uin
     c->t.ops = &rd_ops;
     c->pool = p;
     c->ops = p->ops;
-    (void)resolve_conn_slots(p, data_slots, ctl_slots, send_slots, &c->D, &c->K, &c->S);
-    c->R = (uint16_t)(c->D + c->K);
-    c->sig_every = c->S / 4 ? c->S / 4 : 1;
-    uint32_t want_total = (uint32_t)c->R + c->S;
-    uint32_t def_total = (uint32_t)p->cfg.data_slots + p->cfg.ctl_slots + p->cfg.send_slots;
-    uint32_t alloc_slots = want_total > def_total ? want_total : def_total;
-    c->slots = malloc(sizeof *c->slots * alloc_slots);
+    struct win w, def = win_def(p);
+    (void)resolve_conn_slots(p, data_slots, ctl_slots, send_slots, &w.d, &w.k, &w.s);
+    c->slots = malloc(sizeof *c->slots * (win_n(&w) > win_n(&def) ? win_n(&w) : win_n(&def)));
     if (!c->slots) {
         snprintf(err, errlen, "RDMA: out of memory");
         conn_release(c);
         return NULL;
     }
-    int took_def = 0;
-    if (pool_take_sized(p, c->slots, want_total, def_total, &took_def) < 0) {
+    if (pool_take(p, c->slots, &w) < 0) { /* w: the smallest window that would have done */
         struct plr_pool_stats st;
         plr_pool_stats(p, &st);
         snprintf(err, errlen, "RDMA: the pool has %u free slots, a connection needs %u (cluster.peer.rdma.pool_mb)",
-                 (unsigned)st.free, (unsigned)(want_total > def_total ? def_total : want_total));
+                 (unsigned)st.free, (unsigned)win_n(&w));
         errno = ENOBUFS;
         conn_release(c);
         return NULL;
     }
-    if (took_def) {
-        c->D = p->cfg.data_slots;
-        c->K = p->cfg.ctl_slots;
-        c->R = (uint16_t)(c->D + c->K);
-        c->S = p->cfg.send_slots;
-        c->sig_every = c->S / 4 ? c->S / 4 : 1;
-    }
+    c->D = w.d;
+    c->K = w.k;
+    c->R = (uint16_t)(c->D + c->K);
+    c->S = w.s;
+    c->sig_every = c->S / 4 ? c->S / 4 : 1;
     c->have_slots = 1;
     c->rs = calloc(c->R, sizeof *c->rs);
     c->rq = calloc(c->R, sizeof *c->rq);
@@ -1663,8 +1819,7 @@ struct plr_conn *plr_conn_new_cm_sized(struct plr_pool *p, const struct plr_cm_o
         conn_release(c);
         return NULL;
     }
-    uint32_t def_total = (uint32_t)p->cfg.data_slots + p->cfg.ctl_slots + p->cfg.send_slots;
-    if (pool_take_cm(p, c->slots, (uint32_t)c->R + c->S, def_total, res_slots) < 0) {
+    if (pool_take_cm(p, c->slots, (uint32_t)c->R + c->S, res_slots) < 0) {
         struct plr_pool_stats st;
         plr_pool_stats(p, &st);
         snprintf(err, errlen, "RDMA CM: the pool has %u free slots, a connection needs %u (cluster.peer.rdma.pool_mb)",

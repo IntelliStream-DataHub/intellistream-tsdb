@@ -500,7 +500,16 @@ cgroup, so `nice` does not keep your work out of its way.
   RLIMIT_MEMLOCK), one RC queue pair per link connection with its own receive ring (data and control slots), SEND/RECV
   only, credits (a SEND never finds no posted receive; 4 to 255 control slots, fewer storm), WRITTEN = posted, completions on the completion channel's fd in
   the link's poll, the drain (error state, a marker, then destroy) before any slot goes back; `plr_ep_encode/decode` are
-  the numbers the upgrade exchanges over the TCP link. Every verb goes through `struct plr_ops`: `server/plrdma_dl.c`
+  the numbers the upgrade exchanges over the TCP link. The pool is divided by the links to come (design-rdma.md §4
+  "Shares"): `cluster.c`'s `copy_publish` tells it the number of other members (`peerlink_rdma_expect`, two links per
+  member and kind, both ends dial; one member's worth kept spare), a connection gets the window it asks for only while the
+  missing links' shares stay free, else its share, else 2 + ctl + 2 slots, and open connections above a new, smaller share
+  shrink in place: a read data slot is not posted again and its credit not returned (`retire_rx`), the send ring loses its
+  tail once nothing in flight lies there (`shrink_tx`; every send is signalled meanwhile). A slot leaves a connection only
+  there or after the drain. Without shares the links that come up last (LOG, BULK) are refused for good. A link that did
+  not get onto RDMA says so through `rdma_say` (the first line of a reason at once, then once a minute with a count), and
+  the dialer's pause between attempts goes back to its minimum only after a connection that came up.
+  Every verb goes through `struct plr_ops`: `server/plrdma_dl.c`
   fills it by dlopen of libibverbs (`NO_RDMA=1` leaves it out), `tests/plr_fake.h` is a fake fabric that checks
   ownership and flushes a failed queue pair asynchronously, as an HCA does. A connection whose queue pair failed
   writes one byte on its TCP anchor before closing it (`rd_close`): the dialer counts only failures, a bare EOF is a
@@ -515,7 +524,8 @@ cgroup, so `nice` does not keep your work out of its way.
   COMMIT's files to a non-ISR replica only while its link is up (`test_cluster shipdown`, mutant `shipdead`).
   `tests/test_plrdma.c` (mutants `writtencqe
   noctl ctlstorm pausectl nodrain unsigearly nocredit splitoff room crown norecvmark norearm anchorbyte nofailbyte
-  failbytealways closenoeof nolook errasexit gonoeof gonobyte noheadroom`;
+  failbytealways closenoeof nolook errasexit gonoeof gonobyte noheadroom noshare noshrink shrinkcredit shrinklive
+  oldquarter eagerredial sayall`;
   `--verbs-listen`/`--verbs-dial` run two hosts on real InfiniBand with `rnr_retry` 0, the numbers of design-rdma.md §3.6).
   `server/stagepool.[ch]`: the follower's stage workers of `repld.c`, one bounded pool per disk (a hung disk fills only
   its own; a full pool refuses the file and never stages it on the link thread; `tests/test_stagepool.c`, mutant

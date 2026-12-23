@@ -3043,6 +3043,12 @@ static void copy_publish(void)
         cur->pub.self == self)
         return;
     uint32_t nv = C.sm.nvolumes, nm = C.sm.nmembers;
+    /* the data links' threads dial from the copy published below: the RDMA pools must know by then how many links
+     * there will be (an OUT member may come back, a DESTROYED one never does) */
+    uint32_t others = 0;
+    for (uint32_t i = 0; i < nm; i++)
+        others += C.sm.members[i].id != self && C.sm.members[i].state < META_DESTROYED;
+    peerlink_rdma_expect(others);
     size_t bytes = sizeof(struct cc_snap) + (size_t)nv * sizeof(struct cluster_copy_vol) +
                    (size_t)nm * sizeof(struct cluster_copy_member);
     struct cc_snap *s = calloc(1, bytes);

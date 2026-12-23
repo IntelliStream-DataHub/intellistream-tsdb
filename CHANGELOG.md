@@ -54,6 +54,19 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
 
 ### Fixed
 
+- **Over InfiniBand or RoCE, some servers of a larger cluster could not replicate to each other** (clusters with
+  `--peer-rdma`, 0.11.0 to 0.13.0). Two servers have up to sixteen connections between them, and all of a server's RDMA
+  connections share one memory pool (`--peer-rdma-pool-mb`, 64 MiB). The first ones took as much as they liked until it
+  was empty, which could happen from 5 servers on (from 4 on with a pool of 256 MiB, whose pieces are larger). The
+  connections that came last, those that carry the writes to the other copies among them, got nothing for as long as the
+  others lived.
+  With `--peer-rdma on` such volumes took no writes, and each server tried again 20 times a second with two lines in its
+  log each time (148 MB in an hour and a half). With `auto` those connections stayed on TCP: everything worked, only slower,
+  and only the metric `tsdb_peer_rdma_fallbacks_total{reason="pool"}` said so. Every connection now gets its share of the
+  pool, and when servers are added the open connections give some of theirs back without being closed. The default pool
+  is enough for 17 servers; a larger cluster gets one line in the log that names the size to set. In a cluster of up to 3
+  servers nothing changes. A connection that cannot use RDMA is now tried again after a growing pause, up to two
+  seconds, and says so once a minute.
 - **A volume could stay one copy short for ever after two servers died** (clusters, 0.11.0 to 0.13.0). When a server is
   gone for good, the cluster copies its volumes to others. If the server that received such a copy died too before the
   copy was complete, it was never given up, because a copy was on its way to it: that volume, and every other volume with a

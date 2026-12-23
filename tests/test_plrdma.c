@@ -3931,6 +3931,346 @@ static void test_sized_windows(void)
     }
 }
 
+/* ------------------------------------------------------------------------------------------------- shares */
+
+static struct plr_pool_cfg shape_cfg(uint32_t mb)
+{
+    /* the slots per connection and in the pool of a pool of `mb` MiB, in slots of 1 KiB: the memlock limit of a test
+     * machine is 8 MiB, and nothing is sent here */
+    struct plr_pool_cfg c = PLR_POOL_CFG_DEFAULT;
+    plr_pool_shape(mb, &c);
+    c.rnr_retry = 0;
+    c.pool_bytes = c.pool_bytes / c.slot * 1024;
+    c.slot = 1024;
+    return c;
+}
+
+/* Every link of a cluster gets a queue pair, whatever order they come up in: 2 links of each of 8 kinds to every other
+ * server. Before plr_pool_expect the first links took the pool of a cluster of 7 servers and the logs' links, the last
+ * to come up, were refused for ever. */
+static void test_share(void)
+{
+    static const struct {
+        uint32_t mb, peers;
+        int fits; /* every link, at some window */
+    } t[] = {{64, 2, 1}, {64, 4, 1}, {64, 6, 1}, {64, 7, 1}, {128, 6, 1}, {256, 3, 1}, {256, 6, 1}, {1, 4, 1}, {1, 6, 0}};
+    char err[256];
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++)
+        for (int cm = 0; cm <= 1; cm++) {
+            struct pfk_fab *f = pfk_new();
+            struct plr_pool_cfg c = shape_cfg(t[i].mb);
+            struct plr_pool *p = plr_pool_open(&pfk_ops, &c, err, sizeof err);
+            CHECK(p != NULL);
+            if (!p) {
+                pfk_free(f);
+                continue;
+            }
+            uint32_t want = t[i].peers * 16;
+            struct plr_pool_plan pn;
+            uint32_t fits = plr_pool_expect(p, want, 16, &pn);
+            CHECK((fits == want) == t[i].fits);
+            if (!t[i].fits) { /* what the operator is told to set holds them */
+                uint32_t mb = plr_pool_mb_for(want);
+                struct plr_pool_cfg c2 = shape_cfg(mb);
+                CHECK(mb >= 64 && c2.pool_bytes / c2.slot / (2 + c2.ctl_slots + 2) >= want);
+                want = fits;
+            }
+            uint16_t bulk_d = t[i].mb >= 64 && t[i].mb < 256 ? 24 : 0;
+            struct plr_conn *cs[112] = {0};
+            uint32_t res[112] = {0}, got = 0, wide = 0, least = 65535;
+            for (uint32_t k = 0; k < want; k++) {
+                uint16_t ask = k < want / 2 ? bulk_d : 0, d = 0, kk = 0, s = 0; /* the wide windows ask first */
+                if (cm) {
+                    res[k] = plr_pool_reserve_slots(p, ask, 0, ask, &d, &kk, &s);
+                    got += res[k] > 0;
+                } else {
+                    cs[k] = plr_conn_new_sized(p, ask, 0, ask, err, sizeof err);
+                    if (cs[k]) {
+                        struct plr_ep e;
+                        plr_conn_ep(cs[k], &e);
+                        d = e.data;
+                        got++;
+                    }
+                }
+                wide += d == 24;
+                if (d && d < least)
+                    least = d;
+            }
+            printf("  share: %u MiB, %u other servers%s: %u of %u links, at least %u of %u data slots, %u wide\n",
+                   (unsigned)t[i].mb, (unsigned)t[i].peers, cm ? " (cm)" : "", (unsigned)got, (unsigned)want,
+                   (unsigned)least, (unsigned)c.data_slots, (unsigned)wide);
+            CHECK(got == want && least >= pn.data);
+            if (t[i].mb == 64 && t[i].peers == 2)
+                CHECK(wide == want / 2 && least == 12); /* a small cluster loses nothing */
+            for (uint32_t k = 0; k < want; k++) {
+                if (cs[k])
+                    plr_conn_free(cs[k]);
+                plr_pool_unreserve_slots(p, res[k]);
+            }
+            struct plr_pool_stats st;
+            plr_pool_stats(p, &st);
+            CHECK(st.free == st.slots && st.conns == 0);
+            plr_pool_close(p);
+            pfk_free(f);
+        }
+}
+
+/* a stream in one direction: messages of random lengths in, whatever comes out checked */
+struct pat {
+    uint64_t out, in, x;
+    int bad;
+};
+
+static uint8_t pat_at(uint64_t i) { return (uint8_t)(i * 131 + (i >> 8) * 7 + 3); }
+
+static int pat_send(struct pat *p, struct pl_transport *from)
+{
+    uint8_t b[6000];
+    p->x = p->x * 6364136223846793005ull + 1442695040888963407ull;
+    size_t n = 1 + (size_t)(p->x >> 40) % sizeof b;
+    for (size_t i = 0; i < n; i++)
+        b[i] = pat_at(p->out + i);
+    struct iovec iv = {b, n};
+    ssize_t w = from->ops->writev(from, &iv, 1);
+    if (w > 0)
+        p->out += (uint64_t)w;
+    else if (w == 0 || errno != EAGAIN)
+        p->bad++;
+    return w > 0;
+}
+
+static int pat_recv(struct pat *p, struct pl_transport *to)
+{
+    uint8_t b[6000];
+    ssize_t r = to->ops->read(to, b, sizeof b);
+    for (ssize_t i = 0; i < r; i++)
+        p->bad += b[i] != pat_at(p->in + (uint64_t)i);
+    if (r > 0)
+        p->in += (uint64_t)r;
+    else if (r == 0 || errno != EAGAIN)
+        p->bad++;
+    /* as the link's thread does before it waits: credits that found the send ring full go out here */
+    struct pollfd pf[PL_TR_POLL_MAX];
+    int ready = 0;
+    (void)to->ops->poll_fds(to, PL_TR_IN, pf, &ready);
+    return r > 0;
+}
+
+/* everything sent has arrived, in both directions; 0 when nothing moves for 5 s */
+static int pat_drain(struct pat *ab, struct pat *ba, struct pl_transport *ta, struct pl_transport *tb)
+{
+    uint64_t last = now_ms();
+    while ((ab->in < ab->out || ba->in < ba->out) && now_ms() < last + 5000)
+        if (pat_recv(ab, tb) | pat_recv(ba, ta))
+            last = now_ms();
+    return ab->in == ab->out && ba->in == ba->out;
+}
+
+/* A connection that took more than its share gives slots back while bytes flow both ways, until the connections still
+ * to come fit; the stream stays whole, no send finds an empty ring, no slot goes back under a work request, and the
+ * smaller window goes on carrying a stream in one direction (its credits come back). */
+static void test_shrink(void)
+{
+    char err[256];
+    struct pfk_fab *f = pfk_new();
+    struct plr_pool_cfg c = small_cfg();
+    c.slot = 2048;
+    c.data_slots = 12;
+    c.ctl_slots = 4;
+    c.send_slots = 16;
+    c.pool_bytes = (size_t)96 * c.slot;
+    struct plr_pool *pa = plr_pool_open(&pfk_ops, &c, err, sizeof err);
+    struct plr_pool *pb = plr_pool_open(&pfk_ops, &c, err, sizeof err);
+    CHECK(pa && pb);
+    plr_pool_test_on_free(pa, on_free, f);
+    plr_pool_test_on_free(pb, on_free, f);
+    struct plr_pool_plan pn;
+    CHECK(plr_pool_expect(pa, 2, 0, &pn) == 2 && pn.data == 12);
+    struct plr_conn *ca = plr_conn_new_sized(pa, 24, 0, 24, err, sizeof err);
+    struct plr_conn *cb = plr_conn_new_sized(pb, 24, 0, 24, err, sizeof err);
+    CHECK(ca && cb);
+    struct plr_ep ea, eb;
+    plr_conn_ep(ca, &ea);
+    plr_conn_ep(cb, &eb);
+    CHECK(ea.data == 24);
+    CHECK(plr_conn_start(ca, &eb, err, sizeof err) == 0 && plr_conn_start(cb, &ea, err, sizeof err) == 0);
+    struct pl_transport *ta = plr_conn_transport(ca, NULL), *tb = plr_conn_transport(cb, NULL);
+    struct pat ab = {.x = 11}, ba = {.x = 29};
+    for (int i = 0; i < 200; i++) {
+        pat_send(&ab, ta);
+        pat_send(&ba, tb);
+        pat_recv(&ab, tb);
+        pat_recv(&ba, ta);
+    }
+    CHECK(pat_drain(&ab, &ba, ta, tb));
+    struct plr_conn_stats cst;
+    CHECK(WAIT_FOR((pat_recv(&ab, tb), pat_recv(&ba, ta), plr_conn_stats(ta, &cst), cst.credits >= 16), 5000));
+    plr_conn_ep(ca, &ea);
+    CHECK(ea.data == 24); /* nobody is missing anything: it keeps its window */
+    /* four more servers: 5 connections of 16 slots are missing, 44 slots are free */
+    CHECK(plr_pool_expect(pa, 6, 0, &pn) == 6 && pn.data + pn.ctl + pn.send == 16);
+    struct plr_pool_stats st;
+    uint64_t end = now_ms() + 20000;
+    do {
+        pat_send(&ba, tb);
+        usleep(300); /* there when `a` reads below */
+        atomic_store(&f->hold, 1); /* the NIC stands still: the sends that fill the ring of `a` are in flight */
+        for (int i = 0; i < 12; i++)
+            pat_send(&ab, ta);
+        pat_recv(&ba, ta);
+        atomic_store(&f->hold, 0);
+        while (pat_recv(&ab, tb))
+            ;
+        plr_pool_stats(pa, &st);
+    } while (st.free < 80 && now_ms() < end && !ab.bad && !ba.bad);
+    plr_conn_ep(ca, &ea);
+    printf("  shrink: %u of 96 slots free, the connection's window now %u data slots (share %u), %" PRIu64 " and %" PRIu64
+           " bytes\n",
+           (unsigned)st.free, (unsigned)ea.data, (unsigned)pn.data, ab.in, ba.in);
+    CHECK(st.free == 80 && ea.data == pn.data && st.conns == 1);
+    /* the five fit now; the sixth has the smallest window or nothing */
+    struct plr_conn *more[5] = {0};
+    for (int i = 0; i < 5; i++) {
+        more[i] = plr_conn_new_sized(pa, 24, 0, 24, err, sizeof err);
+        CHECK(more[i] != NULL);
+    }
+    /* only one way now: the credits of the smaller window travel in CREDIT messages of their own */
+    uint64_t in0 = ba.in, last = now_ms();
+    while (ba.in < in0 + (quick ? 400000u : 4000000u) && !ba.bad && now_ms() < last + 5000)
+        if (pat_send(&ba, tb) | pat_recv(&ba, ta))
+            last = now_ms();
+    CHECK(ba.in >= in0 + (quick ? 400000u : 4000000u));
+    CHECK(pat_drain(&ab, &ba, ta, tb) && !ab.bad && !ba.bad);
+    for (int i = 0; i < 5; i++)
+        if (more[i])
+            plr_conn_free(more[i]);
+    ta->ops->close(ta);
+    tb->ops->close(tb);
+    check_pools_clean(f, pa, pb, "shrink");
+    plr_pool_close(pa);
+    plr_pool_close(pb);
+    pfk_free(f);
+}
+
+/* Two links hold a whole pool and are idle; the cluster grows and a third is dialed (mode on: RDMA or nothing). The
+ * open links shrink on their PINGs alone, neither goes down, and the third comes up on RDMA. */
+static void test_grow(void)
+{
+    char err[256];
+    struct pfk_fab *f = pfk_new();
+    struct plr_pool_cfg c = small_cfg();
+    c.slot = 2048;
+    c.data_slots = 12;
+    c.ctl_slots = 4;
+    c.send_slots = 16;
+    c.pool_bytes = (size_t)64 * c.slot;
+    struct plr_pool *pa = plr_pool_open(&pfk_ops, &c, err, sizeof err);
+    struct plr_pool *pb = plr_pool_open(&pfk_ops, &c, err, sizeof err);
+    CHECK(pa && pb);
+    plr_pool_test_on_free(pa, on_free, f);
+    plr_pool_test_on_free(pb, on_free, f);
+    struct plr_pool_plan pn;
+    plr_pool_expect(pa, 2, 0, &pn);
+    plr_pool_expect(pb, 2, 0, &pn);
+    struct pl_rdma_cfg rca = fast_rcfg(pa, PL_RDMA_ON), rcb = fast_rcfg(pb, PL_RDMA_ON);
+    struct node *a = node_new_rdma(1, 20, 5000, PL_CHECK_NONE, &rca);
+    struct node *b = node_new_rdma(2, 20, 5000, PL_CHECK_NONE, &rcb);
+    int port = peerlink_listen(a->pl, 0);
+    char addr[64];
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", port);
+    struct plink *l1 = peerlink_dial(b->pl, 1, addr, PL_KIND_FWD), *l2 = peerlink_dial(b->pl, 1, addr, PL_KIND_CHUNK);
+    CHECK(WAIT_FOR(plink_is_rdma(l1) && plink_is_rdma(l2) && atomic_load(&a->ups) == 2, 10000));
+    struct plr_pool_stats st;
+    plr_pool_stats(pa, &st);
+    CHECK(st.free == 0);
+    plr_pool_expect(pa, 4, 0, &pn);
+    plr_pool_expect(pb, 4, 0, &pn);
+    struct plink *l3 = peerlink_dial(b->pl, 1, addr, PL_KIND_LOG);
+    int up = WAIT_FOR(plink_is_rdma(l3) && atomic_load(&a->ups) == 3, 10000);
+    plr_pool_stats(pa, &st);
+    printf("  grow: the third link is %s, %u of 64 slots free, %d links went down\n", up ? "up on rdma" : "not up",
+           (unsigned)st.free, atomic_load(&a->downs) + atomic_load(&b->downs));
+    CHECK(up && atomic_load(&a->downs) == 0 && atomic_load(&b->downs) == 0);
+    uint64_t n = 0, s1 = 43;
+    if (up) {
+        send_frames(l3, &n, 50, &s1);
+        CHECK(WAIT_FOR(atomic_load(&a->in) == 50, 5000) && atomic_load(&a->bad) == 0);
+    }
+    peerlink_free(b->pl);
+    peerlink_free(a->pl);
+    check_pools_clean(f, pa, pb, "grow");
+    plr_pool_close(pa);
+    plr_pool_close(pb);
+    pfk_free(f);
+    free(a);
+    free(b);
+}
+
+/* Mode on and a peer whose pool is full: the link is tried again at the growing gap of any failed dial (20 ms doubled
+ * to 100 here), not at the shortest one after every handshake, the log says it once, and the link comes up as soon as
+ * the pool has room. In a cluster of 7 servers the refused links came 20 times a second and wrote 150 MB of log. */
+static void test_refused(void)
+{
+    char err[256];
+    struct pfk_fab *f = pfk_new();
+    struct plr_pool_cfg c = small_cfg(), one = small_cfg();
+    one.pool_bytes = (size_t)16 * one.slot;
+    struct plr_pool *pa = plr_pool_open(&pfk_ops, &one, err, sizeof err); /* room for one connection */
+    struct plr_pool *pb = plr_pool_open(&pfk_ops, &c, err, sizeof err);
+    CHECK(pa && pb);
+    struct pl_rdma_cfg rca = fast_rcfg(pa, PL_RDMA_ON), rcb = fast_rcfg(pb, PL_RDMA_ON);
+    struct node *a = node_new_rdma(1, 100, 5000, PL_CHECK_NONE, &rca);
+    struct node *b = node_new_rdma(2, 100, 5000, PL_CHECK_NONE, &rcb);
+    int port = peerlink_listen(a->pl, 0);
+    char addr[64];
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", port);
+    struct plink *l1 = peerlink_dial(b->pl, 1, addr, PL_KIND_CHUNK);
+    CHECK(WAIT_FOR(plink_is_rdma(l1) && atomic_load(&a->ups) == 1, 10000));
+    FILE *log = tmpfile();
+    CHECK(log != NULL);
+    fflush(stderr);
+    int keep = dup(2);
+    if (log && keep >= 0)
+        dup2(fileno(log), 2);
+    uint64_t o0 = __atomic_load_n(&peerlink_test_rdma_offers, __ATOMIC_RELAXED);
+    struct plink *l2 = peerlink_dial(b->pl, 1, addr, PL_KIND_LOG);
+    int seen = WAIT_FOR(__atomic_load_n(&peerlink_test_rdma_offers, __ATOMIC_RELAXED) > o0, 10000);
+    uint64_t t0 = now_ms();
+    seen = seen && WAIT_FOR(__atomic_load_n(&peerlink_test_rdma_offers, __ATOMIC_RELAXED) >= o0 + 12, 30000);
+    uint64_t took = now_ms() - t0;
+    if (log && keep >= 0) {
+        fflush(stderr);
+        dup2(keep, 2);
+    }
+    if (keep >= 0)
+        close(keep);
+    int lines = 0;
+    char ln[1024];
+    if (log) {
+        rewind(log);
+        while (fgets(ln, sizeof ln, log)) {
+            if (!lines++)
+                printf("  refused: %s", ln);
+        }
+        fclose(log);
+    }
+    printf("  refused: 11 more attempts in %" PRIu64 " ms, %d lines of log\n", took, lines);
+    /* 11 gaps of at least half of 20, 40, 80, 100, 100...: 470 ms, however fast the machine; a slow one takes longer */
+    CHECK(seen && took >= 450);
+    CHECK(lines >= 2 && lines <= 4); /* the cause and what became of the link, on either side */
+    CHECK(!plink_up(l2) && plink_is_rdma(l1) && atomic_load(&a->downs) == 0);
+    plink_stop(l1);
+    CHECK(WAIT_FOR(plink_is_rdma(l2), 10000));
+    peerlink_free(b->pl);
+    peerlink_free(a->pl);
+    check_pools_clean(f, pa, pb, "refused");
+    plr_pool_close(pa);
+    plr_pool_close(pb);
+    pfk_free(f);
+    free(a);
+    free(b);
+}
+
 static const struct {
     const char *name;
     int m;
@@ -3949,6 +4289,10 @@ static const struct {
                {"failbytealways", PLR_MUT_FAILBYTEALWAYS, 0}, {"closenoeof", PLR_MUT_CLOSENOEOF, 0},
                {"nolook", PLR_MUT_NOLOOK, 0},           {"errasexit", PLR_MUT_ERRASEXIT, 0},
                {"noheadroom", PLR_MUT_NOHEADROOM, 0},
+               {"noshare", PLR_MUT_NOSHARE, 0},         {"noshrink", PLR_MUT_NOSHRINK, 0},
+               {"shrinkcredit", PLR_MUT_SHRINKCREDIT, 0}, {"shrinklive", PLR_MUT_SHRINKLIVE, 0},
+               {"oldquarter", PLR_MUT_OLDQUARTER, 0},   {"eagerredial", PL_MUT_RDMA_EAGERREDIAL, 1},
+               {"sayall", PL_MUT_RDMA_SAYALL, 1},
                {"gonoeof", PL_MUT_RDMA_GONOEOF, 1},     {"gonobyte", PL_MUT_RDMA_GONOBYTE, 1}};
 
 int main(int argc, char **argv)
@@ -4032,7 +4376,9 @@ int main(int argc, char **argv)
                  {"keepqueue", test_keepqueue}, {"ipoib", test_ipoib},     {"upframes", test_upframes},
                  {"testhook", test_testhook}, {"batch", test_batch},
                  {"inlinepoll", test_inline_and_poll}, {"sizedmt", test_sized_windows},
-                 {"cmupgrade", test_cm_upgrade}, {"cmbadauth", test_cm_badauth}, {"cmfallback", test_cm_fallback}};
+                 {"cmupgrade", test_cm_upgrade}, {"cmbadauth", test_cm_badauth}, {"cmfallback", test_cm_fallback},
+                 {"share", test_share},       {"shrink", test_shrink},     {"grow", test_grow},
+                 {"refused", test_refused}};
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         if (only && !strstr(only, cases[i].name))
             continue;

@@ -39,6 +39,7 @@
 #include <poll.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -705,6 +706,11 @@ struct plink {
     int rdma_pool_idx;
     uint64_t rdma_backoff_ns;
     uint64_t rdma_until_ns;
+    /* rdma_say, the same thread's (either kind of link): the last line of each sort, 0 a cause, 1 its consequence */
+    struct {
+        int why;
+        uint64_t at, unsaid;
+    } rdma_said[2];
     /* under pl->mu: accepted links. adopt_seq bumps when a connection that passed the handshake claims the link
      * (never before: a peer that fails AUTH replaces nothing); the connection running it, and any older one waiting
      * for it to leave, sees the bump and leaves. running: a connection's thread is inside conn_run. */
@@ -1780,6 +1786,38 @@ void peerlink_rdma_status(struct pl_rdma_status *out)
 #endif
 }
 
+/* all data kinds 1..8, never META (0): what a kinds mask of 0 stands for */
+#define RDMA_KINDS_ALL (((1u << (PL_KIND_DATA_MAX + 1)) - 1u) & ~1u)
+
+void peerlink_rdma_expect(uint32_t npeers)
+{
+    static uint32_t told; /* under g_rdma_mu */
+    pthread_mutex_lock(&g_rdma_mu);
+    if (g_rdma_set && g_rdma.mode != PL_RDMA_OFF && g_rdma.npools > 0 && npeers != told) {
+        told = npeers;
+        /* each of the two servers dials a link of every kind to the other */
+        unsigned kinds = g_rdma.kinds ? g_rdma.kinds & RDMA_KINDS_ALL : RDMA_KINDS_ALL;
+        uint32_t per_peer = 2 * (uint32_t)__builtin_popcount(kinds), want = npeers * per_peer;
+        for (int i = 0; i < g_rdma.npools; i++) { /* all links may end up on one of the ports */
+            struct plr_pool_plan pn;
+            uint32_t fits = plr_pool_expect(g_rdma.pools[i], want, per_peer, &pn);
+            if (fits < want)
+                fprintf(stderr,
+                        "peerlink: rdma: the pool's %u slots hold %u of the %u links to %u other servers, the rest %s: "
+                        "raise cluster.peer.rdma.pool_mb to %u or more\n",
+                        (unsigned)pn.slots, (unsigned)fits, (unsigned)want, (unsigned)npeers,
+                        g_rdma.mode == PL_RDMA_ON ? "cannot connect (mode on)" : "stay on TCP",
+                        (unsigned)plr_pool_mb_for(want));
+            else if (npeers)
+                fprintf(stderr,
+                        "peerlink: rdma: %u links to %u other servers share the pool's %u slots: at least %u to "
+                        "receive and %u to send each\n",
+                        (unsigned)want, (unsigned)npeers, (unsigned)pn.slots, (unsigned)pn.data, (unsigned)pn.send);
+        }
+    }
+    pthread_mutex_unlock(&g_rdma_mu);
+}
+
 static void rdma_cfg_get(const struct peerlink *pl, struct pl_rdma_cfg *out)
 {
     if (pl->cfg.has_rdma) {
@@ -1790,7 +1828,7 @@ static void rdma_cfg_get(const struct peerlink *pl, struct pl_rdma_cfg *out)
         pthread_mutex_unlock(&g_rdma_mu);
     }
     if (!out->kinds)
-        out->kinds = ((1u << (PL_KIND_DATA_MAX + 1)) - 1u) & ~1u; /* all data kinds 1..8, never META (0) */
+        out->kinds = RDMA_KINDS_ALL;
 }
 
 static void up_count(int kind, int type, int d)
@@ -2421,6 +2459,8 @@ static void conn_settle(struct conn *c, int rdma)
     struct peerlink *pl = c->pl;
     int was_rdma = c->on_rdma;
     c->on_rdma = rdma;
+    if (rdma)
+        memset(l->rdma_said, 0, sizeof l->rdma_said);
     if (!c->settled) {
         c->settled = 1;
         pthread_mutex_lock(&l->mu);
@@ -2468,6 +2508,33 @@ static int decl_to_fb(int reason)
                                             : PL_RDMA_FB_BAD;
 }
 
+enum { SAY_CAUSE = 0, SAY_END = 1 };
+#define RDMA_SAY_NS (60 * 1000 * (uint64_t)MS)
+
+/* A line about a link that did not get onto RDMA. The link is tried again every second or two while the cause lasts,
+ * for hours when a pool is too small: the first line of each reason (PL_RDMA_FB_*) is written at once, the same reason
+ * then once a minute, with the count of the lines left out. conn_settle forgets it once the link is on RDMA. */
+__attribute__((format(printf, 4, 5))) static void rdma_say(struct plink *l, int what, int why, const char *fmt, ...)
+{
+    uint64_t now = now_ns();
+    if (l->rdma_said[what].at && l->rdma_said[what].why == why && now - l->rdma_said[what].at < RDMA_SAY_NS &&
+        peerlink_mutant != PL_MUT_RDMA_SAYALL) {
+        l->rdma_said[what].unsaid++;
+        return;
+    }
+    char line[512], more[64] = "";
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (l->rdma_said[what].unsaid)
+        snprintf(more, sizeof more, " (%" PRIu64 " more since the last such line)", l->rdma_said[what].unsaid);
+    fprintf(stderr, "peerlink: %s%s\n", line, more);
+    l->rdma_said[what].why = why;
+    l->rdma_said[what].at = now;
+    l->rdma_said[what].unsaid = 0;
+}
+
 static void up_record_fail(struct conn *c, int fb_reason)
 {
     fb_count(fb_reason);
@@ -2510,7 +2577,7 @@ static void up_dial_abort(struct conn *c, int fb_reason, int send_abort)
     up_cleanup(c);
     up_record_fail(c, fb_reason);
     if (c->rcfg.mode == PL_RDMA_ON || (c->rcfg.cm && peerlink_mutant == PL_MUT_RDMA_CM_NOFALLBACK)) {
-        fprintf(stderr, "peerlink: rdma: mode on: peer %" PRIu32 " kind %s upgrade failed (%s): ending connection\n",
+        rdma_say(c->l, SAY_END, fb_reason, "rdma: mode on: peer %" PRIu32 " kind %s upgrade failed (%s): ending connection",
                 c->keys.peer, kname_tab[c->l->kind], peerlink_rdma_fb_name(fb_reason));
         c->up_state = UP_IDLE;
         c->dead = 1;
@@ -2589,7 +2656,7 @@ static void up_dial_start_offer(struct conn *c, int initial)
             }
         }
         if (!conn) {
-            fprintf(stderr, "peerlink: rdma: %s\n", err);
+            rdma_say(c->l, SAY_CAUSE, PL_RDMA_FB_POOL, "rdma: %s", err);
             up_dial_abort(c, PL_RDMA_FB_POOL, initial && c->keys.try_rdma);
             return;
         }
@@ -2782,10 +2849,10 @@ static int up_handle_offer(struct conn *c, const struct pl_msg *m)
             up_kind_slots(c, &ds, &ss);
             struct plr_conn *conn = plr_conn_new_sized(pool, ds, 0, ss, err, sizeof err);
             if (!conn) {
-                fprintf(stderr, "peerlink: rdma: accept: %s\n", err);
+                rdma_say(c->l, SAY_CAUSE, PL_RDMA_FB_POOL, "rdma: accept: %s", err);
                 decl = PL_RDMA_DECL_POOL;
             } else if (plr_conn_start_opt(conn, &peer_ep, c->rcfg.sl[c->l->kind], c->rcfg.poll_us, err, sizeof err) != 0) {
-                fprintf(stderr, "peerlink: rdma: accept: %s\n", err);
+                rdma_say(c->l, SAY_CAUSE, PL_RDMA_FB_QP, "rdma: accept: %s", err);
                 plr_conn_free(conn);
                 decl = PL_RDMA_DECL_QP;
             } else {
@@ -2813,7 +2880,7 @@ static int up_handle_offer(struct conn *c, const struct pl_msg *m)
     if (acc_requires_rdma(c) || (c->rcfg.cm && peerlink_mutant == PL_MUT_RDMA_CM_NOFALLBACK)) {
         int fb = decl_to_fb(decl);
         fb_count(fb);
-        fprintf(stderr, "peerlink: rdma: mode on: peer %" PRIu32 " kind %s declined upgrade (%s): ending connection\n",
+        rdma_say(c->l, SAY_END, fb, "rdma: mode on: peer %" PRIu32 " kind %s declined upgrade (%s): ending connection",
                 c->keys.peer, kname_tab[c->l->kind], peerlink_rdma_fb_name(fb));
         c->dead = 1;
         return 0;
@@ -2856,7 +2923,7 @@ static int up_handle_accept(struct conn *c, const struct pl_msg *m)
         int otmo_ms = (int)(c->rcfg.offer_timeout_ms ? c->rcfg.offer_timeout_ms : 2000u);
         c->up_cm_id = c->rcfg.cm_ops->dial(&cm_addr, otmo_ms, err, sizeof err);
         if (!c->up_cm_id) {
-            fprintf(stderr, "peerlink: rdma-cm: dial: %s\n", err);
+            rdma_say(c->l, SAY_CAUSE, PL_RDMA_FB_QP, "rdma-cm: dial: %s", err);
             up_dial_abort(c, PL_RDMA_FB_QP, 1);
             return 0;
         }
@@ -2870,7 +2937,7 @@ static int up_handle_accept(struct conn *c, const struct pl_msg *m)
         return 0;
     }
     if (plr_conn_start_opt(c->up_conn, &peer_ep, c->rcfg.sl[c->l->kind], c->rcfg.poll_us, err, sizeof err) != 0) {
-        fprintf(stderr, "peerlink: rdma: dial: %s\n", err);
+        rdma_say(c->l, SAY_CAUSE, PL_RDMA_FB_QP, "rdma: dial: %s", err);
         up_dial_abort(c, PL_RDMA_FB_QP, 1);
         return 0;
     }
@@ -2900,7 +2967,7 @@ static int up_handle_decline(struct conn *c, const struct pl_msg *m)
         fb_count(fb);
         c->rdma_final_decline = 1;
         if (c->rcfg.mode == PL_RDMA_ON || (c->rcfg.cm && peerlink_mutant == PL_MUT_RDMA_CM_NOFALLBACK)) {
-            fprintf(stderr, "peerlink: rdma: mode on: peer %" PRIu32 " kind %s declined (%s): ending connection\n",
+            rdma_say(c->l, SAY_END, fb, "rdma: mode on: peer %" PRIu32 " kind %s declined (%s): ending connection",
                     c->keys.peer, kname_tab[c->l->kind], peerlink_rdma_fb_name(fb));
             c->up_state = UP_IDLE;
             c->dead = 1;
@@ -2930,7 +2997,7 @@ static int up_handle_abort(struct conn *c)
     c->up_state = UP_IDLE;
     if (acc_requires_rdma(c) || (c->rcfg.cm && peerlink_mutant == PL_MUT_RDMA_CM_NOFALLBACK)) {
         fb_count(PL_RDMA_FB_QP);
-        fprintf(stderr, "peerlink: rdma: mode on: peer %" PRIu32 " kind %s aborted upgrade: ending connection\n",
+        rdma_say(c->l, SAY_END, PL_RDMA_FB_QP, "rdma: mode on: peer %" PRIu32 " kind %s aborted upgrade: ending connection",
                 c->keys.peer, kname_tab[c->l->kind]);
         c->dead = 1;
         return 0;
@@ -2960,7 +3027,7 @@ static void up_step_cm(struct conn *c)
                     c->rcfg.cm_ops->set_sl(c->up_cm_id, c->rcfg.sl[c->l->kind]);
                 int otmo_ms = (int)(c->rcfg.offer_timeout_ms ? c->rcfg.offer_timeout_ms : 2000u);
                 if (c->rcfg.cm_ops->resolve_route(c->up_cm_id, otmo_ms) != 0) {
-                    fprintf(stderr, "peerlink: rdma-cm: resolve_route failed: %s\n", strerror(errno));
+                    rdma_say(c->l, SAY_CAUSE, PL_RDMA_FB_QP, "rdma-cm: resolve_route failed: %s", strerror(errno));
                     up_dial_abort(c, PL_RDMA_FB_QP, 1);
                     return;
                 }
@@ -2992,7 +3059,7 @@ static void up_step_cm(struct conn *c)
                 if (!c->up_conn) {
                     if (errno == EXDEV && c->rcfg.npools > 1)
                         c->l->rdma_pool_idx = (c->l->rdma_pool_idx + 1) % c->rcfg.npools;
-                    fprintf(stderr, "peerlink: rdma-cm: dial: %s\n", err);
+                    rdma_say(c->l, SAY_CAUSE, PL_RDMA_FB_QP, "rdma-cm: dial: %s", err);
                     up_dial_abort(c, PL_RDMA_FB_QP, 1);
                     return;
                 }
@@ -3000,7 +3067,7 @@ static void up_step_cm(struct conn *c)
                 int bp = __atomic_load_n(&peerlink_test_rdma_cm_bad_pd, __ATOMIC_RELAXED);
                 uint8_t pd_len = bp == 3 ? 0 : (uint8_t)PLR_CM_PD_LEN;
                 if (plr_conn_cm_connect(c->up_conn, pd_len ? c->up_cm_pd : NULL, pd_len, err, sizeof err) != 0) {
-                    fprintf(stderr, "peerlink: rdma-cm: %s\n", err);
+                    rdma_say(c->l, SAY_CAUSE, PL_RDMA_FB_QP, "rdma-cm: %s", err);
                     up_dial_abort(c, PL_RDMA_FB_QP, 1);
                     return;
                 }
@@ -3508,7 +3575,8 @@ static uint64_t job_send(struct conn *c)
     return 0;
 }
 
-static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys, uint64_t my_seq)
+/* 1 when the link came up on this connection; 0 when it ended before that (an RDMA upgrade refused in mode on) */
+static int conn_run(struct plink *l, struct pl_transport *t, struct keys *keys, uint64_t my_seq)
 {
     struct peerlink *pl = l->pl;
     struct conn c = {.l = l, .pl = pl, .t = t, .my_seq = my_seq, .keys = *keys};
@@ -3534,7 +3602,7 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
                  : c.rcfg.npools <= 0             ? PL_RDMA_FB_POOL
                                                   : PL_RDMA_FB_BACKOFF;
         fb_count(fb);
-        fprintf(stderr, "peerlink: rdma: mode on: peer %" PRIu32 " kind %s cannot upgrade (%s): ending connection\n",
+        rdma_say(l, SAY_END, fb, "rdma: mode on: peer %" PRIu32 " kind %s cannot upgrade (%s): ending connection",
                 keys->peer, kname_tab[l->kind], peerlink_rdma_fb_name(fb));
         c.dead = 1;
     } else if (l->dialed && c.rcfg.mode == PL_RDMA_AUTO && c.rcfg.cm && !c.rcfg.cm_ops &&
@@ -3547,7 +3615,7 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
     } else if (acc_requires_rdma(&c)) {
         int fb = !(keys->peer_caps & PL_CAP_RDMA) ? PL_RDMA_FB_NOT_BUILT : PL_RDMA_FB_OFF;
         fb_count(fb);
-        fprintf(stderr, "peerlink: rdma: mode on: peer %" PRIu32 " kind %s did not offer RDMA: ending connection\n",
+        rdma_say(l, SAY_END, fb, "rdma: mode on: peer %" PRIu32 " kind %s did not offer RDMA: ending connection",
                 keys->peer, kname_tab[l->kind]);
         c.dead = 1;
     } else {
@@ -3641,10 +3709,10 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
                         plr_pool_unreserve_slots(c.up_pool, c.up_res_slots);
                         c.up_res_slots = 0;
                     }
-                    fprintf(stderr, "peerlink: rdma-cm: accept: %s\n", err);
+                    rdma_say(l, SAY_CAUSE, PL_RDMA_FB_QP, "rdma-cm: accept: %s", err);
                     c.rcfg.cm_ops->reject(cid);
                 } else if (plr_conn_cm_accept(c.up_conn, err, sizeof err) != 0) {
-                    fprintf(stderr, "peerlink: rdma-cm: %s\n", err);
+                    rdma_say(l, SAY_CAUSE, PL_RDMA_FB_QP, "rdma-cm: %s", err);
                     up_cleanup(&c);
                 } else {
                     c.up_state = UP_A_WAIT_CM_EST;
@@ -3656,7 +3724,7 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
             if (c.up_state == UP_D_WAIT_ACCEPT || c.up_state == UP_D_WAIT_CM || c.up_state == UP_D_WAIT_READY) {
                 up_dial_abort(&c, PL_RDMA_FB_TIMEOUT, 1);
             } else {
-                fprintf(stderr, "peerlink: rdma: acceptor timed out waiting for peer %" PRIu32 " kind %s: closing\n",
+                rdma_say(l, SAY_END, PL_RDMA_FB_TIMEOUT, "rdma: acceptor timed out waiting for peer %" PRIu32 " kind %s: closing",
                         c.keys.peer, kname_tab[l->kind]);
                 c.dead = 1;
                 up_failed = 1;
@@ -4098,6 +4166,7 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
     free(c.cbuf);
     free(c.hbuf);
     tsdb_wipe(&c.keys, sizeof c.keys);
+    return c.settled;
 }
 
 /* a dialed link: connect, handshake, run, and again after a backoff, until the peerlink closes */
@@ -4117,8 +4186,11 @@ static void *dial_main(void *arg)
         int fd = dial_fd(pl, addr, now_ns() + hs);
         struct keys k;
         if (fd >= 0 && hs_dial(l, fd, addr, &k) == 0) {
-            gap = lo;
-            conn_run(l, tcp_new(fd, pl->cfg.sock_buf), &k, 0);
+            /* A connection that never came up is a failed attempt like one that was refused: with the gap back at
+             * its shortest after every handshake, a link whose upgrade to RDMA the peer's full pool refuses (mode on)
+             * came again 20 times a second for as long as the pool was full. */
+            if (conn_run(l, tcp_new(fd, pl->cfg.sock_buf), &k, 0) || peerlink_mutant == PL_MUT_RDMA_EAGERREDIAL)
+                gap = lo;
             tsdb_wipe(&k, sizeof k);
         } else if (fd >= 0) {
             close(fd);
@@ -4229,7 +4301,7 @@ static void claim_run(struct peerlink *pl, int ok, int hand, uint32_t peer, int 
     }
     pthread_mutex_unlock(&pl->mu);
     if (l) {
-        conn_run(l, t, k, my);
+        (void)conn_run(l, t, k, my);
         pthread_mutex_lock(&pl->mu);
         l->running = 0;
         pthread_cond_broadcast(&pl->acv);

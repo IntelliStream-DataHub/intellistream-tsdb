@@ -13000,39 +13000,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                     struct plr_pool_cfg pc = PLR_POOL_CFG_DEFAULT;
                     pc.dev = rdma_ndevs ? rdma_devs[i].name : NULL;
                     pc.port = rdma_ndevs ? rdma_devs[i].port : 0;
-                    pc.pool_bytes = (size_t)rdma_pool_mb << 20;
-                    if (rdma_pool_mb <= 2) {
-                        /* Small pool (e.g. 1-2 MiB under an 8 MiB memlock limit): 32 KiB/conn fits 32-64 links. */
-                        pc.slot = 2048;
-                        pc.data_slots = 4;
-                        pc.ctl_slots = 4;
-                        pc.send_slots = 8;
-                    } else if (rdma_pool_mb < 16) {
-                        pc.slot = 8192;
-                        pc.data_slots = 6;
-                        pc.ctl_slots = 4;
-                        pc.send_slots = 10;
-                    } else if (rdma_pool_mb >= 1024) {
-                        /* XL pool (>= 1024 MiB): 256 KiB x 16 slots (4 MiB window, 4x fewer WRs; 113 QPs in 1 GiB). */
-                        pc.slot = 262144;
-                        pc.data_slots = 16;
-                        pc.ctl_slots = 4;
-                        pc.send_slots = 16;
-                    } else if (rdma_pool_mb >= 256) {
-                        /* Large pool (256-1023 MiB): 128 KiB x 24 slots (3 MiB window, 2x fewer WRs; 78 QPs in 512 MiB). */
-                        pc.slot = 131072;
-                        pc.data_slots = 24;
-                        pc.ctl_slots = 4;
-                        pc.send_slots = 24;
-                    } else if (rdma_pool_mb >= 128) {
-                        /* Medium pool (128-255 MiB): 64 KiB x 16 slots (1 MiB window; 56 QPs in 128 MiB). */
-                        pc.slot = 65536;
-                        pc.data_slots = 16;
-                        pc.ctl_slots = 4;
-                        pc.send_slots = 16;
-                    }
-                    if (rdma_pool_mb >= 64)
-                        pc.min_conns = 56; /* 8-node cluster (7 peers x 8 kinds): never starve latency links */
+                    plr_pool_shape((uint32_t)rdma_pool_mb, &pc);
 #ifdef TSDB_TEST_HOOKS
                     if (apply_plrdma_test(&pc, 1) != 0) {
                         for (int j = 0; j < rdma_npools; j++)
@@ -13079,8 +13047,8 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                         /* Larger credit windows for bulk/streaming kinds (24+4+24: 768 KiB at 32 KiB slots for
                          * 64-127 MiB pools, 1.5 MiB at 64 KiB slots for 128-255 MiB pools) while latency/control
                          * kinds (LOG, FWD, CHUNK, CHUNKR) keep pool defaults (12+4+16 at 32 KiB / 16+4+16 at 64 KiB).
-                         * pc.min_conns=56 (>= 64 MiB) reserves headroom so latency links are never starved on an
-                         * 8-node cluster; pools < 64 MiB keep compact defaults; >= 256 MiB already uses >= 128 KiB. */
+                         * A link gets the larger window only while the pool still holds every other link's share
+                         * (plr_pool_expect); pools < 64 MiB keep compact defaults; >= 256 MiB has >= 128 KiB slots. */
                         static const int bulk_kinds[] = {PL_KIND_BULK, PL_KIND_SNAP, PL_KIND_CHUNKB, PL_KIND_FWDQ};
                         for (size_t bk = 0; bk < sizeof bulk_kinds / sizeof bulk_kinds[0]; bk++) {
                             rcfg.data_slots[bulk_kinds[bk]] = 24;
