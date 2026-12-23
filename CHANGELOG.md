@@ -99,6 +99,12 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   a broken connection between those two servers, or a newer report would have been there. The volume changed its leader for
   nothing, and for up to two seconds the old one could answer reads without the newest rows. No write was lost (found in a
   review with Specular).
+- **After a conversion to fewer copies, a volume could refuse every write** (clusters, 0.11.0 to 0.13.0). `min_isr` says
+  how many up-to-date copies a write needs, and `tsdb cluster volume redundancy` lowers it when the volume has fewer
+  copies afterwards. Servers that had the volume open went on with the old number. A volume of three copies that needed
+  all three (`min_isr` 3) and was converted to two answered every write with "unavailable" until its servers were
+  restarted, and one converted from `ec=4+3` to `ec=4+2` did so as soon as one server was down. Reads went on and no
+  data was lost. The new number now applies at once (found in a review with Specular).
 - **Moving a copy to another server could wait for ever after it was cancelled** (clusters, 0.11.0 to 0.13.0). Only the
   server that leads the cluster's metadata knows that `tsdb cluster volume move` was cancelled. If it died before the
   cancel was done, the next one went on with the move, as documented, but the volume's leader still kept the new copy

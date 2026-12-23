@@ -910,7 +910,7 @@ CLUSTER_SCEN_1 := secret relay initcrash dirsync exitthreads install reseed torn
     promotecrash deposecrash pause promoteslow openread openreadlead
 CLUSTER_SCEN_2 := jointpause loopstall leasestale staleraft resign refused cut cuthold deposetail lateappend readdepose oneway oneway2 ownlease downlease oldfault cutstuck silentlead openlease openfeed openspin openspin2 manystuck \
     noowner forceheld forcedown forceback forcestale isr topology copyhold movedself route forward fwdseries fwdseriesstrict fwdlease fwddepose \
-    fwdload fwdqcap viabench ccstress minisr closegone writersync shipstall keepcap snapxfer snaplarge snapnospace \
+    fwdload fwdqcap viabench ccstress minisr minisrconv closegone writersync shipstall keepcap snapxfer snaplarge snapnospace \
     snapbusy snapsrckill snaplost snapstall rejoin rejoinsteady rejoinslow tickwall rejoinlate keepfloor \
     reopenhold backpressure stallstop inboxshared idleseal chunksrv ecadd margins copycaught
 CLUSTER_SCEN_3 := ecbasic ecopendown ecslow ec16 ec8 ecgc ecdegraded unsettle reencode reencodesum redund r4stubs r9stubs opening failgasp faultreason addreplica setnext addswitch removereplica removeindex removedown setstale setchurn resetlost setcutoff \
@@ -1675,7 +1675,7 @@ repld-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb $(B)/libcrashfs.so
 	    refusedsilent feedbymgr divergeisr snapnoverify snapsamelink snapnospacecheck snapsrcpromoting snapnosrcmax snapsharedmax \
 	    snapnodonebits snapmakedown snapnowaitdone snapnostale snapnostall snapnosrcdown \
 	    snapstalekeep snapinstallstale snapservebeforeopen snapkeepdiverged snapsetnodefer snapclosekeep \
-	    snapdropafter snapnoendafter snapnofence snapdivlogend snapdivold snapdeadepoch stampdeposed appendanyleader heldanyleader heldanymember heldnorecheck heldearly snapnoheld snapstopnostall snapsetfrozen stopfencemute refusedfencemute snapnoleftovers noenginepath installhbok replaystartlog nomsgcheck nometarefuse bulkframes \
+	    snapdropafter snapnoendafter snapnofence snapdivlogend snapdivold snapdeadepoch stampdeposed appendanyleader heldanyleader heldanymember heldnorecheck heldearly snapnoheld snapstopnostall snapsetfrozen stopfencemute refusedfencemute minisrkept snapnoleftovers noenginepath installhbok replaystartlog nomsgcheck nometarefuse bulkframes \
 	    metafenceonly noepochbound nodescepoch nodesccmp checknocmp checkshort checklate downnocap keepafterout shipdead
 # r9-retain: DOWN/held retention budget mutants (server/retain.c, server/repld.c; tests/repld_mutants.sh)
 retain-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb

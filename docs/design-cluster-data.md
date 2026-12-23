@@ -909,7 +909,11 @@ redundancy change is refused, and one already running pauses at its next key unt
   refuses while any position being dropped is active, covered by `mixed_redundancy`, or has unknown/nonzero live objects
   below its `retired_ver` (`stripe_drop_safe`). `META_OP_VOLUME_CONV_CANCEL` (`server/meta.c:3223-3272`) cancels before
   `DROP`; cancelling in `REENCODE` reverts geometry/`min_isr` and persists `mixed_redundancy` until leftover objects in
-  `[mixed_sv_lo .. mixed_sv_hi]` clear.
+  `[mixed_sv_lo .. mixed_sv_hi]` clear. `RECORD` and that cancel change `min_isr` with no new ISR version, epoch or set
+  version, so every member's driver compares `min_isr` itself (`repld_update`) and gives it to the running replication
+  core (`repl_set_min_isr`, on replicas too: any of them may lead next). Up to 0.13.0 the core kept the one the volume
+  was opened with: a volume converted from `min_isr` 3 on three replicas to two refused every write (`test_cluster
+  minisrconv`, mutant `minisrkept`; `test_repl` `min_change`).
 - **Raft-leader driver & volume-leader worker** (`server/credund.c:1-852`, `server/chunkpeer_cluster.c:1856-2438`,
   `src/ecgc.c:1545`): `credund_admin` (`CLUSTER_OP_VOLUME_REDUNDANCY = 26`) and `credund_duty` drive the 5 phases on the
   cluster thread and resume cleanly across Raft leader failovers from durable `v->conv`. For `replicas -> ec`,

@@ -284,6 +284,7 @@ enum {
     RM_SNAPSETFROZEN,    /* rset.c: a replica that has stopped asks with the replica set it stopped with (divergeset) */
     RM_STOPFENCEMUTE,    /* rsnap.c: a stopped replica fenced above its leader's epoch asks for copies (divergefence) */
     RM_REFUSEDFENCEMUTE, /* rsnap.c: so does a replica that was refused at its open (refusedfence) */
+    RM_MINISRKEPT,       /* repld.c: the core keeps the min_isr the volume had when it was opened (minisrconv) */
     RM_STAMPDEPOSED,     /* a leader whose core has already followed a newer epoch sends its writer's bytes under that
                           * epoch until the demote (lateappend) */
     RM_APPENDANYLEADER,  /* an APPEND is taken from any member that sends it, not from the record's leader only

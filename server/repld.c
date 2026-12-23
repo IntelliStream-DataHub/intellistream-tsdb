@@ -3163,10 +3163,17 @@ void rec_set(struct rvol *rv, const struct cluster_vol_rec *r)
     full_sync_locked(rv);
 }
 
+/* The record's min_isr as the core takes it (rv->mu held) */
+static int rec_min_isr(const struct rvol *rv)
+{
+    return rv->rec.min_isr && G.mutant != RM_NOMINISR ? (int)rv->rec.min_isr : 1; /* planted nominisr: never checked */
+}
+
 /* The core has been given the driver's record: its IN_META is not still in the inbox */
 static int core_has_rec(const struct rvol *rv)
 {
-    return rv->core_epoch == rv->rec.epoch && rv->core_isr_version == rv->rec.isr_version;
+    return rv->core_epoch == rv->rec.epoch && rv->core_isr_version == rv->rec.isr_version && rv->core &&
+           (repl_min_isr(rv->core) == rec_min_isr(rv) || G.mutant == RM_MINISRKEPT);
 }
 
 /* After a META on the writer, and in every round of vol_main while a commit point is held (rv->mu held): says when the
@@ -3250,7 +3257,16 @@ static void handle(struct rvol *rv, struct item *it)
         rset_stamp(rv, &m);
         rv->core_epoch = m.meta.epoch;
         rv->core_isr_version = m.meta.isr_version;
+        /* A conversion changes min_isr alone: no new ISR version, so the core would pass the record over. It kept the
+         * min_isr the volume was opened with, and a volume converted from three copies to two (min_isr 3 to 2) refused
+         * every write until its servers were restarted (Specular's D-29, test_cluster minisrconv). Higher before the
+         * record, lower after it (src/repl.h). */
+        int min = G.mutant == RM_MINISRKEPT ? repl_min_isr(rv->core) : rec_min_isr(rv);
+        if (min > repl_min_isr(rv->core))
+            repl_set_min_isr(rv->core, min);
         repl_recv(rv->core, &m);
+        if (min < repl_min_isr(rv->core))
+            repl_set_min_isr(rv->core, min);
         drain(rv);
         isr_meta(rv);
         /* the damaged mask follows the new ISR at once: one join below min_isr must not leave nojoin open to a
@@ -4448,6 +4464,7 @@ void repld_init(tsdb *t, const char *dir)
                : !strcmp(mu, "snapsetfrozen")  ? RM_SNAPSETFROZEN
                : !strcmp(mu, "stopfencemute")  ? RM_STOPFENCEMUTE
                : !strcmp(mu, "refusedfencemute") ? RM_REFUSEDFENCEMUTE
+               : !strcmp(mu, "minisrkept")     ? RM_MINISRKEPT
                : !strcmp(mu, "stampdeposed")   ? RM_STAMPDEPOSED
                : !strcmp(mu, "appendanyleader") ? RM_APPENDANYLEADER
                : !strcmp(mu, "heldanyleader")  ? RM_HELDANYLEADER
@@ -4646,10 +4663,10 @@ static int core_build(struct rvol *rv, bool unsure, uint64_t *log_end_out, struc
      * repld_update rewrites rv->rec whole (rec_set; a TSan race in test_cluster manystuck) */
     pthread_mutex_lock(&rv->mu);
     uint32_t lag = rv->rec.isr_lag_ms ? rv->rec.isr_lag_ms : 1000;
-    uint32_t rmin = rv->rec.min_isr, unans = rv->rec.unanswered_ms;
+    uint32_t unans = rv->rec.unanswered_ms;
+    int min_isr = rec_min_isr(rv); /* a later change comes with IN_META */
     uint64_t setv = rv->rec.set_version; /* the core's indexes are rv->rec's (rset.c changes both in one step) */
     pthread_mutex_unlock(&rv->mu);
-    int min_isr = rmin && G.mutant != RM_NOMINISR ? (int)rmin : 1; /* planted nominisr: never checked */
     struct repl_config cfg = {.self = rv->self, .nnodes = rv->nnodes, .min_isr = min_isr,
                               .isr_lag_ticks = lag / TICK_MS, .resend_ticks = 200 / TICK_MS, .heartbeat_ticks = 1,
                               .idle_heartbeat_ticks = IDLE_HEARTBEAT_MS / TICK_MS,
@@ -4805,7 +4822,8 @@ void repld_update(const struct cluster_vol_rec *r)
         return;
     }
     rv->rec_push = r->push;
-    int changed = r->epoch != rv->rec.epoch || r->isr_version != rv->rec.isr_version || r->leader != rv->rec.leader;
+    int changed = r->epoch != rv->rec.epoch || r->isr_version != rv->rec.isr_version || r->leader != rv->rec.leader ||
+                  r->min_isr != rv->rec.min_isr; /* a conversion changes this one alone */
     int ret_changed = r->repl_retain_down_gb != rv->rec.repl_retain_down_gb ||
                       r->repl_retain_s != rv->rec.repl_retain_s || r->repl_retain_mb != rv->rec.repl_retain_mb ||
                       r->nrep != rv->rec.nrep || r->nisr != rv->rec.nisr;

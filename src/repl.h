@@ -167,7 +167,8 @@ struct repl_action {
 struct repl_config {
     int self;                     /* this replica's node index */
     int nnodes;                   /* replicas of the volume */
-    int min_isr;                  /* acknowledge only while the ISR has at least this many members (1, D1) */
+    int min_isr;                  /* acknowledge only while the ISR has at least this many members (1, D1); the
+                                   * volume's record can change it while the core runs: repl_set_min_isr */
     uint32_t isr_lag_ticks;       /* an ISR member that has not made durable what the leader had written this many
                                      ticks ago is removed (isr_lag_ms, §6.1) */
     uint32_t resend_ticks;        /* resend unanswered appends, queries, ISR requests */
@@ -281,6 +282,14 @@ uint64_t repl_get_set_version(const struct repl *r);
  * the contract above hands over. */
 uint64_t repl_dropped(const struct repl *r);
 uint64_t repl_dropped_meta(const struct repl *r);
+
+/* The record's min_isr, which a conversion of the volume changes (RECORD, and a cancel) without a new ISR version or
+ * set version: a record alone tells the core nothing. On every member, since any of them may lead next. On a leader a
+ * lower one lets the answers go that waited for it alone (REPL_A_REPLY). With a record whose ISR changes as well, a
+ * higher one goes before the record and a lower one after it: the core then never answers on the old ISR's size and
+ * the new minimum mixed. n < 1 is 1. */
+void repl_set_min_isr(struct repl *r, int n);
+int repl_min_isr(const struct repl *r);
 
 /* A move's shrink (D11): on the leader, member idx is leaving: never asked for in the ISR again (no join hold
  * either), and the core asks for the ISR without it, through its ISR requests, while the ISR without it still has at

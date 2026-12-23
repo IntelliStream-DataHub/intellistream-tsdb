@@ -416,7 +416,9 @@ cgroup, so `nice` does not keep your work out of its way.
   mutants `stripelive`, `convskip`, `retireclear`, `livestale`, `reencskip`); Raft-leader conversion driver
   `server/credund.c` (`credund_admin` for `CLUSTER_OP_VOLUME_REDUNDANCY = 26`, `credund_duty`, crash points
   `conv-grow`/`conv-record`/`conv-drop`, E38 `cluster_versions_mixed()` pause hook, `test_cluster redund`,
-  `make redund-mutants`: `dropearly`, `shrinkfirst`); R13 (`r13-meta`): per-member registered disks (`META_DISKS_MAX = 64`:
+  `make redund-mutants`: `dropearly`, `shrinkfirst`; a conversion changes `min_isr` with no new ISR, epoch or set version:
+  the driver hands it to the running core of every member, `repl_set_min_isr`, `test_cluster minisrconv`, mutant
+  `minisrkept`, `test_repl` `min_change`); R13 (`r13-meta`): per-member registered disks (`META_DISKS_MAX = 64`:
   `store_id`, `nvme`/`ssd`/`hdd`, `log`/`chunk`, size, sync_us, `UP`/`DOWN`/`OUT`/`DESTROYED`), declared `role`
   (`both`/`compute`/`storage`) and computed `capability`, ops `STORE_ADD`/`STORE_CLASS`/`STORE_STATE`/`MEMBER_ROLE`,
   R12/R13/R9 settings (`META_SETTINGS_WORDS = 39`: `scrub_days`, `scrub_mb_s`, `scrub_out_count`, `log_on_hdd`,

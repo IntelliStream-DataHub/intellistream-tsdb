@@ -64,6 +64,7 @@
  *               p->rid back, raise match or replay, or revive it (MUT(66)), while delayed/duplicated ACKs of an
  *               earlier learner rid never permanently silence a live instance.
  *   stale_epoch a leader ignores an ACK carrying an older epoch even when its durable end is within r->written (MUT(8)).
+ *   min_change  a lower min_isr lets the answers go that waited for it, at once (MUT(73)), a higher one refuses writes.
  */
 #include "repl.h"
 
@@ -2219,6 +2220,53 @@ static void idle_deadline(void)
     repl_free(rf);
 }
 
+/* A conversion lowers the volume's min_isr with no new ISR version and no new set version. Three copies, min_isr 3; one
+ * leaves the ISR: the write that was under way is committed by the other two but not answered, and the next one is
+ * refused. With min_isr 2 the answer goes at once, with no other event to wait for (MUT(73): it waited), and writes are
+ * taken. Back at 3, they are refused again. */
+static void min_change(void)
+{
+    static struct drv d;
+    memset(&d, 0, sizeof d);
+    d.start = 1;
+    struct repl_config c = config(0, &d);
+    c.min_isr = 3;
+    struct repl_durable du = {.rid = 11, .log_start = 1};
+    struct repl *r = repl_open(&c, &du);
+    CHECK(r != NULL, "open");
+    CHECK(repl_min_isr(r) == 3, "min_isr %d at the open", repl_min_isr(r));
+    struct repl_msg m = meta_msg(0, 2, 0, 0x7, 0);
+    repl_recv(r, &m);
+    drain(r, &d, NULL);
+    repl_synced(r, repl_written(r)); /* EPOCH at 1 */
+    drain(r, &d, NULL);
+    uint64_t pos = 0;
+    CHECK(repl_write(r, 1, &pos) == REPL_OK && pos == 2, "write at %" PRIu64, pos);
+    drain(r, &d, NULL);
+    repl_synced(r, repl_written(r));
+    struct repl_msg k = ack_msg(1, 0, 2, 22, 1, 0);
+    repl_recv(r, &k);
+    m = meta_msg(0, 2, 0, 0x3, 0); /* node 2 left */
+    m.meta.isr_version = 8;
+    d.nact = 0;
+    repl_recv(r, &m);
+    drain(r, &d, NULL);
+    CHECK(repl_commit(r) == 2, "commit %" PRIu64 " with both members' logs at 2", repl_commit(r));
+    CHECK(!find_act(&d, REPL_A_REPLY, 0), "answered with an ISR of 2 and min_isr 3");
+    CHECK(repl_can_write(r) == REPL_E_ISR, "a write taken with an ISR of 2 and min_isr 3");
+    d.nact = 0;
+    repl_set_min_isr(r, 2);
+    drain(r, &d, NULL);
+    const struct repl_action *a = find_act(&d, REPL_A_REPLY, 0);
+    CHECK(a && a->pos == 2 && a->status == REPL_OK, "the held write is not answered at min_isr 2");
+    CHECK(repl_can_write(r) == REPL_OK, "a write refused with an ISR of 2 and min_isr 2");
+    repl_set_min_isr(r, 3);
+    CHECK(repl_can_write(r) == REPL_E_ISR, "a write taken with min_isr back at 3");
+    repl_set_min_isr(r, 0);
+    CHECK(repl_min_isr(r) == 1, "min_isr 0 is %d, not 1", repl_min_isr(r));
+    repl_free(r);
+}
+
 /* R10 (r10-unsettle): ACK carries r->applied in commit, and repl_applied_floor tracks the minimum applied position
  * across ALL log replicas (0 while any peer is unheard, resets on rid change or reconfig adding a peer). */
 static void applied_floor(void)
@@ -2390,6 +2438,7 @@ int main(int argc, char **argv)
     debug_trunc();
     idle_deadline();
     applied_floor();
+    min_change();
     if (failures) {
         fprintf(stderr, "test_repl: %d scenario(s) failed\n", failures);
         return 1;

@@ -1498,6 +1498,16 @@ void repl_set_version(struct repl *r, uint64_t v)
     r->setv = v;
 }
 
+void repl_set_min_isr(struct repl *r, int n)
+{
+    if (r->failed)
+        return;
+    r->cfg.min_isr = n < 1 ? 1 : n;
+    if (!MUT(73))
+        advance(r); /* what waited for the higher minimum alone is answered now: nothing else may come to say so */
+}
+
+int repl_min_isr(const struct repl *r) { return r->cfg.min_isr; }
 uint64_t repl_get_set_version(const struct repl *r) { return r->setv; }
 uint64_t repl_dropped(const struct repl *r) { return r->dropped; }
 uint64_t repl_dropped_meta(const struct repl *r) { return r->dropped_meta; }
