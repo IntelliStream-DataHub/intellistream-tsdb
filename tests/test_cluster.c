@@ -27019,17 +27019,19 @@ static int mv_leave_asked(uint32_t a, uint64_t epoch, uint64_t isrv)
 struct mv_watch {
     uint32_t a, b;
     uint64_t from;
+    uint32_t lost; /* set by the scenario: other members that are lost for good, which the shrink need not wait for */
     int b_member, joined, a_left, ended, b_gone, judged, lag_left;
+    int b_left; /* b was in the ISR and a later record has it out of it, a member or not */
     uint32_t min, lines;
     struct mvt last;
 };
 
 static void move_watch(int w, struct mv_watch *x)
 {
-    uint32_t a = x->a, b = x->b;
+    uint32_t a = x->a, b = x->b, lost = x->lost;
     uint64_t from = x->from;
     memset(x, 0, sizeof *x);
-    x->a = a, x->b = b, x->from = from;
+    x->a = a, x->b = b, x->from = from, x->lost = lost;
     char p[PATH_MAX + 96];
     server_dir(w, p, sizeof p);
     strcat(p, "/state/voltrace");
@@ -27051,6 +27053,8 @@ static void move_watch(int w, struct mv_watch *x)
             x->min = t.nisr;
         else if (b_in && x->b_member && !x->joined)
             x->joined = 1;
+        if (x->joined && !b_in)
+            x->b_left = 1;
         if (prev_a && !a_in && x->b_member && !mv_leave_asked(a, prev.epoch, prev.isrv))
             x->lag_left++;
         else if (prev_a && !a_in && x->b_member) {
@@ -27058,7 +27062,7 @@ static void move_watch(int w, struct mv_watch *x)
             if (!x->joined)
                 die("move: node %" PRIu32 " left the ISR of plant at entry %" PRIu64 " before node %" PRIu32
                     " joined it (ISR of %" PRIu32 ")", a, t.index, b, t.nisr);
-            if (t.nisr < x->min)
+            if (t.nisr + x->lost < x->min)
                 die("move: node %" PRIu32 " left the ISR of plant at entry %" PRIu64 " with %" PRIu32 " members left, "
                     "fewer than the %" PRIu32 " before node %" PRIu32 " joined", a, t.index, t.nisr, x->min, b);
             x->a_left = 1;
@@ -40765,17 +40769,21 @@ static void scen_moveforget(void)
 /* movecanceldead (Specular's D-38): a move from A to X is cancelled after X joined, so X is to leave the ISR, which
  * must keep the size it had before (3). A dies for good before that. The ISR without X never has 3 members again, and
  * the cancel waited for it for ever, with A's place not filled. Once A is OUT the cancel gives way and the move ends: X
- * takes A's place. Mutant movekeepcancel. */
-static void scen_movecanceldead(void)
+ * takes A's place. movecancelfault: A's server stays UP and its copy has failed (its directory is gone). X, one of the
+ * three copies in the ISR, must never leave it: a shrink that does not wait for a lost copy (shrink_min) would drop X
+ * for the lost copy of A. Mutant movekeepcancel. */
+static void cancel_lost(int fault)
 {
-    scenario("movecanceldead");
+    const char *me = fault ? "movecancelfault" : "movecanceldead";
+    scenario(me);
     init_rebuild_after_s = 6;
+    init_failstop_out_s = 2;
     init_out_guard_pct = 60; /* one of four servers dies: no mass failure */
     move_env(1);
     struct meta_volume v;
     int L = set_setup(4, &v, 0);
     set_cenv = NULL;
-    init_rebuild_after_s = init_out_guard_pct = 0;
+    init_rebuild_after_s = init_failstop_out_s = init_out_guard_pct = 0;
     struct mv_servers s;
     move_servers(&v, L, &s);
     int A = s.O[0], B = s.X; /* A is not the Raft leader: the cancel must live */
@@ -40787,26 +40795,42 @@ static void scen_movecanceldead(void)
     struct mv_watch x = {.a = ids[A], .b = ids[B]};
     await_joined(L, &x, 60000);
     move_op(s.R, A, B, 1, "cancelling");
-    stop(A, SIGKILL);
-    await_isr(L, "plant", 3, 20000, "the dead server out of the ISR");
+    if (fault) {
+        char vdir[PATH_MAX + 128], gone[PATH_MAX + 136];
+        server_dir(A, vdir, PATH_MAX + 80);
+        strcat(vdir, "/v1");
+        snprintf(gone, sizeof gone, "%s.gone", vdir);
+        stop(A, SIGTERM);
+        if (rename(vdir, gone) != 0)
+            die("%s: rename %s: %s", me, vdir, strerror(errno));
+        start(A);
+    } else {
+        stop(A, SIGKILL);
+    }
+    await_isr(L, "plant", 3, 20000, "the lost copy out of the ISR");
     move_hold_set(0);
     uint64_t t0 = now_ms();
-    for (move_watch(L, &x); !x.ended; move_watch(L, &x)) { /* THE CHECK */
-        if (x.b_gone)
-            die("movecanceldead: server %d, one of three copies in the ISR, was removed for dead server %d", B, A);
+    for (;; usleep(100000)) { /* THE CHECK */
+        move_watch(L, &x);
+        if (x.b_left)
+            die("%s: server %d, one of three copies in the ISR, was dropped for the lost copy of server %d", me, B, A);
+        if (x.ended)
+            break;
         if (now_ms() - t0 > 60000)
-            die("movecanceldead: 60 s after server %d died the cancelled move from it to server %d still waits (ISR of "
-                "%" PRIu32 ", %" PRIu32 " members)", A, B, x.last.nisr, x.last.nrep);
-        usleep(100000);
+            die("%s: 60 s after server %d lost its copy the cancelled move from it to server %d still waits (ISR of "
+                "%" PRIu32 ", %" PRIu32 " members)", me, A, B, x.last.nisr, x.last.nrep);
     }
     await_isr(L, "plant", 3, 20000, "three copies in the ISR");
     move_writers_stop(&r);
     stop_all();
     move_watch(L, &x);
     move_rows(&x.last, &r, "after the move that outlived its cancel");
-    printf("  server %d died while its move to server %d was being cancelled: the move ended with %" PRIu32 " copies\n",
-           A, B, x.last.nisr);
+    printf("  server %d lost its copy while the move of it to server %d was being cancelled: the move ended with %" PRIu32
+           " copies\n", A, B, x.last.nisr);
 }
+
+static void scen_movecanceldead(void) { cancel_lost(0); }
+static void scen_movecancelfault(void) { cancel_lost(1); }
 
 /* one of `movefault` and `movedamaged`: 4 servers, X's syncs held while <dir of X>/synchold exists, so that its copy
  * fills but never joins; more: the environment of X alone (NULL: as the others) */
@@ -40947,6 +40971,110 @@ static void scen_movedamaged(void)
             rows[0], h[0] != h[1] ? ", with other values" : "");
     printf("  the copy on server %d was damaged while it filled: reset, and the move from server %d ended\n", B, A);
 }
+
+/* movethirddead, movethirdfault, movethirddamaged (Specular's D-18): a move from A to X waits, once X has joined the
+ * ISR, until the ISR without A is as large as it was before (3 members). The third copy, on C, is lost before that:
+ *   movethirddead     C's server dies for good
+ *   movethirdfault    C's copy is gone from its disk and refused (LOCAL_FAULT), while its server is UP
+ *   movethirddamaged  C's copy is damaged on disk (one byte of a part, found by C's scrub)
+ * The first two copies are placed again by a move, and a volume has one move at a time; the third is made anew by the
+ * healing, which left a volume with a move alone. So the move waited for C, and C for the move, for ever.
+ * A move does not wait for a copy that is lost for good (mutant movekeeplost), and a damaged one is healed once X is in
+ * the ISR (mutant healwaitsmove). At the end the volume has three copies in the ISR again. */
+enum { THIRD_DEAD, THIRD_FAULT, THIRD_DAMAGED };
+
+static void move_third(int how)
+{
+    enum { BIG = 70000 }; /* rows of one insert that goes straight to a part */
+    static const char *const names[] = {"movethirddead", "movethirdfault", "movethirddamaged"};
+    const char *me = names[how];
+    static char pe[PATH_MAX * 2 + 160];
+    scenario(me);
+    init_rebuild_after_s = 6;
+    init_failstop_out_s = 2;
+    init_out_guard_pct = 60; /* one of four servers dies: no mass failure */
+    move_env(1);
+    set_cenv = "setop_file=1,vol_trace=1,heal_cooldown_ms=500";
+    snprintf(pe, sizeof pe, "%s TSDB_SCRUB_TEST=interval_ms=50", move_penv);
+    for (int i = 0; i < 4; i++)
+        penv[i] = pe;
+    struct meta_volume v;
+    int L = set_setup(4, &v, 0), rc;
+    set_cenv = NULL;
+    init_rebuild_after_s = init_failstop_out_s = init_out_guard_pct = 0;
+    struct mv_servers s;
+    move_servers(&v, L, &s);
+    int C = s.O[0], A = s.O[1], B = s.X; /* C is not the Raft leader */
+    await_isr(L, "plant", 3, 20000, "every replica up");
+    int64_t *ts = malloc(BIG * sizeof *ts);
+    float *vals = malloc(BIG * sizeof *vals);
+    if (!ts || !vals)
+        die("malloc");
+    for (int k = 0; k < BIG; k++)
+        ts[k] = 100000 + (int64_t)k * 10, vals[k] = (float)((k * 7) % 1000) * 0.25f;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, "mv.big", "plant", 30000);
+    if ((rc = tsdbc_insert_series(c, id, ts, vals, BIG)) != 0)
+        die("%s: the large insert: %s", me, ers(rc));
+    tsdbc_close(c);
+    free(ts);
+    free(vals);
+    struct mv_run r;
+    move_writers(&r, L, L, 1);
+    move_hold_set(1);
+    move_op(s.R, A, B, 0, "proposed");
+    struct mv_watch x = {.a = ids[A], .b = ids[B], .lost = how != THIRD_DAMAGED};
+    await_joined(L, &x, 60000);
+
+    char vdir[PATH_MAX + 128], gone[PATH_MAX + 136], part[128] = "";
+    server_dir(C, vdir, PATH_MAX + 80);
+    strcat(vdir, "/v1");
+    if (how == THIRD_DEAD)
+        stop(C, SIGKILL);
+    else if (how == THIRD_FAULT) { /* its directory is gone, as with a changed disk: the server refuses to make it */
+        stop(C, SIGTERM);
+        snprintf(gone, sizeof gone, "%s.gone", vdir);
+        if (rename(vdir, gone) != 0)
+            die("%s: rename %s: %s", me, vdir, strerror(errno));
+        start(C);
+    } else if (!find_first_part(vdir, part, sizeof part))
+        die("%s: server %d has no part", me, C);
+    else { /* a stall takes the damaged copy out of the ISR, and its damage keeps it out */
+        flip_part_payload_byte(vdir, part);
+        await_log(C, "young scrub found damage in", 20000, "the scrub did not find the damage");
+        pause_server(C, 1);
+    }
+    /* C is out of the ISR, and nothing but the shrink's hold keeps A in it */
+    for (uint64_t t0 = now_ms(); !vol_rec(L, "plant", &v) || meta_volume_in_isr(&v, ids[C]); usleep(50000))
+        if (now_ms() - t0 > 30000)
+            die("%s: the lost copy on server %d is still in the ISR", me, C);
+    if (!meta_volume_in_isr(&v, ids[A]) || !meta_volume_in_isr(&v, ids[B]))
+        die("%s: the ISR lost another member than server %d", me, C);
+    if (how == THIRD_DAMAGED)
+        pause_server(C, 0);
+    move_hold_set(0);
+    await_move(L, &x, 0, 60000, me); /* THE CHECK */
+    /* and the lost copy is made again: at its own server, or at the one that A's copy left */
+    for (uint64_t t0 = now_ms();; usleep(100000)) {
+        if (vol_rec(L, "plant", &v) && v.nrep == 3 && v.nisr == 3 &&
+            (how == THIRD_DAMAGED ? meta_volume_in_isr(&v, ids[C]) : meta_volume_in_isr(&v, ids[A])))
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after the move the volume has %" PRIu32 " copies in the ISR of %" PRIu32, me, v.nisr, v.nrep);
+    }
+    move_writers_stop(&r);
+    stop_all();
+    struct mvt last = {.nrep = v.nrep};
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last.rep[k] = v.rep[k].node;
+    move_rows(&last, &r, "after the move that lost its third copy");
+    printf("  the copy on server %d was lost while the move from server %d to %d waited: the move ended, and the volume "
+           "has three copies again\n", C, A, B);
+}
+
+static void scen_movethirddead(void) { move_third(THIRD_DEAD); }
+static void scen_movethirdfault(void) { move_third(THIRD_FAULT); }
+static void scen_movethirddamaged(void) { move_third(THIRD_DAMAGED); }
 
 /* R14 (r14-settings, D25): live cluster settings via `tsdb cluster settings show|set`, settings_version CAS,
  * D25 init-only whitelist, live consumer updates (rebuild_mb_s on active R4 snapshot, scrubd without TSDB_SCRUB_TEST,
@@ -54554,7 +54682,7 @@ int main(int argc, char **argv)
                {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
-               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"staleraft", scen_staleraft}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"ownlease", scen_ownlease}, {"downlease", scen_downlease}, {"cutstuck", scen_cutstuck}, {"silentlead", scen_silentlead}, {"openlease", scen_openlease}, {"openfeed", scen_openfeed}, {"openspin", scen_openspin}, {"openspin2", scen_openspin2}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forceheld", scen_forceheld}, {"forcedown", scen_forcedown}, {"forceback", scen_forceback}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"setcutoff", scen_setcutoff}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"divergefence", scen_divergefence}, {"refusedfence", scen_refusedfence}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveforget", scen_moveforget}, {"movecanceldead", scen_movecanceldead}, {"movefault", scen_movefault}, {"movedamaged", scen_movedamaged}, {"moveold", scen_moveold},
+               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"staleraft", scen_staleraft}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"ownlease", scen_ownlease}, {"downlease", scen_downlease}, {"cutstuck", scen_cutstuck}, {"silentlead", scen_silentlead}, {"openlease", scen_openlease}, {"openfeed", scen_openfeed}, {"openspin", scen_openspin}, {"openspin2", scen_openspin2}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forceheld", scen_forceheld}, {"forcedown", scen_forcedown}, {"forceback", scen_forceback}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"setcutoff", scen_setcutoff}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"divergefence", scen_divergefence}, {"refusedfence", scen_refusedfence}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveforget", scen_moveforget}, {"movecanceldead", scen_movecanceldead}, {"movecancelfault", scen_movecancelfault}, {"movefault", scen_movefault}, {"movedamaged", scen_movedamaged}, {"movethirddead", scen_movethirddead}, {"movethirdfault", scen_movethirdfault}, {"movethirddamaged", scen_movethirddamaged}, {"moveold", scen_moveold},
                {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
                {"leasedown", scen_leasedown}, {"leasequorum", scen_leasequorum}, {"hardslot", scen_hardslot},
                {"repcheck", scen_repcheck}, {"rdma", scen_rdma}, {"openfast", scen_openfast},

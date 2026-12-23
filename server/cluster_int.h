@@ -49,6 +49,9 @@ int cl_leader_settled(uint64_t now);
 /* Reported health (enum cluster_vol_health) of `vol` on `node` from HBS_VOLUMES (or local reporter when node == self),
  * or -1 if `node` is not heard fresh or does not report `vol`. If rid_out != NULL, stores the reported replica rid. */
 int cl_vol_health(uint32_t node, uint32_t vol, uint64_t now, uint64_t *rid_out);
+/* For how many seconds `node` has reported its copy of `vol` as failed (LOCAL_FAULT) without a break; 0: it does not, or
+ * the node is not heard fresh. */
+uint64_t cl_vol_fault_s(uint32_t node, uint32_t vol, uint64_t now);
 /* proposes `e` to the group (the leader only): 0 queued (applied later, through the watch), else CLUSTER_ERR_RETRY */
 int cl_propose(struct meta_entry *e);
 /* proposes `e` (and frees it) on behalf of an admin op: once applied, replies to (conn, reqid) with ok_text (if rc0 == 0)

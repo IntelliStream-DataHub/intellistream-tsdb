@@ -383,7 +383,8 @@ is committed, REPLICA_REMOVE A, conditional on the epoch, which puts B in A's sl
 sends `repl_leave(-1)`; the volume leader also clears a leaving member itself once its record names no member moving
 in (a cancel's DROP_MEMBER(0) is not resent after the REMOVE applied). A move a Raft leader resumes after B joined
 waits for the ISR without A to reach the replication factor (the original leader's smaller pre-join size is not in
-the record), so with another member down it waits until that member is back. Crash points `move-added` and `move-shrunk`; STATUS lists the moves running with step and age.
+the record), so with another member down it waits until that member is back or lost for good (below). Crash points
+`move-added` and `move-shrunk`; STATUS lists the moves running with step and age.
 
 *A cancel that its Raft leader did not live to finish* (Specular's D-36). The cancel is in that Raft leader's memory
 only, and the next one resumes the move forwards. The volume leader does remember: after the cancel's DROP_MEMBER{B}
@@ -394,16 +395,31 @@ resumed move whose B is not in the ISR therefore sends DROP_MEMBER{0}, nobody le
 
 *A cancel whose old member dies* (Specular's D-38). A cancel after B joined takes B out of the ISR again, and like
 every shrink of a move only while that keeps `min_isr` members, the size before B joined. When A dies meanwhile, it
-falls out of the ISR and does not come back, so the ISR without B never has that size again. Once A is OUT or
-DESTROYED and B is in the ISR, the cancel is dropped, with a line in the log, and the move finishes: B is as good a
-copy as any, and A's slot is what it was to fill. While A is only DOWN the cancel waits: it may come back.
-`test_cluster movecanceldead`, mutant `movekeepcancel`.
+falls out of the ISR and does not come back, so the ISR without B never has that size again. Once A's copy is lost for
+good (its server is OUT or DESTROYED, or the copy has reported `LOCAL_FAULT` for `failstop_out_s`) and B is in the ISR,
+the cancel is dropped, with a line in the log, and the move finishes: B is as good a copy as any, and A's slot is what
+it was to fill. While A is only DOWN the cancel waits: it may come back. The two rules must judge A alike: a shrink
+does not wait for a lost copy (below), so a cancel that went on would give B up for a copy that is gone.
+`test_cluster movecanceldead movecancelfault`, mutant `movekeepcancel`.
 
-*Open: a resumed move that the ISR's size holds up* (Specular's D-18 and the first case of D-38). A Raft leader that
-resumes a move after B joined takes the replication factor for `min_isr`. If another member was away before the move
-began and stays away, the ISR without A never has that size, and the move (or a cancel, the same way) waits until that
-member is back or replaced. No copy is lost by it: every member that is up is in sync, and only the end of the move is
-late. Taking a smaller size would break the promise that a move never leaves fewer copies in sync than there were.
+*A move that loses its third copy* (Specular's D-18 and the first case of D-38). Once B has joined, the move waits until
+the ISR without A has `min_isr` members. When another copy C of the volume is lost at that point, or a Raft leader
+that resumes the move takes the replication factor for `min_isr` while C is away, the ISR never has that size again:
+C on a server that is out of the cluster, or C failed on a server that is up, is given a new home by another move, and
+a volume has one move at a time; C damaged is reset by the healing, which left a volume with a move alone. Each waited
+for the other, a cancel waited the same way, and an operator could end it only where C's server was still there. Two
+rules end it:
+
+- A shrink does not wait for a copy that is lost for good (`shrink_min` in `cmove.c`): one that is not in the ISR and
+  whose server is OUT or DESTROYED, or that has reported `LOCAL_FAULT` for `failstop_out_s`, which is when the planner
+  gives it a new home (not while an operator holds its server). The ISR keeps the size it had before B joined, less
+  such copies, and never fewer than the volume's `min_isr`. The move still takes no copy away: without it the ISR
+  would be as small, for it is C that was lost. C's new copy is started as soon as the move has ended. While C's
+  server is only DOWN the move waits, for it may come back.
+- A damaged C out of the ISR is reset as soon as B is in the ISR (`any_other_learner_or_move` in `cheal.c`): B's copy is
+  complete then, and no two copies of a volume are ever filled at once. C joins again, and the move ends as planned.
+
+`test_cluster movethirddead movethirdfault movethirddamaged`, mutants `movekeeplost healwaitsmove`.
 
 ### 3.3 Routing and names
 

@@ -105,6 +105,14 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   about it, because a copy was on its way: the volume stayed a copy short, and could not be moved or balanced, until an
   operator cancelled the move. A copy that has failed for a minute now ends the move, and the volume gets another one; a
   damaged one is thrown away and made again (found in a review with Specular).
+- **Moving a copy could wait for ever for another copy that was lost** (clusters, 0.11.0 to 0.13.0). A move adds the new
+  copy first, and removes the old one only when the volume has as many up-to-date copies without it as before. When the
+  server of a third copy died for good just then, or that copy failed or was damaged, the move waited for it. But a lost
+  copy is replaced, and a damaged one repaired, only when no move of the volume is running, so neither came to an end.
+  The move now finishes without a copy that is lost for good, and that copy is replaced right after it; a damaged copy
+  is repaired while the move waits. A server that is only down for a while is still waited for. Cancelling a move whose
+  old copy has failed meanwhile no longer waits for ever either: the move finishes, and the new copy is kept (found in a
+  review with Specular).
 - **A server could fetch the same volume over and over and never use it** (clusters, 0.11.0 to 0.13.0). When the cluster
   begins to elect a new leader for a volume and gives up half way, one server may have promised already not to follow
   the old leader any more. If that server's copy then broke, it asked the old leader for a new one, had to refuse it

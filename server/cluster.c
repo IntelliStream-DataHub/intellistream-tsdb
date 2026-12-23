@@ -13784,6 +13784,17 @@ int cl_vol_health(uint32_t node, uint32_t vol, uint64_t now, uint64_t *rid_out)
     return -1;
 }
 
+uint64_t cl_vol_fault_s(uint32_t node, uint32_t vol, uint64_t now)
+{
+    if (node != C.id && !heard_fresh(node, now))
+        return 0;
+    const struct heard *h = heard_get(node); /* this server's own report is there as well (heard_sections) */
+    for (uint32_t j = 0; h && j < h->nvols; j++)
+        if (h->vols[j].v.volume == vol && h->vols[j].v.health == CL_HEALTH_LOCAL_FAULT && h->vols[j].fault_ns)
+            return since(now, h->vols[j].fault_ns) / (1000 * MS);
+    return 0;
+}
+
 static int cl_vol_store_id(uint32_t node, uint32_t vol, uint64_t now, uint8_t store_id_out[16])
 {
     static struct cluster_report own;

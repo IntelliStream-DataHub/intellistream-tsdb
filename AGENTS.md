@@ -580,8 +580,8 @@ cgroup, so `nice` does not keep your work out of its way.
   ADD of B with `replaces` A, wait for B in the ISR noting `min_isr`, a transfer first when A leads, DROP_MEMBER to the
   volume leader (`rset.c` -> `repl_leave(core, A, min_isr)`), REMOVE of A; resumed from the record by a new Raft leader;
   STATUS's `moves` counters and lines; crash points `move-added`, `move-shrunk`; TSDB_CLUSTER_MUTANT `moveshrinkfirst
-  movenoreplaces moveremovebeforeshrink moveleaderfirst movenominisr movekeepleave movekeepcancel`, `make move-mutants` (tests/move_mutants.sh);
-  `test_cluster move|movelag|moveleader|moverep0|moveraft|movekill|movecancel|moveforget|movecanceldead|moveold`, which follow every record of the volume
+  movenoreplaces moveremovebeforeshrink moveleaderfirst movenominisr movekeepleave movekeepcancel movekeeplost`, `make move-mutants` (tests/move_mutants.sh);
+  `test_cluster move|movelag|moveleader|moverep0|moveraft|movekill|movecancel|moveforget|movecanceldead|movecancelfault|movethirddead|movethirdfault|moveold`, which follow every record of the volume
   through `vol_trace` and require the ISR without A never smaller than before B joined; hooks TSDB_CMOVE_TEST
   `hold_remove=PATH`, `hold_shrink=PATH`; a cancel lives in its Raft leader's memory only, so one that resumes a move tells the volume
   leader every second that nobody leaves until B is in the ISR; it is dropped, and the move finishes, when A is OUT and only B is in
@@ -1813,7 +1813,12 @@ cgroup, so `nice` does not keep your work out of its way.
     `test_pout`, `deadtarget deadlearner` in `test_place`, the first two in `sim_place` as well, all three in
     `make return-mutants`). A move whose new copy has been LOCAL_FAULT for `failstop_out_s` is cancelled the same way
     (D-37; mutant `faulttarget`, `test_cluster movefault`), and a DAMAGED one is reset by `cheal.c` and the move goes on
-    with the new copy (mutant `healskipmove`, `test_cluster movedamaged`).
+    with the new copy (mutant `healskipmove`, `test_cluster movedamaged`). A third copy that is lost while the move
+    waits to shrink the ISR (D-18): lost for good, `cmove.c`'s `shrink_min` does not wait for it (never below the
+    volume's `min_isr`; mutant `movekeeplost`); damaged and out of the ISR, `cheal.c` resets it once the copy that moves
+    in has joined (mutant `healwaitsmove`, `test_cluster movethirddamaged`). Never let the repair of a copy wait for a
+    move that waits for that copy. A cancel gives way by the same `copy_lost` of the old copy (`movecancelfault`):
+    judged apart, the shrink would drop the good new copy for the lost old one.
     `tests/test_place.c` (`--mutant takebackwhole`), `tests/sim_place.c` / `tests/sim_place.sh` (`takebackwhole
     partialdelnow`), `test_cluster ecbackduring ecbackafterwhole logbackduring`, and `make return-mutants`
     (`takebackwhole partialdelnow`).

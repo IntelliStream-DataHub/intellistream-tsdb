@@ -20,7 +20,10 @@
  *   3. shrink: VOLCMD DROP_MEMBER{V, epoch, A, arg = term << 8 | min_isr} to the volume leader, whose driver calls
  *      repl_leave (rset.c; D11): the core asks for the ISR without A through its own ISR requests (only the leader
  *      changes the ISR, C11), and only while that keeps min_isr members, and never asks for A again. So the move never
- *      lowers the number of in-sync copies below what the volume had before B joined.
+ *      lowers the number of in-sync copies below what the volume had before B joined. A third copy that is lost for good
+ *      meanwhile is not waited for (shrink_min; Specular's D-18, test_cluster movethirddead, movethirdfault): only
+ *      another move can replace it, and a volume has one at a time. A damaged one is made anew by cheal.c while the move
+ *      waits (movethirddamaged).
  *   4. remove: once A is out of the ISR, REPLICA_REMOVE(V, epoch, A); A's server removes its directory (r4-setchg).
  * `--cancel` before A left the ISR runs the same steps with B in A's place (B shrunk out first when it joined, then
  * REPLICA_REMOVE of B) and sends DROP_MEMBER with node 0 (repl_leave(-1)), so A is not left `leaving`. A cancel lives
@@ -28,9 +31,10 @@
  * does remember whom it was told to drop, B for a cancel, and never asks a leaving member back into the ISR. So a Raft
  * leader that resumes a move whose B is not in the ISR says every second that nobody leaves, or the move would wait for
  * B for ever (Specular's D-36, test_cluster moveforget).
- * A cancel gives way when it can not end: B is in the ISR and A is not, and A's server is out of the cluster. A does
- * not come back, so the ISR without B never has its old size again. The move then goes on and removes A (Specular's
- * D-38, test_cluster movecanceldead).
+ * A cancel gives way when it can not end: B is in the ISR and A is not, and A's copy is lost (copy_lost: its server is
+ * out of the cluster, or the copy has failed). A does not come back, so the ISR without B never has its old size again,
+ * and B is the copy to keep. The move then goes on and removes A (Specular's D-38, test_cluster movecanceldead,
+ * movecancelfault).
  * B's copy can be reset while it fills (a damaged one is, by cheal.c): the move goes on with the new copy.
  *
  * Crash points (crashpt.h): move-added when this Raft leader first sees the move's REPLICA_ADD applied, move-shrunk
@@ -41,7 +45,8 @@
  * (only moves this Raft leader started are driven: the record's `replaces` is forgotten after an election),
  * moveremovebeforeshrink (REMOVE of A while it is in the ISR: meta refuses it), moveleaderfirst (REMOVE of the
  * leader's replica without a transfer: refused by meta), movenominisr (DROP_MEMBER with min_isr 0), movekeepleave (a
- * resumed move does not say that nobody leaves), movekeepcancel (a cancel never gives way).
+ * resumed move does not say that nobody leaves), movekeepcancel (a cancel never gives way), movekeeplost (the shrink
+ * waits for a copy that is lost for good).
  *
  * A move this Raft leader proposed is in g_mv before its REPLICA_ADD applies: until the record shows it (`seen`) the
  * duty does not take a record without it for the move's end, and after ADD_WAIT_NS unseen the entry goes as "not
@@ -81,7 +86,8 @@ enum {
     MM_LEADERFIRST,
     MM_NOMINISR,
     MM_KEEPLEAVE,
-    MM_KEEPCANCEL
+    MM_KEEPCANCEL,
+    MM_KEEPLOST
 };
 static int mv_mutant(void)
 {
@@ -97,6 +103,7 @@ static int mv_mutant(void)
             : !strcmp(e, "movenominisr")           ? MM_NOMINISR
             : !strcmp(e, "movekeepleave")          ? MM_KEEPLEAVE
             : !strcmp(e, "movekeepcancel")         ? MM_KEEPCANCEL
+            : !strcmp(e, "movekeeplost")           ? MM_KEEPLOST
                                                    : MM_NONE;
         if (m != MM_NONE)
             cl_say("MUTANT %s (tests only)", e);
@@ -114,7 +121,7 @@ struct mv {
     uint32_t vol, a, b; /* moving from a to b */
     uint64_t rid;       /* b's instance */
     uint32_t min_isr;   /* the ISR's size before b joined (have_min: known) */
-    int have_min, joined, mine, cancel, said_added, said_shrunk, step;
+    int have_min, joined, mine, cancel, said_added, said_shrunk, said_lost, step;
     int seen; /* the record has shown the move (b with `replaces` a and rid): only then does its absence end it */
     const char *why;    /* the transfer's last reason not to start, said once */
     uint64_t t0, sent_ns;
@@ -236,6 +243,43 @@ static uint32_t transfer_target(const struct meta_volume *v, const struct mv *m,
     return other;
 }
 
+/* 1 if rp's copy does not come back by itself: its server is out of the cluster, or the copy has failed for as long as
+ * the planner waits before it gives such a copy a new home (place.c; not while an operator holds the server). */
+static int copy_lost(const struct meta_volume *v, const struct meta_replica *rp, uint64_t now)
+{
+    const struct meta_state *sm = cl_meta();
+    const struct meta_member *mb = meta_member(sm, rp->node);
+    if (!mb || mb->state >= META_OUT)
+        return 1;
+    if (!sm->set.failstop_out_s || cl_vol_fault_s(rp->node, v->number, now) < sm->set.failstop_out_s)
+        return 0;
+    uint64_t wall_ms = cl_wall_ms();
+    return !(mb->hold_until_ms > wall_ms || (sm->prepared_node == rp->node && sm->prepared_until_ms > wall_ms));
+}
+
+/* How many members the ISR must keep without `out`: what it had before b joined (m->min_isr), but no more than it can
+ * have, without the copies that are lost for good. The move did not lose those, and with no move the ISR would be as
+ * small. Their new home is a move of its own, which starts when this one has ended: waiting for them, both waited for
+ * ever (Specular's D-18; mutant movekeeplost). Never below the volume's min_isr: the writes go on. */
+static uint32_t shrink_min(const struct meta_volume *v, struct mv *m, uint32_t out, uint64_t now)
+{
+    uint32_t can = 0;
+    for (uint32_t i = 0; i < v->nrep; i++)
+        if (v->rep[i].node != out && (meta_volume_in_isr(v, v->rep[i].node) || !copy_lost(v, &v->rep[i], now)))
+            can++;
+    if (can < v->min_isr)
+        can = v->min_isr;
+    if (m->min_isr <= can || !can || mv_mutant() == MM_KEEPLOST)
+        return m->min_isr;
+    if (!m->said_lost) {
+        m->said_lost = 1;
+        cl_say("volume %" PRIu32 ": the move from node %" PRIu32 " to node %" PRIu32 " does not wait for a copy that is "
+               "lost for good: the ISR keeps at least %" PRIu32 " members without node %" PRIu32 ", not %" PRIu32,
+               v->number, m->a, m->b, can, out, m->min_isr);
+    }
+    return can;
+}
+
 static int due(const struct mv *m, uint64_t now) { return !m->sent_ns || since(now, m->sent_ns) >= STEP_NS; }
 
 static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
@@ -270,11 +314,14 @@ static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
                PRIu32 " members without node %" PRIu32, v->number, m->b, v->isr_version, m->min_isr, m->a);
     }
     if (m->cancel && b_in && !meta_volume_in_isr(v, m->a) && mut != MM_KEEPCANCEL) {
-        const struct meta_member *ma = meta_member(cl_meta(), m->a);
-        if (!ma || ma->state >= META_OUT) { /* OUT or DESTROYED: a does not come back to make up b's place in the ISR */
+        const struct meta_replica *ra = NULL;
+        for (uint32_t i = 0; i < v->nrep; i++)
+            if (v->rep[i].node == m->a)
+                ra = &v->rep[i];
+        if (!ra || copy_lost(v, ra, now)) { /* a does not come back to make up b's place in the ISR */
             m->cancel = 0, m->sent_ns = 0, m->said_shrunk = 0;
             cl_say("volume %" PRIu32 ": the cancel of the move from node %" PRIu32 " to node %" PRIu32
-                   " is dropped: node %" PRIu32 " is out of the cluster and node %" PRIu32
+                   " is dropped: the copy on node %" PRIu32 " is lost and node %" PRIu32
                    " has the volume's data (the move finishes)", v->number, m->a, m->b, m->a, m->b);
         }
     }
@@ -313,7 +360,7 @@ static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
         else if (v->leader)
             drop_member(v, out, mut == MM_NOMINISR                   ? 0
                                : mut == MM_SHRINKFIRST && m->min_isr ? m->min_isr - 1 /* "b takes a's slot" */
-                                                                     : m->min_isr);
+                                                                     : shrink_min(v, m, out, now));
         return;
     }
     if (!m->said_shrunk) {
@@ -353,7 +400,7 @@ void cmove_duty(uint64_t now)
             cl_say("volume %" PRIu32 ": node %" PRIu32 "'s copy was reset (replica %016" PRIx64
                    "): the move from node %" PRIu32 " goes on with it", m->vol, m->b, in->rid, m->a);
             m->rid = in->rid;
-            m->joined = m->said_shrunk = 0;
+            m->joined = m->said_shrunk = m->said_lost = 0;
             m->sent_ns = 0;
             i++;
             continue;
