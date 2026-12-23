@@ -19,6 +19,8 @@ Machines and tools: a quiet x86-64 Linux machine with `gcc` 15 or 16, Podman (ne
   - Whenever `META_SNAP_VERSION` bumps, generate and commit the golden metadata snapshot
     `tests/data/meta-snap-v<META_SNAP_VERSION>.bin` (`./build/test_meta --golden tests/data/meta-snap-v14.bin` for the
     current v14 baseline; `test_meta` fails if `META_SNAP_VERSION` differs from the newest golden in `tests/data/`).
+    A bump of the disk or peer version alone keeps the file: it is what the last release wrote, and `test_golden_snapshot`
+    names that release's triple.
   - Check that the refusal message (`STATEVER_WINDOW_MSG`) and the maintenance-window / export-import steps of
     `docs/compatibility.md` still describe the release.
 

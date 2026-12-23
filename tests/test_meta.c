@@ -4625,13 +4625,16 @@ static void test_golden_snapshot(const char *argv0)
     CHECK(meta_snapshot_decode(&dec, raw, (size_t)sz) == META_OK);
     CHECK(dec.initialised && meta_cluster_version(&dec) == META_LEVEL && dec.nmembers == 7 && dec.nvolumes == 2 &&
           dec.nusers == 2 && dec.npend == 1 && dec.slot_home[0] == 0 && dec.slot_home[32768] == 1);
-    uint32_t tr[3], btr[3], pn = 0, ptr[3] = {0};
+    /* The compat triple of the build that wrote the file (0.13.0), not of this one: a release may raise the peer version
+     * alone, and then opens the metadata that the old one left (the maintenance window of docs/cluster-operations.md). A new
+     * golden (--golden, a new META_SNAP_VERSION) needs its own numbers here. */
+    static const uint32_t gtr[3] = {13, 14, 14};
+    uint32_t tr[3], pn = 0, ptr[3] = {0};
     uint64_t pu = 0;
-    meta_build_triple(btr);
     meta_triple(&dec, tr);
-    CHECK(tr[0] == btr[0] && tr[1] == btr[1] && tr[2] == btr[2]);
-    CHECK(meta_prepared(&dec, &pn, &pu, ptr) == 1 && pn == 2 && pu == 1700001800000ull && ptr[0] == btr[0] &&
-          ptr[1] == btr[1] && ptr[2] == btr[2] && dec.prepared_by == 1);
+    CHECK(tr[0] == gtr[0] && tr[1] == gtr[1] && tr[2] == gtr[2]);
+    CHECK(meta_prepared(&dec, &pn, &pu, ptr) == 1 && pn == 2 && pu == 1700001800000ull && ptr[0] == gtr[0] &&
+          ptr[1] == gtr[1] && ptr[2] == gtr[2] && dec.prepared_by == 1);
     uint64_t gbid = 0, gbms = 0, grid = 0;
     uint8_t gruuid[16] = {0};
     uint8_t want_src[16] = {0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
