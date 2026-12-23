@@ -941,6 +941,17 @@ argument for acknowledged writes.
   metadata watch, or from its next heartbeat; it then answers MOVED. None of this uses a clock.
 - The same argument covers a leader that pauses (SIGSTOP, a VM pause) and resumes: its old-epoch records are refused.
 
+*Corrected 2026-12-23 (Specular D-5).* L's core follows e+1 as soon as it hears the metadata record of it, and L's engine
+is closed a moment later, after REPL is saved. What its WAL writer finished in that moment was sent to the replicas under
+the core's epoch, and that was e+1 now, which N leads: a third member that had not handled the record of e+1 yet took L
+for the leader of e+1. The record that followed did not correct it, because its epoch was no newer, so the member asked L
+for records, for ever, and left the ISR until the next failover. Nothing acknowledged was lost (N's records are the ones
+that count), but the volume was one failure closer to a stop. Two rules close it, each enough by itself: **only the leader
+of the core's epoch sends records** (`may_append_locked` in `server/repld.c`, asked by both paths that send outside the
+core), and **a replica takes records of the epoch its metadata record names only from the leader that record names**
+(`msg_refused`), which also covers a server that does not have the first rule yet. `test_cluster lateappend`, mutants
+`stampdeposed` and `appendanyleader`.
+
 ### 6.4 Clients and the Pulsar sink
 
 Unchanged from ha.md §9 item by item (C17): a node list; HELLO; TOPOLOGY (now from the metadata copy: per volume the

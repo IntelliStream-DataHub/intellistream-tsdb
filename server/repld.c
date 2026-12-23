@@ -88,7 +88,8 @@
  * a transfer's drain from READY while <dir>/drainhold exists (rtransfer.c, transferraftdrain); `slowack` has a replica's ACKs report the durable end it had
  * SLOW_ACK_MS before (a far replica: always a few writes behind the leader's end while it keeps up); `latebytes` holds
  * the writer's first rows record written while <dir>/latebytes exists in op_bytes, after its write(), until a demote has
- * begun (deposetail).
+ * begun (deposetail); `lateappend` holds one, and the demote, until the core follows a newer epoch (lateappend), and
+ * `oldsender` then sends it under that epoch, as versions before may_append_locked() did.
  * TSDB_REPLD_TRACE=1 (debugging; jepsen-cluster passes the environment on) logs every 2 s per volume a line of the
  * core's state (repl_debug: per peer next, match, acked) and the driver's cursors (sent, want, acked, ages, link).
  */
@@ -1103,11 +1104,23 @@ static void ahead_mark(struct rpeer *p, uint64_t now)
         p->ahead_ms = now;
 }
 
+/* Whether this member may send records under the core's epoch: only its leader may. The core sends nothing once it has
+ * stepped down, but the writer's bytes and the catch-up reads go out past it (op_bytes, catch_up), and a core that
+ * learns of a newer epoch follows it at once: repl_epoch() is then the epoch of another leader, while this driver
+ * saves REPL and has yet to demote its engine. An APPEND sent in that window names this member as the leader of an
+ * epoch it does not lead (Specular's D-5). A member that has not heard the record of that epoch yet follows it, and
+ * the record that comes after does not put that right (the epoch is no newer): it waited for the wrong leader, out of
+ * the ISR, until the next failover. rv->mu held. */
+static int may_append_locked(const struct rvol *rv)
+{
+    return repl_is_leader(rv->core) || G.mutant == RM_STAMPDEPOSED || G.old_sender;
+}
+
 /* Catch-up of the peers whose cursor is behind what the core wants them to have: one read per peer per call. */
 static int catch_up(struct rvol *rv, struct eng *db)
 {
     int did_read = 0;
-    for (int i = 0; !rv->stop && rv->core && i < (int)rv->rec.nrep; i++) {
+    for (int i = 0; !rv->stop && rv->core && may_append_locked(rv) && i < (int)rv->rec.nrep; i++) {
         struct rpeer *p = &rv->peer[i];
         if (i == rv->self || p->sent >= p->want)
             continue;
@@ -1199,10 +1212,8 @@ static int catch_up(struct rvol *rv, struct eng *db)
 /* latebytes (tests): a writer's record admitted before its depose whose bytes reach op_bytes only after the demote
  * began (a write held in the WAL writer while the process was stopped: jepsen-cluster pause, 2026-11-22). Held here
  * after the write() and before anything is indexed or shipped, with no lock, until the driver has no core. */
-static void late_bytes_hold(struct rvol *rv, const void *buf, size_t len, uint64_t seq, uint64_t off, uint64_t first,
-                            uint64_t last)
+static int bytes_have_rows(const void *buf, size_t len)
 {
-    (void)seq, (void)off;
     int rows = 0;
     for (size_t o = 0; o < len;) {
         wal_rec wr;
@@ -1212,6 +1223,14 @@ static void late_bytes_hold(struct rvol *rv, const void *buf, size_t len, uint64
         rows |= wal_rec_is_rows(&wr);
         o += sz;
     }
+    return rows;
+}
+
+static void late_bytes_hold(struct rvol *rv, const void *buf, size_t len, uint64_t seq, uint64_t off, uint64_t first,
+                            uint64_t last)
+{
+    (void)seq, (void)off;
+    int rows = bytes_have_rows(buf, len);
     char f[sizeof G.dir + 16];
     snprintf(f, sizeof f, "%s/latebytes", G.dir);
     if (!rows || access(f, F_OK) != 0 || atomic_exchange(&G.late_bytes_done, 1))
@@ -1232,6 +1251,51 @@ static void late_bytes_hold(struct rvol *rv, const void *buf, size_t len, uint64
         now_ms() - t0 > 30000 ? "go on after 30 s" : "released by the demote");
 }
 
+/* lateappend (tests): a writer's record whose bytes reach op_bytes when the core follows a newer epoch already and the
+ * driver, still saving REPL, has not begun the demote: a window of one fdatasync, held open here. It lasts until the
+ * peers' links have been up for a second as well: the process was stopped meanwhile, and a link that its peer gave up
+ * looks up until its thread has read so; what is sent on that goes nowhere. */
+static int late_append_asked(void)
+{
+    char f[sizeof G.dir + 16];
+    snprintf(f, sizeof f, "%s/lateappend", G.dir);
+    return access(f, F_OK) == 0;
+}
+
+static void late_append_hold(struct rvol *rv, const void *buf, size_t len, uint64_t first, uint64_t last)
+{
+    if (!bytes_have_rows(buf, len) || atomic_load(&G.late_append_at) || !late_append_asked())
+        return;
+    pthread_mutex_lock(&rv->mu);
+    uint64_t e = G.late_append_epoch = rv->core ? repl_epoch(rv->core) : 0;
+    atomic_store(&G.late_append_at, 1);
+    pthread_mutex_unlock(&rv->mu);
+    say("test: volume %" PRIu32 ": the bytes of %" PRIu64 "..%" PRIu64 " are held until a newer epoch than %" PRIu64,
+        rv->number, first, last, e);
+    uint64_t since = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 60000;) {
+        uint32_t peers[REPL_MAX_NODES], np = 0;
+        pthread_mutex_lock(&rv->mu);
+        int ready = !rv->core || repl_epoch(rv->core) > e;
+        for (int i = 0; i < (int)rv->rec.nrep; i++)
+            if (i != rv->self)
+                peers[np++] = rv->rec.rep[i].node;
+        pthread_mutex_unlock(&rv->mu);
+        for (uint32_t i = 0; i < np; i++) {
+            struct plink *l = link_of(peers[i], 0);
+            ready &= l && plink_up(l);
+        }
+        if (!ready)
+            since = 0;
+        else if (!since)
+            since = now_ms();
+        else if (now_ms() - since >= 1000)
+            break;
+        struct timespec ts = {0, 5000000};
+        nanosleep(&ts, NULL);
+    }
+}
+
 /* jr_ops.bytes: the writer's records, before its fdatasync; out at once to every peer whose cursor is at them.
  * WAL headers are parsed once outside rv->mu, targets are snapshotted under a brief lock, and the APPEND header is
  * encoded once and scattered with buf via plink_sendv() outside rv->mu (no payload copy, no lock held across send). */
@@ -1246,6 +1310,8 @@ static void op_bytes(void *ctx, struct eng *db, uint64_t seq, uint64_t off, cons
      * log, its CLASSES record not yet) */
     if (G.late_bytes)
         late_bytes_hold(rv, buf, len, seq, off, first, last);
+    if (G.late_append)
+        late_append_hold(rv, buf, len, first, last);
     struct wal_batch wb;
     wal_batch_init(&wb);
     int parsed = wal_batch_parse(&wb, buf, len) == 0;
@@ -1269,7 +1335,8 @@ static void op_bytes(void *ctx, struct eng *db, uint64_t seq, uint64_t off, cons
         say("test: volume %" PRIu32 " writes WAL records %" PRIu64 "..%" PRIu64 " after its driver stopped (%d peers"
             " were at them)", rv->number, first, last, at);
     }
-    if (!rv->stop && rv->core && parsed && wb.nrec && wb.recs[0].pos == first && G.mutant != RM_NOFASTPATH) {
+    if (!rv->stop && rv->core && may_append_locked(rv) && parsed && wb.nrec && wb.recs[0].pos == first &&
+        G.mutant != RM_NOFASTPATH) {
         size_t cap = rw_msg_size(wb.nrec, len);
         if (cap > PL_FRAME_MAX) {
             for (int i = 0; i < (int)rv->rec.nrep; i++)
@@ -1315,8 +1382,9 @@ static void op_bytes(void *ctx, struct eng *db, uint64_t seq, uint64_t off, cons
         }
     }
     pthread_mutex_unlock(&rv->mu);
+    int nsent = 0;
     if (nt > 0) {
-        int nsent = send_append_unlocked(vol, snap_self, snap_epoch, first - 1, snap_prev_epoch, snap_commit, snap_setv,
+        nsent = send_append_unlocked(vol, snap_self, snap_epoch, first - 1, snap_prev_epoch, snap_commit, snap_setv,
                                          seq, off, wb.recs, wb.lens, wb.nrec, buf, len, targets, nt);
         if (nsent < nt) {
             uint64_t now = now_ms();
@@ -1339,6 +1407,15 @@ static void op_bytes(void *ctx, struct eng *db, uint64_t seq, uint64_t off, cons
                 pthread_cond_signal(&rv->cv);
             pthread_mutex_unlock(&rv->mu);
         }
+    }
+    if (G.late_append && atomic_load(&G.late_append_at) == 1) {
+        if (nsent > 0)
+            say("test: volume %" PRIu32 ": the bytes of %" PRIu64 "..%" PRIu64 " held meanwhile went out under epoch %"
+                PRIu64, rv->number, first, last, snap_epoch);
+        else
+            say("test: volume %" PRIu32 ": the bytes of %" PRIu64 "..%" PRIu64 " held meanwhile were not sent", rv->number,
+                first, last);
+        atomic_store(&G.late_append_at, 2);
     }
     wal_batch_free(&wb);
 }
@@ -2165,6 +2242,10 @@ static const char *msg_refused(struct rvol *rv, const struct rw_msg *c)
             return "an ACK beyond the log";
         return NULL;
     case REPL_M_APPEND:
+        /* An epoch has one leader, and the record names it. The core takes the sender's word for an epoch above its own
+         * (the message may come before the record's push has reached it), so what the record says is asked here. */
+        if (m->epoch == rv->rec.epoch && rv->rec.rep[m->from].node != rv->rec.leader && G.mutant != RM_APPENDANYLEADER)
+            return "an APPEND from a member that does not lead its epoch";
         for (uint32_t i = 0; i < m->nrec; i++) {
             uint64_t below = i ? m->rec[i - 1].epoch : m->prev_epoch;
             if (G.mutant != RM_NODESCEPOCH && (m->rec[i].epoch > m->epoch || m->rec[i].epoch < below))
@@ -3685,6 +3766,11 @@ static void *vol_main(void *arg)
             continue;
         }
         if ((rv->mode == M_WRITER || rv->mode == M_PROMOTING) && !repl_is_leader(rv->core)) {
+            if (G.late_append && atomic_load(&G.late_append_at) == 1 && repl_epoch(rv->core) > G.late_append_epoch) {
+                /* until op_bytes is through (a core deposed by a FENCE alone keeps its epoch: nothing to see there) */
+                tsdb_cond_timedwait_ms(&rv->cv, &rv->mu, 5);
+                continue;
+            }
             demote(rv);
             continue;
         }
@@ -3859,6 +3945,8 @@ static void *vol_main(void *arg)
             long_step(rv, now, &next_tick);
             uint64_t cu0 = now_ms();
             int step = !behind || (cu0 >= rv->cu_next && G.mutant != RM_STEPCURRENTONLY);
+            if (G.late_append && atomic_load(&G.late_append_at) < 2 && late_append_asked())
+                step = 0; /* the bytes held count as not written yet: a catch-up read would find and send them */
             if (step && (rv->mode == M_WRITER || rv->mode == M_PROMOTING)) {
                 struct eng *db = tsdb_cvol_ref(G.t, rv->number);
                 int did_cu = db ? catch_up(rv, db) : 0;
@@ -4261,6 +4349,8 @@ void repld_init(tsdb *t, const char *dir)
                : !strcmp(mu, "snapnoheld")     ? RM_SNAPNOHELD
                : !strcmp(mu, "snapstopnostall") ? RM_SNAPSTOPNOSTALL
                : !strcmp(mu, "snapsetfrozen")  ? RM_SNAPSETFROZEN
+               : !strcmp(mu, "stampdeposed")   ? RM_STAMPDEPOSED
+               : !strcmp(mu, "appendanyleader") ? RM_APPENDANYLEADER
                : !strcmp(mu, "snapnoleftovers") ? RM_SNAPNOLEFTOVERS
                : !strcmp(mu, "snapstalekeep")  ? RM_SNAPSTALEKEEP
                : !strcmp(mu, "snapkeepdiverged") ? RM_SNAPKEEPDIVERGED
@@ -4291,6 +4381,8 @@ void repld_init(tsdb *t, const char *dir)
     G.set_drain_wait = te && strstr(te, "setdrainwait");
     G.late_wal = te && strstr(te, "latewal");
     G.late_bytes = te && strstr(te, "latebytes");
+    G.late_append = te && strstr(te, "lateappend");
+    G.old_sender = te && strstr(te, "oldsender");
     G.no_clock = te && strstr(te, "noclock");
     G.sync_by_hook = te && strstr(te, "syncbyhook");
     G.sync_late = te && strstr(te, "synclate");
@@ -4611,6 +4703,9 @@ void repld_update(const struct cluster_vol_rec *r)
             ret_changed = 1;
     if (rset_change(rv, r)) /* another set version: kept for the volume's thread (rset.c) */
         changed = 1;
+    if (G.tick_stall && changed && tick_stalled())
+        say("test: volume %" PRIu32 ": the record of epoch %" PRIu64 " came while the ticks are held", rv->number,
+            r->epoch);
     if (ret_changed) {
         rv->ret_dirty = 1;
         pthread_cond_signal(&rv->cv);

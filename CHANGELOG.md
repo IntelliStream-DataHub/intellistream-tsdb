@@ -138,6 +138,11 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   from it while that server waited, every request it made was turned away until it was restarted. An insert sent a second
   time with the same session number is also no longer told "done" while there are too few copies, and neither is
   `tsdb cluster volume salvage`.
+- **After a change of leader, a healthy copy could stay out of step** (clusters). A leader that had just been replaced could,
+  for the blink of an eye, send its last write to the other servers as if it came from the new leader. A server that heard
+  that before it heard of the change itself then listened to the wrong server until the next change of leader. No confirmed
+  write was lost, but the volume had one good copy less all that time. A replaced leader now sends nothing more, and every
+  server checks that what it receives comes from the leader of the volume.
 - **A server could not be stopped while it salvaged a volume** (clusters with erasure-coded storage). When another copy of
   the volume did not answer, `tsdb cluster volume salvage` waited for it, and a normal stop of the server (SIGTERM) waited
   for the salvage, without an end. The stop now ends the wait, and the command reports that the outcome is unknown. The

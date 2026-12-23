@@ -24,7 +24,9 @@
 # stepcurrentonly (catch-up steps only on ticks that are not late) rejoinlate (knob latetick); stallcatchup (a stop
 # of the whole process caught up in ticks and taken for the peers' silence) jointpause; demotestaleidx (a deposed
 # writer's index of record starts rebuilt over the entry its old engine pushed after demote cleared it: the cut of
-# its uncommitted tail stops the volume) deposetail (knob latebytes). Three are tsdbd's, read by
+# its uncommitted tail stops the volume) deposetail (knob latebytes); stampdeposed (a leader whose core follows a newer
+# epoch already sends its writer's bytes under that epoch until its demote) and appendanyleader (a replica takes an
+# APPEND from a member that does not lead its epoch) lateappend (knobs lateappend, oldsender). Three are tsdbd's, read by
 # it under the same name: nomoved (a write to a non-leader refused UNAVAILABLE, not MOVED) failover; deposemoved (a
 # write of unknown outcome on a deposed leader refused, not its connection closed, D12) writerdepose; leadnow (a read
 # admitted on the leader and held while it is deposed is checked against the lease only, and answered from the
@@ -123,6 +125,8 @@ table=(
     "leadnow|readdepose|held while it was deposed answered"
     "refusedsilent|refused|the refused volume was not reported"
     "demotestaleidx|deposetail|the deposed writer back in the ISR once the links are back: the ISR of rs has 2 members"
+    "stampdeposed|lateappend|server [0-9]+, no longer the leader of la, sent a record under its successor's epoch"
+    "appendanyleader|lateappend|server [0-9]+ does not follow the leader of epoch [0-9]+: a row is not in its log"
     "divergeisr|diverged|heartbeat never reported volume 1 LOCAL_FAULT"
     "snapnoverify|snapxfer|the copy with a flipped byte was not refused"
     "snapsamelink|snaplarge|a large insert of 2000000 rows during a snapshot: kinds 2 and 5 moved .* no more than one bucket"

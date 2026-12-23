@@ -280,6 +280,10 @@ enum {
     RM_SNAPNOHELD,       /* repld.c: a commit point held below min_isr is not told to the snapshot's cut (divergeheld) */
     RM_SNAPSTOPNOSTALL,  /* rsnap.c: a replica that has stopped waits for ever for a source that stalls (divergeheld) */
     RM_SNAPSETFROZEN,    /* rset.c: a replica that has stopped asks with the replica set it stopped with (divergeset) */
+    RM_STAMPDEPOSED,     /* a leader whose core has already followed a newer epoch sends its writer's bytes under that
+                          * epoch until the demote (lateappend) */
+    RM_APPENDANYLEADER,  /* an APPEND is taken from any member that sends it, not from the record's leader only
+                          * (lateappend) */
     RM_HISTDROP          /* the oldest epoch is forgotten once there are as many as REPL stores (manyepochs) */
 };
 
@@ -338,6 +342,13 @@ struct repld_g {
     int late_bytes;   /* TSDB_REPLD_TEST=latebytes: the writer's first rows record written while <dir>/latebytes exists
                        * is held in op_bytes (written, not yet indexed or shipped) until a demote has begun (deposetail) */
     union { _Atomic int late_bytes_done; uint64_t late_bytes_done_word_; }; /* alone in its 8-byte word: tests/check_atomic_words.py */
+    int late_append;  /* TSDB_REPLD_TEST=lateappend: the writer's first rows record written while <dir>/lateappend
+                       * exists is held in op_bytes until the core follows a newer epoch, and the demote until op_bytes
+                       * is through (lateappend) */
+    int old_sender;   /* TSDB_REPLD_TEST=oldsender: such a record is sent all the same, as versions before the check did */
+    uint64_t late_append_epoch; /* the epoch the held record was written in (rv->mu) */
+    union { _Atomic int late_append_at; uint64_t late_append_at_word_; }; /* 1 held, 2 through; alone in its 8-byte
+                                                                           * word: tests/check_atomic_words.py */
     int sync_by_hook; /* TSDB_REPLD_TEST=syncbyhook: a writer's SYNC compares what op_synced reported, not the engine */
     int fetch_late;   /* TSDB_REPLD_TEST=fetchlate: a replica's first FETCH of a name waits FETCH_LATE_MS */
     int no_fetch;     /* TSDB_REPLD_TEST=nofetch: a replica sends no FETCH and says once per name that it withholds it */

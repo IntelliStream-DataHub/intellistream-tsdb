@@ -16002,6 +16002,133 @@ static void scen_deposetail(void)
     rep_same(wantr, "after the deposed writer rejoined");
 }
 
+/* lateappend (Specular D-5): a leader L is deposed while a write of a client is on its way to L's WAL. L's core follows
+ * the record of the new epoch at once, L's driver demotes a moment later, after a save of REPL, and the write's bytes
+ * reach the driver in between (TSDB_REPLD_TEST=lateappend holds that moment open). L leads no more: it must not send
+ * them, or it sends them as an APPEND of the new epoch, which another member leads. In the second run it does (knob
+ * oldsender: a server before the fix) and E, the third member, hears that APPEND before anything else of the new epoch:
+ * the record is held back (holdrecs, as by a volume manager busy with another volume), its driver is held (tickstall)
+ * until L's message and then the record are in its inbox, in this order, and it hears nothing from the new leader S till
+ * then (cutfrom). E must refuse the message. It followed L instead, in an epoch that L does not lead, waited for L's
+ * answer for ever and left the ISR.
+ * Mutants: stampdeposed (L sends), appendanyleader (E takes it). */
+static void lateappend_run(int old)
+{
+    init_isr_lag_ms = 60000; /* E, held, stays in the ISR: it is the append that must not take it out */
+    for (int i = 0; i < 3; i++) {
+        penv[i] = old ? "TSDB_REPLD_TEST=cutlinks,tickstall,lateappend,oldsender"
+                      : "TSDB_REPLD_TEST=cutlinks,tickstall,lateappend";
+        envs[i] = "hold_recs_file=1,drop_fence_file=1";
+        start(i);
+    }
+    init_cluster(0, 600);
+    init_isr_lag_ms = 0;
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want3 = 3;
+    await_view(0, p_voters, &want3, "three voters");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "la", 3, &num)) != 0 || num != 1)
+        die("volume add la: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "la", i, 1, 0);
+    struct meta_volume v;
+    if (!vol_rec(0, "la", &v))
+        die("no record of la");
+    int L = server_of(v.leader), E = (L + 1) % 3, S = (L + 2) % 3;
+    if (L < 0 || L > 2)
+        die("the leader of la is node %u", v.leader);
+    uint64_t e0 = v.epoch;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "la", 30000);
+    int64_t ts = 1000;
+    float val = 1;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write with every replica up: %s", ers(rc));
+    tsdbc_close(c);
+    await_isr(L, "la", 3, 30000, "every replica in the ISR before the pause");
+    char hold[PATH_MAX + 96], stall[PATH_MAX + 96], late[PATH_MAX + 96], nofence[PATH_MAX + 96];
+    server_dir(E, hold, sizeof hold);
+    snprintf(stall, sizeof stall, "%s/tickstall", hold);
+    strcat(hold, "/state/holdrecs");
+    server_dir(L, late, sizeof late);
+    snprintf(nofence, sizeof nofence, "%s/state/dropfence", late);
+    strcat(late, "/lateappend");
+    touch_file(hold);
+    cut_file(E, S, 1);
+    cut_file(L, E, 1); /* L hears of its successor from the metadata group, not from a member that refuses it */
+    cut_file(L, S, 1);
+    usleep(300000); /* a round of E's cluster thread */
+    touch_file(stall);
+    touch_file(nofence); /* a FENCE would depose L in its own epoch: it was sent while L could not be reached */
+    touch_file(late);
+    struct rep_writer w = {.port = cports[L], .id = id, .t0 = 7300000123LL, .count = 1};
+    pthread_t t;
+    if (pthread_create(&t, NULL, rep_write_thread, &w) != 0)
+        die("pthread_create");
+    await_log_count(L, "are held until a newer epoch", 1, 10000);
+    pause_server(L, 1);
+    int Nw = await_promoted(S, "la", ids[L], e0, &v);
+    if (Nw != S)
+        die("server %d leads la at epoch %" PRIu64 ", not server %d", Nw, v.epoch, S);
+    pause_server(L, 0);
+    usleep(500000); /* what was sent to L meanwhile has come, and its links are made again */
+    unlink(nofence);
+    await_log_count(L, " held meanwhile we", 1, 60000);
+    char out[64];
+    snprintf(out, sizeof out, "held meanwhile went out under epoch %" PRIu64, v.epoch);
+    int sent = log_has(L, out);
+    if (!old && !log_has(L, "held meanwhile were not sent"))
+        die("server %d, no longer the leader of la, sent a record%s", L, sent ? " under its successor's epoch" : "");
+    if (old && !sent)
+        die("server %d sent no record under epoch %" PRIu64 ": this run proves nothing", L, v.epoch);
+    await_log_count(L, ": a replica again", 1, 30000);
+    usleep(300000); /* L's message is in E's inbox; then the record */
+    unlink(hold);
+    char came[96];
+    snprintf(came, sizeof came, "the record of epoch %" PRIu64 " came while the ticks are held", v.epoch);
+    await_log_count(E, came, 1, 30000);
+    unlink(stall);
+    if (old && !log_has(E, "from a member that does not lead its epoch"))
+        usleep(500000); /* E's driver goes through its inbox (the refusal itself is not asked for: the ISR is) */
+    usleep(200000);
+    cut_file(E, S, 0);
+    cut_file(L, E, 0);
+    cut_file(L, S, 0);
+    pthread_join(t, NULL);
+    if (w.rc == 0)
+        die("the write on the deposed leader was acknowledged");
+    c = client(S);
+    tsdbc_set_retry(c, 20000);
+    ts = 2000;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write to the new leader: %s", ers(rc));
+    /* E keeps up with S: the row S acknowledged is in E's log, in the same epoch */
+    for (uint64_t t0 = now_ms(); !wal_holds_ts(E, ts); usleep(20000))
+        if (now_ms() - t0 > 20000)
+            die("server %d does not follow the leader of epoch %" PRIu64 ": a row is not in its log after 20 s", E, v.epoch);
+    tsdbc_close(c);
+    struct meta_volume now;
+    if (!vol_rec(S, "la", &now) || now.epoch != v.epoch)
+        die("la is at epoch %" PRIu64 ", not %" PRIu64 ": a failover hid what was to be seen", now.epoch, v.epoch);
+    if (old && !log_has(E, "from a member that does not lead its epoch"))
+        die("server %d never refused the deposed leader's APPEND: this run proves nothing", E);
+    stop_all();
+    uint64_t wantr[REP_NAMES] = {2, 0, 0, 0};
+    rep_same(wantr, "after a clean stop");
+}
+
+static void scen_lateappend(void)
+{
+    scenario("lateappend");
+    lateappend_run(0);
+    scenario("lateappend-old");
+    lateappend_run(1);
+    printf("  a leader deposed with a write in its WAL writer sends nothing under the new epoch, and a member that gets "
+           "such a record from an older server refuses it and follows the epoch's leader\n");
+}
+
 /* readdepose (int-r review F1): a read on the leader L of a replicated volume, admitted under its lease and the
  * volume led here, then held before its snapshot (TSDBD_TEST_READ_STALL), while L is deposed: cut from its replicas on
  * the data links (TSDB_REPLD_TEST=cutlinks), the group moves the volume and L, fenced, reopens its engine as a
@@ -52752,7 +52879,7 @@ int main(int argc, char **argv)
                {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
-               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
+               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
                {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
                {"leasedown", scen_leasedown}, {"leasequorum", scen_leasequorum}, {"hardslot", scen_hardslot},
                {"repcheck", scen_repcheck}, {"rdma", scen_rdma}, {"openfast", scen_openfast},

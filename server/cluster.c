@@ -1584,6 +1584,10 @@ static struct {
     int hold_copy;       /* TSDB_CLUSTER_TEST hold_copy_file=1: no new metadata copy is published while <state-dir>/holdcopy
                           * exists (test_cluster fwddepose: an entry node's copy names a leader deposed since) */
     char holdcopyfile[1100];
+    int hold_recs;       /* TSDB_CLUSTER_TEST hold_recs_file=1: no volume record is pushed to the volume manager while
+                          * <state-dir>/holdrecs exists (test_cluster lateappend: a message of a new epoch reaches a
+                          * driver before the record of that epoch) */
+    char holdrecsfile[1100];
     char faildirsyncfile[1100]; /* fail_snap_dirsync=2 */
     int stall_loop;      /* TSDB_CLUSTER_TEST stall_loop_file=1: the cluster thread's loop stalls while <state-dir>/stallloop
                           * exists (test_cluster copycaught: cluster_copy_caught_up read on another thread) */
@@ -2090,6 +2094,8 @@ static void test_knobs(void)
             C.hold_apply = v != 0;
         else if (sscanf(p, "hold_copy_file=%llu", &v) == 1)
             C.hold_copy = v != 0;
+        else if (sscanf(p, "hold_recs_file=%llu", &v) == 1)
+            C.hold_recs = v != 0;
         else if (sscanf(p, "copy_lag_ms=%llu", &v) == 1)
             C.copy_lag_ns = v * MS;
         else if (sscanf(p, "stall_loop_file=%llu", &v) == 1)
@@ -10188,6 +10194,8 @@ static void vol_watch_duty(void)
 {
     if (!g_vwatch || !C.sm.initialised || C.sm.applied == g_vwatch_applied)
         return;
+    if (C.hold_recs && access(C.holdrecsfile, F_OK) == 0)
+        return;
     /* Only a copy that holds this run's own incarnation (the leader's MEMBER_STATE up for it, committed after this
      * process started) is known to hold every REPLICA_OPEN committed before the restart: the volume manager judges a
      * directory's generation against it (an older copy of v<N> must not pass on a copy that has not seen the open it
@@ -13044,6 +13052,7 @@ int cluster_start(const struct cluster_cfg *cfg)
     snprintf(C.holdtermfile, sizeof C.holdtermfile, "%s/holdterm", C.metadir);
     snprintf(C.holdapplyfile, sizeof C.holdapplyfile, "%s/holdapply", C.metadir);
     snprintf(C.holdcopyfile, sizeof C.holdcopyfile, "%s/holdcopy", C.metadir);
+    snprintf(C.holdrecsfile, sizeof C.holdrecsfile, "%s/holdrecs", C.metadir);
     snprintf(C.faildirsyncfile, sizeof C.faildirsyncfile, "%s/faildirsync", C.metadir);
     snprintf(C.stallloopfile, sizeof C.stallloopfile, "%s/stallloop", C.metadir);
     snprintf(C.holdusersfile, sizeof C.holdusersfile, "%s/holdusers", C.metadir);
