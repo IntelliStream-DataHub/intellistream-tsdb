@@ -1911,7 +1911,8 @@ enum cl_mutant {
     CLM_OPENSPIN = 57,        /* a leader elected while it is DOWN is replaced at every round, by itself (openspin) */
     CLM_DOWNPASS = 58,        /* promo_step takes DOWN for the end of the old leader's lease (downlease) */
     CLM_LEASENOCAND = 59,     /* no lease for the old leader of a promotion that has nobody to promote (openlease) */
-    CLM_NAMEDOPEN = 60        /* a volume named in a member's report counts as open there (openspin2) */
+    CLM_NAMEDOPEN = 60,       /* a volume named in a member's report counts as open there (openspin2) */
+    CLM_OLDFAULT = 61         /* a leader is replaced for a failure of its copy that it reported long ago (oldfault) */
 };
 
 static int cl_mutant(void);
@@ -2532,6 +2533,7 @@ static int cl_mutant(void)
             : !strcmp(e, "downpass")      ? CLM_DOWNPASS
             : !strcmp(e, "leasenocand")   ? CLM_LEASENOCAND
             : !strcmp(e, "namedopen")     ? CLM_NAMEDOPEN
+            : !strcmp(e, "oldfault")      ? CLM_OLDFAULT
             : !strcmp(e, "fencelease")    ? CLM_FENCELEASE
             : !strcmp(e, "oldpass")       ? CLM_OLDPASS
             : !strcmp(e, "movegiveup")    ? CLM_MOVEGIVEUP
@@ -11616,11 +11618,19 @@ static int promo_candidate(const struct promo *p)
     return 0;
 }
 
-static int vol_reports_fault(uint32_t node, const struct meta_volume *v)
+/* 1: v's leader says now that its copy of v has failed. The promotion that follows does not wait for the end of its read
+ * lease (META_GR_FENCED: a failed copy answers no reads), so the report must be about the leadership that is taken from
+ * it. The last heartbeat of a server stays here for as long as this one runs, also from an earlier time as the Raft
+ * leader: since then the copy may have been made again and have been elected once more, with a lease that another Raft
+ * leader gave it. Such a report is of an older epoch than the record's, or of a server that is not heard any more, which
+ * is a case for the end of its lease (META_GR_UNHEARD). Specular's D-14, test_cluster oldfault, mutant oldfault. */
+static int vol_reports_fault(const struct meta_volume *v, uint64_t now)
 {
-    const struct heard *h = heard_get(node);
+    const int any = cl_mutant() == CLM_OLDFAULT;
+    const struct heard *h = any || heard_fresh(v->leader, now) ? heard_get(v->leader) : NULL;
     for (uint32_t j = 0; h && j < h->nvols; j++)
-        if (h->vols[j].v.volume == v->number && h->vols[j].v.health == CL_HEALTH_LOCAL_FAULT)
+        if (h->vols[j].v.volume == v->number && h->vols[j].v.health == CL_HEALTH_LOCAL_FAULT &&
+            (any || h->vols[j].v.epoch >= v->epoch))
             return 1;
     return 0;
 }
@@ -11844,7 +11854,7 @@ static void promote_duty(uint64_t now)
                      !heard_fresh(v->leader, now) &&
                      (cl_mutant() == CLM_NOPROMOTEWAIT || now >= promote_safe_ns(v->leader)))
                 reason = META_GR_UNHEARD;
-            else if (vol_reports_fault(v->leader, v))
+            else if (vol_reports_fault(v, now))
                 reason = META_GR_FENCED;
             struct vstate *vs = nres ? vs_find(v->number) : NULL;
             if (vs && vs->resigned) {

@@ -1157,7 +1157,12 @@ A leader serves reads while it holds a **lease**: each heartbeat answer from the
 does not promote another leader for the volume before `lease_ms × (1 + drift)` after the last answer it gave (unless the
 old leader answered its fence, or reported the volume failed), whatever the member's state says: a server can be heard,
 and be given a lease, after it was proposed DOWN (`test_cluster downlease`; 0.13.0 took DOWN for the end), and
-`node_timeout` (3 s) is longer than the lease anyway. A leader whose lease ran out answers reads with UNAVAILABLE and
+`node_timeout` (3 s) is longer than the lease anyway. The report of a failed volume ends the wait only when it is about
+the leadership that is being replaced: from a server heard within `node_timeout`, and of the record's epoch
+(`vol_reports_fault`). A Raft leader keeps the last heartbeat of every server. One that is elected again, and has not
+heard the server since because the link between the two is broken, may hold a report from before the copy was made again
+and was given the leadership once more, with a lease from the Raft leader in between (`test_cluster oldfault`, mutant
+`oldfault`). A leader whose lease ran out answers reads with UNAVAILABLE and
 retry, and the client refreshes TOPOLOGY. So while the Raft majority is lost, no leader reads are served after
 `lease_ms`; clients that accept it read with `REPLICA_OK` (§7.2). A read lease granted by
 the ISR instead, which would keep leader reads going, is under "Later".

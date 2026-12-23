@@ -26,14 +26,14 @@
 # every round) openspin; downpass (a promotion takes DOWN for the end of the old leader's lease, one given after DOWN was
 # proposed too) downlease; leasenocand (the old leader of a promotion that has nobody to promote gets no lease, for any
 # of its volumes) openlease; namedopen (openspin, with a second ISR member that is up and still opening the volume: it
-# is taken for one that could lead) openspin2.
+# is taken for one that could lead) openspin2; oldfault (a report of a failed copy counts however old it is) oldfault.
 # Usage: tests/lease_mutants.sh SCRATCH [MUTANT...]
 # (from the top of the tree, after make build/tsdbd build/test_cluster build/tsdb).
 set -u
 export TSDBD=${TSDBD:-build/tsdbd} TSDB_CLI=${TSDB_CLI:-build/tsdb}
 export TEST_CLUSTER=${TEST_CLUSTER:-$(dirname "$TSDBD")/test_cluster} # the same build as tsdbd (make tsan: build-tsan)
 scenario() {
-    case $1 in stampignored) s=hungloop ;; noquorum) s=leasequorum ;; nopromotewait) s=leasedown ;; shrinknocond) s=isr ;; upwaits|probelate) s=resign ;; cutshrinks) s=cut ;; leasestale) s=leasestale ;; deposedstuck) s=cutstuck ;; silentlead) s=silentlead ;; ownfence) s=ownlease ;; ownstale) s=staleraft ;; openspin) s=openspin ;; namedopen) s=openspin2 ;; downpass) s=downlease ;; leasenocand) s=openlease ;; fencelease|oldpass|movegiveup) s=oneway ;; anyepoch) s=oneway2 ;; nocuthold) s=cuthold ;; forceup) s=noowner ;; stopsilence) s=loopstall ;; unheardold|promooutpick) s=failoverhb ;; dropnotcommitted|caughtupearly|floornoapplied) s=users ;; *) s=lease ;; esac
+    case $1 in stampignored) s=hungloop ;; noquorum) s=leasequorum ;; nopromotewait) s=leasedown ;; shrinknocond) s=isr ;; upwaits|probelate) s=resign ;; cutshrinks) s=cut ;; leasestale) s=leasestale ;; deposedstuck) s=cutstuck ;; silentlead) s=silentlead ;; ownfence) s=ownlease ;; ownstale) s=staleraft ;; openspin) s=openspin ;; namedopen) s=openspin2 ;; downpass) s=downlease ;; oldfault) s=oldfault ;; leasenocand) s=openlease ;; fencelease|oldpass|movegiveup) s=oneway ;; anyepoch) s=oneway2 ;; nocuthold) s=cuthold ;; forceup) s=noowner ;; stopsilence) s=loopstall ;; unheardold|promooutpick) s=failoverhb ;; dropnotcommitted|caughtupearly|floornoapplied) s=users ;; *) s=lease ;; esac
 }
 # one mutant (tools/mutants.sh runs them in parallel, each in a scratch directory of its own)
 if [ "${1:-}" = --mutant-run ]; then
@@ -41,7 +41,7 @@ if [ "${1:-}" = --mutant-run ]; then
     TSDB_CLUSTER_MUTANT=$2 exec "$TEST_CLUSTER" "$3" "$s"
 fi
 dir=${1:-/tmp}; shift || true
-muts=${*:-leaseanyvoter nodrift stampignored nocoreclock noquorum nopromotewait shrinknocond upwaits cutshrinks probelate leasestale deposedstuck silentlead ownfence ownstale openspin downpass leasenocand namedopen fencelease oldpass movegiveup anyepoch nocuthold forceup dropnotcommitted caughtupearly floornoapplied stopsilence unheardold promooutpick}
+muts=${*:-leaseanyvoter nodrift stampignored nocoreclock noquorum nopromotewait shrinknocond upwaits cutshrinks probelate leasestale deposedstuck silentlead ownfence ownstale openspin downpass oldfault leasenocand namedopen fencelease oldpass movegiveup anyepoch nocuthold forceup dropnotcommitted caughtupearly floornoapplied stopsilence unheardold promooutpick}
 # a mutant is caught by any failure of its scenario; MUTANT_JOBS, MUTANT_URING_JOBS (tsdbd on io_uring), MUTANT_TIMEOUT
 exec "$(dirname "$0")/../tools/mutants.sh" --name lease --tmp "$dir" --uring --timeout "${MUTANT_TIMEOUT:-600}" --detail FAIL \
     --list "$muts" -- "$0" --mutant-run @M@ @D@

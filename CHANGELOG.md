@@ -93,6 +93,12 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   that the cluster had just given up, but that was heard once more at that very moment, got a new permission to answer
   reads (a lease, 2 s), and its volumes got new leaders without waiting for the end of it. If it was also stuck, so that it
   did not notice, reads on it lacked the newest rows. No write was lost (found in a review with Specular).
+- **A healthy leader could be replaced because of an old report** (clusters, 0.11.0 to 0.13.0). When a server reports that
+  its copy of a volume has failed, another server leads the volume at once. A server that got the lead of the cluster
+  back used such a report from its earlier time, although the copy had been repaired and led the volume again. It needed
+  a broken connection between those two servers, or a newer report would have been there. The volume changed its leader for
+  nothing, and for up to two seconds the old one could answer reads without the newest rows. No write was lost (found in a
+  review with Specular).
 - **Moving a copy to another server could wait for ever after it was cancelled** (clusters, 0.11.0 to 0.13.0). Only the
   server that leads the cluster's metadata knows that `tsdb cluster volume move` was cancelled. If it died before the
   cancel was done, the next one went on with the move, as documented, but the volume's leader still kept the new copy

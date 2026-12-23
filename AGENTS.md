@@ -598,7 +598,9 @@ cgroup, so `nice` does not keep your work out of its way.
   ISR) is not elected again at every round (`down_elected`), nor for another ISR member that is up and still opening the
   volume, whose report names it but has no log start (`report_open`, `openspin2`); `downlease`: DOWN is no proof that a
   lease is over
-  (`promo_step` waits for `promote_safe_ns`: a heartbeat before DOWN is applied gets a new one); `openlease`: a
+  (`promo_step` waits for `promote_safe_ns`: a heartbeat before DOWN is applied gets a new one); `oldfault`: a report of
+  a failed copy replaces a leader at once, without that wait, so it must be fresh and of the record's epoch
+  (`vol_reports_fault`; `C.heard` outlives a Raft leadership); `openlease`: a
   promotion keeps the lease from the old leader, one lease for all its volumes, only once another member answered the
   fence (`promo_candidate` in `promo_holds_lease`: with nobody to promote, a server that opens the only copy of one
   volume goes on serving the others); `forcestale`: a Raft leader answers `volume force-leader` with CLUSTER_ERR_STATE, "try
