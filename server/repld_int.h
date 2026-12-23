@@ -110,8 +110,9 @@ struct rvol {
     size_t nidx, cidx;
     uint64_t idx_end, log_start;
     uint64_t trace_ms;
-    struct repl_epoch hist[REPLFILE_MAX_HIST];
-    uint32_t nhist;
+    struct repl_epoch *hist; /* the epochs of the log, from the one in force below its start: every one of them, however
+                              * many (REPL has room for REPLFILE_MAX_HIST: floor_told) */
+    uint32_t nhist, chist;
     /* the message being handled */
     struct rw_msg cur;
     struct repl_rec *recs;
@@ -272,7 +273,8 @@ enum {
     RM_KEEPAFTEROUT,     /* r9-retain: keeps extending retention even after a member is META_OUT (holdkeep) */
     RM_FULLAFTERADMIT,   /* r9-full: refuses FULL after WAL append/commit instead of before (full) */
     RM_YOUNGLB,          /* r12-young: damaged follower leaves ISR even when (nisr - 1) < min_isr (youngscrub) */
-    RM_SHIPDEAD          /* bulk_out queues part files to a non-ISR replica whose link is down (shipdown) */
+    RM_SHIPDEAD,         /* bulk_out queues part files to a non-ISR replica whose link is down (shipdown) */
+    RM_HISTDROP          /* the oldest epoch is forgotten once there are as many as REPL stores (manyepochs) */
 };
 
 enum { FI_REC = 1, FI_EPOCH, FI_DESC }; /* TSDB_REPLD_TEST=flipin[=epoch|desc] (repld.c flip_received) */

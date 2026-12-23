@@ -3514,8 +3514,26 @@ int replica_log_start(eng *db, uint64_t *first)
     return dirty ? -1 : 0;
 }
 
+/* One segment for replica_log_epochs: its first position, and the epoch its number names when that is a new one */
+static void note_epoch(uint64_t seq, uint64_t fno, uint64_t *epochs, uint64_t *starts, uint32_t max_h, uint32_t *nh,
+                       uint64_t *last, uint64_t *first)
+{
+    if (!fno)
+        return;
+    if (!*first)
+        *first = fno;
+    uint64_t ep = seq >> 40;
+    if (!ep || ep <= *last)
+        return;
+    *last = ep;
+    if (*nh < max_h)
+        epochs[*nh] = ep, starts[*nh] = fno;
+    (*nh)++;
+}
+
 int replica_log_epochs(eng *db, uint64_t *epochs, uint64_t *starts, uint32_t max_h, uint32_t *nh, uint64_t *first)
 {
+    uint64_t last = 0;
     *nh = 0;
     *first = 0;
     if (!db)
@@ -3523,19 +3541,8 @@ int replica_log_epochs(eng *db, uint64_t *epochs, uint64_t *starts, uint32_t max
     if (db->rp) {
         struct replica *rp = db->rp;
         pthread_mutex_lock(&rp->segs_mu);
-        for (size_t i = 0; i < rp->nsegs; i++) {
-            uint64_t fno = rp->segs[i].first;
-            if (!fno)
-                continue;
-            if (!*first)
-                *first = fno;
-            uint64_t ep = rp->segs[i].seq >> 40;
-            if (ep && (*nh == 0 || epochs[*nh - 1] < ep) && *nh < max_h) {
-                epochs[*nh] = ep;
-                starts[*nh] = fno;
-                (*nh)++;
-            }
-        }
+        for (size_t i = 0; i < rp->nsegs; i++)
+            note_epoch(rp->segs[i].seq, rp->segs[i].first, epochs, starts, max_h, nh, &last, first);
         pthread_mutex_unlock(&rp->segs_mu);
         return 0;
     }
@@ -3543,21 +3550,8 @@ int replica_log_epochs(eng *db, uint64_t *epochs, uint64_t *starts, uint32_t max
         return -1;
     pthread_mutex_lock(&db->wsegs_mu);
     bool dirty = db->wsegs_dirty;
-    if (!dirty) {
-        for (size_t i = 0; i < db->nwsegs; i++) {
-            uint64_t fno = db->wsegs[i].first;
-            if (!fno)
-                continue;
-            if (!*first)
-                *first = fno;
-            uint64_t ep = db->wsegs[i].seq >> 40;
-            if (ep && (*nh == 0 || epochs[*nh - 1] < ep) && *nh < max_h) {
-                epochs[*nh] = ep;
-                starts[*nh] = fno;
-                (*nh)++;
-            }
-        }
-    }
+    for (size_t i = 0; !dirty && i < db->nwsegs; i++)
+        note_epoch(db->wsegs[i].seq, db->wsegs[i].first, epochs, starts, max_h, nh, &last, first);
     pthread_mutex_unlock(&db->wsegs_mu);
     return dirty ? -1 : 0;
 }

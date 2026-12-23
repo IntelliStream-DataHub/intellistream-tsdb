@@ -231,6 +231,7 @@ static void vol_free(struct rvol *rv)
         replfile_close(rv->rf);
     replfile_state_free(&rv->st);
     free(rv->idx);
+    free(rv->hist);
     free(rv->recs);
     free(rv->lens);
     free(rv->coff);
@@ -648,15 +649,24 @@ static uint64_t rec_start(struct rvol *rv, uint64_t pos)
     return idx_find(rv, pos, &s, &n) == 0 ? s : pos;
 }
 
-static void hist_note(struct rvol *rv, uint64_t epoch, uint64_t pos)
+/* An epoch's first position, noted as its first record is written. None is ever forgotten: a leader that dropped the
+ * oldest once there were 247 told a member that returned with one of them that its log had nothing in common, although
+ * it still held those positions (Specular D-31). Not 0: no memory, which is the volume's end here. */
+static int hist_note(struct rvol *rv, uint64_t epoch, uint64_t pos)
 {
     if (rv->nhist && rv->hist[rv->nhist - 1].epoch >= epoch)
-        return;
-    if (rv->nhist == REPLFILE_MAX_HIST) {
-        memmove(rv->hist, rv->hist + 1, (REPLFILE_MAX_HIST - 1) * sizeof rv->hist[0]);
-        rv->nhist--;
+        return 0;
+    if (G.mutant == RM_HISTDROP && rv->nhist >= replfile_test_max_hist)
+        memmove(rv->hist, rv->hist + 1, --rv->nhist * sizeof rv->hist[0]);
+    if (rv->nhist == rv->chist) {
+        uint32_t c = rv->chist ? 2 * rv->chist : 16;
+        struct repl_epoch *p = realloc(rv->hist, c * sizeof *p);
+        if (!p)
+            return TSDB_ERR_NOMEM;
+        rv->hist = p, rv->chist = c;
     }
     rv->hist[rv->nhist++] = (struct repl_epoch){.epoch = epoch, .start = pos};
+    return 0;
 }
 
 static void hist_cut(struct rvol *rv, uint64_t last)
@@ -667,10 +677,24 @@ static void hist_cut(struct rvol *rv, uint64_t last)
 
 static uint64_t epoch_at(const struct rvol *rv, uint64_t pos)
 {
-    uint64_t e = 0;
-    for (uint32_t i = 0; i < rv->nhist && rv->hist[i].start <= pos; i++)
-        e = rv->hist[i].epoch;
-    return pos ? e : 0;
+    uint32_t lo = 0, hi = rv->nhist; /* the entries that start at or below pos: hist[0 .. lo) */
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (rv->hist[mid].start <= pos)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return pos && lo ? rv->hist[lo - 1].epoch : 0;
+}
+
+/* The floor the engine may remove its log up to: the saved one, but never past the positions whose epoch REPL tells.
+ * It stores 247 epochs; of a log with more it lacks the newest, which only their segments name. (rv->mu held, or the
+ * driver not started.) */
+static uint64_t floor_told(const struct rvol *rv, uint64_t floor)
+{
+    uint64_t end = replfile_hist_end(&rv->st);
+    return floor < end ? floor : end;
 }
 
 /* ------------------------------------------------------------------ the log on disk */
@@ -680,16 +704,20 @@ struct segscan {
 };
 
 /* The segments of the volume's directory: the epoch history they name (a segment `e << 40` and above belongs to epoch
- * e; its first record starts the epoch where it is the first of its epoch) and the first position the log holds. */
-static int scan_segments(struct rvol *rv, struct repl_epoch *h, uint32_t *nh, uint64_t *first)
+ * e; its first record starts the epoch where it is the first of its epoch), malloc'd in *hp unless hp is NULL, and the
+ * first position the log holds. What cannot be read is an error: a segment left out would be a hole in the history. */
+static int scan_segments(struct rvol *rv, struct repl_epoch **hp, uint32_t *nh, uint64_t *first)
 {
+    *nh = 0;
+    *first = 0;
     DIR *d = opendir(rv->dir);
     if (!d)
-        return -1;
+        return TSDB_ERR_IO;
     uint64_t *seqs = NULL;
     size_t n = 0, c = 0;
     struct dirent *e;
-    while ((e = readdir(d))) {
+    int rc = 0;
+    while ((errno = 0, e = readdir(d))) {
         uint64_t seq;
         char tail[8];
         if (sscanf(e->d_name, "wal_%16" SCNx64 ".lo%1s", &seq, tail) != 2 || strlen(e->d_name) != 24)
@@ -697,40 +725,86 @@ static int scan_segments(struct rvol *rv, struct repl_epoch *h, uint32_t *nh, ui
         if (n == c) {
             c = c ? 2 * c : 64;
             uint64_t *p = realloc(seqs, c * sizeof *p);
-            if (!p)
+            if (!p) {
+                rc = TSDB_ERR_NOMEM;
                 break;
+            }
             seqs = p;
         }
         seqs[n++] = seq;
     }
+    if (rc == 0 && errno != 0)
+        rc = TSDB_ERR_IO;
     closedir(d);
+    struct repl_epoch *h = hp ? malloc((n ? n : 1) * sizeof *h) : NULL;
+    if (hp && !h)
+        rc = TSDB_ERR_NOMEM;
     for (size_t i = 1; i < n; i++) /* insertion sort: a few segments */
         for (size_t j = i; j > 0 && seqs[j - 1] > seqs[j]; j--) {
             uint64_t x = seqs[j];
             seqs[j] = seqs[j - 1], seqs[j - 1] = x;
         }
-    *nh = 0;
-    *first = 0;
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; rc == 0 && i < n; i++) {
         char nm[4300];
         uint8_t hd[WAL_HDR];
         snprintf(nm, sizeof nm, "%s/wal_%016" PRIx64 ".log", rv->dir, seqs[i]);
         int fd = open(nm, O_RDONLY | O_CLOEXEC);
+        if (fd < 0 && errno == ENOENT)
+            continue; /* gone meanwhile */
         ssize_t got = fd >= 0 ? pread(fd, hd, sizeof hd, 0) : -1;
         if (fd >= 0)
             close(fd);
+        if (got < 0) {
+            rc = TSDB_ERR_IO;
+            break;
+        }
         if (got != (ssize_t)sizeof hd)
-            continue; /* empty (a new segment) or gone meanwhile */
+            continue; /* empty (a new segment) */
         uint64_t fno;
         memcpy(&fno, hd + 16, 8);
         if (!*first)
             *first = fno;
         uint64_t ep = seqs[i] >> 40;
-        if (ep && (*nh == 0 || h[*nh - 1].epoch < ep) && *nh < REPLFILE_MAX_HIST)
+        if (h && ep && (*nh == 0 || h[*nh - 1].epoch < ep))
             h[(*nh)++] = (struct repl_epoch){.epoch = ep, .start = fno};
     }
     free(seqs);
-    return 0;
+    if (rc)
+        free(h);
+    else if (hp)
+        *hp = h;
+    return rc;
+}
+
+/* The epochs that the log's own segments name, malloc'd in *h, and its first position: from the engine's index of its
+ * segments, or from the directory where it has none. */
+static int log_epochs(struct rvol *rv, struct eng *db, struct repl_epoch **h, uint32_t *nh, uint64_t *first)
+{
+    *h = NULL;
+    *nh = 0;
+    *first = 0;
+    for (uint32_t cap = 64;;) {
+        uint64_t *eps = malloc(2 * (size_t)cap * sizeof *eps); /* the epochs, then their starts */
+        if (!eps)
+            return TSDB_ERR_NOMEM;
+        if (!db || replica_log_epochs(db, eps, eps + cap, cap, nh, first) != 0) {
+            free(eps);
+            return scan_segments(rv, h, nh, first);
+        }
+        if (*nh > cap) { /* more than there was room for: once more (a replica's log may grow meanwhile, so a loop) */
+            cap = *nh + 16;
+            free(eps);
+            continue;
+        }
+        if (*nh && !(*h = malloc(*nh * sizeof **h))) {
+            free(eps);
+            return TSDB_ERR_NOMEM;
+        }
+        for (uint32_t i = 0; i < *nh; i++)
+            (*h)[i] = (struct repl_epoch){.epoch = eps[i], .start = eps[cap + i]};
+        free(eps);
+        return 0;
+    }
 }
 
 /* Reads the log from `from` into the index (at open). */
@@ -2226,7 +2300,8 @@ int save_repl(struct rvol *rv, uint64_t fence, uint64_t led, uint64_t floor)
     struct repl_epoch *h = malloc((rv->nhist ? rv->nhist : 1) * sizeof *h);
     if (!h)
         return TSDB_ERR_NOMEM;
-    memcpy(h, rv->hist, rv->nhist * sizeof *h);
+    if (rv->nhist) /* rv->hist is NULL until the first epoch */
+        memcpy(h, rv->hist, rv->nhist * sizeof *h);
     free(rv->st.hist);
     rv->st.hist = h;
     rv->st.nhist = rv->nhist;
@@ -2244,9 +2319,8 @@ static void log_start_check(struct rvol *rv)
     struct eng *db = tsdb_cvol_ref(G.t, rv->number);
     int rc = db ? replica_log_start(db, &first) : -1;
     if (rc != 0) {
-        struct repl_epoch h[REPLFILE_MAX_HIST];
-        uint32_t nh = 0;
-        rc = scan_segments(rv, h, &nh, &first);
+        uint32_t nh;
+        rc = scan_segments(rv, NULL, &nh, &first);
     }
     uint64_t rstart = db ? replica_replay_start(db) : 0;
     tsdb_cvol_unref(&db);
@@ -2445,7 +2519,7 @@ static void retain_refresh(struct rvol *rv)
     rv->ret_last_capb = capb;
     rv->ret_last_capms = capms;
     rv->ret_caps_set = 1;
-    uint64_t floor = rv->st.floor;
+    uint64_t floor = floor_told(rv, rv->st.floor);
     int mode = rv->mode;
     uint64_t keep = floor;
     if (mode == M_WRITER) {
@@ -2510,7 +2584,7 @@ static void exec(struct rvol *rv, struct repl_action *a)
                 rv->mode = M_PROMOTING;
                 rv->fetch_wait_until = 0;
                 rv->epoch_pos = pos;
-                hist_note(rv, a->rec.epoch, pos);
+                rc = hist_note(rv, a->rec.epoch, pos);
                 idx_push(rv, pos, pos);
             }
         } else {
@@ -2590,7 +2664,7 @@ static void exec(struct rvol *rv, struct repl_action *a)
         if (!db)
             break;
         if (rv->mode == M_WRITER) {
-            uint64_t keep = save_floor;
+            uint64_t floor = floor_told(rv, save_floor), keep = floor;
             for (int i = 0; i < (int)rv->rec.nrep; i++)
                 if (i != rv->self && rv->peer[i].acked < keep && G.mutant != RM_KEEPIGNORESPEERS)
                     keep = rv->peer[i].acked; /* a peer never heard from holds everything */
@@ -2603,7 +2677,6 @@ static void exec(struct rvol *rv, struct repl_action *a)
             rv->ret_last_capb = capb;
             rv->ret_last_capms = capms;
             rv->ret_caps_set = 1;
-            uint64_t floor = save_floor;
             uint64_t idle_seal = G.mutant == RM_NOSEAL || G.no_clock ? 0 : rv->rec.idle_seal_ms;
             pthread_mutex_unlock(&rv->mu);
             eng_leader_keep_cap(db, capb, capms);
@@ -2616,7 +2689,7 @@ static void exec(struct rvol *rv, struct repl_action *a)
             rv->ret_last_capb = capb;
             rv->ret_last_capms = capms;
             rv->ret_caps_set = 1;
-            uint64_t floor = save_floor;
+            uint64_t floor = floor_told(rv, save_floor);
             pthread_mutex_unlock(&rv->mu);
             replica_keep_cap(db, capb, capms); /* the settings may have changed since the open */
             rc = G.mutant == RM_FLOORNOTTOLD ? 0 : replica_floor_saved(db, floor);
@@ -2840,11 +2913,12 @@ static void exec_write_batch(struct rvol *rv, uint32_t i0, const struct repl_rec
     pthread_mutex_lock(&rv->mu);
     if (rc == 0) {
         rv->fetch_wait_until = 0;
-        for (uint32_t k = 0; k < cnt; k++) {
-            hist_note(rv, brecs[k].epoch, brecs[k].pos);
+        for (uint32_t k = 0; k < cnt && rc == 0; k++) {
+            rc = hist_note(rv, brecs[k].epoch, brecs[k].pos);
             idx_push(rv, brecs[k].pos, brecs[k].pos + brecs[k].n - 1);
         }
-    } else {
+    }
+    if (rc != 0) {
         char why[96];
         snprintf(why, sizeof why, "a write of the log failed: %s", tsdb_strerror(rc));
         vol_fail(rv, why);
@@ -3435,7 +3509,7 @@ static int rvol_in_isr(const struct rvol *rv)
 static void demote(struct rvol *rv)
 {
     struct repl *old = rv->core;
-    uint64_t floor = rv->st.floor, epoch = rv->epoch;
+    uint64_t floor = floor_told(rv, rv->st.floor), epoch = rv->epoch;
     int was = rv->mode;
     struct eng *db = tsdb_cvol_ref(G.t, rv->number);
     if (db && was == M_WRITER)
@@ -3798,7 +3872,7 @@ static void *vol_main(void *arg)
                                                          * and was refused (floor beyond the applied): save it now */
                 /* what REPL holds on disk, never the apply position: an unsettle clamp or a floor not yet saved
                  * keeps it lower, and the WAL below it only is free to go */
-                uint64_t fl = rv->st.floor < held ? rv->st.floor : held;
+                uint64_t fl = floor_told(rv, rv->st.floor < held ? rv->st.floor : held);
                 pthread_mutex_unlock(&rv->mu);
                 struct eng *hdb = tsdb_cvol_ref(G.t, rv->number);
                 if (hdb) {
@@ -4112,6 +4186,7 @@ void repld_init(tsdb *t, const char *dir)
                : !strcmp(mu, "keepignorespeers") ? RM_KEEPIGNORESPEERS
                : !strcmp(mu, "keepwritten")    ? RM_KEEPWRITTEN
                : !strcmp(mu, "nologstartcheck") ? RM_NOLOGSTARTCHECK
+               : !strcmp(mu, "histdrop") ? RM_HISTDROP
                : !strcmp(mu, "stopnodepose")   ? RM_STOPNODEPOSE
                : !strcmp(mu, "lateclock")      ? RM_LATECLOCK
                : !strcmp(mu, "syncbyrep")      ? RM_SYNCBYREP
@@ -4255,6 +4330,10 @@ void repld_init(tsdb *t, const char *dir)
     G.drain_hold = te && strstr(te, "drainhold");
     if (te && strstr(te, "fullafteradmit") && !G.mutant)
         G.mutant = RM_FULLAFTERADMIT;
+    const char *hc = te ? strstr(te, "histcap=") : NULL; /* how many epochs REPL stores: 247 are many failovers */
+    int hcap = hc ? atoi(hc + 8) : 0;
+    if (hcap >= 3 && hcap <= REPLFILE_MAX_HIST) /* with fewer the log can stop at an epoch longer than one position */
+        replfile_test_max_hist = (uint32_t)hcap;
     if (te && strstr(te, "spill"))
         G.spill_bytes = 64u << 10;
     if (G.mutant == RM_NOSPILL)
@@ -4268,23 +4347,24 @@ void repld_init(tsdb *t, const char *dir)
 }
 
 /* The index, the history and a new core from what the volume's directory and REPL hold: at the open, and after a
- * deposed leader's engine was reopened as a replica (demote). rv->nhist is empty, the index is emptied here; rv->rec is
- * set. Without
+ * deposed leader's engine was reopened as a replica (demote). Both are emptied and made here; rv->rec is set. Without
  * rv->mu (it reads the engine, whose buf_lock is above it): the caller lists the core under it. */
 static int core_build(struct rvol *rv, bool unsure, uint64_t *log_end_out, struct repl **core_out)
 {
-    struct repl_epoch h[REPLFILE_MAX_HIST];
-    uint32_t nh = 0;
+    struct repl_epoch *segs = NULL, *hist = NULL;
+    uint32_t nsegs = 0, nhist = 0;
     uint64_t first = 0;
     struct eng *db = tsdb_cvol_ref(G.t, rv->number);
-    uint64_t eps[REPLFILE_MAX_HIST], sts[REPLFILE_MAX_HIST];
-    if (db && replica_log_epochs(db, eps, sts, REPLFILE_MAX_HIST, &nh, &first) == 0) {
-        for (uint32_t i = 0; i < nh; i++)
-            h[i] = (struct repl_epoch){.epoch = eps[i], .start = sts[i]};
-    } else {
-        scan_segments(rv, h, &nh, &first);
-    }
     uint64_t log_end = db ? replica_log_end(db) : 0;
+    int hrc = log_epochs(rv, db, &segs, &nsegs, &first);
+    if (hrc == 0)
+        hrc = replfile_history(&rv->st, segs, nsegs, log_end, &hist, &nhist);
+    free(segs);
+    if (hrc != 0) {
+        say("volume %" PRIu32 ": the epoch history of %s could not be read: %s", rv->number, rv->dir, tsdb_strerror(hrc));
+        tsdb_cvol_unref(&db);
+        return hrc;
+    }
     *log_end_out = log_end;
     /* the durable end the core starts from: below a COMMIT marker whose files are not staged (replica.c's hold), not
      * the log end. A replica killed between such a marker and its file's FETCH otherwise acknowledged its whole log at
@@ -4294,12 +4374,6 @@ static int core_build(struct rvol *rv, bool unsure, uint64_t *log_end_out, struc
      * claimed positions it could not apply too. test_cluster reopenhold; mutant opennohold */
     uint64_t dur = db ? replica_durable_end(db) : 0;
     uint64_t hold = dur < log_end && G.mutant != RM_OPENNOHOLD ? dur + 1 : 0;
-    /* the history: REPL's entries below the first segment's, then the segments' own */
-    for (uint32_t i = 0; i < rv->st.nhist; i++)
-        if (!nh || rv->st.hist[i].start < h[0].start)
-            hist_note(rv, rv->st.hist[i].epoch, rv->st.hist[i].start);
-    for (uint32_t i = 0; i < nh; i++)
-        hist_note(rv, h[i].epoch, h[i].start);
     /* The index is the log's alone, rebuilt whole. A deposed writer's engine writes the records it admitted before
      * the depose until demote's swap closes it, and an entry pushed after demote cleared the index, kept here below
      * the entries read from the log, left it unsorted with its first start above positions the log holds: idx_find
@@ -4308,6 +4382,13 @@ static int core_build(struct rvol *rv, bool unsure, uint64_t *log_end_out, struc
      * deposetail, mutant demotestaleidx). The old engine is closed here (the swap waited for its writers), so nothing
      * pushes from here on: the entries read below are the only ones, in log order. */
     pthread_mutex_lock(&rv->mu);
+    if (G.mutant == RM_HISTDROP && nhist > replfile_test_max_hist) { /* planted: as hist_note does */
+        memmove(hist, hist + nhist - replfile_test_max_hist, replfile_test_max_hist * sizeof *hist);
+        nhist = replfile_test_max_hist;
+    }
+    free(rv->hist); /* under rv->mu: a snapshot's or a backup's thread copies it there */
+    rv->hist = hist;
+    rv->nhist = rv->chist = nhist;
     if (G.mutant != RM_DEMOTESTALEIDX)
         rv->nidx = 0;
     rv->log_start = first ? first : log_end + 1;
@@ -4424,7 +4505,7 @@ int repld_open(const struct cluster_vol_rec *r, const char *disk_root)
         goto fail;
     }
     replica_caps_next(rv);
-    rc = tsdb_cvol_open(G.t, r->number, rv->dir, true, rv->st.floor);
+    rc = tsdb_cvol_open(G.t, r->number, rv->dir, true, floor_told(rv, rv->st.floor));
     if (rc != 0) {
         say("volume %" PRIu32 ": the open of %s failed: %s", r->number, rv->dir, tsdb_strerror(rc));
         goto fail;

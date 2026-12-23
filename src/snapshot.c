@@ -1624,13 +1624,13 @@ static int inst_repl(int sdfd, const struct snap_man *m, const struct snap_ident
     size_t h0 = 0;
     while (h0 + 1 < m->nhist && m->hist[h0 + 1].first < st.log_start)
         h0++;
-    if (m->nhist - h0 > REPLFILE_MAX_HIST)
-        return TSDB_ERR_INVALID;
+    /* what REPL has room for: later epochs begin in the segments that come with the snapshot (replfile_save) */
+    size_t nh = m->nhist - h0 < REPLFILE_MAX_HIST ? m->nhist - h0 : REPLFILE_MAX_HIST;
     struct repl_epoch hist[REPLFILE_MAX_HIST];
-    for (size_t i = h0; i < m->nhist; i++)
-        hist[i - h0] = (struct repl_epoch){.epoch = m->hist[i].epoch, .start = m->hist[i].first};
-    st.hist = m->nhist > h0 ? hist : NULL;
-    st.nhist = (uint32_t)(m->nhist - h0);
+    for (size_t i = 0; i < nh; i++)
+        hist[i] = (struct repl_epoch){.epoch = m->hist[h0 + i].epoch, .start = m->hist[h0 + i].first};
+    st.hist = nh ? hist : NULL;
+    st.nhist = (uint32_t)nh;
     struct replfile *rf = NULL;
     int rc = replfile_create(sdfd, &st, true, &rf);
     replfile_close(rf);

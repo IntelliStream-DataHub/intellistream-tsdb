@@ -504,7 +504,14 @@ with `fdatasync` before the replica acts on a new epoch.
 - **The epoch history** reaches back to the oldest epoch whose records this replica still holds (its log start), not
   a fixed count: the leader answers a returning replica's last epoch from its own history (§8.2), and that replica
   may hold any epoch back to its oldest retained segment. Where the history outgrows a slot, the oldest entries below
-  the log start are dropped (16 bytes per epoch: a 4 KiB slot holds about 200).
+  the log start are dropped (16 bytes per epoch: a 4 KiB slot holds 247).
+  *Corrected 2026-12-23:* a retained log can hold more epochs than that (a cluster whose leadership goes back and forth
+  while a member is away). The driver keeps all of them in memory; the stored copy then lacks the *newest*, each of which
+  begins in a segment of its own whose number names it, so an open reads them from there. It used to forget the oldest,
+  and told a member that returned with one of those that the two logs had nothing in common. The log may be removed only
+  up to the last position whose epoch the stored copy tells (`replfile_hist_end`), or both places would lack an epoch.
+  And at an open an entry that begins beyond the log's end is ignored: REPL is saved with a new epoch before the epoch's
+  first record is on disk, so a power cut in between leaves such an entry, and the volume refused to open with it.
 - **The open generation** is raised at every open and registered with the metadata group before the replica takes
   part (§8.5).
 

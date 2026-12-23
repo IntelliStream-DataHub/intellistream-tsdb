@@ -111,7 +111,8 @@ int replica_read(struct eng *db, uint64_t from, uint8_t **buf, size_t *len, size
  * directory scans. Returns 0 on success, -1 if the index is unavailable (caller should fall back to scanning disk). */
 int replica_log_start(struct eng *db, uint64_t *first);
 /* Epoch history (epoch, first fno) and first retained position from db's in-memory WAL segment index (0 syscalls).
- * Writes at most max_h entries to epochs[]/starts[]. Returns 0 on success, -1 if fallback to disk scan is needed. */
+ * Writes at most max_h entries to epochs[]/starts[], the oldest; *nh is how many epochs the log has, also when that is
+ * more (the caller comes again with room for them). Returns 0 on success, -1 if fallback to disk scan is needed. */
 int replica_log_epochs(struct eng *db, uint64_t *epochs, uint64_t *starts, uint32_t max_h, uint32_t *nh,
                        uint64_t *first);
 

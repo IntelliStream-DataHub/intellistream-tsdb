@@ -125,6 +125,13 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   then stopped, with "a cut below the applied end" in its log, and did so again at every restart. In a cluster with a
   spare server the volume was copied there after a minute; without one, the volume had one copy too few until an operator
   reset it. No data was lost. The returning copy now gets a new snapshot from the leader by itself.
+- **A power cut at the wrong moment could keep a copy closed** (clusters). When a volume gets a new leader, each copy notes
+  the new leader's term in a small file before the first write of that term is on disk. A power cut between the two left a
+  note about a write that did not exist, and the copy then refused to open, at every start. The note is now ignored, and
+  the copy opens with what it has.
+- **After very many changes of leader, a returning copy could be turned away** (clusters). A copy remembered the last 247
+  terms and forgot older ones, even when the log it kept for a server that was away still had them. The server that came
+  back with such a term could not catch up from that log, and its copy could stop. All the terms of the log are now kept.
 - **A server short of memory or file handles could part from its copies** (clusters). A leader first writes a change to
   the shared log, and once enough copies have it, every copy carries it out. When the leader then failed to do its own
   part, because it had no memory left or could not open a file, it sometimes just answered with an error and went on:

@@ -672,7 +672,7 @@ test-units-d:
 	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_intents --stdout-only --grep 'OLD FILE PUBLISHED' --list "noopensync" -- ./$(B)/test_intents --mutant @M@ @D@) # old temporaries that a power loss brings back
 	$(MUT) --name test_intents --stdout-only --grep 'ROWS WRONG' --list "eioasgone" -- ./$(B)/test_intents --mutant @M@ @D@ # a lookup that failed read as "not there"
 	./$(B)/test_replfile $(SCRATCH)
-	$(MUT) --name test_replfile --list "nosync sameslot nochecksum" -- ./$(B)/test_replfile --mutant @M@ @D@ # each planted bug must fail it
+	$(MUT) --name test_replfile --list "nosync sameslot nochecksum histbeyond histoldest histend histfull" -- ./$(B)/test_replfile --mutant @M@ @D@ # each planted bug must fail it
 	./$(B)/test_crashfs $(SCRATCH)
 	./$(B)/test_sectoreio $(SCRATCH)
 	./$(B)/test_harness_hooks $(SCRATCH)
@@ -905,7 +905,7 @@ test-meta-1 test-meta-2: test-meta-%: $(B)/test_meta
 CLUSTER_SCEN_1 := secret relay initcrash dirsync exitthreads install reseed torn rebase slowinstall ids watch stall witness users \
     login userimport userstale userpromote userreplay voterreplay userlease flags hbsections retired feed syncrace power \
     powersnap life copyback voterstale snapmove dirsyncshared installshared powervote pendshared copyfault volumes \
-    volrefuse snapversion links fwdlinks replicate replindet replfail replflip replepoch repldesc drvcheck replmeta replbulk failover failoverhb failoverkeep fencecrash \
+    volrefuse snapversion links fwdlinks replicate replindet replfail replflip replepoch repldesc drvcheck replmeta replbulk failover failoverhb failoverkeep manyepochs fencecrash \
     promotecrash deposecrash pause promoteslow openread openreadlead
 CLUSTER_SCEN_2 := jointpause loopstall leasestale resign refused cut cuthold deposetail readdepose oneway oneway2 cutstuck manystuck \
     noowner forcestale isr topology copyhold movedself route forward fwdseries fwdseriesstrict fwdlease fwddepose \
@@ -1663,7 +1663,7 @@ meta-mutants: $(B)/test_meta_mut
 repld-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb $(B)/libcrashfs.so
 	CRASHFS_SO=$(B)/libcrashfs.so TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb tests/repld_mutants.sh $(SCRATCH) commitbyleader floornotsaved ackbeforesync nodepose noquiesce floornottold \
 	    unsureignored admitnocheck nofastpath nocursorup commitpastremoved nominisr ackbelowminisr shipperfile nocap noseal \
-	    noinboxbound nospill keepignorespeers keepwritten nologstartcheck stopnodepose lateclock syncbyrep inboxwaitall shipnoisr fastride \
+	    noinboxbound nospill keepignorespeers keepwritten nologstartcheck histdrop stopnodepose lateclock syncbyrep inboxwaitall shipnoisr fastride \
 	    nojoinhold inboxstarve opennohold promotenone tickstretch stepcurrentonly stallcatchup keepunanswered fencenosync nomoved deposemoved demotestaleidx \
 	    refusedsilent divergeisr snapnoverify snapsamelink snapnospacecheck snapsrcpromoting snapnosrcmax snapsharedmax \
 	    snapnodonebits snapmakedown snapnowaitdone snapnostale snapnostall snapnosrcdown \

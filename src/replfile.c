@@ -27,6 +27,7 @@
 #define RF_FILE (2 * REPLFILE_PAGE)
 
 int replfile_test_mutant;
+uint32_t replfile_test_max_hist = REPLFILE_MAX_HIST;
 int replfile_test_eio_read;
 int replfile_test_nomem;
 
@@ -53,16 +54,60 @@ static bool hist_ok(const struct repl_epoch *h, uint32_t n)
 
 /* The oldest entry worth keeping when the history has to fit: an entry goes when the next one starts at or below
  * log_start - 1, because the epoch of position log_start - 1 (the snapshot's last position, repl.h) stays in force
- * there and is the one the core needs; only epochs wholly below that position go. */
+ * there and is the one the core needs; only epochs wholly below that position go. As many of those go as leave a place
+ * free in the slot: a full one then means that the log needs every entry in it, which is how replfile_hist_end knows a
+ * history that may have been cut short (a loaded one does not say). Kept while it just fitted (mutant histfull), a history
+ * that had filled the slot once held the log at the start of its last epoch from then on. */
 static uint32_t hist_first(const struct replfile_state *st)
 {
     uint32_t first = 0;
     uint64_t ls = st->log_start ? st->log_start : 1;
     if (!st->hist)
         return 0;
-    while (st->nhist - first > REPLFILE_MAX_HIST && first + 1 < st->nhist && st->hist[first + 1].start < ls)
+    uint32_t most = replfile_test_max_hist - (replfile_test_mutant != REPLFILE_MUT_HISTFULL);
+    while (st->nhist - first > most && first + 1 < st->nhist && st->hist[first + 1].start < ls)
         first++;
     return first;
+}
+
+uint64_t replfile_hist_end(const struct replfile_state *st)
+{
+    uint32_t first = hist_first(st);
+    /* A history of exactly the capacity counts as cut short: one that was loaded does not say whether more followed.
+     * The last entry stored is in force at its own first position; the next epoch may begin right behind it. */
+    if (!st->hist || st->nhist - first < replfile_test_max_hist || replfile_test_mutant == REPLFILE_MUT_HISTEND)
+        return UINT64_MAX;
+    return st->hist[first + replfile_test_max_hist - 1].start;
+}
+
+int replfile_history(const struct replfile_state *st, const struct repl_epoch *segs, uint32_t nsegs, uint64_t log_end,
+                     struct repl_epoch **out, uint32_t *nout)
+{
+    *out = NULL;
+    *nout = 0;
+    if (st->nhist + nsegs == 0)
+        return 0;
+    struct repl_epoch *h = malloc(((size_t)st->nhist + nsegs) * sizeof *h);
+    if (!h)
+        return TSDB_ERR_NOMEM;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < st->nhist; i++) {
+        const struct repl_epoch *e = &st->hist[i];
+        if (nsegs && e->start >= segs[0].start)
+            break; /* the log itself tells it from here on */
+        if (e->start > log_end && replfile_test_mutant != REPLFILE_MUT_HISTBEYOND)
+            break;
+        h[n++] = *e;
+    }
+    for (uint32_t i = 0; i < nsegs; i++)
+        /* the first segment kept may lie in the middle of its epoch: REPL's entry above has where that one began */
+        if (n == 0 || h[n - 1].epoch < segs[i].epoch)
+            h[n++] = segs[i];
+    if (!n) /* every entry lay beyond the log's end */
+        free(h), h = NULL;
+    *out = h;
+    *nout = n;
+    return 0;
 }
 
 int replfile_encode(uint8_t *page, const struct replfile_state *st, uint64_t gen)
@@ -412,12 +457,17 @@ int replfile_save(struct replfile *rf, const struct replfile_state *st)
         return TSDB_ERR_INVALID;
     /* the state's own invariants: a caller's bug must fail here, not at the core's next open */
     if (st->led > st->fence || (st->log_start > 1 && st->log_start - 1 > st->floor) ||
-        (st->nhist && st->hist && st->hist[st->nhist - 1].epoch > st->fence))
+        (st->nhist && (!st->hist || st->hist[st->nhist - 1].epoch > st->fence || !hist_ok(st->hist, st->nhist))))
         return TSDB_ERR_INVALID;
     struct replfile_state w = *st;
     uint32_t first = hist_first(st);
-    w.hist = st->hist ? st->hist + first : NULL;
     w.nhist = st->nhist - first;
+    if (w.nhist > replfile_test_max_hist) { /* the newest are left out: their segments name them (replfile_hist_end) */
+        if (replfile_test_mutant == REPLFILE_MUT_HISTOLDEST)
+            first = st->nhist - replfile_test_max_hist;
+        w.nhist = replfile_test_max_hist;
+    }
+    w.hist = st->hist ? st->hist + first : NULL;
     uint8_t page[REPLFILE_PAGE];
     int target = replfile_test_mutant == REPLFILE_MUT_SAMESLOT ? rf->slot : 1 - rf->slot; /* the older generation */
     if (replfile_encode(page, &w, rf->gen + 1) != 0)

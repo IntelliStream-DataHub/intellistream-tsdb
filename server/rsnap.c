@@ -1027,10 +1027,11 @@ static void src_req(struct plink *l, const uint8_t *p, size_t n)
         rate = (uint64_t)(rv->rec.rebuild_mb_s ? rv->rec.rebuild_mb_s : 200) << 20;
         max = rv->rec.rebuild_max ? rv->rec.rebuild_max : 2;
         margin = snap_pace_margin(&rv->rec);
-        if (rv->nhist && (hist = calloc(rv->nhist, sizeof *hist)))
-            for (uint32_t i = 0; i < rv->nhist; i++)
-                hist[i].epoch = rv->hist[i].epoch, hist[i].first = rv->hist[i].start;
-        nhist = hist ? rv->nhist : 0;
+        nhist = rv->nhist;
+        if (nhist && !(hist = calloc(nhist, sizeof *hist)))
+            why = RS_B_MAKE, nhist = 0; /* never a snapshot that does not say which epochs its log is of */
+        for (size_t i = 0; i < nhist; i++)
+            hist[i].epoch = rv->hist[i].epoch, hist[i].first = rv->hist[i].start;
     }
     pthread_mutex_unlock(&rv->mu);
     vol_put(rv);

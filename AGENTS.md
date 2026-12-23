@@ -278,7 +278,12 @@ cgroup, so `nice` does not keep your work out of its way.
   nonce (format 2), fence, `led`, epoch history, log start, commit floor; FNO's two-slot scheme; a load with one bad slot is "unsure": the
   open generation skips a belt and the caller takes fence, `led` and log start from the metadata group, never from the
   surviving slot (the `unsure` flag is stored by the next save and cleared only by one with `led` = `fence`: a restart does not make the older
-  slot's values trusted); `tests/test_replfile.c`, `fuzz_repl`). tsdbd's volume manager keeps its replicas' open generation and
+  slot's values trusted). A slot holds 247 epochs (`REPLFILE_MAX_HIST`); a history with more is stored without its newest,
+  which their own segments name (`epoch << 40`), so the log is removed only up to `replfile_hist_end` (a full slot means a
+  history that may be cut short, so entries the log no longer needs go while the slot would be full: `hist_first`), and
+  `replfile_history` puts the two together at an open, leaving out an entry of REPL's that begins beyond the log's end
+  (saved before the epoch's first record was synced: a power cut in between kept the volume closed). `tests/test_replfile.c`
+  (mutants `histbeyond histoldest histend histfull` among them), `fuzz_repl`). tsdbd's volume manager keeps its replicas' open generation and
   nonce in it: `server/cvolfs.c` (make `v<N>`: META, REPL, FNO in `v<N>.tmp`, renamed; load, check and raise REPL at every
   open; R13 `r13-cvolfs` E48/E51/D14: `cvolfs_prepare_disks`/`cvolfs_pick_disk` place a new `v<N>` on the UP fast disk
   with fewest replicas weighted by 1h WAL bytes/s below `young_move_pct` (`nvme` before `ssd`; `log_on_hdd` allows `hdd`
@@ -530,7 +535,9 @@ cgroup, so `nice` does not keep your work out of its way.
   over the bulk link; commit point; promotion of the record's leader); a leader's WAL record stays below
   `jr_rec_max_rows` so that it fits one peer frame; its index of record starts (`idx_*`, rec_find) is sorted and is
   rebuilt whole by `core_build` (a deposed writer's engine writes what it admitted until demote closes it: an entry
-  kept from that window stopped the volume at the cut of its uncommitted tail; `test_cluster deposetail`). `TSDB_REPLD_MUTANT` and `TSDB_REPLD_TEST` are its test hooks, `TSDB_REPLD_TRACE=1` logs the core's and the cursors' state every 2 s
+  kept from that window stopped the volume at the cut of its uncommitted tail; `test_cluster deposetail`). The epoch history
+  in memory (`rv->hist`, under `rv->mu`) has every epoch of the log, however many; a floor handed to the engine goes through
+  `floor_told` (`test_cluster manyepochs`, knob `histcap=N`: how many epochs REPL stores, mutant `histdrop`). `TSDB_REPLD_MUTANT` and `TSDB_REPLD_TEST` are its test hooks, `TSDB_REPLD_TRACE=1` logs the core's and the cursors' state every 2 s
   (`make repld-mutants`); `test_cluster replicate|replindet|replfail` its end-to-end tests. `server/fwd.[ch]`: the forwarding links' transport (S2-2), a peerlink of its own on every member with link kinds
   FWD (3) and FWDQ (4) to every other member (`server/fwd_cluster.c` keeps them to the metadata copy's members), per frame
   NEVER_WRITTEN (no byte reached the socket: `plink_sendv` tracked) or WRITTEN, replies only from the connection the frame
