@@ -47218,7 +47218,11 @@ static void scen_preparequorum(void)
     epoll_after_two = 1;
     for (int i = 0; i < 3; i++)
         start(i);
+    /* 5 s, for the last case: the old leader's heartbeat must still be fresh when its successor is elected (1 to 2 s) */
+    enum { NODE_TIMEOUT_MS = 5000 };
+    init_node_timeout_ms = NODE_TIMEOUT_MS;
     init_cluster(0, 600);
+    init_node_timeout_ms = 0;
     {
         /* One voter: stopping it stops the group, and no voter is down: the refusal says so, never "voter 0". */
         char o1[1024] = {0}, e1[1024] = {0}, pa1[64], id1[32];
@@ -47295,18 +47299,20 @@ static void scen_preparequorum(void)
      * prepared one would leave one of three: from the kill on no reply may say READY (not even for a moment: polled
      * without sleeping) until the old leader is back. The window is the old leader's last heartbeat staying fresh for
      * node_timeout, and only a leader other than the prepared server shows it (the prepared one, elected, hands the
-     * leadership on first): rounds go on, each killing the current leader, until one had another voter win. */
+     * leadership on first): rounds go on, each killing the current leader, until one had another voter win with half
+     * of that time or more left (the first answer to UPGRADE_STATUS, which only a leader gives, says when). */
     int qualified = 0;
     uint64_t k0;
     for (int round = 0; round < 10 && !qualified; round++) {
         int old = rl, cand_led = 0, nread = 0;
         stop(old, SIGKILL);
-        uint64_t next_view = 0;
+        uint64_t next_view = 0, led_ms = UINT64_MAX;
         k0 = now_ms();
-        while (now_ms() - k0 < 6000) {
+        while (now_ms() - k0 < NODE_TIMEOUT_MS + 1000) {
             struct cluster_upgrade_status q;
             if (prep_fetch_upgrade_status(3, &q) == 0) {
-                nread++;
+                if (nread++ == 0)
+                    led_ms = now_ms() - k0;
                 if (q.prepared_node == ids[cand] && q.prepared_ready)
                     die("preparequorum: READY %" PRIu64 " ms after the Raft leader died (2 of 3 voters up)",
                         now_ms() - k0);
@@ -47324,9 +47330,9 @@ static void scen_preparequorum(void)
         }
         if (nread == 0)
             die("preparequorum: no UPGRADE_STATUS answer after the Raft leader died");
-        qualified = !cand_led;
-        printf("  READY is not said with the old Raft leader dead (%d replies, %s)\n", nread,
-               cand_led ? "the prepared server led meanwhile" : "another voter led");
+        qualified = !cand_led && led_ms <= NODE_TIMEOUT_MS / 2;
+        printf("  READY is not said with the old Raft leader dead (%d replies, the first after %" PRIu64 " ms, %s)\n", nread,
+               led_ms, cand_led ? "the prepared server led meanwhile" : "another voter led");
         start(old);
         rl = prep_find_raft_leader(3, 20000);
         await_member_state(rl, ids[old], META_UP, 20000);
@@ -47334,7 +47340,8 @@ static void scen_preparequorum(void)
         rl = prep_find_raft_leader(3, 20000);
     }
     if (!qualified)
-        die("preparequorum: in 10 rounds the prepared server won every election: the failover case did not run");
+        die("preparequorum: in 10 rounds the prepared server won every election, or it took over %d ms: the failover case "
+            "did not run", NODE_TIMEOUT_MS / 2);
     snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[rl]);
     const char *av_c[] = {cli_bin, "cluster", "node", "prepare", pa, cid, "--cancel", "--secret-file", secret_path,
                           NULL};
