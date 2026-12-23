@@ -848,6 +848,11 @@ at once; the Raft leader sees the volume reported failed in the next heartbeat a
   within the node timeout: it is never DOWN, and it cannot resign before it has opened the volume, which a slow disk or
   another volume's long recovery can put off for minutes. The wait is longer because a server that was given a volume
   a moment ago says the same of it.
+- **Records reach the open volumes whatever the volume manager is doing** (`feed_main` in `server/cvol.c`). The manager
+  opens and closes volumes one after the other, and one open can take minutes. The new records of the volumes that are
+  open go to their drivers on a thread of their own: else a server elected leader meanwhile never hears of it and is
+  elected again and again, and a leader never hears that a dead member left the ISR (`test_cluster openfeed`, mutant
+  `feedbymgr`). A record carries the number of the push it came with, so a driver never goes back to an older one.
 - **The serving loop's stamp** (closed the known gap of step 1, 2026-11-16). Heartbeats are still sent by the
   cluster thread (`server/cluster.c`, its own poll loop), but the loop that serves the volumes stores a monotonic
   stamp every round and every tick (`cluster_loop_stamp`, at least once a second), and the cluster thread sends no

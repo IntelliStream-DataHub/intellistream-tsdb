@@ -407,6 +407,8 @@ struct cluster_vol_rec {
     uint32_t nstripe;
     uint64_t stripe_version;
     uint8_t restore_active; /* P3 (E42): 1 between RESTORE_BEGIN and RESTORE_END */
+    uint64_t push; /* cvol.c: the number of the push it came with, from 1; two of its threads hand records on, and a
+                    * driver never goes back to an older one (repld_update) */
 };
 /* Called on the cluster thread after the metadata copy changed, once the copy holds this run's incarnation (so it
  * holds every REPLICA_OPEN committed before this start), with every replicated volume that names this server (`self`)

@@ -33,10 +33,12 @@
 # write of unknown outcome on a deposed leader refused, not its connection closed, D12) writerdepose; leadnow (a read
 # admitted on the leader and held while it is deposed is checked against the lease only, and answered from the
 # replica engine its demotion reopened) readdepose. fencenosync (a FENCE_REPLY sent with the raised fence not in REPL)
-# fencecrash. One is the volume manager's (server/cvol.c,
+# fencecrash. Two are the volume manager's (server/cvol.c,
 # TSDB_CVOL_MUTANT, set to the same name): refusedsilent (a volume the server refused is left out of its heartbeat
-# report, not LOCAL_FAULT) refused. histdrop is the driver's (the oldest epoch of the log's history forgotten where the
-# history outgrows REPL's slot) manyepochs (knob histcap).
+# report, not LOCAL_FAULT) refused, and feedbymgr (the thread that opens volumes also hands new records to the open
+# ones: a long open keeps a leader's election from it) openfeed.
+# histdrop is the driver's (the oldest epoch of the log's history forgotten where the history outgrows REPL's slot)
+# manyepochs (knob histcap).
 # One is the engine's (src/replica.c, planted by tsdbd under the same name):
 # replicadropsfloor (a replica's flushed segments go once its floor passes them, the retention caps ignored) failoverkeep.
 # replaystartlog (a member reports its log start as its replay start, D17: the floor stays up to repl_retain_s back)
@@ -126,6 +128,7 @@ table=(
     "deposemoved|writerdepose|the write waiting for the commit point on the failed writer got"
     "leadnow|readdepose|held while it was deposed answered"
     "refusedsilent|refused|the refused volume was not reported"
+    "feedbymgr|openfeed|server 2 was made the leader of of1 and did not hear of it while it opened of2"
     "demotestaleidx|deposetail|the deposed writer back in the ISR once the links are back: the ISR of rs has 2 members"
     "stampdeposed|lateappend|server [0-9]+, no longer the leader of la, sent a record under its successor's epoch"
     "appendanyleader|lateappend|server [0-9]+ does not follow the leader of epoch [0-9]+: a row is not in its log"

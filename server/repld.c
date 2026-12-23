@@ -4602,6 +4602,7 @@ int repld_open(const struct cluster_vol_rec *r, const char *disk_root)
         return TSDB_ERR_NOMEM;
     }
     rv->number = r->number;
+    rv->rec_push = r->push;
     rec_set(rv, r);
     const char *root = (disk_root && *disk_root) ? disk_root : G.dir;
     snprintf(rv->disk_root, sizeof rv->disk_root, "%s", root);
@@ -4711,6 +4712,13 @@ void repld_update(const struct cluster_vol_rec *r)
     pthread_mutex_unlock(&G.mu);
     links_up(r);
     pthread_mutex_lock(&rv->mu);
+    if (r->push < rv->rec_push) { /* an engine opened with a newer one while this was on its way */
+        pthread_mutex_unlock(&rv->mu);
+        opening_done();
+        vol_put(rv);
+        return;
+    }
+    rv->rec_push = r->push;
     int changed = r->epoch != rv->rec.epoch || r->isr_version != rv->rec.isr_version || r->leader != rv->rec.leader;
     int ret_changed = r->repl_retain_down_gb != rv->rec.repl_retain_down_gb ||
                       r->repl_retain_s != rv->rec.repl_retain_s || r->repl_retain_mb != rv->rec.repl_retain_mb ||

@@ -294,7 +294,10 @@ cgroup, so `nice` does not keep your work out of its way.
   save refuse the volume with a line naming the path; `tests/test_cvolfs.c`: power loss at every step under crashfs on
   primary and second disk, mutants `nosync nodirsync nononce trustunsure tornstale samerid removenodirsync cvolfirstdisk
   cvoldupok`, also settable as `TSDB_CVOL_MUTANT` in tsdbd for `test_cluster volumes` and `test_cluster twodisks`;
-  `make cvolfs-mutants`), `server/cvol.c` the manager thread above it.
+  `make cvolfs-mutants`), `server/cvol.c` the manager thread above it, which opens and closes volumes one after the other;
+  the records of the volumes that are open go to their drivers on a second thread (`feed_main`; `cluster_vol_rec.push`
+  orders the two, `mv_note_rec` and `repld_update` drop an older one), never on the manager's, whose opens can take
+  minutes (`test_cluster openfeed`, `TSDB_CVOL_MUTANT=feedbymgr` in `make repld-mutants`).
   Replica set changes (R4, r4-setchg; design-cluster.md 8.3): `server/rset.c` applies a new `set_version` in the driver
   on the volume thread (`rset_change` keeps a newer record, `rset_apply` drains the core, `repl_reconfig` with `old_of`
   by node AND rid, so a reset member is new; the driver's cursors move with their members; a newer record that came

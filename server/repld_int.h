@@ -166,6 +166,7 @@ struct rvol {
      * go by APPLY): the engine is told of the commit point at once (eng_leader_commit_held) and may answer up to it
      * only when the ISR is back at min_isr; until then the position is kept here */
     uint64_t held_commit;
+    uint64_t rec_push; /* the push of the newest record taken (struct cluster_vol_rec push) */
     uint64_t hold_pos; /* TSDB_REPLD_TEST=applyhold: the highest APPLY position held back (0: none) */
     int short_said;
     int snap_said; /* the SNAPSHOT notice was said */
