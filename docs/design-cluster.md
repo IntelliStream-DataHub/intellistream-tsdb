@@ -1242,6 +1242,18 @@ nothing more is cut (the leader answers with the largest epoch of its history no
 that epoch's last position; the replica cuts after the smaller of that and the end of the same epoch in its own log,
 KIP-279), and a cut below the applied end is never made: the core fails instead (damage or a bug, never silently).
 
+*Corrected 2026-12-23: a replica older than the leader's whole history.* A leader that was itself filled by a snapshot
+knows its epochs only from the snapshot's segments on, so it may know none as old as the asker's last one. It answers
+epoch 0 and the position before its history begins (it used to answer position 0, the end of an empty log: the replica
+was to cut below what it had applied, failed, and did so again at every restart). The replica removes what it has from
+there on, which is of an older epoch than the leader's records at those positions, and keeps the rest, but nobody can
+compare that rest any more: only its applied part counts as verified, and no APPEND, an empty one included, makes
+the tail good. (An empty APPEND at its end names epoch 0, since the leader's history does not reach there: up to the
+applied end that is no difference between the logs, above it the append is refused.) Its ACK names the applied end;
+the leader no longer holds the position after it and tells the replica to install a snapshot (§8.1), which replaces
+the log. (`src/repl.c` `on_query`, `on_answer`, `on_append`; `test_repl` `old_epoch`, mutants 68 to 71; the
+simulator's histories now begin where a snapshot's would.)
+
 **What a cut may remove** (*corrected 2026-11-06, gap 10*; 8 seeds of the first 1M-seed soak, 200636 among them).
 A replica that has not yet heard of epoch e+1 and still follows epoch e's deposed leader cuts by that leader's history,
 and can remove records that e+1 committed: e+1's leader came from e's ISR without the old leader's tail, so e's

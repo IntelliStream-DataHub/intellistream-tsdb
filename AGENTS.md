@@ -447,6 +447,12 @@ cgroup, so `nice` does not keep your work out of its way.
   `repl_reconfig` (drain its actions first, `REPL_E_PENDING`; hand it only records of its set version), every message
   carries the set version (`repl_set_version`, others dropped and counted) and the ACK the replay start
   (`repl_replay_start`, D17); `repl_leave` and `repl_meta_promote_to` for moves (design-cluster.md 8.3, R4);
+  a QUERY of an epoch older than the leader's whole history (it begins where a snapshot that filled the leader began) is
+  answered with epoch 0 and the position before that history begins, never "ends at 0": the replica cuts what it has
+  above there, keeps the rest unjudged (`verified` = `applied`, which no APPEND raises, an empty one included), and its
+  ACK of the applied end brings the snapshot (design-cluster.md 8.2; test_repl `old_epoch`, mutants 68 to 71, 70
+  caught there only; the simulator cuts its histories as an install does (`hist_from`) and sends the driver's empty
+  append, `driver_probe`);
   `tests/test_repl.c`, `tests/sim_repl.c` (`make sim-repl-mutants`, `make sim-repl-soak`); replwire `RW_VERSION` 3, cluster
   version (`PL_CL_VERSION`) 11 (11: columnar WAL records in APPEND; 10 brought this): every driver message
   (replication messages, FETCH, a bulk file's meta) ends its

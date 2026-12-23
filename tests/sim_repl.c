@@ -130,6 +130,8 @@ struct node {
     struct srec *log;
     size_t n, cap, ndur;      /* records; the first ndur are durable */
     uint64_t wseq;
+    uint64_t hist_from;       /* the log start of its last snapshot install (0: none): the epoch history it was given
+                               * begins with the entry that covers the position before it (src/snapshot.c) */
     uint64_t rid, fence, led, floor;   /* the REPL file */
     int sync_busy;
     uint64_t sync_at, sync_wseq, sync_target;
@@ -179,6 +181,9 @@ static struct sim {
      * SYNC was issued for, not what is durable now after a cut (a driver the core must survive); replicas trim their
      * logs below the floor (segments into parts), so a lagging one needs a snapshot. */
     int fence_all, naive_sync, trim;
+    int probe_on;             /* the leader's driver sends empty appends of its own (driver_probe) */
+    uint64_t probe_at[NM][NM]; /* and the next one from i to k not before this tick: each brings an ACK, so one sent for
+                                * every ACK would never end */
     int replay_on, setchg;    /* replicas raise replay starts (D17); set changes happen (D8) */
     uint64_t setv, next_nid;
     int memv[MAXV][NM], nmemv[MAXV];   /* the nid of each member index, per set version */
@@ -478,9 +483,16 @@ static int link_down(int a, int b)
     return S.cut[a][b] > S.now;
 }
 
+enum { MAX_INFLIGHT = 20000 };
 static void enqueue(struct smsg *m, int from, int to)
 {
     if (to < 0 || link_down(from, to) || chance(S.loss)) {
+        free(m->rec);
+        free(m->ids);
+        return;
+    }
+    if (S.nq >= MAX_INFLIGHT) { /* messages that beget messages: a run that never ends and eats the machine's memory */
+        violation("%zu messages in flight: they multiply", S.nq);
         free(m->rec);
         free(m->ids);
         return;
@@ -908,8 +920,14 @@ static void node_open(int i)
         if (!nh || nd->log[k].epoch > h[nh - 1].epoch)
             h[nh++] = (struct repl_epoch){.epoch = nd->log[k].epoch, .start = nd->log[k].pos};
     }
+    /* The history a snapshot carries begins at its log start: what lies below is in parts, of no known epoch. A
+     * simulator that kept it whole hid that a replica older than all of it was answered "no epoch of yours, end 0" and
+     * stopped for good (Specular D-2; MUT(68)) */
+    uint32_t h0 = 0;
+    while (h0 + 1 < nh && h[h0 + 1].start < nd->hist_from)
+        h0++;
     struct repl_durable d = {.rid = nd->rid, .fence = nd->fence, .led = nd->led, .floor = nd->floor,
-                             .log_start = nd->start, .log_end = log_end(nd), .hist = h, .nhist = nh,
+                             .log_start = nd->start, .log_end = log_end(nd), .hist = h + h0, .nhist = nh - h0,
                              /* a core restarted without a power loss (node_reconfig) reads writes not yet synced: it
                               * starts from the durable end, as repld's core_build does (`hold`), and asks for a sync */
                              .hold = nd->ndur < nd->n ? dur_end(nd) + 1 : 0};
@@ -964,7 +982,7 @@ static void node_crash(int i, int wipe)
         if (S.vm.leader == i)
             S.st.wipe_leader++;
         nd->n = nd->ndur = 0;
-        nd->start = nd->replay = 0;
+        nd->start = nd->replay = nd->hist_from = 0;
         nd->wiped_at = S.now;
         nd->rid = ++S.next_rid;
         nd->fence = nd->led = nd->floor = 0;
@@ -1026,6 +1044,7 @@ static void node_snapshot(int i)
     if (st > p + 1)
         st = p + 1;
     nd->start = nd->replay = st;
+    nd->hist_from = st > src->hist_from ? st : src->hist_from; /* the source gives what it has */
     nd->floor = p;
     S.st.snaps++;
     trace("node %d: snapshot from node %d at %" PRIu64, i, s, p);
@@ -1483,6 +1502,27 @@ static int node_reconfig(int i, uint64_t cv, uint64_t nv)
     return nd->r && nv == S.setv;
 }
 
+/* An empty append that the leader's driver, not its core, sends: repld probes a replica whose disk is full that way, at
+ * the end the replica acknowledged. It fits there whatever the replica holds above it, so it must not make good a tail
+ * that the replica reported as not verified (repl.c on_append, MUT(70)). */
+enum { PROBE_EVERY = 10 }; /* ticks */
+static void driver_probe(int i, const struct repl_msg *k)
+{
+    const struct node *nd = &S.node[i];
+    if (!nd->r || !repl_is_leader(nd->r) || k->epoch != repl_epoch(nd->r) ||
+        k->set_version != repl_get_set_version(nd->r) || k->written > log_end(nd))
+        return;
+    struct repl_action a = {.type = REPL_A_SEND, .upto = k->written};
+    a.msg = (struct repl_msg){.type = REPL_M_APPEND, .from = i, .to = k->from, .epoch = k->epoch, .leader = i,
+                              .set_version = k->set_version, .prev_pos = k->written,
+                              .commit = repl_commit(nd->r)};
+    /* The epoch at that position as this node's history has it: none below the entry that a snapshot's begins with. */
+    long at = log_find(nd, k->written), h0 = nd->hist_from > 1 ? log_find(nd, nd->hist_from - 1) : -1;
+    if (at >= 0 && (h0 < 0 || nd->log[at].epoch >= nd->log[h0].epoch))
+        a.msg.prev_epoch = nd->log[at].epoch;
+    send_from(i, &a);
+}
+
 static void node_recv(int i, struct smsg *sm)
 {
     struct node *nd = &S.node[i];
@@ -1512,6 +1552,10 @@ static void node_recv(int i, struct smsg *sm)
                       m->type, m->set_version, repl_get_set_version(nd->r));
     }
     drive(i, sm);
+    if (S.probe_on && m->type == REPL_M_ACK && S.now >= S.probe_at[i][m->from]) {
+        S.probe_at[i][m->from] = S.now + PROBE_EVERY;
+        driver_probe(i, m);
+    }
 }
 
 static void deliver(struct smsg *m)
@@ -2001,6 +2045,7 @@ static int run(uint64_t seed, uint64_t ticks)
     S.fence_all = chance(500);
     S.naive_sync = chance(300);
     S.trim = chance(500);
+    S.probe_on = seed % 7 == 0; /* from the seed, not drawn: the schedules of the other seeds stay as they were */
     S.replay_on = chance(500);
     S.setchg = chance(500);
     S.xfer_on = chance(600);

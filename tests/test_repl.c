@@ -19,6 +19,13 @@
  *   below_start a follower filled by a snapshot (log start and epoch history above 1) skips the records below its log
  *               start that a new leader's catch-up sends from position 1, and still fails on another epoch at a
  *               position it holds (MUT(59): judged them by the history and stopped).
+ *   old_epoch   a replica back with a log of an epoch older than any the leader's history holds (the leader was filled
+ *               by a snapshot): the leader says where its history begins, not "ends at 0" (MUT(68): the replica was to
+ *               cut below its applied end and failed at every restart); the replica keeps the tail it cannot compare,
+ *               does not verify it (MUT(69)), not on an empty append either (MUT(70)), and installs a snapshot. With
+ *               nothing unapplied (idle when it went away) it takes such an append, whose epoch the leader does not
+ *               know, for what it is (MUT(71): it stopped as "the log differs"), and goes on from the log where the
+ *               leader's begins right behind its own.
  *   idle_shrink a member that stops acknowledging leaves the ISR after isr_lag although nothing is written (MUT(40):
  *               only a member behind the log end isr_lag ago went, so an idle volume kept a dead member, and min_isr
  *               never refused), and stays out until it answers again (MUT(67): its last match was enough, so it
@@ -534,6 +541,150 @@ static void below_start(void)
         CHECK(repl_failed(r), "%s of another epoch at the log start was accepted", k ? "a prev_pos" : "a record");
         repl_free(r);
     }
+}
+
+/* A replica that was away while the rest went through epochs 3 and 4 and through a snapshot: the leader's log starts at
+ * 1001, and its epoch history at 900 (epoch 3), the entry that covers the log start. The replica has 1..60 of epoch 1,
+ * 50 of them applied. The leader knows no epoch as old as 1, which says nothing against 1..60. */
+static void old_epoch(void)
+{
+    /* The leader's side: what it answers. */
+    static struct drv ld;
+    memset(&ld, 0, sizeof ld);
+    fill(&ld, 1001, 1010, 4, 1);
+    ld.start = 1001;
+    struct repl_epoch lh[2] = {{.epoch = 3, .start = 900}, {.epoch = 4, .start = 950}};
+    struct repl_config lc = config(0, &ld);
+    struct repl_durable ldu = {.rid = 11, .fence = 4, .floor = 1010, .log_start = 1001, .log_end = 1010, .hist = lh,
+                               .nhist = 2};
+    struct repl *l = repl_open(&lc, &ldu);
+    CHECK(l && !repl_failed(l), "the leader did not open");
+    struct repl_msg m = meta_msg(0, 5, 0, 0x1, 0);
+    repl_recv(l, &m);
+    drain(l, &ld, NULL);
+    repl_synced(l, repl_written(l));
+    drain(l, &ld, NULL);
+    CHECK(repl_is_leader(l), "not leader");
+    struct repl_msg q = {.type = REPL_M_QUERY, .from = 1, .to = 0, .epoch = 5, .leader = -1, .last_epoch = 1,
+                         .written = 60, .end = 1};
+    repl_recv(l, &q);
+    drain(l, &ld, NULL);
+    const struct repl_action *s = find_act(&ld, REPL_A_SEND, REPL_M_ANSWER);
+    CHECK(s && s->msg.last_epoch == 0 && s->msg.written == 899,
+          "the leader answered epoch %" PRIu64 " to %" PRIu64 ", not that its history begins at 900",
+          s ? s->msg.last_epoch : 0, s ? s->msg.written : 0);
+    struct repl_msg an = s->msg;
+
+    /* The replica's side: it follows, keeps its log, and acknowledges only what is applied. */
+    static struct drv fd;
+    struct repl *f = follower(&fd, 60, 50, 1, 0);
+    CHECK(f && !repl_failed(f), "the replica did not open");
+    m = meta_msg(1, 5, 0, 0x1, 0);
+    repl_recv(f, &m);
+    drain(f, &fd, NULL);
+    s = find_act(&fd, REPL_A_SEND, REPL_M_QUERY);
+    CHECK(s && s->msg.last_epoch == 1 && s->msg.written == 60, "no question to the leader of epoch 5");
+    an.end = s->msg.end;
+    repl_recv(f, &an);
+    drain(f, &fd, NULL);
+    CHECK(!repl_failed(f), "the replica failed on the answer of a leader whose history begins above its log");
+    CHECK(repl_written(f) == 60 && !find_act(&fd, REPL_A_TRUNCATE, 0), "it cut records nobody compared (to %" PRIu64 ")",
+          repl_written(f));
+    s = find_act(&fd, REPL_A_SEND, REPL_M_ACK);
+    CHECK(s && s->msg.written == 50 && s->msg.durable == 50 && s->msg.resync,
+          "it acknowledged %" PRIu64 " as the leader's (applied: 50)", s ? s->msg.written : 0);
+    struct repl_msg k = s->msg;
+
+    /* An empty append at the applied end (the driver's probe of a full replica) carries a commit point far above: the
+     * tail 51..60 must not be applied on the strength of it. */
+    struct repl_msg hb = {.type = REPL_M_APPEND, .from = 0, .to = 1, .epoch = 5, .leader = 0, .prev_pos = 50,
+                          .prev_epoch = 1, .commit = 1010};
+    repl_recv(f, &hb);
+    drain(f, &fd, NULL);
+    CHECK(!repl_failed(f) && repl_applied(f) == 50, "an empty append made the unverified tail good: applied %" PRIu64,
+          repl_applied(f));
+    s = find_act(&fd, REPL_A_SEND, REPL_M_ACK);
+    CHECK(s && s->msg.written == 50 && s->msg.resync, "no ACK of 50 for the empty append");
+
+    /* The leader's log no longer has 51: its notice makes the replica ask for the snapshot, wanted at the leader's
+     * commit point. */
+    repl_recv(l, &k);
+    drain(l, &ld, NULL);
+    s = find_act(&ld, REPL_A_SEND, REPL_M_SNAPSHOT);
+    CHECK(s && s->msg.to == 1, "no snapshot notice for the replica");
+    struct repl_msg sn = s->msg;
+    repl_recv(f, &sn);
+    drain(f, &fd, NULL);
+    CHECK(find_act(&fd, REPL_A_SNAPSHOT, 0) && repl_snapshot_wanted(f, 1010), "the replica asked for no snapshot");
+
+    /* A leader that sends 51 although its history begins above it has a hole there: never taken on trust. */
+    struct repl_rec rec = {.pos = 51, .epoch = 1, .n = 1};
+    hb.nrec = 1;
+    hb.rec = &rec;
+    repl_recv(f, &hb);
+    drain(f, &fd, &hb);
+    CHECK(repl_failed(f), "a record below the leader's history was taken");
+    repl_free(f);
+
+    /* The leader's history begins at 41, inside this log: 41..60 are of an epoch it replaced. With 30 applied the
+     * replica cuts to 40, asks again and stands at 30; with 50 applied that is damage, and it fails. */
+    for (int k2 = 0; k2 < 2; k2++) {
+        f = follower(&fd, 60, k2 ? 50 : 30, 1, 0);
+        CHECK(f && !repl_failed(f), "the replica did not open (%d)", k2);
+        an = (struct repl_msg){.type = REPL_M_ANSWER, .from = 0, .to = 1, .epoch = 3, .leader = 0, .last_epoch = 0,
+                               .written = 40, .prev_epoch = 1, .prev_pos = 60, .end = 1};
+        repl_recv(f, &an);
+        drain(f, &fd, NULL);
+        if (k2) {
+            CHECK(repl_failed(f), "applied records of an epoch the leader replaced were kept");
+        } else {
+            CHECK(!repl_failed(f) && repl_written(f) == 40, "the cut went to %" PRIu64 ", not 40", repl_written(f));
+            an.prev_pos = 40;
+            an.end = 2;
+            repl_recv(f, &an);
+            drain(f, &fd, NULL);
+            s = find_act(&fd, REPL_A_SEND, REPL_M_ACK);
+            CHECK(!repl_failed(f) && repl_written(f) == 40 && s && s->msg.written == 30, "it does not stand at 30");
+        }
+        repl_free(f);
+    }
+
+    /* The same with everything applied, 1..60 and 1..899: an empty append at the end names no epoch, since the leader's
+     * history begins above it. At 60 the snapshot follows; at 899 the leader's own first record does. */
+    for (int k2 = 0; k2 < 2; k2++) {
+        const uint64_t end = k2 ? 899 : 60;
+        f = follower(&fd, end, end, 1, 0);
+        CHECK(f && !repl_failed(f), "the replica did not open (all applied, %" PRIu64 ")", end);
+        an = (struct repl_msg){.type = REPL_M_ANSWER, .from = 0, .to = 1, .epoch = 3, .leader = 0, .last_epoch = 0,
+                               .written = 899, .prev_epoch = 1, .prev_pos = end, .end = 1};
+        repl_recv(f, &an);
+        drain(f, &fd, NULL);
+        hb = (struct repl_msg){.type = REPL_M_APPEND, .from = 0, .to = 1, .epoch = 3, .leader = 0, .prev_pos = end,
+                               .commit = 899};
+        repl_recv(f, &hb);
+        drain(f, &fd, NULL);
+        CHECK(!repl_failed(f), "an empty append at the applied end %" PRIu64 " stopped the replica", end);
+        s = find_act(&fd, REPL_A_SEND, REPL_M_ACK);
+        CHECK(s && s->msg.written == end && s->msg.durable == end && s->msg.resync, "no ACK of %" PRIu64, end);
+        if (k2) {
+            rec = (struct repl_rec){.pos = 900, .epoch = 3, .n = 1};
+            hb.nrec = 1;
+            hb.rec = &rec;
+            repl_recv(f, &hb);
+            drain(f, &fd, &hb);
+            CHECK(!repl_failed(f) && repl_written(f) == 900, "the leader's first record was not taken: written %" PRIu64,
+                  repl_written(f));
+            /* now it stands above its applied end on this leader's word: an append there that names no epoch is a
+             * leader that lost a part of its history, and never taken on trust */
+            hb = (struct repl_msg){.type = REPL_M_APPEND, .from = 0, .to = 1, .epoch = 3, .leader = 0, .prev_pos = 900,
+                                   .commit = 899};
+            repl_recv(f, &hb);
+            drain(f, &fd, NULL);
+            CHECK(repl_failed(f), "an append at 900 that names no epoch was taken");
+        }
+        repl_free(f);
+    }
+    repl_free(l);
 }
 
 static void sync_cut(void)
@@ -2185,6 +2336,7 @@ int main(int argc, char **argv)
     open_damage();
     follower_damage();
     below_start();
+    old_epoch();
     open_hold();
     cut_applied();
     sync_cut();

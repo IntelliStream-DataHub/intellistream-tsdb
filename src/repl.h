@@ -89,8 +89,9 @@ enum repl_msg_type {
     REPL_M_QUERY,                 /* replica -> leader: my last epoch (last_epoch) and log end (written); end = a
                                      query number */
     REPL_M_ANSWER,                /* leader -> replica: last_epoch = its largest epoch <= the asked one, written = the
-                                     last position of that epoch in its log; prev_epoch, prev_pos, end: the query's
-                                     last_epoch, written and number, echoed */
+                                     last position of that epoch in its log; last_epoch 0: every epoch it knows is
+                                     later, and its history begins at written + 1 (above 1 after a snapshot); prev_epoch,
+                                     prev_pos, end: the query's last_epoch, written and number, echoed */
     REPL_M_FENCE,                 /* metadata -> replica: refuse every epoch below `epoch` */
     REPL_M_FENCE_REPLY,           /* replica -> metadata: durable, last_epoch, rid, start */
     REPL_M_META,                  /* metadata -> replica: the volume's record (meta) */

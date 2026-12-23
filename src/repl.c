@@ -8,7 +8,8 @@
  *   any lower one), `led` (the highest epoch it has led: never led again after a restart), the metadata record of
  *   its epoch when it has one (`meta`);
  * - as a follower, `fstate`: IDLE (no leader to follow), TRUNC (asking the leader where its log diverges), FOLLOW
- *   (its log is a prefix of the leader's: `verified` == written);
+ *   (its log is a prefix of the leader's: `verified` == written; one exception, a log older than every epoch the leader
+ *   knows: `verified` == applied, and only a snapshot goes on from there, see on_answer());
  * - as a leader, one `struct peer` per other replica, the ISR request in flight, the writers waiting for their
  *   reply, and a ring of its written end per tick (the lag rule).
  *
@@ -446,6 +447,18 @@ static void on_append(struct repl *r, const struct repl_msg *m)
         ack(r, 1);
         return;
     }
+    if (r->verified < r->written && !MUT(70)) {
+        /* A tail that the leader could not judge (on_answer(), its history begins above it). No append makes it good,
+         * an empty one that fits at the applied end included (repld's probe of a full replica): that would verify, and
+         * then apply, records nobody compared. The leader is told again where this log really stands, and answers with
+         * the snapshot. It cannot hold the position after our applied end, since its history covers its log: if it
+         * sends that one all the same, its history has a hole, and going on would be a guess. */
+        if (m->nrec && m->rec[0].pos <= r->verified + 1)
+            fail(r, "the leader sends positions that its epoch history does not reach");
+        else
+            ack(r, 1);
+        return;
+    }
     /* While following, the log is a prefix of the leader's (verified by QUERY / ANSWER, then grown only from the
      * leader), and a leader never rewrites its epoch's log (one instance per epoch: `led`, rid). So another epoch at
      * a position both logs have is damage or a second instance leading one epoch (a restored directory, a gap of the
@@ -456,8 +469,14 @@ static void on_append(struct repl *r, const struct repl_msg *m)
      * in parts here, and a record of them is skipped. A new leader's driver sends a member it has not heard from yet
      * its log from the start (repld catch_up: its cursor at 0); judged by a history that starts higher, a member
      * filled by a snapshot stopped for good (jepsen-cluster churn: "the log differs ... below the verified end";
-     * MUT(59) judges them again; MUT(32) skips the record AT the start, MUT(33) the prev_pos at it). */
-    if (!MUT(30) && m->prev_pos && (MUT(33) ? m->prev_pos > r->start : m->prev_pos >= r->start || MUT(59)) &&
+     * MUT(59) judges them again; MUT(32) skips the record AT the start, MUT(33) the prev_pos at it).
+     * The other way round, epoch 0 at a position above 0 is a leader whose history begins above it (on_answer()): it
+     * has nothing to compare with. Up to our applied end both hold the same committed records, whatever their epochs. A
+     * replica back with no unapplied tail (idle when it went away) otherwise stopped at the first empty append the
+     * driver sent to its end, instead of installing the snapshot (test_repl `old_epoch`, sim_repl; MUT(71)). */
+    int untold = !m->prev_epoch && m->prev_pos <= r->applied && !MUT(71);
+    if (!MUT(30) && m->prev_pos && !untold &&
+        (MUT(33) ? m->prev_pos > r->start : m->prev_pos >= r->start || MUT(59)) &&
         epoch_at(r, m->prev_pos) != m->prev_epoch) {
         fail_differs(r, m, m->prev_pos, m->prev_epoch);
         return;
@@ -509,7 +528,16 @@ static void on_answer(struct repl *r, const struct repl_msg *m)
      * and never below what the asker got from it. */
     if (MUT(15) ? m->end != r->qseq : m->prev_epoch != last_epoch(r) || m->prev_pos != r->written)
         return;
-    uint64_t keep = min64(m->written, end_of_epoch(r, m->last_epoch));
+    /* `last_epoch` 0: the leader knows no epoch as old as our last one. Its history begins at `written` + 1, above
+     * records that a snapshot gave it as parts (on_query). From there on its log is of later epochs than ours, so what
+     * we have there is not committed and goes (if it was applied, that is damage: cut() fails). What we have below it
+     * cannot be compared any more: only the applied part is known to be the leader's. The rest is kept as it is, since
+     * a cut on a guess could drop a committed record, but it is not verified: the ACK names the applied end, the
+     * leader no longer holds the position after it, and the snapshot it then tells us to install replaces the log.
+     * (The leader used to answer "ends at 0": the replica was to cut below its applied end, failed, and did so again at
+     * every restart; Specular D-2, sim_repl seed 1, test_repl `old_epoch`; MUT(68), MUT(69).) */
+    const int known = m->last_epoch != 0;
+    uint64_t keep = known ? min64(m->written, end_of_epoch(r, m->last_epoch)) : m->written;
     if (keep < r->written && !MUT(4)) {
         if (cut(r, keep) < 0)
             return;
@@ -517,7 +545,7 @@ static void on_answer(struct repl *r, const struct repl_msg *m)
         return;
     }
     r->fstate = F_FOLLOW;
-    r->verified = r->written;
+    r->verified = known || MUT(69) ? r->written : r->applied;
     apply_follower(r);
     ack(r, 1);
 }
@@ -931,7 +959,9 @@ static void on_query(struct repl *r, const struct repl_msg *m)
     }
     if (!r->leading || m->epoch != r->epoch)
         return;
-    /* KIP-279: the largest epoch of ours not above the asker's last one, and where it ends here. */
+    /* KIP-279: the largest epoch of ours not above the asker's last one, and where it ends here. 0 when every epoch we
+     * know is later: `written` is then the end of what lies below our history (0 for a whole log; a log that a snapshot
+     * filled knows its epochs only from the snapshot's segments on). */
     uint64_t e = 0;
     for (uint32_t i = 0; i < r->nhist && r->hist[i].epoch <= m->last_epoch; i++)
         e = r->hist[i].epoch;
@@ -940,7 +970,7 @@ static void on_query(struct repl *r, const struct repl_msg *m)
         return;
     s->leader = r->cfg.self;
     s->last_epoch = e;
-    s->written = e ? end_of_epoch(r, e) : 0;
+    s->written = e || !MUT(68) ? end_of_epoch(r, e) : 0;
     s->end = m->end;
     s->prev_epoch = m->last_epoch;
     s->prev_pos = m->written;
