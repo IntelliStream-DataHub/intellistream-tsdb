@@ -859,6 +859,11 @@ at once; the Raft leader sees the volume reported failed in the next heartbeat a
   goes on serving its other volumes, which nobody else could take over either (Specular D-34; `test_cluster openlease`,
   mutant `leasenocand`). No promotion depends on what is kept back: it waits for the last lease that was given to run
   out (`promote_safe_ns`).
+- **A leader elected while it is DOWN is elected once** (`down_elected`). A server that is back stays DOWN until all of
+  its volumes are open, but the one that has all of a volume's rows is elected before that, for want of another. A DOWN
+  leader is replaced as soon as somebody else can lead, and that is an ISR member that is up and reports the start of
+  its log: a member that only names the volume is still opening it and would answer no fence, so the same server would
+  be elected again at every round (`test_cluster openspin`, `openspin2`; mutants `openspin`, `namedopen`).
 - **Records reach the open volumes whatever the volume manager is doing** (`feed_main` in `server/cvol.c`). The manager
   opens and closes volumes one after the other, and one open can take minutes. The new records of the volumes that are
   open go to their drivers on a thread of their own: else a server elected leader meanwhile never hears of it and is

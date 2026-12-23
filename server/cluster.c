@@ -1910,7 +1910,8 @@ enum cl_mutant {
     CLM_OWNSTALE = 56,        /* ... and while it reports itself the writer of a volume another leads (staleraft) */
     CLM_OPENSPIN = 57,        /* a leader elected while it is DOWN is replaced at every round, by itself (openspin) */
     CLM_DOWNPASS = 58,        /* promo_step takes DOWN for the end of the old leader's lease (downlease) */
-    CLM_LEASENOCAND = 59      /* no lease for the old leader of a promotion that has nobody to promote (openlease) */
+    CLM_LEASENOCAND = 59,     /* no lease for the old leader of a promotion that has nobody to promote (openlease) */
+    CLM_NAMEDOPEN = 60        /* a volume named in a member's report counts as open there (openspin2) */
 };
 
 static int cl_mutant(void);
@@ -2530,6 +2531,7 @@ static int cl_mutant(void)
             : !strcmp(e, "openspin")      ? CLM_OPENSPIN
             : !strcmp(e, "downpass")      ? CLM_DOWNPASS
             : !strcmp(e, "leasenocand")   ? CLM_LEASENOCAND
+            : !strcmp(e, "namedopen")     ? CLM_NAMEDOPEN
             : !strcmp(e, "fencelease")    ? CLM_FENCELEASE
             : !strcmp(e, "oldpass")       ? CLM_OLDPASS
             : !strcmp(e, "movegiveup")    ? CLM_MOVEGIVEUP
@@ -11744,11 +11746,22 @@ static uint64_t leader_deposed(const struct meta_volume *v, uint64_t now, struct
     return 0;
 }
 
+/* 1: the member's report shows that it has the volume open and could lead it. A report names a volume from the moment
+ * its directory was looked at, long before a slow open is over, with nothing wrong with it (cvol.c on_report, MV_WAIT);
+ * the start of its log is there only while a driver runs it (repld_log_bounds). A DAMAGED one is open too: the scrub
+ * that found the damage reads an open volume, and its report leaves the log out. */
+static int report_open(const struct cluster_vol_report *r)
+{
+    return r->health != CL_HEALTH_LOCAL_FAULT &&
+           (r->log_start || r->health == CL_HEALTH_DAMAGED || cl_mutant() == CLM_NAMEDOPEN);
+}
+
 /* 1: this Raft leader itself gave epoch v->epoch to v's leader although it was DOWN, and it is heard: a server that came
  * back and stays DOWN until its other volumes are open. It was the best there was, so electing it again would only
  * burn epochs, one every duty round, each with a Raft entry and an fsync of its REPL (Specular's D-10, test_cluster
- * openspin); it is judged like a leader that is up (leader_deposed). 0 once another ISR member that is up holds the
- * volume open: clients are sent to that one, and to a DOWN leader never. */
+ * openspin); it is judged like a leader that is up (leader_deposed). 0 once another ISR member that is up has the
+ * volume open: clients are sent to that one, and to a DOWN leader never. One that is still opening it answers no fence,
+ * so the DOWN one would be elected again until that open is over (Specular's D-35, test_cluster openspin2). */
 static int down_elected(const struct meta_volume *v, uint64_t now)
 {
     const struct vstate *vs = vs_find(v->number);
@@ -11759,7 +11772,7 @@ static int down_elected(const struct meta_volume *v, uint64_t now)
         if (!h || !heard_fresh(v->isr[i], now) || !promo_routable(meta_member(&C.sm, v->isr[i]), 0))
             continue;
         for (uint32_t k = 0; k < h->nvols; k++)
-            if (h->vols[k].v.volume == v->number && h->vols[k].v.health != CL_HEALTH_LOCAL_FAULT)
+            if (h->vols[k].v.volume == v->number && report_open(&h->vols[k].v))
                 return 0;
     }
     return 1;

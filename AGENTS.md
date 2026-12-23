@@ -593,7 +593,9 @@ cgroup, so `nice` does not keep your work out of its way.
   one that reports itself a follower does after 3 s (`leader_deposed`; `cutstuck`); `ownlease`, `staleraft`: the Raft
   leader gives itself a lease on the terms of everyone else's (`promo_holds_lease(C.id)` in `heartbeat`, after its own
   report); `openspin`: a leader elected while it was DOWN (back, its other volumes still opening, nobody else in the
-  ISR) is not elected again at every round (`down_elected`); `downlease`: DOWN is no proof that a lease is over
+  ISR) is not elected again at every round (`down_elected`), nor for another ISR member that is up and still opening the
+  volume, whose report names it but has no log start (`report_open`, `openspin2`); `downlease`: DOWN is no proof that a
+  lease is over
   (`promo_step` waits for `promote_safe_ns`: a heartbeat before DOWN is applied gets a new one); `openlease`: a
   promotion keeps the lease from the old leader, one lease for all its volumes, only once another member answered the
   fence (`promo_candidate` in `promo_holds_lease`: with nobody to promote, a server that opens the only copy of one
