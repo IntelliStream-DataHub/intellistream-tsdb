@@ -59,8 +59,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -109,7 +107,10 @@ public final class EmbeddedDb implements AutoCloseable {
     /* Read: a call is using the handle; write: close. Close cannot free the engine under a running call. */
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
     private MemorySegment db; /* NULL once closed */
-    private final AtomicInteger feeds = new AtomicInteger(); /* feed() calls running or about to */
+    /* Guards the two below: close() and feed() decide here which of them goes on. */
+    private final Object feedGate = new Object();
+    private int feeds; /* feed() calls running or about to */
+    private boolean closing; /* close() waits for the calls in progress, or is done: no feed starts any more */
     private final Scratch.Pool scratch; /* native copies of inserted arrays */
 
     private EmbeddedDb(String dir, MemorySegment db, long scratchBytes) {
@@ -204,25 +205,17 @@ public final class EmbeddedDb implements AutoCloseable {
 
     /**
      * The write lock, or an exception while a {@link #feed} runs, whose read lock has no end of its own (a writer
-     * that waited for it would also hold up every other call).
+     * that waited for it would also hold up every other call). It must stay in the lock's queue until it has the lock:
+     * a wait given up after a while and begun again lets every waiting call in each time, and threads that insert
+     * large batches one after the other then hold the lock between them for ever.
      */
     private void lockToClose() {
-        boolean interrupted = false;
-        try {
-            for (;;) {
-                if (feeds.get() > 0)
-                    throw new IllegalStateException("feed() is running on this database: stop it first");
-                try {
-                    if (lock.writeLock().tryLock(50, TimeUnit.MILLISECONDS))
-                        return;
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                }
-            }
-        } finally {
-            if (interrupted)
-                Thread.currentThread().interrupt();
+        synchronized (feedGate) {
+            if (feeds > 0)
+                throw new IllegalStateException("feed() is running on this database: stop it first");
+            closing = true; /* a feed that began now would hold its read lock with no end while this waits */
         }
+        lock.writeLock().lock();
     }
 
     /**
@@ -4190,7 +4183,11 @@ public final class EmbeddedDb implements AutoCloseable {
                 throw new IllegalArgumentException("selector " + s + " is of an unknown kind");
             checkCString(s.text(), "selector");
         }
-        feeds.incrementAndGet(); /* before the lock: a close that waits for it gives up, not this call */
+        synchronized (feedGate) { /* before the lock: a close() that comes now is refused, not kept waiting */
+            if (closing)
+                throw new TsdbException(Status.ERR_IO, "the database is closed", null);
+            feeds++;
+        }
         try {
             MemorySegment d = enter();
             try (Arena a = Arena.ofConfined()) {
@@ -4216,7 +4213,9 @@ public final class EmbeddedDb implements AutoCloseable {
                 exit();
             }
         } finally {
-            feeds.decrementAndGet();
+            synchronized (feedGate) {
+                feeds--;
+            }
         }
     }
 

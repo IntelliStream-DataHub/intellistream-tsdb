@@ -21,9 +21,12 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
@@ -314,5 +317,101 @@ class EmbeddedFeedTest {
         });
         db.close();
         assertEquals(Status.ERR_IO, assertThrows(TsdbException.class, () -> db.feed(OLDEST, ev -> true)).status());
+    }
+
+    /**
+     * close() gets its turn while other threads call without a pause, each call longer than any wait it might give up
+     * and begin again: it once waited 50 ms at a time, let every waiting call in each time, and never closed.
+     */
+    @Test
+    void closeGetsItsTurnAmongBusyThreads() throws Exception {
+        EmbeddedDb db = EmbeddedDb.open(tmp.resolve("db"));
+        long s = db.series("s");
+        db.insert(s, new long[] {T0}, new float[] {1}, 0, 1);
+        int nt = 16;
+        CountDownLatch begun = new CountDownLatch(nt);
+        List<CompletableFuture<Integer>> calls = new ArrayList<>();
+        ExecutorService pool = Executors.newFixedThreadPool(nt + 1);
+        try {
+            for (int k = 0; k < nt; k++) {
+                Random len = new Random(k); /* calls of one length fall into step, and all end at once now and then */
+                calls.add(CompletableFuture.supplyAsync(() -> {
+                    int n = 0;
+                    try {
+                        for (;; n++) /* until the database is closed */
+                            db.queryRaw(s, T0, T0 + 1, (ts, vals, cnt) -> {
+                                begun.countDown();
+                                pause(100 + len.nextInt(200));
+                                return true;
+                            });
+                    } catch (TsdbException e) {
+                        return e.status() == Status.ERR_IO ? n : -1;
+                    }
+                }, pool));
+            }
+            assertTrue(begun.await(60, TimeUnit.SECONDS));
+            CompletableFuture<Void> closed = CompletableFuture.runAsync(() -> {
+                try {
+                    db.close();
+                } catch (TsdbException e) {
+                    throw new IllegalStateException(e);
+                }
+            }, pool);
+            closed.get(10, TimeUnit.SECONDS); /* the calls in progress end within 0.3 s */
+            for (CompletableFuture<Integer> c : calls)
+                assertTrue(c.get(10, TimeUnit.SECONDS) >= 0, "a call failed, and not because the database is closed");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /** A feed that comes while close() waits for a call is refused: it would hold up the close with no end. */
+    @Test
+    void noFeedStartsWhileCloseWaits() throws Exception {
+        EmbeddedDb db = EmbeddedDb.open(tmp.resolve("db"));
+        db.feedEnable(0, 0, 0);
+        long s = db.series("s");
+        db.insert(s, new long[] {T0}, new float[] {1}, 0, 1);
+        CountDownLatch begun = new CountDownLatch(1), go = new CountDownLatch(1);
+        CompletableFuture<Void> call = CompletableFuture.runAsync(() -> {
+            try {
+                db.queryRaw(s, T0, T0 + 1, (ts, vals, cnt) -> {
+                    begun.countDown();
+                    try {
+                        return go.await(60, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        return false;
+                    }
+                });
+            } catch (TsdbException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        assertTrue(begun.await(60, TimeUnit.SECONDS));
+        Thread closer = new Thread(() -> {
+            try {
+                db.close();
+            } catch (TsdbException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        closer.start();
+        while (closer.getState() != Thread.State.WAITING) { /* in the lock's queue, behind the call */
+            assertTrue(closer.isAlive(), "close() did not wait for the call in progress");
+            pause(5);
+        }
+        assertEquals(Status.ERR_IO, assertThrows(TsdbException.class, () -> db.feed(OLDEST, ev -> false)).status());
+        go.countDown();
+        call.get(60, TimeUnit.SECONDS);
+        closer.join(60_000);
+        assertTrue(!closer.isAlive(), "close() did not end after the last call");
+    }
+
+    private static void pause(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 }
