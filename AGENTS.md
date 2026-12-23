@@ -2284,6 +2284,9 @@ cgroup, so `nice` does not keep your work out of its way.
   (tests/check_atomic_words.py: readelf over the DWARF of tsdbd, tsdb, test_tier and test_cluster, every struct and
   union of every unit, and of every other test binary, the structs of its own tests/ units; in `make test`) names any
   that breaks it; a byte array named `pad...` and a union's `..._word_` are padding.
+- **An object that includes `src/internal.h` names it in its Makefile rule** (`make check-header-deps`,
+  tests/check_header_deps.py, in `make test`): tsdbd's objects did not, and an incremental build after a change of
+  `struct eng` linked old layouts with new ones: settled parts read as damaged, volumes reopened without end.
 - Match the surrounding code: 4-space indent, lines up to about 120
   characters, `snake_case`, errors as negative `TSDB_ERR_*` codes.
 - Comments say why, not what; file headers describe the design of the file.

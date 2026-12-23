@@ -1418,7 +1418,7 @@ $(B)/restore.o: server/restore.c server/restore.h server/cluster.h server/cluste
 $(B)/clockinfo.o: server/clockinfo.c server/clockinfo.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 # R14 (r14-report): cluster heartbeat-section and metrics registries (creport.o: no engine/repld deps; creport_drv.o: repld lag bridge)
-$(B)/creport.o: server/creport.c server/creport.h | $(B)
+$(B)/creport.o: server/creport.c src/internal.h server/creport.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 $(B)/creport_drv.o: server/creport.c server/creport.h server/repld_int.h server/replwire.h server/cluster.h server/meta.h src/repl.h src/replfile.h src/internal.h | $(B)
 	$(CC) $(CFLAGS) -DCREPORT_DRV_ONLY -Isrc -c -o $@ $<
@@ -1456,7 +1456,7 @@ $(B)/chunksrv.o: server/chunksrv.c server/chunksrv.h server/peerlink.h src/chunk
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 # the cold ops of a cluster ec volume over its stripe group (server/chunkpeer.h, r8f); no cluster calls (test_chunkpeer
 # links it with chunksrv.o)
-$(B)/chunkpeer.o: server/chunkpeer.c server/chunkpeer.h server/chunksrv.h src/coldops.h src/chunk.h src/eccold.h | $(B)
+$(B)/chunkpeer.o: server/chunkpeer.c src/internal.h server/chunkpeer.h server/chunksrv.h src/coldops.h src/chunk.h src/eccold.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 $(B)/chunksrv_cluster.o: server/chunksrv_cluster.c server/chunksrv.h server/creport.h server/disks.h server/peerlink.h server/cluster.h server/meta.h src/chunk.h src/chunkscrub.h src/chunkmove.h client/tsdb_crypto.h src/chunk_priv.h src/internal.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -Isrc/raft/compat -Iclient -c -o $@ $<
@@ -1880,6 +1880,9 @@ $(B)/cluster_ui.o: server/cluster_ui.c server/cluster_ui.h $(B)/cluster_ui_html.
 	$(CC) $(CFLAGS) -I$(B) -Iserver -c -o $@ $<
 TSDBD_SRC := $(CP_SRC) server/tls.h server/cluster_ui.h server/chunkpeer.h server/csalvage.h server/chunkrepair.h server/sfill.h server/sreconcile.h server/place.h $(R4_SRC) $(R4_HDR) server/cbackup.h server/bkcopy.h server/scrubd.h server/stagepool.h server/clockinfo.h server/creport.h server/disks.h server/fwd.h server/fwdreq.h server/peerlink.h server/plrdma.h server/tsdbd_keys.h server/tsdbd_hooks.h tools/cfg.h server/tsdbd.c server/stbuf.h server/metrics.c server/metrics.h server/auth.c server/auth.h server/tenants.c server/tenants.h server/users.h \
              server/cluster.h server/restore.h server/cvol.h server/cvol.c server/cvolfs.h server/cvolfs.c server/statever.h server/repld.h server/repld.c server/replwire.h src/cvol.h src/replica.h src/repl.h src/replfile.h src/tiers.h src/tier.h src/tierfill.h src/settle.h src/bkrenc.h src/compat_triple.h server/meta.h server/domains.h server/epoll_compat.h include/tsdb_protocol.h include/tsdb_wire.h client/tsdb_pack.h client/tsdb_crypto.h
+# every header of the engine and the server: tsdbd's objects reach into struct eng, and one left with the old layout after a change
+# reads the wrong fields without a word from the compiler (tests/check_header_deps.py)
+TSDBD_SRC += $(wildcard src/*.h include/*.h server/*.h)
 TSDBD_CORE_SRCS := server/tsdbd.c server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC)
 TSDBD_CORE_OBJS := $(patsubst server/%.c,$(B)/tsdbd_core_%.o,$(TSDBD_CORE_SRCS))
 $(B)/tsdbd_core_%.o: server/%.c $(TSDBD_SRC) | $(B)
@@ -3476,6 +3479,14 @@ test-release:
 test: test-ci-why
 test-ci-why:
 	tests/test_ci_why.sh
+
+# Every object that includes src/internal.h is compiled again when it changes: an object of tsdbd with the struct eng of
+# yesterday links, starts and reads the wrong fields. Half a second.
+test: check-header-deps
+.PHONY: check-header-deps
+check-header-deps:
+	python3 -I tests/check_header_deps.py --selftest
+	MAKE="$(MAKE)" python3 -I tests/check_header_deps.py $(B) $(B)/tsdbd $(B)/tsdb $(B)/test_cluster $(B)/test_chunkpeer
 
 # No atomic member under 8 bytes shares an 8-byte word with a plain member, in any struct or union of these binaries
 # (tests/check_atomic_words.py over their DWARF, with binutils' readelf): GCC 13 and 14 tested two plain bools beside the
