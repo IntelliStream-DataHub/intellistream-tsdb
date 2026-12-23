@@ -1702,6 +1702,7 @@ static void test_ymerging(void)
 /* jr_serial is taken in turn: a thread writing large inserts back to back (into another day: no fence, no late part)
  * does not keep the settle's gate out (a plain mutex let it take jr_serial again first: the settle waited until the
  * writer stopped), and a second such writer gets turns too */
+#define TW_DAYS 64 /* the writers' days: one alone reached the 3000 parts at which a partition refuses inserts on a fast disk */
 typedef struct tw {
     pthread_t th;
     eng *db;
@@ -1715,7 +1716,7 @@ static void *tw_run(void *a)
     tw *w = a;
     int64_t t_end = now_ms() + 20000; /* the bound without the turns: the settle waits this long */
     for (int v = 0; !atomic_load(w->stop) && now_ms() < t_end; v++) {
-        if (rows(w->db, w->s, 3, 0, 40, (float)v) != 0)
+        if (rows(w->db, w->s, 3 + v % TW_DAYS, 0, 40, (float)v) != 0)
             w->errs++;
         else
             atomic_fetch_add(&w->n, 1);

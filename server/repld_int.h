@@ -152,7 +152,7 @@ struct rvol {
     uint64_t sync_pause_end;                /* syncpause (tests): a replica's syncs wait until then */
     uint64_t cu_next;                       /* a late tick runs a catch-up step only from then on (vol_main) */
     int sync_paused;                        /* syncpause: a SYNC waits for sync_pause_end */
-    char fetch_late_name[RW_NAME_MAX + 1];
+    char fetch_late_name[RW_NAME_MAX + 1]; /* and with fetchhold (tests): the name last said to be withheld */
     struct jr_ops ops;
     /* the ISR change the core asked the metadata group for (REPL_M_ISR_REQ), reported in this server's heartbeats
      * (repld_isr_requests) while the record still is the request's basis */
@@ -366,6 +366,10 @@ struct repld_g {
                                                                            * word: tests/check_atomic_words.py */
     int sync_by_hook; /* TSDB_REPLD_TEST=syncbyhook: a writer's SYNC compares what op_synced reported, not the engine */
     int fetch_late;   /* TSDB_REPLD_TEST=fetchlate: a replica's first FETCH of a name waits FETCH_LATE_MS */
+    int fetch_hold;   /* TSDB_REPLD_TEST=fetchhold: a replica sends no FETCH while <dir>/fetchhold exists, and says so
+                       * once per name (test_cluster replicate) */
+    int demote_hold;  /* TSDB_REPLD_TEST=demotehold: a deposed writer goes on as one, its engine not closed, while
+                       * <dir>/demotehold exists (test_cluster ecgc: what its workers still send must be fenced) */
     int no_fetch;     /* TSDB_REPLD_TEST=nofetch: a replica sends no FETCH and says once per name that it withholds it */
     int snap_dial;    /* TSDB_REPLD_TEST=snapdial: the driver also dials every peer's kind 5 (PL_KIND_SNAP) and sends one
                        * frame when it comes up (test_cluster volcmd: the acceptor's row and rsnap_frame) */
@@ -400,6 +404,8 @@ struct repld_g {
                        * replica: what it reports trails the leader's end even while it keeps up) */
     int steady_send;  /* TSDB_REPLD_TEST=steadysend: while <dir>/steadysend exists the last send to a peer is never old
                        * enough for a resync by RESEND_MS alone, as under writes that never pause (rejoin) */
+    int steady_commit; /* TSDB_REPLD_TEST=steadycommit: while <dir>/steadycommit exists a learner's ACK never reaches the
+                       * commit point unless that is held for it, as under writes that never pause (rejoinsteady) */
     int set_drain_wait; /* TSDB_REPLD_TEST=setdrainwait: pauses a volume's first set-change drain in this process for
                          * up to 10 s, until a record of another set version comes (rset.c; test_cluster setnext) */
     int set_stale;    /* TSDB_REPLD_TEST=setstale: while <dir>/setstale exists, a set change is not applied (rset.c) */

@@ -328,6 +328,9 @@ uint64_t repl_commit(const struct repl *r);
  * the requested one for a member joining); this leader's own durable end for itself; 0 otherwise. A planned transfer
  * (D14) drains until commit = written = the target's value here. */
 uint64_t repl_peer_match(const struct repl *r, int idx);
+/* Leader: 1 if member idx is counted in the commit point: it is in the ISR, or asked for, or a learner the commit point
+ * is held for (isr_check). */
+int repl_counted(const struct repl *r, int idx);
 unsigned long repl_debug(const struct repl *r, char *buf, unsigned long cap);
 int repl_failed(const struct repl *r);
 /* One line of the state behind the commit point (written, durable, commit, the ISR, each peer's match), for a driver's

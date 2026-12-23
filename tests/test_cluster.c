@@ -3127,6 +3127,23 @@ static int log_count_from(int i, const char *needle, int skip)
     return hits;
 }
 
+/* the number right after `key` in the last line of server i's log that holds `needle` and `key`; 0: there is none */
+static int log_last_num(int i, const char *needle, const char *key, uint64_t *out)
+{
+    char path[PATH_MAX + 80], line[4096];
+    snprintf(path, sizeof path, "%s/n%d.log", base, i);
+    FILE *f = fopen(path, "r");
+    int found = 0;
+    while (f && fgets(line, sizeof line, f)) {
+        const char *k = strstr(line, needle) ? strstr(line, key) : NULL;
+        if (k)
+            *out = strtoull(k + strlen(key), NULL, 10), found = 1;
+    }
+    if (f)
+        fclose(f);
+    return found;
+}
+
 static void await_log_count(int i, const char *needle, int want, int ms)
 {
     uint64_t t0 = now_ms();
@@ -6017,11 +6034,15 @@ static void scen_replicate(void)
         die("pthread_create");
     struct timespec pause = {1, 500000000};
     nanosleep(&pause, NULL);
-    /* the part shipped to R once it is back is lost: R must fetch it, and asks only 5 s after it found the file missing
-     * (fetchlate), when its log has long passed the marker and the leader has sealed and flushed the marker's segment:
-     * the leader keeps that segment, and the link the file is served from, by R's durable end, which stops below the
-     * marker (keepwritten: by R's written end it went, and R never got the file) */
-    penv[R] = "TSDB_REPLD_TEST=dropbulk,fetchlate";
+    /* the part shipped to R once it is back is lost: R must fetch it, and may ask only (fetchhold) once its log has
+     * passed the marker and the leader has sealed and flushed the marker's segment: the leader keeps that segment, and
+     * the link the file is served from, by R's durable end, which stops below the marker (keepwritten: by R's written end
+     * it went, and R never got the file) */
+    char hold_fetch[PATH_MAX + 80];
+    server_dir(R, hold_fetch, sizeof hold_fetch);
+    strcat(hold_fetch, "/fetchhold");
+    touch_file(hold_fetch);
+    penv[R] = "TSDB_REPLD_TEST=dropbulk,fetchhold";
     start(R);
     penv[R] = NULL;
     uint64_t t0 = now_ms();
@@ -6039,6 +6060,20 @@ static void scen_replicate(void)
         die("a large write with a replica down: %s", ers(wb.rc));
     n[0] += 300;
     n[2] += 100000;
+    await_log(R, "withholds the FETCH of", 60000, "the replica found the large write's file missing");
+    /* Two flushes of the leader: a delete flushes the memtable that holds a row it covers. The first seals and flushes the
+     * marker's segment, whichever it is in; the second starts after the first has told the leader's log what may go. It
+     * was left to the flush every 5 s before R's request at 5 s: on a fast machine, where the writes are over before R is
+     * back, that flush came as often after the request as before it, and keepwritten passed */
+    for (int k = 0; k < 2; k++) {
+        int64_t ts = 900000000 + 1000LL * k;
+        float val = 1;
+        if ((rc = tsdbc_insert_series(c, id[0], &ts, &val, 1)) != 0 ||
+            (rc = tsdbc_delete_range(c, id[0], ts, ts + 1)) != 0)
+            die("a row written and deleted to flush the leader: %s", ers(rc));
+    }
+    usleep(2000000); /* R's acknowledgements of all that, and the driver's next look at what its log may let go */
+    unlink(hold_fetch);
     /* the writes no longer wait for R: once R is silent for isr_lag_ms it leaves the ISR and they go on. R catches up
      * as a learner and grows back; only then has it surely seen the COMMIT marker and fetched the part. 60 s: under
      * TSan the restart, the catch-up and the fetch (5 s late on purpose) took the whole of 30 s (r3d-isr g3 tsan).
@@ -8390,7 +8425,9 @@ static void scen_stallstop(void)
  * it had 100 ms before (TSDB_REPLD_TEST=slowack: a far replica, always a few writes behind the leader's end). A
  * learner joined only once its log reached the commit point, which under such writes it never does: the run of the
  * merge had n1 out of the ISR for 30 minutes while it received everything. The leader now holds the commit point
- * for a learner close behind until it has it (repl.c isr_check; mutant nojoinhold: the old rule).
+ * for a learner close behind until it has it (repl.c isr_check; mutant nojoinhold: the old rule). TSDB_REPLD_TEST=
+ * steadycommit keeps a pause of the disk from letting the learner join all the same: until the leader holds the
+ * commit point for it, its ACKs stop one position short of that point (from the file <dir>/steadycommit on).
  *
  * rejoinslow: the leader's catch-up reads take 10 ms each (TSDB_REPLD_TEST=slowread: longer than a tick). The driver
  * ran a due tick (with its catch-up) before the inbox, so with each tick longer than one the next was always due and
@@ -8410,7 +8447,7 @@ static void rejoin_run(const char *name, int how)
         penv[i] = how == REJ_SLOW   ? "TSDB_REPLD_TEST=slowread"
                   : how == REJ_LATE ? "TSDB_REPLD_TEST=latetick"
                   : how == REJ_GAP  ? "TSDB_REPLD_TEST=steadysend"
-                                    : NULL;
+                                    : "TSDB_REPLD_TEST=steadycommit";
         start(i);
     }
     init_cluster(0, 600);
@@ -8471,13 +8508,11 @@ static void rejoin_run(const char *name, int how)
         r0 += __atomic_load_n(&f[k].rounds, __ATOMIC_RELAXED);
     if (how == REJ_STEADY)
         penv[R] = "TSDB_REPLD_TEST=slowack";
-    if (how == REJ_GAP) {
+    if (how == REJ_GAP || how == REJ_STEADY) {
         char sf[PATH_MAX + 80];
         server_dir(L, sf, sizeof sf);
-        strcat(sf, "/steadysend");
-        FILE *fp = fopen(sf, "w");
-        if (!fp || fclose(fp) != 0)
-            die("create %s", sf);
+        strcat(sf, how == REJ_GAP ? "/steadysend" : "/steadycommit");
+        touch_file(sf);
     }
     start(R);
     t0 = now_ms();
@@ -11362,6 +11397,7 @@ static void scen_failoverkeep(void)
  * catches up from the log: no snapshot, no failure. (The mutant histdrop, how it was: the oldest epoch forgotten.)
  * After that the leader's log goes again, down to its newest segments. */
 static int tr_transfer(uint32_t num, uint32_t to, char *why, size_t n);
+static int tr_lead(uint32_t num, uint32_t to, char *why, size_t n);
 static void scen_manyepochs(void)
 {
     enum { EPOCHS = 10 };
@@ -17316,8 +17352,6 @@ static int ecb_live_parts(int i, uint32_t num, char *buf, size_t cap)
     return n;
 }
 
-static int tr_transfer(uint32_t num, uint32_t to, char *why, size_t n);
-
 static void scen_ecbasic(void)
 {
     scenario("ecbasic");
@@ -17501,7 +17535,7 @@ static void scen_ecbasic(void)
         if (T < 0)
             die("e42 has no replica besides its leader %d", L);
         char why[256];
-        for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[T], why, sizeof why)) != 0; usleep(500000))
+        for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[T], why, sizeof why)) != 0; usleep(500000))
             if (now_ms() - t0 > 60000) /* a member restarted above may still be out of the ISR */
                 die("transfer of e42 to server %d: %s (%s)", T, cluster_strerror(rc), why);
         struct meta_volume ne;
@@ -18659,7 +18693,7 @@ static void ec8_run(int ec_k, int ec_m, int nnodes, const char *subtag)
 
     /* Transfer leadership to T so its EC granule cache is cold before killing the (m+1)-th stripe member. */
     char why[256];
-    for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[T], why, sizeof why)) != 0; usleep(300000))
+    for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[T], why, sizeof why)) != 0; usleep(300000))
         if (now_ms() - t0 > 60000)
             die("[%s] transfer %s to server %d: %s (%s)", subtag, vname, T, cluster_strerror(rc), why);
     struct meta_volume ne;
@@ -18772,6 +18806,25 @@ static int ecgc_leader_of(uint32_t num, int via, struct meta_volume *out)
 static int ecb_ec_parts_for_pos(int srv, uint32_t num, uint32_t pos, int *total_chunks_out);
 #endif
 
+#ifdef TSDB_EC
+/* Wakes a leader that was stopped (SIGSTOP) while one of its workers waited at the file `trig`, and lets that worker go on
+ * only once the server knows that another leads: the members' fence must refuse what it then sends at its old epoch
+ * (r8f F4). A deposed writer closes its engine at once and its workers give up what they wait for (test_cluster
+ * ecdepose), so most of the time nothing would reach the fence: <dir>/demotehold, whose path goes to `hold`, keeps the
+ * engine open until the caller has seen the refusal and removes the file. */
+static void ecgc_wake_deposed(int old, const char *trig, char *hold, size_t n)
+{
+    char d[PATH_MAX + 64];
+    server_dir(old, d, sizeof d);
+    snprintf(hold, n, "%s/demotehold", d);
+    touch_file(hold);
+    int before = log_count(old, "deposed, the demote held");
+    pause_server(old, 0);
+    await_log_count(old, "deposed, the demote held", before + 1, 60000);
+    unlink(trig);
+}
+#endif
+
 static void scen_ecgc(void)
 {
     scenario("ecgc");
@@ -18780,7 +18833,7 @@ static void scen_ecgc(void)
     return;
 #else
     static char trig_cold[PATH_MAX + 64], trig_midput[PATH_MAX + 64], trig_crashdel[PATH_MAX + 64],
-        trig_pausedel[PATH_MAX + 64];
+        trig_pausedel[PATH_MAX + 64], hold_demote[PATH_MAX + 80];
     snprintf(trig_cold, sizeof trig_cold, "%s/trig_cold", base);
     snprintf(trig_midput, sizeof trig_midput, "%s/trig_midput", base);
     snprintf(trig_crashdel, sizeof trig_crashdel, "%s/trig_crashdel", base);
@@ -18788,7 +18841,7 @@ static void scen_ecgc(void)
 
     static char penv_all[4 * PATH_MAX + 512];
     snprintf(penv_all, sizeof penv_all,
-             "TSDB_REPLD_TEST=cutlinks,keepall "
+             "TSDB_REPLD_TEST=cutlinks,keepall,demotehold "
              "TSDB_ECGC_TEST=orphan_grace_ms=1000,poll_ms=200,lifetime_s=1,crash_before_del=%s,pause_beforedel=%s "
              "TSDB_CHUNKPEER_TEST=pause_midput=%s TSDB_CRASH_AT=cold-after-marker:1@%s",
              trig_crashdel, trig_pausedel, trig_midput, trig_cold);
@@ -19015,16 +19068,16 @@ static void scen_ecgc(void)
     tsdbc_close(c);
     c = NULL;
     pause_server(L, 1); /* SIGSTOP old leader mid-settle! */
-    unlink(trig_midput);
     oldL = L;
     L = ecgc_leader_of(num, nonrep, &e);
     if (L == oldL)
         die("leader did not move while oldL (%d) was SIGSTOPped", oldL);
     int fn0 = log_count(oldL, "fenced: below the member's epoch");
-    pause_server(oldL, 0); /* SIGCONT old leader: its copy catches up to new epoch, yet its put uses old lead epoch! */
+    ecgc_wake_deposed(oldL, trig_midput, hold_demote, sizeof hold_demote); /* its put goes on with its old lead epoch */
     for (uint64_t t0 = now_ms(); log_count(oldL, "fenced: below the member's epoch") <= fn0; usleep(200000))
         if (now_ms() - t0 > 60000)
             die("SIGCONTed old leader %d did not get FENCED on its resumed put (r8f F4)", oldL);
+    unlink(hold_demote);
     await_isr(L, "e42", 3, 60000, "all 3 replicas in ISR after SIGCONT");
     /* New leader settles day0+4 (all young .part files) and sweeps oldL's pos-0 orphan chunk via MK_GC -> total
      * chunks == live geometry sum. Waiting for live == 0 ensures no trailing .part of day0+4 settles during case 3b. */
@@ -19097,16 +19150,16 @@ static void scen_ecgc(void)
         if (now_ms() - t0 > 90000)
             die("leader %d did not hit pause_beforedel in 90 s", L);
     pause_server(L, 1); /* SIGSTOP old leader right before CHUNK_DEL! */
-    unlink(trig_pausedel);
     oldL = L;
     L = ecgc_leader_of(num, nonrep, &e);
     if (L == oldL)
         die("leader did not move while oldL (%d) was SIGSTOPped before CHUNK_DEL", oldL);
     int fd0 = log_count(oldL, "stopping GC on this deposed leader");
-    pause_server(oldL, 0); /* SIGCONT old leader: resumed CHUNK_DEL uses old lead_epoch -> FENCED! */
+    ecgc_wake_deposed(oldL, trig_pausedel, hold_demote, sizeof hold_demote); /* CHUNK_DEL at its old lead epoch: FENCED */
     for (uint64_t t0 = now_ms(); log_count(oldL, "stopping GC on this deposed leader") <= fd0; usleep(200000))
         if (now_ms() - t0 > 60000)
             die("SIGCONTed old leader %d did not get FENCED on resumed CHUNK_DEL (r8f F4)", oldL);
+    unlink(hold_demote);
     await_isr(L, "e42", 3, 60000, "all 3 replicas in ISR after SIGCONT (del)");
     for (uint64_t t0 = now_ms();; usleep(200000)) {
         int nec = ecb_ec_parts(L, num);
@@ -19502,7 +19555,7 @@ static void scen_unsettle(void)
     await_isr(L, "e42", 3, 60000, "ISR=3 after restarting R1 with unsettle-after-marker");
     {
         char why[256];
-        for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[R1], why, sizeof why)) != 0; usleep(200000))
+        for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[R1], why, sizeof why)) != 0; usleep(200000))
             if (now_ms() - t0 > 30000)
                 die("unsettle phase 2: transfer e42 to R1 (%d): %s (%s)", R1, cluster_strerror(rc), why);
         for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -19671,7 +19724,7 @@ static void scen_unsettle(void)
         int tgt = check_order[step];
         if (step > 0) {
             char why[256];
-            for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
+            for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
                 if (now_ms() - t0 > 30000)
                     die("unsettle: transfer e42 to replica %d failed: %s (%s)", tgt, cluster_strerror(rc), why);
             for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -20087,7 +20140,7 @@ static void scen_reencode(void)
         int tgt = check_order[step];
         if (step > 0) {
             char why[256];
-            for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
+            for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
                 if (now_ms() - t0 > 30000)
                     die("reencode phase 1: transfer to %d: %s (%s)", tgt, cluster_strerror(rc), why);
             for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -20160,7 +20213,7 @@ static void scen_reencode(void)
     await_isr(L, "e42", 3, 60000, "ISR=3 after restarting F_lead with cold-after-marker");
     {
         char why[256];
-        for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[F_lead], why, sizeof why)) != 0; usleep(200000))
+        for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[F_lead], why, sizeof why)) != 0; usleep(200000))
             if (now_ms() - t0 > 30000)
                 die("reencode phase 2: transfer to %d: %s (%s)", F_lead, cluster_strerror(rc), why);
         for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -20335,7 +20388,7 @@ static void scen_reencode(void)
         int tgt = final_order[step];
         if (step > 0) {
             char why[256];
-            for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
+            for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
                 if (now_ms() - t0 > 30000)
                     die("reencode phase 2: transfer to %d: %s (%s)", tgt, cluster_strerror(rc), why);
             for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -21048,7 +21101,7 @@ static void scen_reencodesum(void)
         L = ecgc_leader_of(num, 0, &e);
         if (tgt != L) {
             char why[256];
-            for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
+            for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
                 if (now_ms() - t0 > 30000)
                     die("reencodesum: transfer to %d: %s (%s)", tgt, cluster_strerror(rc), why);
             for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -21176,7 +21229,7 @@ static void scen_minisrconv(void)
     tsdbc_close(c);
     /* the other copy was opened with min_isr 3 as well, and its core is the one that leads after a transfer */
     uint32_t other = v.rep[0].node == leader ? v.rep[1].node : v.rep[0].node;
-    for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, other, why, sizeof why)) != 0; usleep(200000))
+    for (uint64_t t0 = now_ms(); (rc = tr_lead(num, other, why, sizeof why)) != 0; usleep(200000))
         if (now_ms() - t0 > 30000)
             die("the transfer to the other replica: %s (%s)", cluster_strerror(rc), why);
     for (uint64_t t0 = now_ms(); !vol_rec(0, "plant", &v) || v.leader != other; usleep(50000))
@@ -21656,7 +21709,7 @@ static void scen_redund(void)
         int tgt = order[step];
         if (step > 0) {
             char why[256];
-            for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
+            for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
                 if (now_ms() - t0 > 30000)
                     die("redund: final transfer to %d: %s (%s)", tgt, cluster_strerror(rc), why);
             for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -21911,7 +21964,7 @@ static void scen_ecdegraded(void)
         }
         if (tgt >= 0) {
             char why[256];
-            for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
+            for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
                 if (now_ms() - t0 > 30000)
                     die("transfer e42 to voter %d: %s (%s)", tgt, cluster_strerror(rc), why);
             for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || server_of(e.leader) != tgt; usleep(50000))
@@ -25465,6 +25518,16 @@ static int tr_transfer(uint32_t num, uint32_t to, char *why, size_t n)
     return rc;
 }
 
+/* The same, asked again and again until the volume is led by `to` (loops that also ride out an election or a member not
+ * in the ISR yet). An ask whose answer was lost, or that said "cancelled" although the promotion went through, is asked
+ * again and then finds `to` the leader: that is what the caller wants, not a refusal (ec8 failed that way once on a busy
+ * machine). Only for a caller that picked `to` among the volume's other replicas: a transfer that never was cannot pass. */
+static int tr_lead(uint32_t num, uint32_t to, char *why, size_t n)
+{
+    int rc = tr_transfer(num, to, why, n);
+    return rc != 0 && strstr(why, "the node leads it already") ? 0 : rc;
+}
+
 /* The record of volume `name` right after tr_transfer said it is done, as the Raft leader has it: that one answered, so its
  * record must say so at once. Another member (server 0 after an election) may hear of the commit a heartbeat later. */
 static int tr_rec(const char *name, struct meta_volume *out)
@@ -25689,6 +25752,7 @@ static void state_flag(int i, const char *name, int on)
         die("unlink %s: %s", f, strerror(errno));
 }
 
+enum { TR_DRAIN_TAIL_MAX = 4 * REP_NAMES }; /* log numbers a drain may still see written (tr_slow) */
 /* transferslow: the target stopped (SIGSTOP) for 3 s across a transfer: the drain times out (transfer_wait_ms 1000),
  * the leader admits again, the transfer is refused, the leader and epoch are unchanged, writes go on */
 static void tr_slow(int lag)
@@ -25719,6 +25783,17 @@ static void tr_slow(int lag)
      * transferredrain holds the writes a second time) */
     if (log_count(L, ": drains (written") != drains0 + 1)
         die("server %d drained %d times for one transfer", L, log_count(L, ": drains (written") - drains0);
+    /* A draining leader takes no new record. What its log still grows by was admitted before the drain and not written
+     * yet: at most one row of each writer, and a marker or two. With `lag` the commit point moves on for seconds while the
+     * leader drains, so writers that are let in (mutant transferadmit) write on: thousands of rows. */
+    uint64_t w0 = 0, w1 = 0;
+    if (!log_last_num(L, ": drains (written", "drains (written ", &w0) ||
+        !log_last_num(L, ": the drain timed out", ", written ", &w1))
+        die("server %d: no log line with the written end at the drain's begin (%" PRIu64 ") or end (%" PRIu64 ")", L, w0,
+            w1);
+    if (w1 < w0 || w1 - w0 > TR_DRAIN_TAIL_MAX)
+        die("server %d let writes in while it drained: its log went from %" PRIu64 " to %" PRIu64 " in the drain", L, w0,
+            w1);
     if (rc == 0)
         die("a transfer to stopped server %d answered OK", T);
     if (!vol_rec(0, "tv", &a) || a.leader != v.leader || a.epoch != v.epoch)
@@ -25750,7 +25825,9 @@ static void tr_slow(int lag)
 static void scen_transferslow(void) { tr_slow(0); }
 /* transferlag: transferslow with transfer_wait_ms 6000, so that the stopped target leaves the ISR (isr_lag_ms 1000)
  * while the leader drains and the commit point moves on without it: the drain must still wait for the target's own
- * durable end and time out, no READY. Mutant transfernotarget (the commit point alone) sends READY. */
+ * durable end and time out, no READY. Mutants: transfernotarget (the commit point alone) sends READY; transferadmit
+ * (writes admitted during the drain) shows in the leader's log end, which `transfer` alone met only by chance: its
+ * drains last milliseconds. */
 static void scen_transferlag(void) { tr_slow(1); }
 
 /* transfermarkers: a transfer with each kind of marker in flight. TSDB_REPLD_TEST=admithold holds the admit of the
@@ -26914,7 +26991,7 @@ static void scen_balancehb(void)
  * member, forwarded). D14: every transfer answers once its target leads, the ISR stays whole (the old leader is never
  * dropped as unanswered), no write's outcome is unknown, every acknowledged row is on every member at the end and no
  * member cut its log. The write pause of each transfer (the longest write that overlapped it) is reported. Mutants
- * (TSDB_CLUSTER_MUTANT transferanycand transferfewreplies, TSDB_REPLD_MUTANT transfernodrain transferadmit) fail it. */
+ * (TSDB_CLUSTER_MUTANT transferanycand transferfewreplies, TSDB_REPLD_MUTANT transfernodrain) fail it. */
 static void scen_transfer(void)
 {
     scenario("transfer");

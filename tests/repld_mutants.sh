@@ -13,11 +13,11 @@
 # moved) keepcap; noseal (no idle flush) idleseal; noinboxbound (an unbounded inbox) and nospill (every bulk file whole
 # in memory) backpressure; keepignorespeers (the keep bound ignores what the replicas acked) keepfloor; keepwritten (the
 # keep bound by the replicas' written ends: a replica out of the ISR with a COMMIT marker but not its file finds the link
-# gone) replicate (its knob fetchlate); stopnodepose (the stop leaves the leader in place) and lateclock (a new leader's
+# gone) replicate (its knob fetchhold); stopnodepose (the stop leaves the leader in place) and lateclock (a new leader's
 # NOW markers start only at its first SAVE as a writer) closegone; syncbyrep (a writer's SYNC answered only when the WAL
 # moved past the engine's last report) writersync (knobs syncbyhook, synclate); inboxwaitall (a full inbox's every
 # frame waits on the shared link) inboxshared; fastride (the cursor back on a resync only once sent_ms is old) rejoin;
-# nojoinhold (no commit point held for a learner close behind) rejoinsteady; inboxstarve (no inbox time after a tick
+# nojoinhold (no commit point held for a learner close behind) rejoinsteady (knob steadycommit); inboxstarve (no inbox time after a tick
 # while the next is due) rejoinslow; opennohold (a replica's core opens with its whole log durable, past a COMMIT
 # marker whose file it has not staged) reopenhold (knobs dropbulk, nofetch, syncpause, fetchlate); tickstretch (a late
 # tick dropped: the core's clock slower than the wall's under a slow catch-up step) tickwall (knob slowtick);

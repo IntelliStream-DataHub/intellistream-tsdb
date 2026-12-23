@@ -1513,6 +1513,11 @@ uint64_t repl_dropped(const struct repl *r) { return r->dropped; }
 uint64_t repl_dropped_meta(const struct repl *r) { return r->dropped_meta; }
 int repl_leaving(const struct repl *r) { return r->leave; }
 int repl_isr_why(const struct repl *r) { return r->isr_why; }
+int repl_counted(const struct repl *r, int idx)
+{
+    uint32_t set = r->meta.isr | (r->isr_busy ? r->isr_req.isr : 0);
+    return (set >> idx & 1) || r->join == idx;
+}
 
 int repl_leave(struct repl *r, int idx, uint32_t min_isr)
 {

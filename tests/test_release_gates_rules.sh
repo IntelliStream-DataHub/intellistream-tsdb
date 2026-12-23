@@ -19,7 +19,7 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
 BASE_TMP=${1:-${TMPDIR:-/tmp}}
 mkdir -p "$BASE_TMP"
-WORK_DIR=$(mktemp -d "$BASE_TMP/tsdb-rg-rules.XXXXXX")
+WORK_DIR=$(mktemp -d "$BASE_TMP/rg.XXXXXX") # short: the shim's socket paths below it fit in 107 bytes
 RUNS5=""
 
 cleanup() {

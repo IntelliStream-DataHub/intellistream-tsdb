@@ -553,7 +553,11 @@ cgroup, so `nice` does not keep your work out of its way.
   `oldsender`, `TSDB_CLUSTER_TEST hold_recs_file`, mutants `stampdeposed appendanyleader`). The epoch history
   in memory (`rv->hist`, under `rv->mu`) has every epoch of the log, however many; a floor handed to the engine goes through
   `floor_told` (`test_cluster manyepochs`, knob `histcap=N`: how many epochs REPL stores, mutant `histdrop`). `TSDB_REPLD_MUTANT` and `TSDB_REPLD_TEST` are its test hooks, `TSDB_REPLD_TRACE=1` logs the core's and the cursors' state every 2 s
-  (`make repld-mutants`); `test_cluster replicate|replindet|replfail` its end-to-end tests. `server/fwd.[ch]`: the forwarding links' transport (S2-2), a peerlink of its own on every member with link kinds
+  (`make repld-mutants`); `test_cluster replicate|replindet|replfail` its end-to-end tests. Four knobs of TSDB_REPLD_TEST
+  hold a situation for as long as a file of that name is in the server's directory, so that a scenario never depends on
+  how fast the machine is: `steadysend`, `steadycommit` (a learner's ACKs stop one short of the commit point until it is
+  held for the learner; `rejoinsteady`), `fetchhold` (no FETCH goes out; `replicate`), `demotehold` (a deposed writer's
+  engine stays open, 60 s at most; `ecgc`). A new knob that needs a moment to last works this way. `server/fwd.[ch]`: the forwarding links' transport (S2-2), a peerlink of its own on every member with link kinds
   FWD (3) and FWDQ (4) to every other member (`server/fwd_cluster.c` keeps them to the metadata copy's members), per frame
   NEVER_WRITTEN (no byte reached the socket: `plink_sendv` tracked) or WRITTEN, replies only from the connection the frame
   went on, CREDIT for streamed query replies (a chunk beyond it ends the connection); `test_peerlink kinds|toobig|written|wbcut|fwdstall|fwd|fwdgrow|fwdredial|fwdslow|fwdstream|fwdover`
@@ -583,7 +587,8 @@ cgroup, so `nice` does not keep your work out of its way.
   transfer ids increase across Raft leaders and every VOLCMD of a transfer carries one; `make transfer-mutants`
   (tests/transfer_mutants.sh), `test_cluster transfer|transferslow|transferhold|transferstale|transfermarkers|transferkill|
   transferraftkill|balance|balancetwo|balancecut` (hooks: TSDB_REPLD_TEST `admithold`, TSDB_CLUSTER_TEST `drop_fence_file`,
-  `lose_ready_file`; `TR_TRANSFERS` the count of `transfer`, TR_DEBUG=1 its slow writes). Replica moves (R4, r4-move; design-cluster.md 3.2
+  `lose_ready_file`; `TR_TRANSFERS` the count of `transfer`, TR_DEBUG=1 its slow writes; `transferadmit` is caught by
+  `transferlag`, from how far the log grew while the leader drained). Replica moves (R4, r4-move; design-cluster.md 3.2
   "as built"): `server/cmove.c` on the Raft leader (`tsdb cluster volume move PEER V --log --from A --to B [--cancel]`:
   ADD of B with `replaces` A, wait for B in the ISR noting `min_isr`, a transfer first when A leads, DROP_MEMBER to the
   volume leader (`rset.c` -> `repl_leave(core, A, min_isr)`), REMOVE of A; resumed from the record by a new Raft leader;

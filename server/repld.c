@@ -70,7 +70,8 @@
  * (replicate); tests/repld_mutants.sh names the rest and pins each mutant to its scenario's FAIL line.
  * Faults for tests, TSDB_REPLD_TEST=NAME[,NAME]: `admithold` holds one marker's admit until a transfer drains (admit_held); `dropbulk` has the first bulk file this process receives taken as staged but not kept, so its COMMIT marker finds
  * the file missing and FETCHes it; `fetchlate` has a replica send its first FETCH of a name only 5 s after it found
- * the file missing (the leader has sealed and flushed the marker's segment by then); `nofetch` has a replica send no
+ * the file missing (the leader has sealed and flushed the marker's segment by then); `fetchhold` has it send none while
+ * <dir>/fetchhold exists, and say so once per name; `nofetch` has a replica send no
  * FETCH at all and say once per name that it withholds it (reopenhold kills it there); `syncpause` has a replica's
  * SYNCs wait 4 s after its core's open (its ACKs carry the durable end it opened with; reopenhold); `synchold` holds a
  * replica's SYNCs while <dir>/synchold exists (drvcheck-ack); `promotewait` waits 1 s between
@@ -88,6 +89,9 @@
  * a transfer's drain from READY while <dir>/drainhold exists (rtransfer.c, transferraftdrain); `slowack` has a replica's ACKs report the durable end it had
  * SLOW_ACK_MS before (a far replica: always a few writes behind the leader's end while it keeps up); `steadysend` has
  * the last send to a peer count as new while <dir>/steadysend exists, as under writes that never pause (rejoin);
+ * `steadycommit` has a writer take a learner's ACK for one position short of its commit point while <dir>/steadycommit
+ * exists and the commit point is not held for that learner: again as under writes that never pause (rejoinsteady);
+ * `demotehold` keeps a deposed writer's engine open while <dir>/demotehold exists (ecgc);
  * `latebytes` holds
  * the writer's first rows record written while <dir>/latebytes exists in op_bytes, after its write(), until a demote has
  * begun (deposetail); `lateappend` holds one, and the demote, until the core follows a newer epoch (lateappend), and
@@ -893,15 +897,28 @@ void rd_tell_fence(const struct cluster_vol_rec *rec, uint64_t fence, pthread_mu
 
 static void cvol_close(uint32_t v);
 
+/* a file `name` in the server's directory, by which a test switches one of its hooks on and off */
+static int test_file(const char *name)
+{
+    char f[sizeof G.dir + 24];
+    snprintf(f, sizeof f, "%s/%s", G.dir, name);
+    return access(f, F_OK) == 0;
+}
+
 /* steadysend (tests): while <dir>/steadysend exists the last send to a peer is never old, whatever the disk does to the
  * writes (test_cluster rejoin) */
-static int steady_send(void)
+static int steady_send(void) { return G.steady_send && test_file("steadysend"); }
+
+/* steadycommit (tests; test_cluster rejoinsteady): under writes that never pause the commit point is always past what a
+ * learner one round trip away has reported, and only holding it for the learner lets that one join. A disk that takes
+ * 100 ms for one write makes such a pause and hides a leader that holds nothing (mutant nojoinhold). So the learner's
+ * ACK is taken for one position short of the commit point, which is always true of it, until it is counted. */
+static void steady_commit(const struct rvol *rv, int from, struct repl_msg *m)
 {
-    char f[sizeof G.dir + 16];
-    if (!G.steady_send)
-        return 0;
-    snprintf(f, sizeof f, "%s/steadysend", G.dir);
-    return access(f, F_OK) == 0;
+    uint64_t c = repl_commit(rv->core);
+    if (rv->mode == M_WRITER && c > 0 && m->durable >= c && !repl_counted(rv->core, from) &&
+        test_file("steadycommit"))
+        m->durable = c - 1;
 }
 
 /* slowack (tests): the ACK reports the highest durable end an ACK of SLOW_ACK_MS ago had, never more than it has now
@@ -3471,6 +3488,8 @@ static void handle(struct rvol *rv, struct item *it)
         return;
     }
     rv->peer[from].heard_ms = now_ms();
+    if (G.steady_commit && rv->cur.m.type == REPL_M_ACK)
+        steady_commit(rv, from, &rv->cur.m);
     if (rv->cur.m.type == REPL_M_ACK) {
         struct rpeer *p = &rv->peer[from];
         p->acked = G.mutant == RM_KEEPWRITTEN ? rv->cur.m.written : rv->cur.m.durable;
@@ -3580,6 +3599,13 @@ static void do_sync(struct rvol *rv)
     }
     if (missing && G.fetch_late && now - rv->fetch_late_ms < FETCH_LATE_MS)
         missing = 0;
+    if (missing && G.fetch_hold && test_file("fetchhold")) {
+        if (strcmp(name, rv->fetch_late_name))
+            say("test: volume %" PRIu32 ": withholds the FETCH of %s (the marker at %" PRIu64 ") for now", rv->number,
+                name, mpos);
+        snprintf(rv->fetch_late_name, sizeof rv->fetch_late_name, "%s", name);
+        missing = 0; /* looked at again within a second (fetch_wait_until) */
+    }
     if (missing && G.no_fetch) {
         if (strcmp(name, rv->fetch_name))
             say("test: volume %" PRIu32 ": withholds the FETCH of %s (the marker at %" PRIu64 ")", rv->number, name,
@@ -3756,6 +3782,11 @@ static void demote(struct rvol *rv)
     rv->nhist = 0;
     pthread_mutex_unlock(&rv->mu);
     repl_free(old);
+    if (G.demote_hold && test_file("demotehold")) {
+        say("test: volume %" PRIu32 ": deposed, the demote held (demotehold)", rv->number);
+        for (uint64_t h0 = now_ms(); test_file("demotehold") && now_ms() - h0 < 60000;)
+            nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
+    }
     uint64_t t0 = now_ms();
     replica_caps_next(rv);
     struct demote_ctx dctx = {.floor = floor, .number = rv->number, .dir = rv->dir};
@@ -4525,6 +4556,8 @@ void repld_init(tsdb *t, const char *dir)
     G.sync_late = te && strstr(te, "synclate");
     G.fetch_late = te && strstr(te, "fetchlate");
     G.no_fetch = te && strstr(te, "nofetch");
+    G.fetch_hold = te && strstr(te, "fetchhold");
+    G.demote_hold = te && strstr(te, "demotehold");
     G.sync_pause = te && strstr(te, "syncpause");
     G.sync_hold = te && strstr(te, "synchold");
     G.tick_stall = te && strstr(te, "tickstall");
@@ -4582,6 +4615,7 @@ void repld_init(tsdb *t, const char *dir)
     G.late_tick = te && strstr(te, "latetick");
     G.slow_ack = te && strstr(te, "slowack");
     G.steady_send = te && strstr(te, "steadysend");
+    G.steady_commit = te && strstr(te, "steadycommit");
     G.drain_hold = te && strstr(te, "drainhold");
     if (te && strstr(te, "fullafteradmit") && !G.mutant)
         G.mutant = RM_FULLAFTERADMIT;
