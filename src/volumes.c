@@ -1181,12 +1181,15 @@ static int volume_save(eng *old, const char *path, tsdb_volume_report *rep)
     return rc;
 }
 
+bool eng_test_close_nosave;
+
 /* A volume whose reopen failed is closed for good: what the attempt had not yet written goes into the log now, for the
  * next open. It cannot be flushed into parts: the attempt may have made parts of the same rows already. */
 static int volume_save_last(tsdb *t, uint32_t vol)
 {
     eng *e = t->vols[vol];
-    if (!e || !atomic_load(&e->halted) || e->saved || eng_jr(e) || eng_test_mutant == MUT_HALT_NOSAVE)
+    if (!e || !atomic_load(&e->halted) || e->saved || eng_jr(e) || eng_test_mutant == MUT_HALT_NOSAVE ||
+        eng_test_close_nosave)
         return 0;
     tsdb_volume_report rep;
     memset(&rep, 0, sizeof rep);

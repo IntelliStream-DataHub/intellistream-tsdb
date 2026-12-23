@@ -403,10 +403,9 @@ static int child_main(const char *dir, const char *prefix, enum mode mode)
         touch(begun);
     }
     if (mode == RESTART) {
-        const int planted_bug = eng_test_mutant;
-        eng_test_mutant = MUT_HALT_NOSAVE; /* its close writes nothing, as if it had been killed */
+        eng_test_close_nosave = true; /* its close writes nothing, as if it had been killed */
         tsdb_close(db);
-        eng_test_mutant = planted_bug;
+        eng_test_close_nosave = false;
         if (!(db = open_db(dir, 0, &s)))
             return 6;
     } else if (tsdb_volume_reopen(db, 1, &rep) != 0 || rep.diverged || rep.relogged_rows != 30 + 10 + 20 + 1 ||

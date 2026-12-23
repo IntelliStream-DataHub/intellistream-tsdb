@@ -2726,7 +2726,9 @@ static void reencode_case(void)
         fresh("re-maxbytes", &w);
         tier_env(&w, QUIET_GRACE, 86400, 0);
         atomic_store(&NOW, 1000);
-        eopts e = {.merge_threads = 0, .classes = 0, .lifetime_s = -1};
+        /* 1 byte: no two objects fit together, so the settle thread leaves the five alone until this open is closed (without
+         * a limit it re-encoded them right away where the close came late) */
+        eopts e = {.merge_threads = 0, .classes = 0, .lifetime_s = -1, .max_part_bytes = 1};
         tdb d;
         CHECK(t_open(&w, &e, &d) == 0);
         uint64_t obj_sz = 0;

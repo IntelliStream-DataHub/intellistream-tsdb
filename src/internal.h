@@ -107,6 +107,8 @@ enum { MUT_NONE = 0, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MARKER_ROWS, MUT_
 extern int eng_test_mutant;
 extern int (*eng_test_retire_fail)(const char *name); /* memtable.c: a test plants a failed unlink/rename */
 extern int eng_test_flusher_fail; /* db.c: tests: the next n flusher thread starts fail */
+extern bool eng_test_close_nosave; /* volumes.c: tests: tsdb_close leaves an engine whose reopen failed as a kill would. A
+                                    * switch of its own, as eng_test_mutant is read by the engine's threads meanwhile. */
 #define MAX_GRANULE_ROWS 65536
 #define MAX_MERGE_PARTS 100
 #define PARTS_TO_DELAY_INSERT 300  /* per partition, like parts_to_delay_insert */
