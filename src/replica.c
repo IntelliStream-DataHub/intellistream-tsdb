@@ -1623,15 +1623,13 @@ int rs_settle_doing(eng *db)
     int rc = rs_load(db, &rs);
     if (rc == 0 && rs.doing_pos) {
         bool listed = rs_doing_listed(db, &rs);
-        if (listed) {
-            /* A name that this open finds may be in the page cache only (a kill between the rename and its fsync), and
-             * unsynced names reach the disk in any order: `done` on disk without the parts would lose them. */
-            if (db->opt.fsync && eng_test_mutant != MUT_REPLICA_DOING_NO_DIRSYNC)
-                rc = eng_sync_dir(db, "fsync of the directory before RSTATE calls a COMMIT done");
+        /* A name that this open found may have been in the page cache only (a kill between the rename and its fsync), and
+         * unsynced names reach the disk in any order: `done` on disk without the parts would lose them. load_parts synced
+         * the directory after it had listed it (mutant doingnodirsync: it did not). */
+        if (listed)
             rs.done = MAX(rs.done, rs.doing_pos);
-        }
         rs.doing_pos = rs.doing_b0 = rs.doing_n = 0;
-        if (rc == 0 && eng_test_mutant != (listed ? MUT_REPLICA_DOING_NO_SAVE : MUT_REPLICA_DOING_NO_CLEAR))
+        if (eng_test_mutant != (listed ? MUT_REPLICA_DOING_NO_SAVE : MUT_REPLICA_DOING_NO_CLEAR))
             rc = rs_save(db, &rs);
     }
     free(rs.drops);

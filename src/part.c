@@ -2051,6 +2051,16 @@ static int drop_name_at(eng *db, const char *name)
     return r < 0 && drop_test_mutant == DROP_MUT_EIO_AS_GONE ? 0 : r;
 }
 
+/* The same for a name in an insert's intent, with a line in the log. Read as "gone", a published part would make the rest of
+ * the insert roll back, and a part that is not published yet would be left out of it. */
+static int insert_name_at(eng *db, const char *intent, const char *name)
+{
+    int r = drop_name_at(db, name);
+    if (r < 0)
+        fprintf(stderr, "tsdb: insert intent %s: lookup of %s: %s: the open fails\n", intent, name, strerror(errno));
+    return r;
+}
+
 /* One name of a drop intent at open: renamed retired_<name> when there, counted when already retired or deleted.
  * A part that a settle's swap replaced by its .ec (settled_<name> there: the swap, rolled forward by this open's
  * first pass or an earlier one, was cut before its renames were synced, so the drop listed the source) is retired
@@ -2248,15 +2258,17 @@ int intents_recover(eng *db)
                 fprintf(stderr, "tsdb: insert intent %s is torn: the insert is rolled back\n", e->d_name);
             } else {
                 size_t missing = 0, renamed = 0;
-                for (size_t i = 0; i < n; i++) {
-                    if (faccessat(db->dirfd, tmp[i], F_OK, 0) == 0)
-                        continue;
-                    if (faccessat(db->dirfd, fin[i], F_OK, 0) == 0)
-                        renamed++;
-                    else
-                        missing++;
+                for (size_t i = 0; i < n && rc == 0; i++) {
+                    int t = insert_name_at(db, e->d_name, tmp[i]);
+                    int f = t == 0 ? insert_name_at(db, e->d_name, fin[i]) : 0;
+                    if (t < 0 || f < 0)
+                        rc = TSDB_ERR_IO;
+                    else if (!t)
+                        f ? renamed++ : missing++;
                 }
-                if (has_feed && !missing && !renamed && !feed_links_there(db, &fc, fin, n)) {
+                if (rc) {
+                    /* the intent stays for the next open */
+                } else if (has_feed && !missing && !renamed && !feed_links_there(db, &fc, fin, n)) {
                     fprintf(stderr, "tsdb: a link of insert intent %s never reached the disk: the insert is rolled "
                                     "back\n", e->d_name);
                 } else if (missing && !renamed) {
@@ -2266,8 +2278,25 @@ int intents_recover(eng *db)
                 } else {
                     forward = true;
                     for (size_t i = 0; i < n && rc == 0; i++) {
-                        if (faccessat(db->dirfd, tmp[i], F_OK, 0) != 0)
+                        int t = insert_name_at(db, e->d_name, tmp[i]);
+                        if (t == 0)
                             continue;
+                        /* Both names there: this insert published the part, and the tmp file is another process's, which
+                         * had the same pid (always 1 in a container) and counts from 0 as well. Such an intent is one
+                         * whose unlink a power cut took back; renamed, a few rows of the later process would replace the
+                         * whole part. The file goes with the other temporaries (load_parts). With the final name gone
+                         * again (merged or dropped) no later process's file can be here: load_parts syncs the directory,
+                         * the intent's unlink with it, before a process names its first temporary. */
+                        int there = t < 0 ? t : insert_name_at(db, e->d_name, fin[i]);
+                        if (there < 0) { /* never read as "not there": the rename could replace a part */
+                            rc = TSDB_ERR_IO;
+                            break;
+                        }
+                        if (there && intents_test_mutant != INTENTS_MUT_OVERWRITE) {
+                            fprintf(stderr, "tsdb: insert intent %s: %s is there already: %s is not its file and stays "
+                                            "out\n", e->d_name, fin[i], tmp[i]);
+                            continue;
+                        }
                         if (renameat(db->dirfd, tmp[i], db->dirfd, fin[i]) != 0) {
                             fprintf(stderr, "tsdb: rolling insert intent %s forward: rename of %s: %s\n", e->d_name,
                                     tmp[i], strerror(errno));

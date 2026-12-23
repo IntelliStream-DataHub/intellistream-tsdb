@@ -667,7 +667,10 @@ test-units-c:
 	./$(B)/test_dirscan $(SCRATCH)
 	./$(B)/test_intents $(SCRATCH)
 test-units-d:
-	$(MUT) --name test_intents --stdout-only --grep 'ROWS WRONG' --list "unlinkfirst" -- ./$(B)/test_intents --mutant @M@ @D@ # the old order must lose rows
+	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_intents --stdout-only --grep 'ROWS WRONG' --list "unlinkfirst" -- ./$(B)/test_intents --mutant @M@ @D@) # the old order must lose rows
+	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_intents --stdout-only --grep 'ROWS WRONG' --list "overwrite" -- ./$(B)/test_intents --mutant @M@ @D@) # another process's temporary over a committed part (a pid that comes again)
+	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_intents --stdout-only --grep 'OLD FILE PUBLISHED' --list "noopensync" -- ./$(B)/test_intents --mutant @M@ @D@) # old temporaries that a power loss brings back
+	$(MUT) --name test_intents --stdout-only --grep 'ROWS WRONG' --list "eioasgone" -- ./$(B)/test_intents --mutant @M@ @D@ # a lookup that failed read as "not there"
 	./$(B)/test_replfile $(SCRATCH)
 	$(MUT) --name test_replfile --list "nosync sameslot nochecksum" -- ./$(B)/test_replfile --mutant @M@ @D@ # each planted bug must fail it
 	./$(B)/test_crashfs $(SCRATCH)
@@ -812,6 +815,7 @@ test-units-b2:
 test-units-b3:
 	./$(B)/test_ecswap $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_ecswap --list "swapearly swappartial swapnodirsync swapnodropcheck swapnolisted swapnofailcheck swapnostats swapmanifestrc swapbackongone swaplostsettled swaploggedgc" -- ./$(B)/test_ecswap --quick --mutant @M@ @D@) # each planted bug must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_ecswap --grep 'ANOTHER FILE PUBLISHED' --list "overwrite" -- ./$(B)/test_ecswap --quick --mutant @M@ @D@) # another process's temporaries under the names in a settle's, a re-encode's or a cold apply's intent
 	./$(B)/test_ecunsettle $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_ecunsettle --list "unsettlenodecodecheck unsettlerank" -- ./$(B)/test_ecunsettle --quick --mutant @M@ @D@) # R15 r15-reverse: each planted bug must fail it
 	./$(B)/test_ecgc $(SCRATCH)

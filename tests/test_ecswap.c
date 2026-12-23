@@ -680,6 +680,74 @@ static int plant_open(const char *what, const char *const *names, const char *bo
     return rc;
 }
 
+/* The swap done, the unlink of its intent taken back by a power cut, and the temporaries of a later process that had the same
+ * pid (always 1 in a container) under the names in it. They must replace nothing, and bring nothing back that a drop took.
+ * put() writes "x"; the swap's own files hold "mine". */
+static bool still_mine(const char *dir, const char *name)
+{
+    char p[PATH_MAX + 256], b[8] = "";
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    FILE *f = fopen(p, "r");
+    size_t n = f ? fread(b, 1, sizeof b - 1, f) : 0;
+    if (f)
+        fclose(f);
+    return n == 4 && !strcmp(b, "mine");
+}
+
+static void foreign_case(void)
+{
+    static const char *const IV4R = "tsdb-intent 4 1 2\nL tmp_7_1.ec p500_1_2_1.ec\n"
+                                    "R p500_1_1_0.ec retired_p500_1_1_0.ec\nR p500_2_2_0.part settled_p500_2_2_0.part\n";
+    static const char *const IV5 = "tsdb-intent 5 4\nN tmp_7_1.ec p500_3_3_0.ec\nY tmp_7_2.part p500_4_4_0.part\n"
+                                   "R p500_1_1_0.part settled_p500_1_1_0.part\nR p500_2_2_0.part settled_p500_2_2_0.part\n";
+    static const char *const IV5U = "tsdb-intent 5 2\nL tmp_7_1.part p500_1_1_0.part\n"
+                                    "U p500_1_1_0.ec retired_p500_1_1_0.ec\n";
+    static const struct {
+        const char *what, *intent, *done[5], *tmp[3], *gone; /* gone: a name that must not come back */
+    } t[] = {
+        {"a settle", IV4, {"p500_1_1_0.ec", "p500_2_2_0.ec", "settled_p500_1_1_0.part", "settled_p500_2_2_0.part"},
+         {"tmp_7_1.ec", "tmp_7_2.ec"}, NULL},
+        {"a settle, then a drop", IV4, {"retired_p500_1_1_0.ec", "retired_p500_2_2_0.ec", "settled_p500_1_1_0.part",
+                                        "settled_p500_2_2_0.part"}, {"tmp_7_1.ec", "tmp_7_2.ec"}, "p500_1_1_0.ec"},
+        {"a re-encode", IV4R, {"p500_1_2_1.ec", "retired_p500_1_1_0.ec", "settled_p500_2_2_0.part"}, {"tmp_7_1.ec"}, NULL},
+        {"a cold apply", IV5, {"p500_3_3_0.ec", "p500_4_4_0.part", "settled_p500_1_1_0.part", "settled_p500_2_2_0.part"},
+         {"tmp_7_1.ec", "tmp_7_2.part"}, NULL},
+        {"a cold apply, then a drop", IV5, {"retired_p500_3_3_0.ec", "retired_p500_4_4_0.part", "settled_p500_1_1_0.part",
+                                            "settled_p500_2_2_0.part"}, {"tmp_7_1.ec", "tmp_7_2.part"}, "p500_4_4_0.part"},
+        {"an unsettle", IV5U, {"p500_1_1_0.part", "retired_p500_1_1_0.ec"}, {"tmp_7_1.part"}, NULL},
+        {"an unsettle, then a drop", IV5U, {"retired_p500_1_1_0.part", "retired_p500_1_1_0.ec"}, {"tmp_7_1.part"},
+         "p500_1_1_0.part"},
+    };
+    const int f0 = failures;
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        char dir[PATH_MAX];
+        fresh("rc-foreign", dir, sizeof dir);
+        eng *db = NULL;
+        CHECK(open_eng(dir, 3600, &db) == 0 && eng_close(db) == 0);
+        for (size_t k = 0; t[i].done[k]; k++)
+            put(dir, t[i].done[k], "mine");
+        for (size_t k = 0; t[i].tmp[k]; k++)
+            put(dir, t[i].tmp[k], "x");
+        put_intent(dir, t[i].intent, true);
+        db = NULL;
+        if (open_eng(dir, 3600, &db) == 0) /* (none of these is a real part: with a listed one load_parts refuses) */
+            eng_close(db);
+        for (size_t k = 0; t[i].done[k]; k++)
+            if (!still_mine(dir, t[i].done[k])) {
+                fprintf(stderr, "FAIL recovery of %s: ANOTHER FILE PUBLISHED as %s\n", t[i].what, t[i].done[k]);
+                failures++;
+            }
+        if (t[i].gone && exists(dir, t[i].gone)) {
+            fprintf(stderr, "FAIL recovery of %s: ANOTHER FILE PUBLISHED as %s, which a drop took\n", t[i].what, t[i].gone);
+            failures++;
+        }
+        CHECK(!exists(dir, "txn_7_1.intent"));
+    }
+    if (failures == f0)
+        printf("  recovery: temporaries of another process with the same pid replace no part of a settle, a re-encode, a cold "
+               "apply or an unsettle that is done, and bring none back\n");
+}
+
 static void recover_case(void)
 {
     char dir[PATH_MAX];
@@ -1371,6 +1439,10 @@ int main(int argc, char **argv)
             quick = true;
         else if (!strcmp(argv[i], "--mutant") && i + 1 < argc) {
             const char *m = argv[++i];
+            if (!strcmp(m, "overwrite")) { /* a bug of every intent's recovery (tests/test_intents.c) */
+                intents_test_mutant = INTENTS_MUT_OVERWRITE;
+                continue;
+            }
             ecswap_mutant = -1;
             for (size_t k = 0; k < sizeof MUTANTS / sizeof *MUTANTS; k++)
                 if (!strcmp(m, MUTANTS[k].name))
@@ -1405,6 +1477,7 @@ int main(int argc, char **argv)
     drop_case(3600);
     drop_case(0);
     recover_case();
+    foreign_case();
     reencode_basic_case();
     reencode_drop_case();
     reencode_recover_case();

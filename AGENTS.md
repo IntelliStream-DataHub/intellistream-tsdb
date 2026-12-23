@@ -1233,6 +1233,13 @@ cgroup, so `nice` does not keep your work out of its way.
   by this open or not (final names seen at open may be in the page cache only), and before it unlinks the intent:
   unsynced directory operations reach the disk in any order, and an unlink kept with a rename lost leaves the insert
   half there (`tests/test_intents.c`, crashfs with `CRASHFS_TEAR`; mutant `unlinkfirst`).
+  **Another process may have the same pid** (always 1 in a container), and `tmp_<pid>_<counter>` and
+  `txn_<pid>_<counter>` count from 0 in each. So an open syncs the directory once it has removed the old temporaries and
+  intents and before it names anything (the end of `load_parts`), and the roll-forward never renames a temporary over a
+  final name that is there: that intent has published its part, and the temporary is another process's. The recoveries of a
+  settle, a re-encode, a cold apply and an unsettle (`foreign_tmp`, src/ecswap.c) look at the `retired_` name as well. A
+  lookup of a recovery that fails is never "not there", and a leftover that cannot be removed fails the open, unless it is a
+  directory (mutants `noopensync`, `eioasgone`; `overwrite` in `test_intents` and `test_ecswap`).
   **Drops are atomic too** (`drop_retire_parts_locked`, part.c "atomic drops"): `tsdb_drop_before`, the TTL drop of the
   merge thread (one intent per pass) and a replica's DROP write a drop intent (`tsdb-drop 1 <n>`, the part names, under
   a `txn_` name) and sync it and the directory before the first `retired_` rename, unlink it only after the directory
@@ -1432,7 +1439,7 @@ cgroup, so `nice` does not keep your work out of its way.
   floor ends that, but not at the first open of a directory that such a release wrote. RSTATE's `doing` (a COMMIT's
   position, first block and number of parts, saved before its parts are named, by a leader and a replica alike) is
   therefore settled by the open itself (`rs_settle_doing`, src/replica.c): after the parts are listed and before anything
-  can publish, the directory synced before `done` is saved. Never ask later, in the replay, whether "that block is listed":
+  can publish, the directory synced (at the end of `load_parts`) before `done` is saved. Never ask later, in the replay, whether "that block is listed":
   a flushed segment's part had taken it, and the replica passed an acknowledged large write it did not have
   (`test_replica` case BR, `TEST_REPLICA_BLOCK_ONLY=1`; mutants `doingnosave doingnoclear doingnodirsync
   doingfirst`).

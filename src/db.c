@@ -1087,6 +1087,25 @@ static uint64_t gone_part_block(const char *name)
     return hi;
 }
 
+/* Removes a leftover of an earlier process, false (errno says why) when it is still there. A directory with such a name
+ * was never one: every temporary of the engine is a file, and no intent can publish a directory as a part. It stays. */
+static bool leftover_unlink(eng *db, const char *name)
+{
+    struct stat st;
+    int r = -1;
+    if (drop_test_eio_name && strcmp(name, drop_test_eio_name) == 0) /* tests/test_intents.c */
+        errno = drop_test_mutant == DROP_MUT_EIO_AS_GONE ? ENOENT : EIO;
+    else
+        r = unlinkat(db->dirfd, name, 0);
+    if (r == 0 || errno == ENOENT)
+        return true;
+    int err = errno;
+    if (fstatat(db->dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode))
+        return true;
+    errno = err;
+    return false;
+}
+
 static int load_parts(eng *db, bool read_only, uint64_t min_block)
 {
     uint64_t max_block = 0; /* of every name in the directory */
@@ -1114,8 +1133,12 @@ static int load_parts(eng *db, bool read_only, uint64_t min_block)
             strcmp(name, SESS_RELOG) == 0 || wal_relog_name(name)) {
             /* an interrupted fno_create, clk_create, `tsdb upgrade` or feed file, or a wal_relog that never came to its
              * RELOG (wal_relog_finish has run) */
-            if (!read_only)
-                unlinkat(db->dirfd, name, 0);
+            if (!read_only && !leftover_unlink(db, name)) {
+                /* one that stays could be published under a name of this process's (below, at the directory's fsync) */
+                fprintf(stderr, "tsdb: %s: removing the leftover %s: %s: the open fails\n", db->dir, name, strerror(errno));
+                rc = TSDB_ERR_IO;
+                break;
+            }
             continue;
         }
         if (strncmp(name, "retired_", 8) == 0 && part_file_name(name + 8)) {
@@ -1225,6 +1248,19 @@ static int load_parts(eng *db, bool read_only, uint64_t min_block)
     if (min_block > next_blk)
         next_blk = min_block;
     atomic_store(&db->next_block, next_blk);
+    if (read_only)
+        return 0;
+    /* Every tmp_ file and every intent of an earlier process is gone now, and must be gone on disk before this process
+     * names one of its own. The names are made of the pid and a counter that starts at 0, and the pid can be the same (it
+     * always is in a container): after a power cut an old intent could come back beside this process's temporaries, or an
+     * old temporary under a name that this process's intent holds, and the next open would publish the wrong file. (With
+     * the change feed an insert's intent can stay until the end of the open: it moves the counter past its own names.)
+     * It makes the names listed above durable as well, which rs_settle_doing relies on. */
+    if (db->opt.fsync && intents_test_mutant != INTENTS_MUT_NO_OPEN_SYNC && eng_test_mutant != MUT_REPLICA_DOING_NO_DIRSYNC &&
+        tsdb_fsync(db->dirfd) != 0) {
+        fprintf(stderr, "tsdb: %s: fsync of the directory: %s: the open fails\n", db->dir, strerror(errno));
+        return TSDB_ERR_IO;
+    }
     return 0;
 }
 

@@ -1399,7 +1399,7 @@ int parts_commit(struct eng *db, part **ps, size_t n);
 void parts_discard(struct eng *db, part **ps, size_t n);
 int intents_recover(struct eng *db);
 /* tests/test_intents.c: UNLINK_FIRST unlinks a rolled-forward intent before its renames are synced (the old order) */
-enum { INTENTS_MUT_NONE = 0, INTENTS_MUT_UNLINK_FIRST };
+enum { INTENTS_MUT_NONE = 0, INTENTS_MUT_UNLINK_FIRST, INTENTS_MUT_OVERWRITE, INTENTS_MUT_NO_OPEN_SYNC };
 extern int intents_test_mutant;
 /* A drop's parts (listed, in block order) retired as one step through a drop intent (part.c, "atomic drops").
  * drop_retire prepares the intent (write, fdatasync and pre-rename directory fsync) outside latest_rw and db->lock
@@ -1421,7 +1421,7 @@ enum { DROP_MUT_NONE = 0, DROP_MUT_NO_INTENT, DROP_MUT_NO_SYNC, DROP_MUT_UNLINK_
        DROP_MUT_TTL_FAIL_STOP, DROP_MUT_TTL_UNLINK_FIRST, DROP_MUT_TWO };
 extern int drop_test_mutant;
 /* tests/test_drops.c: the intent's write fails with this errno; the engine acts as one with a DROP marker logged; the
- * open's existence check of this name fails with EIO */
+ * open's existence check of this name, or its removal as a leftover, fails with EIO */
 extern _Atomic int drop_test_intent_errno; /* atomics: the merge thread reads both while the test sets them */
 extern _Atomic bool drop_test_marker;
 extern const char *drop_test_eio_name;

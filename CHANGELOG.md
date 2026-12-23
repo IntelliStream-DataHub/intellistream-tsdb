@@ -92,6 +92,10 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   before it can be taken for a new one.
   0.13.0 can still open the database. **Restart followers once after the first start with this version** (and again after
   going back to 0.13.0 and forward): until then one may hold on to a file from before.
+- **Acknowledged rows replaced after two power cuts in a container.** Temporary files are named after the process id, which
+  is always the same in a container. If the power failed while data was being stored, and again soon after the restart, a file of
+  the second run could take the place of one from the first. A restart now clears the leftovers for good before it writes
+  anything, and never puts a file in the place of one that is there.
 - **Copies kept for a day were deleted at a restart** (clusters with erasure-coded storage). A replica keeps the files that a
   settle replaced for a day (`settle_keep_s`), as a second copy to fall back on. After a restart it deleted at once those
   that it had already compared with the settled data, because it worked out their time before it had set its clock. No rows

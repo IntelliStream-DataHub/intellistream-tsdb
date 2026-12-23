@@ -238,6 +238,18 @@ static int name_at(eng *db, const char *intent, const char *name)
     return TSDB_ERR_IO;
 }
 
+/* A temporary of an intent beside the name it was to get, or beside retired_ of it (renamed, and dropped since): the swap
+ * renamed its own, so this file is another process's, which had the same pid (src/part.c intents_recover says how). It must
+ * not replace the part, nor bring one back that a drop took. `on`: which of tmp, final and retired_ are there. */
+static bool foreign_tmp(const char *intent, const char *tmp, const char *fin, const unsigned char on[3])
+{
+    if (!on[0] || !(on[1] || on[2]) || intents_test_mutant == INTENTS_MUT_OVERWRITE)
+        return false;
+    fprintf(stderr, "tsdb: intent %s: %s%s is there already: %s is not its file and stays out\n", intent,
+            on[1] ? "" : "retired_", fin, tmp);
+    return true;
+}
+
 /* ------------------------------------------------------------ the commit */
 
 static inline void sn_add(size_t *len, size_t cap, int r)
@@ -1896,7 +1908,7 @@ int ecswap_recover(eng *db, const char *name, char *buf, size_t len)
     } else if (rc == 0) {
         bool did_l = false;
         for (size_t i = 0; i < p.nl && rc == 0; i++)
-            if (on_l[i][0]) {
+            if (on_l[i][0] && !foreign_tmp(name, p.l[i].tmp, p.l[i].fin, on_l[i])) {
                 if (renameat(db->dirfd, p.l[i].tmp, db->dirfd, p.l[i].fin) != 0) {
                     fprintf(stderr, "tsdb: rolling settle intent %s forward: rename of %s: %s\n", name, p.l[i].tmp,
                             strerror(errno));
@@ -2125,6 +2137,9 @@ static int salvage_recover(eng *db, const char *name, const v5_line *s, size_t n
  *   - nothing renamed, every L.from and every U.from (P.ec) present: cut before renames -> roll forward.
  *   - nothing renamed, a source or P.ec missing (e.g. settled_ purged before renames, or already dropped+cleaned):
  *     roll back — unlink ONLY tmp_*.part (NEVER settled_*.part!).
+ * Rolled forward, a temporary beside P.part, or beside retired_P.part with P.ec gone (unsettled, and dropped since), is
+ * another process's (foreign_tmp). One picture could be read two ways: retired_P.part of an even older part, and U on disk
+ * before L. A settle takes hours, and a retired_ file stays for minutes: that is not what it is.
  * The directory is synced before returning so the intent is unlinked only after its renames are durable. */
 static int unsettle_recover(eng *db, const char *name, const v5_line *s, size_t n)
 {
@@ -2192,7 +2207,8 @@ static int unsettle_recover(eng *db, const char *name, const v5_line *s, size_t 
     } else if (rc == 0) {
         bool did_l = false;
         for (size_t i = 0; i < m && rc == 0; i++) {
-            if (on_l[i][0] && !on_l[i][1]) {
+            const unsigned char on[3] = {on_l[i][0], on_l[i][1], on_l[i][2] && !on_u[i][0]};
+            if (on_l[i][0] && (part_tmp_name(ls[i].from) ? !foreign_tmp(name, ls[i].from, ls[i].to, on) : !on_l[i][1])) {
                 if (renameat(db->dirfd, ls[i].from, db->dirfd, ls[i].to) != 0) {
                     fprintf(stderr, "tsdb: rolling unsettle intent %s forward: rename of %s: %s\n", name, ls[i].from,
                             strerror(errno));
@@ -2298,7 +2314,8 @@ int ecapply_recover(eng *db, const char *name, char *buf, size_t len)
             rc = ec_diverge(db, key, NULL, EC_DIV_PPOS);
     } else if (rc == 0) {
         for (size_t i = 0; i < n && rc == 0; i++)
-            if (on[i][0] && renameat(db->dirfd, s[i].from, db->dirfd, s[i].to) != 0) {
+            if (on[i][0] && (s[i].kind == 'R' || !foreign_tmp(name, s[i].from, s[i].to, on[i])) &&
+                renameat(db->dirfd, s[i].from, db->dirfd, s[i].to) != 0) {
                 fprintf(stderr, "tsdb: rolling cold apply intent %s forward: rename of %s: %s\n", name, s[i].from,
                         strerror(errno));
                 rc = TSDB_ERR_IO;
