@@ -9051,17 +9051,18 @@ static void scen_snapnospace(void)
     scenario("snapnospace");
     struct snapset s;
     snap_setup(1, 0, &s);
-    penv[s.R] = "TSDB_REPLD_TEST=snaphold,snapfree=4096";
+    penv[s.R] = "TSDB_REPLD_TEST=snaphold,snapfree=1048576";
     start(s.R);
-    /* snapfree=4096 lies between the copy's size (a few KB) and that size plus the margin (1 GiB at least): refused for
-     * the margin, which D5 keeps for the live volumes (a copy larger than the free space is refused a fortiori) */
+    /* snapfree, 1 MiB, lies between the copy's size (a few KB: once 4151 bytes, above the 4096 that stood here) and that size
+     * plus the margin (1 GiB at least): refused for the margin, which D5 keeps for the live volumes (a copy larger than
+     * the free space is refused a fortiori) */
     await_log(s.R, "is refused: the file system", 20000,
               "a snapshot whose size plus the margin exceeds the free space was not refused");
     char rl[4096];
     log_line(s.R, "is refused: the file system", rl, sizeof rl);
     const char *of = strstr(rl, "a snapshot of ");
     uint64_t refused = of ? strtoull(of + 14, NULL, 10) : 0;
-    if (!refused || refused >= 4096)
+    if (!refused || refused >= 1048576)
         die("the refused snapshot has %" PRIu64 " bytes: not the case of a copy below the free space (%s)", refused, rl);
     char needle[128];
     snprintf(needle, sizeof needle, "snapshot made for node %" PRIu32 ":", ids[s.R]);
@@ -11429,9 +11430,11 @@ static void scen_manyepochs(void)
         c = client(L);
         tsdbc_set_retry(c, 30000);
     }
-    if (!vol_rec(0, "me", &v) || v.leader != ids[L] || v.epoch < EPOCHS + 1)
-        die("server %d leads me at epoch %" PRIu64 " after %d transfers (the record's leader: node %u)", L, v.epoch,
-            EPOCHS, v.leader);
+    /* The Raft leader answers a transfer once it is committed; server 0 may hear of that commit a heartbeat later. */
+    for (uint64_t t0 = now_ms(); !vol_rec(0, "me", &v) || v.leader != ids[L] || v.epoch < EPOCHS + 1; usleep(20000))
+        if (now_ms() - t0 > 20000)
+            die("server %d leads me at epoch %" PRIu64 " after %d transfers (the record's leader: node %u)", L, v.epoch,
+                EPOCHS, v.leader);
     start(R);
     for (uint64_t t0 = now_ms();; usleep(50000)) {
         int in = 0;
@@ -21059,8 +21062,13 @@ static void scen_reencodesum(void)
         c = client(tgt);
         tsdb_bucket *b = NULL;
         size_t nb = 0;
-        if ((rc = tsdbc_query_agg(c, id, day0, day0 + 180000LL, 60000LL, &b, &nb)) != 0 || nb != 3)
-            die("reencodesum: query on %d failed: %s (nb=%zu)", tgt, ers(rc), nb);
+        /* named the leader, it may still be opening its writer: UNAVAILABLE until then */
+        for (uint64_t t0 = now_ms(); (rc = tsdbc_query_agg(c, id, day0, day0 + 180000LL, 60000LL, &b, &nb)) != 0;
+             usleep(100000))
+            if (rc != TSDB_ERR_UNAVAILABLE || now_ms() - t0 > 30000)
+                die("reencodesum: query on %d failed: %s", tgt, ers(rc));
+        if (nb != 3)
+            die("reencodesum: query on %d answered %zu buckets, not 3", tgt, nb);
         if (!have_ref) {
             memcpy(ref_b, b, sizeof ref_b);
             have_ref = true;
@@ -25457,6 +25465,17 @@ static int tr_transfer(uint32_t num, uint32_t to, char *why, size_t n)
     return rc;
 }
 
+/* The record of volume `name` right after tr_transfer said it is done, as the Raft leader has it: that one answered, so its
+ * record must say so at once. Another member (server 0 after an election) may hear of the commit a heartbeat later. */
+static int tr_rec(const char *name, struct meta_volume *out)
+{
+    int r;
+    for (uint64_t t0 = now_ms(); (r = leader_of(0)) < 0; usleep(20000))
+        if (now_ms() - t0 > 10000)
+            return 0;
+    return vol_rec(r, name, out);
+}
+
 static uint64_t tr_count(int i, int which)
 {
     struct view v;
@@ -25842,7 +25861,7 @@ static void scen_transfermarkers(void)
         if (kinds[k].kind == TMK_CLASS)
             slow = o.slow;
         struct meta_volume a;
-        if (!vol_rec(0, "tv", &a) || a.leader != ids[T])
+        if (!tr_rec("tv", &a) || a.leader != ids[T])
             die("transfermarkers: node %u leads tv after the transfer to node %u with a %s marker held", a.leader,
                 ids[T], kinds[k].name);
         if (o.rc != 0)
@@ -25929,7 +25948,7 @@ static void scen_transferhold(void)
     if (ta.rc != 0)
         die("transferhold: the transfer to node %u: %s (%s)", ids[T], ta.rc == 1 ? "lost" : cluster_strerror(ta.rc),
             ta.why);
-    if (!vol_rec(0, "tv", &a) || a.leader != ids[T])
+    if (!tr_rec("tv", &a) || a.leader != ids[T])
         die("transferhold: node %u leads tv after the transfer to node %u", a.leader, ids[T]);
     tr_await_acks(&x, now_ms(), "after the transfer past transfer_wait_ms");
     uint64_t blind = tr_count(L, CL_TR_BLIND), cuts = 0;
@@ -25994,7 +26013,7 @@ static void scen_transfergrant(void)
     uint64_t took = now_ms() - t0;
     if (rc != 0)
         die("transfergrant: the transfer to node %u: %s (%s)", ids[T], cluster_strerror(rc), why);
-    if (!vol_rec(0, "tv", &a) || a.leader != ids[T])
+    if (!tr_rec("tv", &a) || a.leader != ids[T])
         die("transfergrant: node %u leads tv after the transfer to node %u", a.leader, ids[T]);
     if (took < 2900)
         die("transfergrant: the transfer took %" PRIu64 " ms: the grant was not held (%s)", took, why);
@@ -26988,7 +27007,7 @@ static void scen_transfer(void)
         if (rc != 0)
             die("transfer %d of tv from node %u to node %u: %s (%s)", t, v.leader, to, cluster_strerror(rc), why);
         struct meta_volume a = {0};
-        if (!vol_rec(0, "tv", &a) || a.leader != to || a.epoch <= v.epoch)
+        if (!tr_rec("tv", &a) || a.leader != to || a.epoch <= v.epoch)
             die("transfer %d answered OK, but node %u leads tv at epoch %" PRIu64 " (wanted node %u past %" PRIu64 ")",
                 t, a.leader, a.epoch, to, v.epoch);
         if (a.nisr != v.nrep)

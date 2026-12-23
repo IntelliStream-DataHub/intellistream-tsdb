@@ -3503,6 +3503,7 @@ test: test-gate-lists
 test-gate-lists:
 	tests/test_gate_lists.sh $(SCRATCH)
 	tests/rewind_mutants.sh --sites
+	python3 tests/integration/mutate.py --check
 test: test-gate-rules
 test-gate-rules:
 	tests/test_gate_rules.sh $(SCRATCH)
