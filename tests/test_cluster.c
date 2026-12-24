@@ -21126,17 +21126,22 @@ static void scen_reencodesum(void)
     tsdbc_close(c);
     c = NULL;
 
-    char ec_before[128] = "";
+    /* Each replica numbers its files itself, so the names are compared per replica: the new leader's could differ from
+     * the one the old leader had before anything was re-encoded, and the wait below ended at once. */
+    char ec_before[3][128] = {"", "", ""}, ec_after[3][128] = {"", "", ""};
     for (uint64_t t0 = now_ms();; usleep(200000)) {
         char live[512];
         int ok = ecb_ec_parts(L, num) == 1 && ecb_chunks(num) > 0;
         for (int k = 0; k < 3; k++)
             if (ecb_ec_parts(reps[k], num) != 1 || ecb_live_parts(reps[k], num, live, sizeof live) != 0)
                 ok = 0;
-        if (ok) {
-            res_ec_name(L, num, ec_before, sizeof ec_before);
-            break;
+        for (int k = 0; k < 3; k++) {
+            res_ec_name(reps[k], num, ec_before[k], sizeof ec_before[k]);
+            if (!ec_before[k][0])
+                ok = 0;
         }
+        if (ok)
+            break;
         if (now_ms() - t0 > 90000)
             die("reencodesum: initial settle did not complete (ec=%d/%d/%d)", ecb_ec_parts(reps[0], num),
                 ecb_ec_parts(reps[1], num), ecb_ec_parts(reps[2], num));
@@ -21203,19 +21208,23 @@ static void scen_reencodesum(void)
     L = ecgc_leader_of(num, alive, &e);
     await_isr(L, "e42", 3, 60000, "ISR=3 after summary policy restart");
 
-    /* Wait until Trigger 3 re-encodes the .ec part on the leader and all 3 replicas retire the old .ec cleanly. */
-    char ec_after[128] = "";
+    /* Wait until Trigger 3 has re-encoded the .ec part on the leader and on both others (the new file has another level
+     * or another block number, so its name is new on each), and all 3 replicas have let go of the old .ec. */
     for (uint64_t t0 = now_ms();; usleep(200000)) {
-        res_ec_name(L, num, ec_after, sizeof ec_after);
-        int ok = ec_after[0] != '\0' && strcmp(ec_after, ec_before) != 0;
-        for (int k = 0; k < 3; k++)
-            if (ecb_ec_parts(reps[k], num) != 1 || ecb_retired_ec(reps[k], num) != 0)
+        int ok = 1;
+        for (int k = 0; k < 3; k++) {
+            res_ec_name(reps[k], num, ec_after[k], sizeof ec_after[k]);
+            if (!ec_after[k][0] || strcmp(ec_after[k], ec_before[k]) == 0 || ecb_ec_parts(reps[k], num) != 1 ||
+                ecb_retired_ec(reps[k], num) != 0)
                 ok = 0;
+        }
         if (ok)
             break;
         if (now_ms() - t0 > 90000)
-            die("reencodesum: Trigger 3 re-encode did not complete (before=%s after=%s ec=%d/%d/%d ret=%d/%d/%d)",
-                ec_before, ec_after, ecb_ec_parts(reps[0], num), ecb_ec_parts(reps[1], num), ecb_ec_parts(reps[2], num),
+            die("reencodesum: Trigger 3 re-encode did not complete (before=%s/%s/%s after=%s/%s/%s ec=%d/%d/%d "
+                "ret=%d/%d/%d)",
+                ec_before[0], ec_before[1], ec_before[2], ec_after[0], ec_after[1], ec_after[2],
+                ecb_ec_parts(reps[0], num), ecb_ec_parts(reps[1], num), ecb_ec_parts(reps[2], num),
                 ecb_retired_ec(reps[0], num), ecb_retired_ec(reps[1], num), ecb_retired_ec(reps[2], num));
     }
     for (int k = 0; k < 3; k++)
@@ -21297,7 +21306,8 @@ static void scen_reencodesum(void)
         if (found != 1)
             die("reencodesum: replica %d did not hold 1 .ec part with 3 GT_SUMMARY granules (found=%d)", reps[k], found);
     }
-    printf("  reencodesum: %s -> %s, 3 GT_SUMMARY granules verified on all 3 ISR replicas\n", ec_before, ec_after);
+    printf("  reencodesum: %s/%s/%s -> %s/%s/%s, 3 GT_SUMMARY granules verified on all 3 ISR replicas\n", ec_before[0],
+           ec_before[1], ec_before[2], ec_after[0], ec_after[1], ec_after[2]);
 #endif
 }
 
