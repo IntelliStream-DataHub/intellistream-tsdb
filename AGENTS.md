@@ -2521,7 +2521,14 @@ cgroup, so `nice` does not keep your work out of its way.
   condition wait with a generous bound, never a tuned number. The watchdog (`tests/watchdog.h`) has a fixed deadline
   (`TH_WATCHDOG_SCALE` gives a CI job more). A red run on an overloaded machine is investigated; CI runs the timing-heavy
   groups with fewer jobs at once. A cost that must not depend on the input is checked as a ratio of CPU times in one build
-  (`test_users` `globs_linear`), never in milliseconds. Many network tests at once can fill the kernel's connection tracking
+  (`test_users` `globs_linear`), never in milliseconds. The record of a new cluster volume names a leader before
+  anyone leads, and a follower that opens the volume more than a second late moves the lead once, as designed: a
+  `test_cluster` scenario that names the leader once, or relies on server 0 leading, takes the record from `await_led`
+  (it waits until someone leads and hands a lead that moved back to the preferred leader; for the setup of a volume
+  only, never after a failover of the scenario's own). `TC_SLOW_OPEN_MS=1500 build/test_cluster DIR NAME...` makes every
+  server but the first that late and shows the scenarios that do not. A failing one prints the end of every server's log.
+  A replica answers reads there (`TSDB_REPLICA_READS=1`) and may lack rows acknowledged milliseconds before: count rows
+  on the leader, or set `strict_reads`. Many network tests at once can fill the kernel's connection tracking
   table of a machine with a firewall (`nf_conntrack: table full` in dmesg): connections on localhost then go unanswered for
   tens of seconds; `jepsen_cluster` prints how many packets the kernel dropped during its run (`th_conntrack_drops`), as a
   pointer and never as an excuse. The jepsen nemesis is judged (`nemesis_check` in

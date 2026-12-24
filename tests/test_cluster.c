@@ -116,6 +116,31 @@ static uint32_t ids[N];     /* member id of server i (0 until it is a member) */
 static int log_mark[N];     /* lines of server i's log (appended across restarts) before its current start */
 static int log_count(int i, const char *needle);
 
+/* The last LOG_TAIL lines of every server's log, for the report of a failure: the runs of the gate have a scratch
+ * directory that goes with the run, and the logs with it (a leader that moved in `forward`, 2026-12-24, left nothing
+ * that said why). */
+static void print_log_tails(void)
+{
+    enum { LOG_TAIL = 40, LOG_LINE = 400 };
+    static char ring[LOG_TAIL][LOG_LINE];
+    for (int i = 0; i < N; i++) {
+        char path[PATH_MAX + 96];
+        snprintf(path, sizeof path, "%s/n%d.log", base, i);
+        FILE *fp = fopen(path, "r");
+        if (!fp)
+            continue;
+        unsigned n = 0;
+        while (fgets(ring[n % LOG_TAIL], LOG_LINE, fp))
+            n++;
+        fclose(fp);
+        fprintf(stderr, "  -- server %d's log, the last %u of %u lines:\n", i, n < LOG_TAIL ? n : LOG_TAIL, n);
+        for (unsigned k = n < LOG_TAIL ? 0 : n - LOG_TAIL; k < n; k++) {
+            const char *ln = ring[k % LOG_TAIL];
+            fprintf(stderr, "  n%d| %.*s\n", i, (int)strcspn(ln, "\n"), ln);
+        }
+    }
+}
+
 static void die(const char *fmt, ...)
 {
     va_list ap;
@@ -157,6 +182,7 @@ static void die(const char *fmt, ...)
                 if (system(cmd) != 0)
                     fprintf(stderr, "  (no status)\n");
             }
+        print_log_tails();
     }
     for (int i = 0; i < N; i++)
         if (pids[i] > 0)
@@ -382,6 +408,14 @@ static pid_t spawn_server(int i, char *pf, size_t pfn)
             setenv("TSDB_CLUSTER_TEST", envs[i], 1);
         else
             unsetenv("TSDB_CLUSTER_TEST");
+        /* TC_SLOW_OPEN_MS=1500 in the environment: every server but the first opens each volume that much late (where
+         * the scenario does not say so itself), so the lead of a fresh volume moves while it is set up (await_led) */
+        const char *slow = getenv("TC_SLOW_OPEN_MS");
+        if (slow && i && !(envs[i] && strstr(envs[i], "slow_open_ms"))) {
+            char late[PATH_MAX + 200];
+            snprintf(late, sizeof late, "%s%sslow_open_ms=%s", envs[i] ? envs[i] : "", envs[i] ? "," : "", slow);
+            setenv("TSDB_CLUSTER_TEST", late, 1);
+        }
         char penvbuf[PATH_MAX * 2 + 256];
         snprintf(penvbuf, sizeof penvbuf, "%s", penv[i] ? penv[i] : "");
         for (char *t = strtok(penvbuf, " "); t; t = strtok(NULL, " ")) {
@@ -636,8 +670,10 @@ static int log_has(int i, const char *needle)
 
 static uint32_t isr_of(int via, const char *name, uint64_t *version);
 static void await_isr(int via, const char *name, uint32_t n, int ms, const char *what);
+static void await_led(int via, const char *name, uint32_t n, int ms, struct meta_volume *v);
 static void touch_file(const char *path);
 static uint64_t tr_count(int i, int which);
+static void tr_base_take(void);
 
 /* stops every live server in parallel (SIGTERM, status 0) and starts a new scenario in its own directory */
 static void stop_all(void)
@@ -5973,8 +6009,7 @@ static void scen_replicate(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -6161,15 +6196,104 @@ static uint32_t isr_of(int via, const char *name, uint64_t *version)
     return v.nisr;
 }
 
+/* the server that is `node` of via's cluster, by its address there: a scenario with several clusters (restoreec) has a
+ * node 1 in each of them, and server_of names the first */
+static int server_near(int via, uint32_t node)
+{
+    struct view w;
+    view(via, &w);
+    const struct meta_member *m = meta_member(&w.m, node);
+    int s = -1;
+    for (int i = 0; i < N && m && s < 0; i++) {
+        char at[META_ADDR_MAX];
+        if (pids[i] <= 0 || ids[i] != node)
+            continue;
+        peer_of(i, at, sizeof at);
+        if (!strcmp(at, m->peer))
+            s = i;
+    }
+    view_free(&w);
+    return s < 0 ? server_of(node) : s;
+}
+
+/* 1: v is the record that a new volume is added with, all its replicas in the ISR, and nobody has led it yet */
+static int isr_unproven(int via, const struct meta_volume *v)
+{
+    char lead[96];
+    int L = v->epoch == 1 && v->isr_version == 1 && v->leader ? server_near(via, v->leader) : -1;
+    snprintf(lead, sizeof lead, "volume %" PRIu32 ": leads epoch 1 ", v->number);
+    return L >= 0 && !log_has(L, lead);
+}
+
+/* The ISR of `name` has n members. That of a new volume has them all from the start, which says nothing about who is
+ * there: it counts once the volume's first leader leads, which takes an answer of every one of them (await_led). Both
+ * are asked of one read of the record: of two, the first could see the ISR a volume is added with and the second the
+ * change that drops a late member from it (placeclass with followers that opened late). */
 static void await_isr(int via, const char *name, uint32_t n, int ms, const char *what)
 {
     uint64_t t0 = now_ms();
-    while (isr_of(via, name, NULL) != n) {
+    for (;; usleep(50000)) {
+        struct meta_volume v;
+        if (!vol_rec(via, name, &v))
+            die("no record of %s", name);
+        int unproven = isr_unproven(via, &v);
+        if (v.nisr == n && !unproven)
+            return;
         if (now_ms() - t0 > (uint64_t)ms)
-            die("%s: the ISR of %s has %" PRIu32 " members, not %" PRIu32 ", after %d ms", what, name,
-                isr_of(via, name, NULL), n, ms);
-        struct timespec w = {0, 50000000};
-        nanosleep(&w, NULL);
+            die("%s: the ISR of %s has %" PRIu32 " members, not %" PRIu32 "%s, after %d ms", what, name, v.nisr, n,
+                unproven ? " (and nobody has led it yet)" : "", ms);
+    }
+}
+
+/* The setup of a volume is over: `name` is led by its preferred leader (rep[0]), every one of its n replicas (0: as many
+ * as the record has) is in the ISR, and *v is that record. For a test that names the leader once and then expects every
+ * call to succeed there or to be refused by the others: the record of a new volume names a leader at once, and all n
+ * members with it, long before anyone leads. A follower that opens its volume more than isr_lag_ms (1 s) after the
+ * leader has not answered the leader's first record in time; the leader then asks to drop it, and the Raft leader takes
+ * a leader that hears nobody for one that is cut off and moves the lead (cut_move). That is as designed and costs a
+ * client nothing, but a test that had read the record before it went to a server that no longer led: `forward` failed so
+ * on a slow disk, with MOVED (2026-12-24). The leader says "leads epoch E" once its first record is committed, which
+ * takes an answer of every ISR member, so with all n in the ISR all n are open and heard.
+ * A lead that moved so is handed back: the scenarios stop, cut or ask "server 0" and "a server that does not lead" as if
+ * the preferred leader led, and with another one they stopped the very server they went on asking. It is said in the
+ * output, so that a scenario that uses this after a failover of its own would show (it must not: the hand-back would
+ * undo what it is about). */
+static void await_led(int via, const char *name, uint32_t n, int ms, struct meta_volume *v)
+{
+    memset(v, 0, sizeof *v);
+    uint64_t asked = 0; /* the epoch that was asked to hand the lead back */
+    int trc = 0;
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        char lead[96];
+        int L = -1;
+        struct meta_volume w;
+        if (vol_rec(via, name, v)) {
+            const uint32_t all = n ? n : v->nrep;
+            snprintf(lead, sizeof lead, "volume %" PRIu32 ": leads epoch %" PRIu64 " ", v->number, v->epoch);
+            if (v->leader && v->nisr == all && (L = server_near(via, v->leader)) >= 0 && log_has(L, lead) &&
+                vol_rec(via, name, &w) && w.epoch == v->epoch && w.nisr == all) {
+                if (v->leader == v->rep[0].node) {
+                    if (v->epoch != 1 || v->isr_version != 1) /* not as added: something happened while it opened */
+                        tr_base_take();
+                    return;
+                }
+                if (asked != v->epoch) {
+                    printf("  (%s opened late somewhere and is led by node %" PRIu32 ": handed back to node %" PRIu32 ")\n",
+                           name, v->leader, v->rep[0].node);
+                    uint8_t body[8], *reply = NULL;
+                    size_t rl = 0, bl = cluster_volume_force_encode(v->number, v->rep[0].node, body);
+                    trc = admin(via, CLUSTER_OP_VOLUME_TRANSFER, body, bl, 1, &reply, &rl);
+                    free(reply);
+                    if (trc == 0) /* else asked again: a balance may be under way, or the group's leader changing */
+                        asked = v->epoch;
+                }
+            }
+        }
+        if (now_ms() - t0 > (uint64_t)ms)
+            die("%s: not led by its preferred leader with %" PRIu32 " members in the ISR after %d ms: the record names "
+                "node %" PRIu32 " at epoch %" PRIu64 ", which %s, and %" PRIu32 " members (the last transfer: %s)", name,
+                n ? n : v->nrep, ms, v->leader, v->epoch, L >= 0 && log_has(L, lead) ? "leads" : "does not lead",
+                v->nisr, trc ? cluster_strerror(trc) : "none or done");
     }
 }
 
@@ -6231,8 +6355,7 @@ static void scen_isr(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -6763,7 +6886,8 @@ static void scen_route(void)
         for (uint32_t k = 0; k < v[n].nrep; k++)
             await_open_gen(0, names[n], server_of(v[n].rep[k].node), 1, 0);
     }
-    await_isr(0, "east", 3, 20000, "east with every replica up");
+    for (int n = 0; n < 4; n++)
+        await_led(0, names[n], reps[n], 20000, &v[n]);
     int L = server_of(v[0].leader), R = (L + 1) % 3, LL = server_of(v[1].leader);
     {
         tsdbc *r0 = login_on(0, "root", "root-pw");
@@ -7185,7 +7309,7 @@ static void scen_forward(void)
         die("no record of east");
     for (uint32_t k = 0; k < v.nrep; k++)
         await_open_gen(0, "east", server_of(v.rep[k].node), 1, 0);
-    await_isr(0, "east", 3, 20000, "east with every replica up");
+    await_led(0, "east", 3, 20000, &v);
     int L = server_of(v.leader), R = (L + 1) % 3;
     {
         tsdbc *r0 = login_on(0, "root", "root-pw");
@@ -7550,9 +7674,7 @@ static void scen_forward(void)
 
     /* d. a forward written to an owner that dies before it answers: the client's connection is closed (the outcome is
      * unknown), never UNAVAILABLE (which says nothing was applied) */
-    await_isr(0, "east", 3, 20000, "east with every replica up again");
-    if (!vol_rec(0, "east", &v))
-        die("no record of east");
+    await_led(0, "east", 3, 20000, &v);
     L = server_of(v.leader), R = (L + 1) % 3;
     w = (struct fw_write){.c = login_retry(R, "root", "root-pw", 0), .id = id, .ts = 96000000};
     pause_server(L, 1);
@@ -7633,7 +7755,7 @@ static void fwdseries_run(int strict)
         die("no record of east with two replicas");
     for (uint32_t k = 0; k < v.nrep; k++)
         await_open_gen(0, "east", server_of(v.rep[k].node), 1, 0);
-    await_isr(0, "east", 2, 20000, "east with both replicas up");
+    await_led(0, "east", 2, 20000, &v);
     int L = server_of(v.leader), R = server_of(v.rep[0].node == v.leader ? v.rep[1].node : v.rep[0].node),
         O = 3 - L - R; /* the member without a copy */
     {
@@ -7806,7 +7928,8 @@ static void scen_minisr(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "plant", &v) || v.min_isr != 3)
+    await_led(0, "plant", 3, 30000, &v);
+    if (v.min_isr != 3)
         die("plant has no record or min_isr %" PRIu32 ", not 3", v.min_isr);
     int L = server_of(v.leader);
     tsdbc *c = client(L);
@@ -7828,6 +7951,7 @@ static void scen_minisr(void)
     await_isr(0, "plant", 3, 5000, "every replica up");
     int R1 = (L + 1) % 3;
     /* a write admitted with the ISR at 3, its commit point reached only once the shrink to 2 committed: held */
+    const int below = log_count(L, "below min_isr 3: writes are refused"); /* followers that opened late: said then */
     hold_isr(1);
     stop(R1, SIGKILL);
     struct rep_writer w = {cports[L], id, 2500, 1, 0, 0, 0, 0};
@@ -7838,12 +7962,7 @@ static void scen_minisr(void)
     nanosleep(&s2, NULL);
     hold_isr(0);
     await_isr(0, "plant", 2, 10000, "a replica killed");
-    uint64_t tw = now_ms();
-    while (!log_has(L, "below min_isr 3: writes are refused")) {
-        if (now_ms() - tw > 5000)
-            die("the leader never said that its ISR is below min_isr");
-        nanosleep(&(struct timespec){0, 20000000}, NULL);
-    }
+    await_log_count(L, "below min_isr 3: writes are refused", below + 1, 5000);
     nanosleep(&s2, NULL);
     if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
         die("a write committed only after the ISR shrank below min_isr was answered (rc %d)", w.rc);
@@ -7933,8 +8052,7 @@ static int closegone_setup(const char *name, const char *env, tsdb_sid *id)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -8225,8 +8343,7 @@ static void scen_inboxshared(void)
         for (int i = 0; i < 3; i++)
             await_open_gen(0, names[k], i, 1, 0);
         struct meta_volume v;
-        if (!vol_rec(0, names[k], &v))
-            die("no record of %s", names[k]);
+        await_led(0, names[k], 3, 30000, &v);
         lead[k] = server_of(v.leader);
         for (int j = 0; j < k && B < 0; j++)
             if (lead[j] == lead[k])
@@ -8327,8 +8444,7 @@ static void scen_backpressure(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -8414,8 +8530,7 @@ static void scen_stallstop(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -8513,11 +8628,13 @@ static void rejoin_run(const char *name, int how)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
+    /* a follower that opened late was dropped then, which is not what this is about */
+    const char *one = "asks for an ISR of 1 members";
+    const int ones = log_count(L, one);
     tsdbc *c = client(L);
     int nf = how == REJ_STEADY ? 2 : 1;
     tsdb_sid id[2];
@@ -8545,7 +8662,7 @@ static void rejoin_run(const char *name, int how)
         struct timespec ms = {0, 50000000};
         nanosleep(&ms, NULL);
     }
-    if (how == REJ_SLOW && (n < 2 || log_has(L, "asks for an ISR of 1 members")))
+    if (how == REJ_SLOW && (n < 2 || log_count(L, one) > ones))
         die("the leader dropped the healthy replica from the ISR while another was away (its ACKs waited behind the "
             "catch-up)");
     nanosleep(&s1, NULL);
@@ -8575,7 +8692,7 @@ static void rejoin_run(const char *name, int how)
                 die("a write while the replica was away: %s", ers(f[k].rc));
             rounds += __atomic_load_n(&f[k].rounds, __ATOMIC_RELAXED);
         }
-        if (how == REJ_SLOW && (n < 2 || log_has(L, "asks for an ISR of 1 members")))
+        if (how == REJ_SLOW && (n < 2 || log_count(L, one) > ones))
             die("the leader dropped the healthy replica from the ISR while another caught up (its ACKs waited behind "
                 "the catch-up)");
         if (now_ms() - t0 > 30000)
@@ -8595,7 +8712,7 @@ static void rejoin_run(const char *name, int how)
         if (f[k].rc != 0)
             die("a write while the replica was away: %s", ers(f[k].rc));
     }
-    if (how == REJ_SLOW && log_has(L, "asks for an ISR of 1 members"))
+    if (how == REJ_SLOW && log_count(L, one) > ones)
         die("the leader dropped the healthy replica from the ISR while another caught up (its ACKs waited behind the "
             "catch-up)");
     if (joined < 5)
@@ -8643,8 +8760,7 @@ static void scen_tickwall(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -8712,8 +8828,7 @@ static void scen_keepcap(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -8932,8 +9047,7 @@ static void snap_setup(int nvol, size_t big, struct snapset *s)
         for (int i = 0; i < 3; i++)
             await_open_gen(0, snap_vols[k], i, 1, 0);
         struct meta_volume v;
-        if (!vol_rec(0, snap_vols[k], &v))
-            die("no record of %s", snap_vols[k]);
+        await_led(0, snap_vols[k], 3, 30000, &v);
         s->lead[k] = server_of(v.leader);
         if (s->lead[k] < 0 || s->lead[k] > 2)
             die("the leader of %s is node %u", snap_vols[k], v.leader);
@@ -9648,8 +9762,7 @@ static void scen_snaprefused(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume mv;
-    if (!vol_rec(0, "plant", &mv))
-        die("snaprefused: no record of plant");
+    await_led(0, "plant", 3, 30000, &mv);
     int L = server_of(mv.leader);
     int R = (L + 1) % 3;
     tsdbc *c = client(L);
@@ -9870,8 +9983,7 @@ static void scen_divergeack(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "da", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "da", &v))
-        die("no record of da");
+    await_led(0, "da", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of da is node %u", v.leader);
@@ -10000,7 +10112,8 @@ static void scen_divergeheld(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "dh", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "dh", &v) || v.min_isr != 3)
+    await_led(0, "dh", 3, 30000, &v);
+    if (v.min_isr != 3)
         die("dh has no record or min_isr %" PRIu32 ", not 3", v.min_isr);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
@@ -10018,6 +10131,7 @@ static void scen_divergeheld(void)
     tsdbc_close(c);
 
     /* B's syncs held: A acknowledges the write, nobody commits it, and A diverges */
+    const int below = log_count(L, "below min_isr 3: writes are refused"); /* followers that opened late: said then */
     char hold[PATH_MAX + 64];
     server_dir(B, hold, sizeof hold);
     strcat(hold, "/synchold");
@@ -10032,7 +10146,7 @@ static void scen_divergeheld(void)
     usleep(200000); /* A's sync and its acknowledgement: a millisecond or two */
     touch_plant(A, num);
     await_log(A, "stopped: the volume is DIVERGED", 20000, "the planted DIVERGED did not stop A");
-    await_log(L, "below min_isr 3: writes are refused", 30000, "the silent replica left in the ISR");
+    await_log_count(L, "below min_isr 3: writes are refused", below + 1, 30000); /* the silent B is left in the ISR */
     for (uint64_t t0 = now_ms();; usleep(20000)) { /* B alone back would make the ISR whole while A is counted still */
         int in = 0;
         if (vol_rec(L, "dh", &v))
@@ -10226,8 +10340,7 @@ static void scen_keepfloor(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -10331,8 +10444,7 @@ static void scen_reopenhold(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -10549,8 +10661,7 @@ static void scen_idleseal(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -10638,8 +10749,7 @@ static void scen_shipstall(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -10710,8 +10820,7 @@ static void scen_replindet(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -10820,8 +10929,7 @@ static void scen_failover(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "fo", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "fo", &v))
-        die("no record of fo");
+    await_led(0, "fo", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of fo is node %u", v.leader);
@@ -10955,8 +11063,7 @@ static void scen_failoverhb(void)
         for (int i = 0; i < 3; i++)
             await_open_gen(0, vnames[j], i, 1, 0);
         await_isr(0, vnames[j], 3, 30000, "every replica in the ISR before the heartbeat cut");
-        if (!vol_rec(0, vnames[j], &v))
-            die("no record of %s", vnames[j]);
+        await_led(0, vnames[j], 3, 30000, &v);
         if (server_of(v.rep[0].node) != 0 && v.leader == v.rep[0].node) {
             vname = vnames[j];
             break;
@@ -11357,8 +11464,7 @@ static void scen_failoverkeep(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "fk", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "fk", &v))
-        die("no record of fk");
+    await_led(0, "fk", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of fk is node %u", v.leader);
@@ -11469,8 +11575,7 @@ static void scen_manyepochs(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "me", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "me", &v))
-        die("no record of me");
+    await_led(0, "me", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of me is node %u", v.leader);
@@ -11586,8 +11691,7 @@ static void scen_classfailover(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "cf", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "cf", &v))
-        die("no record of cf");
+    await_led(0, "cf", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of cf is node %u", v.leader);
@@ -11728,8 +11832,7 @@ static void scen_replfail(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -11904,8 +12007,7 @@ static void scen_ackdurable(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -12046,8 +12148,7 @@ static void writerfail_run(const char *name, int strict)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -12251,8 +12352,7 @@ static void scen_diverged(void)
         await_open_gen(0, "lead", i, 1, 0);
     }
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -12481,8 +12581,7 @@ static void scen_writerdepose(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -13072,8 +13171,7 @@ static void scen_repcheck(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -13357,8 +13455,7 @@ static void crash_promo(int promote)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "fc", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "fc", &v))
-        die("no record of fc");
+    await_led(0, "fc", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of fc is node %u", v.leader);
@@ -13512,8 +13609,7 @@ static void scen_leasestale(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "ls", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "ls", &v))
-        die("no record of ls");
+    await_led(0, "ls", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of ls is node %u", v.leader);
@@ -13613,8 +13709,7 @@ static void scen_pause(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "pz", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "pz", &v))
-        die("no record of pz");
+    await_led(0, "pz", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of pz is node %u", v.leader);
@@ -13870,8 +13965,7 @@ static void scen_fwddepose(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "fd", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "fd", &v))
-        die("no record of fd");
+    await_led(0, "fd", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of fd is node %u", v.leader);
@@ -14268,7 +14362,7 @@ static void scen_fwdqcap(void)
         die("fwdqcap: no record of fqc");
     for (uint32_t k = 0; k < v.nrep; k++)
         await_open_gen(0, "fqc", server_of(v.rep[k].node), 1, 0);
-    await_isr(0, "fqc", 3, 20000, "fwdqcap: fqc ISR full");
+    await_led(0, "fqc", 3, 30000, &v);
     int L = server_of(v.leader), E = (L + 1) % 3;
     tsdbc *cl = client(L);
     tsdb_sid id = rep_series(cl, "fqc.s0", "fqc", 30000);
@@ -14356,7 +14450,7 @@ static void scen_viabench(void)
         die("no record of east");
     for (uint32_t k = 0; k < v.nrep; k++)
         await_open_gen(0, "east", server_of(v.rep[k].node), 1, 0);
-    await_isr(0, "east", 3, 20000, "east with every replica up");
+    await_led(0, "east", 3, 20000, &v);
     int L = server_of(v.leader), R = (L + 1) % 3;
     tsdbc *cr = client(R);
     uint64_t f0 = fw_frames(cr, v.leader);
@@ -14450,8 +14544,7 @@ static void scen_promoteslow(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "ps", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "ps", &v))
-        die("no record of ps");
+    await_led(0, "ps", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of ps is node %u", v.leader);
@@ -14539,8 +14632,7 @@ static void scen_openread(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "or", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "or", &v))
-        die("no record of or");
+    await_led(0, "or", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of or is node %u", v.leader);
@@ -14600,8 +14692,7 @@ static void scen_openreadlead(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "ol", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "ol", &v))
-        die("no record of ol");
+    await_led(0, "ol", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of ol is node %u", v.leader);
@@ -14686,8 +14777,7 @@ static void scen_jointpause(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "jp", i, 1, 0);
     struct meta_volume v0, v;
-    if (!vol_rec(0, "jp", &v0))
-        die("no record of jp");
+    await_led(0, "jp", 3, 30000, &v0);
     int L = server_of(v0.leader);
     if (L < 0 || L > 2)
         die("the leader of jp is node %u", v0.leader);
@@ -14833,8 +14923,7 @@ static void scen_resign(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rs", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rs", &v))
-        die("no record of rs");
+    await_led(0, "rs", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rs is node %u", v.leader);
@@ -14929,8 +15018,7 @@ static void scen_refused(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rf", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rf", &v))
-        die("no record of rf");
+    await_led(0, "rf", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rf is node %u", v.leader);
@@ -15210,15 +15298,14 @@ static void scen_oneway2(void)
         snprintf(name, sizeof name, "ox%d", k);
         if ((rc = vol_add(0, name, 3, &num)) != 0)
             die("volume add %s: %s", name, cluster_strerror(rc));
-        if (!vol_rec(0, name, &v))
-            die("no record of %s", name);
+        for (int i = 0; i < 3; i++)
+            await_open_gen(0, name, i, 1, 0);
+        await_led(0, name, 3, 30000, &v);
         if (server_of(v.leader) == 0)
             L0 = 0;
     }
     if (L0 < 0)
         die("eight volumes, none led by the Raft leader");
-    for (int i = 0; i < 3; i++)
-        await_open_gen(0, name, i, 1, 0);
     uint64_t e0 = v.epoch;
     tsdbc *c = client(0);
     tsdb_sid id = rep_series(c, rep_names[0], name, 30000);
@@ -15299,8 +15386,7 @@ static void scen_manystuck(void)
         for (int i = 0; i < 3; i++)
             await_open_gen(0, names[k], i, 1, 0);
         struct meta_volume v;
-        if (!vol_rec(0, names[k], &v))
-            die("no record of %s", names[k]);
+        await_led(0, names[k], 3, 30000, &v);
         lead[k] = server_of(v.leader);
         eps[k] = v.epoch;
         if (lead[k] < 0 || lead[k] > 2)
@@ -15428,8 +15514,7 @@ static void cut_run(int late)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rs", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rs", &v))
-        die("no record of rs");
+    await_led(0, "rs", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rs is node %u", v.leader);
@@ -15601,8 +15686,7 @@ static int repl_hook_run(const char *name, const char *env)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rf", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rf", &v))
-        die("no record of rf");
+    await_led(0, "rf", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rf is node %u", v.leader);
@@ -15737,8 +15821,7 @@ static void drvcheck_ack_run(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rf", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rf", &v))
-        die("no record of rf");
+    await_led(0, "rf", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rf is node %u", v.leader);
@@ -15877,8 +15960,7 @@ static void drvcheck_desc_run(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rf", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rf", &v))
-        die("no record of rf");
+    await_led(0, "rf", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rf is node %u", v.leader);
@@ -16029,8 +16111,7 @@ static void scen_deposetail(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rs", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rs", &v))
-        die("no record of rs");
+    await_led(0, "rs", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rs is node %u", v.leader);
@@ -16150,8 +16231,7 @@ static void lateappend_run(int old)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "la", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "la", &v))
-        die("no record of la");
+    await_led(0, "la", 3, 30000, &v);
     int L = server_of(v.leader), E = (L + 1) % 3, S = (L + 2) % 3;
     if (L < 0 || L > 2)
         die("the leader of la is node %u", v.leader);
@@ -16295,8 +16375,7 @@ static void scen_readdepose(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rd", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rd", &v))
-        die("no record of rd");
+    await_led(0, "rd", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rd is node %u", v.leader);
@@ -16406,8 +16485,7 @@ static void scen_cutstuck(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rs", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rs", &v))
-        die("no record of rs");
+    await_led(0, "rs", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rs is node %u", v.leader);
@@ -16509,8 +16587,7 @@ static void scen_silentlead(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "sl", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "sl", &v))
-        die("no record of sl");
+    await_led(0, "sl", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of sl is node %u", v.leader);
@@ -16688,8 +16765,7 @@ static void scen_openfeed(void)
         await_open_gen(0, "of1", i, 1, 0);
     await_isr(0, "of1", 3, 30000, "every replica of of1 in the ISR");
     struct meta_volume v;
-    if (!vol_rec(0, "of1", &v))
-        die("no record of of1");
+    await_led(0, "of1", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 1)
         die("the leader of of1 is node %u, wanted server 0 or 1", v.leader);
@@ -17114,9 +17190,7 @@ static void scen_margins(void)
         if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
             die("ec=4+2 m42 with six stores: %s (%s)", cluster_strerror(rc), text);
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "m42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of m42 with a leader in server 0's copy 30 s after the add");
+    await_led(0, "m42", 0, 60000, &e);
     if (e.redundancy != META_RED_EC || e.nstripe != 6 || e.nrep != 3)
         die("m42: redundancy %u nstripe %" PRIu32 " replicas %" PRIu32, e.redundancy, e.nstripe, e.nrep);
     int L = server_of(e.leader), R = -1, S = -1;
@@ -17449,16 +17523,12 @@ static void scen_ecbasic(void)
         if (rc != CLUSTER_ERR_NOTLEADER || now_ms() - t0 > 30000)
             die("the twin t42: %s", cluster_strerror(rc));
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of e42 with a leader in server 0's copy 30 s after the add");
+    await_led(0, "e42", 0, 60000, &e);
     int L = server_of(e.leader);
     if (L < 0)
         die("e42's leader %" PRIu32 " is no server of the test", e.leader);
     struct meta_volume tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of t42 with a leader in server 0's copy 30 s after the add");
+    await_led(0, "t42", 0, 60000, &tv);
     int Lt = server_of(tv.leader);
     if (Lt < 0)
         die("t42's leader %" PRIu32 " is no server of the test", tv.leader);
@@ -17863,12 +17933,8 @@ static void scen_ecslow(void)
         if (rc != CLUSTER_ERR_NOTLEADER || now_ms() - t0 > 30000)
             die("the twin t42: %s", cluster_strerror(rc));
     struct meta_volume e, tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of e42 with a leader 30 s after add");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of t42 with a leader 30 s after add");
+    await_led(0, "e42", 0, 60000, &e);
+    await_led(0, "t42", 0, 60000, &tv);
     int L = server_of(e.leader), Lt = server_of(tv.leader), ml = leader_of(L);
     if (L < 0 || Lt < 0)
         die("e42 leader %d or t42 leader %d invalid", L, Lt);
@@ -18413,9 +18479,7 @@ static void scen_ec16(void)
         if (rc != CLUSTER_ERR_NOTLEADER || now_ms() - t0 > 30000)
             die("the twin t164: %s", cluster_strerror(rc));
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e164", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of e164 with a leader in server 0's copy 30 s after the add");
+    await_led(0, "e164", 0, 60000, &e);
     if (e.redundancy != META_RED_EC || e.ec_k != 16 || e.ec_m != 4 || e.nstripe != 20 || e.nrep != 5)
         die("e164: redundancy %u ec=%u+%u nstripe %" PRIu32 " nrep %" PRIu32, e.redundancy, e.ec_k, e.ec_m, e.nstripe,
             e.nrep);
@@ -18423,9 +18487,7 @@ static void scen_ec16(void)
     if (L < 0)
         die("e164's leader %" PRIu32 " is no server of the test", e.leader);
     struct meta_volume tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t164", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of t164 with a leader in server 0's copy 30 s after the add");
+    await_led(0, "t164", 0, 60000, &tv);
     int Lt = server_of(tv.leader);
     if (Lt < 0)
         die("t164's leader %" PRIu32 " is no server of the test", tv.leader);
@@ -18626,9 +18688,7 @@ static void ec8_run(int ec_k, int ec_m, int nnodes, const char *subtag)
             die("twin %s: %s", tname, cluster_strerror(rc));
 
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, vname, &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of %s with a leader within 30 s", vname);
+    await_led(0, vname, 0, 60000, &e);
     if (e.redundancy != META_RED_EC || e.ec_k != (uint8_t)ec_k || e.ec_m != (uint8_t)ec_m ||
         e.nstripe != (uint32_t)(ec_k + ec_m) || e.nrep != (uint32_t)(ec_m + 1))
         die("%s: redundancy %u ec=%u+%u nstripe %" PRIu32 " nrep %" PRIu32, vname, e.redundancy, e.ec_k, e.ec_m,
@@ -18637,9 +18697,7 @@ static void ec8_run(int ec_k, int ec_m, int nnodes, const char *subtag)
     if (L < 0)
         die("%s's leader %" PRIu32 " is unknown", vname, e.leader);
     struct meta_volume tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, tname, &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of twin %s with a leader within 30 s", tname);
+    await_led(0, tname, 0, 60000, &tv);
     int Lt = server_of(tv.leader);
     if (Lt < 0)
         die("twin %s's leader %" PRIu32 " is unknown", tname, tv.leader);
@@ -19426,9 +19484,7 @@ static void scen_unsettle(void)
 
     struct meta_volume e, tv;
     int L = ecgc_leader_of(num, 0, &e);
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("unsettle: no leader for twin t42 in 30 s");
+    await_led(0, "t42", 0, 60000, &tv);
     int Lt = server_of(tv.leader);
     int reps[3], nreps = 0;
     for (uint32_t k = 0; k < e.nrep && nreps < 3; k++)
@@ -20027,9 +20083,7 @@ static void scen_reencode(void)
 
     struct meta_volume e, tv;
     int L = ecgc_leader_of(num, 0, &e);
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("reencode: no leader for twin t42 in 30 s");
+    await_led(0, "t42", 0, 60000, &tv);
     int Lt = server_of(tv.leader);
     int reps[3], nreps = 0;
     for (uint32_t k = 0; k < e.nrep && nreps < 3; k++)
@@ -21266,7 +21320,8 @@ static void scen_minisrconv(void)
         await_open_gen(0, "plant", i, 1, 0);
     await_isr(0, "plant", 3, 20000, "every replica up");
     struct meta_volume v = {0};
-    if (!vol_rec(0, "plant", &v) || v.min_isr != 3)
+    await_led(0, "plant", 3, 30000, &v);
+    if (v.min_isr != 3)
         die("plant has no record or min_isr %" PRIu32 ", not 3", v.min_isr);
     const uint32_t leader = v.leader;
     const uint64_t epoch = v.epoch;
@@ -22008,12 +22063,8 @@ static void scen_ecdegraded(void)
             die("twin t42: %s", cluster_strerror(rc));
 
     struct meta_volume e, tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("e42 has no leader 30 s after add");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("t42 has no leader 30 s after add");
+    await_led(0, "e42", 0, 60000, &e);
+    await_led(0, "t42", 0, 60000, &tv);
     int L = server_of(e.leader), Lt = server_of(tv.leader);
     if (L < 0 || Lt < 0)
         die("bad leader index L=%d Lt=%d", L, Lt);
@@ -22358,9 +22409,7 @@ static void scen_ecadd(void)
             if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
                 die("ec=1+1 add: %s (%s)", cluster_strerror(rc), text);
         struct meta_volume v11;
-        for (uint64_t t0 = now_ms(); !vol_rec(0, "e11", &v11) || !v11.leader; usleep(50000))
-            if (now_ms() - t0 > 30000)
-                die("no record of e11 30 s after add");
+        await_led(0, "e11", 0, 60000, &v11);
         if (v11.nrep != 2 || v11.min_isr != 1)
             die("e11: expected 2 replicas min_isr 1, got nrep=%" PRIu32 " min_isr=%" PRIu32, v11.nrep, v11.min_isr);
         int l11 = server_of(v11.leader);
@@ -22561,8 +22610,7 @@ static void scen_noowner(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "nw", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "nw", &v))
-        die("no record of nw");
+    await_led(0, "nw", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of nw is node %u", v.leader);
@@ -22766,7 +22814,8 @@ static void scen_forceheld(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "fh", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "fh", &v) || v.min_isr != 2)
+    await_led(0, "fh", 3, 30000, &v);
+    if (v.min_isr != 2)
         die("fh has no record or min_isr %" PRIu32 ", not 2", v.min_isr);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
@@ -22787,12 +22836,14 @@ static void scen_forceheld(void)
     cut_file(L, F, 1);
     cut_file(F, L, 1);
     await_isr(3, "fh", 2, 30000, "the cut replica out of the ISR");
+    /* followers that opened late: both lines are there once from the setup */
+    const int alone = log_count(L, "below min_isr 2: writes are refused"), back0 = log_count(L, "the ISR is back at");
     stop(B, SIGKILL);
     struct rep_writer w = {.port = cports[L], .id = id, .t0 = 5000000, .count = 1};
     pthread_t th;
     if (pthread_create(&th, NULL, rep_write_thread, &w) != 0)
         die("pthread_create");
-    await_log(L, "below min_isr 2: writes are refused", 20000, "the leader alone in the ISR");
+    await_log_count(L, "below min_isr 2: writes are refused", alone + 1, 20000); /* the leader alone in the ISR */
     if (!wal_holds_ts(L, 5000000))
         die("the write is not in the leader's log: it was refused, and the test shows nothing");
     usleep(500000);
@@ -22849,7 +22900,7 @@ static void scen_forceheld(void)
             " gone (server %d leads and reads %d rows, not 2)", F, got);
     /* the same without luck: whether the writer's thread sees the answer or the deposal first is a race, what the
      * driver decided is in the log */
-    if (log_has(L, "the ISR is back at"))
+    if (log_count(L, "the ISR is back at") != back0)
         die("the replaced leader took its successor's ISR for its own: server %d says that its ISR is back at min_isr", L);
     if (got != 1)
         die("the forced leader reads %d rows, not 1", got);
@@ -22943,12 +22994,14 @@ static void force_down_run(int back)
     cut_file(L, F, 1);
     cut_file(F, L, 1);
     await_isr(3, name, 2, 30000, "the cut replica out of the ISR");
+    /* followers that opened late: both lines are there once from the setup */
+    const int alone = log_count(L, "below min_isr 2: writes are refused"), back0 = log_count(L, "the ISR is back at");
     stop(B, SIGKILL);
     struct rep_writer w = {.port = cports[L], .id = id, .t0 = 5000000, .count = 1};
     pthread_t th;
     if (pthread_create(&th, NULL, rep_write_thread, &w) != 0)
         die("pthread_create");
-    await_log(L, "below min_isr 2: writes are refused", 20000, "the leader alone in the ISR");
+    await_log_count(L, "below min_isr 2: writes are refused", alone + 1, 20000); /* the leader alone in the ISR */
     if (!wal_vol_holds_ts(L, num, 5000000))
         die("the write is not in the leader's log: it was refused, and the test shows nothing");
     usleep(500000);
@@ -23022,7 +23075,7 @@ static void force_down_run(int back)
         die("the leader being replaced took the forced replica for a holder of its write: it answered OK, and the write "
             "is gone (server %d leads and reads %d rows, not 2)", F, got);
     /* the same without luck (forceheld): what the driver decided is in the log */
-    if (!back && log_has(L, "the ISR is back at"))
+    if (!back && log_count(L, "the ISR is back at") != back0)
         die("the leader being replaced took the forced replica for a holder of its write: server %d says that its ISR "
             "is back at min_isr", L);
     if (!back && got != 1)
@@ -23093,8 +23146,7 @@ static void scen_forcestale(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "nw", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "nw", &v))
-        die("no record of nw");
+    await_led(0, "nw", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of nw is node %u", v.leader);
@@ -23413,10 +23465,8 @@ static int set_setup(int nserv, struct meta_volume *v, int keepall)
         die("no record of plant");
     for (uint32_t k = 0; k < v->nrep; k++)
         await_open_gen(0, "plant", server_of(v->rep[k].node), 1, 0);
-    int L = server_of(v->leader);
-    if (L < 0)
-        die("the leader of plant is node %u", v->leader);
-    return L;
+    await_led(0, "plant", 3, 30000, v);
+    return server_of(v->leader);
 }
 
 /* addreplica: a 4th replica on a young volume under writes fills (from the log, or by a snapshot once the leader dropped
@@ -23557,8 +23607,7 @@ static void fence_ahead(int refused)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -25188,8 +25237,7 @@ static void scen_failgasp(void)
             die("vol_add fgvol before part 2: %s", cluster_strerror(rc));
         for (int i = 0; i < 3; i++)
             await_open_gen(0, "fgvol", i, 1, 0);
-        if (!vol_rec(0, "fgvol", &fgmv))
-            die("no record of fgvol before part 2");
+        await_led(0, "fgvol", 3, 30000, &fgmv);
     }
     await_isr(0, "fgvol", 3, 30000, "all 3 replicas in ISR of fgvol before part 2");
     if (fgmv.leader != ids[2]) {
@@ -25322,8 +25370,7 @@ static void scen_faultreason(void)
         await_open_gen(0, "fr2", i, 1, 0);
     }
     struct meta_volume mv;
-    if (!vol_rec(0, "fr1", &mv))
-        die("no record of fr1");
+    await_led(0, "fr1", 3, 30000, &mv);
     int L = server_of(mv.leader);
     if (L < 0 || L > 2)
         die("leader of fr1 is %u", mv.leader);
@@ -25609,13 +25656,29 @@ static int tr_rec(const char *name, struct meta_volume *out)
     return vol_rec(r, name, out);
 }
 
+/* What await_led had to undo of a volume's opening (the lead moved and was handed back, a late member's log cut) is in
+ * these counters too: they count from there, for as long as that process runs. */
+static uint64_t tr_base[N][CL_TR_N];
+static pid_t tr_base_pid[N];
+static void tr_base_take(void)
+{
+    for (int i = 0; i < N; i++) {
+        tr_base_pid[i] = 0;
+        if (pids[i] <= 0 || stopped[i] || !ids[i])
+            continue;
+        for (int w = 0; w < CL_TR_N; w++)
+            tr_base[i][w] = tr_count(i, w);
+        tr_base_pid[i] = pids[i];
+    }
+}
+
 static uint64_t tr_count(int i, int which)
 {
     struct view v;
     view(i, &v);
     uint64_t c = v.st.ntr > (uint32_t)which ? v.st.tr[which] : 0;
     view_free(&v);
-    return c;
+    return c - (tr_base_pid[i] && tr_base_pid[i] == pids[i] ? tr_base[i][which] : 0);
 }
 
 /* After stop_all: on every member each acknowledged row of the writers is there and each refused one (UNAVAILABLE or
@@ -25697,8 +25760,7 @@ static void tr_setup(struct tr_run *x)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "tv", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "tv", &v))
-        die("no record of tv");
+    await_led(0, "tv", 3, 30000, &v);
     tsdbc *c = client(server_of(v.leader));
     memset(x->w, 0, sizeof x->w);
     for (int k = 0; k < REP_NAMES; k++) {
@@ -25971,8 +26033,7 @@ static void scen_transfermarkers(void)
         await_open_gen(0, "tv", i, 1, 0);
     await_isr(0, "tv", 3, 30000, "every replica in the ISR");
     struct meta_volume v;
-    if (!vol_rec(0, "tv", &v))
-        die("no record of tv");
+    await_led(0, "tv", 3, 30000, &v);
     tsdbc *c = client(server_of(v.leader));
     tsdb_sid big = rep_series(c, "tm.big", "tv", 30000), slow = 0, nowid = rep_series(c, "tm.now", "tv", 30000);
     tsdbc_close(c);
@@ -27083,8 +27144,7 @@ static void scen_transfer(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "tv", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "tv", &v))
-        die("no record of tv");
+    await_led(0, "tv", 3, 30000, &v);
     int L = server_of(v.leader);
     tsdbc *c = client(L);
     struct tr_writer w[REP_NAMES];
@@ -28070,8 +28130,7 @@ static void scen_rdma(void)
         await_open_gen(0, "plant", i, 1, 0);
     await_isr(0, "plant", 3, WAIT_MS, "plant with 3 replicas in ISR");
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader), R = (L + 1) % 3;
     if (L < 0 || L > 2)
         die("leader of plant is node %" PRIu32, v.leader);
@@ -28457,8 +28516,7 @@ static void scen_staleraft(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "sr", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "sr", &v))
-        die("no record of sr");
+    await_led(0, "sr", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of sr is node %u", v.leader);
@@ -29145,11 +29203,8 @@ static void scen_outfailstop(void)
     int rc = vol_add(0, "fsvol", 3, &vnum);
     if (rc != 0 || vnum != 1)
         die("outfailstop: volume add fsvol failed: %s", cluster_strerror(rc));
-    await_isr(0, "fsvol", 3, 20000, "fsvol 3-replica ISR before failstop");
-
     struct meta_volume v;
-    if (!vol_rec(0, "fsvol", &v))
-        die("outfailstop: missing fsvol record");
+    await_led(0, "fsvol", 3, 20000, &v);
     /* Ensure the fail-stopping volume leader is NOT the Raft leader (server 0) so Raft quorum stays smooth. */
     int target = -1;
     for (uint32_t k = 0; k < v.nrep; k++) {
@@ -29308,8 +29363,7 @@ static void scen_pace(void)
         die("volume add pvol4: %s", cluster_strerror(rc));
 
     struct meta_volume mv4;
-    if (!vol_rec(0, "pvol4", &mv4))
-        die("missing pvol4 record");
+    await_led(0, "pvol4", 4, 30000, &mv4);
     int L4 = server_of(mv4.leader), R4a = -1, R4b = -1;
     for (uint32_t k = 0; k < mv4.nrep; k++) {
         int srv = server_of(mv4.rep[k].node);
@@ -29398,8 +29452,7 @@ static void scen_pace(void)
     if (rc != 0)
         die("volume add pvol3: %s", cluster_strerror(rc));
     struct meta_volume mv3;
-    if (!vol_rec(L4, "pvol3", &mv3))
-        die("missing pvol3 record");
+    await_led(L4, "pvol3", 3, 30000, &mv3);
     int L3 = server_of(mv3.leader), R3a = -1, R3b = -1;
     for (uint32_t k = 0; k < mv3.nrep; k++) {
         int srv = server_of(mv3.rep[k].node);
@@ -29522,8 +29575,7 @@ static void scen_downkeep(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -29738,8 +29790,7 @@ static void scen_holdkeep(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     int R = (L + 1) % 3, O = (L + 2) % 3;
     tsdbc *c = client(L);
@@ -31312,8 +31363,7 @@ static void scen_full(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "fl", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "fl", &v))
-        die("full: no record of fl");
+    await_led(0, "fl", 3, 30000, &v);
     int L = server_of(v.leader);
     int R = (L + 1) % 3;
     tsdbc *c = client(L);
@@ -31597,8 +31647,7 @@ static void scen_shipdown(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "sdn", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "sdn", &v))
-        die("shipdown: no record of sdn");
+    await_led(0, "sdn", 3, 30000, &v);
     int L = server_of(v.leader);
     int R = (L + 1) % 3;
     tsdbc *c = client(L);
@@ -31675,8 +31724,7 @@ static void scen_fullnonisr(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "fni", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "fni", &v))
-        die("fullnonisr: no record of fni");
+    await_led(0, "fni", 3, 30000, &v);
     int L = server_of(v.leader);
     int R = (L + 1) % 3;
     tsdbc *c = client(L);
@@ -31933,8 +31981,7 @@ static void scen_youngfault(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "yf", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "yf", &v))
-        die("youngfault: no record of yf");
+    await_led(0, "yf", 3, 30000, &v);
     int L = server_of(v.leader);
     int R1 = (L + 1) % 3;
     tsdbc *c = client(L);
@@ -32044,7 +32091,8 @@ static void scen_youngscrub(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "ys", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "ys", &v) || v.min_isr != 2)
+    await_led(0, "ys", 3, 30000, &v);
+    if (v.min_isr != 2)
         die("youngscrub: no record of ys or min_isr=%" PRIu32 " != 2", v.min_isr);
     int L = server_of(v.leader);
     int R1 = (L + 1) % 3;
@@ -32338,7 +32386,8 @@ static void scen_youngscrub(void)
         die("youngscrub(min_isr=3): vol_add ys3: %s num=%" PRIu32, cluster_strerror(rc), vnum);
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "ys3", i, 1, 0);
-    if (!vol_rec(0, "ys3", &v) || v.min_isr != 3)
+    await_led(0, "ys3", 3, 30000, &v);
+    if (v.min_isr != 3)
         die("youngscrub(min_isr=3): bad record min_isr=%" PRIu32, v.min_isr);
     L = server_of(v.leader);
     R1 = (L + 1) % 3;
@@ -32417,7 +32466,8 @@ static void scen_youngscrub(void)
         die("youngscrub(two-damaged): vol_add ys1: %s num=%" PRIu32, cluster_strerror(rc), vnum);
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "ys1", i, 1, 0);
-    if (!vol_rec(0, "ys1", &v) || v.min_isr != 1)
+    await_led(0, "ys1", 3, 30000, &v);
+    if (v.min_isr != 1)
         die("youngscrub(two-damaged): bad record min_isr=%" PRIu32, v.min_isr);
     L = server_of(v.leader);
     R1 = (L + 1) % 3;
@@ -32665,8 +32715,7 @@ static void scen_hooks(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "hk", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "hk", &v))
-        die("hooks: no record of hk");
+    await_led(0, "hk", 3, 30000, &v);
     int L = server_of(v.leader);
     int R = (L + 1) % 3;
     server_dir(R, hold, sizeof hold);
@@ -32860,7 +32909,8 @@ static void scen_scrubheal(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "sh1", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "sh1", &v) || v.min_isr != 2)
+    await_led(0, "sh1", 3, 30000, &v);
+    if (v.min_isr != 2)
         die("scrubheal: bad record for sh1");
     int L = server_of(v.leader);
     int R1 = (L + 1) % 3;
@@ -33063,7 +33113,8 @@ static void scen_scrubheal(void)
         die("scrubheal(belowmin): vol_add: %s", cluster_strerror(rc));
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "shbm", i, 1, 0);
-    if (!vol_rec(0, "shbm", &v) || v.min_isr != 2)
+    await_led(0, "shbm", 3, 30000, &v);
+    if (v.min_isr != 2)
         die("scrubheal(belowmin): bad record");
     L = server_of(v.leader);
     R1 = (L + 1) % 3;
@@ -33165,7 +33216,8 @@ static void scen_scrubheal(void)
         die("scrubheal(two): vol_add: %s", cluster_strerror(rc));
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "sh2", i, 1, 0);
-    if (!vol_rec(0, "sh2", &v) || v.min_isr != 1)
+    await_led(0, "sh2", 3, 30000, &v);
+    if (v.min_isr != 1)
         die("scrubheal(two): bad record");
     L = server_of(v.leader);
     R1 = (L + 1) % 3;
@@ -33249,7 +33301,8 @@ static void scen_scrubheal(void)
         die("scrubheal(cooldown): vol_add: %s", cluster_strerror(rc));
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "shcd", i, 1, 0);
-    if (!vol_rec(0, "shcd", &v) || v.min_isr != 2)
+    await_led(0, "shcd", 3, 30000, &v);
+    if (v.min_isr != 2)
         die("scrubheal(cooldown): bad record");
     L = server_of(v.leader);
     R1 = (L + 1) % 3;
@@ -33481,12 +33534,8 @@ static void scen_ecrebuild(void)
             die("ecrebuild: twin t42: %s", cluster_strerror(rc));
 
     struct meta_volume e, tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecrebuild: e42 has no leader");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecrebuild: t42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
+    await_led(0, "t42", 0, 60000, &tv);
     int L = server_of(e.leader), Lt = server_of(tv.leader);
     if (L < 0 || Lt < 0)
         die("ecrebuild: bad leaders L=%d Lt=%d", L, Lt);
@@ -33987,15 +34036,9 @@ static void scen_ecwhole(void)
             die("ecwhole: twin t42: %s", cluster_strerror(rc));
 
     struct meta_volume e, eb, tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecwhole: e42 has no leader");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42b", &eb) || !eb.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecwhole: e42b has no leader");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecwhole: t42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
+    await_led(0, "e42b", 0, 60000, &eb);
+    await_led(0, "t42", 0, 60000, &tv);
     int L = server_of(e.leader), Lb = server_of(eb.leader), Lt = server_of(tv.leader);
     if (L < 0 || Lb < 0 || Lt < 0)
         die("ecwhole: bad leaders L=%d Lb=%d Lt=%d", L, Lb, Lt);
@@ -35741,9 +35784,7 @@ static void scen_ecback(void)
             die("ecback: vol_add_ec 4+2: %s (%s)", cluster_strerror(rc), text);
 
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecback: e42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
     int L = server_of(e.leader);
     if (L < 0)
         die("ecback: bad leader %d", L);
@@ -35940,9 +35981,7 @@ static void scen_ecopendown(void)
         if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
             die("ecopendown: vol_add_ec 4+2: %s (%s)", cluster_strerror(rc), text);
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecopendown: e42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
     int L = server_of(e.leader);
     if (L < 0)
         die("ecopendown: bad leader");
@@ -36048,9 +36087,7 @@ static void scen_ecdepose(void)
         if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
             die("ecdepose: vol_add_ec 4+2: %s (%s)", cluster_strerror(rc), text);
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecdepose: e42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
     int L = server_of(e.leader);
     if (L < 0)
         die("ecdepose: bad leader");
@@ -36163,12 +36200,8 @@ static void scen_ecbackempty(void)
             die("ecbackempty: twin t42: %s", cluster_strerror(rc));
 
     struct meta_volume e, tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecbackempty: e42 has no leader");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecbackempty: t42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
+    await_led(0, "t42", 0, 60000, &tv);
     int L = server_of(e.leader), Lt = server_of(tv.leader);
     if (L < 0 || Lt < 0)
         die("ecbackempty: bad leaders L=%d Lt=%d", L, Lt);
@@ -36372,9 +36405,7 @@ static void scen_ecbackgc(void)
             die("ecbackgc: vol_add_ec 4+2: %s (%s)", cluster_strerror(rc), text);
 
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecbackgc: e42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
     int L = server_of(e.leader);
     if (L < 0)
         die("ecbackgc: bad leader %d", L);
@@ -36565,9 +36596,7 @@ static void scen_scrub(void)
             die("scrub: ec=4+2 add: %s (%s)", cluster_strerror(rc), text);
 
     struct meta_volume e = {0};
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "sc42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("scrub: no record of sc42 with a leader 30 s after add");
+    await_led(0, "sc42", 0, 60000, &e);
     int L = server_of(e.leader);
     if (L < 0)
         die("scrub: sc42 leader %" PRIu32 " is no server of the test", e.leader);
@@ -37886,12 +37915,8 @@ static void scen_diskeio(void)
         die("diskeio: vol_add twin: %s", cluster_strerror(rc));
 
     struct meta_volume mv, mt;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "de21", &mv) || !mv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("diskeio: no leader for de21");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "detwin", &mt) || !mt.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("diskeio: no leader for detwin");
+    await_led(0, "de21", 0, 60000, &mv);
+    await_led(0, "detwin", 0, 60000, &mt);
     int L = server_of(mv.leader);
     int Lt = server_of(mt.leader);
     await_isr(L, "de21", (int)mv.nrep, 30000, "diskeio: de21 ISR full");
@@ -38381,12 +38406,8 @@ static void scen_diskout(void)
         die("diskout: vol_add twin: %s", cluster_strerror(rc));
 
     struct meta_volume mv, mt;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "do42", &mv) || !mv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("diskout: no leader for do42");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "dotwin", &mt) || !mt.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("diskout: no leader for dotwin");
+    await_led(0, "do42", 0, 60000, &mv);
+    await_led(0, "dotwin", 0, 60000, &mt);
     int L = server_of(mv.leader);
     int Lt = server_of(mt.leader);
     await_isr(0, "do42", (int)mv.nrep, 30000, "diskout: do42 ISR full");
@@ -39002,12 +39023,8 @@ static void scen_hddadd(void)
         die("hddadd: vol_add twin: %s", cluster_strerror(rc));
 
     struct meta_volume mv, mt;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "ha21", &mv) || !mv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("hddadd: no leader for ha21");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "hatwin", &mt) || !mt.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("hddadd: no leader for hatwin");
+    await_led(0, "ha21", 0, 60000, &mv);
+    await_led(0, "hatwin", 0, 60000, &mt);
     int L = server_of(mv.leader);
     int Lt = server_of(mt.leader);
     await_isr(L, "ha21", (int)mv.nrep, 30000, "hddadd: ha21 ISR full");
@@ -39315,12 +39332,8 @@ static void scen_hddadd(void)
         die("hddadd: expected tsdb_disk_drain_no_space == 0 after recovery (got %" PRId64 ")", ns1_after);
 
     /* Final full read verification against twin across all partitions (pre + post). */
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "ha21", &mv) || !mv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("hddadd: no leader for ha21 at end");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "hatwin", &mt) || !mt.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("hddadd: no leader for hatwin at end");
+    await_led(0, "ha21", 0, 60000, &mv);
+    await_led(0, "hatwin", 0, 60000, &mt);
     ce = client(server_of(mv.leader));
     ct = client(server_of(mt.leader));
     for (int s = 0; s < ECB_SERIES; s++) {
@@ -39629,9 +39642,7 @@ static void scen_scrubrepair(void)
             die("scrubrepair: ec=4+2 add: %s (%s)", cluster_strerror(rc), text);
 
     struct meta_volume mv = {0};
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "sr42", &mv) || !mv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("scrubrepair: no record of sr42 with a leader");
+    await_led(0, "sr42", 0, 60000, &mv);
     int L = server_of(mv.leader);
     int nonrep = -1;
     for (int i = 0; i < 7; i++)
@@ -40382,12 +40393,8 @@ static void scen_ecbackduring(void)
             die("ecbackduring: twin t42: %s", cluster_strerror(rc));
 
     struct meta_volume e, tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecbackduring: e42 has no leader");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecbackduring: t42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
+    await_led(0, "t42", 0, 60000, &tv);
     int L = server_of(e.leader), Lt = server_of(tv.leader);
     if (L < 0 || Lt < 0)
         die("ecbackduring: bad leaders L=%d Lt=%d", L, Lt);
@@ -40749,12 +40756,8 @@ static void scen_ecbackafterwhole(void)
             die("ecbackafterwhole: twin t42: %s", cluster_strerror(rc));
 
     struct meta_volume e, tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecbackafterwhole: e42 has no leader");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecbackafterwhole: t42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
+    await_led(0, "t42", 0, 60000, &tv);
     int L = server_of(e.leader), Lt = server_of(tv.leader);
     if (L < 0 || Lt < 0)
         die("ecbackafterwhole: bad leaders L=%d Lt=%d", L, Lt);
@@ -40921,9 +40924,7 @@ static void scen_logbackduring(void)
     if ((rc = vol_add(0, "plant", 3, &num)) != 0 || num != 1)
         die("logbackduring: vol_add plant: %s (num=%" PRIu32 ")", cluster_strerror(rc), num);
     struct meta_volume v;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "plant", &v) || !v.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("logbackduring: plant has no leader");
+    await_led(0, "plant", 0, 60000, &v);
     for (uint32_t k = 0; k < v.nrep; k++)
         await_open_gen(0, "plant", server_of(v.rep[k].node), 1, 0);
     await_isr(0, "plant", 3, 15000, "plant 3/3 ISR before stop");
@@ -41742,8 +41743,7 @@ static void scen_settings(void)
     await_isr(0, "svol", 3, 20000, "svol 3/3 ISR");
 
     struct meta_volume mv;
-    if (!vol_rec(0, "svol", &mv))
-        die("settings: missing svol record");
+    await_led(0, "svol", 3, 30000, &mv);
     int L = server_of(mv.leader);
     int R = (L + 1) % 3;
     int P = (L + 2) % 3; /* third live server to target CLI against (may be follower) */
@@ -43108,15 +43108,9 @@ static void scen_posbalance(void)
                 die("posbalance-ec: twin pbt0: %s", cluster_strerror(rc));
 
         struct meta_volume ev0, ev1, tv0;
-        for (uint64_t t0 = now_ms(); !vol_rec(0, "pbe0", &ev0) || !ev0.leader; usleep(50000))
-            if (now_ms() - t0 > 30000)
-                die("posbalance-ec: pbe0 has no leader");
-        for (uint64_t t0 = now_ms(); !vol_rec(0, "pbe1", &ev1) || !ev1.leader; usleep(50000))
-            if (now_ms() - t0 > 30000)
-                die("posbalance-ec: pbe1 has no leader");
-        for (uint64_t t0 = now_ms(); !vol_rec(0, "pbt0", &tv0) || !tv0.leader; usleep(50000))
-            if (now_ms() - t0 > 30000)
-                die("posbalance-ec: pbt0 has no leader");
+        await_led(0, "pbe0", 0, 60000, &ev0);
+        await_led(0, "pbe1", 0, 60000, &ev1);
+        await_led(0, "pbt0", 0, 60000, &tv0);
         int L0 = server_of(ev0.leader), L1 = server_of(ev1.leader), Lt = server_of(tv0.leader);
         for (uint64_t t0 = now_ms(); !vol_rec(L0, "pbe0", &ev0); usleep(50000))
             if (now_ms() - t0 > 30000)
@@ -43276,7 +43270,10 @@ static void scen_posbalance(void)
         for (uint64_t t0 = now_ms(); (rc = vol_add(0, cvnames[i], 3, &vn)) != 0; usleep(100000))
             if (rc != CLUSTER_ERR_NOTLEADER || now_ms() - t0 > 30000)
                 die("posbalance-cap: vol_add %s: %s", cvnames[i], cluster_strerror(rc));
-        await_isr(0, cvnames[i], 3, 30000, "posbalance-cap full ISR");
+    }
+    for (int i = 0; i < CAP_VOLS; i++) { /* a copy that is out of its ISR pauses the balancer */
+        struct meta_volume cv;
+        await_led(0, cvnames[i], 3, 30000, &cv);
     }
 
     start(3);
@@ -43661,12 +43658,8 @@ static void scen_adopt(void)
         die("adopt: vol_add twin: %s", cluster_strerror(rc));
 
     struct meta_volume mv, mt;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "ad42", &mv) || !mv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("adopt: no leader for ad42");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "adtwin", &mt) || !mt.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("adopt: no leader for adtwin");
+    await_led(0, "ad42", 0, 60000, &mv);
+    await_led(0, "adtwin", 0, 60000, &mt);
     await_isr(0, "ad42", (int)mv.nrep, 30000, "adopt: ad42 ISR full");
     await_isr(0, "adtwin", (int)mt.nrep, 30000, "adopt: adtwin ISR full");
 
@@ -47473,8 +47466,7 @@ static void scen_statever(void)
     await_isr(0, "sv", 3, 30000, "sv ISR=3");
 
     struct meta_volume mv;
-    if (!vol_rec(0, "sv", &mv))
-        die("statever: no record of sv");
+    await_led(0, "sv", 3, 30000, &mv);
     int L = server_of(mv.leader);
     if (L < 0 || L > 2)
         die("statever: unexpected leader %u", mv.leader);
@@ -47670,9 +47662,7 @@ static void scen_clock(void)
             die("clock: vol_add_ec cecv (2+1): %s (%s)", cluster_strerror(rc), etxt);
     }
     struct meta_volume mvec;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "cecv", &mvec) || !mvec.leader; usleep(100000))
-        if (now_ms() - t0 > 20000)
-            die("clock: missing cecv record");
+    await_led(0, "cecv", 0, 60000, &mvec);
     int vec_nonholder = -1;
     for (int i = 0; i < 3; i++) {
         int holds = 0;
@@ -51194,11 +51184,13 @@ static void scen_restoreec(void)
          usleep(100000))
         if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
             die("Cluster A add ecvol (4+2): %s (%s)", cluster_strerror(rc), text);
-    await_isr(0, "ecvol", 3, 30000, "Cluster A ecvol ISR 3");
-
+    /* from a leader that leads: through a server that has lost the leadership the writes below are forwarded, and the
+     * oracle's reads answered by its own copy (TSDB_REPLICA_READS=1), which may not have the last of them yet */
+    struct meta_volume va0;
+    await_led(0, "ecvol", 3, 30000, &va0);
     int la = find_vol_leader_idx(0, "ecvol", 0, 7, &vnum_ec);
-    if (la < 0)
-        die("Cluster A ecvol leader not found");
+    if (la < 0 || la != server_of(va0.leader))
+        die("Cluster A ecvol leader not found (server %d, the record names node %" PRIu32 ")", la, va0.leader);
 
     tsdbc *ca = client(la);
     tsdbc_set_retry(ca, 30000);
@@ -51246,12 +51238,15 @@ static void scen_restoreec(void)
             (rc = tsdbc_insert_series_values(ca, sid_cnt, ts_c, &v_cnt, 100)) != 0 ||
             (rc = tsdbc_flush(ca)) != 0)
             die("Cluster A batch %d insert/flush: %s", b, tsdbc_strerror(rc));
+        /* A range delete inside day0, of rows of the first batch, that settles as well: between the batches, so that
+         * the second one's part lies above its tombstones and the two merge. After the last batch it could come behind
+         * the settle of the day: a part of nothing but tombstones above an object is no merge's input and is never
+         * settled (parts without granules are not; a re-encode takes it), so it stayed young for the whole wait. */
+        if (b == 0 && ((rc = tsdbc_delete_range(ca, sid_temp, day0 + 20000LL, day0 + 50000LL)) != 0 ||
+                       (rc = tsdbc_flush(ca)) != 0))
+            die("Cluster A delete_range/flush: %s", tsdbc_strerror(rc));
         usleep(500000);
     }
-    /* Apply a range delete inside settled day0 and flush it so it settles cleanly too. */
-    if ((rc = tsdbc_delete_range(ca, sid_temp, day0 + 20000LL, day0 + 50000LL)) != 0 ||
-        (rc = tsdbc_flush(ca)) != 0)
-        die("Cluster A delete_range/flush: %s", tsdbc_strerror(rc));
 
     /* Wait for day0 & day1 to settle into >= 2 .ec parts with ZERO young .part files left. */
     for (uint64_t t0 = now_ms(); ecb_ec_parts(la, vnum_ec) < 2; usleep(200000))
