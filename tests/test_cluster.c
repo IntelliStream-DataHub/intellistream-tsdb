@@ -13439,8 +13439,12 @@ static uint64_t repl_fence_of(int i, uint32_t number)
 static void crash_promo(int promote)
 {
     scenario(promote == 2 ? "deposecrash" : promote ? "promotecrash" : "fencecrash");
+    /* only a demotion passes it, but the setup may have one: await_led hands back a lead that moved while fc opened */
+    static char trig[PATH_MAX + 96], at[PATH_MAX + 160];
+    snprintf(trig, sizeof trig, "%s/depose_now", base);
+    snprintf(at, sizeof at, "TSDB_CRASH_AT=depose-before-reopen:1@!%s", trig);
     for (int i = 0; i < 3; i++) {
-        penv[i] = promote == 2 ? "TSDB_CRASH_AT=depose-before-reopen" : NULL; /* only a demotion passes it */
+        penv[i] = promote == 2 ? at : NULL;
         start(i);
     }
     init_cluster(0, 600);
@@ -13490,6 +13494,7 @@ static void crash_promo(int promote)
     if (promote == 2) {
         /* paused past its lease and node_timeout, the leader is promoted away; resumed, it is deposed and stops
          * between the close of its writer and the open as a replica; restarted, it opens as a replica and rejoins */
+        touch_file(trig);
         pause_server(L, 1);
         uint64_t t1 = now_ms();
         while (!(vol_rec(Q, "fc", &v) && v.epoch > e0 && v.leader != ids[L])) {
@@ -26426,9 +26431,13 @@ static void scen_transferstale(void)
 static void tr_kill(int ready)
 {
     scenario(ready ? "transferkill-ready" : "transferkill");
+    /* armed once the setup is over: await_led hands back a lead that moved while tv opened, with a transfer */
+    static char trig[PATH_MAX + 96], at[PATH_MAX + 160];
+    snprintf(trig, sizeof trig, "%s/ready_now", base);
+    snprintf(at, sizeof at, "TSDB_CRASH_AT=transfer-ready:1@!%s", trig);
     if (ready)
         for (int i = 0; i < 3; i++)
-            penv[i] = "TSDB_CRASH_AT=transfer-ready";
+            penv[i] = at;
     init_transfer_wait_ms = ready ? 0 : 5000;
     struct tr_run x;
     tr_setup(&x);
@@ -26437,7 +26446,10 @@ static void tr_kill(int ready)
     if (!vol_rec(0, "tv", &v))
         die("no record of tv");
     int L = server_of(v.leader), T = tr_other(L, L == 0 ? 2 : 0), via = tr_other(L, T);
-    if (!ready)
+    const int drains = log_count(L, ": drains (written");
+    if (ready)
+        touch_file(trig);
+    else
         pause_server(T, 1);
     struct tr_async ta = {x.num, ids[T], 0, ""};
     pthread_t th;
@@ -26447,7 +26459,7 @@ static void tr_kill(int ready)
         if (await_exit(L, 30000) < 0)
             die("server %d did not stop at transfer-ready", L);
     } else {
-        await_log_count(L, ": drains (written", 1, 30000);
+        await_log_count(L, ": drains (written", drains + 1, 30000);
         signal_child(pids[L], SIGKILL);
         if (await_exit(L, 5000) < 0)
             die("server %d did not die of SIGKILL", L);
