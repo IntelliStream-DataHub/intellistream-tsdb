@@ -899,7 +899,9 @@ at once; the Raft leader sees the volume reported failed in the next heartbeat a
   its volumes are open, but the one that has all of a volume's rows is elected before that, for want of another. A DOWN
   leader is replaced as soon as somebody else can lead, and that is an ISR member that is up and reports the start of
   its log: a member that only names the volume is still opening it and would answer no fence, so the same server would
-  be elected again at every round (`test_cluster openspin`, `openspin2`; mutants `openspin`, `namedopen`).
+  be elected again at every round. A copy that was found damaged is reported so from the server's start on, before it is
+  open, so that says nothing either; its report has the start of the log once it is open, as a healthy one's has
+  (`test_cluster openspin`, `openspin2`, `openspin3`; mutants `openspin`, `namedopen`, `damagedopen`).
 - **Records reach the open volumes whatever the volume manager is doing** (`feed_main` in `server/cvol.c`). The manager
   opens and closes volumes one after the other, and one open can take minutes. The new records of the volumes that are
   open go to their drivers on a thread of their own: else a server elected leader meanwhile never hears of it and is

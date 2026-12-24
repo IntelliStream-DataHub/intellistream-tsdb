@@ -1925,8 +1925,9 @@ enum cl_mutant {
     CLM_LEASEANYBEAT = 64,    /* a lease counts for a volume whatever the heartbeat that earned it said (leadlate) */
     CLM_FAULTLEASE = 65,      /* a promotion for a failed copy never waits for the old leader's lease, nor holds one back,
                                * although that one leads the volume again (faultback) */
-    CLM_FAULTEARLY = 66       /* nor does one that a new Raft leader begins, although an earlier one may have given the old
+    CLM_FAULTEARLY = 66,      /* nor does one that a new Raft leader begins, although an earlier one may have given the old
                                * leader a lease after its copy worked again (faultraft) */
+    CLM_DAMAGEDOPEN = 70      /* like CLM_NAMEDOPEN for a volume reported DAMAGED, which the start loads before any open (openspin3) */
 };
 
 static int cl_mutant(void);
@@ -2547,6 +2548,7 @@ static int cl_mutant(void)
             : !strcmp(e, "downpass")      ? CLM_DOWNPASS
             : !strcmp(e, "leasenocand")   ? CLM_LEASENOCAND
             : !strcmp(e, "namedopen")     ? CLM_NAMEDOPEN
+            : !strcmp(e, "damagedopen")   ? CLM_DAMAGEDOPEN
             : !strcmp(e, "oldfault")      ? CLM_OLDFAULT
             : !strcmp(e, "grantgiveup")   ? CLM_GRANTGIVEUP
             : !strcmp(e, "leaseunapplied") ? CLM_LEASEUNAPPLIED
@@ -11882,12 +11884,14 @@ static uint64_t leader_deposed(const struct meta_volume *v, uint64_t now, struct
 
 /* 1: the member's report shows that it has the volume open and could lead it. A report names a volume from the moment
  * its directory was looked at, long before a slow open is over, with nothing wrong with it (cvol.c on_report, MV_WAIT);
- * the start of its log is there only while a driver runs it (repld_log_bounds). A DAMAGED one is open too: the scrub
- * that found the damage reads an open volume, and its report leaves the log out. */
+ * the start of its log is there only while a driver runs it (repld_log_bounds), and a DAMAGED one's as well. DAMAGED
+ * itself says nothing: the scrub reads an open volume, but what it found before a restart is loaded at the start
+ * (scrubd_preload_locked) and reported from the first heartbeat on (Specular's D-44, test_cluster openspin3). */
 static int report_open(const struct cluster_vol_report *r)
 {
     return r->health != CL_HEALTH_LOCAL_FAULT &&
-           (r->log_start || r->health == CL_HEALTH_DAMAGED || cl_mutant() == CLM_NAMEDOPEN);
+           (r->log_start || cl_mutant() == CLM_NAMEDOPEN ||
+            (cl_mutant() == CLM_DAMAGEDOPEN && r->health == CL_HEALTH_DAMAGED));
 }
 
 /* 1: this Raft leader itself gave epoch v->epoch to v's leader although it was DOWN, and it is heard: a server that came
