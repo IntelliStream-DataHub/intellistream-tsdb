@@ -1377,7 +1377,8 @@ cgroup, so `nice` does not keep your work out of its way.
   memtable in `flushing` for a retry, and the next `mt_flush` must still flush
   the active memtable after it, or a large insert lands under older memtable
   rows. Parts already listed are never discarded after a failure
-  (`db_add_parts` cannot fail). `test_failstop` and `jepsen --nemesis eio`.
+  (`db_add_parts` cannot fail). `test_failstop` and `jepsen --nemesis eio` (which files may fail and leave the server
+  running: `eio_fails_call_only` in jepsen.c: `tmp_*`, `txn_*` and `CLOCK`).
 - **After a leader's marker there is no plain error** (`leader_marked`, src/replica.c). Once the marker of an operation is
   committed every replica carries it out, whatever the leader does. A leader whose own step then fails (the publish of a
   large insert, delete or replace, a drop's retire, the record or table of RETENTION or CLASSES) fails its engine and

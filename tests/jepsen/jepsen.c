@@ -531,6 +531,16 @@ static bool proc_stopped(pid_t pid)
         closedir(d);
     return stopped;
 }
+/* Which files of a database directory may fail with EIO and leave the server running (docs/design.md, class b): a part
+ * without its name yet (tmp_) and an intent whose name was never synced (txn_) fail just the call, and nothing was
+ * acknowledged on them. CLOCK (retention's "now", src/retention.c) is the third: a store that failed is logged and
+ * "now" stays where it is until one succeeds, which only makes rows expire later; a CLOCK that cannot be made (CLOCK.tmp)
+ * fails the open, so there the server ends. The WAL, MANIFEST, the dictionaries, a volume's META, FNO and the directory
+ * are relied upon by what was acknowledged: the server has to stop. */
+static bool eio_fails_call_only(const char *base)
+{
+    return !strncmp(base, "tmp_", 4) || !strncmp(base, "txn_", 4) || !strcmp(base, "CLOCK");
+}
 static int failstops, eio_problems;
 static int lives_faulty, lives_clean, lives_died_starting; /* servers started under the nemesis, by kind */
 static atomic_bool hung_flag;    /* a request got no answer within the deadline (req_done): the run is ending */
@@ -5124,12 +5134,12 @@ static void *nemesis_thread(void *arg)
                 const char *base = strrchr(failed, '/') ? strrchr(failed, '/') + 1 : failed;
                 /* A file the engine relies on (the WAL, MANIFEST, the dictionaries, a directory) must fail-stop the server. That takes
                  * about 220 ms on a quiet machine and seconds with 16 busy loops on 4 CPUs (an honest loaded run ended on a bound of
-                 * 1 s: a harness bound that load breaks), so the wait for it is EIO_STOP_WAIT_S. An unpublished part (tmp_) or an intent
-                 * (txn_) fails just the call and the server stays: a second is all it is given there. */
+                 * 1 s: a harness bound that load breaks), so the wait for it is EIO_STOP_WAIT_S. An unpublished part (tmp_), an intent
+                 * (txn_) or CLOCK (eio_fails_call_only) fails just the call and the server stays: a second is all it is given there. */
                 bool in_store = tier_n && !strncmp(failed, tier_root, strlen(tier_root)) &&
                                 failed[strlen(tier_root)] == '/';
                 store_eios += in_store;
-                bool survives = in_store || !strncmp(base, "tmp_", 4) || !strncmp(base, "txn_", 4); /* a store's failure stops no server */
+                bool survives = in_store || eio_fails_call_only(base); /* a store's failure stops no server */
                 int64_t fs0 = now_ns();
                 atomic_fetch_add(&nem_inprog, 1); /* the fault is still being carried out until the server has stopped */
                 int stop_wait_s = EIO_STOP_WAIT_S;
@@ -5157,12 +5167,9 @@ static void *nemesis_thread(void *arg)
                                 "to fail\n", failed);
                     }
                 } else {
-                    /* only an unpublished part (tmp_) or an intent whose name was never synced (txn_) fails
-                     * just the call; the WAL, MANIFEST, the dictionaries, a volume's META and the directory are
-                     * relied upon (class b in docs/design.md): fail-stop */
                     /* a file of a store: the store fails (no more puts and deletes, no more settles in this
                      * process, r7-tier) and reads go on: the server is not to stop */
-                    if (!in_store && strncmp(base, "tmp_", 4) && strncmp(base, "txn_", 4)) {
+                    if (!survives) {
                         eio_problems++;
                         fprintf(stderr, "  after EIO on %s the server is still running after %d s\n", failed, EIO_STOP_WAIT_S);
                     }

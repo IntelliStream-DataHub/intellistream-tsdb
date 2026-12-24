@@ -2817,6 +2817,9 @@ jepsen-selftest-3:
 	tests/jepsen/expect.sh valid 'a shim slow to write its mark (an empty name read as a file the server must stop on) made an honest eio run fail' \
 	    env CRASHFS_EIO_ONLY=tmp_ CRASHFS_MARK_SLOW_MS=300 ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis eio --seconds 20 \
 	    --crashfs $(B)/libcrashfs.so || exit 1; \
+	tests/jepsen/expect.sh valid 'an EIO on CLOCK, which stops no server by design (retention waits for the next store), was called a violation' \
+	    env CRASHFS_EIO_ONLY=CLOCK ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis eio --seconds 30 \
+	    --crashfs $(B)/libcrashfs.so || exit 1; \
 	tests/jepsen/expect.sh violation 'it is hung' 'a server that hangs after a power pull (it went unnoticed or was counted as a pull)' \
 	    env JEPSEN_TSDBD=tests/jepsen/hang-tsdbd.sh timeout 300 ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis power \
 	    --seconds 20 --crashfs $(B)/libcrashfs.so || exit 1; \
