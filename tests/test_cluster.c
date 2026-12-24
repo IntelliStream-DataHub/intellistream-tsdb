@@ -1726,6 +1726,19 @@ static int crashpt_child(void)
     crash_point(CP_SERVING);
     return 5; /* the point did not fire */
 }
+/* Two processes armed with one "@!" file, passing the point at the same time (the parent lets them go together): one ends
+ * there, the other finds the file gone and returns. */
+static int crashpt_once_child(const char *spec, const char *go)
+{
+    setenv("TSDB_CRASH_AT", spec, 1);
+    crash_point(CP_CLUSTER_STARTED); /* another point: it arms, and must not take the file */
+    struct stat st;
+    for (uint64_t t0 = now_ms(); stat(go, &st) != 0;)
+        if (now_ms() - t0 > 20000)
+            return 4;
+    crash_point(CP_SERVING);
+    return 5;
+}
 static int crashpt_long_child(void)
 {
     char big[600];
@@ -1761,6 +1774,44 @@ static void scen_exitthreads(void)
             "report at exit)",
             st, CRASH_EXIT_STATUS);
     printf("  a crash point ends with %d beside a finished thread nobody joined\n", CRASH_EXIT_STATUS);
+
+    int twice = 0;
+    for (int round = 0; round < 20; round++) {
+        char file[PATH_MAX + 64], go[PATH_MAX + 64], spec[PATH_MAX + 96];
+        snprintf(file, sizeof file, "%s/crash_once", base);
+        snprintf(go, sizeof go, "%s/crash_go", base);
+        snprintf(spec, sizeof spec, "serving:1@!%s", file);
+        unlink(go);
+        touch_file(file);
+        pid_t p[2];
+        for (int k = 0; k < 2; k++) {
+            if ((p[k] = fork()) < 0)
+                die("fork: %s", strerror(errno));
+            if (p[k] == 0) {
+                execl(self, self, "crashpt-once-child", spec, go, (char *)NULL);
+                _exit(127);
+            }
+        }
+        usleep(20000);
+        touch_file(go);
+        int ended = 0, went_on = 0;
+        for (int k = 0; k < 2; k++) {
+            int s = -1;
+            if (waitpid(p[k], &s, 0) != p[k])
+                die("waitpid: %s", strerror(errno));
+            ended += WIFEXITED(s) && WEXITSTATUS(s) == CRASH_EXIT_STATUS;
+            went_on += WIFEXITED(s) && WEXITSTATUS(s) == 5;
+        }
+        if (ended + went_on != 2 || ended == 0)
+            die("two processes armed with one \"@!\" file: %d ended at the point and %d went on", ended, went_on);
+        twice += ended == 2;
+        if (access(file, F_OK) == 0)
+            die("the crash left its \"@!\" file behind");
+        unlink(go);
+    }
+    if (twice)
+        die("in %d of 20 rounds both processes armed with one \"@!\" file ended at the point", twice);
+    printf("  a crash point armed with \"@!FILE\" in two processes ends one of them, 20 times of 20\n");
 
     /* SEC-03: a long TSDB_CRASH_AT value must clamp say() output to its stack buffer (no stack over-read) */
     int pfd[2];
@@ -18861,7 +18912,7 @@ static void scen_ecgc(void)
     snprintf(penv_all, sizeof penv_all,
              "TSDB_REPLD_TEST=cutlinks,keepall,demotehold "
              "TSDB_ECGC_TEST=orphan_grace_ms=1000,poll_ms=200,lifetime_s=1,crash_before_del=%s,pause_beforedel=%s "
-             "TSDB_CHUNKPEER_TEST=pause_midput=%s TSDB_CRASH_AT=cold-after-marker:1@%s",
+             "TSDB_CHUNKPEER_TEST=pause_midput=%s TSDB_CRASH_AT=cold-after-marker:1@!%s",
              trig_crashdel, trig_pausedel, trig_midput, trig_cold);
 
     for (int i = 0; i < 6; i++) {
@@ -20694,7 +20745,8 @@ static int redund_start_transient(int rc, const char *why)
 static void redund_arm_crash(int n, const char *vol_name, const char *cp_name, const char *trig_path,
                              char penv_buf[7][4 * PATH_MAX + 512], char xa[7][PATH_MAX + 256])
 {
-    /* Restart each voter one by one with TSDB_CRASH_AT=<cp_name>:1@<trig_path>, preserving Raft quorum and volume ISR. */
+    /* Restart each voter one by one with TSDB_CRASH_AT=<cp_name>:1@!<trig_path>, preserving Raft quorum and volume ISR.
+     * "@!": the first to end there takes the file away, so the next Raft leader does not end there as well. */
     struct view v0;
     int via = redund_find_up_srv(n);
     view(via, &v0);
@@ -20712,7 +20764,7 @@ static void redund_arm_crash(int n, const char *vol_name, const char *cp_name, c
         if (cp_name)
             snprintf(penv_buf[s], 4 * PATH_MAX + 512,
                      "TSDB_ECGC_TEST=poll_ms=200,lifetime_s=2 TSDB_CLUSTER_TEST=versions_mixed_file=1 "
-                     "TSDB_CRASH_AT=%s:1@%s",
+                     "TSDB_CRASH_AT=%s:1@!%s",
                      cp_name, trig_path);
         else
             snprintf(penv_buf[s], 4 * PATH_MAX + 512,
@@ -20752,7 +20804,7 @@ static void redund_arm_crash(int n, const char *vol_name, const char *cp_name, c
     }
 }
 
-/* Wait for any of the n servers to exit with status 99 on `cp_name`, unlink trigger, and restart it without crashpt. */
+/* Wait for any of the n servers to exit with status 99 on `cp_name` (it took the trigger away) and restart it without. */
 static int redund_await_crash(int n, const char *cp_name, const char *trig_path, char penv_buf[7][4 * PATH_MAX + 512],
                               char xa[7][PATH_MAX + 256])
 {
@@ -21298,7 +21350,7 @@ static void scen_redund(void)
                  sd);
         snprintf(penv_buf[i], sizeof penv_buf[i],
                  "TSDB_ECGC_TEST=poll_ms=200,lifetime_s=2 TSDB_CLUSTER_TEST=versions_mixed_file=1 "
-                 "TSDB_CRASH_AT=conv-record:1@%s",
+                 "TSDB_CRASH_AT=conv-record:1@!%s",
                  rec_trig);
         penv[i] = penv_buf[i];
         xargs[i] = xa[i];
@@ -34113,12 +34165,12 @@ static void scen_ecwhole(void)
         pbuf[i][0] = 0;
         if (i == S && voter_srv[i])
             snprintf(pbuf[i], sizeof pbuf[i],
-                     "TSDB_SFILL_TEST=obj_delay_ms=25,pause_after=5:%s TSDB_CRASH_AT=whole-proposed:1@%s",
+                     "TSDB_SFILL_TEST=obj_delay_ms=25,pause_after=5:%s TSDB_CRASH_AT=whole-proposed:1@!%s",
                      pause_file, whole_arm);
         else if (i == S)
             snprintf(pbuf[i], sizeof pbuf[i], "TSDB_SFILL_TEST=obj_delay_ms=25,pause_after=5:%s", pause_file);
         else if (voter_srv[i] && i != V)
-            snprintf(pbuf[i], sizeof pbuf[i], "TSDB_CRASH_AT=whole-proposed:1@%s", whole_arm);
+            snprintf(pbuf[i], sizeof pbuf[i], "TSDB_CRASH_AT=whole-proposed:1@!%s", whole_arm);
         if (pbuf[i][0]) {
             penv[i] = pbuf[i];
             restart_xargs(i, xa[i]);
@@ -40435,12 +40487,12 @@ static void scen_ecbackduring(void)
         pbuf[i][0] = 0;
         if (i == S && voter_srv[i])
             snprintf(pbuf[i], sizeof pbuf[i],
-                     "TSDB_SFILL_TEST=obj_delay_ms=25,pause_after=3:%s TSDB_CRASH_AT=return-set:1@%s",
+                     "TSDB_SFILL_TEST=obj_delay_ms=25,pause_after=3:%s TSDB_CRASH_AT=return-set:1@!%s",
                      pause_s, ret_arm);
         else if (i == S)
             snprintf(pbuf[i], sizeof pbuf[i], "TSDB_SFILL_TEST=obj_delay_ms=25,pause_after=3:%s", pause_s);
         else if (voter_srv[i] && i != V)
-            snprintf(pbuf[i], sizeof pbuf[i], "TSDB_CRASH_AT=return-set:1@%s", ret_arm);
+            snprintf(pbuf[i], sizeof pbuf[i], "TSDB_CRASH_AT=return-set:1@!%s", ret_arm);
         if (pbuf[i][0]) {
             penv[i] = pbuf[i];
             restart_xargs(i, xa[i]);
@@ -44830,7 +44882,7 @@ static void scen_salvage(void)
         xargs[i] = xa3[i];
         snprintf(penv3[i], sizeof penv3[i],
                  "TSDB_SETTLE_HOLD=%s TSDB_ECGC_TEST=poll_ms=200,lifetime_s=0 "
-                 "TSDB_CRASH_AT=salvage-after-marker:1@%s",
+                 "TSDB_CRASH_AT=salvage-after-marker:1@!%s",
                  hold3, ctrig);
         penv[i] = penv3[i];
         start(i);
@@ -55259,6 +55311,8 @@ int main(int argc, char **argv)
 #ifdef __linux__
     if (argc == 2 && !strcmp(argv[1], "crashpt-child"))
         return crashpt_child();
+    if (argc == 4 && !strcmp(argv[1], "crashpt-once-child"))
+        return crashpt_once_child(argv[2], argv[3]);
     if (argc == 2 && !strcmp(argv[1], "crashpt-long-child"))
         return crashpt_long_child();
 #endif

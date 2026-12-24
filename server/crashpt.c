@@ -3,8 +3,10 @@
 #include "crashpt.h"
 
 #ifdef TSDB_TEST_HOOKS
+#include <errno.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +29,7 @@ static pthread_once_t arm_once = PTHREAD_ONCE_INIT;
 static _Atomic long hits;
 static char armed_after[PATH_MAX]; /* "@path": passes count only once this file exists; written once, like armed_id */
 static _Atomic int after_seen;
+static bool armed_once; /* "@!path": the crash takes that file away; written once, like armed_id */
 
 static void say(const char *msg, const char *name, long n)
 {
@@ -51,6 +54,10 @@ static void arm_from_env(void)
     char *at = strchr(spec, '@');
     if (at) {
         *at = 0;
+        if (at[1] == '!') {
+            armed_once = true;
+            at++;
+        }
         if (!at[1]) {
             say("empty trigger path in TSDB_CRASH_AT, exiting with status 2: ", spec, 0);
             _exit(2);
@@ -108,6 +115,9 @@ void crashpt_slow(enum crash_point_id id)
     }
     long h = atomic_fetch_add(&hits, 1) + 1;
     if (h != armed_n)
+        return;
+    /* one crash per file: unlink gives it to one process, and a process that finds it gone runs on (its pass is spent) */
+    if (armed_once && unlink(armed_after) != 0 && errno == ENOENT)
         return;
     char line[200];
     int len = snprintf(line, sizeof line, "tsdbd: crash point %s (hit %ld): exiting with status %d\n",
