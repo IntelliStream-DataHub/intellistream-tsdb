@@ -8908,6 +8908,7 @@ static int check_limits(int nodes_n, const char *dir)
 int main(int argc, char **argv)
 {
     int64_t wall_t0 = now_ms();
+    unsigned long long ct_drops0 = th_conntrack_drops();
     signal(SIGPIPE, SIG_IGN);
     int self_replicas = 0, self_checker = 0, nodes_set = 0, workload_set = 0;
     int opt_release_set = 0, opt_release_check = 0, opt_release_check_built = 0;
@@ -10058,6 +10059,10 @@ int main(int argc, char **argv)
                nn ? (double)rss_sum / (1024.0 * nn) : 0.0, (double)rss_sum / 1024.0, fd_max,
                nn ? (double)fd_sum / nn : 0.0, (unsigned)atomic_load(&harness_peak_fds));
     }
+    if (th_conntrack_drops() > ct_drops0)
+        printf("machine: the kernel's connection tracking dropped %llu packets during the run (a full table, "
+               "nf_conntrack_max): connections on localhost went unanswered; run fewer jobs at once here\n",
+               th_conntrack_drops() - ct_drops0);
     if (cj_end_check())
         rc = 1;
     if (atomic_load(&unmapped_links)) {

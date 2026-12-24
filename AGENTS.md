@@ -2518,7 +2518,11 @@ cgroup, so `nice` does not keep your work out of its way.
   (the 60 s flapping rule, `--send-timeout`, a client's retry budget), a state that is only promised to come is a
   condition wait with a generous bound, never a tuned number. The watchdog (`tests/watchdog.h`) has a fixed deadline
   (`TH_WATCHDOG_SCALE` gives a CI job more). A red run on an overloaded machine is investigated; CI runs the timing-heavy
-  groups with fewer jobs at once. The jepsen nemesis is judged (`nemesis_check` in
+  groups with fewer jobs at once. A cost that must not depend on the input is checked as a ratio of CPU times in one build
+  (`test_users` `globs_linear`), never in milliseconds. Many network tests at once can fill the kernel's connection tracking
+  table of a machine with a firewall (`nf_conntrack: table full` in dmesg): connections on localhost then go unanswered for
+  tens of seconds; `jepsen_cluster` prints how many packets the kernel dropped during its run (`th_conntrack_drops`), as a
+  pointer and never as an excuse. The jepsen nemesis is judged (`nemesis_check` in
   `tests/jepsen/jepsen.c`, right after the run, before the final state and the history check) from the faults it issued, each
   with its time (a kill, an EIO the shim logged in its mark file, a plug the shim logged in its pull file, a pause...):
   a floor from the time a server was listening (at least a third of an honest rate, never below 3), one in each third of
