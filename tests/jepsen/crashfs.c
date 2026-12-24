@@ -134,7 +134,8 @@
  *    [OFF, OFF + LEN) is flipped (xor 0xff), as a bad page of the page cache would be, the file itself untouched; a
  *    later mapping is the real file. The copy is not connected to the file (a write of the range does not replace it,
  *    unlike a page cache); src/part.c's part_test_private_restore is the model of that for a part.
- * CRASHFS_MUTANT=mdtanyrange, mdtanyfile, mdtrepeat, mdtnoflip plant the bugs that tests/test_crashfs.c `target` catches.
+ * CRASHFS_MUTANT=mdtanyrange, mdtanyfile, mdtrepeat, mdtnoflip plant the bugs that tests/test_crashfs.c `target` catches,
+ * nofort (glibc's fortified open and read names not tracked) the one that `fortified` catches.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -2237,6 +2238,23 @@ int openat(int dirfd, const char *name, int flags, ...)
 int open64(const char *name, int flags, ...) __attribute__((alias("open")));
 int openat64(int dirfd, const char *name, int flags, ...) __attribute__((alias("openat")));
 
+/* glibc's fortified headers (_FORTIFY_SOURCE, on by default in Ubuntu's compiler at -O1 and up) turn an open without a mode
+ * whose flags are not a constant into these, and a read whose buffer's size is known into the _chk forms further down.
+ * Without them such a call passed the shim by: the descriptor was unknown to it, so nothing written there was lost at a
+ * power loss and no EIO ever met it. CLOCK, LOSSY and TIERS of a database that was there already are opened that way
+ * (`writer ? O_RDWR : O_RDONLY`), so on Ubuntu, CI included, their rewrites were never tested. The bug `nofort` leaves
+ * them out again. */
+int __open_2(const char *name, int flags)
+{
+    return mut("nofort") ? real_open(name, flags, 0) : do_open(AT_FDCWD, name, flags, 0, false);
+}
+int __openat_2(int dirfd, const char *name, int flags)
+{
+    return mut("nofort") ? real_openat(dirfd, name, flags, 0) : do_open(dirfd, name, flags, 0, true);
+}
+int __open64_2(const char *name, int flags) __attribute__((alias("__open_2")));
+int __openat64_2(int dirfd, const char *name, int flags) __attribute__((alias("__openat_2")));
+
 static bool fd_is(int fd) /* the entry is there and the descriptor still is the file it was made for */
 {
     struct stat st;
@@ -2472,6 +2490,21 @@ ssize_t pread(int fd, void *buf, size_t n, off_t off)
 }
 
 ssize_t pread64(int fd, void *buf, size_t n, off_t off) __attribute__((alias("pread")));
+
+/* The fortified reads (see __open_2): the same reads, with the check they were made for. */
+ssize_t __read_chk(int fd, void *buf, size_t n, size_t buflen)
+{
+    if (n > buflen)
+        abort();
+    return mut("nofort") ? real_read(fd, buf, n) : read(fd, buf, n);
+}
+ssize_t __pread_chk(int fd, void *buf, size_t n, off_t off, size_t buflen)
+{
+    if (n > buflen)
+        abort();
+    return mut("nofort") ? real_pread(fd, buf, n, off) : pread(fd, buf, n, off);
+}
+ssize_t __pread64_chk(int fd, void *buf, size_t n, off_t off, size_t buflen) __attribute__((alias("__pread_chk")));
 
 /* misdirect mode, a part mapped for reading: sometimes a private copy with one chunk from elsewhere in the file.
  * Mappings of anything else, and every mapping before init loaded the real mmap, go straight through. */

@@ -15,6 +15,11 @@
  * and `reuse-close` each leave one of the shim's three belts alone in the way (crashfs.c, its head). On tmpfs (/tmp here)
  * no inode is reused: the cases then run under /var/tmp, and say SKIPPED where no inode comes back.
  *
+ * `fortified`: glibc's fortified headers call __open_2, __openat_2, __read_chk and __pread_chk where the source says open,
+ * openat, read and pread (Ubuntu's compiler does it by default). The shim did not know those names, so on such a machine a
+ * file opened with flags known only at run time (CLOCK, LOSSY, TIERS) was outside every power loss and EIO. The cases call
+ * the four by name, whatever this file is compiled with.
+ *
  * `differential`: the shim gives back the directory operations that no power loss can ask for any more (compact_dops). One
  * retired too many makes a power loss undo less than a real one could, and every crash test that runs under the shim would
  * go on passing. So random sequences of file and directory calls run twice, once with a shim that compacts at every operation
@@ -80,8 +85,11 @@ static int child_manyfiles(const char *dir);
 static int child_oldname(const char *dir);
 static int child_manyops_undo(const char *dir);
 static int child_target(const char *dir, const char *how);
+static int child_fortified(const char *file, const char *how);
 static int child(const char *file, const char *how)
 {
+    if (!strncmp(how, "fort-", 5))
+        return child_fortified(file, how);
     if (!strncmp(how, "reuse", 5))
         return child_reuse(file, how);
     if (!strncmp(how, "rmdir", 5))
@@ -1467,6 +1475,115 @@ static void target(const char *top)
     remove_tree(sub);
 }
 
+/* The functions behind glibc's fortified open, openat, read and pread, by name (declared here: the headers show them only
+ * to a fortified build). */
+#ifdef __GLIBC__
+extern int __open_2(const char *name, int flags);
+extern int __openat_2(int dirfd, const char *name, int flags);
+extern ssize_t __read_chk(int fd, void *buf, size_t n, size_t buflen);
+extern ssize_t __pread_chk(int fd, void *buf, size_t n, off_t off, size_t buflen);
+
+#define FORT_BLOCKS 64
+
+/* fort-open, fort-openat: a synced file of 'A' opened again through the fortified call and rewritten with 'B', no sync: the
+ * power loss at exit takes the rewrite back. fort-read, fort-pread: a file whose every 512-byte block has a byte of its own,
+ * read back through the fortified call in misdirect mode with a fault at every read: 7 when some block came from elsewhere,
+ * 8 when all were right (the shim never saw the reads). */
+static int child_fortified(const char *file, const char *how)
+{
+    bool opens = !strcmp(how, "fort-open") || !strcmp(how, "fort-openat");
+    if (make_synced_file(file, 'A') != 0)
+        return 3;
+    char d[PATH_MAX], b[512];
+    snprintf(d, sizeof d, "%s", file);
+    *strrchr(d, '/') = '\0';
+    if (sync_dir(d) != 0)
+        return 4;
+    volatile int flags = O_RDWR; /* what the compiler cannot see: here only the names matter */
+    int fd = !strcmp(how, "fort-open") ? __open_2(file, flags) : __openat_2(AT_FDCWD, file, flags);
+    if (fd < 0)
+        return 5;
+    if (opens) {
+        memset(b, 'B', sizeof b);
+        return pwrite(fd, b, sizeof b, 0) == (ssize_t)sizeof b ? 7 : 6;
+    }
+    int wrong = 0;
+    for (int i = 0; i < FORT_BLOCKS; i++) {
+        memset(b, i + 1, sizeof b);
+        if (pwrite(fd, b, sizeof b, (off_t)i * 512) != (ssize_t)sizeof b)
+            return 6;
+    }
+    /* the writes above may have been misdirected as well: what counts is what the file holds, read past the shim */
+    for (int i = 0; i < FORT_BLOCKS; i++) {
+        char want[512];
+        ssize_t w = syscall(SYS_pread64, fd, want, sizeof want, (off_t)i * 512), g;
+        if (!strcmp(how, "fort-read"))
+            g = lseek(fd, (off_t)i * 512, SEEK_SET) < 0 ? -1 : __read_chk(fd, b, sizeof b, sizeof b);
+        else
+            g = __pread_chk(fd, b, sizeof b, (off_t)i * 512, sizeof b);
+        if (g != w || g <= 0)
+            return 6;
+        wrong += memcmp(b, want, (size_t)g) != 0;
+    }
+    return wrong ? 7 : 8;
+}
+
+/* One case under the shim, `mutant` planted in it (or ""): true when the shim did its work. */
+static bool fortified_one(const char *top, const char *how, const char *mutant)
+{
+    bool opens = !strcmp(how, "fort-open") || !strcmp(how, "fort-openat");
+    char dir[PATH_MAX + 64], f[PATH_MAX + 80], mut[64], log[PATH_MAX + 96];
+    snprintf(dir, sizeof dir, "%s/%s-%s", top, how, *mutant ? mutant : "honest");
+    if (mkdir(dir, 0755) != 0)
+        return false;
+    snprintf(f, sizeof f, "%s/f", dir);
+    snprintf(mut, sizeof mut, "CRASHFS_MUTANT=%s", mutant);
+    snprintf(log, sizeof log, "CRASHFS_MD_LOG=%s.log", dir);
+    int k = 0;
+    more_env[k++] = mut;
+    if (!opens) {
+        more_env[k++] = "CRASHFS_MODE=misdirect";
+        more_env[k++] = "CRASHFS_MD_RATE=1";
+        more_env[k++] = log;
+    }
+    more_env[k] = NULL;
+    int rc = run_ext(dir, f, how, "0", 0, false, 1, -1, true);
+    more_env[0] = NULL;
+    bool ok = rc == 7;
+    if (opens) {
+        char got[512];
+        int fd = open(f, O_RDONLY);
+        ok = ok && fd >= 0 && pread(fd, got, sizeof got, 0) == (ssize_t)sizeof got;
+        for (size_t i = 0; ok && i < sizeof got; i++)
+            ok = got[i] == 'A'; /* what was synced: the unsynced rewrite is gone */
+        if (fd >= 0)
+            close(fd);
+    }
+    remove_tree(dir);
+    if (!ok && !*mutant)
+        fprintf(stderr, "fortified %s: the call passed the shim by (the child ended with status %d)\n", how, rc);
+    return ok;
+}
+
+static void fortified(const char *top)
+{
+    static const char *hows[] = {"fort-open", "fort-openat", "fort-read", "fort-pread"};
+    char sub[PATH_MAX + 16];
+    snprintf(sub, sizeof sub, "%s/fortified", top);
+    CHECK(mkdir(sub, 0755) == 0);
+    for (size_t i = 0; i < sizeof hows / sizeof *hows; i++) {
+        CHECK(fortified_one(sub, hows[i], ""));
+        bool caught = !fortified_one(sub, hows[i], "nofort");
+        printf("fortified: the planted bug nofort is %s under %s\n", caught ? "noticed" : "NOT noticed", hows[i]);
+        CHECK(caught);
+    }
+    remove_tree(sub);
+}
+#else
+static int child_fortified(const char *file, const char *how) { return (void)file, (void)how, 3; }
+static void fortified(const char *top) { (void)top; } /* another C library has no such names */
+#endif
+
 static void differential(const char *scratch)
 {
     enum { WORKERS = 4 };
@@ -1559,6 +1676,7 @@ int main(int argc, char **argv)
     many_ops(dir);
     at_the_limits(dir);
     target(dir);
+    fortified(dir);
     differential(dir);
     char cmd[PATH_MAX + 16];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);

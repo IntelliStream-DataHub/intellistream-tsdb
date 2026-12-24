@@ -1011,11 +1011,24 @@ typedef struct cw {
     _Atomic bool *stop;
     int last, errs;
 } cw;
+/* The writers go on while the settle encodes, and every write is a part of its own: nothing here merges them. On a fast
+ * scratch directory they made more than the 3000 parts a partition may have (db_partcap: UNAVAILABLE, which is right)
+ * within the hook's two waits. So a writer that finds this many listed waits until the swap has taken them, or the end. */
+enum { CW_PARTS = 1000 };
+static bool cw_full(eng *db)
+{
+    pthread_mutex_lock(&db->lock);
+    bool full = db->nparts >= CW_PARTS;
+    pthread_mutex_unlock(&db->lock);
+    return full;
+}
 static void *cw_run(void *a)
 {
     cw *c = a;
     for (int v = 1; !atomic_load(c->stop) || v < 4; v++) {
         int rc = 0;
+        while (!atomic_load(c->stop) && cw_full(c->db))
+            msleep(1);
         int64_t ts[40];
         float val[40];
         for (int i = 0; i < 40; i++)
