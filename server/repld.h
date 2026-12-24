@@ -31,6 +31,12 @@ int repld_failed(uint32_t v);
  * is reopened as a replica (design-cluster.md 6.3, 7.1). */
 int repld_leading(uint32_t v, uint64_t *epoch);
 /* (repld_leading: 1 the writer, 2 promoting to *epoch, 0 neither, -1 no such volume) */
+/* repld_leading, and when the first heartbeat was built that told the Raft leader so (*beat; 0: none has yet). Only a
+ * lease that this heartbeat or a later one earned counts for the volume (cluster_lease_covers, cvol_why). */
+int repld_led(uint32_t v, uint64_t *epoch, uint64_t *beat);
+/* repld_leading for a heartbeat built at beat_ns (0: this report is not sent to anybody). `failed`: it reports the
+ * copy failed, and a new leader is made without waiting for this one's lease: the volume has none from here on. */
+int repld_led_report(uint32_t v, uint64_t *epoch, uint64_t beat_ns, int failed);
 /* R9 (r9-return, D13/D16): this replica/leader's retained log_start (>= 1) and durable log_end for volume v. 0 or -1. */
 int repld_log_bounds(uint32_t v, uint64_t *log_start, uint64_t *log_end);
 /* Volume v's engine failed (eng_fail): 1 when the driver holds v (it stops and quiesces it, the process goes on, D13),

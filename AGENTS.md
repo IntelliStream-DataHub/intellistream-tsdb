@@ -574,11 +574,12 @@ cgroup, so `nice` does not keep your work out of its way.
   `oldsender`, `TSDB_CLUSTER_TEST hold_recs_file`, mutants `stampdeposed appendanyleader`). The epoch history
   in memory (`rv->hist`, under `rv->mu`) has every epoch of the log, however many; a floor handed to the engine goes through
   `floor_told` (`test_cluster manyepochs`, knob `histcap=N`: how many epochs REPL stores, mutant `histdrop`). `TSDB_REPLD_MUTANT` and `TSDB_REPLD_TEST` are its test hooks, `TSDB_REPLD_TRACE=1` logs the core's and the cursors' state every 2 s
-  (`make repld-mutants`); `test_cluster replicate|replindet|replfail` its end-to-end tests. Four knobs of TSDB_REPLD_TEST
+  (`make repld-mutants`); `test_cluster replicate|replindet|replfail` its end-to-end tests. Five knobs of TSDB_REPLD_TEST
   hold a situation for as long as a file of that name is in the server's directory, so that a scenario never depends on
   how fast the machine is: `steadysend`, `steadycommit` (a learner's ACKs stop one short of the commit point until it is
   held for the learner; `rejoinsteady`), `fetchhold` (no FETCH goes out; `replicate`), `demotehold` (a deposed writer's
-  engine stays open, 60 s at most; `ecgc`). A new knob that needs a moment to last works this way. `server/fwd.[ch]`: the forwarding links' transport (S2-2), a peerlink of its own on every member with link kinds
+  engine stays open, 60 s at most; `ecgc`), `promotehold` (a new leader is held before its reopen as the writer, 60 s at
+  most; `leadlate`). A new knob that needs a moment to last works this way. `server/fwd.[ch]`: the forwarding links' transport (S2-2), a peerlink of its own on every member with link kinds
   FWD (3) and FWDQ (4) to every other member (`server/fwd_cluster.c` keeps them to the metadata copy's members), per frame
   NEVER_WRITTEN (no byte reached the socket: `plink_sendv` tracked) or WRITTEN, replies only from the connection the frame
   went on, CREDIT for streamed query replies (a chunk beyond it ends the connection); `test_peerlink kinds|toobig|written|wbcut|fwdstall|fwd|fwdgrow|fwdredial|fwdslow|fwdstream|fwdover`
@@ -640,7 +641,12 @@ cgroup, so `nice` does not keep your work out of its way.
   volume goes on serving the others); `grantlate`: a promotion whose grant is proposed has no time limit, since the grant may
   commit however late: it ends when the entry is applied or with the Raft term (`promo.index`, `promote_duty`), and
   holds the old leader's lease back till then (`transfergrant` for a transfer); `leaseterm`: a Raft leader gives no lease before
-  it has applied an entry of its own term (`lease_to_give`); `forcestale`: a Raft leader answers `volume force-leader` with CLUSTER_ERR_STATE, "try
+  it has applied an entry of its own term (`lease_to_give`); `leadlate`, `faultback`: a read lease counts for a volume only if
+  the heartbeat that earned it, or an earlier one of the same leadership, said that this server leads it
+  (`repld_led_report`, `cluster_lease_covers`; ask `cvol_why`, `cvol_led_leased` or `cvol_lead_leased` about a cluster volume, never
+  `cluster_lease_valid` alone), and a promotion for a failed copy waits for the lease of an old leader that reports it leads
+  again (`promo_leads_again`), and for every lease while the Raft leader is newer than one lease (`promo_fault_passes`,
+  `faultraft`: its predecessor may have given one after the last report that it heard itself); `forcestale`: a Raft leader answers `volume force-leader` with CLUSTER_ERR_STATE, "try
   again", until it has applied an entry of its term, its record being behind its log till then, made with
   `TSDB_CLUSTER_TEST hold_apply_file`: no batch applied while `<state-dir>/holdapply` exists). The metadata state (NODE, IDENT,
   `raft/`, snapshot, `copy`, `retired`) lives in `--state-dir` on a local file system; log syncs and snapshot writes run on a disk worker thread (`dw_*`), never on
@@ -1431,13 +1437,16 @@ cgroup, so `nice` does not keep your work out of its way.
   wait under one of them stops the volume for good. A new operation that appends a marker for a client needs both
   (`leader_outcome` does the second for the dictionaries); an idempotent write keeps its session locked until it is
   answered, and one whose session record says "done" is answered by `leader_seen`, never "done" below `min_isr`.
+  A write that finds nothing to change and logs nothing (a delete of no rows without a session, a lossy setting that is
+  there already) is answered by `leader_unlogged`, asked after the look at the data: like a read, only under a lease that
+  counts for the volume (`jr_ops.read_probe`), since no replica vouches for it (`test_cluster leadlate`).
   `jr_markers` notes by itself; `jr_markers_append` / `jr_markers_wait` do not, because their callers work in the
   background, but for a salvage, whose operator is told "dropped" or "restored" (`salv_answer` in src/ecsalvage.c).
   Whatever a server's stop joins before `repld_stop` must not wait for either point by itself: nothing moves them once
   the cluster thread is gone (`repld_end_waits`, called by `cvol_stop` while a salvage runs and by `conv_stop` for a
   conversion's step).
   `test_replica` `case_leader_answers` (`TEST_REPLICA_ANSWERS=1` alone; every kind of operation; mutants `onepoint
-  answerheld batchanswer seenheld`), `test_eccold --case salvage` (mutant `salvageanswer`), `test_cluster minisr`,
+  answerheld batchanswer seenheld unloggedok`), `test_eccold --case salvage` (mutant `salvageanswer`), `test_cluster minisr`,
   `divergeheld`, `salvage` (step 11: the stop; mutant `salvagestop`).
 - **Volumes** are added only by an operator (`tsdb <dir> volume add`, `tsdb_volume_add[_dir]`) or by embedded
   `tsdb_series_at` with `create_volumes` (tsdbd and the CLI set it to 0: a client naming an unknown path gets

@@ -758,7 +758,7 @@ test-units-h4:
 	$(MUT) --name test_replica --list "b0off leaderlinknosync notfoundsealed nosweep linkbyname leadernoprune nocutgen dropunheld rowsholdmu promotenoapplymu replicadropsfloor replaykeptearly" -- ./$(B)/test_replica --mutant @M@ @D@
 	TEST_REPLICA_ATOMIC_ONLY=1 $(MUT) --name test_replica --rc 1 --grep 'CHECK failed: atomic_load\(&r\.bad\)' --list "applysplit" -- ./$(B)/test_replica --mutant @M@ @D@ # case N: a row record made visible in two steps must be seen half
 test-units-h5:
-	TEST_REPLICA_ANSWERS=1 $(MUT) --name test_replica --rc 1 --grep '^LA: ' --list "onepoint answerheld batchanswer seenheld" -- ./$(B)/test_replica --mutant @M@ @D@ # below min_isr only the answers wait, and with no lock
+	TEST_REPLICA_ANSWERS=1 $(MUT) --name test_replica --rc 1 --grep '^LA: ' --list "onepoint answerheld batchanswer seenheld unloggedok" -- ./$(B)/test_replica --mutant @M@ @D@ # below min_isr only the answers wait, and with no lock; a write that logs nothing is judged like a read
 	TEST_REPLICA_MARKED=1 $(MUT) --name test_replica --rc 1 --grep '^(LM|LP): |CHECK failed' --list "leadposleft markedgoeson markedrc preparelate manifestrc" -- ./$(B)/test_replica --mutant @M@ @D@ # what a leader does when a step after (or before) its marker fails
 	$(MUT) --name test_replica --list "leaderpruneall notelate switchunattached freshunattached replicadropsfiles replaystartlog replaystarthigh replaystartunsaved replayleadnofloor replayopennone replayopennofloor roseqtails roonetail ropendropflush droplatesave" -- ./$(B)/test_replica --mutant @M@ @D@
 test-units-i:
@@ -912,7 +912,7 @@ CLUSTER_SCEN_1 := secret relay initcrash dirsync exitthreads install reseed torn
     powersnap life copyback voterstale snapmove dirsyncshared installshared powervote pendshared copyfault volumes \
     volrefuse snapversion links fwdlinks replicate replindet replfail replflip replepoch repldesc drvcheck replmeta replbulk failover failoverhb failoverkeep manyepochs fencecrash \
     promotecrash deposecrash pause promoteslow openread openreadlead
-CLUSTER_SCEN_2 := jointpause loopstall leasestale staleraft resign refused cut cuthold deposetail lateappend readdepose oneway oneway2 grantlate leaseterm ownlease downlease oldfault cutstuck silentlead openlease openfeed openspin openspin2 manystuck \
+CLUSTER_SCEN_2 := jointpause loopstall leasestale staleraft resign refused cut cuthold deposetail lateappend readdepose oneway oneway2 grantlate leaseterm leadlate faultback faultraft ownlease downlease oldfault cutstuck silentlead openlease openfeed openspin openspin2 manystuck \
     noowner forceheld forcedown forceback forcestale isr topology copyhold movedself route forward fwdseries fwdseriesstrict fwdlease fwddepose \
     fwdload fwdqcap viabench ccstress minisr minisrconv closegone writersync shipstall keepcap snapxfer snaplarge snapnospace \
     snapbusy snapsrckill snaplost snapstall rejoin rejoinsteady rejoinslow tickwall rejoinlate keepfloor \

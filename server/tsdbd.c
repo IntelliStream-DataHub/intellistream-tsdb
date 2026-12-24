@@ -1072,8 +1072,9 @@ static void vol_health(size_t v, uint8_t *health, uint8_t *reason, int64_t *sinc
     if (cw >= 0) {
         *health = TSDB_HEALTH_UNAVAILABLE;
         *reason = (uint8_t)cw;
-        if (cw == TSDB_WHY_UNREACHABLE)
-            *retry_ms = 200;
+        if (cw == TSDB_WHY_UNREACHABLE) /* with a lease, but none for this volume: led since a moment ago (cvol_why), and
+                                         * the heartbeat that says so is on its way */
+            *retry_ms = cluster_lease_valid() ? 20 : 200;
         return;
     }
     int d = dom_of(v);
@@ -3826,7 +3827,7 @@ static int cvol_refuse_ids_ex(const tsdb_sid *ids, size_t n, bool check_full, bo
             }
         if (dup)
             continue;
-        if (cvol_why(last) >= 0) {
+        if (cvol_why_write(last) >= 0) {
             unav_vol = (uint16_t)last;
             return TSDB_ERR_UNAVAILABLE;
         }
@@ -3902,7 +3903,7 @@ static int cvol_lease_refuse_ids(const tsdb_sid *ids, size_t n)
         return 0;
     uint64_t gen = cluster_lease_gen();
     bool lease = cluster_lease_valid(), led = false;
-    uint64_t tok = lease && !lguard.on ? lguard_tok(TSDB_VOL_ANY, ids, n, &led) : 0; /* before cvol_why: lguard */
+    uint64_t tok = !lguard.on ? lguard_tok(TSDB_VOL_ANY, ids, n, &led) : 0; /* before cvol_why: lguard */
     uint16_t seen[64];
     size_t ns = 0;
     uint32_t last = UINT32_MAX;
@@ -3928,7 +3929,7 @@ static int cvol_lease_refuse_ids(const tsdb_sid *ids, size_t n)
         if (ns < sizeof seen / sizeof seen[0])
             seen[ns++] = (uint16_t)last;
     }
-    if (lease && !lguard.on) {
+    if (!lguard.on) { /* whatever `lease` was above, as in handle() */
         lguard = (__typeof__(lguard)){.on = true, .led = led, .gen = gen, .tok = tok, .vol = TSDB_VOL_ANY, .ids = ids,
                                       .n = n};
         read_stall();
@@ -4640,7 +4641,7 @@ static void handle_in(req *r)
         reply_error(c, r->id, r->op, rc);
         return;
     }
-    if (unav_vol != TSDB_VOL_ANY && unav_write && cvol_active() && cvol_why(unav_vol) >= 0) {
+    if (unav_vol != TSDB_VOL_ANY && unav_write && cvol_active() && cvol_why_write(unav_vol) >= 0) {
         reply_error(c, r->id, r->op, TSDB_ERR_UNAVAILABLE); /* a write to a cluster volume this server does not lead */
         return;
     }
@@ -4668,8 +4669,8 @@ static void handle_in(req *r)
         uint64_t gen = cluster_lease_gen();
         bool lease = cluster_lease_valid(), led = false, rd = !(auth_ops[r->op].need & R_MUTATE);
         /* the leadership before cvol_why judges it: a deposal in between changes it, and the read is refused */
-        uint64_t tok = lease && rd ? lguard_tok(unav_vol, NULL, 0, &led) : 0;
-        int cw = cvol_why(unav_vol);
+        uint64_t tok = rd ? lguard_tok(unav_vol, NULL, 0, &led) : 0;
+        int cw = rd ? cvol_why(unav_vol) : cvol_why_write(unav_vol);
         if (cw >= 0 && !(cw == TSDB_WHY_FENCED && lease && cvol_replica_reads())) {
             /* a volume still opening (RECOVERING): its engine may be open already, as a replica at REPL's floor, before
              * the manager marks it open, and a restarted leader's floor lies below what it acknowledged (jepsen
@@ -4683,7 +4684,9 @@ static void handle_in(req *r)
             reply_error(c, r->id, r->op, TSDB_ERR_UNAVAILABLE);
             return;
         }
-        if (lease && rd) { /* a write that passed is committed by its replicas */
+        /* A write that passed is committed by its replicas. A read is guarded whatever `lease` was above: cvol_why may
+         * have found one that began since, and with the generation read before it the read is refused (it was not). */
+        if (rd) {
             lguard = (__typeof__(lguard)){.on = true, .led = led, .gen = gen, .tok = tok, .vol = unav_vol};
             read_stall();
         }
@@ -5561,7 +5564,7 @@ static void handle_op(req *r)
             uint32_t owner = 0;
             int vrc = 0;
             if (!route_away(v, false, &owner)) {
-                if (cvol_why(v) >= 0 || repld_isr_short(v)) {
+                if (cvol_why_write(v) >= 0 || repld_isr_short(v)) {
                     vrc = TSDB_ERR_UNAVAILABLE;
                 } else {
                     vrc = cvol_set_retention_all(db, v, limit);
@@ -5936,7 +5939,7 @@ static void handle_op(req *r)
             uint32_t owner = 0;
             int vrc = 0;
             if (!route_away(v, false, &owner)) {
-                if (cvol_why(v) >= 0 || repld_isr_short(v))
+                if (cvol_why_write(v) >= 0 || repld_isr_short(v))
                     vrc = TSDB_ERR_UNAVAILABLE;
                 else
                     vrc = tsdb_lossy_rule_add(db, v, sk, pl ? pat : NULL, &cfg, fl, NULL);
@@ -6353,7 +6356,7 @@ static void handle_op(req *r)
             uint64_t rid = 0;
             int vrc = 0;
             if (!route_away(v, false, &owner)) {
-                if (cvol_why(v) >= 0 || repld_isr_short(v))
+                if (cvol_why_write(v) >= 0 || repld_isr_short(v))
                     vrc = TSDB_ERR_UNAVAILABLE;
                 else
                     vrc = tsdb_summary_rule_add(db, v, sk, pl ? pat : NULL, &pol, fl, &rid);

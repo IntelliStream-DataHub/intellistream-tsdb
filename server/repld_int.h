@@ -145,6 +145,9 @@ struct rvol {
     uint64_t cstall_at, cstall_ms; /* the writer: the commit point and since when it has not moved with writes above it */
     int cstall_said;
     uint64_t epoch_pos;  /* M_PROMOTING: the EPOCH marker's position */
+    uint64_t led_beat_ns; /* the writer: when the first heartbeat was built that says it leads `led_beat_epoch` (0: none
+                           * yet, or the last one said that the copy failed): repld_led */
+    uint64_t led_beat_epoch;
     uint64_t fetch_ms;
     uint64_t fetch_wait_until; /* do_sync back-off while waiting for a missing COMMIT/COLD file (cleared by IN_WAKE/write) */
     char fetch_name[RW_NAME_MAX + 1];
@@ -370,6 +373,7 @@ struct repld_g {
                        * once per name (test_cluster replicate) */
     int demote_hold;  /* TSDB_REPLD_TEST=demotehold: a deposed writer goes on as one, its engine not closed, while
                        * <dir>/demotehold exists (test_cluster ecgc: what its workers still send must be fenced) */
+    int promote_hold; /* TSDB_REPLD_TEST=promotehold: the promotion's reopen waits while <dir>/promotehold exists */
     int no_fetch;     /* TSDB_REPLD_TEST=nofetch: a replica sends no FETCH and says once per name that it withholds it */
     int snap_dial;    /* TSDB_REPLD_TEST=snapdial: the driver also dials every peer's kind 5 (PL_KIND_SNAP) and sends one
                        * frame when it comes up (test_cluster volcmd: the acceptor's row and rsnap_frame) */

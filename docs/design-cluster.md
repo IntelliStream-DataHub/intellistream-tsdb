@@ -1169,7 +1169,8 @@ old leader answered its fence, or reported the volume failed), whatever the memb
 and be given a lease, after it was proposed DOWN (`test_cluster downlease`; 0.13.0 took DOWN for the end), and
 `node_timeout` (3 s) is longer than the lease anyway. The report of a failed volume ends the wait only when it is about
 the leadership that is being replaced: from a server heard within `node_timeout`, and of the record's epoch
-(`vol_reports_fault`). A Raft leader keeps the last heartbeat of every server. One that is elected again, and has not
+(`vol_reports_fault`), and only when nobody can have given that server a lease since (`promo_fault_passes`, below). A
+Raft leader keeps the last heartbeat of every server. One that is elected again, and has not
 heard the server since because the link between the two is broken, may hold a report from before the copy was made again
 and was given the leadership once more, with a lease from the Raft leader in between (`test_cluster oldfault`, mutant
 `oldfault`). A leader whose lease ran out answers reads with UNAVAILABLE and
@@ -1188,6 +1189,39 @@ replica later refuses. So "writes go on while ISRs answer" of §6.7 holds only w
 `test_cluster lease` pauses the Raft leader and checks with timestamped reads that the volume leader answers nothing
 from `lease_ms × (1 − drift)` after it, and that a paused volume leader answers nothing once it comes back while no
 one renews its lease.
+
+**For which volumes a lease counts.** A server has one lease for all its volumes, and the Raft leader judges by the
+heartbeat that asks for it: a server that says it is the leader (`OWNER`) of a volume which the record or a promotion
+gives to another one gets none. A lease therefore says something only about the volumes named in the heartbeat that
+earned it. It counts for volume V, led in epoch E, only if that heartbeat, or an earlier one of the same leadership,
+said that the server leads V (`repld_led_report` notes when it was built, `cluster_lease_covers` compares; `cvol_why`
+refuses the rest with WHY `UNREACHABLE`). Without this rule a server could hold a lease, begin to lead V late, and answer
+reads that nobody had vouched for:
+
+- It was made the leader in E, and its reopen as the writer, or its copy of the record, took seconds. Meanwhile it was
+  fenced and another server became the leader in E + 1. The promotion was over by the time it began to lead, so nothing
+  held a lease back from it any more (`test_cluster leadlate`, mutant `leaseanybeat`).
+- It was made the leader in E and its copy failed before it led. A promotion for a failed copy waits for no lease, since
+  such a copy answers nothing. But it had not led E, so after a restart it might, and it did, while the grant to the next
+  leader was on its way (Specular D-46; `faultback`). Here the Raft leader does its part as well: as soon as the old
+  leader's report says that it leads the volume again, the promotion waits for its lease like any other
+  (`promo_leads_again`, mutant `faultlease`). It can only see what it hears itself. A new Raft leader may have heard the
+  failure and nothing after it, because the link to that server broke, while its predecessor heard the server lead again
+  and gave it a lease. So for the first `lease_ms × (1 + drift)` of its time a Raft leader waits for every old leader,
+  one with a failed copy too, as it does before it takes a server for DOWN (`promo_fault_passes`; `test_cluster
+  faultraft`, mutant `faultearly`). The cost: a copy that fails within that time after a change of the Raft leader gets
+  its successor up to one lease later than before.
+
+A new leader sends the heartbeat that says so at once (`cluster_beat_now`; at most one every 20 ms, however many
+volumes begin), so its first read waits for one round trip to the Raft leader and not for `heartbeat_ms`; a client
+that comes earlier is told to try again after 20 ms. Writes do not wait: any lease of the server lets them through
+(`cvol_why_write`), because the replicas acknowledge them, and a replica that was fenced for a new leader does not
+answer the old one. A write that finds nothing to change, and so logs nothing, is the exception: a delete of a range
+without rows that carries no session, or a compression setting that is the setting already. Its "done" says how the
+volume is, so it is judged like a read once the engine has looked (`leader_unlogged`, `jr_ops.read_probe`): a leader that
+was replaced would else call a row deleted that it had never heard of (`leadlate`; `test_replica` mutant `unloggedok`).
+A heartbeat that reports the copy failed takes the volume out of the lease again. A volume without
+a replication driver has one copy, and nobody can be promoted over it: any lease counts.
 
 Leader reads see every acknowledged write (C7): read-your-writes, and monotonic reads within a session as long as
 the leader does not change. After a failover the new leader has every acknowledged write, so it stays so.

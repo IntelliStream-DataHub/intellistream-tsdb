@@ -784,7 +784,7 @@ static int cp_objlist_collect(void *arg, uint64_t max_version, cp_objlist_build_
         return TSDB_ERR_NOMEM;
 
     /* Post-snapshot leader, lease, epoch, and active-settle re-verification (r9-fill Round-3 follow-up + D10). */
-    bool still_ok = cvol_led(volume) && cluster_lease_valid();
+    bool still_ok = cvol_led_leased(volume);
     if (still_ok) {
         uint64_t post_sv = eccold_active_sv(e);
         if (post_sv != 0 && (max_version == 0 || post_sv < max_version))
@@ -848,11 +848,11 @@ static int cp_objlist_srv(void *arg, uint32_t volume, uint64_t max_version, bool
     if (!db)
         return TSDB_ERR_UNAVAILABLE;
 
-    /* Serve OBJLIST only from the volume's lease-holding leader (cvol_led && cluster_lease_valid) whose copy has
+    /* Serve OBJLIST only from the volume's lease-holding leader (cvol_led_leased) whose copy has
      * already adopted >= max_version (D10 barrier) and has no in-flight settle at stripe_version < max_version.
      * Repeat the leader + lease + version check after db_snapshot so a deposition racing with db_snapshot can never
      * serve an incomplete list. */
-    if (!cvol_led(volume) || !cluster_lease_valid()) {
+    if (!cvol_led_leased(volume)) {
         chunkpeer_objlist_cache_invalidate_vol(volume);
         return TSDB_ERR_UNAVAILABLE;
     }
@@ -997,7 +997,7 @@ static int cp_gcpending_srv(void *arg, uint32_t volume, uint8_t (**oids_out)[16]
     tsdb *db = atomic_load_explicit(&G_db, memory_order_acquire);
     if (!db)
         return TSDB_ERR_UNAVAILABLE;
-    if (!cvol_led(volume) || !cluster_lease_valid())
+    if (!cvol_led_leased(volume))
         return TSDB_ERR_UNAVAILABLE;
     const struct cluster_copy *c = cluster_copy_get();
     if (!c)
@@ -1043,7 +1043,7 @@ static int cp_damaged_srv(void *arg, uint32_t peer, uint32_t volume, const uint8
     tsdb *db = atomic_load_explicit(&G_db, memory_order_acquire);
     if (!db)
         return TSDB_ERR_UNAVAILABLE;
-    if (!cvol_led(volume) || !cluster_lease_valid())
+    if (!cvol_led_leased(volume))
         return TSDB_ERR_UNAVAILABLE;
     const struct cluster_copy *c = cluster_copy_get();
     if (!c)
@@ -1369,7 +1369,7 @@ static int cp_repair_lookup_live(void *arg, uint32_t volume, const uint8_t oid[1
     (void)arg;
     memset(out, 0, sizeof *out);
     tsdb *db = atomic_load_explicit(&G_db, memory_order_acquire);
-    if (!db || !cvol_led(volume) || !cluster_lease_valid())
+    if (!db || !cvol_led_leased(volume))
         return TSDB_ERR_UNAVAILABLE;
     eng *e = tsdb_cvol_ref(db, volume);
     if (!e)
@@ -1426,7 +1426,7 @@ static int cp_repair_vol_view(void *arg, uint32_t volume, struct chunkrepair_vol
 {
     (void)arg;
     memset(out, 0, sizeof *out);
-    if (!cvol_led(volume) || !cluster_lease_valid())
+    if (!cvol_led_leased(volume))
         return TSDB_ERR_UNAVAILABLE;
     uint64_t le = 0;
     if (repld_leading(volume, &le) != 1 || le == 0)
@@ -1481,7 +1481,7 @@ static int cp_repair_check_and_put(void *arg, uint32_t node, const struct cs_put
      * prevented from resurrecting the chunk by the chunk server's atomic replace_only check under st->mu at open and
      * right before renameat (D9). */
     if (!skip_live_check) {
-        if (!cvol_led(m->volume) || !cluster_lease_valid())
+        if (!cvol_led_leased(m->volume))
             return TSDB_ERR_UNAVAILABLE;
         eng *e = tsdb_cvol_ref(db, m->volume);
         if (!e)
@@ -2113,7 +2113,7 @@ static void publish_live_objs(uint32_t only_vol)
     uint32_t nreps = 0;
     for (uint32_t i = 0; i < ntodo; i++) {
         uint64_t le = 0;
-        if (cvol_lead(todo[i].volume, &le) != 1 || le != todo[i].epoch || !cluster_lease_valid())
+        if (!cvol_lead_leased(todo[i].volume, &le) || le != todo[i].epoch)
             continue;
         eng *e = tsdb_cvol_ref(db, todo[i].volume);
         if (!e)
@@ -2139,7 +2139,7 @@ static void publish_live_objs(uint32_t only_vol)
         }
         /* Re-verify leadership, epoch, and stripe_version after scan. */
         uint64_t le2 = 0;
-        if (cvol_lead(todo[i].volume, &le2) != 1 || le2 != todo[i].epoch || !cluster_lease_valid()) {
+        if (!cvol_lead_leased(todo[i].volume, &le2) || le2 != todo[i].epoch) {
             tsdb_cvol_unref(&e);
             continue;
         }
@@ -2410,7 +2410,7 @@ static bool conv_req_still_valid(const struct conv_req *req, uint8_t *k_out, uin
     if (cluster_versions_mixed())
         return false;
     uint64_t le = 0;
-    if (cvol_lead(req->volume, &le) != 1 || le != req->epoch || !cluster_lease_valid())
+    if (!cvol_lead_leased(req->volume, &le) || le != req->epoch)
         return false;
     const struct cluster_copy *c = cluster_copy_get();
     if (!c)

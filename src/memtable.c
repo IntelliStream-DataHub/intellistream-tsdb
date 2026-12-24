@@ -2212,6 +2212,16 @@ int leader_answer_owed(eng *db, int rc)
 
 int leader_seen(eng *db) { return eng_test_mutant == MUT_LEADER_SEEN_HELD ? 0 : eng_leader_admits(db); }
 
+int leader_unlogged(eng *db)
+{
+    const struct jr_ops *jr = eng_jr(db);
+    if (!jr || eng_test_mutant == MUT_LEADER_UNLOGGED_OK)
+        return 0;
+    if (atomic_load(&db->lead_deposed))
+        return TSDB_ERR_UNAVAILABLE;
+    return jr->read_probe ? jr->read_probe(jr->ctx, db) : 0;
+}
+
 /* ---------------------------------------------------------------- writes */
 
 /* The keys of a large insert (internal.h, lw_fence), in one pass over the rows. Rows of a batch come in any order

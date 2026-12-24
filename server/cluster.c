@@ -62,7 +62,8 @@
  * request on a cluster volume it leads UNAVAILABLE (WHY UNREACHABLE, retry_after 200 ms) and repld admits no write.
  * What a lease is worth follows from what the Raft leader looked at when it gave it, the report in the same heartbeat
  * against its applied record and its promotions. So it gives none before it has applied an entry of its own term
- * (lease_to_give), and a promotion with a proposed grant stays until that is applied (promote_duty).
+ * (lease_to_give), a promotion with a proposed grant stays until that is applied (promote_duty), and the lease counts only
+ * for the volumes that this heartbeat or an earlier one said this server leads (cluster_lease_covers, cvol_why).
  * The leases of the data links (repld's heartbeats, L1) are about those links only: they never extend this lease.
  * Promotion (design-cluster.md 6.2): FENCE {u32 vol, u64 fence} goes from the Raft leader to each ISR member of a
  * volume whose leader is down, reported it LOCAL_FAULT or resigned; the member's driver saves the fence in REPL
@@ -1478,6 +1479,7 @@ static struct {
     uint64_t out_at, out_rgen; /* the newest state handed out (hand_out): its applied index and restore generation */
     int out_any, out_held;     /* something was handed out; the state is being held now (said once per rebuild) */
 
+    uint64_t hb_ns; /* when the last heartbeat was sent (cluster_beat_now) */
     uint64_t next_hb, next_manage, next_duty, watch_conn, watch_next_try;
     int balance_armed, balance_override, balance_was_rebuilding, balance_cap_logged;
     uint64_t balance_sig, balance_override_term;
@@ -1919,7 +1921,12 @@ enum cl_mutant {
     CLM_NAMEDOPEN = 60,       /* a volume named in a member's report counts as open there (openspin2) */
     CLM_OLDFAULT = 61,        /* a leader is replaced for a failure of its copy that it reported long ago (oldfault) */
     CLM_GRANTGIVEUP = 62,     /* a promotion is given up at PROMO_GIVEUP_NS with its grant in the Raft log (grantlate) */
-    CLM_LEASEUNAPPLIED = 63   /* leases before the Raft leader has applied an entry of its own term (leaseterm) */
+    CLM_LEASEUNAPPLIED = 63,  /* leases before the Raft leader has applied an entry of its own term (leaseterm) */
+    CLM_LEASEANYBEAT = 64,    /* a lease counts for a volume whatever the heartbeat that earned it said (leadlate) */
+    CLM_FAULTLEASE = 65,      /* a promotion for a failed copy never waits for the old leader's lease, nor holds one back,
+                               * although that one leads the volume again (faultback) */
+    CLM_FAULTEARLY = 66       /* nor does one that a new Raft leader begins, although an earlier one may have given the old
+                               * leader a lease after its copy worked again (faultraft) */
 };
 
 static int cl_mutant(void);
@@ -2543,6 +2550,9 @@ static int cl_mutant(void)
             : !strcmp(e, "oldfault")      ? CLM_OLDFAULT
             : !strcmp(e, "grantgiveup")   ? CLM_GRANTGIVEUP
             : !strcmp(e, "leaseunapplied") ? CLM_LEASEUNAPPLIED
+            : !strcmp(e, "leaseanybeat")  ? CLM_LEASEANYBEAT
+            : !strcmp(e, "faultlease")    ? CLM_FAULTLEASE
+            : !strcmp(e, "faultearly")    ? CLM_FAULTEARLY
             : !strcmp(e, "fencelease")    ? CLM_FENCELEASE
             : !strcmp(e, "oldpass")       ? CLM_OLDPASS
             : !strcmp(e, "movegiveup")    ? CLM_MOVEGIVEUP
@@ -2606,7 +2616,10 @@ static uint64_t mono_ns(void) { return iso_now_ns(); }
 
 static _Atomic uint64_t g_stamp_ns; /* the serving loop's last stamp (0: never) */
 static _Atomic uint64_t g_lease_ns; /* this server's read lease runs until this (mono_ns; 0: none) */
+static _Atomic uint64_t g_lease_beat_ns; /* when the newest heartbeat that was given a lease was built (mono_ns) */
 static atomic_int g_beat_soon;      /* cluster_beat_soon: send the next heartbeat at the next duty round */
+static atomic_int g_beat_now;       /* cluster_beat_now: send it at once (BEAT_NOW_NS after the last one) */
+#define BEAT_NOW_NS (20 * MS)       /* a server that begins to lead hundreds of volumes sends 50 heartbeats a second */
 
 void cluster_beat_soon(void) { atomic_store_explicit(&g_beat_soon, 1, memory_order_relaxed); }
 
@@ -2617,6 +2630,16 @@ void cluster_loop_stamp(void) { atomic_store_explicit(&g_stamp_ns, mono_ns(), me
 static _Atomic uint64_t g_lease_gen; /* + 1 whenever a lease begins after the last one had ended (lease_extend) */
 
 int cluster_lease_valid(void) { return mono_ns() < atomic_load_explicit(&g_lease_ns, memory_order_acquire); }
+
+int cluster_lease_covers(uint64_t beat_ns)
+{
+    if (!cluster_lease_valid())
+        return 0;
+    if (cl_mutant() == CLM_LEASEANYBEAT)
+        return 1;
+    /* loaded after the lease's end: whoever sees the lease of a heartbeat sees that heartbeat (lease_given) */
+    return beat_ns && atomic_load_explicit(&g_lease_beat_ns, memory_order_acquire) >= beat_ns;
+}
 
 uint64_t cluster_lease_gen(void) { return atomic_load_explicit(&g_lease_gen, memory_order_acquire); }
 
@@ -2653,6 +2676,15 @@ static void lease_extend(uint64_t until)
                                                   memory_order_relaxed))
             break;
     }
+}
+
+/* A heartbeat that this server built at beat_ns was given a lease until `until`. */
+static void lease_given(uint64_t beat_ns, uint64_t until)
+{
+    uint64_t b = atomic_load_explicit(&g_lease_beat_ns, memory_order_relaxed);
+    if (beat_ns > b) /* the cluster thread is the only writer */
+        atomic_store_explicit(&g_lease_beat_ns, beat_ns, memory_order_release);
+    lease_extend(until);
 }
 
 /* E(1-d)/(1+d), exactly as raft_new computes the core's lease */
@@ -6414,7 +6446,7 @@ static void on_hb_ack(struct conn *c, struct rd *r)
     int from_leader = granted && leader && leader == c->id;
     if (!failstopping && (from_leader || (cl_mutant() == CLM_LEASEANYVOTER && c->id)) && echo && echo <= now &&
         drift < 1000000)
-        lease_extend(cluster_lease_end(echo, lease_ms, drift));
+        lease_given(echo, cluster_lease_end(echo, lease_ms, drift));
     if (term > C.hint_term || leader)
         C.hint_leader = leader;
     /* the users' barrier: the commit index of the Raft leader itself, in a term no older than any heard of, and only
@@ -8568,6 +8600,18 @@ static void async_reply_post(uint64_t conn, uint32_t reqid, int32_t rc, const ch
     pthread_mutex_unlock(&g_async_mu);
 }
 
+void cluster_beat_now(void)
+{
+    if (atomic_exchange(&g_beat_now, 1))
+        return; /* asked for already: the loop has been woken for it */
+    pthread_mutex_lock(&g_async_mu); /* the pipe is open for as long as g_async_running says so */
+    if (g_async_running) {
+        ssize_t w = write(C.stop_pipe[1], "b", 1);
+        (void)w;
+    }
+    pthread_mutex_unlock(&g_async_mu);
+}
+
 static void async_reply_drain(void)
 {
     pthread_mutex_lock(&g_async_mu);
@@ -9346,6 +9390,7 @@ static void put_sections(struct buf *b, uint64_t now)
     sec_end(b, at);
     static struct cluster_report rep;
     memset(&rep, 0, sizeof rep);
+    rep.beat_ns = now;
     if (g_reporter)
         g_reporter(g_reporter_arg, &rep);
     for (unsigned i = 0; i < C.nk_vols && rep.nvols < CLUSTER_REPORT_VOLS; i++)
@@ -9487,6 +9532,7 @@ static void heartbeat(uint64_t now)
         cfg = *raft_get_config(C.r);
     else if (!config_of(&C.sm, &cfg))
         return;
+    C.hb_ns = now;
     if (!loop_alive(now))
         return; /* the serving loop hangs: this server is not heard, not even by itself, and its lease runs out */
     uint64_t rep_applied = users_enforced_applied();
@@ -9542,7 +9588,7 @@ static void heartbeat(uint64_t now)
     if (lease_to_give(C.id, now)) {
         const struct meta_settings *s = settings();
         heard_get(C.id)->answered_ns = now;
-        lease_extend(cluster_lease_end(now, s->lease_ms, s->drift_ppm));
+        lease_given(now, cluster_lease_end(now, s->lease_ms, s->drift_ppm));
     }
 #ifdef TSDB_TEST_HOOKS
     if (C.live_objs_test == 2) {
@@ -11385,6 +11431,34 @@ static void on_fence(struct conn *c, struct rd *r)
 
 static int promo_candidate(const struct promo *p);
 
+/* 1: the old leader of a promotion for a failed copy (META_GR_FENCED) says now that it leads the volume. It was elected
+ * and failed before it led, which its REPL knows, so a restart, or a disk that came back, lets it lead the same epoch
+ * (Specular's D-46, test_cluster faultback). A failed copy answers no reads, so the promotion waits for no lease of its;
+ * this one answers them, under the leases it has been given since it said so. (Its report names every volume it holds.) */
+static int promo_leads_again(const struct promo *p)
+{
+    const struct heard *h = heard_get(p->old);
+    if (!h || cl_mutant() == CLM_FAULTLEASE)
+        return 0;
+    for (uint32_t i = 0; i < h->nvols; i++)
+        if (h->vols[i].v.volume == p->vol)
+            return h->vols[i].v.role == CL_ROLE_OWNER && h->vols[i].v.health != CL_HEALTH_LOCAL_FAULT;
+    return 0;
+}
+
+/* 1: the promotion need not wait for the end of the old leader's read lease, for its copy has failed and answers no
+ * reads. That is so while no lease covers the volume there: one does from the first heartbeat on that said the server
+ * leads it again and was given a lease (cluster_lease_covers). This Raft leader knows the heartbeats that it answered
+ * itself (promo_leads_again). Of those that an earlier one answered it may know nothing, whatever it last heard and
+ * whenever: the link to it may be broken, or slower than the one to its predecessor (test_cluster faultraft). So the
+ * leases of its predecessors have to be over first, one lease into its leadership, as for a server it takes for down. */
+static int promo_fault_passes(const struct promo *p, uint64_t now)
+{
+    const struct meta_settings *s = settings();
+    return p->reason == META_GR_FENCED && !promo_leads_again(p) &&
+           (now >= cluster_lease_safe(C.leader_since, s->lease_ms, s->drift_ppm) || cl_mutant() == CLM_FAULTEARLY);
+}
+
 /* on_hb, and heartbeat for this server: no lease for `node` while a promotion away from it waits for its answer, nor
  * while it reports itself the writer (OWNER) of a replicated volume whose record names another leader (stale reads,
  * r3e-leases F5): its driver reports OWNER only while its core leads (repld_leading), so a deposed writer that has not
@@ -11408,7 +11482,8 @@ static int promo_holds_lease(uint32_t node)
     }
     for (size_t i = 0; i < g_npromo && cl_mutant() != CLM_FENCELEASE; i++) {
         const struct promo *p = &g_promo[i];
-        if (p->old != node || p->reason == META_GR_FENCED || (node == C.id && cl_mutant() == CLM_OWNFENCE))
+        if (p->old != node || (p->reason == META_GR_FENCED && !promo_leads_again(p)) ||
+            (node == C.id && cl_mutant() == CLM_OWNFENCE))
             continue;
         if (!promo_candidate(p) && cl_mutant() != CLM_LEASENOCAND)
             continue;
@@ -11525,7 +11600,7 @@ static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now
     promo_fence(p, now);
     if (p->proposed_ns)
         return 0;
-    uint32_t nrep = 0, waiting = 0, old_ok = p->reason == META_GR_FENCED;
+    uint32_t nrep = 0, waiting = 0, old_ok = promo_fault_passes(p, now);
     for (uint32_t i = 0; i < p->nfenced; i++) {
         if (p->replied[i])
             nrep++;
@@ -11667,8 +11742,8 @@ static int promo_candidate(const struct promo *p)
     return 0;
 }
 
-/* 1: v's leader says now that its copy of v has failed. The promotion that follows does not wait for the end of its read
- * lease (META_GR_FENCED: a failed copy answers no reads), so the report must be about the leadership that is taken from
+/* 1: v's leader says now that its copy of v has failed. The promotion that follows need not wait for the end of its read
+ * lease (promo_fault_passes: a failed copy answers no reads), so the report must be about the leadership that is taken from
  * it. The last heartbeat of a server stays here for as long as this one runs, also from an earlier time as the Raft
  * leader: since then the copy may have been made again and have been elected once more, with a lease that another Raft
  * leader gave it. Such a report is of an older epoch than the record's, or of a server that is not heard any more, which
@@ -13016,7 +13091,9 @@ static void *cluster_main(void *arg)
             send_failstop_beat(now);
         if (C.gasp_wait_ns && now >= C.gasp_wait_deadline)
             gasp_finish();
-        if (now >= C.next_hb || (now >= C.next_duty && atomic_exchange(&g_beat_soon, 0))) {
+        if (now >= C.next_hb || (now >= C.next_duty && atomic_exchange(&g_beat_soon, 0)) ||
+            (atomic_load(&g_beat_now) && since(now, C.hb_ns) >= BEAT_NOW_NS)) {
+            atomic_store(&g_beat_now, 0); /* before the report is taken: what comes after it asks for another one */
             uint32_t hb = settings()->heartbeat_ms;
             C.next_hb = now + (uint64_t)(hb < 10 ? 10 : hb) * MS;
             heartbeat(now);
@@ -13073,6 +13150,12 @@ static void *cluster_main(void *arg)
             uint64_t d = raft_next_deadline(C.r);
             if (d != UINT64_MAX)
                 timeout = d <= now ? 0 : (d - now) / MS + 1 < 50 ? (int)((d - now) / MS + 1) : 50;
+        }
+        if (atomic_load(&g_beat_now)) { /* set after this: its byte in the pipe ends the poll */
+            uint64_t ago = since(now, C.hb_ns);
+            int rem = ago >= BEAT_NOW_NS ? 0 : (int)((BEAT_NOW_NS - ago) / MS + 1);
+            if (rem < timeout)
+                timeout = rem;
         }
         if (C.gasp_wait_ns) {
             int rem = C.gasp_wait_deadline <= now ? 0 : (int)((C.gasp_wait_deadline - now) / MS + 1);

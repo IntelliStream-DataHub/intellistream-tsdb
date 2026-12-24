@@ -3205,7 +3205,7 @@ int eng_series_set_lossy_preflight(eng *db, uint32_t sid, const tsdb_lossy *loss
     if ((cur_n == 0 && new_cfg.mode == QUANT_NONE) || (cur_n > 0 && quant_cfg_equal(&cur_cfg, &new_cfg))) {
         if (noop_from_ts)
             *noop_from_ts = cur_n > 0 ? last_ft : INT64_MIN;
-        return 0;
+        return leader_unlogged(db);
     }
     if (cur_n >= TSDB_LOSSY_HISTORY_MAX)
         return TSDB_ERR_INVALID;
@@ -3245,7 +3245,7 @@ static int series_set_lossy_steps(eng *db, uint32_t sid, const tsdb_lossy *lossy
     if ((cur_n == 0 && new_cfg.mode == QUANT_NONE) || (cur_n > 0 && quant_cfg_equal(&cur_cfg, &new_cfg))) {
         if (eff_from_ts)
             *eff_from_ts = cur_n > 0 ? last_ft : INT64_MIN;
-        return 0;
+        return leader_unlogged(db);
     }
     if (cur_n >= TSDB_LOSSY_HISTORY_MAX)
         return TSDB_ERR_INVALID;
@@ -3274,7 +3274,7 @@ static int series_set_lossy_steps(eng *db, uint32_t sid, const tsdb_lossy *lossy
             pthread_mutex_unlock(&db->lossy_lock);
             if (eff_from_ts)
                 *eff_from_ts = cur_n > 0 ? last_ft : INT64_MIN;
-            return 0;
+            return leader_unlogged(db);
         }
         if (cur_n >= TSDB_LOSSY_HISTORY_MAX) {
             pthread_mutex_unlock(&db->lossy_lock);

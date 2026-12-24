@@ -8306,7 +8306,10 @@ static void case_leader_marked(void)
  * served for both, and an operation that waited kept its locks: no snapshot could be made, although a member that needs
  * one may be what the ISR waits for. Mutants: onepoint (as it was), answerheld (answered at the commit point),
  * batchanswer (a large insert that another thread committed is answered at the commit point), seenheld (the second try
- * of an idempotent write is told "done" below min_isr). */
+ * of an idempotent write is told "done" below min_isr).
+ * A write that finds nothing to change logs nothing, so nothing of it is ever committed: its "done" says how the volume
+ * is, as a read does, and is given only where a read would be answered (jr_ops.read_probe; review of D-40). Mutant
+ * unloggedok (answered whatever the probe says: by a leader that was replaced and has not heard of it, too). */
 enum { LA_SMALL, LA_LARGE, LA_REPLACE, LA_DELETE, LA_SESSION, LA_DROP, LA_RETENTION, LA_SERIES, LA_STATE,
        LA_LOSSY_CREATE, LA_LOSSY_SET, LA_LOSSY_RULE, LA_LOSSY_RULE_DROP, LA_SUM_SET, LA_SUM_RULE, LA_SUM_RULE_DROP,
        LA_N };
@@ -8339,6 +8342,14 @@ static int la_probe(void *ctx, eng *db) /* as the driver's: no write is taken wh
 {
     (void)db;
     return atomic_load(&((xport *)ctx)->isr_short) ? TSDB_ERR_UNAVAILABLE : 0;
+}
+
+static atomic_bool LA_NOREADS; /* this leader may answer no read now (its lease does not count for the volume) */
+
+static int la_read_probe(void *ctx, eng *db)
+{
+    (void)ctx, (void)db;
+    return atomic_load(&LA_NOREADS) ? TSDB_ERR_UNAVAILABLE : 0;
 }
 
 static void *la_main(void *arg)
@@ -8464,6 +8475,46 @@ static void la_start(xport *x, struct lm_ids *id)
     set_count_hook(x->ld);
 }
 
+/* Writes that log nothing, on a leader that may answer reads and on one that may not; the same operations with
+ * something to log are answered on both: their commit is what makes them true. */
+static void case_leader_unlogged(void)
+{
+    xport x;
+    struct lm_ids id;
+    la_start(&x, &id);
+    XOPS.read_probe = la_read_probe;
+    const tsdb_lossy l = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = T0 + 20 * DAY_MS};
+    const tsdb_write_idemp w = {.session = "la-unlogged", .seq = 1};
+    static const char *const what[] = {"a delete of nothing", "a lossy setting that is the setting already"};
+    CHECK_EQ(eng_series_set_lossy(x.ld, id.lossy, &l, NULL), 0);
+    for (int noreads = 0; noreads < 2; noreads++) {
+        atomic_store(&LA_NOREADS, noreads != 0);
+        uint64_t end = ld_last(&x);
+        int rc[2] = {eng_delete_range(x.ld, 0, T0 + 50 * DAY_MS, T0 + 51 * DAY_MS),
+                     eng_series_set_lossy(x.ld, id.lossy, &l, NULL)};
+        CHECK_EQ(ld_last(&x), end);
+        for (int k = 0; k < 2; k++)
+            if (rc[k] != (noreads ? TSDB_ERR_UNAVAILABLE : 0)) {
+                fprintf(stderr, "LA: %s was answered %d by a leader that may %s\n", what[k], rc[k],
+                        noreads ? "answer no reads" : "answer reads");
+                failures++;
+            }
+    }
+    uint64_t end = ld_last(&x);
+    cur_write_idemp = &w;
+    CHECK_EQ(eng_delete_range(x.ld, 0, T0 + 50 * DAY_MS, T0 + 51 * DAY_MS), 0); /* its session record is logged */
+    cur_write_idemp = NULL;
+    CHECK(ld_last(&x) > end);
+    end = ld_last(&x);
+    CHECK_EQ(eng_delete_range(x.ld, 0, T0, T0 + 5000), 0);
+    CHECK(ld_last(&x) > end);
+    atomic_store(&LA_NOREADS, false);
+    XOPS.read_probe = NULL;
+    xp_step(&x, "LA: writes that log nothing");
+    xp_stop(&x);
+    printf("  a write that changes nothing and logs nothing is answered only where a read is\n");
+}
+
 static void case_leader_answers(void)
 {
     xport x;
@@ -8569,6 +8620,7 @@ static void case_leader_answers(void)
         xp_stop(&x);
     }
     printf("  below min_isr a leader carries out what is committed and holds only the answers, with no lock\n");
+    case_leader_unlogged();
 }
 
 static void stop_flusher(eng *db) /* eng_halt's first step: no flush of the flusher's own from here on */
@@ -9729,6 +9781,7 @@ static int mutant_of(const char *m)
                         : strcmp(m, "answerheld") == 0 ? MUT_LEADER_ANSWER_HELD
                         : strcmp(m, "batchanswer") == 0 ? MUT_LEADER_BATCH_ANSWER
                         : strcmp(m, "seenheld") == 0 ? MUT_LEADER_SEEN_HELD
+                        : strcmp(m, "unloggedok") == 0 ? MUT_LEADER_UNLOGGED_OK
                         : strcmp(m, "markersplit") == 0 ? MUT_LEADER_MARKERS_SPLIT
                         : strcmp(m, "switchunattached") == 0 ? MUT_LEADER_SWITCH_UNATTACHED
                         : strcmp(m, "replicadropsfloor") == 0 ? MUT_REPLICA_KEEP_FLOOR

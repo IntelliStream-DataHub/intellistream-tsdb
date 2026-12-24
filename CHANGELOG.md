@@ -127,6 +127,18 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   hear about it went on answering reads for up to the time of one permission (two seconds), without the rows written
   meanwhile. The permission is now held back until the decision has taken effect, however long that takes. No write was
   lost (found in a review with Specular).
+- **A server could answer reads of a volume that another server had taken over** (clusters, 0.11.0 to 0.13.0). The
+  permission to answer reads is one for the whole server, and it was also used for a volume that the server had begun to
+  lead after it was given. A server that was slow to open a volume as its new leader could be replaced before it was
+  done, and then it answered reads for up to two seconds although the new leader was taking writes. The same happened
+  with a server whose copy failed when it was made the leader, and that was restarted while the cluster was choosing
+  another one. A server now answers for a volume only when the permission was given after it said that it leads this
+  volume. A new leader says so at once, so the first read after a change of leader waits a few milliseconds for the
+  answer, and writes do not wait at all. The same could happen when the server that leads the cluster's metadata changed
+  just after a failed copy had been repaired: the next one had heard of the failure only, and now waits until permissions
+  given before its time are over. And a replaced leader could answer "done" to a delete that found no rows on it, although
+  the new leader had such rows (only for clients that send deletes without a session, which our own do not). No write was
+  lost (found in a review with Specular).
 - **A healthy leader could be replaced because of an old report** (clusters, 0.11.0 to 0.13.0). When a server reports that
   its copy of a volume has failed, another server leads the volume at once. A server that got the lead of the cluster
   back used such a report from its earlier time, although the copy had been repaired and led the volume again. It needed

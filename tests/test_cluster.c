@@ -15469,6 +15469,320 @@ static void scen_grantlate(void)
 }
 
 /* waits until server `via`'s record of volume `name` names `leader` at epoch e */
+static void await_record(int via, const char *name, uint32_t leader, uint64_t e, int ms)
+{
+    struct meta_volume v;
+    for (uint64_t t0 = now_ms(); !vol_rec(via, name, &v) || v.epoch != e || v.leader != leader; usleep(5000))
+        if (now_ms() - t0 > (uint64_t)ms || v.epoch > e)
+            die("server %d's record of %s names node %" PRIu32 " at epoch %" PRIu64 ", not node %" PRIu32 " at %" PRIu64,
+                via, name, v.leader, v.epoch, leader, e);
+}
+
+/* waits until server i answers a latest lookup of `id` (kind 1: the reader's counter is not touched): it has a lease */
+static void await_read(int i, tsdb_sid id, int ms, const char *what)
+{
+    tsdbc *c = client(i);
+    tsdbc_set_retry(c, 0);
+    int rc = 0, rows = 0;
+    for (uint64_t t0 = now_ms(); (rc = lease_read(c, id, 1, &rows)) != 0 || rows != 1; usleep(5000))
+        if (now_ms() - t0 > (uint64_t)ms)
+            die("server %d answers no read of %s in %d ms (%s, %d rows)", i, what, ms, ers(rc), rows);
+    tsdbc_close(c);
+}
+
+/* one request on a plain socket: the reply's status */
+static int raw_request(int fd, uint8_t op, const void *payload, uint32_t len)
+{
+    uint8_t h[TSDB_FRAME_HEADER + 4], body[256];
+    const uint32_t flen = len + 5, id = 1;
+    uint32_t rlen;
+    int32_t status;
+    memcpy(h, &flen, 4);
+    memcpy(h + 4, &id, 4);
+    h[8] = op;
+    if (write(fd, h, TSDB_FRAME_HEADER) != TSDB_FRAME_HEADER || write(fd, payload, len) != (ssize_t)len)
+        die("a request (op %u) on a plain socket: %s", op, strerror(errno));
+    if (recv(fd, h, sizeof h, MSG_WAITALL) != (ssize_t)sizeof h)
+        die("no reply to a request (op %u) on a plain socket", op);
+    memcpy(&rlen, h, 4);
+    memcpy(&status, h + TSDB_FRAME_HEADER, 4);
+    if (rlen < 9 || rlen - 9 > sizeof body || recv(fd, body, rlen - 9, MSG_WAITALL) != (ssize_t)(rlen - 9))
+        die("a reply of %" PRIu32 " bytes to a request (op %u)", rlen, op);
+    return status;
+}
+
+/* DELETE_RANGE without a session (24 bytes, as a client that is not ours may send it: the C client always adds one, and
+ * that is logged, whatever the range holds): the status */
+static int delete_no_session(int i, tsdb_sid id, int64_t start, int64_t end)
+{
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), rc;
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)cports[i])};
+    struct timeval limit = {.tv_sec = 20};
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) != 0 ||
+        connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0)
+        die("a plain connection to server %d: %s", i, strerror(errno));
+    const uint32_t proto = TSDB_PROTOCOL_VERSION;
+    if ((rc = raw_request(fd, TSDB_OP_HELLO, &proto, sizeof proto)) != 0)
+        die("HELLO to server %d: %s", i, ers(rc));
+    uint8_t p[24];
+    memcpy(p, &id, 8);
+    memcpy(p + 8, &start, 8);
+    memcpy(p + 16, &end, 8);
+    rc = raw_request(fd, TSDB_OP_DELETE_RANGE, p, sizeof p);
+    close(fd);
+    return rc;
+}
+
+/* leadlate (the rule of design-cluster.md 7.1: a lease counts for a volume only when the heartbeat that earned it said
+ * that the server leads it): server L is made the leader of `ll` at epoch e and is held on the way there (promotehold:
+ * the reopen of a large volume). Meanwhile the Raft leader hears nothing of it (drop_hb_file) and L hears no fence and
+ * no record (drop_fence_file), so another replica is promoted to e + 1 and takes a write. (L's Raft core is held too: as
+ * the Raft leader, which a stalled disk of server 0 can make of it, L would replace nobody.) Then L is heard again: it says
+ * that it is still being promoted, which is true, and gets a lease, which its other volume, that it led all along, shows.
+ * Now it is let go. When L began to lead epoch e with that lease, it answered reads without the write until the lease
+ * ended. TSDB_CLUSTER_MUTANT=leaseanybeat (a lease counts whatever its heartbeat said) fails it.
+ * L is also asked to delete the row that it lacks, without a session: it finds no rows, so it logs nothing that a replica
+ * would have to acknowledge, and called the row deleted (mutant unloggedok of test_replica). */
+static void scen_leadlate(void)
+{
+    scenario("leadlate");
+    strict_reads = 1;
+    const int L = 1, X = 2;
+    for (int i = 0; i < 3; i++) {
+        penv[i] = i == L ? "TSDB_REPLD_TEST=promotehold,cutlinks" : "TSDB_REPLD_TEST=cutlinks";
+        envs[i] = "drop_fence_file=1,drop_hb_file=1,hold_raft_file=1";
+    }
+    lease_cluster(3, 2000, 100000, 1000);
+    enum { ROWS = 20 };
+    char name[16], why[256] = "", line[96], node[16], other[16], hold[PATH_MAX + 64];
+    uint32_t num = 0, onum = 0;
+    tsdb_sid id, oid = 0;
+    struct meta_volume v;
+    int rc;
+    for (int k = 0; !oid; k++) { /* the other volume, one replica on L */
+        if (k == 8)
+            die("eight volumes of one replica, none on server %d", L);
+        snprintf(other, sizeof other, "lo%d", k);
+        if ((rc = vol_add(0, other, 1, &onum)) != 0)
+            die("volume add %s: %s", other, cluster_strerror(rc));
+        if (!vol_rec(0, other, &v) || server_of(v.leader) != L)
+            continue;
+        await_led(0, other, 1, 30000, &v);
+        tsdbc *c = client(L);
+        oid = rep_series(c, rep_names[1], other, 30000);
+        int64_t ts = 1000;
+        float val = 1;
+        if ((rc = tsdbc_insert_series(c, oid, &ts, &val, 1)) != 0)
+            die("a write to %s: %s", other, ers(rc));
+        tsdbc_close(c);
+    }
+    int G = ow_volume("ll", 0, name, &num, &id, ROWS, &v);
+    if (meta_leader_of(3) != G)
+        die("server %d leads the metadata group, not server %d", meta_leader_of(3), G);
+    const uint64_t e = v.epoch + 1;
+    uint64_t t0 = now_ms();
+    server_dir(L, hold, sizeof hold - 16);
+    strcat(hold, "/promotehold");
+    touch_file(hold);
+    if ((rc = tr_transfer(num, ids[L], why, sizeof why)) != 0)
+        die("the transfer to server %d: %s (%s)", L, cluster_strerror(rc), why);
+    if (!vol_rec(G, name, &v) || v.epoch != e || v.leader != ids[L])
+        die("the record after the transfer names node %" PRIu32 " at epoch %" PRIu64, v.leader, v.epoch);
+    /* the first record of epoch e is committed: L needs no replica any more to become its writer */
+    snprintf(line, sizeof line, "volume %" PRIu32 ": the first record of epoch %" PRIu64 " is applied", num, e);
+    await_log_count(L, line, 1, 10000);
+    snprintf(line, sizeof line, "volume %" PRIu32 ": leads epoch %" PRIu64 " ", num, e);
+    if (log_count(L, line))
+        die("server %d leads epoch %" PRIu64 " already: promotehold did not hold it", L, e);
+    pout_touch(L, "holdraft", NULL);
+    if (meta_leader_of(3) == L)
+        die("server %d, which is to be replaced, leads the metadata group itself", L);
+    struct ow_reader rd;
+    pthread_t th;
+    ow_read_start(&rd, &th, L, id);
+    state_flag(L, "dropfence", 1);
+    snprintf(node, sizeof node, "%" PRIu32, ids[L]);
+    pout_touch(G, "drophb", node);
+    pout_touch(X, "drophb", node);
+    for (int i = 0; i < 3; i++)
+        if (i != L) {
+            cut_file(L, i, 1);
+            cut_file(i, L, 1);
+        }
+    int Nw = await_promoted(G, name, ids[L], e, &v);
+    if (Nw != G && Nw != X)
+        die("the record of %s names node %" PRIu32 " at epoch %" PRIu64, name, v.leader, v.epoch);
+    uint64_t tack = ow_first_write(Nw, id, num, v.epoch);
+    pout_unlink(G, "drophb");
+    pout_unlink(X, "drophb");
+    await_read(L, oid, 20000, other); /* it has a lease again */
+    if (log_count(L, line))
+        die("server %d led epoch %" PRIu64 " before it was let go: the case proves nothing", L, e);
+    if (unlink(hold) != 0)
+        die("unlink %s: %s", hold, strerror(errno));
+    await_log_count(L, line, 1, 20000);
+    uint64_t tl = now_ms();
+    rc = delete_no_session(L, id, 9000000, 9000001); /* the row that the new leader acknowledged; judged below */
+    usleep(3000000); /* past the end of any lease it had */
+    uint64_t last_ok = 0;
+    size_t after = ow_judge(&rd, th, t0, tack, ROWS, &last_ok);
+    if (rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED)
+        die("server %d, the leader of epoch %" PRIu64 " long replaced, answered the delete of its successor's row with %d "
+            "(%s); rows there: %d", L, e, rc, rc ? ers(rc) : "done", rows_in(Nw, id, 9000000, 9000001, 10000));
+    printf("  server %d began to lead epoch %" PRIu64 " %" PRIu64 " ms after server %d, the leader of epoch %" PRIu64
+           ", had acknowledged a write; it had a lease and answered none of %zu reads\n", L, e, tl - tack, Nw, v.epoch,
+           after);
+    pout_unlink(L, "holdraft");
+    state_flag(L, "dropfence", 0);
+    for (int i = 0; i < 3; i++)
+        if (i != L) {
+            cut_file(L, i, 0);
+            cut_file(i, L, 0);
+        }
+    await_isr(Nw, name, 3, 60000, "every server in the ISR once the links are back");
+    stop_all();
+}
+
+/* server `via` last heard of node `node` that its copy of volume `num` has failed at epoch e */
+static int reports_fault(int via, uint32_t node, uint32_t num, uint64_t e)
+{
+    struct view vw = {0};
+    view(via, &vw);
+    int yes = 0;
+    for (uint32_t k = 0; k < vw.st.nheard; k++)
+        for (uint32_t j = 0; vw.st.heard[k].id == node && j < vw.st.heard[k].nvols; j++)
+            yes |= vw.st.heard[k].vols[j].v.volume == num && vw.st.heard[k].vols[j].v.epoch == e &&
+                   vw.st.heard[k].vols[j].v.health == CL_HEALTH_LOCAL_FAULT;
+    view_free(&vw);
+    return yes;
+}
+
+/* faultback (Specular's D-46): the copy of the leader L fails, says so, works again and leads the same epoch before the
+ * promotion that its report began is over. L hangs until the group takes it for down; no other replica hears a fence, so
+ * L, awake again, is elected once more, at e + 1, and its step-down from e fails (faildemote): it reports a failed copy of
+ * e + 1. The promotion that follows (e + 2) gets no answer yet. L is restarted, never led e + 1 by its REPL, and leads it.
+ * Then the fences are answered. The promotion neither waited for L's lease nor held one back from it, for "a failed copy
+ * answers no reads": L answered them without the new leader's rows. TSDB_CLUSTER_MUTANT=faultlease fails it.
+ * faultraft (raft: 1; review of D-46): the third server X hears that failure and nothing of L after it (drop_hb_file: the
+ * link between the two is broken). L leads e + 1 again with a lease from the Raft leader, and then X becomes the Raft
+ * leader. For it L's copy has failed, and it promoted another at once, while L still had up to 8 s to answer reads.
+ * TSDB_CLUSTER_MUTANT=faultearly fails it. */
+static void fault_back_run(const char *scen, int raft)
+{
+    scenario(scen);
+    strict_reads = 1;
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=cutlinks,faildemote,demotehold";
+        envs[i] = raft ? "drop_fence_file=1,sync_stall_file=1,hold_isr_file=1,drop_hb_file=1,hold_raft_file=2"
+                       : "drop_fence_file=1,sync_stall_file=1,hold_isr_file=1";
+    }
+    if (raft) /* L holds a lease for 8 s, room for an election; X may act on what it heard of L for 15 s */
+        lease_cluster(3, 10000, 200000, 15000);
+    else
+        lease_cluster(3, 5000, 200000, 3000);
+    enum { ROWS = 20 };
+    char name[16], gone[96], line[96], node[16], file[PATH_MAX + 64], hold[PATH_MAX + 64];
+    uint32_t num = 0;
+    tsdb_sid id;
+    struct meta_volume v;
+    const int L = ow_volume("fb", -1, name, &num, &id, ROWS, &v), X = 3 - L;
+    if (meta_leader_of(3) != 0)
+        die("server %d leads the metadata group, not server 0", meta_leader_of(3));
+    const uint64_t e = v.epoch;
+    server_dir(L, file, sizeof file - 16);
+    strcpy(hold, file);
+    strcat(file, "/faildemote");
+    strcat(hold, "/demotehold");
+    state_flag(0, "dropfence", 1);
+    state_flag(X, "dropfence", 1);
+    touch_file(file);
+    touch_file(hold);
+    pause_server(L, 1);
+    snprintf(gone, sizeof gone, "volume %" PRIu32 ": leader %" PRIu32 " at epoch %" PRIu64 " is gone", num, ids[L], e);
+    await_log_count(0, gone, 1, 30000);
+    pause_server(L, 0);
+    await_record(L, name, ids[L], e + 1, 20000);
+    unlink(hold); /* its step-down goes on, and fails */
+    snprintf(gone, sizeof gone, "volume %" PRIu32 ": leader %" PRIu32 " at epoch %" PRIu64 " is gone (reason %d)", num,
+             ids[L], e + 1, META_GR_FENCED);
+    /* its report names the epoch it was given: "dropfence" keeps later records from its volumes too */
+    for (uint64_t t1 = now_ms(); !reports_fault(0, ids[L], num, e + 1); usleep(5000))
+        if (now_ms() - t1 > 20000)
+            die("server %d does not report its failed step-down at epoch %" PRIu64, L, e + 1);
+    if (raft) {
+        for (uint64_t t1 = now_ms(); !reports_fault(X, ids[L], num, e + 1); usleep(5000))
+            if (now_ms() - t1 > 20000)
+                die("server %d does not hear of the failed step-down at epoch %" PRIu64, X, e + 1);
+        snprintf(node, sizeof node, "%" PRIu32, ids[L]);
+        pout_touch(X, "drophb", node); /* the last that X hears of L */
+        state_flag(X, "holdisr", 1);
+    }
+    state_flag(L, "dropfence", 1); /* the fence of the promotion that follows is late */
+    state_flag(0, "holdisr", 1);   /* L, leading again, would drop the members it is cut from: that ends the promotion */
+    await_log_count(0, gone, 1, 10000);
+    const uint64_t t0 = now_ms();
+    signal_child(pids[L], SIGKILL);
+    if (await_exit(L, 5000) < 0)
+        die("server %d did not die of SIGKILL", L);
+    unlink(file);
+    start(L);
+    snprintf(line, sizeof line, "volume %" PRIu32 ": leads epoch %" PRIu64 " ", num, e + 1);
+    await_log_count(L, line, 1, 10000);
+    const uint64_t tl = now_ms();
+    if (!vol_rec(0, name, &v) || v.epoch != e + 1)
+        die("the record moved to epoch %" PRIu64 " before server %d led again", v.epoch, L);
+    struct ow_reader rd;
+    pthread_t th;
+    ow_read_start(&rd, &th, L, id);
+    await_read(L, id, 10000, name); /* it has a lease */
+    for (int i = 0; i < 3; i++)
+        if (i != L) {
+            cut_file(L, i, 1);
+            cut_file(i, L, 1);
+        }
+    uint64_t tx = 0;
+    if (raft) { /* before L's disk stalls: X may need its vote */
+        make_raft_leader(X);
+        tx = now_ms();
+    }
+    state_flag(L, "stall", 1); /* and so is the record of its successor */
+    state_flag(0, "dropfence", 0);
+    state_flag(X, "dropfence", 0);
+    if (raft) /* the same words: X promotes for the failed copy, not because it has not heard of L */
+        await_log_count(X, gone, 1, 10000);
+    int Nw = await_promoted(raft ? X : 0, name, ids[L], e + 1, &v);
+    state_flag(0, "holdisr", 0); /* the new leader has to drop L, which does not answer */
+    state_flag(X, "holdisr", 0);
+    uint64_t tp = now_ms(), tack = ow_first_write(Nw, id, num, v.epoch), last_ok = 0;
+    usleep(2000000);
+    size_t after = ow_judge(&rd, th, t0, tack, ROWS, &last_ok);
+    if (!last_ok || !after)
+        die("server %d answered %s read as the leader of epoch %" PRIu64 ", %zu were sent after its successor's first "
+            "write: the case proves nothing", L, last_ok ? "a" : "no", e + 1, after);
+    if (last_ok < tx)
+        die("server %d's last read as the leader of epoch %" PRIu64 " was %" PRIu64 " ms before server %d led the metadata "
+            "group: the case proves nothing", L, e + 1, tx - last_ok, X);
+    printf("  server %d led epoch %" PRIu64 " again %" PRIu64 " ms after the promotion that its failed copy began; server %d "
+           "leads epoch %" PRIu64 " %" PRIu64 " ms after that, once server %d's lease was over (the last read answered "
+           "at %" PRIu64 " ms, the first write at %" PRIu64 " ms)\n", L, e + 1, tl - t0, Nw, v.epoch, tp - tl, L,
+           last_ok - tl, tack - tl);
+    if (raft)
+        pout_unlink(X, "drophb");
+    state_flag(L, "stall", 0);
+    state_flag(L, "dropfence", 0);
+    for (int i = 0; i < 3; i++)
+        if (i != L) {
+            cut_file(L, i, 0);
+            cut_file(i, L, 0);
+        }
+    await_isr(Nw, name, 3, 60000, "every server in the ISR once the links are back");
+    stop_all();
+}
+
+static void scen_faultback(void) { fault_back_run("faultback", 0); }
+static void scen_faultraft(void) { fault_back_run("faultraft", 1); }
+
 /* manystuck (review F4): cutstuck with more volumes than the proposer's old fixed tables of 16. 72 volumes; the server
  * other than the Raft leader that leads the most (more than 16) is cut from its replicas while they answer no fence: every move is given up and
  * the leader deposed in all of them at once. Once the members answer, each must be taken as resigned and get a leader
@@ -55512,7 +55826,7 @@ int main(int argc, char **argv)
                {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
-               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"staleraft", scen_staleraft}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"grantlate", scen_grantlate}, {"leaseterm", scen_leaseterm}, {"ownlease", scen_ownlease}, {"oldfault", scen_oldfault}, {"downlease", scen_downlease}, {"cutstuck", scen_cutstuck}, {"silentlead", scen_silentlead}, {"openlease", scen_openlease}, {"openfeed", scen_openfeed}, {"openspin", scen_openspin}, {"openspin2", scen_openspin2}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forceheld", scen_forceheld}, {"forcedown", scen_forcedown}, {"forceback", scen_forceback}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecdepose", scen_ecdepose}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"minisrconv", scen_minisrconv}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"setcutoff", scen_setcutoff}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"divergefence", scen_divergefence}, {"refusedfence", scen_refusedfence}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"removeinst", scen_removeinst}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveforget", scen_moveforget}, {"movecanceldead", scen_movecanceldead}, {"movecancelfault", scen_movecancelfault}, {"movefault", scen_movefault}, {"movedamaged", scen_movedamaged}, {"movethirddead", scen_movethirddead}, {"movethirdfault", scen_movethirdfault}, {"movethirddamaged", scen_movethirddamaged}, {"moveold", scen_moveold},
+               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"staleraft", scen_staleraft}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"grantlate", scen_grantlate}, {"leaseterm", scen_leaseterm}, {"leadlate", scen_leadlate}, {"faultback", scen_faultback}, {"faultraft", scen_faultraft}, {"ownlease", scen_ownlease}, {"oldfault", scen_oldfault}, {"downlease", scen_downlease}, {"cutstuck", scen_cutstuck}, {"silentlead", scen_silentlead}, {"openlease", scen_openlease}, {"openfeed", scen_openfeed}, {"openspin", scen_openspin}, {"openspin2", scen_openspin2}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forceheld", scen_forceheld}, {"forcedown", scen_forcedown}, {"forceback", scen_forceback}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecdepose", scen_ecdepose}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"minisrconv", scen_minisrconv}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"setcutoff", scen_setcutoff}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"divergefence", scen_divergefence}, {"refusedfence", scen_refusedfence}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"removeinst", scen_removeinst}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveforget", scen_moveforget}, {"movecanceldead", scen_movecanceldead}, {"movecancelfault", scen_movecancelfault}, {"movefault", scen_movefault}, {"movedamaged", scen_movedamaged}, {"movethirddead", scen_movethirddead}, {"movethirdfault", scen_movethirdfault}, {"movethirddamaged", scen_movethirddamaged}, {"moveold", scen_moveold},
                {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
                {"leasedown", scen_leasedown}, {"leasequorum", scen_leasequorum}, {"hardslot", scen_hardslot},
                {"repcheck", scen_repcheck}, {"rdma", scen_rdma}, {"openfast", scen_openfast},

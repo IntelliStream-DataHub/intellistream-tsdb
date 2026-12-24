@@ -1062,9 +1062,9 @@ static void on_report(void *arg, struct cluster_report *out)
         /* R12 (D7): young-part or .ec damage found by scrubd: report CL_HEALTH_DAMAGED (does not fail-stop). */
         if (out->vols[i].health == CL_HEALTH_OK && scrubd_vol_damaged(out->vols[i].volume))
             out->vols[i].health = CL_HEALTH_DAMAGED;
-        uint64_t pe = 0;
-        int l = repld_leading(out->vols[i].volume, &pe); /* the driver's writer only while its core leads: a deposed */
-        if (l >= 0)                                       /* one is no OWNER (the Raft leader's lease check) */
+        uint64_t pe = 0; /* the driver's writer only while its core leads: a deposed one is no OWNER (promo_holds_lease) */
+        int l = repld_led_report(out->vols[i].volume, &pe, out->beat_ns, out->vols[i].health == CL_HEALTH_LOCAL_FAULT);
+        if (l >= 0)
             out->vols[i].role = l == 1 ? CL_ROLE_OWNER : l == 2 ? CL_ROLE_PROMOTING : CL_ROLE_NONE;
         if (l == 2)
             out->vols[i].epoch = pe; /* the epoch it promotes to (leader_deposed in cluster.c) */
@@ -1078,46 +1078,78 @@ static void on_report(void *arg, struct cluster_report *out)
     out->nisr = repld_isr_requests(out->isr, CLUSTER_REPORT_ISR);
 }
 
-int cvol_why(uint32_t v)
+/* What this server is to volume v: *known 0 when the manager has no such volume, else *open whether it is open. Returns 1
+ * when it is open and led here: *epoch as cvol_lead says, *leased whether a read lease counts for it (cvol_why). */
+static int vol_lead(uint32_t v, int *known, int *open, uint64_t *epoch, int *leased)
+{
+    pthread_mutex_lock(&M.mu);
+    const struct mvol *m = mv_get(v);
+    int writer = m && m->writer;
+    *known = m != NULL;
+    *open = m && m->state == MV_OPEN;
+    pthread_mutex_unlock(&M.mu);
+    *epoch = 0;
+    *leased = 0;
+    if (!*open)
+        return 0;
+    if (writer) { /* no replication driver: one copy, which nobody can be promoted over */
+        *leased = cluster_lease_valid();
+        return 1;
+    }
+    uint64_t beat;
+    if (repld_led(v, epoch, &beat) != 1) { /* 1: promoted by the replication driver, and not deposed since */
+        *epoch = 0;
+        return 0;
+    }
+    *leased = cluster_lease_covers(beat);
+    return 1;
+}
+
+static int why_not(uint32_t v, int write)
 {
     if (!M.active)
         return -1;
-    int why = -1;
-    pthread_mutex_lock(&M.mu);
-    const struct mvol *m = mv_get(v);
-    int open = m && m->state == MV_OPEN, writer = m && m->writer;
-    if (m && !open)
-        why = TSDB_WHY_RECOVERING;
-    pthread_mutex_unlock(&M.mu);
-    if (open && !writer && repld_leading(v, NULL) == 1)
-        writer = 1; /* promoted by the replication driver, and not deposed since */
-    if (open) /* led here: answered only under a read lease (§7.1; reads and writes alike) */
-        why = !writer ? TSDB_WHY_FENCED : cluster_lease_valid() ? -1 : TSDB_WHY_UNREACHABLE;
-    return why;
+    int known, open, leased;
+    uint64_t e;
+    int led = vol_lead(v, &known, &open, &e, &leased);
+    if (!known)
+        return -1;
+    if (!open)
+        return TSDB_WHY_RECOVERING;
+    if (!led)
+        return TSDB_WHY_FENCED;
+    return leased || (write && cluster_lease_valid()) ? -1 : TSDB_WHY_UNREACHABLE; /* §7.1 */
 }
+
+int cvol_why(uint32_t v) { return why_not(v, 0); }
+
+int cvol_why_write(uint32_t v) { return why_not(v, 1); }
 
 int cvol_replica_reads(void) { return M.replica_reads; }
 
 int cvol_lead(uint32_t v, uint64_t *epoch)
 {
-    if (epoch)
-        *epoch = 0;
-    if (!M.active)
-        return 0;
-    pthread_mutex_lock(&M.mu);
-    const struct mvol *m = mv_get(v);
-    int open = m && m->state == MV_OPEN, writer = m && m->writer;
-    pthread_mutex_unlock(&M.mu);
+    int known, open, leased;
     uint64_t e = 0;
-    if (open && !writer && repld_leading(v, &e) == 1) {
-        writer = 1; /* promoted by the replication driver (as in cvol_why) */
-        if (epoch)
-            *epoch = e;
-    }
-    return open && writer;
+    int led = M.active && vol_lead(v, &known, &open, &e, &leased);
+    if (epoch)
+        *epoch = e;
+    return led;
 }
 
 int cvol_led(uint32_t v) { return cvol_lead(v, NULL); }
+
+int cvol_lead_leased(uint32_t v, uint64_t *epoch)
+{
+    int known, open, leased = 0;
+    uint64_t e = 0;
+    int led = M.active && vol_lead(v, &known, &open, &e, &leased);
+    if (epoch)
+        *epoch = e;
+    return led && leased;
+}
+
+int cvol_led_leased(uint32_t v) { return cvol_lead_leased(v, NULL); }
 
 int cvol_no_owner(uint32_t v)
 {

@@ -232,6 +232,8 @@ struct cluster_live_objs_report {
     struct meta_live_sv sv[META_LIVE_SV_MAX];
 };
 struct cluster_report {
+    uint64_t beat_ns; /* for the reporter: when the heartbeat that this report goes into was built, on the clock of
+                       * cluster_lease_covers; 0: it goes into none */
     uint32_t nvols, ndoms, nunreach, nisr, nfills;
     struct cluster_vol_report vols[CLUSTER_REPORT_VOLS];
     struct cluster_dom_report doms[CLUSTER_REPORT_DOMS];
@@ -242,6 +244,10 @@ struct cluster_report {
 /* A volume led here has a new request for the metadata group (any thread, an atomic store): the cluster thread sends
  * its next heartbeat within a duty round (100 ms) instead of after heartbeat_ms, so an ISR change waits that long. */
 void cluster_beat_soon(void);
+/* The same without the wait (any thread, no engine lock is taken): this server has begun to lead a volume, whose reads
+ * wait until a heartbeat that says so has earned a lease (cluster_lease_covers). Sent at once, or 20 ms after the last
+ * heartbeat, so that hundreds of volumes that begin together share a few. */
+void cluster_beat_now(void);
 /* TSDB_CLUSTER_TEST vol_trace=1 (tests only): the path of <state-dir>/voltrace, else NULL. The volume leader's driver
  * appends its ISR requests there with the core's reason (repld.c), beside the applied records (cmove_trace), so a test
  * tells a move's shrink (leave) from one for lag (drop). */
@@ -264,6 +270,12 @@ void cluster_loop_stamp(void);
 /* 1 while this server holds a read lease (a Raft leader's HB_ACK extended it into the future of the cluster thread's
  * clock, CLOCK_BOOTTIME); 0 outside a cluster, so callers ask only about cluster volumes. Any thread, no lock. A volume led here is answered only while it holds (§7.1). */
 int cluster_lease_valid(void);
+/* 1 while this server holds a read lease and has earned one with a heartbeat built at beat_ns or later. A lease says that
+ * no other server has been made the leader of what this server's heartbeat said it leads: the Raft leader refuses one to
+ * a server that says it leads a volume which its record or a promotion gives to another. It says nothing of a volume that
+ * this server began to lead after that heartbeat. So a volume counts as led under the lease only from the first
+ * heartbeat on that said so (cluster_report.beat_ns; test_cluster leadlate, faultback). beat_ns 0: 0. */
+int cluster_lease_covers(uint64_t beat_ns);
 /* A request that was admitted under the lease checks again once its snapshot is taken (§7.1: an answer from a snapshot
  * taken after the lease ended, by a process paused in between, is a stale read): cluster_lease_gen() at admission,
  * cluster_lease_still(gen) later is 1 only while the lease holds and has not lapsed in between (a lease that ended

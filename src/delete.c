@@ -423,6 +423,8 @@ int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int6
                 sess_tab_record(db->sess, idemp->session, idemp->seq);
             }
         }
+    } else if (rc == 0 && all.n == 0) {
+        rc = leader_unlogged(db); /* no rows there, and with no session no record that says so */
     }
     rc = leader_answer(db, rc); /* before the session is let go of, as in write_rows */
     if (idemp)

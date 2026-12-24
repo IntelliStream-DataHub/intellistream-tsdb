@@ -113,7 +113,7 @@ enum { MUT_NONE = 0, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MARKER_ROWS, MUT_
        MUT_REPLICA_STAGE_STALE, MUT_LEADER_PEND_LATE, MUT_LEADER_POS_LEFT, MUT_LEADER_MARKED_GOES_ON,
        MUT_LEADER_MARKED_RC, MUT_LEADER_PREPARE_LATE, MUT_SPLIT_REFUSED, MUT_MANIFEST_RC,
        MUT_LEADER_ONE_POINT, MUT_LEADER_ANSWER_HELD, MUT_LEADER_BATCH_ANSWER, MUT_LEADER_SEEN_HELD,
-       MUT_LEADER_SALVAGE_ANSWER };
+       MUT_LEADER_SALVAGE_ANSWER, MUT_LEADER_UNLOGGED_OK };
 extern int eng_test_mutant;
 /* tests: the next allocation of this step (TF_*; TF_NONE: none) of an operation of engine eng_test_fail_db fails, once.
  * The engine is named because a harness applies a leader's records to a replica on the leader's own thread. Set the
@@ -2049,6 +2049,9 @@ struct jr_ops {
      * the engine held: a cluster settle asks before it puts the objects that only an admitted COLD marker names, so a
      * volume below min_isr, not leading or draining refuses it before a byte goes to the stripe (eng_leader_admits). */
     int (*admit_probe)(void *ctx, struct eng *db);
+    /* May be NULL. 0 while a read of this volume may be answered from this engine now, else TSDB_ERR_UNAVAILABLE. Asked
+     * with no lock of the engine held, for a write that changed nothing and so logged nothing (leader_unlogged). */
+    int (*read_probe)(void *ctx, struct eng *db);
     /* the bytes of records just written to segment `seq` at offset `off` (whole records, sealed: byte for byte what the
      * segment holds), positions first .. last, called by the WAL writer role after its write() and before its
      * fdatasync (5.1 step 2), so the sender ships them while the leader syncs. Must not block (copy or queue); the
@@ -2205,6 +2208,12 @@ static inline int leader_answer(struct eng *db, int rc);
  * leader would not take it as a new write. A record that a restarted leader replayed says "committed", which below
  * min_isr is less than an answer promises; the client asks again. */
 int leader_seen(struct eng *db);
+/* The answer to a write that found nothing to change and logged nothing: a delete of a range without rows, a setting that
+ * is there already. No replica acknowledged it. It says what the volume holds, as a read does, and holds only where a read
+ * does: a leader that was replaced and does not know it lacks what its successor acknowledged, and must not call a row
+ * deleted that it never had (test_cluster leadlate). 0, or TSDB_ERR_UNAVAILABLE. Asked after the look at the data, with no
+ * engine lock held: a leadership that ended in between has deposed this engine. */
+int leader_unlogged(struct eng *db);
 uint64_t eng_wal_durable_fno(struct eng *db);
 void eng_leader_depose(struct eng *db);
 /* The driver's replay floor (repl_replay_floor; 0: unknown): no replica may replay a position below it. A partition-class

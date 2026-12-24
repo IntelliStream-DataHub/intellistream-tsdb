@@ -41,9 +41,22 @@ int cvol_vol_reopening(uint32_t v);
 int cvol_vol_installing(uint32_t v);
 /* The reason (TSDB_WHY_*) a request for cluster volume `v` is refused, for UNAVAILABLE's body: FENCED on a replica
  * (and on a leader whose writes are not switched on), RECOVERING while the volume is not open yet, UNREACHABLE on the
- * leader while it holds no read lease (cluster_lease_valid: no Raft leader's answer extended it). -1: v is no
- * cluster volume of this server or nothing is wrong with it. */
+ * leader while it holds no read lease for the volume. -1: v is no cluster volume of this server or nothing is wrong with
+ * it.
+ *
+ * A server has one read lease (cluster_lease_valid), and the Raft leader that gives it judges by the server's heartbeat:
+ * none for a server that says it leads a volume which another one leads by the record. A lease that was given before the
+ * server began to lead v says nothing about v: a server that was slow to open v as its writer, or slow to hear that it
+ * was made the leader, could by then have been replaced without the new leader waiting for it. So a lease counts for v
+ * only when the heartbeat that earned it, or an earlier one of the same leadership, said that this server leads v
+ * (repld_led, cluster_lease_covers). A new leader sends that heartbeat at once (cluster_beat_now): the first read
+ * waits for one round trip to the Raft leader. */
 int cvol_why(uint32_t v);
+/* The same for a write, which any lease of this server lets through: the volume's replicas acknowledge it, and they do
+ * not answer a leader that another one replaced. So a new leader takes writes from its first moment. A write that logs
+ * nothing (nothing to delete, a setting that is there already) is acknowledged by nobody: the engine asks for that one
+ * whether a read may be answered (leader_unlogged). */
+int cvol_why_write(uint32_t v);
 /* 1 under TSDB_REPLICA_READS=1 (a test hook standing in for design-cluster.md 7.2's REPLICA_OK, not built): a replica
  * that holds a read lease answers reads from what it applied. Otherwise every read of a replicated volume goes to its
  * leader (D5): a replica, a deposed leader above all, may not have applied a write the new leader acknowledged. */
@@ -53,6 +66,9 @@ int cvol_led(uint32_t v);
 /* cvol_led, and the epoch it leads (the replication driver's; 0 for a writer the manager opened, which no driver
  * deposes): a leader deposed and promoted again leads a later epoch, so (1, epoch) names one leadership */
 int cvol_lead(uint32_t v, uint64_t *epoch);
+/* cvol_led and cvol_lead with a read lease that counts for v (cvol_why) */
+int cvol_led_leased(uint32_t v);
+int cvol_lead_leased(uint32_t v, uint64_t *epoch);
 /* 1: volume v's record names another server as leader and no ISR member is up in the group's view (design-cluster.md
  * 6.2): UNAVAILABLE(NO_OWNER) until a member returns or an operator forces a leader, not MOVED to a dead server */
 int cvol_no_owner(uint32_t v);

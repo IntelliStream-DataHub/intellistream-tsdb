@@ -91,7 +91,8 @@
  * the last send to a peer count as new while <dir>/steadysend exists, as under writes that never pause (rejoin);
  * `steadycommit` has a writer take a learner's ACK for one position short of its commit point while <dir>/steadycommit
  * exists and the commit point is not held for that learner: again as under writes that never pause (rejoinsteady);
- * `demotehold` keeps a deposed writer's engine open while <dir>/demotehold exists (ecgc);
+ * `demotehold` keeps a deposed writer's engine open while <dir>/demotehold exists (ecgc); `promotehold` keeps a new
+ * leader from its reopen as the writer while <dir>/promotehold exists, for a minute at most (leadlate);
  * `latebytes` holds
  * the writer's first rows record written while <dir>/latebytes exists in op_bytes, after its write(), until a demote has
  * begun (deposetail); `lateappend` holds one, and the demote, until the core follows a newer epoch (lateappend), and
@@ -1531,7 +1532,8 @@ static int op_admit(void *ctx, struct eng *db, uint64_t fno, uint32_t span)
         pthread_mutex_unlock(&rv->mu);
         return TSDB_ERR_UNAVAILABLE;
     }
-    /* no read lease (§7.1): a write that raced the check in tsdbd is refused the same way, never taken as a deposal */
+    /* no read lease (§7.1): a write that raced the check in tsdbd is refused the same way, never taken as a deposal.
+     * Any lease will do for a write, whatever heartbeat earned it (cvol_why_write). */
     if (rv->mode == M_WRITER && !cluster_lease_valid() && !(G.late_wal && rv->stop)) {
         pthread_mutex_unlock(&rv->mu);
         return TSDB_ERR_UNAVAILABLE;
@@ -1578,6 +1580,27 @@ static int op_admit_probe(void *ctx, struct eng *db)
         rc = repl_can_write(rv->core);
     pthread_mutex_unlock(&rv->mu);
     return rc == REPL_OK ? 0 : TSDB_ERR_UNAVAILABLE;
+}
+
+static int leading_locked(struct rvol *rv, uint64_t *epoch);
+
+/* When the first heartbeat was built that says this server leads rv in the epoch it leads now; 0: none, or it does not
+ * lead (rv->mu held) */
+static uint64_t led_beat_locked(struct rvol *rv)
+{
+    uint64_t e = 0;
+    return leading_locked(rv, &e) == 1 && rv->led_beat_epoch == e ? rv->led_beat_ns : 0;
+}
+
+/* jr_ops.read_probe: what cvol_why says of a read */
+static int op_read_probe(void *ctx, struct eng *db)
+{
+    (void)db;
+    struct rvol *rv = ctx;
+    pthread_mutex_lock(&rv->mu);
+    uint64_t beat = led_beat_locked(rv);
+    pthread_mutex_unlock(&rv->mu);
+    return cluster_lease_covers(beat) ? 0 : TSDB_ERR_UNAVAILABLE;
 }
 
 /* The writer's durable end to the core (rv->mu held); db NULL for synclate's held report */
@@ -2984,6 +3007,12 @@ static void exec(struct rvol *rv, struct repl_action *a)
             pthread_mutex_unlock(&rv->mu);
             if (G.promote_slow) /* a fault for tests: a reopen of seconds (a large volume, a loaded host) */
                 nanosleep(&(struct timespec){5, 0}, NULL);
+            if (G.promote_hold && test_file("promotehold")) {
+                say("test: volume %" PRIu32 ": the first record of epoch %" PRIu64 " is applied, the reopen as its writer "
+                    "held (promotehold)", rv->number, rv->epoch);
+                for (uint64_t h0 = now_ms(); test_file("promotehold") && now_ms() - h0 < 60000;)
+                    nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
+            }
             uint64_t t_promote = now_ms();
             rc = tsdb_cvol_replace(G.t, rv->number, promote_fn, rv, CVOL_WRITER);
             t_promote = now_ms() - t_promote; /* D6: the promotion is a reopen; its time is in the log line */
@@ -2995,6 +3024,8 @@ static void exec(struct rvol *rv, struct repl_action *a)
                 break;
             }
             rv->mode = M_WRITER;
+            rv->led_beat_ns = 0; /* no heartbeat has said so yet: no read is answered before one was given a lease */
+            cluster_beat_now();
             rv->synced_rep = a->pos;
             rv->held_commit = 0;
             say("volume %" PRIu32 ": leads epoch %" PRIu64 " from position %" PRIu64
@@ -4558,6 +4589,7 @@ void repld_init(tsdb *t, const char *dir)
     G.no_fetch = te && strstr(te, "nofetch");
     G.fetch_hold = te && strstr(te, "fetchhold");
     G.demote_hold = te && strstr(te, "demotehold");
+    G.promote_hold = te && strstr(te, "promotehold");
     G.sync_pause = te && strstr(te, "syncpause");
     G.sync_hold = te && strstr(te, "synchold");
     G.tick_stall = te && strstr(te, "tickstall");
@@ -4767,7 +4799,8 @@ int repld_open(const struct cluster_vol_rec *r, const char *disk_root)
     tsdb_cond_init_mono(&rv->cv);
     tsdb_cond_init_mono(&rv->in_space);
     rv->ops = (struct jr_ops){.ctx = rv, .ship = op_ship, .ship_wait = op_ship_wait, .admit = op_admit,
-                              .admit_probe = op_admit_probe, .bytes = op_bytes, .synced = op_synced};
+                              .admit_probe = op_admit_probe, .read_probe = op_read_probe, .bytes = op_bytes,
+                              .synced = op_synced};
     int dfd = open(rv->dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     bool torn = false;
     int rc = dfd < 0 ? TSDB_ERR_IO : replfile_load(dfd, &rv->rf, &rv->st, &torn);
@@ -5101,19 +5134,55 @@ int repld_failed(uint32_t v)
     return f;
 }
 
-int repld_leading(uint32_t v, uint64_t *epoch)
+static int leading_locked(struct rvol *rv, uint64_t *epoch)
 {
-    struct rvol *rv = vol_find(v);
-    if (!rv)
-        return -1;
-    pthread_mutex_lock(&rv->mu);
     int l = rv->mode == M_WRITER && !rv->failed && rv->core && repl_is_leader(rv->core);
     if (!l && rv->mode == M_PROMOTING && !rv->failed && rv->core && G.mutant != RM_PROMOTENONE)
         l = 2; /* named the leader, not the writer yet: the group must not take it for deposed (review F3) */
     if (l && epoch)
         *epoch = rv->mode == M_PROMOTING ? rv->epoch : repl_epoch(rv->core);
+    return l;
+}
+
+int repld_led(uint32_t v, uint64_t *epoch, uint64_t *beat)
+{
+    struct rvol *rv = vol_find(v);
+    if (beat)
+        *beat = 0;
+    if (!rv)
+        return -1;
+    uint64_t e = 0;
+    pthread_mutex_lock(&rv->mu);
+    int l = leading_locked(rv, &e);
+    if (beat)
+        *beat = led_beat_locked(rv);
     pthread_mutex_unlock(&rv->mu);
     vol_put(rv);
+    if (l && epoch)
+        *epoch = e;
+    return l;
+}
+
+int repld_leading(uint32_t v, uint64_t *epoch) { return repld_led(v, epoch, NULL); }
+
+int repld_led_report(uint32_t v, uint64_t *epoch, uint64_t beat_ns, int failed)
+{
+    struct rvol *rv = vol_find(v);
+    if (!rv)
+        return -1;
+    uint64_t e = 0;
+    pthread_mutex_lock(&rv->mu);
+    int l = leading_locked(rv, &e);
+    if (beat_ns && (l != 1 || failed)) {
+        rv->led_beat_ns = 0;
+    } else if (beat_ns && (!rv->led_beat_ns || rv->led_beat_epoch != e)) {
+        rv->led_beat_ns = beat_ns;
+        rv->led_beat_epoch = e;
+    }
+    pthread_mutex_unlock(&rv->mu);
+    vol_put(rv);
+    if (l && epoch)
+        *epoch = e;
     return l;
 }
 
