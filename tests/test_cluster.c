@@ -25928,6 +25928,9 @@ static void scen_transfermarkers(void)
         if (pthread_create(&th, NULL, tm_op_thread, &o) != 0)
             die("pthread_create");
         await_log_count(L, held, before + 1, 60000);
+        /* the target may have left the ISR for a moment under the call's load (a large write on a slow build): the
+         * transfer is then rightly refused. The hold waits up to 20 s for a transfer, and members rejoin meanwhile. */
+        await_isr(0, "tv", 3, 15000, "the ISR whole while the marker is held");
         uint64_t t0 = now_ms();
         char why[256];
         if ((rc = tr_transfer(num, ids[T], why, sizeof why)) != 0)

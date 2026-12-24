@@ -4141,6 +4141,17 @@ static void test_shrink(void)
             last = now_ms();
     CHECK(ba.in >= in0 + (quick ? 400000u : 4000000u));
     CHECK(pat_drain(&ab, &ba, ta, tb) && !ab.bad && !ba.bad);
+    /* The window to its end, again and again, with nobody reading: `b` stops where its credits do, and every message it had
+     * credit for finds a posted receive. The stream above sends one and reads one, so a credit returned for a slot that went
+     * back to the pool (the bug shrinkcredit) showed only where the reader happened to fall behind: it survived under TSan. */
+    for (int r = 0; r < 50 && !ba.bad; r++) {
+        for (uint64_t moved = now_ms(); now_ms() < moved + 5 && !ba.bad;) /* a full send ring drains: more may go */
+            if (pat_send(&ba, tb))
+                moved = now_ms();
+        while (pat_recv(&ba, ta))
+            ;
+    }
+    CHECK(pat_drain(&ab, &ba, ta, tb) && !ab.bad && !ba.bad);
     for (int i = 0; i < 5; i++)
         if (more[i])
             plr_conn_free(more[i]);
