@@ -60,6 +60,9 @@
  * (1 + drift) is the earliest time a promotion away from X is safe; a new Raft leader declares nobody down before it
  * (and before max(node_timeout, lease) of its own leadership). While its lease has run out, a server answers every
  * request on a cluster volume it leads UNAVAILABLE (WHY UNREACHABLE, retry_after 200 ms) and repld admits no write.
+ * What a lease is worth follows from what the Raft leader looked at when it gave it, the report in the same heartbeat
+ * against its applied record and its promotions. So it gives none before it has applied an entry of its own term
+ * (lease_to_give), and a promotion with a proposed grant stays until that is applied (promote_duty).
  * The leases of the data links (repld's heartbeats, L1) are about those links only: they never extend this lease.
  * Promotion (design-cluster.md 6.2): FENCE {u32 vol, u64 fence} goes from the Raft leader to each ISR member of a
  * volume whose leader is down, reported it LOCAL_FAULT or resigned; the member's driver saves the fence in REPL
@@ -1914,7 +1917,9 @@ enum cl_mutant {
     CLM_DOWNPASS = 58,        /* promo_step takes DOWN for the end of the old leader's lease (downlease) */
     CLM_LEASENOCAND = 59,     /* no lease for the old leader of a promotion that has nobody to promote (openlease) */
     CLM_NAMEDOPEN = 60,       /* a volume named in a member's report counts as open there (openspin2) */
-    CLM_OLDFAULT = 61         /* a leader is replaced for a failure of its copy that it reported long ago (oldfault) */
+    CLM_OLDFAULT = 61,        /* a leader is replaced for a failure of its copy that it reported long ago (oldfault) */
+    CLM_GRANTGIVEUP = 62,     /* a promotion is given up at PROMO_GIVEUP_NS with its grant in the Raft log (grantlate) */
+    CLM_LEASEUNAPPLIED = 63   /* leases before the Raft leader has applied an entry of its own term (leaseterm) */
 };
 
 static int cl_mutant(void);
@@ -2536,6 +2541,8 @@ static int cl_mutant(void)
             : !strcmp(e, "leasenocand")   ? CLM_LEASENOCAND
             : !strcmp(e, "namedopen")     ? CLM_NAMEDOPEN
             : !strcmp(e, "oldfault")      ? CLM_OLDFAULT
+            : !strcmp(e, "grantgiveup")   ? CLM_GRANTGIVEUP
+            : !strcmp(e, "leaseunapplied") ? CLM_LEASEUNAPPLIED
             : !strcmp(e, "fencelease")    ? CLM_FENCELEASE
             : !strcmp(e, "oldpass")       ? CLM_OLDPASS
             : !strcmp(e, "movegiveup")    ? CLM_MOVEGIVEUP
@@ -2674,6 +2681,22 @@ static uint64_t core_lease_until(uint64_t now)
         until = until > cut ? until - cut : 0;
     }
     return now < until ? until : 0;
+}
+
+static int promo_holds_lease(uint32_t node);
+
+/* How long a lease that this Raft leader gives `node` now is covered by its own (0: none is given), the same for the
+ * others (on_hb) and for this server (heartbeat). Whether a promotion or a record speaks against it is read from the
+ * applied state, so this server must have applied an entry of its own term first: until then a promotion that an earlier
+ * Raft leader had committed may still be ahead of it in the log (test_cluster leaseterm), and so may one that this
+ * server proposed in an earlier term of its own (promote_duty forgets its promotions with the term). */
+static uint64_t lease_to_give(uint32_t node, uint64_t now)
+{
+    if (promo_holds_lease(node))
+        return 0;
+    if (C.r && C.sm.applied_term != raft_get_term(C.r) && cl_mutant() != CLM_LEASEUNAPPLIED && cl_mutant() != CLM_NOQUORUM)
+        return 0;
+    return core_lease_until(now);
 }
 
 /* Does the serving loop run? (without the gate: always) */
@@ -6213,12 +6236,15 @@ static int raft_held(void) { return C.hold_raft && access(C.holdraftfile, F_OK) 
 
 /* Proposes `e` (and frees it); whoever waits for it (an admin reply on `conn`, a member's state) is registered
  * before the core runs: a single voter commits and applies inside the pump. */
-static iso_err propose_ex(struct meta_entry *e, uint64_t conn, uint32_t reqid, uint32_t member, int is_out)
+static iso_err propose_ex(struct meta_entry *e, uint64_t conn, uint32_t reqid, uint32_t member, int is_out,
+                          raft_index *at) /* where the entry is in the log, set before anything applies it; may be NULL */
 {
     meta_entry_finish(e);
     raft_index idx = 0;
     iso_err rc = C.hold_raft == 2 && raft_held() ? ISO_ERR_BUSY : raft_propose(C.r, e->buf, e->len, &idx);
     meta_entry_free(e);
+    if (rc == ISO_OK && at)
+        *at = idx;
     if (rc == ISO_OK)
         pend_add(conn, reqid, member, idx, raft_get_term(C.r), is_out);
     else if (conn)
@@ -6229,7 +6255,7 @@ static iso_err propose_ex(struct meta_entry *e, uint64_t conn, uint32_t reqid, u
 
 static iso_err propose(struct meta_entry *e, uint64_t conn, uint32_t reqid, uint32_t member)
 {
-    return propose_ex(e, conn, reqid, member, 0);
+    return propose_ex(e, conn, reqid, member, 0, NULL);
 }
 
 /* ------------------------------------------------------------------ frames from peers */
@@ -6320,7 +6346,7 @@ static void on_hb(struct conn *c, struct rd *r)
     /* the lease (§7.1): only the Raft leader grants, and only while its own lease from the core holds (check-quorum:
      * no other Raft leader can exist before it ends), so an answer is never given after a new Raft leader began its
      * wait of one lease. A server sending a fail-stop last-gasp beat (D5) is exiting and gets no lease. */
-    uint64_t until = !h->failstop && h->send_ns && !promo_holds_lease(node) ? core_lease_until(now) : 0;
+    uint64_t until = !h->failstop && h->send_ns ? lease_to_give(node, now) : 0;
     int granted = until != 0;
     if (granted && until != UINT64_MAX && now >= until) /* only the mutants can: test_cluster lease looks for it */
         say("BUG: grants node %" PRIu32 " a lease %" PRIu64 " ms past the end of its own (term %" PRIu64 ")", node,
@@ -9513,7 +9539,7 @@ static void heartbeat(uint64_t now)
      * while it says it is the writer of a volume that another leads (it would answer reads without the new leader's
      * rows), none while a promotion away from it waits for its answer (a stuck driver never gives one, and the
      * promotion goes ahead only once its last lease has run out). Specular's D-12 and D-11. */
-    if (core_lease_until(now) && !promo_holds_lease(C.id)) {
+    if (lease_to_give(C.id, now)) {
         const struct meta_settings *s = settings();
         heard_get(C.id)->answered_ns = now;
         lease_extend(cluster_lease_end(now, s->lease_ms, s->drift_ppm));
@@ -11083,8 +11109,9 @@ static void propose_isr(uint64_t now)
  * proposes VOLUME_LEADER on the basis (epoch, ISR version) once every member it hears has answered, or after
  * PROMO_WAIT_NS with one answer at least. A live old leader (RESIGNED) is not passed by until it answered (its core is
  * deposed by the fence) or its lease ran out (promote_safe_ns): until then on_hb grants it no lease. The promotion
- * goes once the record moves past its basis, or after PROMO_GIVEUP_NS (a new one starts on the record then). No answer
- * at all: NO_OWNER, said once (`tsdb cluster volume force-leader`).
+ * goes once the record moves past its basis, or after PROMO_GIVEUP_NS with no grant proposed (a new one starts on the
+ * record then). One whose grant is proposed goes only when that is applied, or with the Raft term: it may commit however
+ * late. No answer at all: NO_OWNER, said once (`tsdb cluster volume force-leader`).
  *
  * A move (PLANNED, design-cluster.md 6.1): the leader asks for an ISR below 2 while a member it would drop is heard
  * here and its heartbeat says it cannot reach the leader on the data links (a cut, not a slow disk). The Raft leader
@@ -11116,7 +11143,8 @@ struct promo {
     uint32_t nfenced, fenced[META_REPLICAS_MAX];
     uint8_t replied[META_REPLICAS_MAX];
     struct meta_fence_reply reply[META_REPLICAS_MAX];
-    uint64_t t0, sent_ns, proposed_ns;
+    uint64_t t0, sent_ns, proposed_ns; /* proposed_ns: when its grant was proposed, 0: not yet */
+    raft_index index; /* the grant's place in the Raft log; 0: none, or the test hook hold_grant_ms has the grant */
     int said;
 };
 
@@ -11444,15 +11472,45 @@ static struct {
     uint64_t due_ns; /* 0: none held */
 } g_held;
 
-static void grant_propose(const struct meta_grant *g, uint64_t took_ns)
+/* its place in the Raft log, or 0: the core did not take it (it is handing its leadership over, a full log), so there is
+ * nothing in the log that could still commit */
+static raft_index grant_propose(const struct meta_grant *g, uint64_t took_ns)
 {
     struct meta_entry e;
+    raft_index at = 0;
     meta_entry_init(&e);
     meta_op_volume_leader(&e, g);
-    if (propose(&e, 0, 0, 0) == ISO_OK)
+    if (propose_ex(&e, 0, 0, 0, 0, &at) == ISO_OK)
         say("proposes volume %" PRIu32 " leader %" PRIu32 " at epoch %" PRIu64 " (%" PRIu32 " of %" PRIu32
             " fenced members answered, %" PRIu64 " ms)", g->number, g->leader, g->new_epoch, g->nreplies, g->nfenced,
             (uint64_t)(took_ns / MS));
+    return at;
+}
+
+/* FENCE to every ISR member that has not answered. Once the grant is proposed only the old leader's answer matters: it
+ * gets no lease, for any of its volumes, until it has answered or the grant is applied. */
+static void promo_fence(struct promo *p, uint64_t now)
+{
+    if (p->sent_ns && since(now, p->sent_ns) < PROMO_RESEND_NS)
+        return;
+    p->sent_ns = now;
+    for (uint32_t i = 0; i < p->nfenced; i++) {
+        if (p->replied[i] || (p->proposed_ns && p->fenced[i] != p->old))
+            continue;
+        if (p->fenced[i] == C.id) {
+            if (g_fence_fn && !(C.drop_fence && access(C.dropfencefile, F_OK) == 0)) /* the test hook, as on_fence */
+                g_fence_fn(g_fence_arg, p->vol, p->epoch + 1, C.id);
+            continue;
+        }
+        struct conn *c = conn_to(p->fenced[i]);
+        if (!c)
+            continue;
+        frame_begin(&C.fb, F_FENCE);
+        put32(&C.fb, p->vol);
+        put64(&C.fb, p->epoch + 1);
+        frame_end(&C.fb);
+        conn_send(c, 0);
+    }
 }
 
 /* Routable candidate check shared by both promo_step loops: matches cluster_copy_vol_owner and no_owner. */
@@ -11464,28 +11522,9 @@ static int promo_routable(const struct meta_member *rm, int allow_out)
 /* 1: proposed (or nothing to do any more) */
 static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now)
 {
+    promo_fence(p, now);
     if (p->proposed_ns)
         return 0;
-    if (!p->sent_ns || since(now, p->sent_ns) >= PROMO_RESEND_NS) {
-        p->sent_ns = now;
-        for (uint32_t i = 0; i < p->nfenced; i++) {
-            if (p->replied[i])
-                continue;
-            if (p->fenced[i] == C.id) {
-                if (g_fence_fn && !(C.drop_fence && access(C.dropfencefile, F_OK) == 0)) /* the test hook, as on_fence */
-                    g_fence_fn(g_fence_arg, p->vol, p->epoch + 1, C.id);
-                continue;
-            }
-            struct conn *c = conn_to(p->fenced[i]);
-            if (!c)
-                continue;
-            frame_begin(&C.fb, F_FENCE);
-            put32(&C.fb, p->vol);
-            put64(&C.fb, p->epoch + 1);
-            frame_end(&C.fb);
-            conn_send(c, 0);
-        }
-    }
     uint32_t nrep = 0, waiting = 0, old_ok = p->reason == META_GR_FENCED;
     for (uint32_t i = 0; i < p->nfenced; i++) {
         if (p->replied[i])
@@ -11602,8 +11641,10 @@ static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now
         g_held.due_ns = now + C.hold_grant_ms * MS;
         say("test: holds the grant of volume %" PRIu32 " to node %" PRIu32 " for %llu ms", p->vol, g.leader,
             C.hold_grant_ms);
-    } else
-        grant_propose(&g, since(now, p->t0));
+    } else if (!(p->index = grant_propose(&g, since(now, p->t0)))) {
+        p->proposed_ns = 0; /* no proposal: tried again at the next round */
+        return 0;
+    }
     struct vstate *fs = vs_find(p->vol);
     const struct meta_member *gm = meta_member(&C.sm, g.leader);
     if (fs)
@@ -11809,11 +11850,25 @@ static void promote_duty(uint64_t now)
             g_vs[i].resigned = 0;
         return;
     }
+    /* Promotions from an earlier term of this server (leader_duties calls this only while it leads): whether a grant of
+     * theirs is in the log of this term is not known, and no lease is given before that is applied (lease_to_give). */
+    static uint64_t promo_term;
+    if (promo_term != raft_get_term(C.r)) {
+        promo_term = raft_get_term(C.r);
+        g_npromo = 0;
+        g_held.due_ns = 0;
+    }
     if (C.sm.restore_active)
         return; /* never promote an empty follower over rep[0] while restore-data is installing */
     if (g_held.due_ns && now >= g_held.due_ns) {
         g_held.due_ns = 0;
-        grant_propose(&g_held.g, 0);
+        const raft_index at = grant_propose(&g_held.g, 0);
+        struct promo *p = promo_find(g_held.g.number);
+        if (p && p->proposed_ns && !p->index && p->epoch == g_held.g.epoch) {
+            p->index = at;
+            if (!at)
+                p->proposed_ns = 0;
+        }
     }
     size_t k = 0;
     for (size_t i = 0; i < g_npromo; i++) { /* the record moved past the basis, or the proposal is lost */
@@ -11821,8 +11876,20 @@ static void promote_duty(uint64_t now)
         const struct meta_volume *v = meta_volume(&C.sm, p->vol);
         int moved = !v || v->epoch != p->epoch || v->isr_version != p->version;
         int cand = cl_mutant() != CLM_MOVEGIVEUP && promo_candidate(p);
-        /* a transfer's promotion with no grant proposed: ctransfer.c cancels it. One whose grant is proposed waits for
-         * the commit (or PROMO_GIVEUP_NS, a lost proposal), as a failover's does: the grant may still commit */
+        /* A proposed grant is in the Raft log and commits sooner or later, however slow the metadata disks are, or is
+         * lost with this term. Until it is applied the promotion stays, whatever its age, and with it the lease that is
+         * held back from the old leader (promo_holds_lease): without it the old leader was given another one, the grant
+         * then committed, and it answered reads beside the new leader (Specular's D-40, test_cluster grantlate). */
+        const int granted = !moved && p->proposed_ns && cl_mutant() != CLM_GRANTGIVEUP &&
+                            !(p->target && ctr_drop_proposed());
+        if (granted && p->index && C.sm.applied >= p->index) {
+            say("volume %" PRIu32 ": the grant of epoch %" PRIu64 " was refused when it was applied; the promotion is "
+                "dropped", p->vol, p->epoch + 1);
+            if (p->target)
+                ctr_promo_dropped(p->vol, p->epoch, now);
+            continue;
+        }
+        /* a transfer's promotion with no grant proposed: ctransfer.c cancels it */
         if (!moved && p->target && (!p->proposed_ns || ctr_drop_proposed()) && since(now, p->t0) >= PROMO_MOVE_NS) {
             say("volume %" PRIu32 ": no grant to target %" PRIu32 " committed within %llu ms; the transfer's "
                 "promotion is dropped", p->vol, p->target, (unsigned long long)(PROMO_MOVE_NS / MS));
@@ -11837,7 +11904,7 @@ static void promote_duty(uint64_t now)
                 vs->cut_failed = 1, vs->fail_epoch = p->epoch, vs->fail_version = p->version;
             continue;
         }
-        if (!moved && (since(now, p->t0) < PROMO_GIVEUP_NS ||
+        if (!moved && (granted || since(now, p->t0) < PROMO_GIVEUP_NS ||
                        (cand && !p->proposed_ns && now < promote_safe_ns(p->old) + PROMO_GIVEUP_NS))) {
             g_promo[k++] = *p;
             struct vstate *vs = vs_find(p->vol);
@@ -12025,7 +12092,7 @@ static uint32_t apply_place_props(const struct place_out *out, uint64_t now, uin
                 p->state == META_DOWN ? (mb->state == META_DOWN && mb->down_since_ms ? mb->down_since_ms : wall_ms) : 0;
             uint64_t op_clk = wall_ms >= since_ms ? wall_ms : since_ms;
             meta_op_member_state(&e, p->node, p->state, p->version, p->reason, since_ms, op_clk);
-            if (propose_ex(&e, 0, 0, p->node, p->state == META_OUT) == ISO_OK) {
+            if (propose_ex(&e, 0, 0, p->node, p->state == META_OUT, NULL) == ISO_OK) {
                 say("proposes node %" PRIu32 " %s (incarnation %" PRIu64 ")", p->node,
                     meta_member_state_name(p->state), p->version);
                 started++;
@@ -13604,6 +13671,7 @@ uint32_t cl_self(void) { return C.id; }
 int cl_leading(void) { return C.r && raft_get_role(C.r) == RAFT_LEADER && C.sm.initialised; }
 
 uint64_t cl_term(void) { return C.r ? (uint64_t)raft_get_term(C.r) : 0; }
+int cl_term_applied(void) { return C.r && C.sm.applied_term == raft_get_term(C.r); }
 
 uint64_t cl_leader_age_ns(uint64_t now) { return cl_leading() ? since(now, C.leader_since) : 0; }
 

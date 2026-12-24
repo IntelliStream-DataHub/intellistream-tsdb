@@ -12,9 +12,10 @@
  * promote_rule turns into the target or nothing. The admin op is answered once the record names the target at a later
  * epoch, or with why not:
  *   - no READY within transfer_wait_ms + READY_SLACK_NS: CANCEL, "timed out";
- *   - no grant proposed within PROMO_MOVE_NS of the promotion (cluster.c drops it, ctr_promo_dropped; one proposed waits
- *     for its commit or PROMO_GIVEUP_NS, then the promotion is gone and CANCEL follows PROMO_HOLD_NS later): CANCEL, and an old leader
- *     already fenced is deposed: the existing path reopens it as a replica and a failover follows ("fell back");
+ *   - no grant proposed within PROMO_MOVE_NS of the promotion (cluster.c drops it, ctr_promo_dropped), or one that was
+ *     refused when it was applied: CANCEL, and an old leader already fenced is deposed: the existing path reopens it as a
+ *     replica and a failover follows ("fell back"). A proposed grant is waited for until it is applied, however long that
+ *     takes: it may commit;
  *   - the record moved to another leader: "fell back to failover".
  * The state lives in memory only: a new Raft leader sends CANCEL{V, 0, arg = term << 32} to every volume leader in its
  * first duty rounds (until each is sent), and a volume leader ignores commands of an older id (rtransfer.c).
@@ -353,6 +354,8 @@ static void cancels(uint64_t now)
 {
     const struct meta_state *sm = cl_meta();
     uint64_t term = cl_term();
+    if (!cl_term_applied())
+        return; /* the last Raft leader's grant may be in the log still, and then it stands: whom to tell is not known */
     if (term != g_term_led) {
         g_term_led = term;
         /* a hold is what this Raft leader saw in this term: a server that leads again later starts every hold anew
@@ -428,8 +431,9 @@ static void transfers(uint64_t now)
                 t->sent_ns = now;
                 send_cmd(CL_VOLCMD_TRANSFER, t->old, t->vol, t->epoch, t->target, t->id);
             }
-        } else if (!cl_promo_running(t->vol) && since(now, t->ready_ns) >= PROMO_HOLD_NS) {
-            /* the promotion never started (the epoch limit) or ended without moving the record */
+        } else if (!cl_promo_running(t->vol) && since(now, t->ready_ns) >= PROMO_HOLD_NS && cl_term_applied()) {
+            /* the promotion never started (the epoch limit) or ended without moving the record. It ends with this
+             * server's Raft term too, and then its grant may still be ahead of the record in the log */
             send_cmd(CL_VOLCMD_CANCEL, t->old, t->vol, t->epoch, t->target, t->id);
             atomic_fetch_add_explicit(&n_cancelled, 1, memory_order_relaxed);
             tr_reply(t, META_ERR_STALE, "the promotion ended without a new leader; cancelled");

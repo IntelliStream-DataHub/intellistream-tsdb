@@ -951,6 +951,16 @@ For a volume whose leader is down:
    minimum durable end across the entire ISR, never a `min_isr` quorum), so leaving out a reply cannot lose an
    acknowledged write. On `META_GR_UNHEARD` an unheard `p->old` is also held out until it is `heard_fresh` again, at
    which point a sole-ISR leader is re-elected immediately.
+   *As built (a proposed grant has no time limit).* Once the entry of step 2 is in the Raft log it commits, however late:
+   slow metadata disks can take many seconds. So a promotion whose grant is proposed ends only when that entry has been
+   **applied** (the record moved, or the entry was refused) or with the Raft term of the leader that proposed it, and
+   until then the old leader gets no read lease unless it answered the fence, which goes on being sent to it. The first
+   form forgot the promotion five seconds after the proposal. The old leader got a lease again, the grant committed, and
+   an old leader that no data link reached answered reads beside the new one (Specular D-40; `test_cluster grantlate`,
+   mutant `grantgiveup`; `transfergrant` for a planned transfer, which is not cancelled either while its grant may still
+   commit). The same grant can be ahead of the next Raft leader's record, committed and not applied there. So a Raft
+   leader gives no lease before it has applied an entry of its own term (`lease_to_give`, `leaseterm`, mutant
+   `leaseunapplied`).
 3. The new leader writes an `EPOCH` marker as its first record (a new segment `(e+1) << 40 | 0`), keeps every record
    it has (the old epoch's tail included, as Raft does), and sends it all to the other ISR members. When they have it,
    the commit point passes the old tail and the tail is committed.

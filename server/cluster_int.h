@@ -87,6 +87,8 @@ void promo_start_target(const struct meta_volume *v, uint8_t reason, uint32_t ta
 
 /* the Raft term this server is in (a transfer's VOLCMD carries it in `arg`: a volume leader ignores an older one) */
 uint64_t cl_term(void);
+/* 1 once this server has applied an entry of that term: its record holds whatever earlier Raft leaders had committed */
+int cl_term_applied(void);
 /* how long this server has led the group (0: it does not) */
 uint64_t cl_leader_age_ns(uint64_t now);
 /* the group's lease (ms) */

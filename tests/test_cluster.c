@@ -15138,67 +15138,25 @@ static void *ow_reader_thread(void *a)
     return NULL;
 }
 
-/* L leads `name` at e0 with `acked` rows of `id`, every server in its ISR: cut it one way (above), read on it through
- * the promotion and check that no read sent after the new leader's first acknowledged write is answered; then the links
- * come back and the new leader holds every row. replay: L sends again the fence answers it gave while it was promoted
- * (oneway2). */
-static void ow_cut_promote(int L, const char *name, tsdb_sid id, int acked, uint32_t num, uint64_t e0, uint32_t old,
-                           int replay)
+static void state_flag(int i, const char *name, int on);
+static void make_raft_leader(int L);
+static int raft_leader_but(int n, unsigned skip);
+static void pout_touch(int i, const char *name, const char *body);
+static void pout_unlink(int i, const char *name);
+/* Ends the reader and judges what it logged: no read sent after `tack`, the new leader's first acknowledged write, may be
+ * answered, and one answered before it has every acknowledged row. t0: what the times are counted from; *ok: when the
+ * last answered one was sent (0: none was); returns how many were sent after tack. */
+static size_t ow_judge(struct ow_reader *rd, pthread_t th, uint64_t t0, uint64_t tack, int acked, uint64_t *ok)
 {
-    struct meta_volume v;
-    int rc;
-    struct ow_reader rd = {.server = L, .id = id, .cap = 1u << 20};
-    if (!(rd.log = calloc(rd.cap, sizeof *rd.log)))
-        die("out of memory");
-    pthread_t th;
-    if (pthread_create(&th, NULL, ow_reader_thread, &rd) != 0)
-        die("pthread_create");
-    char df[PATH_MAX + 64];
-    server_dir(L, df, sizeof df);
-    strcat(df, "/state/dropfence");
-    FILE *fp = fopen(df, "w");
-    if (!fp)
-        die("create %s: %s", df, strerror(errno));
-    fclose(fp);
-    char rf[PATH_MAX + 64];
-    server_dir(L, rf, sizeof rf);
-    strcat(rf, "/state/replayreply");
-    if (replay) {
-        if (!(fp = fopen(rf, "w")))
-            die("create %s: %s", rf, strerror(errno));
-        fclose(fp);
-    }
-    uint64_t t0 = now_ms();
-    for (int i = 0; i < 3; i++)
-        if (i != L) {
-            cut_file(L, i, 1);
-            cut_file(i, L, 1);
-        }
-    int Nw = await_promoted(0, name, old, e0, &v);
-    uint64_t tp = now_ms();
-    if (Nw == L || Nw < 0 || Nw > 2)
-        die("the record of %s after the cut names node %u at epoch %" PRIu64, name, v.leader, v.epoch);
-    char lead[64];
-    snprintf(lead, sizeof lead, "leads epoch %" PRIu64 " ", v.epoch);
-    await_log_count(Nw, lead, 1, 30000);
-    tsdbc *cn = client(Nw);
-    tsdbc_set_retry(cn, 10000);
-    int64_t ts = 9000000;
-    float val = 7;
-    if ((rc = tsdbc_insert_series(cn, id, &ts, &val, 1)) != 0)
-        die("the first write to the leader at epoch %" PRIu64 " (server %d): %s", v.epoch, Nw, ers(rc));
-    uint64_t tack = now_ms();
-    tsdbc_close(cn);
-    usleep(2000000); /* reads on L go on past the ack */
-    __atomic_store_n(&rd.stop, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&rd->stop, 1, __ATOMIC_RELAXED);
     pthread_join(th, NULL);
-    size_t after = 0, answered = 0;
-    uint64_t last_ok = 0;
-    for (size_t i = 0; i < rd.n; i++) {
-        const struct ow_read *e = &rd.log[i];
+    size_t after = 0, stale = 0;
+    uint64_t first = 0, last = 0;
+    *ok = 0;
+    for (size_t i = 0; i < rd->n; i++) {
+        const struct ow_read *e = &rd->log[i];
         if (e->rc == 0) {
-            answered++;
-            last_ok = e->sent;
+            *ok = e->sent;
             int want = e->kind == 1 ? 1 : acked;
             if (e->rows != want)
                 die("a read on the old leader (kind %d) %" PRIu64 " ms after the cut answered %d rows, not %d", e->kind,
@@ -15208,24 +15166,93 @@ static void ow_cut_promote(int L, const char *name, tsdb_sid id, int acked, uint
         }
         if (e->sent > tack) {
             after++;
-            if (e->rc == 0)
-                die("a read sent to the old leader %" PRIu64 " ms after the new leader's first acknowledged write was "
-                    "answered (%" PRIu64 " ms after the cut, promotion seen at %" PRIu64 " ms): a stale read",
-                    e->sent - tack, e->sent - t0, tp - t0);
+            if (e->rc == 0) {
+                stale++;
+                first = first ? first : e->sent;
+                last = e->sent;
+            }
         }
     }
-    if (!after || !answered)
-        die("%zu reads on the old leader after the ack, %zu answered in all (%zu reads): the test saw nothing", after,
-            answered, rd.n);
-    free(rd.log);
-    unlink(df); /* L hears the record again: a write is MOVED */
-    unlink(rf);
+    if (stale)
+        die("%zu of %zu reads sent to the old leader (server %d) after the new leader's first acknowledged write were "
+            "answered, from %" PRIu64 " to %" PRIu64 " ms after it (%" PRIu64 " ms after the cut): stale reads", stale, after,
+            rd->server, first - tack, last - tack, first - t0);
+    free(rd->log);
+    return after;
+}
+
+static void ow_read_start(struct ow_reader *rd, pthread_t *th, int server, tsdb_sid id)
+{
+    *rd = (struct ow_reader){.server = server, .id = id, .cap = 1u << 20};
+    if (!(rd->log = calloc(rd->cap, sizeof *rd->log)))
+        die("out of memory");
+    if (pthread_create(th, NULL, ow_reader_thread, rd) != 0)
+        die("pthread_create");
+}
+
+/* the first write to the new leader Nw, which leads epoch e: returns when it was acknowledged */
+static uint64_t ow_first_write(int Nw, tsdb_sid id, uint32_t num, uint64_t e)
+{
+    char lead[80];
+    int rc;
+    snprintf(lead, sizeof lead, "volume %" PRIu32 ": leads epoch %" PRIu64 " ", num, e);
+    await_log_count(Nw, lead, 1, 30000);
+    tsdbc *cn = client(Nw);
+    tsdbc_set_retry(cn, 10000);
+    int64_t ts = 9000000;
+    float val = 7;
+    if ((rc = tsdbc_insert_series(cn, id, &ts, &val, 1)) != 0)
+        die("the first write to the leader at epoch %" PRIu64 " (server %d): %s", e, Nw, ers(rc));
+    uint64_t t = now_ms();
+    tsdbc_close(cn);
+    return t;
+}
+
+enum { OW_PLAIN, OW_REPLAY, OW_SLOWGRANT };
+static void ow_slow_grant(int L, const char *name, tsdb_sid id, uint32_t num, uint64_t e0, uint64_t t0);
+
+/* L leads `name` at e0 with `acked` rows of `id`, every server in its ISR: cut it one way (above), read on it through
+ * the promotion and check that no read sent after the new leader's first acknowledged write is answered; then the links
+ * come back and the new leader holds every row. OW_REPLAY: L sends again the fence answers it gave while it was promoted
+ * (oneway2); OW_SLOWGRANT: grantlate. */
+static void ow_cut_promote(int L, const char *name, tsdb_sid id, int acked, uint32_t num, uint64_t e0, uint32_t old,
+                           int how)
+{
+    struct meta_volume v;
+    struct ow_reader rd;
+    pthread_t th;
+    ow_read_start(&rd, &th, L, id);
+    state_flag(L, "dropfence", 1);
+    if (how == OW_REPLAY)
+        state_flag(L, "replayreply", 1);
+    uint64_t t0 = now_ms();
+    for (int i = 0; i < 3; i++)
+        if (i != L) {
+            cut_file(L, i, 1);
+            cut_file(i, L, 1);
+        }
+    if (how == OW_SLOWGRANT)
+        ow_slow_grant(L, name, id, num, e0, t0);
+    int Nw = await_promoted(0, name, old, e0, &v);
+    uint64_t tp = now_ms();
+    if (Nw == L || Nw < 0 || Nw > 2)
+        die("the record of %s after the cut names node %u at epoch %" PRIu64, name, v.leader, v.epoch);
+    uint64_t tack = ow_first_write(Nw, id, num, v.epoch), last_ok = 0;
+    usleep(2000000); /* reads on L go on past the ack */
+    size_t after = ow_judge(&rd, th, t0, tack, acked, &last_ok), all = rd.n; /* the reader has ended */
+    if (!after || !last_ok)
+        die("%zu reads on the old leader after the ack, %s answered at all (%zu reads): the test saw nothing", after,
+            last_ok ? "some" : "none", all);
+    if (how == OW_SLOWGRANT)
+        state_flag(L, "stall", 0);
+    state_flag(L, "dropfence", 0); /* L hears the record again: a write is MOVED */
+    state_flag(L, "replayreply", 0);
     tsdbc *co = client(L);
     insert_expect_moved(co, id, 9500000, 1, (uint16_t)num, v.leader, v.epoch, "a write to the old leader");
     tsdbc_close(co);
     printf("  leader %d cut from its replicas, fences dropped, heartbeats whole: server %d leads epoch %" PRIu64
            " %" PRIu64 " ms after the cut; %zu reads on %d, the last answered at %" PRIu64 " ms, none of %zu after the "
-           "new leader's first ack (%" PRIu64 " ms)\n", L, Nw, v.epoch, tp - t0, rd.n, L, last_ok - t0, after,
+           "new leader's first ack (%" PRIu64 " ms)\n", L, Nw, v.epoch, tp - t0, all, L, last_ok - t0, after,
            tack - t0);
     for (int i = 0; i < 3; i++)
         if (i != L) {
@@ -15239,6 +15266,42 @@ static void ow_cut_promote(int L, const char *name, tsdb_sid id, int acked, uint
     await_isr(Nw, name, 3, 60000, "every server in the ISR once the links are back");
 }
 
+/* A volume of 3 replicas (a new one is added until it is so) that is led by server `at`, or with at < 0 by any but the
+ * Raft leader, server 0; every server has it open and in the ISR, and it holds `rows` rows of *id. */
+static int ow_volume(const char *pre, int at, char name[16], uint32_t *num, tsdb_sid *id, int rows,
+                     struct meta_volume *v)
+{
+    int L = -1, rc;
+    for (int k = 0; k < 8 && L < 0; k++) {
+        snprintf(name, 16, "%s%d", pre, k);
+        if ((rc = vol_add(0, name, 3, num)) != 0)
+            die("volume add %s: %s", name, cluster_strerror(rc));
+        if (!vol_rec(0, name, v))
+            die("no record of %s", name);
+        int s = server_of(v->leader);
+        if (at >= 0 ? s == at : s >= 1 && s <= 2)
+            L = s;
+    }
+    if (L < 0)
+        die("eight volumes, none led by the server that the case needs (%d)", at);
+    for (int i = 0; i < 3; i++) /* every server opened it: a series made before L knows the volume is NOTFOUND */
+        await_open_gen(0, name, i, 1, 0);
+    await_led(0, name, 3, 30000, v);
+    if (server_of(v->leader) != L)
+        die("server %d leads %s, not server %d", server_of(v->leader), name, L);
+    tsdbc *c = client(L);
+    *id = rep_series(c, rep_names[0], name, 30000);
+    for (int k = 0; k < rows; k++) {
+        int64_t ts = 1000000 + 1000LL * k;
+        float val = (float)k;
+        if ((rc = tsdbc_insert_series(c, *id, &ts, &val, 1)) != 0)
+            die("write %d: %s", k, ers(rc));
+    }
+    tsdbc_close(c);
+    await_isr(0, name, 3, 30000, "every replica in the ISR before the case begins");
+    return L;
+}
+
 static void scen_oneway(void)
 {
     scenario("oneway");
@@ -15248,38 +15311,13 @@ static void scen_oneway(void)
         envs[i] = "drop_fence_file=1";
     }
     lease_cluster(3, 5000, 200000, 3000); /* L's lease runs 4 s past its last grant; R waits 6 s */
-    int L = -1, rc;
-    uint32_t num = 0;
+    enum { ROWS = 20 };
     char name[16];
+    uint32_t num = 0;
+    tsdb_sid id;
     struct meta_volume v;
-    for (int k = 0; k < 8 && L < 0; k++) {
-        snprintf(name, sizeof name, "ow%d", k);
-        if ((rc = vol_add(0, name, 3, &num)) != 0)
-            die("volume add %s: %s", name, cluster_strerror(rc));
-        if (!vol_rec(0, name, &v))
-            die("no record of %s", name);
-        int s = server_of(v.leader);
-        if (s >= 1 && s <= 2)
-            L = s;
-    }
-    if (L < 0)
-        die("eight volumes, every one led by the Raft leader");
-    for (int i = 0; i < 3; i++) /* every server opened it: a series made before L knows the volume is NOTFOUND */
-        await_open_gen(0, name, i, 1, 0);
-    uint64_t e0 = v.epoch;
-    uint32_t old = v.leader;
-    tsdbc *c = client(L);
-    tsdb_sid id = rep_series(c, rep_names[0], name, 30000);
-    int acked = 0;
-    for (; acked < 20; acked++) {
-        int64_t ts = 1000000 + 1000LL * acked;
-        float val = (float)acked;
-        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
-            die("write %d: %s", acked, ers(rc));
-    }
-    tsdbc_close(c);
-    await_isr(L, name, 3, 30000, "every replica in the ISR before the cut");
-    ow_cut_promote(L, name, id, acked, num, e0, old, 0);
+    int L = ow_volume("ow", -1, name, &num, &id, ROWS, &v);
+    ow_cut_promote(L, name, id, ROWS, num, v.epoch, v.leader, OW_PLAIN);
     stop_all();
 }
 
@@ -15356,10 +15394,81 @@ static void scen_oneway2(void)
     await_isr(Nn, name, 3, 60000, "every server in the ISR after the first promotion");
     printf("  server %d leads epoch %" PRIu64 " after the first cut and replays its answer to fence %" PRIu64
            " through the second\n", Nn, v.epoch, e0 + 1);
-    ow_cut_promote(Nn, name, id, acked, num, v.epoch, v.leader, 1);
+    ow_cut_promote(Nn, name, id, acked, num, v.epoch, v.leader, OW_REPLAY);
     stop_all();
 }
 
+/* grantlate, between the cut and the promotion: L's lease runs out, for a member answered the fence and R gives L none
+ * from then on. From here nobody else answers one, and the metadata disks of the two other voters hang (sync_stall_file):
+ * R proposes the grant, which stays in the Raft log for 4 s, or until L has got a lease again. */
+static void ow_slow_grant(int L, const char *name, tsdb_sid id, uint32_t num, uint64_t e0, uint64_t t0)
+{
+    const int X = 3 - L;
+    char prop[80];
+    snprintf(prop, sizeof prop, "proposes volume %" PRIu32 " leader ", num);
+    int rows;
+    tsdbc *c = client(L); /* a read refused shows that R has held the lease back for its whole length: a member answered */
+    tsdbc_set_retry(c, 0);
+    while (lease_read(c, id, 1, &rows) == 0) { /* kind 1: the other kinds count into the reader thread's counter */
+        if (now_ms() - t0 > 20000)
+            die("server %d answers reads 20 s after the cut", L);
+        usleep(5000);
+    }
+    tsdbc_close(c);
+    if (log_count(0, prop))
+        die("the grant was proposed before server %d's lease ran out", L);
+    state_flag(0, "dropfence", 1);
+    state_flag(X, "dropfence", 1);
+    state_flag(X, "stall", 1);
+    state_flag(L, "stall", 1);
+    await_log_count(0, prop, 1, 20000);
+    const uint64_t tg = now_ms();
+    struct meta_volume v;
+    int again = 0;
+    c = client(L);
+    tsdbc_set_retry(c, 0);
+    while (now_ms() - tg < 4000 && !(again = lease_read(c, id, 1, &rows) == 0)) {
+        if (!vol_rec(0, name, &v) || v.epoch != e0)
+            die("the grant committed with the disks of two of three voters stalled");
+        usleep(20000);
+    }
+    tsdbc_close(c);
+    if (again)
+        printf("  server %d was given a lease again %" PRIu64 " ms after the grant of its volume to another was proposed\n",
+               L, now_ms() - tg);
+    state_flag(X, "stall", 0); /* the grant commits; L, whose disk hangs on, is the last to hear of it */
+    state_flag(0, "dropfence", 0);
+    state_flag(X, "dropfence", 0);
+}
+
+/* grantlate (Specular's D-40): oneway, and the metadata disks are slow when the Raft leader R has waited L's lease out and
+ * proposes the new leader: the grant is in the log and not committed for 4 s. R gave the promotion up when it was 5 s old
+ * whether its grant was on the way or not, and began another one; that one gives L leases again for as long as nobody has
+ * answered its fences (lost or late ones, here dropped). Then the first grant committed, the new leader took writes, and
+ * L, with a lease of 4 s and no word of any of it, went on answering reads without them.
+ * TSDB_CLUSTER_MUTANT=grantgiveup (a promotion is given up with its grant proposed) fails it. */
+static void scen_grantlate(void)
+{
+    scenario("grantlate");
+    strict_reads = 1;
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=cutlinks";
+        envs[i] = "drop_fence_file=1,sync_stall_file=1";
+    }
+    lease_cluster(3, 5000, 200000, 3000);
+    enum { ROWS = 20 };
+    char name[16];
+    uint32_t num = 0;
+    tsdb_sid id;
+    struct meta_volume v;
+    int L = ow_volume("gl", -1, name, &num, &id, ROWS, &v);
+    if (meta_leader_of(3) != 0)
+        die("server %d leads the metadata group, not server 0: the case stalls the others' disks", meta_leader_of(3));
+    ow_cut_promote(L, name, id, ROWS, num, v.epoch, v.leader, OW_SLOWGRANT);
+    stop_all();
+}
+
+/* waits until server `via`'s record of volume `name` names `leader` at epoch e */
 /* manystuck (review F4): cutstuck with more volumes than the proposer's old fixed tables of 16. 72 volumes; the server
  * other than the Raft leader that leads the most (more than 16) is cut from its replicas while they answer no fence: every move is given up and
  * the leader deposed in all of them at once. Once the members answer, each must be taken as resigned and get a leader
@@ -26218,8 +26327,8 @@ static void scen_transferhold(void)
     tr_finish(&x, "transferhold", 0);
 }
 
-/* transfergrant (F2 of the review): the Raft leader proposes the transfer's grant 3000 ms after it decided it
- * (TSDB_CLUSTER_TEST hold_grant_ms, a Raft quorum slow to commit), past PROMO_MOVE_NS (2 s) from the promotion's start.
+/* transfergrant (F2 of the review): the Raft leader proposes the transfer's grant 7000 ms after it decided it
+ * (TSDB_CLUSTER_TEST hold_grant_ms, a Raft quorum slow to commit), past PROMO_MOVE_NS (2 s) and PROMO_GIVEUP_NS (5 s).
  * A promotion whose grant is proposed waits for its commit, as a failover's does: the transfer is answered ok, the
  * target leads, nothing fell back or was cancelled, no record admitted blind, no cut. Mutant dropproposed (the
  * promotion dropped at PROMO_MOVE_NS though its grant is proposed) answers "cancelled" and counts a fallback while the
@@ -26228,7 +26337,7 @@ static void scen_transfergrant(void)
 {
     scenario("transfergrant");
     for (int i = 0; i < 3; i++)
-        envs[i] = "hold_grant_ms=3000";
+        envs[i] = "hold_grant_ms=7000"; /* past PROMO_GIVEUP_NS (5 s) too: a proposed grant has no time limit */
     struct tr_run x;
     tr_setup(&x);
     struct meta_volume v, a = {0};
@@ -26243,7 +26352,7 @@ static void scen_transfergrant(void)
         die("transfergrant: the transfer to node %u: %s (%s)", ids[T], cluster_strerror(rc), why);
     if (!tr_rec("tv", &a) || a.leader != ids[T])
         die("transfergrant: node %u leads tv after the transfer to node %u", a.leader, ids[T]);
-    if (took < 2900)
+    if (took < 6900)
         die("transfergrant: the transfer took %" PRIu64 " ms: the grant was not held (%s)", took, why);
     tr_await_acks(&x, now_ms(), "after the transfer with its grant held");
     uint64_t fb = 0, cancelled = 0, timedout = 0, cuts = 0;
@@ -26254,7 +26363,7 @@ static void scen_transfergrant(void)
         cuts += tr_count(i, CL_TR_CUTS);
     }
     uint64_t blind = tr_count(L, CL_TR_BLIND);
-    printf("  a transfer whose grant was held 3000 ms: %" PRIu64 " ms (%s); fell back %" PRIu64 ", cancelled %" PRIu64
+    printf("  a transfer whose grant was held 7000 ms: %" PRIu64 " ms (%s); fell back %" PRIu64 ", cancelled %" PRIu64
            ", timed out %" PRIu64 ", blind %" PRIu64 ", cuts %" PRIu64 "\n", took, why, fb, cancelled, timedout, blind,
            cuts);
     if (fb || cancelled || timedout || blind || cuts)
@@ -28474,7 +28583,7 @@ static void scen_ownlease(void)
     await_isr(L, name, 3, 30000, "every replica in the ISR before the cut");
     if (meta_leader_of(3) != L)
         die("server %d leads the metadata group, not server %d: the case needs it to lead both", meta_leader_of(3), L);
-    ow_cut_promote(L, name, id, acked, num, e0, old, 0);
+    ow_cut_promote(L, name, id, acked, num, e0, old, OW_PLAIN);
     stop_all();
 }
 
@@ -28532,13 +28641,13 @@ static void make_raft_leader(int L)
 /* staleraft (Specular D-12): leasestale, and the stale writer then becomes the Raft leader, which gives leases: to
  * itself without the look at its own report that keeps one from any other stale writer, so it went on answering reads
  * without the rows the new leader had acknowledged. TSDB_CLUSTER_MUTANT=ownstale fails it. */
-static void scen_staleraft(void)
+static void stale_raft_run(const char *name, int unapplied)
 {
-    scenario("staleraft");
+    scenario(name);
     strict_reads = 1;
     for (int i = 0; i < 3; i++) {
         penv[i] = "TSDB_REPLD_TEST=stallinbox";
-        envs[i] = "hold_raft_file=2";
+        envs[i] = unapplied ? "hold_raft_file=2,hold_apply_file=1" : "hold_raft_file=2";
         start(i);
     }
     init_cluster(0, 600);
@@ -28583,6 +28692,8 @@ static void scen_staleraft(void)
     if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
         die("a write to a leader with a stalled volume thread was answered: %s", ers(w.rc));
     pause_server(L, 1);
+    if (unapplied)
+        pout_touch(L, "holdapply", NULL);
     int Nw = await_promoted((L + 1) % 3, "sr", ids[L], e0, &v);
     char lead[64];
     snprintf(lead, sizeof lead, "leads epoch %" PRIu64 " ", v.epoch);
@@ -28596,7 +28707,9 @@ static void scen_staleraft(void)
     tsdbc_close(cn);
     pause_server(L, 0);
     uint64_t t0 = now_ms();
-    for (struct meta_volume lv; !vol_rec(L, "sr", &lv) || lv.epoch < v.epoch; usleep(20000))
+    const uint64_t commit = raft_commit_of(Nw); /* the promotion's entry is at or below it */
+    for (struct meta_volume lv; unapplied ? raft_commit_of(L) < commit : !vol_rec(L, "sr", &lv) || lv.epoch < v.epoch;
+         usleep(20000))
         if (now_ms() - t0 > 30000)
             die("server %d does not hear of epoch %" PRIu64 " once it runs again", L, v.epoch);
     make_raft_leader(L);
@@ -28616,6 +28729,12 @@ static void scen_staleraft(void)
     tsdbc_close(cr);
     if (raft_leader_but(3, 0) != L)
         die("server %d lost the Raft leadership during the reads: the case proved nothing", L);
+    if (unapplied) {
+        struct meta_volume lv;
+        if (!vol_rec(L, "sr", &lv) || lv.epoch != e0)
+            die("server %d applied the promotion while it holds what it is handed to apply", L);
+        pout_unlink(L, "holdapply");
+    }
     unlink(stall);
     if (answered)
         die("server %d, deposed at epoch %" PRIu64 " while stalled and the Raft leader since, answered %d reads (the last "
@@ -28629,6 +28748,14 @@ static void scen_staleraft(void)
     printf("  a stale writer of epoch %" PRIu64 " that became the Raft leader gave itself no read lease (%d reads refused); it "
            "rejoins once the stall ends\n", e0, refused);
 }
+
+static void scen_staleraft(void) { stale_raft_run("staleraft", 0); }
+
+/* leaseterm: staleraft, and the new Raft leader L has the promotion in its log, committed, but has not applied it
+ * (hold_apply_file): by its record it still leads the volume itself. The Raft core's lease is good once an entry of L's
+ * own term is committed, so L gave itself a read lease by a record from before that term. No lease may be given before
+ * the Raft leader has applied an entry of its own term. TSDB_CLUSTER_MUTANT=leaseunapplied fails it. */
+static void scen_leaseterm(void) { stale_raft_run("leaseterm", 1); }
 
 /* oldfault (Specular's D-14): the Raft leader R hears that the copy of `of` on its leader L has failed. Then the third
  * server T leads the group, and R hears no more of L (drop_hb_file: a broken link). L is restarted, its copy is made
@@ -55385,7 +55512,7 @@ int main(int argc, char **argv)
                {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
-               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"staleraft", scen_staleraft}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"ownlease", scen_ownlease}, {"oldfault", scen_oldfault}, {"downlease", scen_downlease}, {"cutstuck", scen_cutstuck}, {"silentlead", scen_silentlead}, {"openlease", scen_openlease}, {"openfeed", scen_openfeed}, {"openspin", scen_openspin}, {"openspin2", scen_openspin2}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forceheld", scen_forceheld}, {"forcedown", scen_forcedown}, {"forceback", scen_forceback}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecdepose", scen_ecdepose}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"minisrconv", scen_minisrconv}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"setcutoff", scen_setcutoff}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"divergefence", scen_divergefence}, {"refusedfence", scen_refusedfence}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"removeinst", scen_removeinst}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveforget", scen_moveforget}, {"movecanceldead", scen_movecanceldead}, {"movecancelfault", scen_movecancelfault}, {"movefault", scen_movefault}, {"movedamaged", scen_movedamaged}, {"movethirddead", scen_movethirddead}, {"movethirdfault", scen_movethirdfault}, {"movethirddamaged", scen_movethirddamaged}, {"moveold", scen_moveold},
+               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"staleraft", scen_staleraft}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"grantlate", scen_grantlate}, {"leaseterm", scen_leaseterm}, {"ownlease", scen_ownlease}, {"oldfault", scen_oldfault}, {"downlease", scen_downlease}, {"cutstuck", scen_cutstuck}, {"silentlead", scen_silentlead}, {"openlease", scen_openlease}, {"openfeed", scen_openfeed}, {"openspin", scen_openspin}, {"openspin2", scen_openspin2}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forceheld", scen_forceheld}, {"forcedown", scen_forcedown}, {"forceback", scen_forceback}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecdepose", scen_ecdepose}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"minisrconv", scen_minisrconv}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"setcutoff", scen_setcutoff}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"divergefence", scen_divergefence}, {"refusedfence", scen_refusedfence}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"removeinst", scen_removeinst}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveforget", scen_moveforget}, {"movecanceldead", scen_movecanceldead}, {"movecancelfault", scen_movecancelfault}, {"movefault", scen_movefault}, {"movedamaged", scen_movedamaged}, {"movethirddead", scen_movethirddead}, {"movethirdfault", scen_movethirdfault}, {"movethirddamaged", scen_movethirddamaged}, {"moveold", scen_moveold},
                {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
                {"leasedown", scen_leasedown}, {"leasequorum", scen_leasequorum}, {"hardslot", scen_hardslot},
                {"repcheck", scen_repcheck}, {"rdma", scen_rdma}, {"openfast", scen_openfast},

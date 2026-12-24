@@ -119,6 +119,14 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   that the cluster had just given up, but that was heard once more at that very moment, got a new permission to answer
   reads (a lease, 2 s), and its volumes got new leaders without waiting for the end of it. If it was also stuck, so that it
   did not notice, reads on it lacked the newest rows. No write was lost (found in a review with Specular).
+- **An old leader could answer reads beside the new one when the metadata was slow to be stored** (clusters, 0.11.0 to
+  0.13.0). Before a volume gets another leader, the server that leads the cluster's metadata stops giving the old one
+  permission to answer reads, until that one has confirmed that it stepped down. If it then took longer than five seconds
+  to store the decision, because the disks of the metadata servers were slow, it forgot that a decision was under way and
+  gave the old leader permission again. The decision was stored a moment later all the same. An old leader that could not
+  hear about it went on answering reads for up to the time of one permission (two seconds), without the rows written
+  meanwhile. The permission is now held back until the decision has taken effect, however long that takes. No write was
+  lost (found in a review with Specular).
 - **A healthy leader could be replaced because of an old report** (clusters, 0.11.0 to 0.13.0). When a server reports that
   its copy of a volume has failed, another server leads the volume at once. A server that got the lead of the cluster
   back used such a report from its earlier time, although the copy had been repaired and led the volume again. It needed
