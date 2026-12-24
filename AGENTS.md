@@ -158,6 +158,7 @@ make dist-test            # the tarball's own test suite, at every CPU level (TS
 make dist-check-almalinux10   # that suite in an AlmaLinux 10 container (Podman)
 make dist-check-sandybridge   # TSDB_CPU=v2, and under qemu-x86_64 -cpu Westmere/SandyBridge if installed
 make meta-soak            # the metadata simulator (tests/test_meta.c) over META_SOAK_SEEDS=5000 seeds of 30 virtual s
+                          # on META_SOAK_JOBS (nproc) processes (tests/meta_soak.sh, which counts that every seed ran)
 make place-soak           # the placement/timer/balancer simulator (tests/sim_place.c over real server/place.c, pout.c,
                           # balance.c) over PLACE_SEEDS=10000 seeds plus mutants (`tests/sim_place.sh mttdl` prints the MTTDL table)
 make place-mutants        # planted bugs in server/place.c, pout.c and balance.c via tests/sim_place.sh (standard + --classes)

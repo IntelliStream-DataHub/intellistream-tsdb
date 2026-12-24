@@ -1649,10 +1649,12 @@ $(B)/test_meta_mut: tests/test_meta.c server/meta.c server/meta.h src/internal.h
 	$(CC) $(CFLAGS) -DMETA_MUTANTS -Isrc -Isrc/raft/compat -o $@ tests/test_meta.c server/meta.c $(B)/repl.o $(RAFT_OBJ) \
 	    $(B)/raft_raft_sim.o -lm
 # The Raft simulators for long: the copied core's own chaos runs and the metadata state machine under real cores,
-# META_SOAK_SEEDS seeds of META_SOAK_SECONDS virtual seconds from META_SOAK_FIRST (a failure names its seed).
+# META_SOAK_SEEDS seeds of META_SOAK_SECONDS virtual seconds from META_SOAK_FIRST (a failure names its seed), on
+# META_SOAK_JOBS processes at once (tests/meta_soak.sh; about 3 hours of CPU, 15 MB each).
 META_SOAK_SEEDS   ?= 5000
 META_SOAK_SECONDS ?= 30
 META_SOAK_FIRST   ?= 1000
+META_SOAK_JOBS    ?= $(shell nproc 2>/dev/null || echo 4)
 # tsdbd --cluster end to end: five servers, init, node add, a leader killed and restarted (the cluster thread polls:
 # one run covers both IO backends)
 # cvol_check.o opens a replica directory in-process (the engine's headers; test_cluster speaks the client's)
@@ -1897,7 +1899,7 @@ copy-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 fwd-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb TEST_CLUSTER=$(B)/test_cluster tests/fwd_mutants.sh $(SCRATCH)
 meta-soak: $(B)/test_meta
-	./$(B)/test_meta $(SCRATCH) --seeds $(META_SOAK_SEEDS) --seconds $(META_SOAK_SECONDS) --first $(META_SOAK_FIRST)
+	B=$(B) tests/meta_soak.sh $(META_SOAK_SEEDS) $(META_SOAK_SECONDS) $(META_SOAK_FIRST) $(META_SOAK_JOBS) $(SCRATCH)
 
 # R4's files beside the replication driver and the volume manager (server/repld_int.h, cvolset.h, snapinst.h): stubs
 # until r4-xferlink, r4-xferinst, r4-setchg, r4-transfer fill them; compiled with repld.c wherever it is (and so is
@@ -3515,6 +3517,7 @@ test-gate-lists:
 test: test-gate-rules
 test-gate-rules:
 	tests/test_gate_rules.sh $(SCRATCH)
+	TMPDIR=$(SCRATCH) tests/test_meta_soak.sh
 
 test: test-release
 test-release:
