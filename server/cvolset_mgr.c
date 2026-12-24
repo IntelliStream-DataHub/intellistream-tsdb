@@ -4,10 +4,11 @@
  * when a push no longer names this server for a volume, or names it with another rid (REPLICA_RESET).
  *
  * A push that does not name this server (CVS_UNNAMED) is a hint only: the directory goes once the metadata copy
- * (cluster_copy_get: applied, so committed, entries only) holds the volume WITHOUT this server. Then the volume is
- * closed (its driver stopped, its engine closed: clients get NOTFOUND for it from then on, as for any volume this
- * server does not hold, or MOVED/forwarded by route_decide to the copy's leader), v<N> is renamed
- * v<N>.removed-<rid>, the root fsynced (crash point set-removed after it), and the directory deleted in the background.
+ * (cluster_copy_get: applied, so committed, entries only) holds the volume WITHOUT this server; until then the manager
+ * asks again in every round. Then the volume is closed (its driver stopped, its engine closed: clients get NOTFOUND for
+ * it from then on, as for any volume this server does not hold, or MOVED/forwarded by route_decide to the copy's
+ * leader), v<N> is renamed v<N>.removed-<rid>, the root fsynced (crash point set-removed after it), and the directory
+ * deleted in the background.
  * A removed member is never in the ISR, so the ISR members hold every committed position (D12).
  *
  * A reset (CVS_RESET) is noted with the new rid and answered CVS_AGAIN: the manager closes what is open
@@ -91,11 +92,8 @@ int cvolset_record(int change, uint32_t number, const struct cluster_vol_rec *r)
         return CVS_AGAIN;
     }
     if (change == CVS_UNNAMED) {
-        if (!removed_here(number)) {
-            say("volume %" PRIu32 ": the latest push does not name this server, the metadata copy does not show a "
-                "removal: kept", number);
-            return 0;
-        }
+        if (!removed_here(number))
+            return 0; /* kept, the manager says so */
         cvolset_note(number, CVS_UNNAMED, 0);
         return CVS_AGAIN;
     }

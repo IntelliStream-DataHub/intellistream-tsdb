@@ -125,7 +125,7 @@ struct mvol {
     int unsure;   /* REPL was unsure at this open: its fence, led and log start are not trusted (r3a gates on it) */
     uint64_t epoch;
     uint64_t push; /* of the record that epoch and rec_is_leader are from */
-    int unnamed; /* the latest push does not name this server for it (cvolset_record CVS_UNNAMED said once) */
+    int unnamed; /* the push does not name this server for it and it was kept: that line was said, no more than that */
     uint64_t rec_rid; /* the rid the record gave this server when prepare ran (refused or not): CVS_RESET compares it */
     int installed;    /* prepared again after an installed snapshot (TSDB_REPLD_MUTANT=snapservebeforeopen opens it at once) */
     char disk_root[PATH_MAX]; /* R13 (D14): disk root directory holding v<N> */
@@ -187,13 +187,15 @@ static struct {
     uint32_t nvols;
     int writes;  /* TSDB_CLUSTER_WRITES=1 */
     int replica_reads; /* TSDB_REPLICA_READS=1: a replica with a lease answers reads (tests only, until REPLICA_OK) */
-    int mutant;  /* 1 noopengen, 3 anynonce, 4 refusedsilent, 5 salvagestop, 6 removeinst (the others are cvolfs.h's) */
+    int mutant;  /* 1 noopengen, 3 anynonce, 4 refusedsilent, 5 salvagestop, 6 removeinst, 7 unnamedonce (the others are
+                  * cvolfs.h's) */
     bool divergeisr; /* TSDB_REPLD_MUTANT=divergeisr: the planted "DIVERGED stays healthy" skips this report too */
     int stale_first; /* TSDB_CLUSTER_TEST stale_first_watch=1, until the first push */
     unsigned unreach_ms; /* UNREACH_MS, or TSDB_CVOL_TEST unreach_ms=N (tests only: a report later than the leader's
                           * shrink request, which cluster.c's cut_move holds for, test_cluster cuthold) */
     int backup_hold_file; /* TSDB_CVOL_TEST backup_hold_file=1 (tests only: pause mid-copy while <dir>/backup_hold) */
     int sweep_hold_file;  /* TSDB_CVOL_TEST sweep_hold_file=1 (tests only: pause before startup sweep) */
+    int mgr_hold_file;    /* TSDB_CVOL_TEST mgr_hold_file=1 (tests only: mgr_test_hold) */
     struct bkcopy *bkcopy; /* P3: background volume backup copy worker (backup_max=1, backup_mb_s=100) */
 } M = {.op = PTHREAD_MUTEX_INITIALIZER, .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER,
        .restore_cv = PTHREAD_COND_INITIALIZER};
@@ -725,6 +727,33 @@ static void *feed_main(void *arg)
     return NULL;
 }
 
+/* TSDB_CVOL_TEST mgr_hold_file=1: the manager's thread waits here while <dir>/<at> exists, and says of every push that
+ * comes meanwhile how many volumes it names; the copy it was made from is published before it (test_cluster
+ * removeagain). No lock held. */
+static void mgr_test_hold(const char *at)
+{
+#ifdef TSDB_TEST_HOOKS
+    char path[4200];
+    snprintf(path, sizeof path, "%s/%s", M.dir, at);
+    uint64_t said = UINT64_MAX;
+    while (M.mgr_hold_file && access(path, F_OK) == 0) {
+        pthread_mutex_lock(&M.mu);
+        int stop = M.stop;
+        uint64_t push = M.pushes;
+        uint32_t n = M.nrecs;
+        pthread_mutex_unlock(&M.mu);
+        if (stop)
+            break;
+        if (push != said)
+            say("TSDB_CVOL_TEST: the volume manager waits at %s, the latest push names %" PRIu32 " volumes", at, n);
+        said = push;
+        usleep(10000);
+    }
+#else
+    (void)at;
+#endif
+}
+
 static void *mgr_main(void *arg)
 {
     (void)arg;
@@ -765,6 +794,11 @@ static void *mgr_main(void *arg)
         }
         if (M.stop)
             break;
+        if (M.mgr_hold_file) {
+            pthread_mutex_unlock(&M.mu);
+            mgr_test_hold("push_hold");
+            pthread_mutex_lock(&M.mu);
+        }
         M.dirty = 0;
         uint32_t n = M.nrecs;
         int first = !M.synced;
@@ -927,7 +961,11 @@ static void *mgr_main(void *arg)
                     r->number, r->name, r->open_gen, gen);
             pthread_mutex_unlock(&M.op);
         }
-        /* R4 (cvolset.h): the volumes this manager knows that the push no longer names, each said once */
+        /* R4 (cvolset.h): the volumes this manager knows that the push no longer names, looked at in every round for as
+         * long as that lasts. One that is kept, because the metadata copy names this server again, can be removed next
+         * without a push that names it in between, when both changes came while this thread was busy (Specular's D-45).
+         * The round for that comes: whatever the copy shows, a push of that state or a later one follows it
+         * (vol_watch_duty) */
         uint32_t gone[CLUSTER_REPORT_VOLS], ngone = 0;
         pthread_mutex_lock(&M.mu);
         for (uint32_t k = 0; k < M.nvols && !M.stop; k++) {
@@ -936,22 +974,31 @@ static void *mgr_main(void *arg)
                 i++;
             /* a push holds at most CLUSTER_REPORT_VOLS records, the lowest numbers: one cut there names nothing past
              * its last, so a volume up there may still be named (cvolset_unnamed) */
-            if (i == n && !M.vols[k].unnamed && cvolset_unnamed(recs, n, M.vols[k].number))
-                M.vols[k].unnamed = 1, gone[ngone++] = M.vols[k].number;
+            if (i == n && cvolset_unnamed(recs, n, M.vols[k].number) && !(M.mutant == 7 && M.vols[k].unnamed))
+                gone[ngone++] = M.vols[k].number;
         }
         pthread_mutex_unlock(&M.mu);
+        if (ngone)
+            mgr_test_hold("gone_hold");
         for (uint32_t k = 0; k < ngone; k++) {
             pthread_mutex_lock(&M.op); /* as for a named one: no install or reopen takes the volume in between */
             pthread_mutex_lock(&M.mu);
             struct mvol *gm = mv_get(gone[k]);
             int gst = gm ? gm->state : MV_NONE;
-            int held = gst == MV_INSTALL && M.mutant != 6;
-            if (held)
-                gm->unnamed = 0; /* looked at again once the install hands the volume back (it sets M.dirty) */
+            int held = gst == MV_INSTALL && M.mutant != 6, said = gm && gm->unnamed;
             pthread_mutex_unlock(&M.mu);
-            /* Forgotten now, the install would still put its new v<N> in place, and nobody would ever remove it */
-            if (!held && cvolset_record(CVS_UNNAMED, gone[k], NULL) == CVS_AGAIN) /* a committed removal (cvolset_mgr.c) */
-                forget(gone[k], gst);
+            /* Forgotten now, the install would still put its new v<N> in place, and nobody would ever remove it. Looked
+             * at again once the install hands the volume back (it sets M.dirty) */
+            if (!held && cvolset_record(CVS_UNNAMED, gone[k], NULL) == CVS_AGAIN) {
+                forget(gone[k], gst); /* a committed removal (cvolset_mgr.c) */
+            } else if (!held && !said) {
+                say("volume %" PRIu32 ": the latest push does not name this server, the metadata copy does not show a "
+                    "removal: kept", gone[k]);
+                pthread_mutex_lock(&M.mu);
+                if ((gm = mv_get(gone[k])) != NULL)
+                    gm->unnamed = 1;
+                pthread_mutex_unlock(&M.mu);
+            }
             pthread_mutex_unlock(&M.op);
         }
         pthread_mutex_lock(&M.mu);
@@ -1265,6 +1312,7 @@ int cvol_start(tsdb *t, const char *dir)
                : mu && !strcmp(mu, "refusedsilent") ? 4
                : mu && !strcmp(mu, "salvagestop")   ? 5
                : mu && !strcmp(mu, "removeinst")    ? 6
+               : mu && !strcmp(mu, "unnamedonce")   ? 7
                                                     : 0;
     M.feedbymgr = mu && !strcmp(mu, "feedbymgr");
     cvolfs_test_mutant = !mu                         ? CVOLFS_MUT_NONE
@@ -1304,6 +1352,10 @@ int cvol_start(tsdb *t, const char *dir)
         if (strstr(cv, "sweep_hold_file=1")) {
             M.sweep_hold_file = 1;
             say("TSDB_CVOL_TEST: holding startup sweep while <dir>/sweep_hold exists (tests only)");
+        }
+        if (strstr(cv, "mgr_hold_file=1")) {
+            M.mgr_hold_file = 1;
+            say("TSDB_CVOL_TEST: the volume manager waits while <dir>/push_hold or gone_hold exists (tests only)");
         }
         if (strstr(cv, "backup_slow_file=1")) {
             char sp[4200];

@@ -323,6 +323,10 @@ cgroup, so `nice` does not keep your work out of its way.
   for ADD/REMOVE). A volume that the records no longer name is forgotten by the manager only under `M.op` and never while
   a snapshot's install has it (`MV_INSTALL`): the install would still put its v<N> in place, with nobody left to remove it
   (`test_cluster removeinst`, `TSDB_CVOL_MUTANT=removeinst` in `make repld-mutants`, hook `TSDB_REPLD_TEST=snapinstdelay=MS`).
+  It is asked about in every round of the manager for as long as the pushes leave it out and the metadata copy does not
+  show the removal (kept), never marked as seen to: the answer changes with the copy, and a second removal needs no push
+  that names the volume before it (`removeagain`, mutant `unnamedonce`, hook `TSDB_CVOL_TEST=mgr_hold_file=1`, which holds
+  the manager's thread while `<dir>/push_hold` or `gone_hold` exists).
   Tests: `test_cluster addreplica setnext addswitch removereplica removeindex removedown setstale
   setchurn resetlost setcutoff voterreplay`, `test_cvolfs` setpower; `make rset-mutants` (tests/rset_mutants.sh). `TSDB_REPLD_TEST=keepall` keeps every
   leader segment, for the tests that fill a learner from the log (a fresh learner otherwise gets a snapshot, below).

@@ -1541,13 +1541,16 @@ REFUSE of the record's epoch to its core), because a leader's core refuses to lo
 would stop the volume for that (mutant `setnodepose`). The volume
 manager (`server/cvolset.c`, `cvolset_mgr.c`; D12, D13): a replica removed by a committed REMOVE closes its driver and
 engine, renames `v<N>` to `v<N>.removed-<rid>`, syncs the root and deletes it in the background (the owner's decision: a
-removed member is never in the ISR, so the ISR members hold every committed position); at prepare a `v<N>` whose REPL
-holds another rid than the record's is set aside as `v<N>.stale-<rid>` (`v<N>.lost-<rid>` when this server saw the reset;
-neither is ever deleted by tsdb, and a line names it) and never opened, so a server that was down through a REMOVE and
-is added again later starts fresh; a `v<N>` that is missing while the group recorded an open of that replica is refused
-with a line that names `tsdb cluster replica reset`, never made again by itself (an unmounted disk looks the same).
-Tests: `test_cluster addreplica removereplica removeindex removedown setstale resetlost setcutoff setchurn addswitch`,
-`test_cvolfs` (power loss at every step of a set-aside), `make rset-mutants`.
+removed member is never in the ISR, so the ISR members hold every committed position); a volume that the pushed records
+leave out while the metadata copy still names this server, or names it again, is kept and looked at in every later round
+of the manager, so that a replica that is added and removed again while the manager is busy goes too (`removeagain`,
+mutant `unnamedonce`); at prepare a `v<N>` whose REPL holds another rid than the record's is set aside as
+`v<N>.stale-<rid>` (`v<N>.lost-<rid>` when this server saw the reset; neither is ever deleted by tsdb, and a line names
+it) and never opened, so a server that was down through a REMOVE and is added again later starts fresh; a `v<N>` that is
+missing while the group recorded an open of that replica is refused with a line that names `tsdb cluster replica reset`,
+never made again by itself (an unmounted disk looks the same).
+Tests: `test_cluster addreplica removereplica removeagain removeindex removedown setstale resetlost setcutoff setchurn
+addswitch`, `test_cvolfs` (power loss at every step of a set-aside), `make rset-mutants`.
 
 ### 8.4 Priorities
 

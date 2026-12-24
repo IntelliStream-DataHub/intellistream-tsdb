@@ -63,7 +63,8 @@
 # the volume closed for it) and snapservebeforeopen (an installed copy opened before REPLICA_OPEN) snapcatch;
 # snapkeepdiverged (DIVERGED carried into the fresh copy) snapdiverged; snapsetnodefer (a set change applied during an
 # install) addsnap; snapclosekeep (a removed replica's snapshot job left, its v1.snap with it) removesnap;
-# removeinst (the manager forgets a removed replica while its volume is out for an install: the new directory stays) removeinst; after review: snapdropafter (a copy not installed removed by the worker after the volume went back:
+# removeinst (the manager forgets a removed replica while its volume is out for an install: the new directory stays) removeinst;
+# unnamedonce (a volume that the push does not name is looked at once: kept then, it stays after a later removal) removeagain; after review: snapdropafter (a copy not installed removed by the worker after the volume went back:
 # the prepare's leftovers race it) and snapnofence (a copy below the receiver's fence installed) snapfence;
 # snapnoendafter (P not compared with the stopped driver's log end) snapcatch; snapdivlogend (a DIVERGED rebuild
 # wants a copy above the log it replaces) snapdiverged; snapdivold (it takes one older than that log: an acknowledged
@@ -163,6 +164,7 @@ table=(
     "snapsetnodefer|addsnap|a set change applied on server [0-9]+ while it installed a snapshot"
     "snapclosekeep|removesnap|v1 or v1.snap 20 s after its removal"
     "removeinst|removeinst|v1 or v1.snap 20 s after its removal"
+    "unnamedonce|removeagain|still has v1 20 s after its second removal"
     "snapdropafter|snapfence|the receiver neither installed with the raised fence nor refused the stale copy and joined|the refused copy was removed by the snapshot worker"
     "snapnoendafter|snapcatch|a replica in the ISR (installed a copy|took a copy at or below the log end its stopped driver)"
     "snapnofence|snapfence|the old leader's copy was installed on a receiver fenced at [0-9]+ above its epoch"
