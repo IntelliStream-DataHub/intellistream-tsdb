@@ -7962,7 +7962,9 @@ static void scen_minisr(void)
     nanosleep(&s2, NULL);
     hold_isr(0);
     await_isr(0, "plant", 2, 10000, "a replica killed");
-    await_log_count(L, "below min_isr 3: writes are refused", below + 1, 5000);
+    for (uint64_t tw = now_ms(); log_count(L, "below min_isr 3: writes are refused") <= below; usleep(20000))
+        if (now_ms() - tw > 5000)
+            die("the leader never said that its ISR is below min_isr"); /* repld_mutants.sh looks for this (nominisr) */
     nanosleep(&s2, NULL);
     if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
         die("a write committed only after the ISR shrank below min_isr was answered (rc %d)", w.rc);

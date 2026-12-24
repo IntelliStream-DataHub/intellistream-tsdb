@@ -115,7 +115,7 @@ table=(
     "stepcurrentonly|rejoinlate|did not join the ISR again in 30 s"
     "stallcatchup|jointpause|after a stop of every server the record of jp"
     "keepunanswered|failover|the killed old leader was still in the ISR of fo"
-    "promotenone|promoteslow|the record of ps moved past epoch|series pump1.flow in ps: error -1[01]"
+    "promotenone|promoteslow|the record of ps moved past epoch|ps: not led by its preferred leader .* at epoch ([4-9]|[1-9][0-9]+),"
     "fencenosync|fencecrash|REPL holds fence [0-9]+ after it stopped at fence-saved-before-reply"
     "nomsgcheck|replflip|the last row did not reach replica"
     "nometarefuse|replmeta|the leader stopped taking writes under the hook|the last row did not reach replica|no metadata-only message was refused"
