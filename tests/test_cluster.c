@@ -28482,8 +28482,21 @@ static int raft_leader_but(int n, unsigned skip)
     return -1;
 }
 
-/* Server L becomes the Raft leader of 3 servers (hold_raft_file=1): the others' Raft cores are held one after the other.
- * The first held lacks the entry with which the next one began to lead, so with that one held too only L can win. */
+/* The commit index that server i's Raft core reports */
+static uint64_t raft_commit_of(int i)
+{
+    struct view v;
+    view(i, &v);
+    uint64_t c = v.st.commit;
+    view_free(&v);
+    return c;
+}
+
+/* Server L becomes the Raft leader of 3 servers (hold_raft_file=2): the others' Raft cores are held one after the other.
+ * The first held lacks the entry with which the next one began to lead and L has it, so with that one held too only L
+ * can win. That L has it is waited for: held before it sent that entry, a leader leaves L with the shortest log of the
+ * three, and the two others win in turn for ever (14 terms in 60 s under TSan on a slow disk). A commit index at L above
+ * the one of the server that is held shows it: a leader commits nothing before its own first entry. */
 static void make_raft_leader(int L)
 {
     unsigned held = 0;
@@ -28491,7 +28504,7 @@ static void make_raft_leader(int L)
     for (int prev = -1, lm; (lm = raft_leader_but(3, held)) != L; usleep(20000)) {
         if (now_ms() - t0 > 60000)
             die("server %d never became the Raft leader with the others' cores held", L);
-        if (lm < 0)
+        if (lm < 0 || (prev >= 0 && raft_commit_of(L) <= raft_commit_of(prev)))
             continue;
         pout_touch(lm, "holdraft", NULL);
         held = 1u << lm;
@@ -28513,7 +28526,7 @@ static void scen_staleraft(void)
     strict_reads = 1;
     for (int i = 0; i < 3; i++) {
         penv[i] = "TSDB_REPLD_TEST=stallinbox";
-        envs[i] = "hold_raft_file=1";
+        envs[i] = "hold_raft_file=2";
         start(i);
     }
     init_cluster(0, 600);
@@ -28616,7 +28629,7 @@ static void scen_oldfault(void)
     scenario("oldfault");
     for (int i = 0; i < 3; i++) {
         penv[i] = "TSDB_REPLD_TEST=plantdiverge";
-        envs[i] = "hold_raft_file=1,drop_hb_file=1";
+        envs[i] = "hold_raft_file=2,drop_hb_file=1";
         start(i);
     }
     init_cluster(0, 600);
@@ -28653,7 +28666,13 @@ static void scen_oldfault(void)
     uint64_t e0 = v.epoch;
     touch_plant(L, num);
     await_promoted(R, name, ids[L], e0, &v);
+    uint64_t ef = v.epoch; /* the epoch without L */
     make_raft_leader(T);
+    /* T has the entry of ef in its log, but applies it only once it has committed one of its own term. Before that its
+     * record still names L at e0 with three members in the ISR, and the waits below took that for the end of it all */
+    for (uint64_t t0 = now_ms(); !vol_rec(T, name, &v) || v.epoch < ef; usleep(20000))
+        if (now_ms() - t0 > 30000)
+            die("server %d, the Raft leader, does not apply epoch %" PRIu64, T, ef);
     char lid[16];
     snprintf(lid, sizeof lid, "%" PRIu32, ids[L]);
     pout_touch(R, "drophb", lid);
@@ -28661,7 +28680,7 @@ static void scen_oldfault(void)
     start(L);
     await_isr(T, name, 3, 60000, "the failed copy made again");
     for (uint64_t t0 = now_ms();; usleep(200000)) { /* L leads again */
-        if (vol_rec(T, name, &v) && v.leader == ids[L])
+        if (vol_rec(T, name, &v) && v.leader == ids[L] && v.epoch > ef)
             break;
         if (now_ms() - t0 > 60000)
             die("volume %s did not go back to server %d: %s", name, L, why);

@@ -1569,7 +1569,9 @@ static struct {
     char stallfile[1100];
     char holdopensfile[1100];
     int hold_raft;       /* TSDB_CLUSTER_TEST hold_raft_file=1: the Raft core is neither ticked nor given a message while
-                          * <state-dir>/holdraft exists (heartbeats go on: test_cluster users widens a catch-up with it) */
+                          * <state-dir>/holdraft exists (heartbeats go on: test_cluster users widens a catch-up with it);
+                          * 2: nor does it take an entry (a held leader sends one it took, so the others go on hearing
+                          * a leader and hold no election) */
     char holdraftfile[1100];
     int hold_term;       /* TSDB_CLUSTER_TEST hold_term_file=1: drop entry-bearing AppendEntries from a new leader before
                           * its first commit of the term while <state-dir>/holdterm exists (test_cluster userlease) */
@@ -2095,7 +2097,7 @@ static void test_knobs(void)
         else if (sscanf(p, "hold_opens_file=%llu", &v) == 1)
             C.hold_opens = v != 0;
         else if (sscanf(p, "hold_raft_file=%llu", &v) == 1)
-            C.hold_raft = v != 0;
+            C.hold_raft = (int)v;
         else if (sscanf(p, "hold_term_file=%llu", &v) == 1)
             C.hold_term = v != 0;
         else if (sscanf(p, "hold_apply_file=%llu", &v) == 1)
@@ -6207,13 +6209,15 @@ static void core_stop(struct meta_state *next)
     ring_reset();
 }
 
+static int raft_held(void) { return C.hold_raft && access(C.holdraftfile, F_OK) == 0; }
+
 /* Proposes `e` (and frees it); whoever waits for it (an admin reply on `conn`, a member's state) is registered
  * before the core runs: a single voter commits and applies inside the pump. */
 static iso_err propose_ex(struct meta_entry *e, uint64_t conn, uint32_t reqid, uint32_t member, int is_out)
 {
     meta_entry_finish(e);
     raft_index idx = 0;
-    iso_err rc = raft_propose(C.r, e->buf, e->len, &idx);
+    iso_err rc = C.hold_raft == 2 && raft_held() ? ISO_ERR_BUSY : raft_propose(C.r, e->buf, e->len, &idx);
     meta_entry_free(e);
     if (rc == ISO_OK)
         pend_add(conn, reqid, member, idx, raft_get_term(C.r), is_out);
@@ -6229,8 +6233,6 @@ static iso_err propose(struct meta_entry *e, uint64_t conn, uint32_t reqid, uint
 }
 
 /* ------------------------------------------------------------------ frames from peers */
-
-static int raft_held(void) { return C.hold_raft && access(C.holdraftfile, F_OK) == 0; }
 
 static void on_raft(struct conn *c, struct rd *r)
 {
