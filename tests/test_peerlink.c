@@ -2523,8 +2523,8 @@ static void test_levels(void)
             CHECK(a->bad_frames == 0 && a->order_bad == 0);
             node_free(b);
             CHECK(WAIT_FOR(!plink_up(al), 3000));
-            peerlink_stats(a->pl, &sa);
-            CHECK(sa.up_check[want] == 0);
+            /* a link is down for its senders before its own thread takes it out of the count */
+            CHECK(WAIT_FOR((peerlink_stats(a->pl, &sa), sa.up_check[want] == 0), 3000));
             node_free(a);
             peerlink_up_by_check(g);
             CHECK(g[PL_KIND_LOG][want] == g0[PL_KIND_LOG][want]);
