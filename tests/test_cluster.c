@@ -17888,6 +17888,9 @@ static void scen_ecslow(void)
 
     /* Phase 1: Warmup sweep + Baseline sweep. */
     static char mbuf[256 * 1024];
+    /* the most chunk reads that a query of each window has taken (0: it was answered from the cache every time) */
+    static uint64_t wreads[ECS_SERIES][ECS_WINS];
+    memset(wreads, 0, sizeof wreads);
     for (int pass = 0; pass < 2; pass++) {
         uint64_t r0 = 0, per0[4] = {0};
         if (pass == 1) {
@@ -17901,10 +17904,16 @@ static void scen_ecslow(void)
             int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
             for (int s = 0; s < ECS_SERIES; s++) {
                 struct ecb_sum a;
+                metrics_get(mport[L], mbuf, sizeof mbuf);
+                uint64_t w0 = ecslow_metric_sum(mbuf, "tsdb_chunk_reads_total", e.stripe, e.nstripe);
                 if ((rc = ecslow_read_win(c, ide[s], ws, we, &a)) != 0 || a.n != oracle[s][g].n ||
                     a.h != oracle[s][g].h)
                     die("ecslow: baseline s=%d g=%d: %s (n=%" PRIu64 " want %" PRIu64 ")", s, g, ers(rc), a.n,
                         oracle[s][g].n);
+                metrics_get(mport[L], mbuf, sizeof mbuf);
+                w0 = ecslow_metric_sum(mbuf, "tsdb_chunk_reads_total", e.stripe, e.nstripe) - w0;
+                if (w0 > wreads[s][g])
+                    wreads[s][g] = w0;
             }
         }
         if (pass == 1) {
@@ -17938,7 +17947,7 @@ static void scen_ecslow(void)
                    base_reads, slow_srv, slow_node, slow_best);
 
             /* Phase 2: 5% token bucket cap (at most 6 delayed reads in 10 s < 8 -> no read-avoid; hedges on slow_node
-             * capped at 1 + slow_reads/20 and total reads bounded by accounted hedges + 5% cache variance; kills
+             * capped at 1 + slow_reads/20 and total reads bounded by every window missed + accounted hedges; kills
              * hedgeall). The cap is checked after every query of the sweep, not only at its end: at the end the reads
              * of the whole sweep had earned a cap of 4 to 11, more than six delayed reads can hedge, and hedgeall
              * passed. The delays come one at a time, each once the one before it was used. The case is proven once a
@@ -18009,11 +18018,20 @@ static void scen_ecslow(void)
                     " slow reads; hedgeall?)",
                     p2_hedges, max_slow_hedges, p2_slow_reads);
             printf("  bucket phase: %d delayed reads, %" PRIu64 " hedged, %d waited out\n", delays, p2_hedges, refused);
-            uint64_t max_p2_reads = base_reads + 4u * p2_all_hedges + (base_reads * 5u) / 100u;
+            /* No read that nothing accounts for: at most every window from the stripe again, plus the k reads of each
+             * hedge. Which windows the cache still answers differs from sweep to sweep (it evicts by a hand that goes
+             * round its shards), so the total of the baseline is no bound: one run read 11 chunks more than its
+             * baseline of 196 and its hedge explain, two more than the 5 % that were allowed for this (2026-12-24). A
+             * window that the cache answered in both sweeps counts as two cells, the most that one granule touches. */
+            uint64_t miss_reads = 0;
+            for (int s = 0; s < ECS_SERIES; s++)
+                for (int g = 0; g < ECS_WINS; g++)
+                    miss_reads += wreads[s][g] ? wreads[s][g] : 2;
+            uint64_t max_p2_reads = miss_reads + 4u * p2_all_hedges;
             if (p2_reads > max_p2_reads)
-                die("ecslow: total chunk reads %" PRIu64 " exceeded bound %" PRIu64
-                    " (baseline %" PRIu64 " + 4*%" PRIu64 " hedges + 5%%)",
-                    p2_reads, max_p2_reads, base_reads, p2_all_hedges);
+                die("ecslow: total chunk reads %" PRIu64 " exceeded bound %" PRIu64 " (%" PRIu64
+                    " with every window missed + 4*%" PRIu64 " hedges; baseline %" PRIu64 ")",
+                    p2_reads, max_p2_reads, miss_reads, p2_all_hedges, base_reads);
 
             /* Phase 3: Sustained delay (550 ms on every read to slow_node) -> enters read-avoid after 8 timeouts;
              * query p99 stays bounded (kills mutant noavoid). */
