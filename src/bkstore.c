@@ -28,6 +28,7 @@
 #include "bkstore.h"
 #include "bkcut.h"
 #include "ecpart.h"
+#include "ondisk.h"
 #include "snapshot.h"
 
 #include <dirent.h>
@@ -468,6 +469,8 @@ static int ensure_subdir_open(int dirfd, const char *name, int *out_fd)
     return 0;
 }
 
+/* Makes `path` and what is missing above it, each name synced before anything goes below it. So a run that was killed here left
+ * at most the deepest directory unsynced, and the next one syncs that before it goes on. */
 static int ensure_dir_path(const char *path)
 {
     if (!path || !path[0] || strlen(path) >= PATH_MAX)
@@ -477,17 +480,25 @@ static int ensure_dir_path(const char *path)
     size_t len = strlen(tmp);
     while (len > 1 && tmp[len - 1] == '/')
         tmp[--len] = '\0';
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
-                return TSDB_ERR_IO;
-            *p = '/';
+    char *up = NULL; /* the '/' behind the directory above */
+    for (char *p = tmp + 1; p <= tmp + len; p++) {
+        if (*p != '/' && *p != '\0')
+            continue;
+        const char was = *p;
+        *p = '\0';
+        if (up && access(tmp, F_OK) != 0) {
+            *up = '\0';
+            int rc = ondisk_parent(tmp, "above@target");
+            *up = '/';
+            if (rc)
+                return rc;
         }
+        if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+            return TSDB_ERR_IO;
+        *p = was;
+        up = p;
     }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
-        return TSDB_ERR_IO;
-    return 0;
+    return ondisk_parent(tmp, "parent@target");
 }
 
 static int lock_acquire(int root_fd, bool exclusive)
@@ -848,6 +859,8 @@ int bks_open(const char *target_dir, const uint8_t cluster_uuid[16], bks_store *
         }
 
         rc = ensure_subdir_open(tfd, my_hex, &root_fd);
+        if (rc == 0 && (rc = ondisk_dir(tfd, "target")) != 0) /* found there: made by a run that may have died before its sync */
+            close(root_fd);
         close(tfd);
         if (rc)
             return rc;
@@ -921,6 +934,8 @@ int bks_open(const char *target_dir, const uint8_t cluster_uuid[16], bks_store *
             rc = ensure_subdir_open(root_fd, "backups", &backups_fd);
         close(lfd);
     }
+    if (rc == 0) /* TARGET, files, objects and backups, whoever made them */
+        rc = ondisk_dir(root_fd, "cluster@target");
 
     if (rc) {
         if (backups_fd >= 0)
@@ -1309,6 +1324,10 @@ int bks_put_file_at(bks_store *st, int src_dirfd, const char *src_name, bool has
         uint64_t dsz = 0, dxxh = 0;
         rc = hash_fd_pread(dfd, &dsz, &dxxh);
         close(dfd);
+        /* Its bytes were synced before it had this name, but the worker that named it may have been killed before it synced the
+         * directory, and the publish syncs files/, not every files/<xx>. */
+        if (rc == 0)
+            rc = ondisk_dir(xxfd, "files@target");
         close(xxfd);
         close(lfd);
         close(sfd);

@@ -33,5 +33,3 @@ Not done, and what no test here can show:
   front of valid records. The open calls that damage and refuses, in SERIES, STATES, CLASSES, LOSSY, VOLUMES, TIERS,
   USERS, PPOS and GCMK alike; a power loss in the middle of such an append does the same. Nothing acknowledged is
   lost, but an operator has to act. The last segment of a replica's or a feed's log is repaired (`wal_tail_true`).
-- **A backup target** (`src/bkstore.c`): a file under `files/<xx>` that an earlier backup named and never synced is
-  reused as it is found. A backup that relies on it can lose it with the target machine's power.

@@ -22,7 +22,9 @@
  *                 name tags (temporary names are random per process).
  *   power         crashfs power-loss sweep (CRASHFS_TEAR=1) on target dir at every step of backup:
  *                 backup is complete iff MANIFEST exists and validates, and every complete backup passes
- *                 bks_verify (kills manifestfirst).
+ *                 bks_verify (kills manifestfirst). Then the worker is killed at every step with the power on, the next
+ *                 one finishes the backup from what it finds, and the power goes: the backup must be whole. Planted bugs:
+ *                 TSDB_ONDISK_MUTANT=skip:SITE with the sites of src/bkstore.c (src/ondisk.h).
  *
  * --mutant NAME plants manifestfirst, nosumcheck, or skipbyname; each must fail this test.
  */
@@ -1337,7 +1339,11 @@ static int child_delete(const char *tdir, const char *ackf)
     exit(0);
 }
 
-static int run_crash_child(const char *mode, const char *tdir, const char *arg2, const char *ackf, int warmup, int seed)
+/* The child under crashfs, which watches `root`. `state` NULL: the power goes at operation `warmup`, or at the end of the child.
+ * Else two lives of one page cache (CRASHFS_STATE): with `warmup` >= 0 the child is killed there (exit 98, the power stays on; 0
+ * when it ended before), with -1 it goes on from what an earlier one left, to its end, and the power goes then. */
+static int run_crash_child(const char *root, const char *mode, const char *tdir, const char *arg2, const char *ackf, int warmup,
+                           int seed, const char *state)
 {
     pid_t pid = fork();
     if (pid == 0) {
@@ -1348,11 +1354,17 @@ static int run_crash_child(const char *mode, const char *tdir, const char *arg2,
         snprintf(w, sizeof w, "%d", warmup);
         snprintf(sd, sizeof sd, "%d", seed);
         setenv("LD_PRELOAD", SHIM, 1);
-        setenv("CRASHFS_ROOT", tdir, 1);
-        setenv("CRASHFS_PROB", "1", 1);
+        setenv("CRASHFS_ROOT", root, 1);
+        setenv("CRASHFS_PROB", warmup < 0 ? "0" : "1", 1);
         setenv("CRASHFS_WARMUP", w, 1);
-        setenv("CRASHFS_AT_EXIT", "1", 1);
-        setenv("CRASHFS_TEAR", "1", 1);
+        if (state)
+            setenv("CRASHFS_STATE", state, 1); /* (no tearing: what nobody synced is gone for certain) */
+        if (state && warmup >= 0)
+            setenv("CRASHFS_MODE", "kill", 1);
+        else
+            setenv("CRASHFS_AT_EXIT", "1", 1);
+        if (!state)
+            setenv("CRASHFS_TEAR", "1", 1);
         setenv("CRASHFS_SEED", sd, 1);
         int null = open("/dev/null", O_WRONLY);
         if (null >= 0) {
@@ -1413,7 +1425,7 @@ static void case_power(void)
     for (int k = 0; k < 2000 && !done && fails == f0; k++) {
         sh("rm -rf '%s' && mkdir -p '%s'", tdir, tdir);
         unlink(ackf);
-        int code = run_crash_child("--child-backup", tdir, ci.path, ackf, k, k * 37 + 1);
+        int code = run_crash_child(tdir, "--child-backup", tdir, ci.path, ackf, k, k * 37 + 1, NULL);
         CHECK(code == 99 || code == 0);
         if (code != 99 && code != 0)
             break;
@@ -1449,6 +1461,35 @@ static void case_power(void)
         }
     }
     CHECK(done && crashes > 0 && wholes > 0 && incompletes > 0);
+
+    /* Phase 1b: the worker is killed at step k, the power stays on; the next attempt finds what it left (files, directories, a
+     * whole target), finishes the backup and says so; then the target loses its power. What it said must hold. The target is
+     * two directories below one that is there, so that the names on the way count too. */
+    char state[1200], root2[1200], tdir2[1300];
+    snprintf(state, sizeof state, "%s/pwr.state", dir);
+    snprintf(root2, sizeof root2, "%s/again", dir);
+    snprintf(tdir2, sizeof tdir2, "%s/a/b", root2);
+    int kills = 0;
+    done = false;
+    f0 = fails;
+    for (int k = 0; k < 2000 && !done && fails == f0; k++) {
+        sh("rm -rf '%s' && mkdir -p '%s'", root2, root2);
+        unlink(ackf);
+        unlink(state);
+        int code = run_crash_child(root2, "--child-backup", tdir2, ci.path, ackf, k, 1, state);
+        CHECK(code == 98 || code == 0);
+        kills += code == 98;
+        done = code == 0;
+        unlink(ackf);
+        code = run_crash_child(root2, "--child-backup", tdir2, ci.path, ackf, -1, 1, state);
+        CHECK(code == 0 && path_exists(ackf));
+        if (code == 0 && bks_verify(tdir2, UUID_A, 1, NULL) != 0) {
+            fprintf(stderr, "power: the worker killed at step %d: the next one reported the backup finished, and it is not whole "
+                            "after the target lost its power\n", k);
+            fails++;
+        }
+    }
+    CHECK(done && kills > 20);
     CHECK(bk_release(vdir, 1) == 0);
 
     /* Phase 2: crashfs power-loss sweep on bks_delete (with Backup 1 & Backup 2 sharing keys). */
@@ -1482,7 +1523,7 @@ static void case_power(void)
     for (int k = 0; k < 1000 && !del_done && fails == f1; k++) {
         sh("rm -rf '%s' && cp -a '%s' '%s'", tdir, tmpl_tdir, tdir);
         unlink(ackf);
-        int code = run_crash_child("--child-delete", tdir, "1", ackf, k, k * 41 + 7);
+        int code = run_crash_child(tdir, "--child-delete", tdir, "1", ackf, k, k * 41 + 7, NULL);
         CHECK(code == 99 || code == 0);
         if (code != 99 && code != 0)
             break;
@@ -1515,8 +1556,8 @@ static void case_power(void)
         }
     }
     CHECK(del_done && del_crashes > 0 && del_b1_whole > 0 && del_b1_gone > 0);
-    printf("  power: backup (%d crashes, %d incomplete, %d complete) + delete (%d crashes, %d b1-whole, %d b1-gone) OK\n",
-           crashes, incompletes, wholes, del_crashes, del_b1_whole, del_b1_gone);
+    printf("  power: backup (%d crashes, %d incomplete, %d complete; %d killed and done again) + delete (%d crashes, %d b1-whole, "
+           "%d b1-gone) OK\n", crashes, incompletes, wholes, kills, del_crashes, del_b1_whole, del_b1_gone);
 }
 #else
 static void case_power(void) { printf("  power: skipped (crashfs is Linux only)\n"); }

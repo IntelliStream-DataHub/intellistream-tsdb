@@ -704,6 +704,7 @@ endif
 	$(if $(EC_OBJ),$(MUT) --name test_bkcut_ec --list "gcunderpin" -- ./$(B)/test_bkcut --mutant @M@ @D@) # p3-cut: planted GC pin bug must fail it
 	./$(B)/test_bkstore $(SCRATCH)
 	$(MUT) --name test_bkstore --list "manifestfirst nosumcheck skipbyname" -- ./$(B)/test_bkstore --mutant @M@ @D@ # p3-copy: planted backup store bugs must fail it
+	$(if $(filter Linux,$(UNAME_S)),$(if $(findstring fsanitize=address,$(CFLAGS)),,$(MUT) --name test_bkstore_ondisk --rc 1 --grep 'it is not whole after the target lost its power' --list "files@target above@target parent@target target cluster@target" -- env TSDB_ONDISK_MUTANT=skip:@M@ ./$(B)/test_bkstore @D@ --only power)) # a name on the target that nobody synced
 	./$(B)/test_cbackup $(SCRATCH)
 	./$(B)/test_bkexport $(SCRATCH)
 	$(MUT) --name test_bkexport --list "bkexppastp" -- ./$(B)/test_bkexport --mutant @M@ @D@ # p2-bkexp: planted WAL-past-P bug must fail it

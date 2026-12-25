@@ -1404,8 +1404,9 @@ cgroup, so `nice` does not keep your work out of its way.
   that an open relies on needs the helper, a case in `tests/test_ondisk.c` (three lives under crashfs: one killed at,
   or failing in, the sync; one that builds on what it finds; one after the power loss) and a label of its own, FILE or
   FILE@WHERE, for every call, in the `skip:` mutant list** (`TSDB_ONDISK_MUTANT=nosync|nodrop|nowalanew|skip:SITE`:
-  two calls under one label hide each other); `test_cvolfs` has `v<N>`'s name (`skip:parent@vN`), `test_cluster
-  killpower` the metadata log's. crashfs carries what is unsynced from one process to the next with
+  two calls under one label hide each other); a backup worker follows it on its
+  target (`src/bkstore.c`, sites `*target`: what a killed worker left there; `test_bkstore` case power); `test_cvolfs`
+  has `v<N>`'s name (`skip:parent@vN`), `test_cluster killpower` the metadata log's. crashfs carries what is unsynced from one process to the next with
   `CRASHFS_STATE=FILE` (`CRASHFS_MODE=kill`, and `eio` that goes on lying), and to one that writes and dies beside a
   running one with `crashfs_give` / `crashfs_take` (a case marked `beside`); its header lists what a real page cache
   does and it does not. Limits: **a directory after a failed fsync** (nothing drops its names from the cache, and a

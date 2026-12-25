@@ -74,6 +74,11 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   volume, and with volumes the open says that it is damaged and where a copy of it is. **The first start after the
   upgrade can show a loss that was there before:** if an earlier sync failed and the machine has not been restarted
   since, records that were never on the disk are gone at that start instead of at the next power loss.
+- **A finished backup could be missing files after the backup target lost its power.** When a backup was interrupted, the
+  next one used the files and directories that the first had left on the target without making sure that their names were
+  on the target's disk. The same held for a target directory that the backup had to create. A power loss soon after a
+  backup that `tsdb cluster backup` had reported as finished could then take some of its files away, or all of it. A
+  backup now makes every name that it relies on durable before it reports success.
 
 - **Over InfiniBand or RoCE, some servers of a larger cluster could not replicate to each other** (clusters with
   `--peer-rdma`, 0.11.0 to 0.13.0). Two servers have up to sixteen connections between them, and all of a server's RDMA
