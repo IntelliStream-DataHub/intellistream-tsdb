@@ -25,6 +25,11 @@
  * go on passing. So random sequences of file and directory calls run twice, once with a shim that compacts at every operation
  * and once with one that never does, with the same seed for the power loss: the trees that are left must be the same.
  *
+ * `lives`: CRASHFS_STATE, the page cache that outlives a process. A first process leaves a file and a name that it never synced
+ * (it ends, it is killed, or its sync fails) and a second one loses the power. What the second one synced must be there and what
+ * it did not must be gone; after a sync that failed no later sync helps, and POSIX_FADV_DONTNEED is what shows the disk. A shim
+ * that forgets any of it lets a test of an open pass that relies on bytes which were never on the disk.
+ *
  *   test_crashfs [scratch dir]        (needs build/libcrashfs.so beside the binary)
  *   TSDB_CRASHFS_SEQS=N: sequences per mode of `differential` (default 1500)
  */
@@ -86,6 +91,7 @@ static int child_oldname(const char *dir);
 static int child_manyops_undo(const char *dir);
 static int child_target(const char *dir, const char *how);
 static int child_fortified(const char *file, const char *how);
+static int child_lives(const char *file, const char *how);
 static int child(const char *file, const char *how)
 {
     if (!strncmp(how, "fort-", 5))
@@ -114,6 +120,8 @@ static int child(const char *file, const char *how)
         return child_manyops_undo(file);
     if (!strncmp(how, "mdt-", 4))
         return child_target(file, how);
+    if (!strncmp(how, "life", 4))
+        return child_lives(file, how);
     int fd = open(file, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
         return 3;
@@ -1639,6 +1647,162 @@ static void differential(const char *scratch)
         remove_tree(shm);
 }
 
+/* ------------------------------------------------------------ what outlives a process */
+
+#define LP 4096 /* a page: what the kernel writes, drops and loses */
+
+static bool lives_put(int fd, off_t page, char c)
+{
+    char b[LP];
+    memset(b, c, sizeof b);
+    return pwrite(fd, b, sizeof b, page * LP) == LP;
+}
+
+/* what page `page` of the file holds: its byte, '0' for zeros, '-' past the end, '?' for a mix */
+static char lives_page(int fd, off_t page)
+{
+    char b[LP];
+    ssize_t n = pread(fd, b, sizeof b, page * LP);
+    if (n <= 0)
+        return '-';
+    for (ssize_t i = 1; i < n; i++)
+        if (b[i] != b[0])
+            return '?';
+    return b[0] ? b[0] : '0';
+}
+
+/* `file`: one life of a process on it. life1: page 0 is 'A' and synced with its name; then 'B' into page 1 and 'a' over page 0, a
+ * new name beside it, and an fdatasync ("life1s": not even that). life1p: 'B' into page 1 (its sync fails), then 'C' into page 2,
+ * synced. life2: loses the power at its exit after, by the letters of `how`: s fdatasync, d fsync of the directory, D the drop,
+ * v checks that the cache shows the disk, w 'B' written again. */
+static int child_lives(const char *file, const char *how)
+{
+    char d[PATH_MAX], g[PATH_MAX + 8];
+    snprintf(d, sizeof d, "%s", file);
+    *strrchr(d, '/') = '\0';
+    snprintf(g, sizeof g, "%s.new", file);
+    int fd = open(file, O_RDWR | O_CREAT, 0644), dfd = open(d, O_RDONLY | O_DIRECTORY);
+    if (fd < 0 || dfd < 0)
+        return 3;
+    if (!strncmp(how, "life1", 5)) {
+        if (!lives_put(fd, 0, 'A') || fsync(fd) != 0 || fsync(dfd) != 0)
+            return 4;
+        int n = open(g, O_RDWR | O_CREAT, 0644);
+        if (n < 0 || fsync(n) != 0 || !lives_put(fd, 1, 'B'))
+            return 5;
+        if (!strcmp(how, "life1p")) {
+            raise(SIGUSR2);
+            if (SYNC_DATA(fd) == 0)
+                return 6;
+            return lives_put(fd, 2, 'C') && SYNC_DATA(fd) == 0 ? 7 : 6;
+        }
+        if (!lives_put(fd, 0, 'a'))
+            return 5;
+        if (!strcmp(how, "life1s"))
+            return 7;
+        raise(SIGUSR2);
+        return SYNC_DATA(fd) == 0 ? 6 : 7; /* the sync fails, or the process never comes back from it */
+    }
+    for (const char *c = how + 5; *c; c++)
+        switch (*c) {
+        case 's': /* the kernel reported the error once, to the process that died of it */
+            if (SYNC_DATA(fd) != 0)
+                return 8;
+            break;
+        case 'd':
+            if (fsync(dfd) != 0)
+                return 8;
+            break;
+        case 'D':
+            if (posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) != 0)
+                return 8;
+            break;
+        case 'v': /* the size in memory stays, the page the disk never got reads as zeros */
+            if (lives_page(fd, 0) != 'A' || lives_page(fd, 1) != '0')
+                return 9;
+            break;
+        case 'w':
+            if (!lives_put(fd, 1, 'B'))
+                return 8;
+            break;
+        default:
+            return 3;
+        }
+    return 7;
+}
+
+/* Two lives on one file: `first` under `mode` (NULL: it just ends), then `second`, which loses the power as it exits. The pages
+ * of the file must then be `want` and the other name be there iff `name`. */
+static void lives_case(const char *top, const char *mode, const char *lie, const char *first, const char *second, const char *want,
+                       bool name)
+{
+    static int n;
+    char dir[PATH_MAX], f[PATH_MAX + 8], g[PATH_MAX + 16], st[PATH_MAX + 32], m[64], l[64], got[8];
+    snprintf(dir, sizeof dir, "%s/lives%d", top, n);
+    snprintf(st, sizeof st, "CRASHFS_STATE=%s/lives%d.state", top, n++);
+    snprintf(f, sizeof f, "%s/f", dir);
+    snprintf(g, sizeof g, "%s/f.new", dir);
+    snprintf(m, sizeof m, "CRASHFS_MODE=%s", mode ? mode : "power");
+    snprintf(l, sizeof l, "CRASHFS_LIE=%s", lie);
+    if (mkdir(dir, 0755) != 0) {
+        perror(dir);
+        exit(1);
+    }
+    const int before = failures;
+    more_env[0] = st, more_env[1] = l, more_env[2] = m;
+    more_env[3] = "CRASHFS_EIO_ONLY=f", more_env[4] = "CRASHFS_EIO_ON=fdatasync", more_env[5] = NULL;
+    CHECK(run_ext(dir, f, first, "0", 0, false, 1, -1, false) == (mode && !strcmp(mode, "kill") ? 98 : 7));
+    int fd = open(f, O_RDONLY);
+    CHECK(fd >= 0 && lives_page(fd, 1) == 'B'); /* the power is on: the next process reads it */
+    if (fd >= 0)
+        close(fd);
+    CHECK(access(st + strlen("CRASHFS_STATE="), F_OK) == 0);
+    more_env[2] = NULL;
+    CHECK(run_ext(dir, f, second, "0", 0, false, 1, -1, true) == 7);
+    memset(more_env, 0, sizeof more_env);
+    CHECK(access(st + strlen("CRASHFS_STATE="), F_OK) != 0); /* used once */
+    fd = open(f, O_RDONLY);
+    for (int i = 0; i < 4; i++)
+        got[i] = fd >= 0 ? lives_page(fd, i) : '-';
+    got[4] = '\0';
+    if (fd >= 0)
+        close(fd);
+    CHECK(strcmp(got, want) == 0);
+    CHECK((access(g, F_OK) == 0) == name);
+    if (failures != before)
+        fprintf(stderr, "lives: %s%s%s, then %s: the disk holds %s, expected %s; the unsynced name is %s\n", first,
+                mode ? " under " : "", mode ? mode : "", second, got, want, access(g, F_OK) == 0 ? "there" : "gone");
+}
+
+static void lives(const char *top)
+{
+    /* never synced: the second life's syncs are what makes it durable */
+    lives_case(top, NULL, "file", "life1s", "life2", "A---", false);
+    lives_case(top, NULL, "file", "life1s", "life2s", "aB--", false);
+    lives_case(top, NULL, "file", "life1s", "life2d", "A---", true);
+    lives_case(top, NULL, "file", "life1s", "life2Dsd", "aB--", true); /* dirty pages are not dropped */
+    lives_case(top, "kill", "file", "life1", "life2", "A---", false);
+    lives_case(top, "kill", "file", "life1", "life2sd", "aB--", true);
+    /* the sync failed: no later one helps before the pages went and the bytes were written again */
+    lives_case(top, "eio", "file", "life1", "life2s", "A---", false);
+    lives_case(top, "eio", "file", "life1", "life2wsd", "A---", true);
+    lives_case(top, "eio", "file", "life1", "life2sDv", "A---", false);
+    lives_case(top, "eio", "file", "life1", "life2sDvws", "AB--", false);
+    /* only the pages of the failed sync are lost: a later one's lie behind a hole */
+    lives_case(top, "eio", "pages", "life1p", "life2s", "A0C-", false);
+    lives_case(top, "eio", "pages", "life1p", "life2sDvws", "ABC-", false);
+    /* a drop that shows the lost page as if the disk had it would let every open that forgets the drop pass: noticed above */
+    char f[PATH_MAX + 32], st[PATH_MAX + 32];
+    snprintf(f, sizeof f, "%s/livesmut", top);
+    snprintf(st, sizeof st, "CRASHFS_STATE=%s/livesmut.state", top);
+    more_env[0] = st, more_env[1] = "CRASHFS_EIO_ONLY=livesmut", more_env[2] = "CRASHFS_EIO_ON=fdatasync", more_env[3] = "CRASHFS_MODE=eio";
+    CHECK(run_ext(top, f, "life1", "0", 0, false, 1, -1, false) == 7);
+    more_env[3] = "CRASHFS_MUTANT=dropkeeps";
+    CHECK(run_ext(top, f, "life2sDv", "0", 0, false, 1, -1, true) == 9);
+    memset(more_env, 0, sizeof more_env);
+    printf("lives: 12 pairs of lives OK, the planted bug dropkeeps is noticed\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && !strcmp(argv[1], "--child"))
@@ -1677,6 +1841,7 @@ int main(int argc, char **argv)
     at_the_limits(dir);
     target(dir);
     fortified(dir);
+    lives(dir);
     differential(dir);
     char cmd[PATH_MAX + 16];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
