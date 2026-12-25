@@ -5675,14 +5675,18 @@ static int selftest_checker(void)
 #define SOAK_ORACLE_KEYS 32
 /* The ring of the worker's operations holds the retention window it checks: the worker issues at most 15 records a second
  * (a stream insert per tick of 100 ms, and every sixth tick a bulk insert, a delete and a replace), 20 are counted. The
- * short soaks (retention 3 s or 10 s) keep 16384; the 72 h soak (1 h) 76,000 of 24 B. Rows older than the ring are not
+ * short soaks (retention 6 s or 10 s) keep 16384; the 72 h soak (1 h) 76,000 of 24 B. Rows older than the ring are not
  * read, and rows that have settled, been scrubbed and rebuilt are the old ones. */
 static size_t soak_rec_max = 16384;
 #define SOAK_REC_MAX soak_rec_max
 #define SOAK_ARCH_ROWS 4000
 #define SOAK_ARCH_STEP_MS 20
 #define SOAK_ROWS_MARGIN_MS 30000 /* stay this far above the retention cutoff (a tenth of a short retention) */
-#define SOAK_ROWS_SKEW_MS 200     /* the engine's retention clock may run this far ahead of the harness's reading of it */
+/* The engine's retention clock may run this far ahead of the harness's: a promoted leader starts from the last committed
+ * MK_NOW, whose bound is the old leader's wall clock + 2 s (RET_CLOCK_FAILOVER_MARGIN_MS, src/internal.h; by design,
+ * docs/tasks/retention-clock.md), and 200 ms for the reading itself. With the 200 ms alone 11 of 48 honest 45 s soaks
+ * said "acked row missing" after a failover: the oldest rows of the window, never one above the oldest row returned. */
+#define SOAK_ROWS_SKEW_MS (2000 + 200)
 #define SOAK_ROWS_LAG_MS 1000     /* and this far below now: a tick that starts later issues from 600 ms below its own now (tick_floor covers the one in progress) */
 
 /* One operation of the worker on the stream series (all SOAK_STREAM_SERIES at every ts of [lo, hi)), the bulk series,
@@ -5869,6 +5873,26 @@ static double soak_median_u64(const uint64_t *vals, size_t n)
     return med;
 }
 
+/* The most that a median may be: 110% of the baseline, and in a short run at least `slack` more than it. A short run is
+ * still warming up (the first merges, settles and queries of each thread, pools that start their workers at first use):
+ * 8 MiB, 32 descriptors or 40 threads more are not a leak at any size. The slack once ended at a baseline of 40 MB, where
+ * the limit fell from 49.2 MB to 45: an honest run at 43.3 MB failed at 48.1. From 80 MB on the 110% are the larger of the
+ * two. Used for the windows of one life and for one life against the first: a server that started a pool of 32 workers
+ * in its second life only went from 224 threads to 256 and failed (2026-12-25). */
+#define SOAK_SLACK_RSS_KB 8192.0
+#define SOAK_SLACK_FDS 32.0
+#define SOAK_SLACK_THREADS 40.0
+static double soak_drift_limit(double base, double slack, int64_t span_s, char *what, size_t cap)
+{
+    double limit = base * 1.10;
+    if (span_s < 300 && base > 0.0 && base + slack > limit) {
+        snprintf(what, cap, "short-run limit %.0f of", base + slack);
+        return base + slack;
+    }
+    snprintf(what, cap, "110%% of");
+    return limit;
+}
+
 static int soak_check_pt_windows(const struct soak_sample_pt *pts, size_t m, int node, int inc_id, const char *scope,
                                  double floor_rss, double floor_fds, double floor_thr, int64_t span_s, char *err,
                                  size_t err_cap)
@@ -5896,21 +5920,10 @@ static int soak_check_pt_windows(const struct soak_sample_pt *pts, size_t m, int
         base_fds = floor_fds;
     if (floor_thr > base_thr)
         base_thr = floor_thr;
-    /* A short run is still warming up (the first merges, settles and queries of each thread): 8 MiB more is not a leak at any
-     * size. The slack once ended at a baseline of 40 MB, where the limit fell from 49.2 MB to 45: an honest run at 43.3 MB
-     * failed at 48.1. From 80 MB on the 110% are the larger of the two. */
-    double rss_limit = base_rss * 1.10;
-    int rss_slack_used = 0;
-    if (span_s < 300 && base_rss > 0.0 && base_rss + 8192.0 > rss_limit) {
-        rss_limit = base_rss + 8192.0;
-        rss_slack_used = 1;
-    }
-    double fds_limit = base_fds * 1.10;
-    int fds_slack_used = 0;
-    if (span_s < 300 && base_fds > 0.0 && base_fds + 32.0 > fds_limit) { /* as for the memory: no step (at 250 it was) */
-        fds_limit = base_fds + 32.0;
-        fds_slack_used = 1;
-    }
+    char wr[48], wf[48], wt[48];
+    double rss_limit = soak_drift_limit(base_rss, SOAK_SLACK_RSS_KB, span_s, wr, sizeof wr);
+    double fds_limit = soak_drift_limit(base_fds, SOAK_SLACK_FDS, span_s, wf, sizeof wf);
+    double thr_limit = soak_drift_limit(base_thr, SOAK_SLACK_THREADS, span_s, wt, sizeof wt);
     int bad = 0;
     for (size_t j = start_j; j + w <= m; j++) {
         double cr = soak_median_u64(rss + j, w);
@@ -5918,35 +5931,22 @@ static int soak_check_pt_windows(const struct soak_sample_pt *pts, size_t m, int
         double ct = soak_median_u64(thr + j, w);
         int eff_inc = inc_id >= 0 ? inc_id : pts[j + w - 1].inc;
         if (base_rss > 0.0 && cr > rss_limit) {
-            if (rss_slack_used) {
-                snprintf(err, err_cap,
-                         "RSS drift on node %d (%s inc %d, ts %" PRId64 "): median vm_rss_kb=%.0f > short-run limit %.0f (early baseline %.0f)",
-                         node, scope, eff_inc, pts[j + w - 1].ts_s, cr, rss_limit, base_rss);
-            } else {
-                snprintf(err, err_cap,
-                         "RSS drift on node %d (%s inc %d, ts %" PRId64 "): median vm_rss_kb=%.0f > 110%% of early baseline %.0f",
-                         node, scope, eff_inc, pts[j + w - 1].ts_s, cr, base_rss);
-            }
+            snprintf(err, err_cap,
+                     "RSS drift on node %d (%s inc %d, ts %" PRId64 "): median vm_rss_kb=%.0f > %s early baseline %.0f",
+                     node, scope, eff_inc, pts[j + w - 1].ts_s, cr, wr, base_rss);
             bad = -1;
             break;
         }
         if (base_fds > 0.0 && cf > fds_limit) {
-            if (fds_slack_used) {
-                snprintf(err, err_cap,
-                         "FDs drift on node %d (%s inc %d, ts %" PRId64 "): median fds=%.1f > short-run limit %.1f (early baseline %.1f)",
-                         node, scope, eff_inc, pts[j + w - 1].ts_s, cf, fds_limit, base_fds);
-            } else {
-                snprintf(err, err_cap,
-                         "FDs drift on node %d (%s inc %d, ts %" PRId64 "): median fds=%.1f > 110%% of early baseline %.1f",
-                         node, scope, eff_inc, pts[j + w - 1].ts_s, cf, base_fds);
-            }
+            snprintf(err, err_cap, "FDs drift on node %d (%s inc %d, ts %" PRId64 "): median fds=%.1f > %s early baseline %.1f",
+                     node, scope, eff_inc, pts[j + w - 1].ts_s, cf, wf, base_fds);
             bad = -1;
             break;
         }
-        if (base_thr > 0.0 && ct > base_thr * 1.10) {
+        if (base_thr > 0.0 && ct > thr_limit) {
             snprintf(err, err_cap,
-                     "Threads drift on node %d (%s inc %d, ts %" PRId64 "): median threads=%.1f > 110%% of early baseline %.1f",
-                     node, scope, eff_inc, pts[j + w - 1].ts_s, ct, base_thr);
+                     "Threads drift on node %d (%s inc %d, ts %" PRId64 "): median threads=%.1f > %s early baseline %.1f",
+                     node, scope, eff_inc, pts[j + w - 1].ts_s, ct, wt, base_thr);
             bad = -1;
             break;
         }
@@ -6159,20 +6159,24 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
                         first_inc_id = incs[ik].id;
                         have_first_inc = 1;
                     } else {
-                        if (first_rss > 0.0 && mr > first_rss * 1.10) {
+                        char wr[48], wf[48], wt[48];
+                        double lr = soak_drift_limit(first_rss, SOAK_SLACK_RSS_KB, span_s, wr, sizeof wr);
+                        double lf = soak_drift_limit(first_fds, SOAK_SLACK_FDS, span_s, wf, sizeof wf);
+                        double lt = soak_drift_limit(first_thr, SOAK_SLACK_THREADS, span_s, wt, sizeof wt);
+                        if (first_rss > 0.0 && mr > lr) {
                             snprintf(err, err_cap,
-                                     "RSS drift across incarnations on node %d (inc %d median %.0f kB > 110%% of inc %d median %.0f kB)",
-                                     node, incs[ik].id, mr, first_inc_id, first_rss);
+                                     "RSS drift across incarnations on node %d (inc %d median %.0f kB > %s inc %d median %.0f kB)",
+                                     node, incs[ik].id, mr, wr, first_inc_id, first_rss);
                             rc = 1;
-                        } else if (first_fds > 0.0 && mf > first_fds * 1.10) {
+                        } else if (first_fds > 0.0 && mf > lf) {
                             snprintf(err, err_cap,
-                                     "FDs drift across incarnations on node %d (inc %d median %.1f > 110%% of inc %d median %.1f)",
-                                     node, incs[ik].id, mf, first_inc_id, first_fds);
+                                     "FDs drift across incarnations on node %d (inc %d median %.1f > %s inc %d median %.1f)",
+                                     node, incs[ik].id, mf, wf, first_inc_id, first_fds);
                             rc = 1;
-                        } else if (first_thr > 0.0 && mt > first_thr * 1.10) {
+                        } else if (first_thr > 0.0 && mt > lt) {
                             snprintf(err, err_cap,
-                                     "Threads drift across incarnations on node %d (inc %d median %.1f > 110%% of inc %d median %.1f)",
-                                     node, incs[ik].id, mt, first_inc_id, first_thr);
+                                     "Threads drift across incarnations on node %d (inc %d median %.1f > %s inc %d median %.1f)",
+                                     node, incs[ik].id, mt, wt, first_inc_id, first_thr);
                             rc = 1;
                         }
                     }
@@ -6642,8 +6646,20 @@ static int soak_rows_compare(tsdbc *c, const char *vol, int idx, tsdb_sid sid, i
         if (w0 + k < must_from) /* maybe expired by now: neither required nor wrong */
             continue;
         if (!seen[k]) {
+            /* a hole above the oldest row that came back is a lost write; missing rows below it only, up to an age, are an
+             * expiry that came too early: say which */
+            int64_t first = 0, nmiss = 0, holes = 0;
+            while (first < W && !seen[first])
+                first++;
+            for (int64_t j = k; j < W; j++)
+                if (!((S[j] | E[j]) & SB_ABSENT) && w0 + j >= must_from && !seen[j]) {
+                    nmiss++;
+                    holes += j > first;
+                }
             soak_rows_fail("soak rows check on %s: acked row missing: series %d ts %" PRId64 " (window %" PRId64 " + %" PRId64
-                           " ms)", vol, idx, w0 + k, w0, W);
+                           " ms; %" PRId64 " missing, %" PRId64 " of them above the oldest row returned, which was %" PRId64
+                           " ms old after the read; retention %" PRId64 " ms)", vol, idx, w0 + k, w0, W, nmiss, holes,
+                           first < W ? clk_after - (w0 + first) : (int64_t)-1, soak_retain_ms);
             bad = 1;
         } else {
             (*must)++;
@@ -6688,7 +6704,7 @@ static int soak_rows_window(struct soak_vol *sv, tsdbc *c, int64_t w0, int64_t W
     if (W < 1)
         return 2;
     if (strstr(soak_mutant, "slowread")) /* honest: the worker goes on between the cut and the first read */
-        usleep(600000);
+        usleep((SOAK_ROWS_SKEW_MS + 400) * 1000); /* past the skew too, or nothing of the window expires meanwhile */
 
     const int nser = SOAK_STREAM_SERIES + 1; /* 16 stream + the bulk */
     uint8_t *S = malloc((size_t)nser * (size_t)W), *E = calloc((size_t)nser, (size_t)W);
@@ -6734,6 +6750,8 @@ static void soak_rows_verify_vol(int vi, int is_final)
     int64_t now_w = soak_wall_ms();
     int64_t clk = now_w > atomic_load(&soak_clock_ceiling_ms) ? now_w : atomic_load(&soak_clock_ceiling_ms);
     int64_t margin = soak_retain_ms / 10 < SOAK_ROWS_MARGIN_MS ? soak_retain_ms / 10 : SOAK_ROWS_MARGIN_MS;
+    if (margin < SOAK_ROWS_SKEW_MS) /* soak_rows_compare requires no row below that */
+        margin = SOAK_ROWS_SKEW_MS;
     int64_t lo = clk - soak_retain_ms + margin;
     int64_t hi = is_final ? now_w : now_w - SOAK_ROWS_LAG_MS;
     pthread_mutex_lock(&sv->omu);
@@ -9462,7 +9480,7 @@ int main(int argc, char **argv)
             seconds = 1;
         if (seconds <= 60) {
             soak_partition_ms = 2000;
-            soak_retain_ms = 3000;
+            soak_retain_ms = 6000; /* less SOAK_ROWS_SKEW_MS and SOAK_ROWS_LAG_MS: windows of 2.8 s */
         } else if (seconds <= 600) {
             soak_partition_ms = 5000;
             soak_retain_ms = 10000;
@@ -9476,7 +9494,7 @@ int main(int argc, char **argv)
         if (soak_retain_ms / 1000 * 20 + 4096 > (int64_t)soak_rec_max)
             soak_rec_max = (size_t)(soak_retain_ms / 1000 * 20 + 4096);
         if (!strcmp(soak_mutant, "smallring"))
-            soak_rec_max = 24; /* about 2 s of a worker's records, less than the shortest retention (3 s) */
+            soak_rec_max = 24; /* about 2 s of a worker's records, less than the shortest retention (6 s) */
         want_meta = 1;
         want_rep = 1;
         want_kv = 0;

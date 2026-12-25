@@ -785,7 +785,10 @@ and every marker in it is applied durably, and keeps sealed segments for catch-u
   the commit point, and a refusal is ignored: the next second sends another); a replica's engine runs with
   `opt.clock_ms` returning the last applied `NOW` (retention.c:176-190 already takes a clock hook and keeps it from
   going back). A new leader starts from
-  `max(own clock, last NOW)`. A replica therefore clamps up to a second later than the leader: visible only to a read
+  `max(own clock, last NOW)`. As built the marker carries the leader's wall clock + 2 s (`RET_CLOCK_FAILOVER_MARGIN_MS`,
+  a bound that the leader itself never passes, so "now" does not go back when it changes): right after a failover the
+  new leader's "now" is up to 2 s ahead of the wall clock, and rows expire that much early until the clock catches up.
+  A replica therefore clamps up to a second later than the leader: visible only to a read
   that asked for a replica.
 - **Merges** drop expired rows with the replica's clock; queries clamp to the cutoff anyway, so the answer is the
   same.

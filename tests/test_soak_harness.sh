@@ -290,6 +290,23 @@ for b in short_bad short_big; do
 done
 echo "ok: --soak-check-csv allows a short run 8 MiB or 10%, whichever is more"
 
+echo "=== 4j. --soak-check-csv: a pool of workers that starts in a server's second life only ==="
+# an honest 100 s run failed with 224 threads in the first life and 256 in the second; $1 threads in the second, $2 s between samples
+pool_csv() {
+    echo "ts_s,node,incarnation,age_s,vm_rss_kb,fds,threads,roles"
+    for k in $(seq 0 13); do echo "$((k * $2)),3,1,$((k * $2)),60000,64,224,1"; done # the first half of a run is warm-up
+    for k in $(seq 14 19); do echo "$((k * $2)),3,2,$(((k - 14) * $2)),60000,64,$1,1"; done
+}
+pool_csv 256 5 >"$SCRATCH/pool_ok.csv"
+pool_csv 270 5 >"$SCRATCH/pool_bad.csv"
+pool_csv 256 60 >"$SCRATCH/pool_long.csv"
+"$BIN" --soak-check-csv "$SCRATCH/pool_ok.csv" || { echo "FAIL: 32 threads more in a short run were called drift" >&2; exit 1; }
+for b in pool_bad pool_long; do
+    set +e; out=$("$BIN" --soak-check-csv "$SCRATCH/$b.csv" 2>&1); rc=$?; set -e
+    [ "$rc" -eq 1 ] && echo "$out" | grep -q "Threads drift" || { echo "FAIL: $b passed (exit $rc): $out" >&2; exit 1; }
+done
+echo "ok: --soak-check-csv allows a short run 40 threads or 10%, a long one 10%"
+
 echo "=== 5. --soak-check-csv clean CSV with --soak-mutant leakseries ==="
 set +e
 out=$("$BIN" --soak-check-csv "$CLEAN_CSV" --soak-mutant leakseries 2>&1)
@@ -337,11 +354,12 @@ echo "$out" | grep -q "RSS drift" || {
 echo "ok: live mini-soak caught mutant leakseries (real VmRSS growth)"
 
 echo "=== 8. Mini-soak mutant: noretention ==="
+# the disk's baseline is taken at 10 s (retention 6 s and two partitions), and 2.2 times that in three samples running fails
 NORET_DIR="$SCRATCH/mut-noretention"
 rm -rf "$NORET_DIR"
 mkdir -p "$NORET_DIR"
 set +e
-out=$("$BIN" --dir "$NORET_DIR" --soak-nodes 5 --soak-seconds 22 --soak-sample-s 2 --soak-fault-s 0 --rate 5000 --soak-mutant noretention 2>&1)
+out=$("$BIN" --dir "$NORET_DIR" --soak-nodes 5 --soak-seconds 36 --soak-sample-s 2 --soak-fault-s 0 --rate 5000 --soak-mutant noretention 2>&1)
 rc=$?
 set -e
 if [ "$rc" -eq 0 ]; then
@@ -437,7 +455,8 @@ echo "$out" | grep -q "RSS drift" || {
 echo "ok: the RSS check names a leak with the shims preloaded"
 
 echo "=== 13. honest soaks with a slow read (retention moves under the window) and a slow write (the tick's later calls) ==="
-# slowread: 0.6 s between the cut of the records and the first read, retention 3 s. slowwrite: 2.5 s between a tick's insert
+# slowread: 2.6 s between the cut of the records and the first read, retention 6 s (2.2 s of it are the clock skew that the
+# check allows). slowwrite: 2.5 s between a tick's insert
 # and its bulk insert, delete and replace, which then land below the window the verifier chose. Neither is a fault of tsdb.
 for m in slowread slowwrite,slowread; do
     HONEST_DIR="$SCRATCH/honest-$m"
