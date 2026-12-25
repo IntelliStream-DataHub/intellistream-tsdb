@@ -28,7 +28,8 @@
  * `lives`: CRASHFS_STATE, the page cache that outlives a process. A first process leaves a file and a name that it never synced
  * (it ends, it is killed, or its sync fails) and a second one loses the power. What the second one synced must be there and what
  * it did not must be gone; after a sync that failed no later sync helps, and POSIX_FADV_DONTNEED is what shows the disk. A shim
- * that forgets any of it lets a test of an open pass that relies on bytes which were never on the disk.
+ * that forgets any of it lets a test of an open pass that relies on bytes which were never on the disk. And a process that writes
+ * beside one that runs (crashfs_give, crashfs_take): each one's sync makes durable what the other wrote, and only a sync does.
  *
  *   test_crashfs [scratch dir]        (needs build/libcrashfs.so beside the binary)
  *   TSDB_CRASHFS_SEQS=N: sequences per mode of `differential` (default 1500)
@@ -37,10 +38,12 @@
 #define _GNU_SOURCE /* syncfs */
 #endif
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -92,6 +95,7 @@ static int child_manyops_undo(const char *dir);
 static int child_target(const char *dir, const char *how);
 static int child_fortified(const char *file, const char *how);
 static int child_lives(const char *file, const char *how);
+static int child_beside(const char *file, const char *how);
 static int child(const char *file, const char *how)
 {
     if (!strncmp(how, "fort-", 5))
@@ -122,6 +126,8 @@ static int child(const char *file, const char *how)
         return child_target(file, how);
     if (!strncmp(how, "life", 4))
         return child_lives(file, how);
+    if (!strncmp(how, "beside", 6))
+        return child_beside(file, how);
     int fd = open(file, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
         return 3;
@@ -1684,6 +1690,8 @@ static int child_lives(const char *file, const char *how)
     int fd = open(file, O_RDWR | O_CREAT, 0644), dfd = open(d, O_RDONLY | O_DIRECTORY);
     if (fd < 0 || dfd < 0)
         return 3;
+    if (!strncmp(how, "lifeput", 7)) /* child_beside's other process */
+        return lives_put(fd, 2, 'C') && open(g, O_RDWR | O_CREAT, 0644) >= 0 && (how[7] != 's' || SYNC_DATA(fd) == 0) ? 7 : 5;
     if (!strncmp(how, "life1", 5)) {
         if (!lives_put(fd, 0, 'A') || fsync(fd) != 0 || fsync(dfd) != 0)
             return 4;
@@ -1729,6 +1737,63 @@ static int child_lives(const char *file, const char *how)
             return 3;
         }
     return 7;
+}
+
+/* A runs: page 0 synced, page 1 not. B comes beside it, writes page 2 and a name, syncs the file ('c') or nothing, and ends. A
+ * goes on: a sync of the file ('s'), of the directory ('d'), a page 3 that nobody syncs; and the power goes. */
+static int child_beside(const char *file, const char *how)
+{
+    void (*give)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "crashfs_give");
+    void (*take)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "crashfs_take");
+    char d[PATH_MAX];
+    snprintf(d, sizeof d, "%s", file);
+    *strrchr(d, '/') = '\0';
+    int fd = open(file, O_RDWR | O_CREAT, 0644), dfd = open(d, O_RDONLY | O_DIRECTORY);
+    if (!give || !take || fd < 0 || dfd < 0 || !realpath("/proc/self/exe", SELF))
+        return 3;
+    if (!lives_put(fd, 0, 'A') || fsync(fd) != 0 || fsync(dfd) != 0 || !lives_put(fd, 1, 'B'))
+        return 4;
+    how += strlen("beside");
+    setenv("CRASHFS_AT_EXIT", "0", 1); /* B's: this process read its own when it started */
+    char *argv[] = {"test_crashfs", "--child", (char *)file, strchr(how, 'c') ? "lifeputs" : "lifeput", NULL};
+    pid_t pid = 0;
+    int st = -1;
+    give();
+    if (posix_spawn(&pid, SELF, NULL, NULL, argv, environ) != 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st) ||
+        WEXITSTATUS(st) != 7)
+        _exit(5);
+    take();
+    if (lives_page(fd, 1) != 'B' || lives_page(fd, 2) != 'C')
+        return 9;
+    if ((strchr(how, 's') && SYNC_DATA(fd) != 0) || (strchr(how, 'd') && fsync(dfd) != 0) || !lives_put(fd, 3, 'D'))
+        return 8;
+    return 7;
+}
+
+static void beside_case(const char *top, const char *how, const char *want, bool name)
+{
+    char dir[PATH_MAX], f[PATH_MAX + 8], g[PATH_MAX + 16], st[PATH_MAX + 32], got[8];
+    snprintf(dir, sizeof dir, "%s/%s", top, how);
+    snprintf(st, sizeof st, "CRASHFS_STATE=%s/%s.state", top, how);
+    snprintf(f, sizeof f, "%s/f", dir);
+    snprintf(g, sizeof g, "%s/f.new", dir);
+    if (mkdir(dir, 0755) != 0) {
+        perror(dir);
+        exit(1);
+    }
+    more_env[0] = st, more_env[1] = NULL;
+    int rc = run_ext(dir, f, how, "0", 0, false, 1, -1, true);
+    memset(more_env, 0, sizeof more_env);
+    int fd = open(f, O_RDONLY);
+    for (int i = 0; i < 4; i++)
+        got[i] = fd >= 0 ? lives_page(fd, i) : '-';
+    got[4] = '\0';
+    if (fd >= 0)
+        close(fd);
+    CHECK(rc == 7 && strcmp(got, want) == 0 && (access(g, F_OK) == 0) == name);
+    if (rc != 7 || strcmp(got, want) != 0 || (access(g, F_OK) == 0) != name)
+        fprintf(stderr, "%s: status %d, the disk holds %s, expected %s; the other's name is %s\n", how, rc, got, want,
+                access(g, F_OK) == 0 ? "there" : "gone");
 }
 
 /* Two lives on one file: `first` under `mode` (NULL: it just ends), then `second`, which loses the power as it exits. The pages
@@ -1800,7 +1865,11 @@ static void lives(const char *top)
     more_env[3] = "CRASHFS_MUTANT=dropkeeps";
     CHECK(run_ext(top, f, "life2sDv", "0", 0, false, 1, -1, true) == 9);
     memset(more_env, 0, sizeof more_env);
-    printf("lives: 12 pairs of lives OK, the planted bug dropkeeps is noticed\n");
+    beside_case(top, "beside", "A---", false);
+    beside_case(top, "besidec", "ABC-", false); /* the other one's sync covers what this one wrote before it came */
+    beside_case(top, "besides", "ABC-", false);
+    beside_case(top, "besided", "A---", true);
+    printf("lives: 12 pairs of lives and 4 beside each other OK, the planted bug dropkeeps is noticed\n");
 }
 
 int main(int argc, char **argv)

@@ -105,7 +105,10 @@
  * loss writes there what is not durable (the records of files and directory operations below), and the next one that is started
  * with it, on the same tree (each file is checked by its inode), goes on from it, so its syncs make the earlier life's writes
  * durable and its power loss (CRASHFS_AT_EXIT, CRASHFS_PROB) takes away what nobody ever synced. FILE is removed as it is read.
- * One process at a time: a helper that a process starts must not inherit the variable. The two ways to come to such a state:
+ * One process at a time: a helper that a process starts must not inherit the variable. For a process that dies BESIDE one that runs
+ * (a command line tool and the server that has the files open) the running one calls crashfs_give() before it starts the other and
+ * crashfs_take() after the other's end (dlsym): the state goes from the one to the other and back, and meanwhile every tracked
+ * operation of the giver waits. The two ways to come to such a state:
  *  - CRASHFS_MODE=kill: the process dies (exit 98, no handler runs) at the operation CRASHFS_PROB and _WARMUP choose; with
  *    CRASHFS_EIO_ONLY, _ON or _DIR at the next write or sync that they name, just before it is done (and with _ONLY, in both
  *    modes, not at a sync that has nothing left to do: one that settles what an earlier life left, before the write that is meant);
@@ -116,6 +119,18 @@
  * not lie it drops nothing that matters: its unsynced pages are dirty, and the kernel keeps those.
  * CRASHFS_LIE=pages: a lying file loses only what was written before the error. The pages written after it are dirty again, so a sync
  * makes those, whole pages of 4096 bytes, durable: a record appended in a later page than the lost one lies behind a hole of zeros.
+ *
+ * What a real page cache does and this one does not, so no test under it says anything about it:
+ *  - an error that nobody has seen is reported once more, to the next process that syncs the file: a real start can get EIO
+ *    from its first fdatasync where the shim returns 0 (the shim's own EIO in a second life, CRASHFS_EIO_ONLY, stands for
+ *    it);
+ *  - the kernel drops clean pages whenever it wants the memory, so the bytes of a failed sync may vanish between two reads of
+ *    one process. Here they vanish at a DONTNEED or at the power loss only;
+ *  - a DONTNEED returns 0 and leaves the pages that another process has mapped, or is writing back. Here it always drops them;
+ *  - two processes that write one file at the same time. give and take pass the state between two that take turns;
+ *  - a directory after a failed fsync. Here it lies for ever and no call shows its disk (there is none on Linux either), so
+ *    what a later life makes in it is lost at the power loss, however often it syncs. ext4 and XFS shut the file system down
+ *    when the journal cannot be written: harsher here than there.
  *
  * With CRASHFS_MODE=misdirect there is no power loss; instead, with
  * probability $CRASHFS_MD_RATE per write, pwrite, read or pread of a regular
@@ -2090,6 +2105,35 @@ static void state_load(void)
     }
     fclose(f);
     real_unlink(state_file); /* used once: a process that is killed from outside leaves none, and the next would take an old one */
+}
+
+/* Exported (see CRASHFS_STATE above): what this process has not synced becomes the next one's to know. Holds the lock until the
+ * take, so the caller must do nothing with a tracked file in between, and start the other process with posix_spawn (a fork would
+ * inherit the lock). */
+__attribute__((visibility("default"))) void crashfs_give(void);
+void crashfs_give(void)
+{
+    pthread_mutex_lock(&lock);
+    if (!state_file[0])
+        state_bad("CRASHFS_STATE is not set");
+    state_save();
+}
+
+/* Exported: the other process is gone and has left its state. What this one knew went into that. */
+__attribute__((visibility("default"))) void crashfs_take(void);
+void crashfs_take(void)
+{
+    if (access(state_file, F_OK) != 0) /* taken as "nothing is unsynced", it would let every test pass */
+        state_bad("the process between left none");
+    for (size_t i = 0; i < nfiles; i++)
+        if (files[i].used) {
+            files[i].tsave = 0; /* the copy is the other's now, under its name */
+            record_drop(files[i].dev, files[i].ino);
+        }
+    ndops = ndren = 0;
+    arena_used = 8;
+    state_load();
+    pthread_mutex_unlock(&lock);
 }
 
 /* CRASHFS_MODE=kill: called with the lock held, just before the operation `what` of `path`. */
