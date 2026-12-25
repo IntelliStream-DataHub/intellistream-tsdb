@@ -1070,10 +1070,15 @@ static int run_life(const char *root, const char *name, int n, const char *const
     fflush(NULL);
     pid_t pid = fork();
     if (pid == 0) {
-        char asan[512], num[16], out[PATH_MAX + 16];
+        char san[512], num[16], out[PATH_MAX + 16];
         const char *had = getenv("ASAN_OPTIONS");
-        snprintf(asan, sizeof asan, "%s:verify_asan_link_order=0:detect_leaks=0", had ? had : "");
-        setenv("ASAN_OPTIONS", asan, 1);
+        snprintf(san, sizeof san, "%s:verify_asan_link_order=0:detect_leaks=0", had ? had : "");
+        setenv("ASAN_OPTIONS", san, 1);
+        /* a life closes nothing, so an engine thread that ended by itself (the feed's cleaner, once a sync failed the engine)
+         * is never joined: TSan calls that a leak and ends the life with 66, if the thread was done in time. Races count. */
+        had = getenv("TSAN_OPTIONS");
+        snprintf(san, sizeof san, "%s report_thread_leaks=0", had ? had : "");
+        setenv("TSAN_OPTIONS", san, 1);
         if (n == 0 || n == 1)
             unsetenv("TSDB_ONDISK_MUTANT"); /* the bug is in the start that comes after the death */
         for (size_t i = 0; env[i]; i++)
