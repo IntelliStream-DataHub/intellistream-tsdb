@@ -337,6 +337,9 @@ static atomic_bool watch_excused;      /* the checker's own work while the serve
 static int64_t watch_dead_total_ns, watch_dead_worst_ns, watch_live_ns; /* written by the watcher only */
 static int64_t watch_free_ns;          /* the part of the listening time in which the nemesis was carrying no fault out (a plug pulled that
                                        * the server takes seconds to feel is the nemesis at work, not an opportunity it let go) */
+static _Atomic int64_t nem_held_ns;     /* outage: until then the server's own rule keeps the volume just healed DOWN (a flapping domain: 60 s of
+                                       * good probes first), and the nemesis waits for it: no time it let go. 0: nothing is held */
+static int64_t watch_held_ns;          /* the listening time that was held so: not free */
 static int64_t watch_step_worst_ns;    /* the longest stretch a server was listening with a fault step of the nemesis in progress (kill: it is over when the server
                                        * has died and a new one listens, so honest, none to speak of) */
 static int64_t watch_tail_ns;          /* the listening time since the last fault, as the run's time was up */
@@ -2664,8 +2667,12 @@ static void *watcher(void *arg)
                 inprog = false;
             if (prev_serving && tt > last) {
                 watch_live_ns += tt - last;
-                if (!inprog)
-                    watch_free_ns += tt - last;
+                if (!inprog) {
+                    if (tt <= atomic_load(&nem_held_ns))
+                        watch_held_ns += tt - last;
+                    else
+                        watch_free_ns += tt - last;
+                }
                 for (int j = 0; j < 3; j++) { /* the part of [last, tt] inside the j-th third */
                     int64_t a = last > nem_third_start(j) ? last : nem_third_start(j), b = tt < nem_third_start(j + 1) ? tt : nem_third_start(j + 1);
                     if (b > a)
@@ -3330,7 +3337,15 @@ static void outage_tick(uint64_t r)
         usleep(3000000);
     }
     outage_ctl("heal", v, NULL);
-    outage_await_recovery(v, now_ns(), what);
+    /* A flapping domain stays DOWN for OUTAGE_FLAP_S by the server's rule, and the nemesis waits for it: counted as free time, those
+     * 60 s of a run of 120 asked for faults that nobody could issue, and an honest run whose seed met a flapping domain early
+     * failed the floor every time (7 to 11 faults of 14; seeds 723 to 725 in a row failed a gate). Only the rule's own time is
+     * held: what a heal takes past it counts as before. */
+    int64_t healed = now_ns();
+    if (outage_flapping(v))
+        atomic_store(&nem_held_ns, healed + OUTAGE_FLAP_S * 1000000000LL);
+    outage_await_recovery(v, healed, what);
+    atomic_store(&nem_held_ns, 0);
 }
 
 /* ---- R15 local tier nemeses (docs/design-cluster-data.md §15.9, E55):
@@ -4860,6 +4875,10 @@ static void tier_single_copy_tick(uint64_t r)
     nap(1500000, false);
 }
 
+/* the nemesis's time is over: the run's, or (outage, whose clients go on until its last heal is judged, and stop only once it has
+ * returned) its own. A planted sleep that looked at `stop` alone outlasted an outage run by 210 s and failed it as stuck. */
+static bool nem_time_up(void) { return atomic_load(&stop) || atomic_load(&nem_stop); }
+
 static void *nemesis_thread(void *arg)
 {
     (void)arg;
@@ -4876,25 +4895,25 @@ static void *nemesis_thread(void *arg)
         if (late)
             late_done = true;
         if (!strcmp(mm, "once") && mut_iter++ >= 1) { /* one tick of work, then asleep until the end */
-            while (!atomic_load(&stop))
+            while (!nem_time_up())
                 usleep(5000);
             break;
         }
         if (!strncmp(mm, "burst:", 6) && now_ns() - nem_t0_ns > (int64_t)atoi(mm + 6) * 1000000000LL) { /* a burst of work, then asleep */
-            while (!atomic_load(&stop))
+            while (!nem_time_up())
                 usleep(5000);
             break;
         }
         if (!strncmp(mm, "hole:", 5)) { /* hole:FROM:TO: asleep (the server up and listening) between those seconds of the run, then at work again */
             int64_t from = (int64_t)atoi(mm + 5) * 1000000000LL, to = (int64_t)atoi(strchr(mm + 5, ':') + 1) * 1000000000LL;
             if (now_ns() - nem_t0_ns >= from && now_ns() - nem_t0_ns < to) {
-                while (!atomic_load(&stop) && now_ns() - nem_t0_ns < to)
+                while (!nem_time_up() && now_ns() - nem_t0_ns < to)
                     usleep(5000);
                 continue;
             }
         }
         if (!strncmp(mm, "stopafter:", 10) && now_ns() - nem_t0_ns > (int64_t)atoi(mm + 10) * 1000000LL) { /* stopafter:MS: at work, then asleep from MS into the run */
-            while (!atomic_load(&stop))
+            while (!nem_time_up())
                 usleep(5000);
             break;
         }
@@ -5276,7 +5295,8 @@ static void *nemesis_thread(void *arg)
  * plug that the server takes seconds to feel, an EIO it takes seconds to stop on, a restart are its work, not time it let go)
  * that the run must have, per nemesis: half of the least an honest run made, quiet or with 16 busy loops on 4 CPUs, on tmpfs
  * (/tmp, the default JEPSEN_DIR here) or on disk (honest, in 8 runs of each kind: kill 2.04 to 2.34, pause 1.79 to 2.0, power 1.14 to 1.75, eio 0.86 to 1.7; the
- * outage nemesis' fault is one long step, 0.33 to 0.4 per listening second, a third of that is asked). A nemesis at half the honest
+ * outage nemesis' fault is one long step, 0.33 to 0.4 per listening second, a third of that is asked; the 60 s that the server holds a
+ * flapping domain down are not free time: nem_held_ns). A nemesis at half the honest
  * rate is what the check cannot tell from an honest one under load; one at a third of it, or less, fails.
  *
  * Calibration of every bound (2026-11-13, round 8: 16 full `make jepsen` runs, all valid: JEPSEN_DIR on /tmp, tmpfs, and on /var/tmp, ext4, quiet
@@ -5397,10 +5417,10 @@ static int nemesis_check(void)
     bool judged[3];
     for (int j = 0; j < 3; j++)
         judged[j] = watch_live3_ns[j] * 2 >= nem_third_start(j + 1) - nem_third_start(j);
-    printf("nemesis %s: %d faults in %.0f s (%.1f s with a server listening, %.1f s of it with no fault being carried out; at least %d expected; by third of the run %d/%d/%d; "
+    printf("nemesis %s: %d faults in %.0f s (%.1f s with a server listening, %.1f s of it with no fault being carried out, %.1f s held by the flapping rule; at least %d expected; by third of the run %d/%d/%d; "
            "%d plugs asked for), %d deaths and %d restarts seen, servers dead %.1f s in all, longest %.0f ms, %.2f s idle in its fault steps, "
            "longest listening stretch without a fault %.2f s, %.2f s at the end, longest stop %.0f ms, longest listening stretch in a fault step %.0f ms, %d marks of the shim's own odds not counted\n",
-           nemesis, nem_faults, seconds, live, (double)watch_free_ns / 1e9, want, third[0], third[1], third[2], pulls_issued, watch_deaths, watch_restarts,
+           nemesis, nem_faults, seconds, live, (double)watch_free_ns / 1e9, (double)watch_held_ns / 1e9, want, third[0], third[1], third[2], pulls_issued, watch_deaths, watch_restarts,
            (double)watch_dead_total_ns / 1e9, (double)watch_dead_worst_ns / 1e6, (double)nem_idle_ns / 1e9,
            (double)watch_gap_worst_ns / 1e9, (double)watch_tail_ns / 1e9, (double)watch_stop_worst_ns / 1e6, (double)watch_step_worst_ns / 1e6, eio_own);
     if (nem_faults < want) {

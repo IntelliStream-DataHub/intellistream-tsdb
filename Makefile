@@ -2869,6 +2869,10 @@ jepsen-selftest-3:
 	    --outagefs $(B)/liboutagefs.so 2>&1); rc=$$?; \
 	    if [ $$rc -ne 0 ] || ! echo "$$out" | grep -q '^outage heals: [1-9][0-9]*, [0-9]* judged .*, 0 not judged$$'; then \
 	        echo "jepsen-selftest: an outage run left a heal unjudged, or did not say how many (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \
+	tests/jepsen/expect.sh valid 'the 60 s that tsdbd holds a flapping domain down made an honest outage nemesis look idle' \
+	    ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis outage --seconds 120 --seed 723 --outagefs $(B)/liboutagefs.so || exit 1; \
+	tests/jepsen/expect.sh gate 'was idle' 'an outage nemesis that works once and sleeps' ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest \
+	    --nemesis outage --seconds 40 --outagefs $(B)/liboutagefs.so --mutant-nemesis once || exit 1; \
 	printf '%s\n' 'tsdb: [100.500] storage domain /d/vola: a write probe took 900 ms (more than 400 ms): x' \
 	    'tsdb: [140.250] storage domain /d/volb: a write probe took 3000 ms (more than 400 ms): x' \
 	    'tsdb: [150.750] storage domain /d/vola: a write probe took 700 ms (more than 400 ms): x' \

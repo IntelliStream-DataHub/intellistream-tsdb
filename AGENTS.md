@@ -2616,7 +2616,8 @@ cgroup, so `nice` does not keep your work out of its way.
   pointer and never as an excuse. The jepsen nemesis is judged (`nemesis_check` in
   `tests/jepsen/jepsen.c`, right after the run, before the final state and the history check) from the faults it issued, each
   with its time (a kill, an EIO the shim logged in its mark file, a plug the shim logged in its pull file, a pause...):
-  a floor from the time a server was listening (at least a third of an honest rate, never below 3), one in each third of
+  a floor from the time a server was listening (at least a third of an honest rate, never below 3; the 60 s for which tsdbd
+  holds a flapping domain down are not the outage nemesis's to fill: `nem_held_ns`), one in each third of
   the run, and from a watcher thread that polls the server pid every 50 ms on its own clock: no server dead for more than
   250 ms, the final stretch up to the end of the run included; and no time idle inside its fault step. A failed
   check of that kind is INCONCLUSIVE (exit 3), never a violation: a machine that stalls a thread makes an honest run fail
