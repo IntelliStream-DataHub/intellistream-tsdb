@@ -49790,7 +49790,12 @@ static void scen_backup(void)
         if (mports[i] <= 0)
             die("backup: server %d reported no metrics port", i);
     }
+    /* The scenario decides who leads: it kills leaders and hands volumes over, and asks the record for the leader before it
+     * writes there. With one server left leading both volumes (case 2) the balancer hands one back once every member is
+     * up again, which may be just between the question and the write (MOVED in case 4, 2026-12-25). */
+    init_balance_off = 1;
     init_cluster(0, 600);
+    init_balance_off = 0;
     init_node_timeout_ms = 0;
     init_heartbeat_ms = 0;
     init_isr_lag_ms = 0;
@@ -51244,7 +51249,10 @@ static void scen_backup2(void)
         xargs[i] = "--flush-interval-ms 200";
         start(i);
     }
+    /* the scenario decides who leads (its transfers and kills): see scen_backup */
+    init_balance_off = 1;
     init_cluster(0, 600);
+    init_balance_off = 0;
     init_node_timeout_ms = 0;
     init_heartbeat_ms = 0;
     init_isr_lag_ms = 0;
