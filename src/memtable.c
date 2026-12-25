@@ -3831,7 +3831,7 @@ int wal_tail_true(eng *db, const wal_seg *segs, size_t nseg)
     int rc = read_file(db->dirfd, s->name, &was, &len);
     if (rc)
         return rc;
-    ssize_t same = (rc = ondisk_name(db->dirfd, s->name)) == 0 ? file_differs(db->dirfd, s->name, was, len) : 0;
+    ssize_t same = (rc = ondisk_name(db->dirfd, s->name, s->name)) == 0 ? file_differs(db->dirfd, s->name, was, len) : 0;
     if (rc == 0 && same < 0)
         rc = TSDB_ERR_IO;
     wal_rec r;

@@ -700,11 +700,11 @@ static int write_at_exact(int fd, const uint8_t *buf, size_t len, uint64_t off)
     return 0;
 }
 
-int tiers_load_fd(int fd, bool cut, bool sync, const char *label, tiers_view *out)
+static int load_fd(int fd, bool cut, bool sync, const char *site, const char *label, tiers_view *out)
 {
     const char *lbl = label ? label : TIERS_FILE;
     tiers_view_init(out);
-    if (sync && ondisk_file(fd, TIERS_FILE) != 0)
+    if (sync && ondisk_file(fd, site) != 0)
         return TSDB_ERR_IO;
     struct stat st;
     if (fstat(fd, &st) != 0) {
@@ -763,7 +763,17 @@ int tiers_load_fd(int fd, bool cut, bool sync, const char *label, tiers_view *ou
     return rc;
 }
 
+int tiers_load_fd(int fd, bool cut, bool sync, const char *label, tiers_view *out)
+{
+    return load_fd(fd, cut, sync, TIERS_FILE, label, out);
+}
+
 int tiers_load(int rootfd, bool cut, bool sync, tiers_view *out)
+{
+    return tiers_load_at(rootfd, cut, sync, TIERS_FILE, out);
+}
+
+int tiers_load_at(int rootfd, bool cut, bool sync, const char *site, tiers_view *out)
 {
     tiers_view_init(out);
     int fd = openat(rootfd, TIERS_FILE, (cut ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC);
@@ -773,7 +783,7 @@ int tiers_load(int rootfd, bool cut, bool sync, tiers_view *out)
         fprintf(stderr, "tsdb: %s: open failed: %s\n", TIERS_FILE, strerror(errno));
         return TSDB_ERR_IO;
     }
-    int rc = tiers_load_fd(fd, cut, sync, TIERS_FILE, out);
+    int rc = load_fd(fd, cut, sync, site, TIERS_FILE, out);
     close(fd);
     return rc;
 }
@@ -783,10 +793,11 @@ int tiers_load(int rootfd, bool cut, bool sync, tiers_view *out)
  * On failure, cuts back to `off` (best effort, as USERS) and returns TSDB_ERR_IO. */
 static int append_raw_locked(int rootfd, int fd, uint64_t off, const uint8_t *rec, size_t len, bool sync)
 {
+    const bool forgot = off > 0 && ondisk_mutant("skip:dir-of-TIERS");
     int rc = write_at_exact(fd, rec, len, off);
     if (rc == 0 && sync && tiers_mut() != TIERS_MUT_NOSYNC && tsdb_fdatasync(fd) != 0)
         rc = TSDB_ERR_IO;
-    if (rc == 0 && sync && tiers_mut() != TIERS_MUT_NOSYNC && tsdb_fsync(rootfd) != 0)
+    if (rc == 0 && sync && !forgot && tiers_mut() != TIERS_MUT_NOSYNC && tsdb_fsync(rootfd) != 0)
         rc = TSDB_ERR_IO;
     if (rc != 0) {
         int e = errno;
@@ -807,7 +818,7 @@ static int open_for_append(int rootfd, bool sync, int *fd_out, tiers_view *view_
         fprintf(stderr, "tsdb: %s: open failed: %s\n", TIERS_FILE, strerror(errno));
         return TSDB_ERR_IO;
     }
-    int rc = tiers_load_fd(fd, true, sync, TIERS_FILE, view_out);
+    int rc = load_fd(fd, true, sync, "TIERS@append", TIERS_FILE, view_out);
     if (rc != 0) {
         close(fd);
         return rc;

@@ -581,7 +581,7 @@ static void apply_tiers_changes(struct tierctl *ctl)
     tiers_view tv;
     tiers_view_init(&tv);
     /* a store whose record only the page cache has is not used yet: chunks in it would be lost with the record */
-    int rc = sr == 0 ? tiers_load(rootfd, false, true, &tv) : TSDB_ERR_IO;
+    int rc = sr == 0 ? tiers_load_at(rootfd, false, t->fsync, "TIERS@poll", &tv) : TSDB_ERR_IO;
 
     if (vfd >= 0)
         close(vfd);

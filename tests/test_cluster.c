@@ -37492,6 +37492,68 @@ static int64_t await_metric_i64(int port, char *buf, size_t n, const char *key, 
     }
 }
 
+/* STATUS as node 0 gives it: the disks section of node 1 holds `want`. */
+static void await_disk1(const char *want, const char *why)
+{
+    int saw = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 30000 && !saw; usleep(150000)) {
+        struct view v;
+        view(0, &v);
+        for (uint32_t k = 0; k < v.st.nheard; k++)
+            if (v.st.heard[k].id == ids[1] && v.st.heard[k].sections && strstr(v.st.heard[k].sections, want))
+                saw = 1;
+        view_free(&v);
+    }
+    if (!saw)
+        die("disks: %s: STATUS never said \"%s\"", why, want);
+}
+
+/* Step 7b: a disk whose directory cannot be synced when the server starts is that disk's fault alone (E57). */
+static void disks_unsyncable(const char *fast, const char *hdd, const uint8_t hdd_id[16])
+{
+    const char *so = getenv("CRASHFS_SO") ? getenv("CRASHFS_SO") : "./build/libcrashfs.so";
+#ifndef __linux__
+    printf("  a disk that cannot sync its directory: skipped, no %s\n", so);
+    return;
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+    printf("  a disk that cannot sync its directory: skipped, crashfs cannot be preloaded into an AddressSanitizer build\n");
+    return;
+#endif
+    if (access(so, F_OK) != 0)
+        die("no %s (make build/libcrashfs.so): the step cannot run, and must not pass as skipped", so);
+    static char pe[PATH_MAX * 3 + 256];
+    static const char fmt[] = "LD_PRELOAD=%s CRASHFS_ROOT=%s CRASHFS_MODE=eio CRASHFS_PROB=1 CRASHFS_WARMUP=0 CRASHFS_EIO_ONLY=%s "
+                              "CRASHFS_EIO_ON=fsync";
+    char hex[33], down[160], up[160];
+    chunk_oid_hex(hdd_id, hex);
+    snprintf(down, sizeof down, "id=%s class=hdd uses=chunk state=down", hex);
+    snprintf(up, sizeof up, "id=%s class=hdd uses=chunk state=up", hex);
+    /* the HDD, which the server has used: its store is DOWN, and the server is there for its other disk and for its vote */
+    stop(1, SIGTERM);
+    snprintf(pe, sizeof pe, fmt, so, hdd, strrchr(hdd, '/') + 1);
+    penv[1] = pe;
+    if (start_try(1) <= 0)
+        die("disks: a server whose HDD cannot sync its directory did not start (0x%x)", th_status);
+    if (!log_has(1, "crashfs: EIO on fsync of ") || !log_has(1, "cannot be synced, reporting DOWN") ||
+        !log_has(1, "chunk store (missing): DOWN_MISSING"))
+        die("disks: the HDD that cannot sync its directory was not logged as DOWN");
+    await_disk1(down, "the HDD cannot sync its directory");
+    stop(1, SIGTERM);
+    /* the fast disk, which holds the engine's root: nothing here runs without it */
+    snprintf(pe, sizeof pe, fmt, so, fast, strrchr(fast, '/') + 1);
+    int rc = start_try(1);
+    char need[PATH_MAX + 64];
+    snprintf(need, sizeof need, "disk %s: its directory cannot be synced", fast);
+    if (rc != TH_EXITED || !WIFEXITED(th_status) || WEXITSTATUS(th_status) != 1 || !log_has(1, need))
+        die("disks: the engine's disk cannot sync its directory, and the start was not refused naming it (%d, 0x%x)", rc, th_status);
+    penv[1] = NULL;
+    start(1);
+    await_disk1(up, "the HDD syncs again");
+    printf("  a disk that cannot sync its directory at the start: the HDD's store DOWN and the server up, UP after the next "
+           "start; the engine's disk refused\n");
+}
+
 static void scen_disks(void)
 {
     scenario("disks");
@@ -37693,6 +37755,7 @@ static void scen_disks(void)
     printf("  detection mismatch logged and counted (tsdb_disk_class_mismatch=2), not refused\n");
 
     /* 8. DISK removed while down -> known store reported missing (DOWN), never made new (catches missingasnew). */
+    disks_unsyncable(d1a, d1b, dm1b.store_id);
     view(0, &v);
     const struct meta_member *m1_pre = meta_member(&v.m, ids[1]);
     struct state_want up1 = {ids[1], META_UP, m1_pre ? m1_pre->incarnation + 1 : 1};

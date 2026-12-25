@@ -13391,7 +13391,7 @@ int cluster_start(const struct cluster_cfg *cfg)
     }
     /* The parent of the state directory is made durable: a new directory's name lives there, and one that is there already may
      * have been made by a process that died before this. */
-    if (ondisk_parent(C.metadir) != 0)
+    if (ondisk_parent(C.metadir, "parent@state") != 0)
         return -1;
     /* The state directory and its snapshots carry every cluster user's SCRAM verifiers (salt, stored_key, server_key),
      * so they get the same owner-only mode as standalone USERS (0700 / 0600); tighten existing files on reopen. */

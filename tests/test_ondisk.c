@@ -12,14 +12,21 @@
  * did not sync, or whose lost pages it did not throw away, is cut back at its end. After a failed sync only the pages of that
  * sync are lost (CRASHFS_LIE=pages), as with a real kernel: what a later write makes dirty again does reach the disk.
  *
- * A case is one file. Beside them: an intent under a power loss at every step of the open that rolls it forward; a sync that
- * fails in the open itself (it is refused, naming the file, and the next one shows the disk); a replica's log of which the
- * disk kept a later page and lost an earlier one; opens that must sync nothing (read only, fsync = 0).
+ * Or the first process dies BESIDE the second one: a command line tool that added a volume, a user or a tier store while the
+ * server had the files open. The second life starts it then (other_dies) and goes on with what it finds in the files that it
+ * reads again.
+ *
+ * A case is one place that settles a file or a directory before it relies on it. Beside them: an intent under a power loss at
+ * every step of the open that rolls it forward; a sync that fails in the open itself (it is refused, naming the file, and the
+ * next one shows the disk); a replica's log of which the disk kept a later page and lost an earlier one; opens that must sync
+ * nothing (read only, fsync = 0), TIERS included; an ID that holds no number.
  *
  *   test_ondisk [--mutant M] [--only CASE] [scratch dir]     (needs build/libcrashfs.so beside the binary)
  *
- * M is a value of TSDB_ONDISK_MUTANT: nosync, nodrop, skip:NAME (the caller that forgot the helper) or nowalanew. The run then
- * fails, with a line "ondisk: ... noticed" for the case that is there to see it.
+ * M is a value of TSDB_ONDISK_MUTANT: nosync, nodrop, skip:SITE (the one call that was forgotten) or nowalanew. The run then
+ * fails, with a line "ondisk: ... noticed" for the case that is there to see it. Six sites have no case here: parent@vN is
+ * test_cvolfs's, raft test_cluster killpower's, and docs/tasks/ondisk-start.md says why state, parent@state, disk and
+ * TIERS@append have none.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -33,15 +40,19 @@
 #include "ppos.h"
 #include "replica.h"
 #include "replfile.h"
+#include "tier.h"
+#include "tierctl.h"
 #include "tiers.h"
 #include "users.h"
 #include "tsdb_crypto.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,6 +83,19 @@ static int failures;
 enum { NOTHING = 9 }; /* a life that only takes the state over, for the power loss at its end */
 static int life; /* 0 the setup, 1 the one that dies, 2 the one that builds on it, 3 the one after the power loss */
 static FILE *told;
+static const char *ROOT; /* of the life that runs */
+
+/* A case (the table is below the cases). */
+static const struct kase {
+    const char *name;
+    void (*fn)(const char *dir);
+    const char *file, *on; /* what the first life was writing: CRASHFS_EIO_ONLY and _ON; NULL: it just ends */
+    const char *skip;      /* the site that settles it (skip:SITE) */
+    bool kill, eio;
+    bool more;         /* what is told may only grow: a number, first on its line */
+    const char *slots; /* a file of two slots: run_slots */
+    bool beside;       /* the first life runs and dies while the second one does: other_dies */
+} *THIS;
 
 /* The next write or sync that the case names is the one that is never done, or that fails. */
 static void arm(void)
@@ -117,6 +141,44 @@ static void tell_series(tsdb *t, const char *name)
     if (rc == 0)
         rc = tsdb_query_raw(t, id, INT64_MIN + 1, INT64_MAX - 1, count_row, &n);
     fprintf(told, "series %s: rc %d, id %" PRIx64 ", %zu rows\n", name, rc, (uint64_t)id, n);
+}
+
+extern char **environ;
+
+/* Life 2 of a case marked `beside`: the other process comes, writes, and dies in the write or sync that the case names. */
+static void other_dies(void)
+{
+    void (*give)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "crashfs_give");
+    void (*take)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "crashfs_take");
+    const char *mode = getenv("TSDB_ONDISK_OTHER");
+    NEED(give && take && mode);
+    static char m[64], f[64], o[64], out[PATH_MAX];
+    snprintf(m, sizeof m, "CRASHFS_MODE=%s", mode);
+    snprintf(f, sizeof f, "CRASHFS_EIO_ONLY=%s", THIS->file);
+    snprintf(o, sizeof o, "CRASHFS_EIO_ON=%s", THIS->on);
+    snprintf(out, sizeof out, "%s.told1", ROOT);
+    size_t n = 0, k = 0;
+    while (environ[n])
+        n++;
+    char **env = calloc(n + 4, sizeof *env);
+    NEED(env);
+    for (size_t i = 0; i < n; i++) /* it does not lose the power at its end, and the planted bug is in this process */
+        if (strncmp(environ[i], "CRASHFS_AT_EXIT=", 16) != 0 && strncmp(environ[i], "TSDB_ONDISK_MUTANT=", 19) != 0)
+            env[k++] = environ[i];
+    env[k++] = m, env[k++] = f, env[k++] = o;
+    char *argv[] = {"test_ondisk", "--life", "1", (char *)THIS->name, (char *)ROOT, out, NULL};
+    pid_t pid = 0;
+    int st = -1;
+    give(); /* from here to take() this process touches no file */
+    int rc = posix_spawn(&pid, SELF, NULL, NULL, argv, env);
+    if (rc == 0 && waitpid(pid, &st, 0) != pid)
+        rc = errno;
+    if (rc != 0 || !WIFEXITED(st) || WEXITSTATUS(st) != (strcmp(mode, "kill") ? 0 : 98)) {
+        fprintf(stderr, "the process beside this one: %s, status 0x%x\n", strerror(rc), (unsigned)st);
+        _exit(3);
+    }
+    take();
+    free(env);
 }
 
 /* ------------------------------------------------------------ cases on a whole database */
@@ -269,6 +331,105 @@ static void c_volumes(const char *dir) /* and ROOT_ID: the case names the file *
     volume_rows(t, dir);
 }
 
+/* The add of a volume by a process that has not the database open, as the command line tool does it. */
+static void add_volume(const char *dir, const char *vol)
+{
+    char p[PATH_MAX], v[PATH_MAX];
+    uint32_t index;
+    snprintf(p, sizeof p, "%s/db", dir);
+    snprintf(v, sizeof v, "%s/%s", dir, vol);
+    arm();
+    int rc = tsdb_volume_add_dir(p, v, &index);
+    NEED(life == 1 || rc == 0);
+}
+
+/* What `name` below dir holds, up to its first newline. */
+static const char *line_of(const char *dir, const char *name)
+{
+    static char b[2][PATH_MAX];
+    static int i;
+    char p[PATH_MAX], *l = b[i++ % 2];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    FILE *f = fopen(p, "r");
+    size_t n = f ? fread(l, 1, PATH_MAX - 1, f) : 0;
+    l[n] = '\0';
+    if (f)
+        fclose(f);
+    char *e = strchr(l, '\n');
+    if (!e)
+        return n ? "(no whole line)" : f ? "(empty)" : "(no file)";
+    *e = '\0';
+    return l;
+}
+
+static void setup_db(const char *dir)
+{
+    NEED(tsdb_close(db_open(dir)) == 0);
+}
+
+/* `volume add` beside a server that then writes to the volume. */
+static void c_volbeside(const char *dir)
+{
+    if (life == 0) {
+        setup_db(dir);
+        return;
+    }
+    if (life == 1) {
+        add_volume(dir, "vol");
+        return;
+    }
+    tsdb *t = db_open(dir);
+    if (life == 2)
+        other_dies();
+    volume_rows(t, dir);
+}
+
+/* `volume add` again, after one that died before it synced VOLUMES's name. */
+static void c_addname(const char *dir)
+{
+    if (life == 0) {
+        setup_db(dir);
+        return;
+    }
+    if (life < 3)
+        add_volume(dir, "vol");
+    if (life > 1)
+        fprintf(told, "VOLUMES names %s\n", strstr(line_of(dir, "db/VOLUMES"), "vol") ? "it" : "nothing");
+}
+
+/* The volume's directory, made by one who died there. In a directory of its own: the database's open syncs its parent. */
+static void c_volparent(const char *dir)
+{
+    char p[PATH_MAX];
+    if (life == 0) {
+        setup_db(dir);
+        snprintf(p, sizeof p, "%s/sub", dir);
+        NEED(mkdir(p, 0755) == 0);
+    }
+    snprintf(p, sizeof p, "%s/sub/vol", dir);
+    if (life == 1)
+        NEED(mkdir(p, 0755) == 0);
+    if (life == 2)
+        add_volume(dir, "sub/vol");
+    if (life > 1)
+        fprintf(told, "the volume holds the id %s\n", line_of(dir, "sub/vol/ROOT_ID"));
+}
+
+/* `volume add` to a database whose first open died while it wrote ID: the volume takes a copy of the number. */
+static void c_idadd(const char *dir)
+{
+    if (life == 0)
+        return;
+    if (life == 1) {
+        arm();
+        (void)db_open(dir);
+        return;
+    }
+    if (life == 2)
+        add_volume(dir, "vol");
+    fprintf(told, "ID %s, ROOT_ID %s\n", line_of(dir, "db/ID"), line_of(dir, "vol/ROOT_ID"));
+}
+
 static void c_id(const char *dir)
 {
     if (life == 0)
@@ -283,7 +444,46 @@ static void c_id(const char *dir)
         (void)tsdb_open(p, &o, &t);
         return;
     }
-    volume_rows(db_open(dir), dir);
+    tsdb *t = db_open(dir);
+    NEED(strlen(line_of(dir, "db/ID")) == 16); /* not what a failed sync left: every volume takes a copy of it */
+    volume_rows(t, dir);
+}
+
+/* An ID that holds no number. Not a life after a death: what an open and an add answer. */
+static void c_badid(const char *dir)
+{
+    char p[PATH_MAX], id[PATH_MAX];
+    snprintf(p, sizeof p, "%s/db", dir);
+    snprintf(id, sizeof id, "%s/db/ID", dir);
+    tsdb_options o;
+    options(&o);
+    tsdb *t = NULL;
+    uint32_t v;
+    if (life == 0) {
+        setup_db(dir);
+        return;
+    }
+    NEED(truncate(id, 5) == 0);
+    fprintf(told, "add %d;", tsdb_volume_add_dir(p, "/nowhere/vol", &v));
+    o.read_only = true; /* no volume holds the number yet: a reader goes on without one, a writer makes one */
+    int rc = tsdb_open(p, &o, &t);
+    fprintf(told, " reader %d, ID %s;", rc, line_of(dir, "db/ID"));
+    if (rc == 0)
+        tsdb_close(t);
+    o.read_only = false;
+    rc = tsdb_open(p, &o, &t);
+    fprintf(told, " writer %d, ID of %zu;", rc, strlen(line_of(dir, "db/ID")));
+    if (rc == 0)
+        tsdb_close(t);
+    life = 2, add_volume(dir, "vol");
+    NEED(truncate(id, 5) == 0);
+    for (int ro = 1; ro >= 0; ro--) {
+        o.read_only = ro;
+        rc = tsdb_open(p, &o, &t);
+        fprintf(told, " with a volume %d;", rc);
+        if (rc == 0)
+            tsdb_close(t);
+    }
 }
 
 /* The database's own directory: made by a process that got no further. */
@@ -318,14 +518,38 @@ static void c_volname(const char *dir)
 }
 
 #ifdef TSDB_EC
+static void add_store(const char *dir, const char *store)
+{
+    char p[PATH_MAX], s[PATH_MAX];
+    snprintf(p, sizeof p, "%s/db", dir);
+    snprintf(s, sizeof s, "%s/%s", dir, store);
+    arm();
+    int rc = tsdb_tier_add_dir(p, s, "ssd", TSDB_TIER_ALLOW_SHARED_DEV | TSDB_TIER_SINGLE_COPY);
+    NEED(life == 1 || rc == 0);
+}
+
+static void tell_stores(const char *dir)
+{
+    char p[PATH_MAX];
+    snprintf(p, sizeof p, "%s/db", dir);
+    int fd = open(p, O_RDONLY | O_DIRECTORY);
+    tiers_view v;
+    NEED(fd >= 0 && tiers_load(fd, false, false, &v) == 0);
+    fprintf(told, "%zu stores\n", v.nstores);
+}
+
+/* Until the tier's thread took over the new setting: it looks at TIERS once a second. */
+static void await_after(const tier_settings *live, uint64_t after)
+{
+    for (int i = 0; i < 6000 && atomic_load(&live->tier_after_s) != after; i++)
+        usleep(10000);
+    NEED(atomic_load(&live->tier_after_s) == after);
+}
+
 static void c_tiers(const char *dir)
 {
-    char p[PATH_MAX], store[PATH_MAX];
-    snprintf(p, sizeof p, "%s/db", dir);
-    snprintf(store, sizeof store, "%s/store", dir);
     if (life == 1) {
-        arm();
-        (void)tsdb_tier_add_dir(p, store, "ssd", TSDB_TIER_ALLOW_SHARED_DEV | TSDB_TIER_SINGLE_COPY);
+        add_store(dir, "store");
         return;
     }
     tsdb *t = db_open(dir);
@@ -333,10 +557,76 @@ static void c_tiers(const char *dir)
         NEED(tsdb_close(t) == 0);
         return;
     }
-    int fd = open(p, O_RDONLY | O_DIRECTORY);
-    tiers_view v;
-    NEED(fd >= 0 && tiers_load(fd, false, false, &v) == 0);
-    fprintf(told, "%zu stores\n", v.nstores);
+    tell_stores(dir);
+}
+
+/* A setting written beside a server, which takes it over while it runs. Appended without VOLUMES's lock, which the server's
+ * thread could hold while other_dies stops it. */
+static void c_tierbeside(const char *dir)
+{
+    enum { AFTER = 7777 };
+    char p[PATH_MAX];
+    snprintf(p, sizeof p, "%s/db", dir);
+    if (life == 0) {
+        setup_db(dir);
+        add_store(dir, "tstore");
+        setup_db(dir);
+        return;
+    }
+    if (life == 1) {
+        int fd = open(p, O_RDONLY | O_DIRECTORY);
+        tiers_settings s = {.set_mask = TSDB_TIER_SET_AFTER, .tier_after_s = AFTER};
+        arm();
+        NEED(fd >= 0);
+        (void)tiers_append_settings(fd, true, TIERS_VOL_ALL, &s);
+        return;
+    }
+    tsdb *t = db_open(dir);
+    const tier_settings *live = tier_eng_settings(tsdb_test_engine(t, 0));
+    NEED(live);
+    if (life == 2) {
+        other_dies();
+        await_after(live, AFTER);
+    }
+    fprintf(told, "a part settles after %" PRIu64 " s\n", (uint64_t)live->tier_after_s);
+}
+
+/* The store's directory, made by one who died there; in a directory of its own, as c_volparent's. */
+static void c_storeparent(const char *dir)
+{
+    char p[PATH_MAX];
+    if (life == 0) {
+        setup_db(dir);
+        snprintf(p, sizeof p, "%s/sub", dir);
+        NEED(mkdir(p, 0755) == 0);
+    }
+    snprintf(p, sizeof p, "%s/sub/tstore", dir);
+    if (life == 1)
+        NEED(mkdir(p, 0755) == 0);
+    if (life == 2)
+        add_store(dir, "sub/tstore");
+    if (life > 1)
+        fprintf(told, "the store is %s\n", access(p, F_OK) == 0 ? "there" : "gone");
+}
+
+/* A second `tier add`, after a first one that died before it synced TIERS's name. */
+static void c_tiername(const char *dir)
+{
+    if (life == 0) { /* what the first add would sync the directory for before TIERS: a VOLUMES, a db_id */
+        setup_db(dir);
+        add_volume(dir, "vol");
+        char p[PATH_MAX];
+        uint8_t id[16];
+        snprintf(p, sizeof p, "%s/db", dir);
+        int fd = open(p, O_RDONLY | O_DIRECTORY);
+        NEED(fd >= 0 && tiers_db_id_ensure(fd, true, id) == 0);
+        close(fd);
+        return;
+    }
+    if (life < 3)
+        add_store(dir, life == 1 ? "tstore1" : "tstore2");
+    if (life > 1)
+        tell_stores(dir);
 }
 #endif
 
@@ -649,6 +939,20 @@ static void c_users(const char *dir)
     fprintf(told, "alice is %s\n", users_find(&us, "alice") ? "a user" : "nobody");
 }
 
+/* `user add` beside a server, whose next look at USERS lets the user in. */
+static void c_userbeside(const char *dir)
+{
+    if (life != 2) {
+        c_users(dir);
+        return;
+    }
+    users us;
+    NEED(users_open(&us, dir, true) == 0);
+    other_dies();
+    NEED(users_reload(&us) == 0);
+    fprintf(told, "alice is %s\n", users_find(&us, "alice") ? "a user" : "nobody");
+}
+
 /* ------------------------------------------------------------ a replica's log */
 
 /* one record of `n` rows (n x 20 bytes and a head) whose first number is fno, as a leader sends it */
@@ -717,42 +1021,42 @@ static void c_replica(const char *dir)
 
 /* ------------------------------------------------------------ the table */
 
-static const struct kase {
-    const char *name;
-    void (*fn)(const char *dir);
-    const char *file, *on; /* what the first life was writing: CRASHFS_EIO_ONLY and _ON; NULL: it just ends */
-    const char *skip;      /* the name the open settles it under (skip:NAME) */
-    bool kill, eio;
-    bool more; /* what is told may only grow: a number, first on its line */
-    const char *slots; /* a file of two slots: run_slots */
-} cases[] = {
-    {"series", c_series, "SERIES", "fdatasync", "SERIES", true, true, false, NULL},
-    {"states", c_states, "STATES", "fdatasync", "STATES", true, true, false, NULL},
-    {"retention", c_retention, "RETENTION", "fdatasync", "RETENTION", true, true, false, NULL},
-    {"classes", c_classes, "CLASSES", "fdatasync", "CLASSES", true, true, false, NULL},
-    {"lossy", c_lossy, "LOSSY", "fdatasync", "LOSSY", true, true, false, NULL},
-    {"volumes", c_volumes, "VOLUMES", "fdatasync", "VOLUMES", true, true, false, NULL},
-    {"rootid", c_volumes, "ROOT_ID", "fdatasync", "ROOT_ID", true, true, false, NULL},
-    {"id", c_id, "ID", "fdatasync", "ID", true, true, false, NULL},
-    {"newroot", c_newroot, NULL, NULL, "parent", true, false, false, NULL},
-    {"volname", c_volname, NULL, NULL, "dir-of-VOLUMES", true, false, false, NULL},
+static const struct kase cases[] = {
+    {"series", c_series, "SERIES", "fdatasync", "SERIES", true, true, false, NULL, false},
+    {"states", c_states, "STATES", "fdatasync", "STATES", true, true, false, NULL, false},
+    {"retention", c_retention, "RETENTION", "fdatasync", "RETENTION", true, true, false, NULL, false},
+    {"classes", c_classes, "CLASSES", "fdatasync", "CLASSES", true, true, false, NULL, false},
+    {"lossy", c_lossy, "LOSSY", "fdatasync", "LOSSY", true, true, false, NULL, false},
+    {"volumes", c_volumes, "VOLUMES", "fdatasync", "VOLUMES", true, true, false, NULL, false},
+    {"rootid", c_volumes, "ROOT_ID", "fdatasync", "ROOT_ID", true, true, false, NULL, false},
+    {"id", c_id, "ID", "fdatasync", "ID", true, true, false, NULL, false},
+    {"idadd", c_idadd, "ID", "fdatasync", "ID@add", true, false, false, NULL, false},
+    {"newroot", c_newroot, NULL, NULL, "parent", true, false, false, NULL, false},
+    {"volname", c_volname, NULL, NULL, "dir-of-VOLUMES@reload", true, false, false, NULL, false},
+    {"volbeside", c_volbeside, "VOLUMES", "fdatasync", "VOLUMES@reload", true, true, false, NULL, true},
+    {"addname", c_addname, "db", "fsync", "dir-of-VOLUMES@add", true, false, false, NULL, false},
+    {"volparent", c_volparent, NULL, NULL, "parent@volume", true, false, false, NULL, false},
 #ifdef TSDB_EC
-    {"tiers", c_tiers, "TIERS", "fdatasync", "TIERS", true, true, false, NULL},
-    {"diverged", c_diverged, "DIVERGED", "fdatasync", "DIVERGED", true, true, false, NULL},
-    {"ppos", c_ppos, "PPOS", "fdatasync", "PPOS", true, true, false, NULL},
-    {"gcmk", c_gcmk, "GCMK", "fdatasync", "GCMK", true, true, false, NULL},
+    {"tierbeside", c_tierbeside, "TIERS", "fdatasync", "TIERS@poll", true, false, false, NULL, true},
+    {"storeparent", c_storeparent, NULL, NULL, "parent@store", true, false, false, NULL, false},
+    {"tiername", c_tiername, "db", "fsync", "dir-of-TIERS", true, false, false, NULL, false},
+    {"tiers", c_tiers, "TIERS", "fdatasync", "TIERS", true, true, false, NULL, false},
+    {"diverged", c_diverged, "DIVERGED", "fdatasync", "DIVERGED", true, true, false, NULL, false},
+    {"ppos", c_ppos, "PPOS", "fdatasync", "PPOS", true, true, false, NULL, false},
+    {"gcmk", c_gcmk, "GCMK", "fdatasync", "GCMK", true, true, false, NULL, false},
 #endif
-    {"fno", c_fno, "FNO", "fdatasync", "FNO", true, true, false, "db/FNO"},
-    {"clock", c_clock, "CLOCK", "fdatasync", "CLOCK", true, true, false, "db/CLOCK"},
-    {"feedslots", c_feedslots, "FEEDSLOTS", "fdatasync", "FEEDSLOTS", true, true, false, NULL},
-    {"fwal", c_fwal, "wal_", "fdatasync", "wal_0000000000000001.log", true, true, false, NULL},
-    {"repl", c_repl, "REPL", "fdatasync", "REPL", true, true, false, NULL},
-    {"epoch", c_epoch, "EPOCH", "fdatasync", "EPOCH", true, true, false, NULL},
-    {"chunk", c_chunk, "s3", "fsync", "chunks", true, false, false, NULL},
-    {"storedir", c_chunk, "store", "fsync", "store", true, false, false, NULL},
-    {"users", c_users, "USERS", "fdatasync", "USERS", true, true, false, NULL},
-    {"replica", c_replica, "wal_", "fdatasync", "wal_0000000000000001.log", true, true, true, NULL},
-    {"replicahole", c_replica, "wal_", "fdatasync", "wal_0000000000000001.log", false, true, true, NULL},
+    {"fno", c_fno, "FNO", "fdatasync", "FNO", true, true, false, "db/FNO", false},
+    {"clock", c_clock, "CLOCK", "fdatasync", "CLOCK", true, true, false, "db/CLOCK", false},
+    {"feedslots", c_feedslots, "FEEDSLOTS", "fdatasync", "FEEDSLOTS", true, true, false, NULL, false},
+    {"fwal", c_fwal, "wal_", "fdatasync", "wal_0000000000000001.log", true, true, false, NULL, false},
+    {"repl", c_repl, "REPL", "fdatasync", "REPL", true, true, false, NULL, false},
+    {"epoch", c_epoch, "EPOCH", "fdatasync", "EPOCH", true, true, false, NULL, false},
+    {"chunk", c_chunk, "s3", "fsync", "chunks", true, false, false, NULL, false},
+    {"storedir", c_chunk, "store", "fsync", "store", true, false, false, NULL, false},
+    {"users", c_users, "USERS", "fdatasync", "USERS", true, true, false, NULL, false},
+    {"userbeside", c_userbeside, "USERS", "fdatasync", "USERS@tail", true, true, false, NULL, true},
+    {"replica", c_replica, "wal_", "fdatasync", "wal_0000000000000001.log", true, true, true, NULL, false},
+    {"replicahole", c_replica, "wal_", "fdatasync", "wal_0000000000000001.log", false, true, true, NULL, false},
 };
 #define NCASES (sizeof cases / sizeof *cases)
 
@@ -877,13 +1181,16 @@ static const char *const m_eio[] = {"CRASHFS_MODE=eio", NULL};
 static const char *const m_loss[] = {"CRASHFS_AT_EXIT=1", NULL};
 
 /* The setup and the first life. true: it died as it should have. */
-static bool first_lives(const char *root, const char *name, const char *file, const char *on, bool eio, const char *how)
+static bool first_lives(const char *root, const char *name, const char *file, const char *on, bool eio, bool beside,
+                        const char *how)
 {
     struct shim_env e;
     if (run_life(root, name, 0, none) != 0) {
         failed(name, how, "the setup failed");
         return false;
     }
+    if (beside) /* the second life starts it */
+        return true;
     int rc = run_life(root, name, 1, shim_env(&e, root, file, on, !file ? none : eio ? m_eio : m_kill));
     if (rc != (file && !eio ? 98 : 0) || (file && eio && !exists(root, ".mark"))) {
         char why[128];
@@ -907,11 +1214,12 @@ static void run_case(const struct kase *c, bool eio)
     char root[PATH_MAX - 64], was[4096], is[4096], why[9000];
     struct shim_env e;
     begin(root, sizeof root, c->name, how);
-    if (!first_lives(root, c->name, c->file, c->on, eio, how))
+    if (!first_lives(root, c->name, c->file, c->on, eio, c->beside, how))
         return;
-    int rc = run_life(root, c->name, 2, shim_env(&e, root, NULL, NULL, m_loss));
+    const char *const with[] = {m_loss[0], eio ? "TSDB_ONDISK_OTHER=eio" : "TSDB_ONDISK_OTHER=kill", NULL};
+    int rc = run_life(root, c->name, 2, shim_env(&e, root, NULL, NULL, with));
     slurp(root, ".told2", was, sizeof was);
-    if (rc != 0 || !was[0]) {
+    if (rc != 0 || !was[0] || (c->beside && eio && !exists(root, ".mark"))) {
         snprintf(why, sizeof why, "the second life ended with %d", rc);
         failed(c->name, how, why);
         return;
@@ -957,7 +1265,7 @@ static void run_slots(const struct kase *c, bool eio)
     struct shim_env e;
     for (int pass = 0; pass < 2; pass++) {
         begin(root, sizeof root, c->name, how);
-        if (!first_lives(root, c->name, c->file, c->on, eio, how))
+        if (!first_lives(root, c->name, c->file, c->on, eio, false, how))
             return;
         int rc = pass ? run_life(root, c->name, 2, shim_env(&e, root, c->file, c->on, m_store))
                       : run_life(root, c->name, NOTHING, shim_env(&e, root, NULL, NULL, m_loss));
@@ -1022,7 +1330,7 @@ static void run_intents(void)
         for (int k = 0;; k++) {
             struct shim_env e;
             begin(root, sizeof root, "intent", "kill");
-            if (!first_lives(root, "intent", "txn_", "fdatasync", false, "kill"))
+            if (!first_lives(root, "intent", "txn_", "fdatasync", false, false, "kill"))
                 return;
             snprintf(w, sizeof w, "CRASHFS_WARMUP=%d", k);
             snprintf(sd, sizeof sd, "CRASHFS_SEED=%d", seed * 100 + k);
@@ -1055,10 +1363,18 @@ static void run_intents(void)
 
 /* ------------------------------------------------------------ the open whose own sync fails; opens that sync nothing */
 
+/* readonly and nofsync: the database has a tier. Its store lies outside of what the shim watches: a chunk store always syncs. */
 static void c_open(const char *dir)
 {
+    const bool tier = strcmp(ONLY, "refused") != 0;
     if (life == 0 || life == 1 || life == 3) {
         c_series(dir);
+#ifdef TSDB_EC
+        if (life == 0 && tier) {
+            add_store(dir, "tstore");
+            setup_db(dir);
+        }
+#endif
         return;
     }
     tsdb_options o;
@@ -1070,7 +1386,37 @@ static void c_open(const char *dir)
     tsdb *t = NULL;
     raise(SIGUSR2); /* the next sync (of SERIES, or of anything) fails */
     int rc = tsdb_open(p, &o, &t);
+#ifdef TSDB_EC
+    if (rc == 0 && tier && !o.read_only) { /* and a TIERS that grows while it runs is read, not synced */
+        int fd = open(p, O_RDONLY | O_DIRECTORY);
+        tiers_settings s = {.set_mask = TSDB_TIER_SET_AFTER, .tier_after_s = 7777};
+        NEED(fd >= 0 && tiers_append_settings(fd, false, TIERS_VOL_ALL, &s) == 0);
+        await_after(tier_eng_settings(tsdb_test_engine(t, 0)), 7777);
+    }
+#else
+    (void)tier;
+#endif
     fprintf(told, "%d\n", rc);
+}
+
+static void run_badid(void)
+{
+    char root[PATH_MAX - 64], is[4096], err[8192], want[512];
+    begin(root, sizeof root, "badid", "kill");
+    int rc = run_life(root, "badid", 0, none);
+    if (rc == 0)
+        rc = run_life(root, "badid", 2, none);
+    slurp(root, ".told2", is, sizeof is);
+    slurp(errfile, "", err, sizeof err);
+    snprintf(want, sizeof want, "add %d; reader 0, ID (no whole line); writer 0, ID of 16; with a volume %d; with a volume %d;",
+             TSDB_ERR_CORRUPT, TSDB_ERR_CORRUPT, TSDB_ERR_CORRUPT);
+    if (rc != 0 || strcmp(is, want) != 0 || !strstr(err, "store/db/ID holds no number")) {
+        char why[5200];
+        snprintf(why, sizeof why, "it told \"%s\" and not \"%s\" (status %d)", is, want, rc);
+        failed("badid", "damage", why);
+        return;
+    }
+    sh("rm -rf '%s' '%s'.*", root);
 }
 
 static void run_opens(const char *name, const char *file, const char *on)
@@ -1078,11 +1424,14 @@ static void run_opens(const char *name, const char *file, const char *on)
     char root[PATH_MAX - 64], is[4096], err[8192], why[512];
     struct shim_env e;
     begin(root, sizeof root, name, "kill");
-    if (!first_lives(root, name, "SERIES", "fdatasync", false, "kill"))
+    if (!first_lives(root, name, "SERIES", "fdatasync", false, false, "kill"))
         return;
     unlink(errfile);
     const bool refuse = !strcmp(name, "refused");
-    int rc = run_life(root, name, 2, shim_env(&e, root, file, on, m_eio));
+    char below[PATH_MAX];
+    snprintf(below, sizeof below, "CRASHFS_EIO_DIR=%s/store/db", root);
+    const char *const with[] = {m_eio[0], refuse ? NULL : below, NULL};
+    int rc = run_life(root, name, 2, shim_env(&e, root, file, on, with));
     slurp(root, ".told2", is, sizeof is);
     slurp(errfile, "", err, sizeof err);
     int got = atoi(is);
@@ -1109,13 +1458,16 @@ static int life_main(char **argv)
     char dir[PATH_MAX];
     life = atoi(argv[2]);
     ONLY = argv[3];
-    snprintf(dir, sizeof dir, "%s/store", argv[4]);
+    ROOT = argv[4];
+    snprintf(dir, sizeof dir, "%s/store", ROOT);
+    if (!realpath("/proc/self/exe", SELF))
+        return 125;
     if (!(told = fopen(argv[5], "w")))
         return 125;
-    void (*fn)(const char *) = !strcmp(ONLY, "intent") ? c_intent : c_open;
+    void (*fn)(const char *) = !strcmp(ONLY, "intent") ? c_intent : !strcmp(ONLY, "badid") ? c_badid : c_open;
     for (size_t i = 0; i < NCASES; i++)
         if (!strcmp(cases[i].name, ONLY))
-            fn = cases[i].fn;
+            THIS = &cases[i], fn = THIS->fn;
     if (life != NOTHING)
         fn(dir);
     fclose(told);
@@ -1176,6 +1528,8 @@ int main(int argc, char **argv)
         run_opens("readonly", NULL, "fdatasync"), ran++;
     if (!skip && (!ONLY || !strcmp(ONLY, "nofsync")))
         run_opens("nofsync", NULL, "fdatasync"), ran++;
+    if (!skip && (!ONLY || !strcmp(ONLY, "badid")))
+        run_badid(), ran++;
     if (!ran) {
         fprintf(stderr, "test_ondisk: no such case\n");
         return 2;

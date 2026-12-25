@@ -316,7 +316,7 @@ static int volumes_parse(int fd, bool cut, bool sync, char ***out, size_t *n, of
     *n = 0;
     char *txt;
     size_t len;
-    if (cut && sync && ondisk_file(fd, VOLUMES_FILE) != 0) /* an add that died before its sync: its line is a line now, or gone */
+    if (cut && sync && ondisk_file(fd, "VOLUMES@reload") != 0) /* an add that died before its sync: its line is a line now, or gone */
         return TSDB_ERR_IO;
     int rc = read_fd_all(fd, &txt, &len);
     if (rc)
@@ -415,6 +415,23 @@ static bool id_whole(const char *txt, size_t len)
     return len == 17 && strspn(txt, "0123456789abcdef") == 16 && txt[16] == '\n';
 }
 
+/* The database's number, which every volume's ROOT_ID repeats. TSDB_ERR_NOTFOUND: no ID; TSDB_ERR_CORRUPT: it holds no number, as
+ * one whose first sync failed does (it reads as zeros, and two databases with the "number" 0 would take each other's volumes). */
+static int id_read(int dirfd, bool sync, const char *site, uint64_t *id)
+{
+    char *txt;
+    size_t len;
+    int rc = sync ? ondisk_name(dirfd, ID_FILE, site) : 0;
+    if (rc == 0 && (rc = read_file_all(dirfd, ID_FILE, &txt, &len)) == 0) {
+        if (id_whole(txt, len))
+            *id = strtoull(txt, NULL, 16);
+        else
+            rc = TSDB_ERR_CORRUPT;
+        free(txt);
+    }
+    return rc;
+}
+
 /* What a new volume's directory may hold: nothing of another database (its ID
  * or VOLUMES as a root, its ROOT_ID as a volume), no engine files without
  * our ROOT_ID, and no file the engine would take for its own (an operator's
@@ -442,7 +459,7 @@ static int volume_dir_prepare(const char *canon, uint64_t id, bool sync)
         engine |= faccessat(fd, eng_files[i], F_OK, AT_SYMLINK_NOFOLLOW) == 0;
     char *txt = NULL;
     size_t len;
-    int rc = why || !sync ? 0 : ondisk_name(fd, ROOT_ID_FILE);
+    int rc = why || !sync ? 0 : ondisk_name(fd, ROOT_ID_FILE, "ROOT_ID");
     rc = rc || why ? rc : read_file_all(fd, ROOT_ID_FILE, &txt, &len);
     if (!why && rc == 0 && !id_whole(txt, len) && !engine && !meta) { /* an add that died while it wrote it: begun again */
         free(txt);
@@ -770,7 +787,7 @@ static int volume_add(int dirfd, const char *root, uint64_t id, const char *path
             break;
         if (!prepared) { /* refused or not, nothing was written into the directory before this */
             if (sync) /* made here, or by an add that died before it could say so */
-                rc = made ? sync_parent(canon) : ondisk_parent(canon);
+                rc = made ? sync_parent(canon) : ondisk_parent(canon, "parent@volume");
             if (rc == 0)
                 rc = volume_dir_prepare(canon, id, sync);
             if (rc)
@@ -817,7 +834,7 @@ static int volume_add(int dirfd, const char *root, uint64_t id, const char *path
             *index = (uint32_t)(n + 1);
     }
     if (rc == 0 && sync) /* the file may be new, made by this add or by one that died before this sync */
-        rc = fail ? eng_sync_dir(fail, VOLUMES_FILE) : ondisk_dir(dirfd, "dir-of-VOLUMES");
+        rc = fail ? eng_sync_dir(fail, VOLUMES_FILE) : ondisk_dir(dirfd, "dir-of-VOLUMES@add");
     if (rc && made)
         rmdir(path); /* refused: leave nothing behind (fails if files were written) */
     close(fd); /* and the lock */
@@ -869,12 +886,7 @@ static int volume_dir_check(tsdb *t, const char *path, uint32_t index, bool *met
         return TSDB_ERR_IO;
     char *txt;
     size_t len;
-    int rc = !t->opt.read_only && t->opt.fsync ? ondisk_name(fd, ROOT_ID_FILE) : 0;
-    if (rc) {
-        close(fd);
-        return rc;
-    }
-    rc = read_file_all(fd, ROOT_ID_FILE, &txt, &len);
+    int rc = read_file_all(fd, ROOT_ID_FILE, &txt, &len); /* on the disk since before the line that names the volume (volume_add) */
     if (rc == 0) {
         rc = strtoull(txt, NULL, 16) == t->id ? 0 : TSDB_ERR_INVALID; /* a volume of another database */
         free(txt);
@@ -971,7 +983,7 @@ static int load_layout(tsdb *t)
     bool writer = !t->opt.read_only;
     char *txt;
     size_t len;
-    int rc = writer && t->opt.fsync ? ondisk_name(t->dirfd, VOLUMES_FILE) : 0;
+    int rc = writer && t->opt.fsync ? ondisk_name(t->dirfd, VOLUMES_FILE, "VOLUMES") : 0;
     if (rc)
         return rc;
     rc = read_file_all(t->dirfd, VOLUMES_FILE, &txt, &len);
@@ -1110,21 +1122,25 @@ int tsdb_open(const char *dir, const tsdb_options *opts, tsdb **out)
     t->paths[0] = strdup(t->dir);
     t->nvols = 1;
 
-    char *txt = NULL;
-    size_t len = 0;
-    rc = !t->opt.read_only && t->opt.fsync ? ondisk_name(t->dirfd, ID_FILE) : 0;
-    rc = rc ? rc : read_file_all(t->dirfd, ID_FILE, &txt, &len); /* its number goes into every volume's ROOT_ID */
-    if (rc == 0) {
-        t->id = strtoull(txt, NULL, 16);
-        free(txt);
-    } else if (rc == TSDB_ERR_NOTFOUND && !t->opt.read_only) {
+    rc = id_read(t->dirfd, !t->opt.read_only && t->opt.fsync, "ID", &t->id);
+    if (rc == TSDB_ERR_CORRUPT) {
+        /* An add of a volume reads ID, whole and on the disk, before it appends a line: without a line nothing holds the number
+         * yet, and this is a first open that died while it wrote it. It is written again. */
+        struct stat st;
+        if (fstatat(t->dirfd, VOLUMES_FILE, &st, 0) == 0 ? st.st_size > 0 : errno != ENOENT)
+            fprintf(stderr, "tsdb: %s/%s holds no number (16 hex digits), but the database has volumes: it is damaged, and the open "
+                    "fails. The file %s in the directory of any of its volumes is a copy of it\n", t->dir, ID_FILE, ROOT_ID_FILE);
+        else
+            rc = t->opt.read_only || unlinkat(t->dirfd, ID_FILE, 0) == 0 ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+    }
+    if (rc == TSDB_ERR_NOTFOUND && !t->opt.read_only) {
         if (getrandom(&t->id, sizeof t->id, 0) != sizeof t->id)
             t->id = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32);
         char buf[32];
         int n = snprintf(buf, sizeof buf, "%016" PRIx64 "\n", t->id);
         rc = append_file(t->dirfd, ID_FILE, buf, (size_t)n, t->opt.fsync);
     } else if (rc == TSDB_ERR_NOTFOUND) {
-        rc = 0; /* read only, written by an older version: no volumes */
+        rc = 0; /* read only, written by an older version or cut short in its first open: no volumes */
     }
     /* a writer may cut a torn tail of VOLUMES or TIERS: always under VOLUMES's OFD write lock (never while
      * tsdb-cli appends a volume or a tier store). Create VOLUMES only if TIERS exists without one. */
@@ -1146,7 +1162,7 @@ int tsdb_open(const char *dir, const tsdb_options *opts, tsdb **out)
     size_t tier_stores = 0;
     if (rc == 0) {
         tiers_view tv;
-        rc = tiers_load(t->dirfd, vfd >= 0, t->opt.fsync, &tv);
+        rc = tiers_load(t->dirfd, vfd >= 0, !t->opt.read_only && t->opt.fsync, &tv);
         if (rc == 0) {
             tier_stores = tv.nstores;
             tiers_view_free(&tv);
@@ -1633,7 +1649,7 @@ static int reload_volumes(tsdb *t)
         }
     pthread_rwlock_unlock(&t->lock);
     if (rc == 0 && t->opt.fsync && n >= open_vols) /* the adder may have died before the file's name was durable */
-        rc = ondisk_dir(t->dirfd, "dir-of-VOLUMES");
+        rc = ondisk_dir(t->dirfd, "dir-of-VOLUMES@reload");
     /* without the lock: a volume on a hung file system holds up only the requests that name it (create_lock) */
     bool meta_bad = false;
     size_t i = open_vols - 1;
@@ -1891,15 +1907,13 @@ int tsdb_volume_add_dir(const char *dir, const char *path, uint32_t *index)
     int dirfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0)
         return TSDB_ERR_IO;
-    char *txt;
-    size_t len;
-    int rc = ondisk_name(dirfd, ID_FILE);
-    rc = rc ? rc : read_file_all(dirfd, ID_FILE, &txt, &len); /* NOTFOUND: not a database */
-    if (rc == 0) {
-        uint64_t id = strtoull(txt, NULL, 16);
-        free(txt);
+    uint64_t id;
+    int rc = id_read(dirfd, true, "ID@add", &id); /* NOTFOUND: not a database */
+    if (rc == TSDB_ERR_CORRUPT)
+        fprintf(stderr, "tsdb: %s/%s holds no number (16 hex digits): no volume is added. Open the database as a writer first: it "
+                "writes the file again when there is no volume yet, and says what to do when there is\n", root, ID_FILE);
+    else if (rc == 0)
         rc = volume_add(dirfd, root, id, path, true, NULL, index);
-    }
     close(dirfd);
     return rc;
 }
@@ -2201,7 +2215,7 @@ static int tier_add_impl(int rootfd, const char *root, bool sync, const char *pa
 
     /* Step 2: initialize store META (bound to db_id) durably BEFORE TIERS records it. */
     if (rc == 0 && sync && tier_add_mut() != TIERS_MUT_NOSYNC)
-        rc = made ? sync_parent(canon) : ondisk_parent(canon);
+        rc = made ? sync_parent(canon) : ondisk_parent(canon, "parent@store");
     if (rc == 0) {
         if (adopt) {
             if (sync && tier_add_mut() != TIERS_MUT_NOSYNC)

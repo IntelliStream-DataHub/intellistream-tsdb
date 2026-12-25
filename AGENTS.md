@@ -1087,7 +1087,8 @@ cgroup, so `nice` does not keep your work out of its way.
   disagreement (`tsdb_disk_class_mismatch`), binds unbound disks (`disk_bind`), and exports metrics. `disks_creport_register()`
   registers `HBS_DISKS` (`creport` section 12) in `cluster_start()` for all members including witnesses. The Raft leader
   proposes `STORE_ADD` for unknown `UP` store ids and `MEMBER_ROLE` on role change.
-  `test_cluster disks`, `make disks-mutants` (`TSDB_DISKS_MUTANT`: `nodevcheck classsilent missingasnew`).
+  `test_cluster disks`, `make disks-mutants` (`TSDB_DISKS_MUTANT`: `nodevcheck classsilent missingasnew
+  syncrefuses`).
   R13 `r13-fault` (E57, `docs/design-cluster-data.md` §15.6, `PLAN.md` D16): `disk_probe_*` runs one `health.c`
   `O_DIRECT` probe domain per present `--disk` (`down_ms` tracks `disk_stall_s` via `tsdb_health_set_down_ms`,
   `probe_hold_locked`/`probe_users` drain active probe callers before `disk_probe_stop` closes `probe_h`); a `DOWN`
@@ -1383,23 +1384,34 @@ cgroup, so `nice` does not keep your work out of its way.
   directory; a rename after fsync of the directory. In sync mode
   (`wal_sync_ms = 0`) a memtable row is visible to queries only once the WAL is
   synced up to it (`mt_collect` with `visible`).
-  **What a start finds is not durable because it can be read** (`src/ondisk.[ch]`): a process killed before its sync left
-  dirty pages, one that stopped on a failed sync left clean ones that no later sync writes or reports. Every file that a
-  writer's or a replica's open, or tsdbd's own start, reads and relies on goes through `ondisk_file` first (fdatasync, then
-  `posix_fadvise(DONTNEED)`, then the caller reads), every directory whose names it relies on through `ondisk_dir` or
-  `ondisk_parent`; a failure is `TSDB_ERR_IO` with a line naming the file. A two-slot file (FNO, CLOCK, FEEDSLOTS, REPL,
-  EPOCH) needs the drop most: a newest slot that only the cache has sends the next store over the last good one. An
-  intent's directory is synced before the first rename (`intents_recover`), or a power loss keeps some renames and loses
-  the intent. `wal_tail_true` (memtable.c) does it for the segments a replica or a feed keeps, and stores the cached valid prefix
-  anew when the disk differs (a hole before records that did get through is damage to every loader). Exempt: read-only
-  opens and followers, `fsync = 0`, what is always stored anew before it is relied on (a plain writer's WAL, replayed into parts; MANIFEST; SCRUB
-  cursors; `tmp_*`), and `src/raft`, which has the rule itself (`settle()` in raft_log.c; cluster.c syncs its directories).
-  **A new file that an open relies on needs the helper, a case in `tests/test_ondisk.c` (three lives under crashfs: one
-  killed at, or failing in, the sync; one that builds on what it finds; one after the power loss) and its label in the `skip:` mutant
-  list** (`TSDB_ONDISK_MUTANT=nosync|nodrop|nowalanew|skip:NAME`); `test_cluster killpower` is the metadata log's. crashfs carries
-  what is unsynced from one process to the next with `CRASHFS_STATE=FILE` (`CRASHFS_MODE=kill`, and `eio` that goes on lying). Limit: an
-  append of more than a page in SERIES, CLASSES and the like whose sync failed after some pages got through opens as damage, as after a
-  power loss in the middle of it.
+  **What a start finds is not durable because it can be read** (`src/ondisk.[ch]`): a process killed before its sync
+  left dirty pages, one that stopped on a failed sync left clean ones that no later sync writes or reports. Every file
+  that a writer's or a replica's open, or tsdbd's own start, reads and relies on goes through `ondisk_file` first
+  (fdatasync, then `posix_fadvise(DONTNEED)`, then the caller reads), every directory whose names it relies on through
+  `ondisk_dir` or `ondisk_parent`; a failure is `TSDB_ERR_IO` with a line naming the file and fails the open. Only one
+  failure does not: a `--disk` that this server knows and whose directory cannot be synced at the start is that disk's
+  fault alone (E57): its store is DOWN, one line, and tsdbd starts (`disks_prepare`; the engine root's disk and a disk
+  never used before still refuse; `test_cluster disks`, mutant `syncrefuses`). A two-slot file (FNO, CLOCK, FEEDSLOTS,
+  REPL, EPOCH) needs the drop most: a newest slot that only the cache has sends the next store over the last good one.
+  An intent's directory is synced before the first rename (`intents_recover`), or a power loss keeps some renames and
+  loses the intent. `wal_tail_true` (memtable.c) does it for the segments a replica or a feed keeps, and stores the
+  cached valid prefix anew when the disk differs (a hole before records that did get through is damage to every
+  loader). `ID` must also be whole (`id_read`): cut short with no volume in VOLUMES it is a first open that died and
+  is written again, with volumes it is `TSDB_ERR_CORRUPT` (every volume's `ROOT_ID` is a copy). Exempt: read-only
+  opens and followers and `fsync = 0` (they sync nothing, TIERS and the tier's poll of it included), what is always
+  stored anew before it is relied on (a plain writer's WAL, replayed into parts; MANIFEST; SCRUB cursors; `tmp_*`),
+  and `src/raft`, which has the rule itself (`settle()` in raft_log.c; cluster.c syncs its directories). **A new file
+  that an open relies on needs the helper, a case in `tests/test_ondisk.c` (three lives under crashfs: one killed at,
+  or failing in, the sync; one that builds on what it finds; one after the power loss) and a label of its own, FILE or
+  FILE@WHERE, for every call, in the `skip:` mutant list** (`TSDB_ONDISK_MUTANT=nosync|nodrop|nowalanew|skip:SITE`:
+  two calls under one label hide each other); `test_cvolfs` has `v<N>`'s name (`skip:parent@vN`), `test_cluster
+  killpower` the metadata log's. crashfs carries what is unsynced from one process to the next with
+  `CRASHFS_STATE=FILE` (`CRASHFS_MODE=kill`, and `eio` that goes on lying), and to one that writes and dies beside a
+  running one with `crashfs_give` / `crashfs_take` (a case marked `beside`); its header lists what a real page cache
+  does and it does not. Limits: **a directory after a failed fsync** (nothing drops its names from the cache, and a
+  later fsync can return 0 over names that are not on the disk; fail-stop and the file system's journal are all there
+  is); and an append of more than a page in SERIES, CLASSES and the like whose sync failed after some pages got
+  through opens as damage, as after a power loss in the middle of it.
 - **Fail-stop** ("fsyncgate"). A failed write or sync whose data an
   acknowledgement may already rely on (the WAL, a directory fsync after names
   became visible, MANIFEST, SERIES, STATES) calls `eng_fail`: after it

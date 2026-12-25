@@ -312,6 +312,7 @@ enum {
     DISKS_MUT_ADOPT_LOGDIR = 14, /* adoptlogdir: carry over v<N> log dir on adopted fast disk instead of .stale-<rid> */
     DISKS_MUT_ADOPT_NOREBIND = 15, /* adoptnorebind: skip atomic DISK rewrite to NEW during adoption */
     DISKS_MUT_WALDECIMAL = 16,   /* waldecimal: a WAL segment's number is read as decimal, not hexadecimal */
+    DISKS_MUT_SYNCREFUSES = 17,  /* syncrefuses: a known disk whose directory cannot be synced stops the start, not DOWN */
 };
 int disks_mutant_parse(const char *name);
 int disks_mutant(void);

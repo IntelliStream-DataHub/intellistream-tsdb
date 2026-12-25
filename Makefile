@@ -684,9 +684,9 @@ ifneq ($(UNAME_S),Darwin)
 	$(MUT) --name test_ondisk --rc 1 --grep 'noticed nosync' --list "nosync" -- ./$(B)/test_ondisk --mutant @M@ @D@ # nothing synced at the start
 	$(MUT) --name test_ondisk --rc 1 --grep 'series after eio.*noticed nodrop' --list "nodrop" -- ./$(B)/test_ondisk --mutant @M@ @D@ # synced, but the clean pages of a failed sync kept
 	$(MUT) --name test_ondisk --rc 1 --grep 'replicahole after eio.*noticed nowalanew' --list "nowalanew" -- ./$(B)/test_ondisk --mutant @M@ @D@ # a segment's records not stored anew
-	$(MUT) --name test_ondisk --rc 1 --grep 'noticed skip:' --list "SERIES STATES RETENTION CLASSES LOSSY VOLUMES ROOT_ID ID FNO CLOCK FEEDSLOTS wal_0000000000000001.log REPL EPOCH USERS txn_" -- ./$(B)/test_ondisk --mutant skip:@M@ @D@ # one file that forgets the helper
-	$(MUT) --name test_ondisk --rc 1 --grep 'noticed skip:' --list "parent dir-of-VOLUMES dir-of-txn_ chunks store" -- ./$(B)/test_ondisk --mutant skip:@M@ @D@ # one directory
-	$(if $(EC_OBJ),$(MUT) --name test_ondisk --rc 1 --grep 'noticed skip:' --list "TIERS DIVERGED PPOS GCMK" -- ./$(B)/test_ondisk --mutant skip:@M@ @D@)
+	$(MUT) --name test_ondisk --rc 1 --grep 'noticed skip:' --list "SERIES STATES RETENTION CLASSES LOSSY VOLUMES VOLUMES@reload ROOT_ID ID ID@add FNO CLOCK FEEDSLOTS wal_0000000000000001.log REPL EPOCH USERS USERS@tail txn_" -- ./$(B)/test_ondisk --mutant skip:@M@ @D@ # one call that forgets a file
+	$(MUT) --name test_ondisk --rc 1 --grep 'noticed skip:' --list "parent parent@volume dir-of-VOLUMES@reload dir-of-VOLUMES@add dir-of-txn_ chunks store" -- ./$(B)/test_ondisk --mutant skip:@M@ @D@ # one directory
+	$(if $(EC_OBJ),$(MUT) --name test_ondisk --rc 1 --grep 'noticed skip:' --list "TIERS TIERS@poll dir-of-TIERS parent@store DIVERGED PPOS GCMK" -- ./$(B)/test_ondisk --mutant skip:@M@ @D@)
 	$(if $(findstring fsanitize=address,$(CFLAGS)),,$(MUT) --name killpower --rc 1 --grep 'FAIL: (server 0: harness: tsdbd .* before it listened|after the power loss server 0 holds)' --list "raft" -- env CRASHFS_SO=$(B)/libcrashfs.so TSDB_ONDISK_MUTANT=skip:@M@ \
 	    TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ killpower) # the metadata log's directory (under ASan tsdbd cannot take the shim)
 endif
@@ -745,6 +745,7 @@ test-units-g:
 	$(MUT) --name test_cvol --rc 1 --grep '^SPLIT: ' --list "splitrefused" -- ./$(B)/test_cvol --mutant @M@ @D@ # a batch over two volumes, half written, answered "not written"
 	./$(B)/test_cvolfs $(SCRATCH)
 	$(MUT) --name test_cvolfs --list "nosync nodirsync nononce trustunsure tornstale samerid removenodirsync cvolfirstdisk cvoldupok" -- ./$(B)/test_cvolfs --mutant @M@ @D@ # each planted bug must fail it
+	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_cvolfs --rc 1 --grep 'v1 is gone with' --list "skip:parent@vN" -- ./$(B)/test_cvolfs --mutant @M@ @D@) # the open of a v<N> whose name nobody synced (src/ondisk.c)
 	./$(B)/test_disks $(SCRATCH)
 	$(if $(filter Darwin,$(UNAME_S)),,SECTOREIO_LIB=$(B)/libsectoreio.so )./$(B)/test_rawdisk $(SCRATCH)
 	$(MUT) --name test_disks --list "rotationalflip bindtwice disknosync marknoreserve" -- ./$(B)/test_disks --mutant @M@ @D@ # each planted bug must fail it
@@ -1719,8 +1720,8 @@ statever-mutants: $(B)/test_statever $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
 	$(MUT) --name test_statever --list "nodeversionskip" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_statever @D@
 	$(MUT) --name statever --list "nodeversionskip" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ statever
 # R13 (r13-start) start checks and disk binding planted bugs in tsdbd (TSDB_DISKS_MUTANT), each must fail test_cluster disks
-disks-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
-	$(MUT) --name disks --list "nodevcheck classsilent missingasnew" -- env TSDB_DISKS_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+disks-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(CRASHFS_SO)
+	$(MUT) --name disks --list "nodevcheck classsilent missingasnew syncrefuses" -- env CRASHFS_SO=$(B)/libcrashfs.so TSDB_DISKS_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ disks
 # R13 (r13-fault) per-disk fault domain planted bugs (TSDB_DISKS_MUTANT), each must fail diskstall or diskeio
 diskfault-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(B)/liboutagefs.so

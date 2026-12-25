@@ -1477,7 +1477,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         goto fail;
     }
     /* A new database's own name, before anything goes into it: made here, or by a process that died before this (no META) */
-    if (!ro && db->opt.fsync && (made || faccessat(db->dirfd, META_FILE, F_OK, 0) != 0) && (rc = ondisk_parent(dir)) != 0)
+    if (!ro && db->opt.fsync && (made || faccessat(db->dirfd, META_FILE, F_OK, 0) != 0) && (rc = ondisk_parent(dir, "parent")) != 0)
         goto fail;
     if (!ro) {
         if (adopt_lockfd >= 0) {

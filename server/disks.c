@@ -461,6 +461,20 @@ static const struct known_disk *known_find_path(const char *path)
     return NULL;
 }
 
+/* A disk that this server has used before and cannot use now: its store as it was, DOWN. */
+static void known_is_down(struct disk_entry *d, const struct known_disk *kd)
+{
+    d->present = 0;
+    d->state = META_STORE_DOWN;
+    memcpy(d->meta.store_id, kd->store_id, 16);
+    d->meta.disk_class = kd->disk_class;
+    d->meta.sync_p50_us = kd->sync_us;
+    d->effective_class = kd->disk_class;
+    d->uses = kd->uses;
+    d->size_bytes = kd->size_bytes > 0 ? kd->size_bytes : 1;
+    d->sync_us = kd->sync_us;
+}
+
 static void known_save_snapshot(const char *state_dir, const struct known_disk *rows, int nrows, int primary_in_state,
                                 int have_primary, const uint8_t primary_id[16])
 {
@@ -585,6 +599,8 @@ int disks_mutant_parse(const char *name)
         return DISKS_MUT_CLASSSILENT;
     if (strcmp(name, "missingasnew") == 0)
         return DISKS_MUT_MISSINGASNEW;
+    if (strcmp(name, "syncrefuses") == 0)
+        return DISKS_MUT_SYNCREFUSES;
     if (strcmp(name, "stallexit") == 0)
         return DISKS_MUT_STALLEXIT;
     if (strcmp(name, "stallnoresign") == 0)
@@ -2204,16 +2220,7 @@ int disks_prepare(const struct disks_cfg *cfg, char *err, size_t errlen)
                 goto loaded_ok;
             }
 #endif
-            /* Known store whose path lacks DISK or is gone: reported DOWN, never made new (E58). */
-            d->present = 0;
-            d->state = META_STORE_DOWN;
-            memcpy(d->meta.store_id, kd->store_id, 16);
-            d->meta.disk_class = kd->disk_class;
-            d->meta.sync_p50_us = kd->sync_us;
-            d->effective_class = kd->disk_class;
-            d->uses = kd->uses;
-            d->size_bytes = kd->size_bytes > 0 ? kd->size_bytes : 1;
-            d->sync_us = kd->sync_us;
+            known_is_down(d, kd); /* never made new (E58) */
             char hex[33];
             chunk_oid_hex(kd->store_id, hex);
             if (raw_unreadable)
@@ -2240,15 +2247,32 @@ int disks_prepare(const struct disks_cfg *cfg, char *err, size_t errlen)
                 pthread_mutex_unlock(&g_mu);
                 return -1;
             }
-            /* DISK, chunks/ and the v<N> of this disk: names that a process which died may never have synced */
+            /* DISK, chunks/ and the v<N> of this disk: names that a process which died may never have synced. A disk that cannot
+             * do it is that disk's fault alone (E57): a known one is DOWN, as one that is gone, and the start goes on for the
+             * others and for the vote. Not the disk of the engine's root, which nothing here runs without, nor one that this
+             * server has never used: whoever added it is told. */
             struct stat lst;
-            if (fstat(lfd, &lst) == 0 && S_ISDIR(lst.st_mode) && ondisk_dir(lfd, "disk") != 0) {
-                snprintf(err, errlen, "disk %s: its directory cannot be synced", d->path);
-                close(lfd);
-                pthread_mutex_unlock(&g_mu);
-                return -1;
-            }
+            bool synced = fstat(lfd, &lst) != 0 || !S_ISDIR(lst.st_mode) || ondisk_dir(lfd, "disk") == 0;
             close(lfd);
+            if (!synced) {
+                const struct known_disk *kd = known_find_path(d->path);
+                bool refuse = d->is_dir || (G.have_primary_id && memcmp(dm.store_id, G.primary_id, 16) == 0) || !kd ||
+                              memcmp(dm.store_id, kd->store_id, 16) != 0;
+#ifdef TSDB_TEST_HOOKS
+                refuse |= G.mutant == DISKS_MUT_SYNCREFUSES;
+#endif
+                if (refuse) {
+                    snprintf(err, errlen, "disk %s: its directory cannot be synced", d->path);
+                    pthread_mutex_unlock(&g_mu);
+                    return -1;
+                }
+                known_is_down(d, kd);
+                char hex[33];
+                chunk_oid_hex(kd->store_id, hex);
+                fprintf(stderr, "tsdbd: disks: %s: the directory of known store %s cannot be synced, reporting DOWN\n", d->path, hex);
+                G.ndisks++;
+                continue;
+            }
         }
         if (dm.bound) {
             if (peek_have_node) {

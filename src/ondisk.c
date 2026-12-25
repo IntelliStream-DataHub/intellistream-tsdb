@@ -36,62 +36,69 @@
 #include <string.h>
 #include <unistd.h>
 
-/* Test hook: TSDB_ONDISK_MUTANT=nosync | nodrop plants a helper that forgets one of its halves, skip:NAME a caller that
- * forgot the helper for the file or directory NAME (tests/test_ondisk.c). */
-static bool ondisk_mut(const char *m, const char *name)
+/* Test hook: TSDB_ONDISK_MUTANT=nosync | nodrop plants a helper that forgets one of its halves, skip:SITE a caller that
+ * forgot the helper (tests/test_ondisk.c). */
+bool ondisk_mutant(const char *m)
 {
 #ifdef TSDB_TEST_HOOKS
     const char *e = getenv("TSDB_ONDISK_MUTANT");
-    if (!e)
-        return false;
-    return m ? strcmp(e, m) == 0 : name && strncmp(e, "skip:", 5) == 0 && strcmp(e + 5, name) == 0;
+    return e && strcmp(e, m) == 0;
 #else
-    (void)m, (void)name;
+    (void)m;
     return false;
 #endif
 }
 
-bool ondisk_mutant(const char *m) { return ondisk_mut(m, NULL); }
+static bool skipped(const char *site)
+{
+#ifdef TSDB_TEST_HOOKS
+    const char *e = getenv("TSDB_ONDISK_MUTANT");
+    return e && strncmp(e, "skip:", 5) == 0 && strcmp(e + 5, site) == 0;
+#else
+    (void)site;
+    return false;
+#endif
+}
 
-static int ondisk_fail(int fd, const char *name, const char *what, int err)
+static int ondisk_fail(int fd, const char *site, const char *what, int err)
 {
     char self[64], path[PATH_MAX];
     snprintf(self, sizeof self, "/proc/self/fd/%d", fd);
     ssize_t n = readlink(self, path, sizeof path - 1); /* most callers know only the name in its directory */
     path[n > 0 ? n : 0] = '\0';
-    fprintf(stderr, "tsdb: %s: cannot %s: %s: what an earlier process left in memory may not be on the disk, so the open fails\n",
-            n > 0 ? path : name, what, strerror(err));
+    fprintf(stderr, "tsdb: %s: cannot %s: %s: what an earlier process wrote may not be on the disk, so it is not used\n",
+            n > 0 ? path : site, what, strerror(err));
     return TSDB_ERR_IO;
 }
 
-int ondisk_file(int fd, const char *name)
+int ondisk_file(int fd, const char *site)
 {
-    if (ondisk_mut(NULL, name))
+    if (skipped(site))
         return 0;
-    if (!ondisk_mut("nosync", NULL) && tsdb_fdatasync(fd) != 0)
-        return ondisk_fail(fd, name, "sync it", errno);
-    int err = ondisk_mut("nodrop", NULL) ? 0 : posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-    return err ? ondisk_fail(fd, name, "read it from the disk", err) : 0;
+    if (!ondisk_mutant("nosync") && tsdb_fdatasync(fd) != 0)
+        return ondisk_fail(fd, site, "sync it", errno);
+    int err = ondisk_mutant("nodrop") ? 0 : posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    return err ? ondisk_fail(fd, site, "read it from the disk", err) : 0;
 }
 
-int ondisk_name(int dirfd, const char *name)
+int ondisk_name(int dirfd, const char *name, const char *site)
 {
     int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return errno == ENOENT ? 0 : TSDB_ERR_IO;
-    int rc = ondisk_file(fd, name);
+    int rc = ondisk_file(fd, site);
     close(fd);
     return rc;
 }
 
-int ondisk_dir(int dirfd, const char *what)
+int ondisk_dir(int dirfd, const char *site)
 {
-    if (ondisk_mut("nosync", NULL) || ondisk_mut(NULL, what) || tsdb_fsync(dirfd) == 0)
+    if (ondisk_mutant("nosync") || skipped(site) || tsdb_fsync(dirfd) == 0)
         return 0;
-    return ondisk_fail(dirfd, what, "sync the directory", errno);
+    return ondisk_fail(dirfd, site, "sync the directory", errno);
 }
 
-int ondisk_parent(const char *path)
+int ondisk_parent(const char *path, const char *site)
 {
     char up[PATH_MAX];
     if (snprintf(up, sizeof up, "%s/..", path) >= (int)sizeof up)
@@ -100,9 +107,8 @@ int ondisk_parent(const char *path)
     if (fd < 0)
         return errno == EACCES || errno == EPERM ? 0 : TSDB_ERR_IO;
     int rc = 0;
-    if (!ondisk_mut("nosync", NULL) && !ondisk_mut(NULL, "parent") && tsdb_fsync(fd) != 0 && errno != EINVAL && errno != ENOSYS &&
-        errno != EROFS)
-        rc = ondisk_fail(fd, path, "sync the directory above it", errno);
+    if (!ondisk_mutant("nosync") && !skipped(site) && tsdb_fsync(fd) != 0 && errno != EINVAL && errno != ENOSYS && errno != EROFS)
+        rc = ondisk_fail(fd, site, "sync the directory above it", errno);
     close(fd);
     return rc;
 }

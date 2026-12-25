@@ -563,7 +563,7 @@ int cvolfs_prepare_disks(const char *meta_root, const struct cvolfs_disk *disks,
     }
     /* The process that renamed v<N> into place may have died before it synced the disk's root: the group knows this copy
      * by its rid, and what it acknowledges from here on must not go with the name. */
-    if (cvolfs_test_mutant != CVOLFS_MUT_NODIRSYNC && ondisk_parent(vdir) != 0)
+    if (cvolfs_test_mutant != CVOLFS_MUT_NODIRSYNC && ondisk_parent(vdir, "parent@vN") != 0)
         return -1;
     int dfd = open(vdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) {

@@ -1056,6 +1056,7 @@ static int tier_open_impl(const char *dir, const tsdb_options *opt, bool salvage
         t->cfg = c;
         t->from_tiers = true;
         t->read_only = ro;
+        t->fsync = opt && opt->fsync;
         memcpy(t->db_id, db_id, 16);
         t->tview = tv; /* ownership transferred; tier_put frees it */
 #ifdef TSDB_TEST_HOOKS

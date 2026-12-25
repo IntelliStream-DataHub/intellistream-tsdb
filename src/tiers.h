@@ -133,6 +133,8 @@ int tiers_load_fd(int fd, bool cut, bool sync, const char *label, tiers_view *ou
 
 /* Load <rootfd>/TIERS (absent -> empty view with exists=false, rc=0). */
 int tiers_load(int rootfd, bool cut, bool sync, tiers_view *out);
+/* The same, for a caller with a name of its own (ondisk.h, `site`). */
+int tiers_load_at(int rootfd, bool cut, bool sync, const char *site, tiers_view *out);
 
 /* Append a single record to <rootfd>/TIERS. Caller MUST hold the VOLUMES OFD write lock!
  * Creates TIERS if absent, cuts any torn tail first, validates against current view, writes,
