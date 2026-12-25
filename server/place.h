@@ -129,6 +129,8 @@ enum place_mutant {
     PLACE_MUT_DEAD_LEARNER = 22,   /* a learner on a server that is out of the cluster counts as a running move */
     PLACE_MUT_FAULT_TARGET = 23,   /* a move whose new copy has failed (LOCAL_FAULT) goes on for ever */
     PLACE_MUT_FAULT_LEARNER = 24,  /* a learner (no move) whose copy has failed counts as a running move */
+    PLACE_MUT_BAD_AGAIN = 25,      /* place_plan forgets where a copy of the volume has failed */
+    PLACE_MUT_BALANCE_BAD = 26,    /* balance_plan does */
 };
 
 /* Active `node replace OLD NEW` intent (r9-ops records; place_plan sends each of OLD's positions to NEW). */
@@ -164,6 +166,40 @@ struct place_return_cand {
     uint8_t is_log;     /* 0: EC stripe position, 1: log replica move */
 };
 
+/* The servers where a copy of a volume has failed (LOCAL_FAULT on a server that stays up: a bad disk, a directory that
+ * can not be made). A copy put there again fails again, so the Raft leader remembers the pair: the planner takes another
+ * server while there is one, and where there is none it tries the same one again after a pause that doubles (Specular's
+ * D-41: the same move began anew every few seconds, for ever). cmove.c keeps the table, on the Raft leader alone: a new
+ * one may try once more. A pair is forgotten when its server has restarted, when a copy has joined there, when the
+ * volume is gone, and PLACE_BAD_KEEP_S after the last failure. Times are place_in.mono_ms. */
+#define PLACE_BADS_MAX 256
+#define PLACE_BAD_PAUSE_MAX_S 3600u
+#define PLACE_BAD_KEEP_S (6 * 3600u)
+struct place_bad {
+    uint32_t volume, node;
+    uint32_t fails;       /* in a row, at least 1 */
+    uint64_t incarnation; /* of the server when the copy failed */
+    uint64_t last_ms;     /* the last failure */
+    uint64_t until_ms;    /* no copy goes there by itself before this */
+};
+struct place_bads {
+    struct place_bad e[PLACE_BADS_MAX];
+    uint32_t n;
+};
+enum place_bad_rank {
+    PLACE_BAD_NONE = 0,   /* no copy of the volume has failed there */
+    PLACE_BAD_LAST = 1,   /* one has: only when no other server can take the copy */
+    PLACE_BAD_PAUSED = 2, /* one has, a short while ago: not now */
+};
+/* Notes a failure at mono_ms: the pause is failstop_out_s (60 when 0), doubled for each failure in a row, an hour at
+ * most. Returns the entry; the oldest makes room in a full table. */
+const struct place_bad *place_bad_note(struct place_bads *t, const struct meta_state *sm, uint32_t volume, uint32_t node,
+                                       uint32_t failstop_out_s, uint64_t mono_ms);
+void place_bad_forget(struct place_bads *t, uint32_t volume, uint32_t node);
+/* Forgets what is over (above); not a server where a copy of the volume is being filled now. */
+void place_bad_prune(struct place_bads *t, const struct meta_state *sm, uint64_t mono_ms);
+enum place_bad_rank place_bad_rank(const struct place_bads *t, uint32_t volume, uint32_t node, uint64_t mono_ms);
+
 /* Complete read-only input to pout_plan / place_plan / balance_plan (D7). */
 struct place_in {
     const struct meta_state *sm; /* applied metadata state (never mutated) */
@@ -184,6 +220,7 @@ struct place_in {
     uint32_t nvol_logs;
     const struct place_return_cand *return_cands; /* optional OUT-eviction return candidates (NULL/0: none) */
     uint32_t nreturn_cands;
+    const struct place_bads *bads; /* optional servers where a copy of a volume failed (NULL: none) */
     uint8_t balance_apply; /* 1: operator `cluster balance --apply` overrides 25% cap & balance=off (D19) */
     uint8_t balance_gate;  /* 1: caller gates automatic balance_plan when no trigger is armed (0: evaluate) */
 };

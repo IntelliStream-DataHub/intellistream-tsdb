@@ -137,6 +137,9 @@ const char *cmove_start_auto(uint32_t vol, uint32_t from, uint32_t to, uint64_t 
 const char *cmove_cancel_auto(uint32_t vol, uint32_t from, uint32_t to, uint64_t now, const char *why);
 /* STATUS: a line per move this Raft leader drives ("move volume V node A -> node B: STEP, AGE s"); counters */
 size_t cmove_status(char *out, size_t n, uint64_t now);
+/* where a copy of a volume has failed, for the planner's input (place.h); NULL when this is not the Raft leader */
+struct place_bads;
+const struct place_bads *cmove_bads(void);
 void cmove_counts(unsigned long *started, unsigned long *done, unsigned long *cancelled);
 /* TSDB_CLUSTER_TEST vol_trace=1: after every applied entry of the server's own state, a line per replicated volume
  * whose set, epoch, leader or ISR moved, appended to `path` */

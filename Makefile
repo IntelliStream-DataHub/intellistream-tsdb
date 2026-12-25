@@ -921,7 +921,7 @@ CLUSTER_SCEN_3 := ecbasic ecopendown ecdepose ecslow ec16 ec8 ecgc ecdegraded un
     volcmd transfer transferslow transferlag transferhold transfergrant transferadmin transferstale \
     transfermarkers transferkill transferraftkill transferraftdrain balance balancetwo balancecut balancehb \
     snapcatch snaprefused snapkill snappower snapfence snapdiverged divergeack divergeheld divergeset divergefence refusedfence addsnap classfailover removesnap removeinst removeagain move movelag \
-    moveleader moverep0 moveraft movekill movecancel moveforget movecanceldead movecancelfault movefault resetfault movedamaged movethirddead movethirdfault movethirddamaged movelastgood movelastmin movelastdrain movecanceldrain movelastout movedrainmin movedrainthird moveoutmin \
+    moveleader moverep0 moveraft movekill movecancel moveforget movecanceldead movecancelfault movefault resetfault badserver movedamaged movethirddead movethirdfault movethirddamaged movelastgood movelastmin movelastdrain movecanceldrain movelastout movedrainmin movedrainthird moveoutmin \
     movecancelmin movecancelforce moveold ackdurable writerfail writerfailq diverged \
     writerdepose lease hungloop leasedown leasequorum hardslot repcheck rdma openfast
 CLUSTER_SCEN_4 := outtimer outback outguard outhold outopening outfailstop replfault pace downkeep downbudget holdkeep outmove ecout metrics progress full fullnonisr shipdown ecrebuild ecwhole \
@@ -947,7 +947,7 @@ test-links: $(B)/test_peerlink $(B)/test_replwire $(B)/test_fwd $(B)/test_margin
 	./$(B)/test_stagepool
 	$(MUT) --name test_stagepool --list "onepool nosignal drainactive nobytes nogive noexpire noclear activeunlocked" -- ./$(B)/test_stagepool --mutant @M@ # the planted bug must fail it
 	./$(B)/test_place
-	$(MUT) --name test_place --list "orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive loghdd mixstripe placefull takebackwhole balanceunbounded deadtarget deadlearner faulttarget faultlearner" -- ./$(B)/test_place --mutant @M@ # each planted bug must fail it
+	$(MUT) --name test_place --list "orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive loghdd mixstripe placefull takebackwhole balanceunbounded deadtarget deadlearner faulttarget faultlearner badagain balancebad" -- ./$(B)/test_place --mutant @M@ # each planted bug must fail it
 	B=$(B) tests/sim_place.sh quick # the step-by-step checker over 200 honest and 200 --classes seeds plus every planted bug (seconds); place-soak and place-mutants run weekly (tools/weekly-gate.sh)
 	./$(B)/test_sfill $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_sfill --list "fillnocheck fillfewerk fillsurvivortrust wholeearly" -- ./$(B)/test_sfill --mutant @M@ @D@) # each planted bug must fail it
@@ -1501,7 +1501,7 @@ $(B)/replwire.o: server/replwire.c server/replwire.h src/repl.h $(PLCHECK_HDR) |
 R4_CL_HDR := server/cluster_int.h server/cluster.h server/meta.h
 $(B)/ctransfer.o: server/ctransfer.c $(R4_CL_HDR) | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
-$(B)/cmove.o: server/cmove.c $(R4_CL_HDR) | $(B)
+$(B)/cmove.o: server/cmove.c $(R4_CL_HDR) server/place.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 $(B)/cset.o: server/cset.c $(R4_CL_HDR) | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
@@ -1589,10 +1589,11 @@ reconcile-mutants: $(B)/test_sreconcile $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 $(B)/test_place: tests/test_place.c $(R9_PLACE_HDR) $(B)/place.o $(B)/pout.o $(B)/balance.o $(B)/meta.o $(B)/repl.o $(B)/raft_compat.o | $(B)
 	$(CC) $(CFLAGS) -Iserver -Isrc -o $@ tests/test_place.c $(B)/place.o $(B)/pout.o $(B)/balance.o $(B)/meta.o $(B)/repl.o $(B)/raft_compat.o
 place-plan-mutants: $(B)/test_place
-	$(MUT) --name test_place --list "orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive loghdd mixstripe placefull takebackwhole balanceunbounded deadtarget deadlearner faulttarget faultlearner" -- ./$(B)/test_place --mutant @M@
+	$(MUT) --name test_place --list "orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive loghdd mixstripe placefull takebackwhole balanceunbounded deadtarget deadlearner faulttarget faultlearner badagain balancebad" -- ./$(B)/test_place --mutant @M@
 # R9 returning-server mutants (track r9-return; E28, §5.4): takebackwhole must fail ecbackafterwhole, partialdelnow must fail ecbackduring;
 # a server that dies for good while it fills a copy: targetkept, deadtarget and deadlearner must fail gonetarget; a copy
-# that fails while it is filled: faulttarget must fail movefault, faultlearner (a reset copy) resetfault
+# that fails while it is filled: faulttarget must fail movefault, faultlearner (a reset copy) resetfault;
+# badagain (the next copy goes to the same server again) badserver
 return-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	@$(if $(EC_OBJ),true,echo "return-mutants: this build has no erasure codec (NO_EC=1): ecbackduring/ecbackafterwhole skip, nothing to plant"; false)
 	$(MUT) --name return-whole --list "takebackwhole" -- env TSDB_PLACE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
@@ -1605,6 +1606,8 @@ return-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ movefault
 	$(MUT) --name return-reset --list "faultlearner" -- env TSDB_PLACE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ resetfault
+	$(MUT) --name return-bad --list "badagain" -- env TSDB_PLACE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ badserver
 # R9 operator ops mutants (server/cnode.c, track r9-ops): drainleaves must fail nodedrain, replaceclear must fail nodereplace
 ops-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
 	$(MUT) --name ops-drain --list "drainleaves" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ nodedrain

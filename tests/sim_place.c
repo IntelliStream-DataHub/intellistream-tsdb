@@ -173,6 +173,7 @@ struct sim_node {
     uint64_t last_heard_ms;
     uint32_t fault_vol;
     uint32_t fault_ticks;
+    uint32_t bad_vol; /* every copy of this volume that is put here fails at once, until the server restarts (0: none) */
     uint32_t recover_tick; /* 0: no scheduled auto-recovery */
 };
 
@@ -217,6 +218,7 @@ struct sim_cov {
     uint64_t stripe_returns;
     uint64_t log_cancels;
     uint64_t gone_cancels; /* of these: the new server was out of the cluster */
+    uint64_t bad_retries;    /* a copy went again to the only server that could take it, after the pause */
     uint64_t failed_cancels; /* and: the new copy had failed (LOCAL_FAULT) on a server that is UP */
     uint64_t op_replace;
     uint64_t op_drain;
@@ -266,6 +268,12 @@ struct sim {
     int use_classes;
     uint32_t ninflight;
     struct sim_inflight inflight[SIM_MAX_INFLIGHT];
+    struct place_bads bads; /* the Raft leader's memory of failed copies, kept as cmove.c keeps it */
+    uint32_t nfails;
+    struct sim_fail_rec {
+        uint32_t vol, node, n;
+        uint64_t inc, at_ms;
+    } fails[64]; /* the checker's own */
     uint32_t nret_cands;
     struct place_return_cand ret_cands[SIM_MAX_VOLS * (META_STRIPE_MAX + 2)];
     int mutant;
@@ -645,6 +653,7 @@ static void build_place_in(const struct sim *s, struct plan_snap *snap, struct p
     in->self_id = s->self_id;
     in->set = s->pset;
     in->mutant = (s->mutant >= 0 && s->mutant < SIM_MUT_RELEASE_NOMARK) ? s->mutant : PLACE_MUT_NONE;
+    in->bads = &s->bads;
     in->replaces = snap->nreplaces ? snap->replaces : NULL;
     in->nreplaces = snap->nreplaces;
     in->vol_sizes = snap->nvsizes ? snap->vsizes : NULL;
@@ -766,6 +775,34 @@ static const struct meta_replica *chk_failed_target(const struct meta_state *sm,
         }
     }
     return NULL;
+}
+
+/* The checker's own record of where a copy of `vol` failed on a server that has not restarted since: NULL if none */
+static struct sim_fail_rec *chk_fail_at(struct sim *s, uint32_t vol, uint32_t node)
+{
+    const struct meta_member *mb = meta_member(&s->sm, node);
+    for (uint32_t i = 0; i < s->nfails; i++)
+        if (s->fails[i].vol == vol && s->fails[i].node == node)
+            return mb && mb->incarnation == s->fails[i].inc ? &s->fails[i] : NULL;
+    return NULL;
+}
+
+/* the copy of `vol` failed on `node` (what cmove.c notes), or one has joined there (fail 0) */
+static void sim_copy_fate(struct sim *s, uint32_t vol, uint32_t node, int fail)
+{
+    struct sim_fail_rec *f = chk_fail_at(s, vol, node);
+    uint32_t n = f ? f->n : 0;
+    for (uint32_t i = 0; i < s->nfails; i++)
+        if (s->fails[i].vol == vol && s->fails[i].node == node)
+            s->fails[i--] = s->fails[--s->nfails];
+    if (!fail) {
+        place_bad_forget(&s->bads, vol, node);
+        return;
+    }
+    (void)place_bad_note(&s->bads, &s->sm, vol, node, s->pset.failstop_out_s, s->now_ms);
+    const struct meta_member *mb = meta_member(&s->sm, node);
+    if (mb && s->nfails < sizeof s->fails / sizeof s->fails[0])
+        s->fails[s->nfails++] = (struct sim_fail_rec){vol, node, n + 1, mb->incarnation, s->now_ms};
 }
 
 static int chk_is_last_isr_member(const struct meta_state *sm, uint32_t node)
@@ -1869,6 +1906,33 @@ static void check_place_output(struct sim *s, const struct place_in *in, const s
             int urgent = p->margin <= 0;
             uint32_t forced = p->other_node ? chk_forced_target(in, p->other_node) : 0;
             uint64_t vbytes = chk_vol_bytes(in, p->volume);
+            /* D-41: never where a copy of the volume failed a moment ago (failstop_out_s, doubled for each failure in a
+             * row, an hour at most), and after that only if no other server can take it (catches badagain). */
+            const struct sim_fail_rec *fr = chk_fail_at(s, p->volume, p->node);
+            if (fr) {
+                uint64_t pause_s = in->set.failstop_out_s;
+                for (uint32_t k = 1; k < fr->n && pause_s < 3600; k++)
+                    pause_s *= 2;
+                if (pause_s > 3600)
+                    pause_s = 3600;
+                if (in->mono_ms < fr->at_ms + pause_s * 1000) {
+                    sim_fail(s, "REPLICA_ADD of vol %" PRIu32 " to node %" PRIu32 ", where its copy failed %" PRIu64
+                                " ms ago (%" PRIu32 " in a row, pause %" PRIu64 " s)",
+                             p->volume, p->node, in->mono_ms - fr->at_ms, fr->n, pause_s);
+                    return;
+                }
+                for (uint32_t mi = 0; mi < nm && !forced; mi++) {
+                    const struct meta_member *mb = &sm->members[mi];
+                    if (mb->id == p->other_node || meta_replica(v, mb->id) || chk_fail_at(s, p->volume, mb->id) ||
+                        !chk_member_placeable(s, in, mb, pend_gone, mi) ||
+                        (s->use_classes && !chk_member_log_elig(in, mb, vbytes, NULL, NULL)))
+                        continue;
+                    sim_fail(s, "REPLICA_ADD of vol %" PRIu32 " to node %" PRIu32 ", where its copy failed, with node "
+                                "%" PRIu32 " able to take it", p->volume, p->node, mb->id);
+                    return;
+                }
+                s->cov.bad_retries++;
+            }
             int target_fast = 1;
             if (s->use_classes) {
                 enum chk_elig_err err = CHK_ELIG_OK;
@@ -1894,7 +1958,7 @@ static void check_place_output(struct sim *s, const struct place_in *in, const s
                             continue;
                         const struct meta_member *mb = &sm->members[mi];
                         if (!chk_member_placeable(s, in, mb, pend_gone, mi) || mb->id == p->other_node ||
-                            meta_replica(v, mb->id))
+                            meta_replica(v, mb->id) || chk_fail_at(s, p->volume, mb->id))
                             continue;
                         int cf = 0;
                         if (chk_member_log_elig(in, mb, vbytes, &cf, NULL) && cf) {
@@ -1945,6 +2009,8 @@ static void check_place_output(struct sim *s, const struct place_in *in, const s
                         if (!chk_member_placeable(s, in, mb, pend_gone, mi) || mb->id == p->other_node)
                             continue;
                         if (meta_replica(v, mb->id))
+                            continue;
+                        if (chk_fail_at(s, p->volume, mb->id))
                             continue;
                         if (s->use_classes) {
                             int cf = 0;
@@ -3329,9 +3395,11 @@ static void sim_step_volumes_isr(struct sim *s)
                 v = &s->sm.volumes[vi];
                 if (res[0] == META_OK) {
                     s->cov.log_moves++;
+                    sim_copy_fate(s, v->number, rep_new, 0);
                     /* Clear local fault on old node if it was replaced for that volume. */
                     struct sim_node *on = sim_node_by_id(s, rep_old);
                     if (on && on->fault_vol == v->number) {
+                        sim_copy_fate(s, v->number, rep_old, 1);
                         on->fault_vol = 0;
                         on->fault_ticks = 0;
                     }
@@ -3835,6 +3903,9 @@ static void deliver_inflight(struct sim *s)
                     sv->log_move_rem_mb = (uint32_t)(sv->bytes_mb / 4 + 200);
                 sim_trace(s, "applied REPLICA_ADD vol=%" PRIu32 " node=%" PRIu32 " replaces=%" PRIu32 " margin=%d",
                           p->volume, p->node, p->other_node, p->margin);
+                struct sim_node *bn = sim_node_by_id(s, p->node);
+                if (bn && bn->bad_vol == p->volume && bn->fault_vol == 0)
+                    bn->fault_vol = p->volume, bn->fault_ticks = 1; /* fails here like the one before */
             } else if (p->kind == PLACE_PROP_STRIPE_SET) {
                 struct sim_vol *sv = sim_vol_by_num(s, p->volume);
                 const struct meta_volume *v = meta_volume(&s->sm, p->volume);
@@ -3864,8 +3935,12 @@ static void deliver_inflight(struct sim *s)
                 s->cov.gone_cancels += !p->is_return && p->reason != META_DOWN_FAULT;
                 s->cov.failed_cancels += p->reason == META_DOWN_FAULT;
                 struct sim_node *bn = sim_node_by_id(s, p->node);
-                if (bn && bn->fault_vol == p->volume) /* the failed copy is gone with its place in the record */
+                if (bn && bn->fault_vol == p->volume) { /* the failed copy is gone with its place in the record */
+                    sim_copy_fate(s, p->volume, p->node, 1);
                     bn->fault_vol = bn->fault_ticks = 0;
+                    if (p->volume % 2) /* a disk that is bad for good */
+                        bn->bad_vol = p->volume;
+                }
                 sim_trace(s, "applied MOVE_CANCEL vol=%" PRIu32 " from=%" PRIu32 " cancel_learner=%" PRIu32, p->volume,
                           p->other_node, p->node);
             } else if (p->kind == PLACE_PROP_STRIPE_WHOLE) {
@@ -3916,6 +3991,7 @@ static void sim_step_heartbeats(struct sim *s)
             const struct meta_member *mb = meta_member(&s->sm, s->nodes[i].id);
             if (s->nodes[i].alive && !s->nodes[i].destroyed && !s->nodes[i].opening && mb && mb->state < META_OUT) {
                 s->self_id = s->nodes[i].id;
+                s->bads.n = s->nfails = 0; /* a new Raft leader knows of none: it may try once more */
                 break;
             }
         }
@@ -4442,6 +4518,7 @@ static void sim_step_events(struct sim *s, uint32_t total_ticks)
         if (!n->alive && !n->destroyed && n->recover_tick > 0 && s->tick >= n->recover_tick) {
             n->alive = 1;
             n->incarnation++;
+            n->bad_vol = 0;
             n->recover_tick = 0;
             n->failstop_beat = 0;
             /* Repair any failed disks on restart (fresh empty store if lost; in --classes mode keep META_STORE_UP
@@ -5018,6 +5095,7 @@ static int run_seed(uint64_t seed, uint32_t ticks, int mutant, const char *mutan
         /* 5. Feed real pout_plan -> place_plan -> balance_plan and check every output. */
         struct plan_snap snap;
         struct place_in in;
+        place_bad_prune(&s->bads, &s->sm, s->now_ms); /* as cmove_duty does, before each round of the planner */
         build_place_in(s, &snap, &in);
         struct place_out out;
         place_out_init(&out);
@@ -5077,6 +5155,7 @@ static int run_seed(uint64_t seed, uint32_t ticks, int mutant, const char *mutan
         total_cov->log_cancels += s->cov.log_cancels;
         total_cov->gone_cancels += s->cov.gone_cancels;
         total_cov->failed_cancels += s->cov.failed_cancels;
+        total_cov->bad_retries += s->cov.bad_retries;
         total_cov->op_replace += s->cov.op_replace;
         total_cov->op_drain += s->cov.op_drain;
         total_cov->op_destroyed += s->cov.op_destroyed;

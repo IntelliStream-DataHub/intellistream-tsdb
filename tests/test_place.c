@@ -1343,6 +1343,124 @@ static void test_gone_while_filling(void)
     meta_free(&sm);
 }
 
+/* what place_plan makes of `in` for volume 1's one log replica that needs a new home: its new server, 0 for none */
+static uint32_t planned_target(const struct place_in *in)
+{
+    struct place_out out;
+    uint32_t node = 0;
+    place_out_init(&out);
+    place_plan(in, &out);
+    for (uint32_t i = 0; i < out.nprops; i++)
+        if (out.props[i].kind == PLACE_PROP_REPLICA_ADD && out.props[i].volume == 1)
+            node = out.props[i].node;
+    place_out_free(&out);
+    return node;
+}
+
+/* 10c. A server where a copy of the volume has failed (Specular's D-41): the last choice, none while its pause lasts, and
+ * the pause doubles with each failure in a row (mutant `badagain`). The balancer: test_balance (`balancebad`). */
+static void test_bad_server(void)
+{
+    struct meta_state sm;
+    struct place_member pm[5];
+    struct meta_entry e;
+    int res[4] = {0};
+    uint32_t reps[3] = {1, 2, 3}, isr12[2] = {1, 2};
+    init_cluster_state(&sm, 5, NULL, pm, 2);
+    add_vol(&sm, 1, "bad", reps, 3, 0, 0, NULL);
+    set_isr(&sm, 1, isr12, 2);
+    set_member_state(&sm, 3, META_DOWN);
+    set_member_state(&sm, 3, META_OUT);
+    struct place_bads *t = calloc(1, sizeof *t);
+    CHECK(t != NULL, "out of memory");
+    if (!t)
+        return;
+    struct place_in in = make_in(&sm, pm, 5);
+    in.bads = t;
+    in.mono_ms = 1000000;
+    CHECK(planned_target(&in) == 4, "with no failure noted node 4 is the first choice");
+
+    /* the pause: failstop_out_s, doubled up to an hour */
+    static const uint32_t pause[] = {60, 120, 240, 480, 960, 1920, 3600, 3600};
+    for (uint32_t i = 0; i < sizeof pause / sizeof pause[0]; i++) {
+        const struct place_bad *b = place_bad_note(t, &sm, 1, 4, 60, in.mono_ms);
+        CHECK(t->n == 1 && b->fails == i + 1 && b->until_ms == in.mono_ms + pause[i] * 1000ull,
+              "failure %u: a pause of %" PRIu64 " ms, want %u s", i + 1, b->until_ms - in.mono_ms, pause[i]);
+    }
+    CHECK(planned_target(&in) == 5, "node 4 has just failed: node 5 is next");
+    in.mono_ms += 3600 * 1000;
+    CHECK(place_bad_rank(t, 1, 4, in.mono_ms - 1) == PLACE_BAD_PAUSED &&
+              place_bad_rank(t, 1, 4, in.mono_ms) == PLACE_BAD_LAST &&
+              place_bad_rank(t, 2, 4, in.mono_ms) == PLACE_BAD_NONE &&
+              place_bad_rank(NULL, 1, 4, in.mono_ms) == PLACE_BAD_NONE,
+          "ranks at the end of the pause, of another volume, and with no table");
+    CHECK(planned_target(&in) == 5, "node 4's pause is over: still node 5, where nothing failed");
+
+    /* node 5 only busy with another copy: worth the wait; node 5 failed too: the one whose pause is over */
+    uint32_t reps2[2] = {1, 2}, isr1[1] = {1};
+    uint32_t max = sm.set.rebuild_max;
+    sm.set.rebuild_max = 1;
+    add_vol(&sm, 2, "busy", reps2, 2, 0, 0, NULL);
+    set_isr(&sm, 2, isr1, 1);
+    meta_entry_init(&e);
+    meta_op_replica_add(&e, 2, meta_volume(&sm, 2)->epoch, 5, 4242, 2);
+    CHECK(apply_entry(&sm, &e, res, 4) == META_OK && res[0] == META_OK, "volume 2 moves to node 5");
+    in = make_in(&sm, pm, 5);
+    in.bads = t;
+    in.mono_ms = 1000000 + 3600 * 1000;
+    CHECK(planned_target(&in) == 0, "node 5 fills another copy, and node 4 failed: must wait for node 5");
+    sm.set.rebuild_max = max;
+    (void)place_bad_note(t, &sm, 1, 5, 60, in.mono_ms);
+    CHECK(planned_target(&in) == 4, "node 5 has just failed, node 4 an hour ago: node 4 again");
+    (void)place_bad_note(t, &sm, 1, 4, 60, in.mono_ms);
+    CHECK(planned_target(&in) == 0, "both have just failed: nobody yet");
+    in.mono_ms += 60 * 1000;
+    CHECK(planned_target(&in) == 5, "node 5's pause ends first");
+
+    /* node replace: its server and no other, but not again and again either */
+    struct place_replace rp = {.old_node = 3, .new_node = 4};
+    in.replaces = &rp, in.nreplaces = 1;
+    CHECK(planned_target(&in) == 0, "node 4 replaces node 3, and volume 1 has just failed there: must wait");
+    in.mono_ms += 3600 * 1000;
+    CHECK(planned_target(&in) == 4, "node 4 replaces node 3: tried again after the pause");
+    in.replaces = NULL, in.nreplaces = 0;
+
+    /* forgotten: a copy joined there; the server restarted; the volume is gone; six hours, but not while a copy fills */
+    place_bad_forget(t, 1, 5);
+    CHECK(t->n == 1 && place_bad_rank(t, 1, 5, in.mono_ms) == PLACE_BAD_NONE, "a copy joined on node 5");
+    (void)place_bad_note(t, &sm, 77, 4, 60, in.mono_ms);
+    place_bad_prune(t, &sm, in.mono_ms);
+    CHECK(t->n == 1 && t->e[0].volume == 1 && t->e[0].node == 4, "volume 77 is gone, volume 1 on node 4 is not");
+    uint64_t last = t->e[0].last_ms;
+    place_bad_prune(t, &sm, last + 6 * 3600 * 1000ull - 1);
+    CHECK(t->n == 1, "forgotten before six hours");
+    meta_entry_init(&e);
+    meta_op_replica_add(&e, 1, meta_volume(&sm, 1)->epoch, 4, 4343, 3);
+    CHECK(apply_entry(&sm, &e, res, 4) == META_OK && res[0] == META_OK, "volume 1 moves to node 4");
+    place_bad_prune(t, &sm, last + 6 * 3600 * 1000ull);
+    CHECK(t->n == 1, "forgotten while the next copy fills: its failure would count as the first");
+    meta_entry_init(&e);
+    meta_op_replica_remove(&e, 1, meta_volume(&sm, 1)->epoch, 4);
+    CHECK(apply_entry(&sm, &e, res, 4) == META_OK && res[0] == META_OK, "the move is cancelled");
+    place_bad_prune(t, &sm, last + 6 * 3600 * 1000ull);
+    CHECK(t->n == 0, "remembered after six hours");
+    (void)place_bad_note(t, &sm, 1, 4, 60, in.mono_ms);
+    for (uint32_t i = 0; i < sm.nmembers; i++)
+        sm.members[i].incarnation += sm.members[i].id == 4;
+    place_bad_prune(t, &sm, in.mono_ms);
+    CHECK(t->n == 0, "remembered although node 4 has restarted");
+
+    /* a full table: the oldest failure makes room */
+    for (uint32_t i = 0; i < PLACE_BADS_MAX + 3; i++)
+        (void)place_bad_note(t, &sm, 100 + i, 5, 60, 5000 + i);
+    CHECK(t->n == PLACE_BADS_MAX && place_bad_rank(t, 102, 5, 5000) == PLACE_BAD_NONE &&
+              place_bad_rank(t, 103, 5, 5000) == PLACE_BAD_PAUSED &&
+              place_bad_rank(t, 100 + PLACE_BADS_MAX + 2, 5, 5000) == PLACE_BAD_PAUSED,
+          "a full table keeps the newest failures");
+    free(t);
+    meta_free(&sm);
+}
+
 /* 11. Pure greedy balancer (r9-balance; D19, §3.2, §6.2, E9, E51):
  *   (a) 5-node cluster with 18 replicas=3 volumes gains 6th node -> moves bounded by 5% concurrent,
  *       add-before-drop only (never REPLICA_REMOVE), converges to exact 9 per node & balanced leaders;
@@ -1388,6 +1506,17 @@ static void test_balance(void)
               !sum.rebuild_busy,
           "bal(a): summary mismatch (tot=%u maxp=%u maxc=%u log=%u over=%u busy=%u)", sum.total_pos, sum.max_plan,
           sum.max_conc, sum.log_moves, sum.over_cap, sum.rebuild_busy);
+
+    /* D-41: every volume has failed on node 6 before: an even count is not worth another try (mutant `balancebad`) */
+    struct place_bads *bads = calloc(1, sizeof *bads);
+    for (uint32_t i = 0; bads && i < sm.nvolumes; i++)
+        (void)place_bad_note(bads, &sm, sm.volumes[i].number, 6, 1, 1);
+    in.bads = bads;
+    balance_plan_summary(&in, &sum);
+    CHECK(bads && in.mono_ms > 1001 && sum.log_moves == 0 && !sum.rebuild_busy,
+          "bal(a): %u log moves planned to a server where every copy has failed", sum.log_moves);
+    in.bads = NULL;
+    free(bads);
 
     /* Drive balance_plan rounds to convergence, checking 5% concurrent cap and add-before-drop on every step. */
     uint32_t total_log_emitted = 0;
@@ -2084,6 +2213,7 @@ int main(int argc, char **argv)
     test_r13_capability_class_and_fill();
     test_r9_return();
     test_gone_while_filling();
+    test_bad_server();
     test_balance();
     test_r10_converting();
     test_scale_100nodes_1000vols();

@@ -12316,6 +12316,7 @@ static void admin_balance(struct conn *c, uint32_t reqid, struct rd *r)
         .nvol_logs = nvl,
         .return_cands = g_ret_cands,
         .nreturn_cands = (uint32_t)g_nret_cands,
+        .bads = cmove_bads(),
     };
     fill_place_settings(&in.set);
 
@@ -12488,6 +12489,7 @@ static uint32_t pick_alt_compute_node(const struct meta_volume *v, uint32_t excl
 {
     uint32_t best = 0;
     uint32_t best_holds = UINT32_MAX;
+    int best_bad = 0;
     for (uint32_t i = 0; i < C.sm.nmembers; i++) {
         const struct meta_member *mb = &C.sm.members[i];
         if (mb->id == exclude || mb->state != META_UP || !(mb->flags & META_MF_VOLUMES_OK))
@@ -12498,13 +12500,18 @@ static uint32_t pick_alt_compute_node(const struct meta_volume *v, uint32_t excl
             continue;
         if (!cl_member_log_ok(mb->id, now, NULL))
             continue;
+        int bad = (int)place_bad_rank(cmove_bads(), v->number, mb->id, now / MS); /* as the planner (D-41) */
+        if (bad == PLACE_BAD_PAUSED)
+            continue;
         uint32_t holds = 0;
         for (uint32_t vi = 0; vi < C.sm.nvolumes; vi++)
             if (meta_replica(&C.sm.volumes[vi], mb->id))
                 holds++;
-        if (holds < best_holds || (holds == best_holds && mb->id < best)) {
+        if (!best || bad < best_bad ||
+            (bad == best_bad && (holds < best_holds || (holds == best_holds && mb->id < best)))) {
             best = mb->id;
             best_holds = holds;
+            best_bad = bad;
         }
     }
     return best;
@@ -12787,6 +12794,7 @@ static void place_duty(uint64_t now)
         .nvol_logs = nvl,
         .return_cands = g_ret_cands,
         .nreturn_cands = (uint32_t)g_nret_cands,
+        .bads = cmove_bads(),
         .balance_apply = (uint8_t)(C.balance_override != 0),
         .balance_gate = (uint8_t)(!C.balance_armed && !C.balance_override),
     };

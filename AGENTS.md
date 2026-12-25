@@ -1893,7 +1893,10 @@ cgroup, so `nice` does not keep your work out of its way.
     in `test_place`), else the volume stayed a copy short for ever (`test_cluster gonetarget`; mutants `targetkept` in
     `test_pout`, `deadtarget deadlearner` in `test_place`, the first two in `sim_place` as well, all three in
     `make return-mutants`). A move whose new copy has been LOCAL_FAULT for `failstop_out_s` is cancelled the same way
-    (D-37; mutant `faulttarget`, `test_cluster movefault`), and a DAMAGED one is reset by `cheal.c` and the move goes on
+    (D-37; mutant `faulttarget`, `test_cluster movefault`), the Raft leader remembers the pair (volume, server) in `g_bads`
+    (`cmove.c`, not in the record; rules in `place.c` `place_bad_*`, `place_in.bads`; D-41: another server while there is one,
+    else again after a pause that doubles; a new caller that picks a log target by itself must ask `place_bad_rank`;
+    `test_cluster badserver`, mutants `badagain balancebad`), and a DAMAGED one is reset by `cheal.c` and the move goes on
     with the new copy (mutant `healskipmove`, `test_cluster movedamaged`). A third copy that is lost while the move
     waits to shrink the ISR (D-18): lost for good, `cmove.c`'s `shrink_min` does not wait for it (never below the
     volume's `min_isr`, but for a cancel that gives up a damaged or lost copy; mutants `movekeeplost movecancelsmall`); damaged and out of the ISR, `cheal.c` resets it once the copy that moves

@@ -706,9 +706,28 @@ and a damaged one is reset; both left a copy alone that was itself part of a mov
 that has reported `LOCAL_FAULT` for `failstop_out_s` now ends the move like a server that is gone
 (`place_cancel_gone`, reason `META_DOWN_FAULT`), and the old member's place is planned again. A `DAMAGED` one is reset
 by `cheal.c` as if it were no part of a move: the record keeps its `replaces`, and `cmove.c` goes on with the new
-copy. The planner does not remember where a copy failed, so it may pick the same server again; a server whose disk is
-bad is left out by its disk's state. `test_cluster movefault movedamaged`, `test_place`, `sim_place`; mutants
-`faulttarget healskipmove`.
+copy. `test_cluster movefault movedamaged`, `test_place`, `sim_place`; mutants `faulttarget healskipmove`.
+
+**Where a copy has failed** (Specular's D-41). Nothing in the record says where the cancelled move failed, so the planner,
+which picks the same server for the same input, took the same one again: one server with a bad directory, and the volume
+stayed a copy short with other servers free, with a new move every few seconds. The Raft leader now remembers the
+pair (volume, server) in `g_bads` (`cmove.c`; the rules are pure functions in `place.c`, so that `sim_place` runs the
+same ones), and gives it to the planner as `place_in.bads`:
+
+- Noted: when a move is cancelled, by the planner or an operator, while its new copy is at `LOCAL_FAULT`; and when a
+  move has taken a volume off a copy that has failed, because the balancer would bring it back there.
+- While another server can take the copy it gets it, whatever else speaks for the failed one, also when it has to finish
+  other copies first (`rebuild_max`). With no other, the same server is tried again after a pause: `failstop_out_s`,
+  doubled for each failure in a row, an hour at most. `node replace OLD NEW` names its server, so only the pause counts.
+- `balance_plan` never picks such a pair, `dev_fast_rebuild_duty` picks as the planner does, and `cmove_start_auto` refuses
+  a pair in its pause. `cluster volume move --to` goes where the operator says. Initial placement needs no rule: the number
+  of a new volume was never used before.
+- Forgotten: when a copy of the volume joins there, when the server restarts (its incarnation), when the volume is
+  gone, and six hours after the last failure. The table has 256 entries, the oldest makes room.
+- It is not in the metadata record: a new Raft leader starts with an empty table and may try each server once more.
+
+STATUS lists the pairs under the moves. `test_cluster badserver`, `test_place`, `sim_place`; mutants `badagain
+balancebad`.
 
 `tsdb cluster node replace OLD NEW` (`server/cnode.c`, `META_OP_NODE_REPLACE` persisting `replaced_by` across Raft
 failover) assigns OLD's positions to NEW directly while holding OLD: filled once, by 1x copy where OLD's chunks are

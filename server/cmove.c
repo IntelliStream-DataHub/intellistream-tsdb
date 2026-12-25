@@ -52,6 +52,12 @@
  * A cancel waits as well while the ISR without a good b would be below min_isr (shrink_min; test_cluster movecancelmin,
  * mutant movecancelsmall). `--cancel --force` is the operator's word that it may (movecancelforce).
  *
+ * Where a copy has failed (g_bads, place.h; Specular's D-41): a new copy that fails (LOCAL_FAULT) while its server stays up
+ * ends its move, and the volume is planned again. Nothing in the record says where it failed, and the planner took the
+ * same server again and again. So the pair is noted here when such a move is cancelled, and when a move has taken a
+ * volume off a copy that has failed (the balancer would bring it back). The planner and the balancer read the table;
+ * an operator's move goes where it is told to. The table is this Raft leader's own and starts empty with each term.
+ *
  * Crash points (crashpt.h): move-added when this Raft leader first sees the move's REPLICA_ADD applied, move-shrunk
  * when it first sees A out of the ISR, before its REMOVE is proposed.
  *
@@ -90,6 +96,7 @@
 #include "../client/tsdb_crypto.h"
 #include "cluster_int.h"
 #include "crashpt.h"
+#include "place.h"
 
 #define MS UINT64_C(1000000)
 #define STEP_NS (1000 * MS) /* each step's command or proposal again while its condition holds */
@@ -146,6 +153,7 @@ struct mv {
     uint32_t min_isr;   /* the ISR's size before b joined (have_min: known) */
     int have_min, joined, mine, cancel, said_added, said_shrunk, said_lost, said_wait, step;
     int force;    /* a cancel that may leave fewer than min_isr members in the ISR (`--cancel --force`) */
+    int a_failed; /* a's copy was at LOCAL_FAULT when it was removed */
     int seen; /* the record has shown the move (b with `replaces` a and rid): only then does its absence end it */
     const char *why;    /* the transfer's last reason not to start, said once */
     char wait[320];     /* why the move waits with the old copy in place (keep_out, STATUS); "": it does not */
@@ -155,7 +163,8 @@ struct mv {
 };
 static struct mv g_mv[64];
 static uint32_t g_nmv;
-static uint64_t g_term; /* the Raft term g_mv belongs to */
+static uint64_t g_term; /* the Raft term g_mv and g_bads belong to */
+static struct place_bads g_bads; /* where a copy of a volume has failed (place.h) */
 static atomic_ulong n_started, n_done, n_cancelled;
 
 /* TSDB_CMOVE_TEST: hold_shrink=PATH (test_cluster movelag): the shrink step waits while PATH exists, so a test can make
@@ -195,6 +204,16 @@ static int shrink_held(void)
 {
     test_read();
     return T.hold && access(T.hold, F_OK) == 0;
+}
+
+/* 1 on the Raft leader, whose tables are those of its term: they start empty with it, the record says what is running */
+static int own_term(void)
+{
+    uint64_t term = cl_leading() ? cl_term() : 0;
+    if (term != g_term)
+        g_nmv = 0, g_bads.n = 0;
+    g_term = term;
+    return term != 0;
 }
 
 static uint64_t since(uint64_t now, uint64_t t) { return now > t ? now - t : 0; }
@@ -258,6 +277,22 @@ static void remove_member(const struct meta_volume *v, uint32_t node)
     meta_entry_init(&e);
     meta_op_replica_remove(&e, v->number, v->epoch, node);
     (void)cl_propose(&e); /* frees e; refused or lost: the next second proposes again while the condition holds */
+}
+
+/* 1 if the copy of v on `node` reports now that it has failed */
+static int copy_failed(const struct meta_volume *v, uint32_t node, uint64_t now)
+{
+    const struct meta_replica *rp = meta_replica(v, node);
+    uint64_t rid = 0;
+    return rp && cl_vol_health(node, v->number, now, &rid) == CL_HEALTH_LOCAL_FAULT &&
+           (!rid || !rp->rid || rid == rp->rid);
+}
+
+static void note_bad(uint32_t vol, uint32_t node, uint64_t now)
+{
+    const struct place_bad *b = place_bad_note(&g_bads, cl_meta(), vol, node, cl_meta()->set.failstop_out_s, now / MS);
+    cl_say("volume %" PRIu32 ": its copy failed on node %" PRIu32 " (%" PRIu32 " in a row): another node gets it, or this "
+           "one again in %" PRIu64 " s if there is no other", vol, node, b->fails, (b->until_ms - b->last_ms) / 1000);
 }
 
 /* 1 if rp's copy does not come back by itself: its server is out of the cluster, or the copy has failed for as long as
@@ -594,18 +629,16 @@ static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
     }
     wait_over(m);
     m->sent_ns = now;
+    m->a_failed = out == m->a && copy_failed(v, out, now);
     remove_member(v, out);
 }
 
 void cmove_duty(uint64_t now)
 {
-    if (!cl_leading() || cl_term() != g_term) {
-        g_nmv = 0; /* deposed, or a new term: the record says what is running */
-        g_term = cl_leading() ? cl_term() : 0;
-        if (!g_term)
-            return;
-    }
+    if (!own_term())
+        return;
     const struct meta_state *sm = cl_meta();
+    place_bad_prune(&g_bads, sm, now / MS);
     for (uint32_t i = 0; i < g_nmv;) { /* moves that ended (the record has no `replaces` now, or another one) */
         const struct meta_volume *v = meta_volume(sm, g_mv[i].vol);
         const struct meta_replica *in = v ? moving_in(v) : NULL;
@@ -638,6 +671,11 @@ void cmove_duty(uint64_t now)
             atomic_fetch_add_explicit(!a_member && b_member ? &n_done : &n_cancelled, 1, memory_order_relaxed);
         cl_say("volume %" PRIu32 ": move from node %" PRIu32 " to node %" PRIu32 " %s after %" PRIu64 " ms", m->vol,
                m->a, m->b, how, since(now, m->t0) / MS);
+        if (v && m->seen && !a_member && b_member) {
+            place_bad_forget(&g_bads, m->vol, m->b);
+            if (m->a_failed) /* nothing else keeps the balancer from bringing the copy back */
+                note_bad(m->vol, m->a, now);
+        }
         *m = g_mv[--g_nmv];
     }
     for (uint32_t i = 0; i < sm->nvolumes; i++) {
@@ -731,6 +769,7 @@ void cmove_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n)
         return;
     }
     uint64_t now = cl_now_ns();
+    (void)own_term(); /* a cancel right after an election must not be forgotten with the old term's moves */
     int cancel = (flags & CLUSTER_MOVE_CANCEL) != 0, force = (flags & CLUSTER_MOVE_FORCE) != 0;
     char what[112];
     snprintf(what, sizeof what, "%smove of volume %" PRIu32 " from node %" PRIu32 " to node %" PRIu32,
@@ -762,6 +801,8 @@ void cmove_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n)
             reply(conn, reqid, CLUSTER_ERR_RETRY, "%s: too many moves under way", what);
             return;
         }
+        if (!m->cancel && copy_failed(v, to, now)) /* the operator was quicker than the planner */
+            note_bad(vol, to, now);
         m->cancel = 1, m->sent_ns = 0, m->said_shrunk = 0, m->seen = 1; /* the record shows it (checked above) */
         m->force |= force;
         cl_say("volume %" PRIu32 ": %s by the operator%s (step %s)", vol, what, force ? " with --force" : "",
@@ -788,12 +829,8 @@ void cmove_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n)
 
 const char *cmove_start_auto(uint32_t vol, uint32_t from, uint32_t to, uint64_t now)
 {
-    if (!cl_leading())
+    if (!own_term())
         return "not the Raft leader";
-    if (cl_term() != g_term) {
-        g_nmv = 0;
-        g_term = cl_term();
-    }
     const struct meta_volume *v = meta_volume(cl_meta(), vol);
     if (!v)
         return "no such volume";
@@ -801,6 +838,9 @@ const char *cmove_start_auto(uint32_t vol, uint32_t from, uint32_t to, uint64_t 
         return "not a replicated volume";
     if (from == to)
         return "the same node twice";
+    if (place_mutant_env() != PLACE_MUT_BAD_AGAIN &&
+        place_bad_rank(&g_bads, vol, to, now / MS) == PLACE_BAD_PAUSED) /* for callers that do not ask the planner */
+        return "a copy of the volume failed on the new node a short while ago";
     int rc = META_OK;
     uint64_t rid = 0;
     const char *no = mv_propose_add(v, from, to, now, 1, &rc, &rid);
@@ -813,12 +853,8 @@ const char *cmove_start_auto(uint32_t vol, uint32_t from, uint32_t to, uint64_t 
 
 const char *cmove_cancel_auto(uint32_t vol, uint32_t from, uint32_t to, uint64_t now, const char *why)
 {
-    if (!cl_leading())
+    if (!own_term())
         return "not the Raft leader";
-    if (cl_term() != g_term) {
-        g_nmv = 0;
-        g_term = cl_term();
-    }
     const struct meta_volume *v = meta_volume(cl_meta(), vol);
     if (!v || v->kind != META_VOL_REPLICATED || !v->nhist)
         return "no such replicated volume";
@@ -832,6 +868,8 @@ const char *cmove_cancel_auto(uint32_t vol, uint32_t from, uint32_t to, uint64_t
         return "too many moves under way";
     if (m->cancel && m->a == from && m->b == to && m->rid == in->rid)
         return NULL; /* already cancelling */
+    if (copy_failed(v, to, now))
+        note_bad(vol, to, now);
     m->a = from;
     m->b = to;
     m->rid = in->rid;
@@ -844,6 +882,8 @@ const char *cmove_cancel_auto(uint32_t vol, uint32_t from, uint32_t to, uint64_t
     return NULL;
 }
 
+const struct place_bads *cmove_bads(void) { return own_term() ? &g_bads : NULL; }
+
 size_t cmove_status(char *out, size_t n, uint64_t now)
 {
     size_t o = 0;
@@ -854,6 +894,16 @@ size_t cmove_status(char *out, size_t n, uint64_t now)
         int l = snprintf(out + o, n - o, "move volume %" PRIu32 " node %" PRIu32 " -> node %" PRIu32 "%s: %s, %" PRIu64
                          " s%s%s\n", m->vol, m->a, m->b, m->cancel ? " (cancelling)" : "", step_name[m->step],
                          since(now, m->t0) / (1000 * MS), m->wait[0] ? ", waits: " : "", m->wait);
+        if (l < 0)
+            break;
+        o += (size_t)l < n - o ? (size_t)l : n - o - 1;
+    }
+    for (uint32_t i = 0; cl_leading() && i < g_bads.n && o + 1 < n; i++) {
+        const struct place_bad *b = &g_bads.e[i];
+        uint64_t ms = now / MS;
+        int l = snprintf(out + o, n - o, "copy of volume %" PRIu32 " failed on node %" PRIu32 " (%" PRIu32
+                         " in a row): not placed there again for %" PRIu64 " s, then only if no other node can take it\n",
+                         b->volume, b->node, b->fails, b->until_ms > ms ? (b->until_ms - ms + 999) / 1000 : 0);
         if (l < 0)
             break;
         o += (size_t)l < n - o ? (size_t)l : n - o - 1;

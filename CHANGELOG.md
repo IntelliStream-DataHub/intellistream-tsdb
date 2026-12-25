@@ -168,6 +168,13 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   bad for example, the cluster went on waiting for it as long as the server itself was up, and the volume stayed a copy
   short until somebody stepped in. After `failstop_out_s` (one minute) another server now gets the copy, as for
   any other copy that fails (found in a review with Specular).
+- **The cluster could try to copy a volume to the same broken server for ever** (clusters, 0.11.0 to 0.13.0). When a
+  volume needs a new copy, the cluster picks the server that suits best. If the copy failed there, because the disk is
+  bad for example, it picked that server again, every few seconds, although others were free, and the volume stayed a
+  copy short. It now remembers where a copy of a volume has failed and takes another server. If there is no other, it
+  tries the same one again after a minute, then two, then four, up to an hour. `tsdb cluster status` shows such servers;
+  `tsdb cluster volume move` still goes where you send it, and a restart of the server clears its record (found in a
+  review with Specular).
 - **`tsdb cluster node hold` did not cover a copy that failed** (clusters, 0.11.0 to 0.13.0). While an operator holds a
   server, for maintenance say, the cluster must not move its copies away. It did so all the same for a copy that had
   reported a failure for a minute. It now waits for the end of the hold.

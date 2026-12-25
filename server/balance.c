@@ -668,6 +668,13 @@ static void sort_mi_asc_by(uint32_t *arr, uint32_t n, const uint32_t *key)
     }
 }
 
+/* 1 if a copy of `v` has failed on `node` (place.h, D-41): an even count of copies is not worth another one there */
+static int bal_bad(const struct place_in *in, const struct meta_volume *v, uint32_t node)
+{
+    return in->mutant != PLACE_MUT_BALANCE_BAD &&
+           place_bad_rank(in->bads, v->number, node, in->mono_ms) != PLACE_BAD_NONE;
+}
+
 static void balance_run(const struct place_in *in, struct place_out *out, struct balance_summary *sum)
 {
     if (sum)
@@ -1117,6 +1124,8 @@ static void balance_run(const struct place_in *in, struct place_out *out, struct
                                     continue;
                                 if (vbytes > 0 && !place_member_log_ok(in, &sm->members[dmi], vbytes, NULL))
                                     continue;
+                                if (bal_bad(in, v, sm->members[dmi].id))
+                                    continue;
                                 int rack_imp = 0;
                                 if (in->mutant != PLACE_MUT_RACK_IGNORED) {
                                     int32_t rd = rack_id[dmi];
@@ -1251,6 +1260,8 @@ static void balance_run(const struct place_in *in, struct place_out *out, struct
                                     continue;
                                 uint64_t vbytes = vol_bytes[vi];
                                 if (vbytes > 0 && !place_member_log_ok(in, &sm->members[dmi], vbytes, NULL))
+                                    continue;
+                                if (bal_bad(in, v, sm->members[dmi].id))
                                     continue;
 
                                 int rack_imp = 0;
