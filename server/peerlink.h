@@ -507,6 +507,7 @@ enum {
     PL_MUT_RDMA_GONOBYTE = 43,    /* an acceptor whose upgrade failed in UP_A_WAIT_GO closes without the failure byte */
     PL_MUT_RDMA_EAGERREDIAL = 44, /* a connection that ended before it was up resets the redial gap */
     PL_MUT_RDMA_SAYALL = 45,      /* every refused upgrade writes its lines */
+    PL_MUT_UPSTATLEAK = 46,       /* a link going down leaves its peerlink's own gauge (pl_stats.up_check) as it was */
 };
 /* Queues any frame type (a link's own ones too) on an open link, for the tests that play a peer that holds the secret
  * and misbehaves. */

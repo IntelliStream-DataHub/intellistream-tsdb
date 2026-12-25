@@ -5165,6 +5165,10 @@ static void *nemesis_thread(void *arg)
                         eio_problems++;
                         fprintf(stderr, "  after EIO on %s, a file of a store, the server stopped: only the store is "
                                 "to fail\n", failed);
+                    } else if (!ours && !strcmp(base, "CLOCK")) {
+                        eio_problems++;
+                        fprintf(stderr, "  after EIO on %s the server stopped: a failed store of CLOCK is to be logged and tried "
+                                "again, never a fail-stop\n", failed);
                     }
                 } else {
                     /* a file of a store: the store fails (no more puts and deletes, no more settles in this

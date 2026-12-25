@@ -936,7 +936,7 @@ test-cluster-4: $(if $(filter 1,$(TSDB_TEST_HOOKS)),$(B)/tsdbd-l2)
 test-links: $(B)/test_peerlink $(B)/test_replwire $(B)/test_fwd $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_stagepool $(B)/test_place $(B)/sim_place $(B)/test_sfill $(B)/test_sreconcile $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat $(B)/tsdbd $(B)/tsdb
 	./$(B)/test_peerlink $(SCRATCH)
 	for c in header full; do ./$(B)/test_peerlink $(SCRATCH) --quick --check $$c --only $(PL_KINDS_TESTS) || exit 1; done # every link kind at the other check levels
-	$(MUT) --name test_peerlink --list "notag noseq nosalt checktype samesalt notranscript dialanytype notype halfcmp seq8 sharedsocket nobackpressure accauth uuid endhash nothrottle zstdsize chunkoff resumebound nokick stopjobs queuedasunsent kindshared lateclose nocredit inboxwait inboxdrop chunkfirst wbwritten pausedead kindbucket noready closefirst wnoshort nhandall donestatus statusneg updownleak noidcheck nocreditcheck helloignorever" -- ./$(B)/test_peerlink @D@ --quick --mutant @M@ # each planted bug must fail it
+	$(MUT) --name test_peerlink --list "notag noseq nosalt checktype samesalt notranscript dialanytype notype halfcmp seq8 sharedsocket nobackpressure accauth uuid endhash nothrottle zstdsize chunkoff resumebound nokick stopjobs queuedasunsent kindshared lateclose nocredit inboxwait inboxdrop chunkfirst wbwritten pausedead kindbucket noready closefirst wnoshort nhandall donestatus statusneg updownleak upstatleak noidcheck nocreditcheck helloignorever" -- ./$(B)/test_peerlink @D@ --quick --mutant @M@ # each planted bug must fail it
 	./$(B)/test_margins
 	$(MUT) --name test_margins --list "marginoff youngrep lostasdown sharedcopies corruptfirst jepsenlost" -- ./$(B)/test_margins --mutant @M@ # each planted bug must fail it
 	./$(B)/test_pout
@@ -944,7 +944,7 @@ test-links: $(B)/test_peerlink $(B)/test_replwire $(B)/test_fwd $(B)/test_margin
 	./$(B)/test_pace $(SCRATCH)
 	$(MUT) --name test_pace --list "pacefifo nohalve" -- ./$(B)/test_pace --mutant @M@ @D@ # each planted bug must fail it
 	./$(B)/test_stagepool
-	$(MUT) --name test_stagepool --list "onepool nosignal drainactive nobytes nogive noexpire noclear" -- ./$(B)/test_stagepool --mutant @M@ # the planted bug must fail it
+	$(MUT) --name test_stagepool --list "onepool nosignal drainactive nobytes nogive noexpire noclear activeunlocked" -- ./$(B)/test_stagepool --mutant @M@ # the planted bug must fail it
 	./$(B)/test_place
 	$(MUT) --name test_place --list "orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive loghdd mixstripe placefull takebackwhole balanceunbounded deadtarget deadlearner faulttarget" -- ./$(B)/test_place --mutant @M@ # each planted bug must fail it
 	B=$(B) tests/sim_place.sh quick # the step-by-step checker over 200 honest and 200 --classes seeds plus every planted bug (seconds); place-soak and place-mutants run weekly (tools/weekly-gate.sh)
@@ -1526,7 +1526,7 @@ $(B)/pace.o: server/pace.c server/pace.h src/compat.h | $(B)
 $(B)/test_stagepool: tests/test_stagepool.c server/stagepool.h $(B)/stagepool.o | $(B)
 	$(CC) $(CFLAGS) -Iserver -Isrc -o $@ $< $(B)/stagepool.o -lpthread
 stagepool-mutants: $(B)/test_stagepool
-	$(MUT) --name test_stagepool --list "onepool nosignal drainactive nobytes nogive noexpire noclear" -- ./$(B)/test_stagepool --mutant @M@
+	$(MUT) --name test_stagepool --list "onepool nosignal drainactive nobytes nogive noexpire noclear activeunlocked" -- ./$(B)/test_stagepool --mutant @M@
 $(B)/stagepool.o: server/stagepool.c server/stagepool.h src/compat.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 $(B)/cnode.o: server/cnode.c $(R4_CL_HDR) | $(B)
@@ -2820,6 +2820,9 @@ jepsen-selftest-3:
 	    env CRASHFS_EIO_ONLY=tmp_ CRASHFS_MARK_SLOW_MS=300 ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis eio --seconds 20 \
 	    --crashfs $(B)/libcrashfs.so || exit 1; \
 	tests/jepsen/expect.sh valid 'an EIO on CLOCK, which stops no server by design (retention waits for the next store), was called a violation' \
+	    env CRASHFS_EIO_ONLY=CLOCK ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis eio --seconds 30 \
+	    --crashfs $(B)/libcrashfs.so || exit 1; \
+	tests/jepsen/expect.sh valid 'an EIO on CLOCK, after which tsdb goes on by design, was called a missing fail-stop (or the shim never failed CLOCK)' \
 	    env CRASHFS_EIO_ONLY=CLOCK ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis eio --seconds 30 \
 	    --crashfs $(B)/libcrashfs.so || exit 1; \
 	tests/jepsen/expect.sh violation 'it is hung' 'a server that hangs after a power pull (it went unnoticed or was counted as a pull)' \

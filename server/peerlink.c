@@ -4147,7 +4147,7 @@ static int conn_run(struct plink *l, struct pl_transport *t, struct keys *keys, 
     if (peerlink_mutant == PL_MUT_CLOSEFIRST)
         c.t->ops->close(c.t);
     if (c.settled) {
-        if (c.keys.out.type >= 1 && c.keys.out.type <= 3)
+        if (c.keys.out.type >= 1 && c.keys.out.type <= 3 && peerlink_mutant != PL_MUT_UPSTATLEAK)
             ST(pl, up_check[c.keys.out.type], (uint64_t)-1);
         if (peerlink_mutant != PL_MUT_UPDOWNLEAK)
             up_count(l->kind, c.keys.out.type, -1);

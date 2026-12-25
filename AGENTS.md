@@ -540,7 +540,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `--verbs-listen`/`--verbs-dial` run two hosts on real InfiniBand with `rnr_retry` 0, the numbers of design-rdma.md §3.6).
   `server/stagepool.[ch]`: the follower's stage workers of `repld.c`, one bounded pool per disk (a hung disk fills only
   its own; a full pool refuses the file and never stages it on the link thread; `tests/test_stagepool.c`, mutant
-  `onepool nosignal drainactive nobytes nogive noexpire noclear`, `make stagepool-mutants`).
+  `onepool nosignal drainactive nobytes nogive noexpire noclear activeunlocked`, `make stagepool-mutants`).
   tsdbd's client RDMA path (`RDMA_UPGRADE`, `rdma_activate`, `rdma_run`) is tested on the fake fabric by
   `build/tsdbd-rdmafake` (tsdbd with `-DTSDB_TEST_RDMAFAKE`, `tests/tsdbd_rdmafake.h`: a client thread of the same
   process) and `tests/test_rdma_server.sh` (part of `test-net`; the run under `make asan` is what finds a connection
