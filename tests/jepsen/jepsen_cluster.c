@@ -339,7 +339,8 @@ static int soak_prepare_s = -1;         /* --soak-prepare-s S (-1: 43200s = 12h;
 static int soak_backup_s = -1;          /* --soak-backup-s S (-1: 21600s = 6h; 0: off) */
 static int soak_restore_s = -1;         /* --soak-restore-s S (-1: 86400s = 24h; 0: off) */
 static int soak_redund_s = -1;          /* --soak-redund-s S (-1: random hour in 72h; 0: off) */
-static const char *soak_mutant = "";    /* --soak-mutant leakseries|lostwrite|noretention; slowwrite and slowread are honest runs with a slow write and a slow read, smallring one whose record ring forgets while the check looks for the leader; nowindow reads no window; onlyrebuild draws only the rebuild fault */
+static const char *soak_mutant = "";    /* --soak-mutant leakseries|lostwrite|noretention; slowwrite and slowread are honest runs with a slow write and a slow read, smallring one whose record ring forgets while the check looks for the leader; nowindow reads no window; onlyrebuild draws only the rebuild fault, rebuildmoved too, whose first round loses the replica to a move */
+static int soak_only_rebuild(void) { return !strcmp(soak_mutant, "onlyrebuild") || !strcmp(soak_mutant, "rebuildmoved"); }
 static const char *soak_check_csv;      /* --soak-check-csv FILE (standalone drift checker) */
 static int64_t soak_partition_ms = 60000;
 static int64_t soak_retain_ms = 300000;
@@ -3706,8 +3707,8 @@ static void nem_fwdstall(void)
 
 /* ------------------------------------------------------------------ R4's nemeses */
 
-static unsigned kill2_rep, kill2_done, slow_done, longdown_done, longdown_snaps, rebuild_done, rebuild_ok, rebuild_snaps, churn_moves,
-    churn_transfers, churn_refused, churn_cancels, churn_landed;
+static unsigned kill2_rep, kill2_done, slow_done, longdown_done, longdown_snaps, rebuild_done, rebuild_ok, rebuild_snaps,
+    rebuild_void, churn_moves, churn_transfers, churn_refused, churn_cancels, churn_landed;
 
 /* an admin op to some running node, which follows the Raft leader (the R4 ops are the leader's) */
 static int admin_any(int op, const void *req, size_t rl, int timeout_ms)
@@ -3760,9 +3761,13 @@ static int rep_wait_whole(int ms)
     return 0;
 }
 
-/* a replica of kvr that does not lead it (the leader's own failover is the other nemeses' business): its node */
+/* a replica of kvr that does not lead it (the leader's own failover is the other nemeses' business): its node. Where the
+ * replica set changes, the table is read again first: the cluster moves replicas by itself too (a server that was OUT),
+ * and the last sync may have met such a move half way and kept the old members. */
 static int rep_follower_pick(void)
 {
+    if (r4_dynamic)
+        rep_sync_members();
     int l = atomic_load(&kv_leader), pick[META_REPLICAS_MAX], np = 0;
     for (int r = 0; r < rep_n; r++)
         if (rep_nodes[r] != l)
@@ -3979,13 +3984,97 @@ static long log_size(int i)
     return stat(nodes[i].log, &sb) == 0 ? (long)sb.st_size : 0;
 }
 
+/* the replica id of kvr's replica on `node` by the record: 1 and *rid, 0 when the record names no replica there, -1 when
+ * no server answered */
+static int rep_rid_of(int node, uint64_t *rid)
+{
+    struct rrec r;
+    *rid = 0;
+    if (rep_rec_get(&r) != 0)
+        return -1;
+    for (int k = 0; k < r.nrep && k < META_REPLICAS_MAX; k++)
+        if (r.node[k] == node) {
+            *rid = r.rid[k];
+            return 1;
+        }
+    return 0;
+}
+
+/* rebuild: did the cluster itself take away the replica `rid` whose directory the round removed? A server the record does
+ * not name has no volume to refuse and nothing to reset, and one that holds a newer replica was told to make it: neither
+ * says anything about a lost directory, so the round is void: counted, never a pass and never a violation. Only a record
+ * that was read decides: with no answer (-1) the round goes on and is judged. `made`: the server has a directory of the
+ * volume again, which only a newer replica explains, never a record without one. */
+static int rebuild_is_void(int i, uint64_t rid, int made)
+{
+    uint64_t now_rid;
+    int in = rep_rid_of(i, &now_rid);
+    if (in < 0 || (in == 1 && now_rid == rid) || (in == 0 && made))
+        return 0;
+    if (in == 0)
+        printf("rebuild: void: the cluster moved kvr's replica away from node %d during the round\n", i);
+    else
+        printf("rebuild: void: the cluster gave node %d a new replica of kvr during the round (rid %" PRIu64 ", was %" PRIu64 ")\n",
+               i, now_rid, rid);
+    fflush(stdout);
+    rebuild_void++;
+    atomic_store(&rebuild_excuse_until_ms, now_ms() + 5000); /* as at the end of a whole round */
+    return 1;
+}
+
+/* --soak-mutant rebuildmoved: the move that makes a round void, between the pick and the stop, where the cluster's own
+ * moves came by chance (a server that had been OUT). To any server without a replica; done when the record says so. */
+static void rebuild_plant_move(int from)
+{
+    struct rrec r;
+    uint8_t body[16];
+    uint64_t rid;
+    int to = -1, rc = -1;
+    if (rep_rec_get(&r) != 0)
+        die(2, "rebuildmoved: no server gave kvr's record");
+    for (int i = 0; i < nn && to < 0; i++) {
+        int in = 0;
+        for (int k = 0; k < r.nrep; k++)
+            in |= r.node[k] == i;
+        if (!in)
+            to = i;
+    }
+    if (to < 0)
+        die(2, "rebuildmoved: every server has a replica of kvr");
+    size_t bl = cluster_volume_move_encode(rep_number, atomic_load(&nodes[from].id), atomic_load(&nodes[to].id),
+                                           CLUSTER_MOVE_LOG, body);
+    for (int64_t t0 = now_ms(); rc != 0 && now_ms() - t0 < 30000; usleep(500000))
+        rc = admin_any(CLUSTER_OP_VOLUME_MOVE, body, bl, 20000);
+    if (rc != 0)
+        die(2, "rebuildmoved: the move from node %d to node %d was refused for 30 s: %s", from, to, cluster_strerror(rc));
+    for (int64_t t0 = now_ms(); rep_rid_of(from, &rid) != 0; usleep(300000)) {
+        check_unexpected_exits();
+        if (now_ms() - t0 > 120000)
+            die(2, "rebuildmoved: the move from node %d to node %d did not end in 120 s", from, to);
+    }
+    printf("rebuildmoved: planted: kvr's replica moved from node %d to node %d\n", from, to);
+    fflush(stdout);
+}
+
 /* rebuild: a stopped replica's v<N> removed (a lost directory), the server started (it refuses the volume),
  * `replica reset`, and kvr rebuilt by a snapshot. */
 static void nem_rebuild(void)
 {
+    struct rrec settled;
+    /* a move in flight is about to change who holds a replica: its end first (as churn waits; 60 s without one: the round is
+     * not started, and a round that did nothing is the caller's to judge) */
+    for (int64_t t0 = now_ms(); rep_rec_get(&settled) != 0 || settled.nrep != rep_n || settled.moving ||
+                                !rep_no_learners(&settled); usleep(300000)) {
+        check_unexpected_exits();
+        if (now_ms() - t0 > 60000)
+            return;
+    }
     int i = rep_follower_pick();
-    if (i < 0)
+    uint64_t rid = 0;
+    if (i < 0 || rep_rid_of(i, &rid) != 1)
         return;
+    if (!strcmp(soak_mutant, "rebuildmoved") && !rebuild_void)
+        rebuild_plant_move(i);
     uint32_t id = atomic_load(&nodes[i].id);
     char vd[PATH_MAX + 64];
     node_vol_dir(i, rep_number, vd, sizeof vd);
@@ -4009,19 +4098,33 @@ static void nem_rebuild(void)
     char made[PATH_MAX + 80]; /* "volume 1 (kvr): made <path>, replica ..." is the open that makes one; the refusal says "not made again" */
     snprintf(made, sizeof made, "): made %s", vd);
     int refused = 0;
-    for (int64_t t0 = now_ms(); !refused && now_ms() - t0 < 60000; ) {
+    for (int64_t t0 = now_ms(), asked = t0; !refused && now_ms() - t0 < 60000; ) {
         check_unexpected_exits();
-        if (stat(vd, &vsb) == 0 || log_has_since(i, off, made, NULL))
+        if (stat(vd, &vsb) == 0 || log_has_since(i, off, made, NULL)) {
+            if (rebuild_is_void(i, rid, 1))
+                return;
             die(1, "rebuild: node %d started with its %s removed and made it again before any `replica reset`", i, vd);
+        }
         refused = log_has_since(i, off, vd, NULL);
+        if (!refused && now_ms() - asked >= 1000) { /* asks every server: once a second is enough */
+            if (rebuild_is_void(i, rid, 0))
+                return;
+            asked = now_ms();
+        }
         if (!refused)
             usleep(100000);
     }
-    if (!refused)
+    if (!refused) {
+        if (rebuild_is_void(i, rid, 0))
+            return;
         die(1, "rebuild: node %d, restarted with %s removed, has no line in its log that names the path and refuses the "
                "volume in 60 s (log %s)", i, vd, nodes[i].log);
-    if (stat(vd, &vsb) == 0 || log_has_since(i, off, made, NULL))
+    }
+    if (stat(vd, &vsb) == 0 || log_has_since(i, off, made, NULL)) {
+        if (rebuild_is_void(i, rid, 1))
+            return;
         die(1, "rebuild: node %d started with its %s removed and made it again before any `replica reset`", i, vd);
+    }
     uint8_t body[16];
     size_t bl = cluster_volume_force_encode(rep_number, id, body); /* RESET's body is VOLUME_FORCE's: volume, node */
     int rc = -1;
@@ -4030,6 +4133,9 @@ static void nem_rebuild(void)
         rc = admin_any(CLUSTER_OP_REPLICA_RESET, body, bl, 15000);
         if (rc == 0)
             break;
+        uint64_t now_rid;
+        if (rep_rid_of(i, &now_rid) == 0 && rebuild_is_void(i, rid, 0)) /* moved away: a new rid is this reset, its answer lost */
+            return;
     }
     if (rc != 0)
         die(1, "rebuild: `replica reset` of volume %" PRIu32 " on node %d (member %" PRIu32 ") was refused for 60 s: %s",
@@ -4040,8 +4146,12 @@ static void nem_rebuild(void)
     struct stat sb;
     char repl[PATH_MAX + 80];
     snprintf(repl, sizeof repl, "%s/REPL", vd);
-    if (stat(repl, &sb) != 0)
+    if (stat(repl, &sb) != 0) {
+        uint64_t now_rid;
+        if (rep_rid_of(i, &now_rid) == 0 && rebuild_is_void(i, rid, 0)) /* whole again, on another server by now */
+            return;
         die(1, "rebuild: node %d has no %s after the reset: the replica was not made again", i, repl);
+    }
     rebuild_ok++;
     /* SNAPDONE stays in the directory a snapshot's install swapped in (the replicas that were never rebuilt have none):
      * the log alone would have filled a replica with no SNAPDONE, which the run's end counts */
@@ -7214,7 +7324,7 @@ static int soak_pick_fault_idx(int *out_idx, int ncap)
             continue;
         if (!nem_dispatch_find(e->name))
             continue;
-        if (!strcmp(soak_mutant, "onlyrebuild") && strcmp(e->name, "rebuild")) /* honest test run: the one fault that needs an excuse */
+        if (soak_only_rebuild() && strcmp(e->name, "rebuild")) /* honest test run: the one fault that needs an excuse */
             continue;
         int dup = 0;
         for (int j = 0; j < n; j++)
@@ -7234,8 +7344,8 @@ static int soak_pick_fault_idx(int *out_idx, int ncap)
             ok = outagefs_so != NULL;
         } else if (!strcmp(e->name, "clockjump")) {
             ok = clockjump_so != NULL;
-        } else if (!strcmp(e->name, "rebuild") && !strcmp(soak_mutant, "onlyrebuild")) {
-            ok = 1; /* the test run of tests/test_soak_harness.sh section 15: 100 s, under the settle backlog bound of 120 s */
+        } else if (!strcmp(e->name, "rebuild") && soak_only_rebuild()) {
+            ok = 1; /* the test runs of tests/test_soak_harness.sh section 15: 100 s, under the settle backlog bound of 120 s */
         } else if (seconds >= 120 &&
                    (!strcmp(e->name, "longdown") || !strcmp(e->name, "rebuild") || !strcmp(e->name, "two") ||
                     !strcmp(e->name, "hold"))) {
@@ -8550,7 +8660,7 @@ static int run_soak(void)
     int elig[NRELEASE_SET];
     unsigned char elig_ran[NRELEASE_SET] = {0};
     int nelig = soak_pick_fault_idx(elig, NRELEASE_SET);
-    if (soak_fault_s != 0 && strcmp(soak_mutant, "onlyrebuild")) { /* a soak without power and slow faults is not the one the design asks for: say so, never pass */
+    if (soak_fault_s != 0 && !soak_only_rebuild()) { /* a soak without power and slow faults is not the one the design asks for: say so, never pass */
         int has_power = 0, has_slow = 0;
         for (int i = 0; i < nelig; i++) {
             has_power |= !strcmp(release_set[elig[i]].name, "power");
@@ -8616,7 +8726,7 @@ static int run_soak(void)
             int64_t nd_need = soak_nodedown_hold_ms() + 2000LL;
             int do_nodedown = (soak_faults_run == 0 && (t_end - now) >= nd_need) ||
                               (nelig == 0 && (t_end - now) >= nd_need) ||
-                              ((t_end - now) >= nd_need && (rnd() % (uint64_t)(nelig + 1)) == 0);
+                              (!soak_only_rebuild() && (t_end - now) >= nd_need && (rnd() % (uint64_t)(nelig + 1)) == 0);
             if (do_nodedown) {
                 char fts[32];
                 soak_fmt_wall(fts, sizeof fts);
@@ -8836,7 +8946,7 @@ static void usage(void)
                     "         [--soak HOURS] [--soak-seconds S] [--soak-nodes N] [--rate R]\n"
                     "         [--soak-fault-s S] [--soak-sample-s S] [--soak-log-s S]\n"
                     "         [--soak-prepare-s S] [--soak-backup-s S] [--soak-restore-s S] [--soak-redund-s S]\n"
-                    "         [--soak-mutant leakseries|lostwrite|noretention|slowwrite|slowread|slowwrite,slowread|nowindow|onlyrebuild] [--soak-check-csv FILE]\n"
+                    "         [--soak-mutant leakseries|lostwrite|noretention|slowwrite|slowread|slowwrite,slowread|nowindow|onlyrebuild|rebuildmoved] [--soak-check-csv FILE]\n"
                     "         | --selftest-replicas | --selftest-checker | --built-nemeses\n"
                     "         | --release-set [--check] [--check-built]\n");
     exit(2);
@@ -9214,9 +9324,9 @@ int main(int argc, char **argv)
     if (soak_mutant[0] && strcmp(soak_mutant, "leakseries") && strcmp(soak_mutant, "lostwrite") &&
         strcmp(soak_mutant, "noretention") && strcmp(soak_mutant, "slowwrite") && strcmp(soak_mutant, "slowread") &&
         strcmp(soak_mutant, "slowwrite,slowread") && strcmp(soak_mutant, "smallring") && strcmp(soak_mutant, "nowindow") &&
-        strcmp(soak_mutant, "onlyrebuild")) {
+        !soak_only_rebuild()) {
         fprintf(stderr, "jepsen-cluster: --soak-mutant %s: expected leakseries, lostwrite, noretention, slowwrite, slowread, "
-                "slowwrite,slowread, smallring, nowindow or onlyrebuild\n", soak_mutant);
+                "slowwrite,slowread, smallring, nowindow, onlyrebuild or rebuildmoved\n", soak_mutant);
         return 2;
     }
     if (soak_check_csv)
@@ -9828,9 +9938,9 @@ int main(int argc, char **argv)
            faults[14], faults[15], faults[16], faults[17], faults[18], restarts, rounds);
     if (nemeses & (N_KILL2 | N_SLOW | N_R4_KV))
         printf("r4: kill2 %u rounds (%u took two of kvr's replicas), slow %u, longdown %u (%u of them with a snapshot installed), "
-               "rebuild %u (%u rebuilt, %u by a snapshot), churn %u (%u moves, %u transfers accepted of which %u landed, %u cancels, %u refused)\n",
+               "rebuild %u (%u rebuilt, %u by a snapshot, %u void), churn %u (%u moves, %u transfers accepted of which %u landed, %u cancels, %u refused)\n",
                kill2_done, kill2_rep, slow_done, longdown_done, longdown_snaps, rebuild_done,
-               rebuild_ok, rebuild_snaps, faults[10], churn_moves, churn_transfers, churn_landed, churn_cancels, churn_refused);
+               rebuild_ok, rebuild_snaps, rebuild_void, faults[10], churn_moves, churn_transfers, churn_landed, churn_cancels, churn_refused);
     if (use_crashfs)
         printf("crashfs: %" PRIu64 " node starts, %" PRIu64 " of them with CRASHFS_TEAR, the rest CRASHFS_REWRITE=old\n",
                (uint64_t)atomic_load(&crashfs_starts), (uint64_t)atomic_load(&crashfs_tears));
@@ -9923,6 +10033,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "jepsen-cluster: FAIL: %u longdown round(s) (a replica down past repl_retain_s %d) and only %u "
                         "took a snapshot (the directory of its volume was replaced): the others caught up from the log, "
                         "which tests nothing of R4\n", longdown_done, retain_eff > 0 ? retain_eff : 3, longdown_snaps);
+        rc = 1;
+    }
+    if ((nemeses & N_REBUILD) && rebuild_done >= 1 && !rebuild_ok) { /* every round void: plain kills, nothing was rebuilt */
+        fprintf(stderr, "jepsen-cluster: FAIL: %u rebuild round(s) and none rebuilt a replica (%u void: the cluster moved the "
+                        "replica away meanwhile)\n", rebuild_done, rebuild_void);
         rc = 1;
     }
     if ((nemeses & N_REBUILD) && rebuild_ok >= 1 && 2 * rebuild_snaps < rebuild_ok) { /* as longdown's: the rebuild is by snapshot */

@@ -471,4 +471,24 @@ if [ "$rc" -ne 0 ] || echo "$out" | grep -q 'LOCAL_FAULT'; then
 fi
 echo "ok: the rebuild fault passes in a soak"
 
+echo "=== 16. a rebuild round whose server lost the volume to a move is void, not a violation, and the next one counts ==="
+# the cluster moves replicas by itself (a server that had been OUT): the round removed the directory of a server that had just
+# handed kvr on, waited 60 s for a refusal that server had no reason to write, and called it a violation (a 900 s soak did)
+MOV_DIR="$SCRATCH/honest-rebuildmoved"
+rm -rf "$MOV_DIR"
+mkdir -p "$MOV_DIR"
+set +e
+out=$("$BIN" --dir "$MOV_DIR" --soak-nodes 5 --soak-seconds 100 --soak-sample-s 5 --soak-fault-s 10 --rate 1000 \
+    --soak-mutant rebuildmoved 2>&1)
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then
+    echo "FAIL: a soak whose rebuild round lost its volume to a move ended with exit $rc: $(echo "$out" | grep -E 'FAIL|LOCAL_FAULT' | head -3)" >&2
+    echo "$out" | tail -n 15 >&2
+    exit 1
+fi
+echo "$out" | grep -q "rebuildmoved: planted" || { echo "FAIL: the move was not planted: $out" >&2; exit 1; }
+[ "$(echo "$out" | grep -c "rebuild: void")" -eq 1 ] || { echo "FAIL: not exactly the planted round was void: $out" >&2; exit 1; }
+echo "ok: a round the cluster made void is counted as void"
+
 echo "test_soak_harness: ALL PASSED"

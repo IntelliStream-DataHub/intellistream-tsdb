@@ -1281,9 +1281,12 @@ cgroup, so `nice` does not keep your work out of its way.
   `__open_2`, `__read_chk`, `__pread_chk`: what Ubuntu's compiler, `_FORTIFY_SOURCE` by default, calls for an open with
   flags known only at run time); without them CLOCK, LOSSY and TIERS were outside every power loss and EIO on such a
   machine, and inside them on AlmaLinux (`test_crashfs` `fortified`, mutant `nofort`; outagefs has them as well): a new
-  hook needs its fortified twin. The `rebuild` fault's refused volume is excused
-  for its member and volume only (`rebuild_excuse_*`); a member held down 10 minutes or more must be OUT and then UP.
-  Soak mutants: `leakseries`, `lostwrite`, `noretention`, `nowindow`, honest `slowwrite`, `slowread`, `smallring`, `onlyrebuild`.
+  hook needs its fortified twin. The `rebuild` fault's refused volume is excused for its member and volume only
+  (`rebuild_excuse_*`), and its round is void, counted beside the rebuilt ones, when the metadata record no longer
+  names the replica the round took (the cluster moves replicas by itself after a server was OUT); a member held down
+  10 minutes or more must be OUT and then UP. Soak mutants: `leakseries`, `lostwrite`, `noretention`, `nowindow`,
+  honest `slowwrite`, `slowread`, `smallring`, `onlyrebuild`, `rebuildmoved` (its first rebuild round loses the
+  replica to a move).
 - `tools/`: CLI and benchmarks. `tests/`: tests; `tests/jepsen/`: the
   fault-injection harness and the `crashfs` LD_PRELOAD power-loss simulator.
 
