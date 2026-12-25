@@ -525,9 +525,10 @@ void cluster_copy_put(const struct cluster_copy *c);
 bool cluster_volume_backup_pinned(void *ctx, uint32_t volume);
 /* how many snapshots this process has published: unchanged means a snapshot held since is still the current one */
 unsigned long cluster_copy_builds(void);
-/* Tests only (test_cluster ccstress), with no cluster running in the process: `readers` threads loop get/put while
- * `publishes` snapshots are swapped in; 0 when all were published within `ms` and every reader saw what it held
- * intact, else -1. why: a line either way (counts, the longest swap). */
+/* Tests only (test_cluster ccstress), with no cluster running in the process: snapshots are swapped in while one reader
+ * stands still inside cluster_copy_get, then `publishes` more while `readers` threads loop get/put; 0 when no swap
+ * waited for the reader, all were published within `ms` and every reader saw what it held intact, else -1. why: a line
+ * either way (counts, the longest swap). */
 int cluster_copy_stress(unsigned readers, unsigned long publishes, unsigned ms, char *why, size_t wn);
 const struct cluster_copy_member *cluster_copy_member(const struct cluster_copy *c, uint32_t id); /* NULL: none */
 /* True when member `m` acts as a client gateway (accepts client connections and forwarding): role is compute or both,

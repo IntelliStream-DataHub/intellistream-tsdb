@@ -7953,9 +7953,10 @@ static void fwdseries_run(int strict)
 static void scen_fwdseries(void) { fwdseries_run(0); }
 static void scen_fwdseries_strict(void) { fwdseries_run(1); }
 
-/* ccstress: the copy's get/put/swap in-process (cluster_copy_stress, no server): 32 readers loop get/put while 5,000
- * snapshots are swapped in. The writer must get through (one counter for every reader starved it for good: mutant
- * cconeslot), and no reader may see its snapshot change or freed (ccnowait; ASan names the use after free). */
+/* ccstress: the copy's get/put/swap in-process (cluster_copy_stress, no server). First 100 swaps while one reader stands
+ * still inside cluster_copy_get: they must not wait for it (one counter for every reader does: mutant cconeslot), and
+ * the snapshot it loaded must stay (ccnowait). Then 32 readers loop get/put while 5,000 snapshots are swapped in: the
+ * writer must get through, and no reader may see its snapshot change or freed (ASan names the use after free). */
 static void scen_ccstress(void)
 {
     scenario("ccstress");

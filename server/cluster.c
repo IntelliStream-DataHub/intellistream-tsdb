@@ -3575,11 +3575,14 @@ static void *cc_hold_main(void *arg)
     return NULL;
 }
 
-/* Tests (test_cluster ccstress): the get/put/swap protocol under continuous readers, in-process with no cluster
- * running. `readers` threads loop get/put and check what they hold; this thread publishes `publishes` synthetic
- * snapshots through cc_swap. Readers stop at the deadline, so a starved swap returns then; it fails when the writer
- * did not get through (mutant cconeslot) or a reader saw a snapshot change or freed under it (ccnowait; ASan also
- * reports the use after free). */
+/* Tests (test_cluster ccstress): the get/put/swap protocol, in-process with no cluster running, in two parts.
+ * First ccst_parked: one reader stands still inside cluster_copy_get while snapshots are swapped, which is what a
+ * reader preempted there looks like. No swap may wait for it (mutant cconeslot) and the snapshot it loaded must not go
+ * (ccnowait); both are certain to show. Then continuous readers: `readers` threads loop get/put and check what they
+ * hold; this thread publishes `publishes` synthetic snapshots through cc_swap. Readers stop at the deadline; it fails
+ * when the writer did not get through or a reader saw a snapshot change or freed under it (ASan also reports the use
+ * after free). The load alone does not catch cconeslot for sure: on a server with many cores it found the readers'
+ * counter at 0 often enough to get through in 26 of its 30 s (2026-12-25). */
 struct ccst {
     atomic_int bad;
     atomic_ulong gets;
@@ -3615,10 +3618,82 @@ static void *ccst_reader(void *arg)
     return NULL;
 }
 
+/* a synthetic snapshot whose content says n everywhere */
+static struct cc_snap *ccst_snap(unsigned long n)
+{
+    size_t bytes = sizeof(struct cc_snap) + CCST_VOLS * sizeof(struct cluster_copy_vol);
+    struct cc_snap *s = calloc(1, bytes);
+    if (!s)
+        oom();
+    struct cluster_copy_vol *vols = (struct cluster_copy_vol *)(void *)(s + 1);
+    for (uint32_t i = 0; i < CCST_VOLS; i++)
+        vols[i] = (struct cluster_copy_vol){.number = i + 1, .epoch = n};
+    s->pub = (struct cluster_copy){.applied = n, .nvolumes = CCST_VOLS, .volumes = vols};
+    s->bytes = bytes;
+    atomic_init(&s->refs, 1);
+    atomic_init(&s->magic, CC_MAGIC);
+    return s;
+}
+
+#define CCST_PARKED_SWAPS 100
+static void *ccst_swapper(void *arg)
+{
+    for (unsigned long n = 2; n < 2 + CCST_PARKED_SWAPS; n++)
+        cc_swap(ccst_snap(n));
+    atomic_store((atomic_int *)arg, 1);
+    return NULL;
+}
+
+/* This thread takes the steps of cluster_copy_get by hand and stops between the load and its reference, the worst place
+ * to be preempted, while another thread swaps CCST_PARKED_SWAPS snapshots in. NULL, or what went wrong. */
+static const char *ccst_parked(unsigned ms)
+{
+    cc_swap(ccst_snap(1));
+    unsigned long p = atomic_load(&cc_phase.v); /* nobody else moves it yet: no second look is needed */
+    atomic_fetch_add(&cc_getting[p & 1].v, 1);
+    struct cc_snap *mine = atomic_load(&cc_cur.v);
+    atomic_int through;
+    atomic_init(&through, 0);
+    pthread_t th;
+    if (pthread_create(&th, NULL, ccst_swapper, &through) != 0) {
+        atomic_fetch_sub(&cc_getting[p & 1].v, 1);
+        return "no thread for the parked reader's swaps";
+    }
+    const uint64_t end = ccst_now() + (uint64_t)ms * 1000000ull;
+    while (!atomic_load(&through) && ccst_now() < end)
+        usleep(1000);
+    if (!atomic_load(&through)) {
+        atomic_fetch_sub(&cc_getting[p & 1].v, 1); /* the swaps end now */
+        pthread_join(th, NULL);
+        return "a swap waited for a reader that stood still inside cluster_copy_get";
+    }
+    pthread_join(th, NULL);
+    /* looked for by its address: a snapshot dropped too early must not be read here */
+    const struct cc_snap *x = cc_retired.v;
+    while (x && x != mine)
+        x = x->next;
+    if (x) /* the reader goes on: its reference, then out */
+        atomic_fetch_add(&mine->refs, 1);
+    atomic_fetch_sub(&cc_getting[p & 1].v, 1);
+    if (!x)
+        return "a snapshot was dropped while a reader was about to take its reference";
+    cc_clear(); /* every published reference goes; the reader's own keeps the snapshot */
+    int ok = atomic_load(&mine->magic) == CC_MAGIC && mine->pub.applied == 1 && mine->pub.volumes[0].epoch == 1;
+    cc_unref(mine);
+    cc_nretired_max = 0; /* the load below counts its own */
+    return ok ? NULL : "the snapshot a reader held changed under it";
+}
+
 int cluster_copy_stress(unsigned readers, unsigned long publishes, unsigned ms, char *why, size_t wn)
 {
     if (atomic_load(&cc_cur.v)) {
         snprintf(why, wn, "a copy is published: the cluster runs in this process");
+        return -1;
+    }
+    const char *parked = ccst_parked(ms);
+    if (parked) {
+        cc_clear();
+        snprintf(why, wn, "%s", parked);
         return -1;
     }
     uint64_t t0 = ccst_now();
@@ -3635,17 +3710,7 @@ int cluster_copy_stress(unsigned readers, unsigned long publishes, unsigned ms, 
     unsigned long done = 0;
     uint64_t worst = 0;
     while (done < publishes && ccst_now() < atomic_load(&t.deadline_ns)) {
-        size_t bytes = sizeof(struct cc_snap) + CCST_VOLS * sizeof(struct cluster_copy_vol);
-        struct cc_snap *s = calloc(1, bytes);
-        if (!s)
-            oom();
-        struct cluster_copy_vol *vols = (struct cluster_copy_vol *)(void *)(s + 1);
-        for (uint32_t i = 0; i < CCST_VOLS; i++)
-            vols[i] = (struct cluster_copy_vol){.number = i + 1, .epoch = done + 1};
-        s->pub = (struct cluster_copy){.applied = done + 1, .nvolumes = CCST_VOLS, .volumes = vols};
-        s->bytes = bytes;
-        atomic_init(&s->refs, 1);
-        atomic_init(&s->magic, CC_MAGIC);
+        struct cc_snap *s = ccst_snap(done + 1);
         uint64_t w0 = ccst_now();
         cc_swap(s);
         uint64_t w = ccst_now() - w0;
