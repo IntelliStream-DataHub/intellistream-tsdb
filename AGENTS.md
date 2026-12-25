@@ -1289,10 +1289,12 @@ cgroup, so `nice` does not keep your work out of its way.
   names the replica the round took (the cluster moves replicas by itself after a server was OUT); a member held down
   10 minutes or more must be OUT and then UP. The drift check (`soak_check_csv_internal`, `--soak-check-csv`) compares
   only samples of one server with the same roles (the last column of `resources.csv`: volumes held, volumes led, the
-  metadata group's lead, counted from the first time in a life on), gives runs below 300 s 8 MiB and 32 descriptors or
-  10%, whichever is more, and where the machine's transparent huge pages are `always` the soak's servers run without
-  them. Soak mutants: `leakseries`, `lostwrite`, `noretention`, `nowindow`, honest `slowwrite`, `slowread`,
-  `smallring`, `onlyrebuild`, `rebuildmoved` (its first rebuild round loses the replica to a move).
+  metadata group's lead, counted from the first time in a life on), gives runs below 300 s 8 MiB, 32 descriptors and
+  40 threads or 10%, whichever is more, and where the machine's transparent huge pages are `always` the soak's servers
+  run without them. The rows check requires nothing within 2.2 s of the retention cutoff: a new leader's retention clock
+  may run 2 s ahead (`RET_CLOCK_FAILOVER_MARGIN_MS`). Soak mutants: `leakseries` (tsdbd loses 4 MB a second,
+  `TSDBD_TEST_LEAK_KB_S`), `lostwrite`, `noretention`, `nowindow`, honest `slowwrite`, `slowread`, `smallring`,
+  `onlyrebuild`, `rebuildmoved` (its first rebuild round loses the replica to a move).
 - `tools/`: CLI and benchmarks. `tests/`: tests; `tests/jepsen/`: the
   fault-injection harness and the `crashfs` LD_PRELOAD power-loss simulator.
 

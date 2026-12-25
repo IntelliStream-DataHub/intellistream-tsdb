@@ -6945,12 +6945,7 @@ static void *soak_ingest_worker(void *arg)
     if (!sids || !ts || !val || !bts || !bval)
         die(2, "out of memory");
 
-    const int leak_mut = !strcmp(soak_mutant, "leakseries");
     const int lost_mut = !strcmp(soak_mutant, "lostwrite");
-    char leak_pad[4000];
-    memset(leak_pad, 'x', sizeof leak_pad - 1);
-    leak_pad[sizeof leak_pad - 1] = '\0';
-    uint64_t leak_seq = 0;
 
     tsdbc *c = NULL;
     int64_t last_stream_ts = 0, last_bulk_ts = 0;
@@ -7004,25 +6999,6 @@ static void *soak_ingest_worker(void *arg)
                 usleep(30000);
                 continue;
             }
-        }
-
-        /* Planted mutant `leakseries`: continuously create unique 4 KB series + write rows so real tsdbd VmRSS grows >10% post-warmup. */
-        if (leak_mut && now_ms() - soak_t0_ms >= 3000) {
-            char lname[4096];
-            for (int ls = 0; ls < 80 && atomic_load(&soak_run); ls++) {
-                snprintf(lname, sizeof lname, "%s.leak.%010" PRIu64 ".%.3900s", sv->name, ++leak_seq, leak_pad);
-                tsdb_sid lsid = 0;
-                if (tsdbc_series_at(c, lname, sv->name, &lsid) == 0) {
-                    float lv = (float)(leak_seq & 1023);
-                    (void)tsdbc_insert_series(c, lsid, &now_w, &lv, 1);
-                } else {
-                    tsdbc_close(c);
-                    c = NULL;
-                    break;
-                }
-            }
-            if (!c)
-                continue;
         }
 
         /* 2. Periodic large insert (>= 500 rows), delete, and replace (every 6th tick ~600 ms). */
@@ -9467,6 +9443,11 @@ int main(int argc, char **argv)
     }
     if (opt_release_set)
         return run_release_set(opt_release_check, opt_release_check_built);
+    /* Planted: every tsdbd loses 4 MB a second. The mutant used to create series with long names, one after the other, each
+     * of them waiting for the disk: where a sync is slow a run of 22 s grew by less than the 8 MiB that a short run may,
+     * and the check passed it (2026-12-25). */
+    if (soak_on && !strcmp(soak_mutant, "leakseries"))
+        setenv("TSDBD_TEST_LEAK_KB_S", "4096", 1);
     if (soak_on) {
         if (!nodes_set)
             nn = 22;

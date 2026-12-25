@@ -1292,6 +1292,26 @@ static bool test_drop_insert_hit(void)
                         "acknowledged and dropped\n");
     return k >= lim;
 }
+/* Planted bug of the soak (TSDBD_TEST_LEAK_KB_S=N): N KB of memory are lost every second. By the clock (on_tick), not by
+ * request: what the soak's resource check has to see must not depend on how fast the machine's disk is. */
+static void test_leak_tick(void)
+{
+    static long kb = -1;
+    static void *volatile lost; /* the last block; the ones before it are gone (volatile: the compiler keeps the malloc) */
+    if (kb < 0) {
+        const char *e = getenv("TSDBD_TEST_LEAK_KB_S");
+        kb = e && atol(e) > 0 ? atol(e) : 0;
+        if (kb)
+            fprintf(stderr, "tsdbd: TEST HOOK TSDBD_TEST_LEAK_KB_S: %ld KB of memory are leaked every second\n", kb);
+    }
+    if (!kb)
+        return;
+    void *p = malloc((size_t)kb * 1024);
+    if (p)
+        memset(p, 1, (size_t)kb * 1024);
+    lost = p;
+    (void)lost;
+}
 static void hold_large(void *arg)
 {
     (void)arg;
@@ -9992,6 +10012,9 @@ static const char *test_loop_stall; /* TSDBD_TEST_LOOP_STALL: the loop stalls in
 static void on_tick(void)
 {
     tick_drain();
+#ifdef TSDB_TEST_HOOKS
+    test_leak_tick();
+#endif
     while (test_loop_stall && access(test_loop_stall, F_OK) == 0 && !stopping) { /* tests: a hung serving loop */
         struct timespec d = {0, 50000000};
         nanosleep(&d, NULL);
