@@ -32,6 +32,10 @@ struct snapinst_result {
 int snapinst_install(const char *root, uint32_t number, const char *staged, uint64_t p, uint64_t p_epoch,
                      struct snapinst_result *out);
 
+/* Test hook snapleftoversrace (nothing without it): the worker, about to remove a copy whose volume has gone back already
+ * (which only the mutant snapdropafter does), waits until the volume's prepare has seen that copy, 10 s at most. */
+void snapinst_race_wait(void);
+
 /* Active snapshot install progress (server/snapinst.c; HBS_PROGRESS, R14). */
 struct snapinst_progress {
     uint32_t volume;

@@ -1815,6 +1815,8 @@ static void install(struct rjob *j)
     struct stat st;
     if (res.installed || res.taken || lstat(done, &st) == 0)
         j->made = 0; /* moved to v<N>, removed before the hand-back, or a swap for snap_leftovers: never removed here */
+    else if (rc != CVOL_NOT_TAKEN)
+        snapinst_race_wait(); /* w_drop removes it beside the volume's prepare: the bug of review F1 */
     if (rc == 0) {
         STAT(installed, 1);
         __atomic_store_n(&S.st.install_ms, took, __ATOMIC_RELAXED);
