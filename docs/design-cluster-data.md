@@ -449,6 +449,11 @@ passed. Outcomes (E15): fewer than k good cells because positions are unreachabl
 k good cells present among reachable positions: `TSDB_ERR_CORRUPT` naming the partition and the granule, and a
 repair is scheduled; positions destroyed: lost.
 
+A range on several cells is read as one batch, one request to each server at once (`try_remote_read_parallel`). A batch
+that is not whole by the hedge time is given up and its cells are read again one by one, each of which may then be
+hedged. These second reads are not hedges: the 5% budget does not count them, and `tsdb_chunk_reads_total` shows them as
+ordinary reads. Read-avoid bounds them: after 8 late answers of a server in 10 s it is read around for 30 s.
+
 ### 3.3 The granule cache
 
 Per server, `ec_cache_mb` (10% of RAM by default), keyed by (oid, granule offset), LRU, filled by reads and by

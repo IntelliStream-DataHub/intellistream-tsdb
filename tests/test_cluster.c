@@ -18477,9 +18477,11 @@ static void scen_ecslow(void)
     unlink(dpath);
     /* No re-encode in this scenario (held while the file exists): these settings settle a day in several objects, and
      * the policy combined those of a day with more than four while the phases below count chunk reads. Its own reads
-     * were counted too (a sweep of 160 windows read 485 chunks, the next one 837), so an honest run could fail. */
+     * were counted too (a sweep of 160 windows read 485 chunks, the next one 837), so an honest run could fail. Nor any
+     * prefetch (test_seam tests it): a window that lies in two objects can look like a walk, and the granules read ahead
+     * are chunk reads that no query of this scenario asked for. */
     put_file("hold_reencode", "", hpath, sizeof hpath);
-    snprintf(denv, sizeof denv, "TSDB_CHUNKPEER_TEST=read_delay=%s TSDB_REENCODE_HOLD=%s", dpath, hpath);
+    snprintf(denv, sizeof denv, "TSDB_CHUNKPEER_TEST=read_delay=%s TSDB_REENCODE_HOLD=%s TSDB_EC_PREFETCH=0", dpath, hpath);
     for (int i = 0; i < 6; i++) {
         penv[i] = denv;
         start(i);
@@ -18592,9 +18594,6 @@ static void scen_ecslow(void)
 
     /* Phase 1: Warmup sweep + Baseline sweep. */
     static char mbuf[256 * 1024];
-    /* the most chunk reads that a query of each window has taken (0: it was answered from the cache every time) */
-    static uint64_t wreads[ECS_SERIES][ECS_WINS];
-    memset(wreads, 0, sizeof wreads);
     for (int pass = 0; pass < 2; pass++) {
         uint64_t r0 = 0, per0[4] = {0};
         if (pass == 1) {
@@ -18608,16 +18607,10 @@ static void scen_ecslow(void)
             int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
             for (int s = 0; s < ECS_SERIES; s++) {
                 struct ecb_sum a;
-                metrics_get(mport[L], mbuf, sizeof mbuf);
-                uint64_t w0 = ecslow_metric_sum(mbuf, "tsdb_chunk_reads_total", e.stripe, e.nstripe);
                 if ((rc = ecslow_read_win(c, ide[s], ws, we, &a)) != 0 || a.n != oracle[s][g].n ||
                     a.h != oracle[s][g].h)
                     die("ecslow: baseline s=%d g=%d: %s (n=%" PRIu64 " want %" PRIu64 ")", s, g, ers(rc), a.n,
                         oracle[s][g].n);
-                metrics_get(mport[L], mbuf, sizeof mbuf);
-                w0 = ecslow_metric_sum(mbuf, "tsdb_chunk_reads_total", e.stripe, e.nstripe) - w0;
-                if (w0 > wreads[s][g])
-                    wreads[s][g] = w0;
             }
         }
         if (pass == 1) {
@@ -18651,7 +18644,7 @@ static void scen_ecslow(void)
                    base_reads, slow_srv, slow_node, slow_best);
 
             /* Phase 2: 5% token bucket cap (at most 6 delayed reads in 10 s < 8 -> no read-avoid; hedges on slow_node
-             * capped at 1 + slow_reads/20 and total reads bounded by every window missed + accounted hedges; kills
+             * capped at 1 + slow_reads/20, and no query reads more than its granules' cells but for the hedges'; kills
              * hedgeall). The cap is checked after every query of the sweep, not only at its end: at the end the reads
              * of the whole sweep had earned a cap of 4 to 11, more than six delayed reads can hedge, and hedgeall
              * passed. The delays come one at a time, each once the one before it was used. The case is proven once a
@@ -18662,6 +18655,16 @@ static void scen_ecslow(void)
             uint64_t p2_sr0 = ecslow_metric_peer(mbuf, "tsdb_chunk_reads_total", slow_node);
             uint64_t p2_h0 = ecslow_metric_peer(mbuf, "tsdb_chunk_read_hedges_total", slow_node);
             uint64_t p2_allh0 = ecslow_metric_sum(mbuf, "tsdb_chunk_read_hedges_total", e.stripe, e.nstripe);
+            /* No read that nothing accounts for. A granule touches at most two cells, so a query reads at most two chunks
+             * per granule that it decodes, all of them missing the cache. A granule on two cells is one batch of two
+             * reads (try_remote_read_parallel); a batch that is not whole by the hedge time, 20 ms at the least, is given
+             * up and its cells are read again one by one: two reads more, which no hedge counts. So only a query that
+             * took that long may have read each of its granules twice. What is above that (`extra`) must be the k reads
+             * of a hedge, which may also be counted a query late. The bound is per query and takes nothing from the
+             * baseline sweeps: which granules the cache still answers differs from sweep to sweep, and where the rows
+             * settled as several objects a window needs a granule of each, some of them cached and some not (a run read
+             * 471 chunks where the windows' costs in the baseline added up to 453; 2026-12-25). */
+            uint64_t p2_extra = 0, p2_gran = 0, p2_seen = p2_r0;
             int delays = 1, burst = 1, refused = 0;
             uint64_t armed_at = p2_sr0; /* the slow node's reads when the current delay was written */
             ecslow_write_delay(dpath, slow_node, 550, 1);
@@ -18675,7 +18678,18 @@ static void scen_ecslow(void)
                         a.h != oracle[s][g].h)
                         die("ecslow: phase2 s=%d g=%d: %s", s, g, ers(rc));
                     uint64_t took = now_ms() - q0;
+                    tsdb_query_stats qs;
+                    if ((rc = tsdbc_last_query_stats(c, &qs)) != 0 || qs.granules == 0)
+                        die("ecslow: phase2 s=%d g=%d: the query's statistics: %s, %" PRIu64 " granules", s, g, ers(rc),
+                            qs.granules);
                     metrics_get(mport[L], mbuf, sizeof mbuf);
+                    uint64_t seen = ecslow_metric_sum(mbuf, "tsdb_chunk_reads_total", e.stripe, e.nstripe);
+                    /* 19: `took` is the difference of two clock readings cut to whole ms */
+                    uint64_t may = (took >= 19 ? 4 : 2) * qs.granules;
+                    if (seen - p2_seen > may)
+                        p2_extra += seen - p2_seen - may;
+                    p2_seen = seen;
+                    p2_gran += qs.granules;
                     uint64_t sr = ecslow_metric_peer(mbuf, "tsdb_chunk_reads_total", slow_node);
                     uint64_t hs = ecslow_metric_peer(mbuf, "tsdb_chunk_read_hedges_total", slow_node) - p2_h0;
                     if (hs > 1u + (sr - p2_sr0) / 20u)
@@ -18722,20 +18736,11 @@ static void scen_ecslow(void)
                     " slow reads; hedgeall?)",
                     p2_hedges, max_slow_hedges, p2_slow_reads);
             printf("  bucket phase: %d delayed reads, %" PRIu64 " hedged, %d waited out\n", delays, p2_hedges, refused);
-            /* No read that nothing accounts for: at most every window from the stripe again, plus the k reads of each
-             * hedge. Which windows the cache still answers differs from sweep to sweep (it evicts by a hand that goes
-             * round its shards), so the total of the baseline is no bound: one run read 11 chunks more than its
-             * baseline of 196 and its hedge explain, two more than the 5 % that were allowed for this (2026-12-24). A
-             * window that the cache answered in both sweeps counts as two cells, the most that one granule touches. */
-            uint64_t miss_reads = 0;
-            for (int s = 0; s < ECS_SERIES; s++)
-                for (int g = 0; g < ECS_WINS; g++)
-                    miss_reads += wreads[s][g] ? wreads[s][g] : 2;
-            uint64_t max_p2_reads = miss_reads + 4u * p2_all_hedges;
-            if (p2_reads > max_p2_reads)
-                die("ecslow: total chunk reads %" PRIu64 " exceeded bound %" PRIu64 " (%" PRIu64
-                    " with every window missed + 4*%" PRIu64 " hedges; baseline %" PRIu64 ")",
-                    p2_reads, max_p2_reads, miss_reads, p2_all_hedges, base_reads);
+            p2_extra += p2_reads + p2_r0 - p2_seen; /* counted after the last query */
+            if (p2_extra > 4u * p2_all_hedges)
+                die("ecslow: %" PRIu64 " chunk reads that no granule accounts for, %" PRIu64 " hedges of 4 explain"
+                    " no more than %" PRIu64 " (%" PRIu64 " reads for %" PRIu64 " granules; baseline %" PRIu64 ")", p2_extra,
+                    p2_all_hedges, 4u * p2_all_hedges, p2_reads, p2_gran, base_reads);
 
             /* Phase 3: Sustained delay (550 ms on every read to slow_node) -> enters read-avoid after 8 timeouts;
              * query p99 stays bounded (kills mutant noavoid). */
