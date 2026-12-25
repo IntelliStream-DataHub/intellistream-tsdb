@@ -286,7 +286,7 @@ cgroup, so `nice` does not keep your work out of its way.
   did not do where the kernel's setting is `always`, the default of RHEL and AlmaLinux), and big buffers freed on
   the flush path go through `tsdb_free_big` / `tsdb_zap_slices_pg` (`src/compat.h`, 2 MiB interior-aligned
   `MADV_DONTNEED` slices so THPs are zapped without splitting PMDs): a `munmap`
-  or a memset of tens of MB stalls every append and lookup for ms (`tests/test_flush_tail.c`). `src/fno.c`: the `FNO` file (the
+  or a memset of tens of MB stalls every append and lookup for ms (`tests/test_flush_tail.c`). `src/ondisk.c`: what an open does to a file before it relies on it (Durability, below). `src/fno.c`: the `FNO` file (the
   durable bound of the WAL's log numbers, and the floors of the block and segment numbers in file names). `src/replfile.c`: a replica directory's REPL file (rid, open generation and its
   nonce (format 2), fence, `led`, epoch history, log start, commit floor; FNO's two-slot scheme; a load with one bad slot is "unsure": the
   open generation skips a belt and the caller takes fence, `led` and log start from the metadata group, never from the
@@ -1383,6 +1383,23 @@ cgroup, so `nice` does not keep your work out of its way.
   directory; a rename after fsync of the directory. In sync mode
   (`wal_sync_ms = 0`) a memtable row is visible to queries only once the WAL is
   synced up to it (`mt_collect` with `visible`).
+  **What a start finds is not durable because it can be read** (`src/ondisk.[ch]`): a process killed before its sync left
+  dirty pages, one that stopped on a failed sync left clean ones that no later sync writes or reports. Every file that a
+  writer's or a replica's open, or tsdbd's own start, reads and relies on goes through `ondisk_file` first (fdatasync, then
+  `posix_fadvise(DONTNEED)`, then the caller reads), every directory whose names it relies on through `ondisk_dir` or
+  `ondisk_parent`; a failure is `TSDB_ERR_IO` with a line naming the file. A two-slot file (FNO, CLOCK, FEEDSLOTS, REPL,
+  EPOCH) needs the drop most: a newest slot that only the cache has sends the next store over the last good one. An
+  intent's directory is synced before the first rename (`intents_recover`), or a power loss keeps some renames and loses
+  the intent. `wal_tail_true` (memtable.c) does it for the segments a replica or a feed keeps, and stores the cached valid prefix
+  anew when the disk differs (a hole before records that did get through is damage to every loader). Exempt: read-only
+  opens and followers, `fsync = 0`, what is always stored anew before it is relied on (a plain writer's WAL, replayed into parts; MANIFEST; SCRUB
+  cursors; `tmp_*`), and `src/raft`, which has the rule itself (`settle()` in raft_log.c; cluster.c syncs its directories).
+  **A new file that an open relies on needs the helper, a case in `tests/test_ondisk.c` (three lives under crashfs: one
+  killed at, or failing in, the sync; one that builds on what it finds; one after the power loss) and its label in the `skip:` mutant
+  list** (`TSDB_ONDISK_MUTANT=nosync|nodrop|nowalanew|skip:NAME`); `test_cluster killpower` is the metadata log's. crashfs carries
+  what is unsynced from one process to the next with `CRASHFS_STATE=FILE` (`CRASHFS_MODE=kill`, and `eio` that goes on lying). Limit: an
+  append of more than a page in SERIES, CLASSES and the like whose sync failed after some pages got through opens as damage, as after a
+  power loss in the middle of it.
 - **Fail-stop** ("fsyncgate"). A failed write or sync whose data an
   acknowledgement may already rely on (the WAL, a directory fsync after names
   became visible, MANIFEST, SERIES, STATES) calls `eng_fail`: after it

@@ -30,6 +30,7 @@
  */
 #include "internal.h"
 #include "chunk.h"
+#include "ondisk.h"
 #include "chunk_priv.h"
 #include "chunkstore_raw.h"
 #include "chunkmove.h"
@@ -695,6 +696,12 @@ static int vol_get(chunk_store *st, uint32_t vol, bool create, vol_state **out)
         store_fail(st, "directory fsync of a new volume directory", errno);
         return TSDB_ERR_IO;
     }
+    /* Chunks named by a process that died before it synced their directory: listed from now on, so kept from now on. */
+    if (!made && ondisk_dir(vfd, "chunks") != 0) {
+        close(vfd);
+        store_fail(st, "directory fsync of a volume directory found there", EIO);
+        return TSDB_ERR_IO;
+    }
     bool removed = false, has = false;
     int srv = dir_scan_volume(vfd, &has, &removed);
     if (srv) {
@@ -744,6 +751,13 @@ static int vol_get(chunk_store *st, uint32_t vol, bool create, vol_state **out)
             close(vfd);
             return TSDB_ERR_IO;
         }
+    }
+    /* a fence that only the cache holds is no fence, and the next raise overwrites the other slot */
+    if (ondisk_file(efd, "EPOCH") != 0) {
+        close(efd);
+        close(vfd);
+        store_fail(st, "fdatasync of EPOCH as it was found", EIO);
+        return TSDB_ERR_IO;
     }
     size_t got = 0;
     memset(pages, 0, sizeof pages);
@@ -1100,6 +1114,11 @@ static int store_open(const char *path, const uint8_t *expect_id, const uint8_t 
                 fprintf(stderr, "tsdb: chunk store %s is open elsewhere (two owners would let its EPOCH go back)\n", path);
             close(dirfd);
             return busy ? CHUNK_ERR_BUSY : TSDB_ERR_IO;
+        }
+        /* the names in it (META, s<volume>); a quiet open is a probe that asks again and again: no line for each */
+        if (!read_only && (quiet ? tsdb_fsync(dirfd) : ondisk_dir(dirfd, "store")) != 0) {
+            close(dirfd);
+            return TSDB_ERR_IO;
         }
     }
     uint8_t id[16];

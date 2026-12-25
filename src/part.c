@@ -22,6 +22,7 @@
  * p<partition>_<min_block>_<max_block>_<level>.part, which makes it visible.
  */
 #include "internal.h"
+#include "ondisk.h"
 #include "busguard.h"
 #include "fpmode.h"
 #include "eccache.h"
@@ -2203,7 +2204,7 @@ int intents_recover(eng *db)
     if (!d)
         return TSDB_ERR_IO;
     struct dirent *e;
-    bool any = false;
+    bool any = false, synced = false;
     int rc = 0;
     /* Two passes: drop intents last. A drop does not wait for a settle (drop_settle_locked), so a settle's swap
      * intent and a drop's can both be on disk, and the order decides. The swap first: rolled forward, its source is
@@ -2225,6 +2226,16 @@ int intents_recover(eng *db)
             int fd = openat(db->dirfd, e->d_name, O_RDONLY | O_CLOEXEC);
             struct stat st;
             char *buf = NULL;
+            /* The process that wrote it may have died before its syncs. The content decides whether it is rolled forward, and
+             * the renames then rely on its name: without the directory first, a power loss could keep some of them and
+             * lose the intent that finishes the rest. */
+            if (fd >= 0 && db->opt.fsync &&
+                (ondisk_file(fd, "txn_") != 0 || (!synced && ondisk_dir(db->dirfd, "dir-of-txn_") != 0))) {
+                close(fd);
+                rc = TSDB_ERR_IO;
+                break;
+            }
+            synced = true;
             if (fd < 0 || fstat(fd, &st) != 0 || !(buf = malloc((size_t)st.st_size + 1)) ||
                 pread(fd, buf, (size_t)st.st_size, 0) != st.st_size) {
                 fprintf(stderr, "tsdb: cannot read the insert intent %s: %s\n", e->d_name,

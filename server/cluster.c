@@ -131,6 +131,7 @@
 #include "tsdb_crypto.h"
 #include "tsdb_protocol.h"
 #include "../src/compat_triple.h"
+#include "../src/ondisk.h"
 
 _Static_assert(CLUSTER_BUILD_MAX == TSDB_COMPAT_BUILD_MAX, "CLUSTER_BUILD_MAX and TSDB_COMPAT_BUILD_MAX must match");
 
@@ -1753,6 +1754,17 @@ static int fsync_dir(const char *d)
     if (fd < 0)
         return -1;
     int rc = fsync(fd);
+    close(fd);
+    return rc;
+}
+
+/* The names in directory d are on the disk before this start relies on them (ondisk.h; `what` for its planted bug). */
+static int settle_dir(const char *d, const char *what)
+{
+    int fd = open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    int rc = ondisk_dir(fd, what);
     close(fd);
     return rc;
 }
@@ -6110,6 +6122,12 @@ static int core_boot(char *err, size_t errn)
     free(C.snap);
     C.snap = NULL;
     C.snaplen = C.snap_index = 0;
+    /* A name in the state directory (the snapshot, NODE) that a process which died may not have synced: what is done on it from
+     * here on, the log cut below a snapshot, must not outlive it. The same for the log's segments, below. */
+    if (settle_dir(C.metadir, "state") != 0) {
+        snprintf(err, errn, "cannot sync the directory %s", C.metadir);
+        return -1;
+    }
     if (exists(C.snapfile)) {
         if (load_image(C.snapfile, &C.sm, &C.snap, &C.snaplen, err, errn) != 0)
             return -1;
@@ -6128,6 +6146,10 @@ static int core_boot(char *err, size_t errn)
         return -1;
     raft_hard_state hs = {0};
     iso_err e = raft_log_hard_load(C.logdir, &hs, err, errn);
+    if ((e == ISO_OK || e == ISO_ERR_NOTFOUND) && settle_dir(C.logdir, "raft") != 0) {
+        snprintf(err, errn, "cannot sync the directory %s", C.logdir);
+        e = ISO_ERR_IO;
+    }
     if (e != ISO_OK && e != ISO_ERR_NOTFOUND) {
         raft_log_close(C.log);
         C.log = NULL;
@@ -13363,18 +13385,14 @@ int cluster_start(const struct cluster_cfg *cfg)
             return -1;
         }
     }
-    if (mkdir(C.metadir, 0700) == 0) {
-        /* the parent of the state directory is made durable: a new directory's name lives there */
-        char parent[sizeof C.metadir + 4];
-        snprintf(parent, sizeof parent, "%s/..", C.metadir);
-        if (fsync_dir(parent) != 0) {
-            fprintf(stderr, "tsdbd: cluster: cannot sync the parent of %s: %s\n", C.metadir, strerror(errno));
-            return -1;
-        }
-    } else if (errno != EEXIST) {
+    if (mkdir(C.metadir, 0700) != 0 && errno != EEXIST) {
         fprintf(stderr, "tsdbd: cluster: cannot make %s: %s\n", C.metadir, strerror(errno));
         return -1;
     }
+    /* The parent of the state directory is made durable: a new directory's name lives there, and one that is there already may
+     * have been made by a process that died before this. */
+    if (ondisk_parent(C.metadir) != 0)
+        return -1;
     /* The state directory and its snapshots carry every cluster user's SCRAM verifiers (salt, stored_key, server_key),
      * so they get the same owner-only mode as standalone USERS (0700 / 0600); tighten existing files on reopen. */
     {

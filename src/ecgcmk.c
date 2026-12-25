@@ -26,6 +26,7 @@
  */
 #define _GNU_SOURCE
 #include "internal.h"
+#include "ondisk.h"
 #include "chunk.h"
 #include "coldops.h"
 #include "eccache.h"
@@ -490,6 +491,10 @@ int ecgcmk_open(eng *db)
         if (errno == ENOENT)
             return 0;
         fprintf(stderr, "tsdb: %s/GCMK: %s: the open fails\n", db->dir, strerror(errno));
+        return TSDB_ERR_IO;
+    }
+    if (db->opt.fsync && ondisk_file(fd, GCMK_FILE) != 0) {
+        close(fd);
         return TSDB_ERR_IO;
     }
     struct stat st;

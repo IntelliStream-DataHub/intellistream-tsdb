@@ -37,6 +37,7 @@
 #include "../src/cvol.h"
 #include "../src/disk.h"
 #include "../src/internal.h"
+#include "../src/ondisk.h"
 #include "../src/replfile.h"
 #include "tsdb.h"
 
@@ -560,6 +561,10 @@ int cvolfs_prepare_disks(const char *meta_root, const struct cvolfs_disk *disks,
             return TSDB_ERR_CORRUPT;
         }
     }
+    /* The process that renamed v<N> into place may have died before it synced the disk's root: the group knows this copy
+     * by its rid, and what it acknowledges from here on must not go with the name. */
+    if (cvolfs_test_mutant != CVOLFS_MUT_NODIRSYNC && ondisk_parent(vdir) != 0)
+        return -1;
     int dfd = open(vdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) {
         say("volume %" PRIu32 ": cannot open %s: %s: the volume is not opened", r->number, vdir, strerror(errno));

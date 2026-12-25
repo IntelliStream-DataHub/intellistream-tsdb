@@ -127,7 +127,8 @@ int tiers_encode_settings(uint64_t off, uint32_t volume, const tiers_settings *s
  * exists: *good_end < size) or TSDB_ERR_CORRUPT (logging `label` to stderr) / TSDB_ERR_NOMEM. */
 int tiers_parse_buf(const uint8_t *buf, size_t size, const char *label, tiers_view *out, size_t *good_end);
 
-/* Load TIERS from an open fd (with optional torn-tail truncation when `cut` is true). */
+/* Load TIERS from an open fd (with optional torn-tail truncation when `cut` is true). `sync`: a writer's load, which acts on
+ * what it reads: the file is brought to the disk first (ondisk.h). */
 int tiers_load_fd(int fd, bool cut, bool sync, const char *label, tiers_view *out);
 
 /* Load <rootfd>/TIERS (absent -> empty view with exists=false, rc=0). */
@@ -135,7 +136,7 @@ int tiers_load(int rootfd, bool cut, bool sync, tiers_view *out);
 
 /* Append a single record to <rootfd>/TIERS. Caller MUST hold the VOLUMES OFD write lock!
  * Creates TIERS if absent, cuts any torn tail first, validates against current view, writes,
- * fdatasyncs TIERS, and fsyncs rootfd when TIERS was newly created (or previously empty). */
+ * fdatasyncs TIERS, and fsyncs rootfd (whoever made the file may have died before it did). */
 int tiers_append_store(int rootfd, bool sync, const uint8_t id[16], uint8_t cls, bool single_copy, const char *path);
 int tiers_append_state(int rootfd, bool sync, const uint8_t id[16], uint8_t state, uint8_t new_cls,
                        bool new_single_copy, const uint8_t new_id[16], const char *new_path);

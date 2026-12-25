@@ -42,6 +42,7 @@
  *   flush_lock > cls_rw > series.append_lock > lossy_lock > meta_lock > lossy_rw
  */
 #include "internal.h"
+#include "ondisk.h"
 #include "busguard.h"
 #include "ecskip.h"
 #include "feed.h"
@@ -2397,7 +2398,7 @@ int lossy_open(eng *db, bool read_only)
     if (fd < 0)
         return errno == ENOENT ? 0 : TSDB_ERR_IO;
     struct stat st;
-    if (fstat(fd, &st) != 0) {
+    if ((!read_only && db->opt.fsync && ondisk_file(fd, LOSSY_FILE) != 0) || fstat(fd, &st) != 0) {
         close(fd);
         return TSDB_ERR_IO;
     }

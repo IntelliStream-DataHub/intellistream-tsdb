@@ -438,6 +438,10 @@ $(B)/test_fno: tests/test_fno.c src/internal.h $(LIB)
 $(B)/test_names: tests/test_names.c tests/scratch.h tests/watchdog.h src/internal.h $(LIB) $(CRASHFS_SO)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
+# what a start may rely on: three lives of a directory under crashfs (src/ondisk.c); USERS is a file of tsdbd
+$(B)/test_ondisk: tests/test_ondisk.c tests/scratch.h tests/watchdog.h src/internal.h src/ondisk.h $(B)/users.o $(B)/tsdb_crypto.o $(LIB) $(CRASHFS_SO)
+	$(CC) $(CFLAGS) -Isrc -Iserver -Iclient -o $@ $< $(B)/users.o $(B)/tsdb_crypto.o $(LIB) $(LDLIBS)
+
 $(B)/test_retclock: tests/test_retclock.c src/internal.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
@@ -535,7 +539,7 @@ BT_TARGETS := test-groups-1 test-groups-2 test-groups-3 test-groups-4 test-group
 UNITS_GROUPS := test-units-c test-units-d test-units-e test-units-f test-units-g test-units-h1 test-units-h2 test-units-h3 test-units-h4 test-units-h5 test-units-i
 UNITS_B_GROUPS := test-units-b2 test-units-b3 test-units-b4 test-units-b5 test-units-b6 test-units-b7 test-units-b8 test-units-b9
 # the binaries of `make test`, once: the groups below build the same set, so that a binary added here is built for every group
-TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_dlopen $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_fno $(B)/test_names $(B)/test_retclock $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_relog $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_sectoreio $(B)/test_harness_hooks $(B)/log-writes-replay $(B)/test_log_writes_replay $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cbackup $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_busguard $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(B)/test_feed $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_quant $(B)/test_lossy $(B)/test_summary $(B)/test_requantize $(B)/lossy-bench $(B)/test_delete $(B)/test_v012 $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_server_qf $(B)/test_server_feed $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_filter $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_qfeatures $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/test_hooks $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/sim_place $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat
+TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_dlopen $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_fno $(B)/test_names $(B)/test_retclock $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_relog $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_ondisk $(B)/test_sectoreio $(B)/test_harness_hooks $(B)/log-writes-replay $(B)/test_log_writes_replay $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cbackup $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_busguard $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(B)/test_feed $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_quant $(B)/test_lossy $(B)/test_summary $(B)/test_requantize $(B)/lossy-bench $(B)/test_delete $(B)/test_v012 $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_server_qf $(B)/test_server_feed $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_filter $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_qfeatures $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/test_hooks $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/sim_place $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat
 $(UNITS_GROUPS) test-groups $(BT_TARGETS): $(TEST_BINS)
 test: $(TEST_BINS)
 	./$(B)/test_tsdb $(SCRATCH)
@@ -675,6 +679,17 @@ test-units-d:
 	./$(B)/test_replfile $(SCRATCH)
 	$(MUT) --name test_replfile --list "nosync sameslot nochecksum histbeyond histoldest histend histfull" -- ./$(B)/test_replfile --mutant @M@ @D@ # each planted bug must fail it
 	./$(B)/test_crashfs $(SCRATCH)
+	./$(B)/test_ondisk $(SCRATCH) # what a start may rely on after a kill, or a failed sync, and then a power loss (src/ondisk.c)
+ifneq ($(UNAME_S),Darwin)
+	$(MUT) --name test_ondisk --rc 1 --grep 'noticed nosync' --list "nosync" -- ./$(B)/test_ondisk --mutant @M@ @D@ # nothing synced at the start
+	$(MUT) --name test_ondisk --rc 1 --grep 'series after eio.*noticed nodrop' --list "nodrop" -- ./$(B)/test_ondisk --mutant @M@ @D@ # synced, but the clean pages of a failed sync kept
+	$(MUT) --name test_ondisk --rc 1 --grep 'replicahole after eio.*noticed nowalanew' --list "nowalanew" -- ./$(B)/test_ondisk --mutant @M@ @D@ # a segment's records not stored anew
+	$(MUT) --name test_ondisk --rc 1 --grep 'noticed skip:' --list "SERIES STATES RETENTION CLASSES LOSSY VOLUMES ROOT_ID ID FNO CLOCK FEEDSLOTS wal_0000000000000001.log REPL EPOCH USERS txn_" -- ./$(B)/test_ondisk --mutant skip:@M@ @D@ # one file that forgets the helper
+	$(MUT) --name test_ondisk --rc 1 --grep 'noticed skip:' --list "parent dir-of-VOLUMES dir-of-txn_ chunks store" -- ./$(B)/test_ondisk --mutant skip:@M@ @D@ # one directory
+	$(if $(EC_OBJ),$(MUT) --name test_ondisk --rc 1 --grep 'noticed skip:' --list "TIERS DIVERGED PPOS GCMK" -- ./$(B)/test_ondisk --mutant skip:@M@ @D@)
+	$(if $(findstring fsanitize=address,$(CFLAGS)),,$(MUT) --name killpower --rc 1 --grep 'FAIL: (server 0: harness: tsdbd .* before it listened|after the power loss server 0 holds)' --list "raft" -- env CRASHFS_SO=$(B)/libcrashfs.so TSDB_ONDISK_MUTANT=skip:@M@ \
+	    TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ killpower) # the metadata log's directory (under ASan tsdbd cannot take the shim)
+endif
 	./$(B)/test_sectoreio $(SCRATCH)
 	./$(B)/test_harness_hooks $(SCRATCH)
 	$(if $(filter 1,$(TSDB_TEST_HOOKS)),$(MUT) --name test_harness_hooks --stdout-only --grep 'FAIL' --list "noflip filewrite" -- ./$(B)/test_harness_hooks --mutant @M@ @D@) # each planted bug must fail it
@@ -764,7 +779,7 @@ test-units-h5:
 test-units-i:
 	$(if $(filter Darwin,$(UNAME_S)),,./$(B)/test_crashfs_old $(CURDIR)/$(B)/libcrashfs.so $(SCRATCH))
 	./$(B)/test_feedstore $(SCRATCH)
-	$(MUT) --name test_feedstore --rc 1 --grep 'renamed before its data was synced' --list "noseal" -- ./$(B)/test_feedstore --mutant @M@ @D@ # a replayed segment renamed without its fdatasync must fail it
+	$(MUT) --name test_feedstore --rc 1 --grep 'renamed before its data was synced' --list "noseal" -- env TSDB_ONDISK_MUTANT=nosync ./$(B)/test_feedstore --mutant @M@ @D@ # a replayed segment renamed without its fdatasync must fail it (nor the sync at the open's start, which hides it)
 	$(MUT) --name test_feedstore --rc 1 --grep 'removed before the floor was durable' --list "latefloor" -- ./$(B)/test_feedstore --mutant @M@ @D@ # the cleaner's floor set after its unlinks must fail it
 	$(MUT) --name test_feedstore --rc 1 --grep 'OLD FEED ID KEPT' --list "earlyready" -- ./$(B)/test_feedstore --mutant @M@ @D@ # a refused open that writes FNO at its close must fail it
 	./$(B)/test_feed $(SCRATCH) # the change feed read back (F2, F3): its events rebuild what tsdb holds, at every power loss too
@@ -908,7 +923,7 @@ test-meta-1 test-meta-2: test-meta-%: $(B)/test_meta
 # none, or in two, fails tests/check_ci_groups.sh; test_cluster with no names runs them all, in one process, in the
 # table's order: `make test-meta` does not, it runs these)
 CLUSTER_SCEN_1 := secret relay initcrash dirsync exitthreads install reseed torn rebase slowinstall ids watch stall witness users \
-    login userimport userstale userpromote userreplay voterreplay userlease flags hbsections retired feed syncrace power \
+    login userimport userstale userpromote userreplay voterreplay userlease flags hbsections retired feed syncrace power killpower \
     powersnap life copyback voterstale snapmove dirsyncshared installshared powervote pendshared copyfault volumes \
     volrefuse snapversion links fwdlinks replicate replindet replfail replflip replepoch repldesc drvcheck replmeta replbulk failover failoverhb failoverkeep manyepochs fencecrash \
     promotecrash deposecrash pause promoteslow openread openreadlead

@@ -38,6 +38,7 @@
  * wal_sync_lock only guards the wal_writing flag.
  */
 #include "internal.h"
+#include "ondisk.h"
 #include "ppos.h"
 #include "summary.h"
 
@@ -3778,6 +3779,92 @@ int wal_check_segment(eng *db, wal_seg *s)
     return rc;
 }
 
+/* Where the bytes b[0..n) and the file first differ, n when they do not; -1 when it cannot be read. */
+static ssize_t file_differs(int dirfd, const char *name, const uint8_t *b, size_t n)
+{
+    enum { STEP = 1 << 20 };
+    int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC);
+    uint8_t *is = fd < 0 ? NULL : malloc(STEP);
+    ssize_t at = is ? 0 : -1;
+    while (at >= 0 && (size_t)at < n) {
+        ssize_t r = pread(fd, is, MIN((size_t)STEP, n - (size_t)at), at);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0) {
+            fprintf(stderr, "tsdb: reading %s at offset %zd: %s\n", name, at, strerror(errno));
+            at = -1;
+            break;
+        }
+        ssize_t i = 0;
+        while (i < r && is[i] == b[at + i])
+            i++;
+        at += i;
+        if (i < r || r == 0) /* (0: the file is shorter now) */
+            break;
+    }
+    free(is);
+    if (fd >= 0)
+        close(fd);
+    return at;
+}
+
+/* For an open that keeps its segments (a replica, whose positions the leader counts; a writer whose change feed reads them
+ * later): the newest one that holds anything is made true before it is read (ondisk.c), the older ones were synced before it
+ * took a record. Its records are worth more than the page cache of a dead process: where a sync failed, some of its pages may
+ * have reached the disk and others not, and a drop alone would leave valid records behind a hole of zeros, which the checks
+ * below rightly refuse as damage: a volume lost over a write that nobody was told of. So the records that the cache shows
+ * whole, each under its checksum, are stored once more, in a new file, where the disk turns out not to have them. */
+int wal_tail_true(eng *db, const wal_seg *segs, size_t nseg)
+{
+    static const char tmp[] = "tmp_wal";
+    if (!db->opt.fsync)
+        return 0;
+    unlinkat(db->dirfd, tmp, 0); /* of an open that died here */
+    struct stat st = {0};
+    while (nseg && fstatat(db->dirfd, segs[nseg - 1].name, &st, 0) == 0 && st.st_size == 0)
+        nseg--;
+    if (!nseg)
+        return 0;
+    const wal_seg *s = &segs[nseg - 1];
+    uint8_t *was;
+    size_t len, end = 0, rec;
+    int rc = read_file(db->dirfd, s->name, &was, &len);
+    if (rc)
+        return rc;
+    ssize_t same = (rc = ondisk_name(db->dirfd, s->name)) == 0 ? file_differs(db->dirfd, s->name, was, len) : 0;
+    if (rc == 0 && same < 0)
+        rc = TSDB_ERR_IO;
+    wal_rec r;
+    while (rc == 0 && (size_t)same < len && (rec = wal_record(was + end, len - end, s->seq, end, &r)) != 0)
+        end += rec;
+    if (rc == 0 && (size_t)same < end && !wal_valid_after(was, len, end, s->seq, 0) && !ondisk_mutant("nowalanew")) {
+        fprintf(stderr, "tsdb: %s/%s: the disk lacks what an earlier process wrote from offset %zd on (its sync failed): its "
+                        "records up to %zu are written again\n", db->dir, s->name, same, end);
+        int fd = openat(db->dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        for (size_t at = 0; fd >= 0 && at < end;) {
+            ssize_t w = write(fd, was + at, end - at);
+            if (w < 0 && errno == EINTR)
+                continue;
+            if (w <= 0) {
+                errno = w ? errno : ENOSPC;
+                close(fd);
+                fd = -1;
+            } else {
+                at += (size_t)w;
+            }
+        }
+        if (fd < 0 || tsdb_fdatasync(fd) != 0 || renameat(db->dirfd, tmp, db->dirfd, s->name) != 0 ||
+            tsdb_fsync(db->dirfd) != 0) {
+            fprintf(stderr, "tsdb: %s/%s: writing its records again failed: %s: the open fails\n", db->dir, s->name, strerror(errno));
+            rc = TSDB_ERR_IO;
+        }
+        if (fd >= 0)
+            close(fd);
+    }
+    free(was);
+    return rc;
+}
+
 /* A torn tail is a torn append only in the newest segment. Every write to a segment holds the WAL writer role and is
  * followed by its fdatasync before the role is given up (wal_write_sync, from wal_commit in either wal_sync_ms mode
  * and from mt_flush); the rotation (mt_flush) holds the role from before the new segment takes rows until the rest of
@@ -4006,6 +4093,8 @@ int wal_open(eng *db, int (*before_replay)(eng *))
     db->wal_open_removed = db->wal_seq - 1;
     for (size_t i = 0; i < db->nparts; i++)
         parts_seq = MAX(parts_seq, db->parts[i]->wal_seq);
+    if (!ro && (db->feed_req || atomic_load(&db->feed_on)))
+        rc = wal_tail_true(db, segs, nseg); /* (without a feed none stays: its rows go into parts, whose sync says how it went) */
     for (size_t k = 0; !ro && k < nseg && rc == 0; k++)
         rc = wal_check_segment(db, &segs[k]);
     if (rc == 0 && !ro)

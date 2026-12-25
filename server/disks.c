@@ -31,6 +31,7 @@
 #include "../src/compat.h"
 #include "../src/cvol.h"
 #include "../src/internal.h"
+#include "../src/ondisk.h"
 #include "../src/replfile.h"
 
 #define HBS_DISKS_VER      4u
@@ -2236,6 +2237,14 @@ int disks_prepare(const struct disks_cfg *cfg, char *err, size_t errlen)
         {
             int lfd = -1;
             if (try_lock_disk(d->path, &lfd, err, errlen) != 0) {
+                pthread_mutex_unlock(&g_mu);
+                return -1;
+            }
+            /* DISK, chunks/ and the v<N> of this disk: names that a process which died may never have synced */
+            struct stat lst;
+            if (fstat(lfd, &lst) == 0 && S_ISDIR(lst.st_mode) && ondisk_dir(lfd, "disk") != 0) {
+                snprintf(err, errlen, "disk %s: its directory cannot be synced", d->path);
+                close(lfd);
                 pthread_mutex_unlock(&g_mu);
                 return -1;
             }

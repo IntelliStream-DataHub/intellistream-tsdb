@@ -15,6 +15,7 @@
  * structure in another file, without types.
  */
 #include "internal.h"
+#include "ondisk.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -365,6 +366,8 @@ int series_open(series_dict *d, int dirfd, const char *file, bool read_only, boo
     d->fd = openat(dirfd, file, (read_only ? O_RDONLY : O_RDWR | O_CREAT | O_APPEND) | O_CLOEXEC, 0644);
     if (d->fd < 0)
         return (read_only && errno == ENOENT) ? table_grow(d, NULL, NULL) : TSDB_ERR_IO;
+    if (!read_only && fsync && ondisk_file(d->fd, file) != 0) /* its ids go into rows: only names that are on the disk */
+        return TSDB_ERR_IO;
     struct stat st;
     if (fstat(d->fd, &st) != 0)
         return TSDB_ERR_IO;

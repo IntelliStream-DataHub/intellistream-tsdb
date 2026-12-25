@@ -13,6 +13,7 @@
  * long before that point.
  */
 #include "internal.h"
+#include "ondisk.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -290,8 +291,8 @@ static bool fslots_intact(int dirfd)
     return ok;
 }
 
-/* The engine's side: FEEDSLOTS opened for writing, the anchor chosen. At open the file is fdatasynced, so what was
- * read is durable and the chosen half is the anchor from here on. Both halves bad is damage and fails the open. */
+/* The engine's side: FEEDSLOTS opened for writing, the anchor chosen. What is read is what the disk holds (ondisk.c),
+ * so the chosen half is the anchor from here on. Both halves bad is damage and fails the open. */
 int fslots_open(struct eng *db)
 {
     if (db->fs_fd >= 0)
@@ -299,6 +300,10 @@ int fslots_open(struct eng *db)
     int fd = openat(db->dirfd, FEEDSLOTS_FILE, O_RDWR | O_CLOEXEC);
     if (fd < 0)
         return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+    if (db->opt.fsync && ondisk_file(fd, FEEDSLOTS_FILE) != 0) {
+        close(fd);
+        return TSDB_ERR_IO;
+    }
     uint8_t img[2 * FS_PAGE];
     size_t got = 0;
     while (got < sizeof img) {
@@ -316,12 +321,6 @@ int fslots_open(struct eng *db)
         fprintf(stderr, "tsdb: %s/FEEDSLOTS has no valid half: the open fails (restore it from a backup, or run "
                         "`tsdb DIR feed disable` after moving it away)\n", db->dir);
         return TSDB_ERR_CORRUPT;
-    }
-    if (db->opt.fsync && tsdb_fdatasync(fd) != 0) {
-        int e = errno;
-        close(fd);
-        errno = e;
-        return TSDB_ERR_IO;
     }
     db->fs_fd = fd;
     db->fs_anchor = which;

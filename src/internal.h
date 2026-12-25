@@ -2342,6 +2342,7 @@ int write_full(int fd, const void *buf, size_t len);
 uint64_t partition_wal_seq(struct eng *db, int64_t partition);
 int read_file(int dirfd, const char *name, uint8_t **out, size_t *len);
 int wal_check_segment(struct eng *db, wal_seg *s);
+int wal_tail_true(struct eng *db, const wal_seg *segs, size_t nseg); /* before the checks: the newest segment is what the disk has */
 int wal_check_order(const wal_seg *segs, size_t nseg, uint64_t parts_seq);
 int wal_open_numbers(struct eng *db, const wal_seg *segs, size_t nseg);
 int cmp_seg(const void *a, const void *b);

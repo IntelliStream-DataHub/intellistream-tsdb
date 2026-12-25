@@ -52,6 +52,7 @@
  * sees it) is partitioned like before, with that class's length.
  */
 #include "internal.h"
+#include "ondisk.h"
 #include "ecpart.h"
 #include "fpmode.h"
 
@@ -278,7 +279,7 @@ static int cls_load(eng *db, bool confirm)
     if (fd < 0)
         return errno == ENOENT ? 0 : TSDB_ERR_IO;
     struct stat st;
-    if (fstat(fd, &st) != 0) {
+    if ((confirm && db->opt.fsync && ondisk_file(fd, CLS_FILE) != 0) || fstat(fd, &st) != 0) {
         close(fd);
         return TSDB_ERR_IO;
     }

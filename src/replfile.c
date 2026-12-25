@@ -10,6 +10,7 @@
  * the core feeds must never see it.
  */
 #include "internal.h"
+#include "ondisk.h"
 #include "replfile.h"
 
 #include <errno.h>
@@ -382,6 +383,11 @@ int replfile_load(int dirfd, struct replfile **out, struct replfile_state *st, b
     int fd = openat(dirfd, REPLFILE_NAME, O_RDWR | O_CLOEXEC);
     if (fd < 0)
         return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+    /* a fence or an epoch that is only in the cache is a promise that a power loss breaks */
+    if (ondisk_file(fd, REPLFILE_NAME) != 0) {
+        close(fd);
+        return TSDB_ERR_IO;
+    }
     uint8_t pages[RF_FILE];
     size_t got = 0;
     while (got < sizeof pages) {

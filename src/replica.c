@@ -332,6 +332,8 @@ int replica_open_log(eng *db, uint64_t floor, int (*cut_tails)(eng *))
         }
         free(rs0.drops);
     }
+    if (rc == 0)
+        rc = wal_tail_true(db, segs, nseg);
     for (size_t k = 0; k < nseg && rc == 0; k++)
         rc = wal_check_segment(db, &segs[k]);
     if (rc == 0)

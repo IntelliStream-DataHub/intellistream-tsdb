@@ -58,6 +58,7 @@
 
 #include "tsdb.h"
 #include "../client/tsdb_crypto.h"
+#include "../src/ondisk.h"
 #include "../src/compat.h" /* tsdb_fsync, tsdb_fdatasync (macOS: with the drive's cache flush); nothing new on Linux */
 
 #include <errno.h>
@@ -1211,6 +1212,15 @@ static int read_at(int fd, uint8_t *buf, size_t len, uint64_t off)
     return 0;
 }
 
+/* Before new bytes of USERS are relied on: a login, or a revoke that this server answers for, must not rest on a record that
+ * its writer (the CLI, or the server before this one) never brought to the disk. The file's name is no matter here: a compaction
+ * whose rename is lost leaves the same users, and a change syncs the directory first (check_file, name_synced). On NFS this is
+ * what this host's cache holds: a record that another host has not synced is not seen before its close anyway. */
+static int settle(users *us, int fd)
+{
+    return us->writable && ondisk_file(fd, "USERS") != 0 ? TSDB_ERR_IO : 0;
+}
+
 /* Reads fd from where the state stands (or from the start, when it is another file or was cut) and applies what is
  * whole. Under the write lock (cut), an incomplete tail is an append that died: it is cut once a second read from
  * the disk agrees (a misread must not cut acknowledged records, as in SERIES). */
@@ -1242,6 +1252,8 @@ static int catch_up(users *us, int fd, bool cut)
         /* the last record read is read again (also when nothing was appended): a file cut and appended to since is
          * read from the start */
         from = us->last_off;
+        if (size > us->off && (rc = settle(us, fd)) != 0)
+            return rc;
         size_t n = (size_t)(size - from);
         uint8_t type;
         const uint8_t *pl;
@@ -1263,6 +1275,8 @@ static int catch_up(users *us, int fd, bool cut)
     }
     if (full) {
         from = 0;
+        if ((rc = settle(us, fd)) != 0)
+            return rc;
         if (!(buf = malloc(size ? size : 1)))
             return TSDB_ERR_NOMEM;
         if ((rc = read_at(fd, buf, (size_t)size, 0)) != 0) {

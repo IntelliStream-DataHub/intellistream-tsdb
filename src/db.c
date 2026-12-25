@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* Database lifecycle, the active parts list, buffered appends and maintenance. */
 #include "internal.h"
+#include "ondisk.h"
 #include "summary.h"
 #include "snapshot.h"
 #include "ppos.h"
@@ -1469,13 +1470,15 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
 
     int rc;
     db->dir = strdup(dir);
-    if (!ro)
-        mkdir(dir, 0755);
+    const bool made = !ro && mkdir(dir, 0755) == 0;
     db->dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (!db->dir || db->dirfd < 0) {
         rc = db->dir ? TSDB_ERR_IO : TSDB_ERR_NOMEM;
         goto fail;
     }
+    /* A new database's own name, before anything goes into it: made here, or by a process that died before this (no META) */
+    if (!ro && db->opt.fsync && (made || faccessat(db->dirfd, META_FILE, F_OK, 0) != 0) && (rc = ondisk_parent(dir)) != 0)
+        goto fail;
     if (!ro) {
         if (adopt_lockfd >= 0) {
             /* a reopen of this directory by the process that holds its lock (eng_reopen_lockfd): the same open

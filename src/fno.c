@@ -38,6 +38,7 @@
  * together makes the slot a bad one.
  */
 #include "internal.h"
+#include "ondisk.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -201,6 +202,10 @@ int fno_load(eng *db, uint64_t *next, uint64_t *gen, int *slot, bool *torn)
     int fd = openat(db->dirfd, FNO_FILE, O_RDWR | O_CLOEXEC);
     if (fd < 0)
         return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+    if (db->opt.fsync && ondisk_file(fd, FNO_FILE) != 0) { /* the next store overwrites the other slot: is this one there? */
+        close(fd);
+        return TSDB_ERR_IO;
+    }
     size_t got = 0;
     while (got < sizeof pages) {
         ssize_t r = pread(fd, pages + got, sizeof pages - got, (off_t)got);

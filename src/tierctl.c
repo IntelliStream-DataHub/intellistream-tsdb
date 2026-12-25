@@ -580,7 +580,8 @@ static void apply_tiers_changes(struct tierctl *ctl)
     int sr = fstatat(rootfd, TIERS_FILE, &st, AT_SYMLINK_NOFOLLOW);
     tiers_view tv;
     tiers_view_init(&tv);
-    int rc = sr == 0 ? tiers_load(rootfd, false, false, &tv) : TSDB_ERR_IO;
+    /* a store whose record only the page cache has is not used yet: chunks in it would be lost with the record */
+    int rc = sr == 0 ? tiers_load(rootfd, false, true, &tv) : TSDB_ERR_IO;
 
     if (vfd >= 0)
         close(vfd);

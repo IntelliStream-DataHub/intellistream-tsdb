@@ -54,6 +54,23 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
 
 ### Fixed
 
+- **A start could build on data that was only in memory, and a later power loss then took acknowledged data with it.** What a
+  program writes stays readable in the machine's memory before it is on the disk. When `tsdbd` (or a program with tsdb
+  inside) was killed between a write and its sync, or stopped because a sync had failed, the next start read that data and
+  took it as saved. A new series, state name, class, volume, user, store or retention limit could be used that way: rows
+  were written and acknowledged on top of it, and when the machine lost power before the system had written it out, a
+  database could refuse to open because its log named a series that was gone, a user, a limit or a whole volume was
+  missing, or an insert was there in part. A copy of a replicated volume could also report rows as saved that were not, a volume that
+  had been stopped because its copies differ could serve again, and a cluster server could lose the end of its metadata log and refuse to
+  start. After a failed sync the danger lasted until the machine was restarted: the system does not write such data again,
+  and does not say so. Now a start that may write first brings each file it relies on to the disk and reads it back from there, and does the
+  same with the directories that hold the files. If that fails, the open answers `TSDB_ERR_IO` and one line names the
+  file. Read-only opens, followers and databases opened with `fsync = 0` do nothing more than before. Opening a
+  database takes about 1 ms longer per volume (200 volumes: 1.0 s instead of 0.8 s, mean of 10 runs each); writes and
+  queries cost the same. **The first start after the upgrade can show a loss that was there before:** if an earlier sync failed and
+  the machine has not been restarted since, records that were never on the disk are gone at that start instead of at the next power
+  loss.
+
 - **Over InfiniBand or RoCE, some servers of a larger cluster could not replicate to each other** (clusters with
   `--peer-rdma`, 0.11.0 to 0.13.0). Two servers have up to sixteen connections between them, and all of a server's RDMA
   connections share one memory pool (`--peer-rdma-pool-mb`, 64 MiB). The first ones took as much as they liked until it

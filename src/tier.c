@@ -898,7 +898,7 @@ static int tier_open_impl(const char *dir, const tsdb_options *opt, bool salvage
         if (dirfd >= 0) {
             /* Read-only parse here (before the root/VOLUMES lock); tsdb_open cuts any torn tail under the VOLUMES OFD
              * write lock once the root engine is open. */
-            int trc = tiers_load(dirfd, false, false, &tv);
+            int trc = tiers_load(dirfd, false, opt && !opt->read_only && opt->fsync, &tv);
             if (trc) {
                 close(dirfd);
                 tiers_view_free(&tv);

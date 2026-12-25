@@ -72,6 +72,7 @@
 #include <inttypes.h>
 
 #include "internal.h"
+#include "ondisk.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -160,7 +161,7 @@ static int ret_load(eng *db, bool writer)
     if (fd < 0)
         return errno == ENOENT ? 0 : TSDB_ERR_IO;
     struct stat st;
-    if (fstat(fd, &st) != 0) {
+    if ((writer && db->opt.fsync && ondisk_file(fd, RET_FILE) != 0) || fstat(fd, &st) != 0) {
         close(fd);
         return TSDB_ERR_IO;
     }
@@ -448,6 +449,10 @@ static int clk_load(eng *db, bool writer)
     int fd = openat(db->dirfd, CLK_FILE, (writer ? O_RDWR : O_RDONLY) | O_CLOEXEC);
     if (fd < 0)
         return errno == ENOENT ? 0 : TSDB_ERR_IO;
+    if (writer && db->opt.fsync && ondisk_file(fd, CLK_FILE) != 0) { /* the next store overwrites the other slot */
+        close(fd);
+        return TSDB_ERR_IO;
+    }
     uint8_t pages[2 * CLK_PAGE];
     size_t got = 0;
     while (got < sizeof pages) {

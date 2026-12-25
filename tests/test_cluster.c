@@ -2623,6 +2623,102 @@ static void power_loss(int snaps)
 }
 static void scen_power(void) { power_loss(0); }
 
+static int p_nmembers(const struct view *v, void *a) { return v->m.nmembers >= *(uint32_t *)a; }
+
+/* A server killed between making a segment of its metadata log and the sync of the directory leaves a name that only the
+ * memory has. The next start goes on in that segment; when the power fails then, everything acknowledged in it must be there.
+ * Three lives of the one voter under crashfs, which carries what is unsynced from the first to the second (CRASHFS_STATE).
+ * TSDB_ONDISK_MUTANT=skip:raft plants a start that does not sync the directory. */
+static void scen_killpower(void)
+{
+    scenario("killpower");
+    const char *so = getenv("CRASHFS_SO") ? getenv("CRASHFS_SO") : "./build/libcrashfs.so";
+#ifndef __linux__
+    printf("  skipped: no %s\n", so);
+    return;
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+    printf("  skipped: crashfs cannot be preloaded into an AddressSanitizer build\n");
+    return;
+#endif
+    if (access(so, F_OK) != 0)
+        die("no %s (make build/libcrashfs.so): the scenario cannot run, and must not pass as skipped", so);
+    static char pe[PATH_MAX * 3 + 256];
+    char dir0[PATH_MAX + 160], st[PATH_MAX + 176], shim[PATH_MAX * 3 + 160];
+    snprintf(dir0, sizeof dir0, "%s/n0", base);
+    snprintf(st, sizeof st, "%s/n0/state", base);
+    if (mkdir(dir0, 0755) != 0 || mkdir(st, 0755) != 0)
+        die("mkdir %s: %s", st, strerror(errno));
+    snprintf(shim, sizeof shim, "LD_PRELOAD=%s CRASHFS_ROOT=%s CRASHFS_REWRITE=old CRASHFS_STATE=%s/n0.crashfs", so, st, base);
+    snprintf(pe, sizeof pe, "%s CRASHFS_MODE=kill CRASHFS_EIO_ONLY=raft CRASHFS_EIO_ON=fsync", shim);
+    penv[0] = pe;
+    envs[0] = "seg_bytes=200"; /* a segment is full after an entry or two */
+    for (int i = 1; i < 5; i++)
+        envs[i] = "free_min=9999999999999999"; /* watchers: server 0 stays the one voter */
+    for (int i = 0; i < 5; i++)
+        start(i);
+    init_fast(0);
+    node_add(0, 1);
+    signal_child(pids[0], SIGUSR2); /* it dies before the next sync of the log's directory that has a name to sync */
+    char addr[META_ADDR_MAX], err[1024];
+    uint8_t req[META_ADDR_MAX + 2], *rep = NULL;
+    size_t replen = 0;
+    int rc, status;
+    peer_of(0, addr, sizeof addr);
+    for (int i = 2; i < 4; i++) { /* the first may still fit in the segment; nobody is told that either is a member */
+        size_t rl = node_add_req(i, req);
+        cluster_admin(addr, secret, secret_len, CLUSTER_OP_NODE_ADD, req, rl, 2000, &rc, &rep, &replen, err, sizeof err);
+        free(rep);
+        rep = NULL;
+    }
+    if ((status = await_exit(0, 15000)) != 98)
+        die("server 0 ended with status %d, expected 98 (killed before the sync of the log's directory)", status);
+    snprintf(pe, sizeof pe, "%s", shim);
+    envs[0] = NULL; /* its segments grow from now on: none is made, so nothing else syncs the directory */
+    start(0);
+    await_view(0, p_leader_self, NULL, "server 0 leading after it was killed");
+    uint32_t members = 2;
+    await_view(0, p_nmembers, &members, "server 1, which was told that it is a member, in server 0's copy after the kill");
+    for (int i = 2; i < 4; i++) {
+        uint64_t t0 = now_ms();
+        do { /* "try again" until the new leader has applied an entry of its term */
+            rc = admin(0, CLUSTER_OP_NODE_ADD, req, node_add_req(i, req), 1, &rep, &replen);
+            free(rep);
+            rep = NULL;
+        } while ((rc == CLUSTER_ERR_STATE || rc == CLUSTER_ERR_NOTLEADER) && now_ms() - t0 < 30000 && usleep(50000) == 0);
+        printf("  server %d after the kill: %s\n", i, rc == 0 ? "joined" : cluster_strerror(rc));
+    }
+    members = 4;
+    await_view(0, p_nmembers, &members, "both servers as members"); /* one whose entry the kill left needs no new one */
+    struct view v;
+    view(0, &v);
+    uint64_t applied = v.m.applied;
+    view_free(&v);
+    signal_child(pids[0], SIGUSR2); /* now the power: at the next operation, which a proposal makes */
+    peer_of(0, addr, sizeof addr); /* another port than in its first life */
+    size_t rl = node_add_req(4, req);
+    cluster_admin(addr, secret, secret_len, CLUSTER_OP_NODE_ADD, req, rl, 2000, &rc, &rep, &replen, err, sizeof err);
+    free(rep);
+    if ((status = await_exit(0, 15000)) != 99)
+        die("server 0 ended with status %d after the power loss, expected 99 (crashfs)", status);
+    penv[0] = NULL;
+    start(0);
+    await_view(0, p_leader_self, NULL, "server 0 leading after the power loss");
+    uint64_t t0 = now_ms();
+    for (;; usleep(100000)) {
+        view(0, &v);
+        if ((v.m.nmembers >= members && v.m.applied >= applied) || now_ms() - t0 > 10000)
+            break;
+        view_free(&v);
+    }
+    if (v.m.nmembers < members || v.m.applied < applied)
+        die("after the power loss server 0 holds %u members and applied %" PRIu64 ", it had acknowledged %u and %" PRIu64,
+            (unsigned)v.m.nmembers, v.m.applied, (unsigned)members, applied);
+    printf("  killed before the log's directory was synced, started, and the power lost: all %u acknowledged members are there\n",
+           (unsigned)members);
+    view_free(&v);
+}
+
 /* A voter's vote survives a power loss (ha-s1 review 8; the single-voter power scenario sees only the term). Three
  * voters, crashfs under n2. The leader is killed, n1 and n2 elect one in a higher term T (n2 votes for the winner or
  * for itself, saving the hard state first), then n2 loses power at its next tracked operation (a proposal's append).
@@ -56763,7 +56859,8 @@ int main(int argc, char **argv)
                {"witness", scen_witness},   {"users", scen_users}, {"login", scen_login}, {"userimport", scen_userimport},
                {"userstale", scen_userstale}, {"userpromote", scen_userpromote}, {"userreplay", scen_userreplay}, {"voterreplay", scen_voterreplay},
                {"userlease", scen_userlease},   {"flags", scen_flags},     {"hbsections", scen_hbsections},
-               {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power}, {"powersnap", scen_powersnap},   {"life", scen_life},
+               {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power},
+               {"killpower", scen_killpower}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
                {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"staleraft", scen_staleraft}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"grantlate", scen_grantlate}, {"leaseterm", scen_leaseterm}, {"leadlate", scen_leadlate}, {"faultback", scen_faultback}, {"faultraft", scen_faultraft}, {"ownlease", scen_ownlease}, {"oldfault", scen_oldfault}, {"downlease", scen_downlease}, {"cutstuck", scen_cutstuck}, {"silentlead", scen_silentlead}, {"openlease", scen_openlease}, {"openfeed", scen_openfeed}, {"openspin", scen_openspin}, {"openspin2", scen_openspin2}, {"openspin3", scen_openspin3}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forceheld", scen_forceheld}, {"forcedown", scen_forcedown}, {"forceback", scen_forceback}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecdepose", scen_ecdepose}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"minisrconv", scen_minisrconv}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"setcutoff", scen_setcutoff}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"divergefence", scen_divergefence}, {"refusedfence", scen_refusedfence}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"removeinst", scen_removeinst}, {"removeagain", scen_removeagain}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveforget", scen_moveforget}, {"movecanceldead", scen_movecanceldead}, {"movecancelfault", scen_movecancelfault}, {"movefault", scen_movefault}, {"resetfault", scen_resetfault}, {"badserver", scen_badserver}, {"movedamaged", scen_movedamaged}, {"movethirddead", scen_movethirddead}, {"movethirdfault", scen_movethirdfault}, {"movethirddamaged", scen_movethirddamaged}, {"movelastgood", scen_movelastgood}, {"movelastmin", scen_movelastmin}, {"movelastdrain", scen_movelastdrain}, {"movecanceldrain", scen_movecanceldrain}, {"movelastout", scen_movelastout}, {"movedrainmin", scen_movedrainmin}, {"movedrainthird", scen_movedrainthird}, {"moveoutmin", scen_moveoutmin}, {"movecancelmin", scen_movecancelmin}, {"movecancelforce", scen_movecancelforce}, {"moveold", scen_moveold},

@@ -2228,7 +2228,9 @@ static void t_eio(void)
         bool failed = strstr(slurp(errf), "acknowledges nothing more") != NULL;
         CHECK(!failed || fault);
         CHECK(get == 1);                     /* reads go on */
-        CHECK(failed ? wr == 0 : wr == 1);   /* the tier halts on a store failed in service, and only then */
+        /* the tier halts on a store failed in service, or DOWN from the open because its own first sync failed, and only then */
+        bool down = !failed && fault && strncmp(slurp(mark), st0, strlen(st0)) == 0 && slurp(mark)[strlen(st0)] == '\n';
+        CHECK(failed || down ? wr == 0 : wr == 1);
         CHECK(!failed || strstr(slurp(errf), "settles and chunk deletes stop") != NULL);
         CHECK(fault || put == 1);
         if (fails > f0) {

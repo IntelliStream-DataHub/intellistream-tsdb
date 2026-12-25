@@ -920,6 +920,23 @@ message goes to stderr once, possibly while the caller holds engine locks;
 it is one short line per engine lifetime. With several volumes,
 a failure stops only the volume it happened in.
 
+"From what is on disk" takes some care. The bytes that a process wrote and never got to the disk outlive it in the page
+cache, and the next process reads them like any others. There are two ways to get there. A process killed before its sync
+leaves dirty pages: a sync still writes them. A process that stopped because the sync *failed* leaves clean ones: no later
+sync writes them or reports them, and they read as if they were there until the kernel drops them. In both cases the next
+start would build on them (a series id, a user, a fence), acknowledge what rests on them, and lose the ground under it
+with the power. So before a writer or a replica relies on a file it found, it syncs it, tells the kernel to drop its pages
+(`posix_fadvise(DONTNEED)`, which drops clean pages and nothing else) and only then reads it (`ondisk_file`,
+`src/ondisk.c`). What was really lost then looks like what it is: a torn tail, which is cut, or a slot without a valid checksum. The
+directory is synced before its names are relied on (`ondisk_dir`): a volume's line in VOLUMES, an insert's intent before the
+first rename it asks for, `v<N>`, the segments of the metadata log. A sync that fails there fails the open, naming the file. The last WAL
+segment of a replica, or of a database with a change feed, is compared with what the cache held: records that a failed
+sync lost but that are still readable are written again rather than cut, because cutting could leave a hole in front of
+records that did reach the disk. A plain writer needs none of that for its WAL: it replays the segment into parts of its own
+and syncs those. The same goes for the other files that are always written anew before anything relies on them (MANIFEST and
+the scrub cursors). Read-only opens and followers acknowledge nothing and sync nothing. The cost is one sync and one read from the disk
+for each small file, about 1 ms per volume at the open.
+
 ### Damage on disk
 
 A crash can tear what was being appended; storage can also return damaged
