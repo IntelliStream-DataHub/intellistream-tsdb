@@ -18042,6 +18042,26 @@ static int ecb_live_parts(int i, uint32_t num, char *buf, size_t cap)
     return n;
 }
 
+/* Leader i of the ec volume num may put and delete at epoch e. At its promotion it asks every stripe member to hold
+ * e, and one that does not answer (restarted a moment ago, its chunk link not up yet) leaves the volume without a put
+ * or delete until all of them do: the settle thread asks again every second. "leads epoch E" says nothing about that.
+ * A test that goes on to stop or damage a member must wait for this first, or the member it takes away is one the
+ * leader still waits for, and nothing is ever put (asan, 2026-12-25). The refusal is logged before "leads epoch E", so
+ * the caller, which has seen that line, reads a log that already says which of the two it is. (The first line is looked
+ * for without the volume's number: a scenario that calls this has one ec volume.) */
+static void await_puts_open(int i, uint32_t num, uint64_t e)
+{
+    char shut[96], open[96];
+    snprintf(shut, sizeof shut, "stripe members do not hold epoch %" PRIu64 " ", e);
+    snprintf(open, sizeof open, "volume %" PRIu32 ": every stripe member holds epoch %" PRIu64 ":", num, e);
+    if (!log_has(i, shut))
+        return;
+    for (uint64_t t0 = now_ms(); !log_has(i, open); usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("server %d leads volume %" PRIu32 " at epoch %" PRIu64 " and every stripe member is up, but 60 s later "
+                "it still puts nothing", i, num, e);
+}
+
 static void scen_ecbasic(void)
 {
     scenario("ecbasic");
@@ -18237,6 +18257,7 @@ static void scen_ecbasic(void)
         for (uint64_t t0 = now_ms(); !log_has(T, lead); usleep(50000))
             if (now_ms() - t0 > 30000)
                 die("server %d named e42's leader but has not reopened as its writer in 30 s", T);
+        await_puts_open(T, num, ne.epoch); /* the victims were restarted just before: one may not have answered yet */
         L = T;
         tsdbc_close(c);
         c = client(L);
@@ -22674,6 +22695,7 @@ static void scen_ecdegraded(void)
     for (uint64_t t0 = now_ms(); !log_has(L, lead_line); usleep(50000))
         if (now_ms() - t0 > 30000)
             die("leader %d did not log %s", L, lead_line);
+    await_puts_open(L, num, e.epoch); /* or the member stopped below is one the leader still waits for */
     await_isr(L, "e42", 3, 30000, "e42 full ISR before degraded settle");
 
     /* Write day 0 to oracle twin t42 and compute oracle hashes while all 7 nodes are UP. */
