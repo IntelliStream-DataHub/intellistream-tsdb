@@ -171,6 +171,19 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   is repaired while the move waits. A server that is only down for a while is still waited for. Cancelling a move whose
   old copy has failed meanwhile no longer waits for ever either: the move finishes, and the new copy is kept (found in a
   review with Specular).
+- **Moving a copy could throw away the last good one** (clusters, 0.11.0 to 0.13.0). A move adds the new copy and then
+  removes the old one once enough copies are up to date. It counted them, but did not ask whether they were healthy. If
+  the new copy was found to be damaged just then (the background check found a bad block, say), the old one was removed
+  all the same, and in a volume with no other good copy the damaged rows were gone. It could also make the damaged copy
+  the volume's leader. Cancelling a move had the same fault the other way round. Now no good copy leaves the volume, and
+  none gives the lead to a damaged one, before enough good copies are there without it. Until then the move waits, and
+  `tsdb cluster status` says what for; the damaged copy is made again from the good one, and the move goes on. Where too
+  few good copies are left for that, the move waits with the old copy in place until you repair a copy or cancel
+  the move. All of this holds for the moves of `tsdb cluster node drain` too: the drained server serves the volume again
+  until the damaged copy is made anew, and then the drain ends. If you marked a server with the last good copy
+  `out`, the status line asks you to start that server again. Cancelling a move also no longer takes a good new copy
+  away when the volume would then have too few copies to accept writes; the cancel waits, and the new
+  `tsdb cluster volume move ... --cancel --force` ends it all the same (found in a review with Specular).
 - **A server could fetch the same volume over and over and never use it** (clusters, 0.11.0 to 0.13.0). When the cluster
   begins to elect a new leader for a volume and gives up half way, one server may have promised already not to follow
   the old leader any more. If that server's copy then broke, it asked the old leader for a new one, had to refuse it

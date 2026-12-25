@@ -52,6 +52,12 @@ int cl_vol_health(uint32_t node, uint32_t vol, uint64_t now, uint64_t *rid_out);
 /* For how many seconds `node` has reported its copy of `vol` as failed (LOCAL_FAULT) without a break; 0: it does not, or
  * the node is not heard fresh. */
 uint64_t cl_vol_fault_s(uint32_t node, uint32_t vol, uint64_t now);
+/* 1 if the copy of v on `node` is good now: a member of the ISR that is heard and says that this instance of the copy
+ * (rid) is whole, on a server that is UP or drained: a drained server serves its copies like any other until they have
+ * moved. out_too: also on one that is OUT but still runs: that copy takes every write, but does not stay. Moves (cmove.c)
+ * and the healing (cheal.c) must judge a copy alike, or each waits for the other. Not heard yet, as after an election,
+ * is not good. */
+int cl_copy_good(const struct meta_volume *v, uint32_t node, int out_too, uint64_t now);
 /* proposes `e` to the group (the leader only): 0 queued (applied later, through the watch), else CLUSTER_ERR_RETRY */
 int cl_propose(struct meta_entry *e);
 /* proposes `e` (and frees it) on behalf of an admin op: once applied, replies to (conn, reqid) with ok_text (if rc0 == 0)
@@ -115,8 +121,11 @@ struct ctr_counts {
 };
 void ctr_counts(struct ctr_counts *c);
 /* a move's transfer (cmove.c): starts a planned transfer of `vol` to `node` as the admin op would, with no answer to
- * send; NULL when started, else why not (tr_check's reasons). ctr_running: 1 while a transfer of `vol` is under way */
+ * send; NULL when started, else why not (tr_check's reasons). Unlike the admin op it takes a server that is being drained
+ * as well: the caller says which copy is to lead, and the only good one can be there. ctr_may_lead: 1 if the state of
+ * `node` allows it. ctr_running: 1 while a transfer of `vol` is under way */
 const char *ctr_move_start(uint32_t vol, uint32_t node, uint64_t now);
+int ctr_may_lead(uint32_t node, uint64_t now);
 int ctr_running(uint32_t vol);
 /* server/cmove.c (r4-move): CLUSTER_OP_VOLUME_MOVE and the move's steps (add -> join -> shrink -> remove) */
 void cmove_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n);

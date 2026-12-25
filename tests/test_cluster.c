@@ -28027,7 +28027,13 @@ static void move_op(int via, int from, int to, int cancel, const char *want)
     uint8_t body[16], *reply = NULL;
     size_t rl = 0, bl = cluster_volume_move_encode(1, ids[from], ids[to],
                                                    CLUSTER_MOVE_LOG | (cancel ? CLUSTER_MOVE_CANCEL : 0), body);
-    int rc = admin(via, CLUSTER_OP_VOLUME_MOVE, body, bl, 1, &reply, &rl);
+    int rc;
+    for (uint64_t t0 = now_ms();; usleep(100000)) { /* an election is not the end of the test: ask once there is a leader */
+        rc = admin(via, CLUSTER_OP_VOLUME_MOVE, body, bl, 1, &reply, &rl);
+        if (rc != CLUSTER_ERR_NOTLEADER || now_ms() - t0 > 20000)
+            break;
+        free(reply);
+    }
     char why[512];
     snprintf(why, sizeof why, "%.*s", (int)(rl < 400 ? rl : 400), reply ? (const char *)reply : "");
     free(reply);
@@ -42226,6 +42232,598 @@ static void scen_movethirddead(void) { move_third(THIRD_DEAD); }
 static void scen_movethirdfault(void) { move_third(THIRD_FAULT); }
 static void scen_movethirddamaged(void) { move_third(THIRD_DAMAGED); }
 
+/* movelastgood, movelastmin (Specular's D-43): a move away from the only good copy of a volume. The steps asked how many
+ * members stay in the ISR, never whether one of them is good: with the new copy found damaged after it joined, the old
+ * one was removed and deleted all the same, and the rows of the damaged granules were lost. The rows are those of one
+ * large insert, which goes straight to a part; the damage is one byte of that part on the new server. */
+enum { LAST_BIG = 70000 };
+static float last_val(int k) { return (float)((k * 7) % 1000) * 0.25f; }
+
+static tsdb_sid last_put(int L, const char *me)
+{
+    int64_t *ts = malloc(LAST_BIG * sizeof *ts);
+    float *vals = malloc(LAST_BIG * sizeof *vals);
+    if (!ts || !vals)
+        die("malloc");
+    for (int k = 0; k < LAST_BIG; k++)
+        ts[k] = 100000 + (int64_t)k * 10, vals[k] = last_val(k);
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, "mv.big", "plant", 30000);
+    int rc = tsdbc_insert_series(c, id, ts, vals, LAST_BIG);
+    if (rc != 0)
+        die("%s: the large insert: %s", me, ers(rc));
+    tsdbc_close(c);
+    free(ts);
+    free(vals);
+    return id;
+}
+
+static int last_n, last_bad;
+static int last_row(void *arg, const int64_t *ts, const float *v, size_t n)
+{
+    (void)arg;
+    for (size_t k = 0; k < n; k++, last_n++)
+        last_bad += ts[k] != 100000 + (int64_t)last_n * 10 || v[k] != last_val(last_n);
+    return 0;
+}
+
+/* every row of the large insert is there on server i, with its value */
+static void last_check(int i, tsdb_sid id, const char *me)
+{
+    tsdbc *c = client(i);
+    int rc = -1;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(100000)) { /* a server that opens it now refuses */
+        last_n = last_bad = 0;
+        if ((rc = tsdbc_query_raw(c, id, 0, INT64_MAX / 2, last_row, NULL)) != TSDB_ERR_UNAVAILABLE &&
+            rc != TSDB_ERR_NOTFOUND)
+            break;
+    }
+    if (rc != 0 || last_n != LAST_BIG || last_bad)
+        die("%s: ROWS LOST: server %d answers %s with %d rows of the %d of the large insert, %d of them wrong", me, i,
+            ers(rc), last_n, (int)LAST_BIG, last_bad);
+    tsdbc_close(c);
+}
+
+/* one byte of a part of plant on server i goes bad, and its scrub finds it */
+static void last_damage(int i, const char *me)
+{
+    char vdir[PATH_MAX + 128], part[128] = "";
+    server_dir(i, vdir, PATH_MAX + 80);
+    strcat(vdir, "/v1");
+    for (uint64_t t0 = now_ms(); !find_first_part(vdir, part, sizeof part); usleep(20000))
+        if (now_ms() - t0 > 15000)
+            die("%s: server %d has no part", me, i);
+    flip_part_payload_byte(vdir, part);
+    await_log(i, "young scrub found damage in", 20000, "the scrub did not find the damage");
+}
+
+static uint64_t last_epoch(int w, struct mvt *out) /* the last record of plant in server w's voltrace */
+{
+    struct mv_watch x = {.a = 0, .b = 0};
+    move_watch(w, &x);
+    *out = x.last;
+    return x.last.epoch;
+}
+
+/* the Raft leader's STATUS has `want` in its lines of moves, and `also` after it (asked through server via: the office
+ * may have changed hands since the scenario began) */
+static int last_says(int via, const char *want, const char *also)
+{
+    int r = leader_of(via);
+    if (r < 0)
+        return 0;
+    struct view w;
+    view(r, &w);
+    const char *p = strstr(w.st.moves, want);
+    int said = p && strstr(p, also);
+    view_free(&w);
+    return said;
+}
+
+/* movelastgood: plant has one copy. It moves from A to B, B leads and is the whole ISR, and before the REMOVE of A
+ * (held: TSDB_CMOVE_TEST hold_remove) B's copy is damaged. A must come back into the ISR and lead again, B's copy is
+ * reset and filled from A, and then the move ends, with every row. Mutant movelastgood. */
+static void scen_movelastgood(void)
+{
+    const char *me = "movelastgood";
+    static char extra[PATH_MAX + 64], pe[PATH_MAX * 2 + 160];
+    char hold[PATH_MAX + 32], line[200];
+    scenario(me);
+    snprintf(hold, sizeof hold, "%s/holdremove", base);
+    snprintf(extra, sizeof extra, ",hold_remove=%s", hold);
+    move_extra = extra;
+    move_env(0);
+    snprintf(pe, sizeof pe, "%s TSDB_SCRUB_TEST=interval_ms=50", move_penv);
+    for (int i = 0; i < 3; i++) {
+        envs[i] = "vol_trace=1,heal_cooldown_ms=500";
+        penv[i] = pe;
+        start(i);
+    }
+    set_cenv = NULL;
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned three = 3;
+    await_view(0, p_voters_any, &three, "three voters");
+    uint32_t num;
+    int rc = vol_add(0, "plant", 1, &num);
+    if (rc != 0 || num != 1)
+        die("volume add plant: %s, number %" PRIu32, cluster_strerror(rc), num);
+    struct meta_volume v;
+    await_led(0, "plant", 1, 30000, &v);
+    int A = server_of(v.leader), B = (A + 1) % 3, R = leader_of(0);
+    tsdb_sid id = last_put(A, me);
+    touch_file(hold);
+    move_op(R, A, B, 0, "proposed");
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(R, "plant", &v) && v.nisr == 1 && v.isr[0] == ids[B] && v.leader == ids[B] && v.nrep == 2)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: server %d is not the whole ISR of plant 60 s after the move to it began", me, B);
+    }
+    uint64_t rid = rep_of(&v, B)->rid;
+    last_damage(B, me);
+    snprintf(line, sizeof line, "leader node %" PRIu32 " is DAMAGED with no non-DAMAGED ISR member", ids[B]);
+    await_log(R, line, 20000, "the Raft leader did not hear of the damage");
+    unlink(hold);
+    for (uint64_t t0 = now_ms();; usleep(50000)) { /* THE CHECK */
+        if (vol_rec(R, "plant", &v)) {
+            const struct meta_replica *rb = rep_of(&v, B);
+            int same = rb && rb->rid == rid;
+            if (!rep_of(&v, A) && same)
+                die("%s: server %d, the only one with a good copy, was removed for the damaged copy on server %d", me, A,
+                    B);
+            if (rb && !same && v.nrep == 1 && v.nisr == 1)
+                break;
+        }
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after the damage the move has not ended (%" PRIu32 " members, ISR of %" PRIu32 ")", me, v.nrep,
+                v.nisr);
+    }
+    snprintf(line, sizeof line, "node %" PRIu32 "'s copy stays, without it the ISR has 0 good copies of 1 (node %" PRIu32
+             " is damaged)", ids[A], ids[B]);
+    await_log_count(R, line, 1, 1000);
+    move_dir_gone(A);
+    last_check(B, id, me);
+    stop_all();
+    printf("  the new copy on server %d was damaged when the old one had left the ISR: server %d led again, the new copy "
+           "was reset, and the move ended with every row\n", B, A);
+}
+
+/* movelastmin: plant has two copies and min_isr 2. While the one on A moves to B, the server of the other, C, dies for
+ * good, and then B's copy is damaged. The ISR is A and B: B's copy cannot leave it, nor be reset, with one good copy
+ * left. A must stay in the ISR and lead, STATUS says why the move waits, and the operator's cancel must end it, after
+ * which the lost copy gets its new home. (The damaged copy on B, with A and B in the ISR, kept A's lead moving between
+ * the two, and then A was dropped.) */
+static void scen_movelastmin(void)
+{
+    const char *me = "movelastmin";
+    static char pe[PATH_MAX * 2 + 160];
+    char want[160];
+    scenario(me);
+    init_rebuild_after_s = 6;
+    init_failstop_out_s = 2;
+    init_out_guard_pct = 60; /* one of four servers dies: no mass failure */
+    init_min_isr = 2;
+    move_env(1);
+    snprintf(pe, sizeof pe, "%s TSDB_SCRUB_TEST=interval_ms=50", move_penv);
+    for (int i = 0; i < 4; i++) {
+        envs[i] = "vol_trace=1,heal_cooldown_ms=500";
+        penv[i] = pe;
+        start(i);
+    }
+    set_cenv = NULL;
+    init_cluster(0, 600);
+    init_rebuild_after_s = init_failstop_out_s = init_out_guard_pct = init_min_isr = 0;
+    for (int i = 1; i < 4; i++)
+        node_add(0, i);
+    unsigned three = 3;
+    await_view(0, p_voters_any, &three, "three voters");
+    uint32_t num;
+    int rc = vol_add(0, "plant", 2, &num);
+    if (rc != 0 || num != 1)
+        die("volume add plant: %s, number %" PRIu32, cluster_strerror(rc), num);
+    struct meta_volume v;
+    await_led(0, "plant", 2, 30000, &v);
+    if (v.min_isr != 2)
+        die("%s: plant has min_isr %" PRIu32 ", not 2", me, v.min_isr);
+    /* A: the Raft leader when it has a copy, so that C can die without it, and the old move's Raft leader lives on */
+    int R = leader_of(0), A = server_of(v.leader), C = -1, B = -1;
+    if (rep_index(&v, R) >= 0)
+        A = R;
+    for (int i = 0; i < 4; i++)
+        if (i != A && rep_index(&v, i) >= 0)
+            C = i;
+        else if (i != A && i != R)
+            B = i;
+    tsdb_sid id = last_put(server_of(v.leader), me);
+    await_isr(R, "plant", 2, 20000, "both copies in the ISR");
+    move_hold_set(1);
+    move_op(R, A, B, 0, "proposed");
+    struct mv_watch x = {.a = ids[A], .b = ids[B], .lost = 1};
+    await_joined(A, &x, 60000);
+    stop(C, SIGKILL);
+    struct state_want out = {ids[C], META_OUT, 0};
+    await_view(A, p_member_state, &out, "the dead server OUT");
+    await_isr(A, "plant", 2, 20000, "the dead server's copy out of the ISR");
+    last_damage(B, me);
+    for (uint64_t t0 = now_ms(); vol_health_in_status(R, ids[B], 1) != CL_HEALTH_DAMAGED; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: the Raft leader does not hear that the copy on server %d is damaged", me, B);
+    move_hold_set(0);
+    snprintf(want, sizeof want, ", waits: node %" PRIu32 "'s copy stays, without it the ISR has 0 good copies of 1 (",
+             ids[A]);
+    uint64_t t0 = now_ms(), led = 0;
+    int said = 0;
+    struct mvt last;
+    for (; now_ms() - t0 < 12000; usleep(50000)) { /* THE CHECK: 12 rounds of the move's steps */
+        last_epoch(A, &last);
+        if (!mvt_has(last.isr, last.nisr, ids[A]) || !mvt_has(last.rep, last.nrep, ids[A]))
+            die("%s: server %d, the only one with a good copy, was taken out of the %s with the copy on server %d damaged",
+                me, A, mvt_has(last.rep, last.nrep, ids[A]) ? "ISR" : "volume", B);
+        if (last.leader == ids[A])
+            led = led ? led : last.epoch;
+        else if (led)
+            die("%s: the lead went from the good copy on server %d to the damaged one on server %d (epoch %" PRIu64 ")",
+                me, A, server_of(last.leader), last.epoch);
+        said |= last_says(A, want, "");
+    }
+    if (!led || !said)
+        die("%s: %s", me, led ? "STATUS does not say why the move waits" : "the good copy does not lead");
+    if (log_count(R, "'s copy stays, without it the ISR has 0 good copies of 1") != 1)
+        die("%s: the reason is in the Raft leader's log %d times, not once", me,
+            log_count(R, "'s copy stays, without it the ISR has 0 good copies of 1"));
+    move_op(R, A, B, 1, "cancelling");
+    await_move(A, &x, 1, 30000, "movelastmin: the operator's cancel");
+    for (t0 = now_ms();; usleep(100000)) { /* the dead server's copy gets its new home */
+        if (vol_rec(R, "plant", &v) && v.nrep == 2 && v.nisr == 2 && rep_index(&v, A) >= 0 && rep_index(&v, C) < 0)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after the cancel plant has %" PRIu32 " members and an ISR of %" PRIu32, me, v.nrep, v.nisr);
+    }
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+    stop_all();
+    printf("  the only good copy of plant, on server %d, stayed while the copy it was moving to on server %d was damaged; "
+           "cancelled, and the lost copy of server %d was made again\n", A, B, C);
+}
+
+/* movelastdrain, movecanceldrain, movelastout, movedrainmin, movedrainthird, moveoutmin: the same wait when the move
+ * comes from the operator taking server A out of the cluster (`node drain`, `node out`), as most moves do. The copy on
+ * such a server counted as good for the move, which waited for it, and not for the transfer and the healing, which take
+ * an UP server alone: the lead did not go back to it, the damaged copy was not reset, and drain and move never ended. */
+static void last_node_op(int via, const char *op, int node, const char *want)
+{
+    char p0[META_ADDR_MAX], args[PATH_MAX + 256], out[16384];
+    peer_of(via, p0, sizeof p0);
+    snprintf(args, sizeof args, "cluster node %s %s %" PRIu32 " --secret-file %s", op, p0, ids[node], secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, want))
+        die("node %s of server %d failed:\n%s", op, node, out);
+}
+
+static char last_hold[PATH_MAX + 32]; /* the move's last step, its REMOVE, waits while this file exists */
+
+/* n servers and plant with `copies` copies; the scrub looks every 50 ms. The init_* settings are the caller's. */
+static void last_up(int n, uint32_t copies, const char *env, struct meta_volume *v)
+{
+    static char extra[PATH_MAX + 64], pe[PATH_MAX * 3 + 256];
+    snprintf(last_hold, sizeof last_hold, "%s/holdremove", base);
+    snprintf(extra, sizeof extra, ",hold_remove=%s", last_hold);
+    move_extra = extra;
+    move_env(1);
+    snprintf(pe, sizeof pe, "%s TSDB_SCRUB_TEST=interval_ms=50", move_penv);
+    for (int i = 0; i < n; i++) {
+        envs[i] = env;
+        penv[i] = pe;
+        start(i);
+    }
+    set_cenv = NULL;
+    init_cluster(0, 600);
+    init_rebuild_after_s = init_failstop_out_s = init_out_guard_pct = init_min_isr = 0;
+    for (int i = 1; i < n; i++)
+        node_add(0, i);
+    unsigned three = 3;
+    await_view(0, p_voters_any, &three, "three voters");
+    uint32_t num;
+    int rc = vol_add(0, "plant", copies, &num);
+    if (rc != 0 || num != 1)
+        die("volume add plant: %s, number %" PRIu32, cluster_strerror(rc), num);
+    await_led(0, "plant", copies, 30000, v);
+}
+
+/* plant is as it should be after the move away from A: `copies` copies, all in the ISR, none on A, the one on server
+ * `reset` (when >= 0) not the copy `rid` that was damaged, and every row on each; server i is asked */
+static void last_moved(int i, int A, uint32_t copies, int reset, uint64_t rid, tsdb_sid id, const char *me)
+{
+    struct meta_volume v;
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(i, "plant", &v)) {
+            const struct meta_replica *r = reset >= 0 ? rep_of(&v, reset) : NULL;
+            int same = r && r->rid == rid;
+            if (copies == 1 && !rep_of(&v, A) && same)
+                die("%s: server %d, the only one with a good copy, was removed for the damaged copy on server %d", me, A,
+                    reset);
+            if (!rep_of(&v, A) && !same && v.nrep == copies && v.nisr == copies)
+                break;
+        }
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after the damage the move away from server %d has not ended (%" PRIu32 " members, ISR of %"
+                PRIu32 ", led by server %d)", me, A, v.nrep, v.nisr, server_of(v.leader));
+    }
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+}
+
+/* plant has one copy, on A; `op` moves it to B, which leads and is the whole ISR (the REMOVE of A is held); then B's
+ * copy is damaged. Returns the Raft leader. */
+static int last_to_b(const char *op, const char *want, int A, int R, int *B, uint64_t *rid, const char *me)
+{
+    struct meta_volume v;
+    touch_file(last_hold);
+    last_node_op(R, op, A, want);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(R, "plant", &v) && v.nisr == 1 && v.nrep == 2 && v.isr[0] != ids[A] && v.leader == v.isr[0])
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: no other server is the whole ISR of plant 60 s after node %s of server %d", me, op, A);
+    }
+    *B = server_of(v.leader);
+    *rid = rep_of(&v, *B)->rid;
+    last_damage(*B, me);
+    R = leader_of(*B);
+    for (uint64_t t0 = now_ms(); vol_health_in_status(R, ids[*B], 1) != CL_HEALTH_DAMAGED; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: the Raft leader does not hear that the copy on server %d is damaged", me, *B);
+    return R;
+}
+
+/* A, which left the ISR as the move's old member, is in it again: a cancel is taken from here on */
+static void last_back(int R, int A, const char *me)
+{
+    struct meta_volume v;
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || !meta_volume_in_isr(&v, ids[A]); usleep(20000))
+        if (now_ms() - t0 > 20000)
+            die("%s: server %d, which has the only good copy, is not let back into the ISR", me, A);
+}
+
+/* movelastdrain: movelastgood with the move made by `node drain`. A, being drained, must lead once more, B's copy is
+ * reset and filled from it, and the drain ends. Mutant transferuponly. */
+static void scen_movelastdrain(void)
+{
+    const char *me = "movelastdrain";
+    struct meta_volume v;
+    int B;
+    uint64_t rid;
+    scenario(me);
+    last_up(3, 1, "vol_trace=1,heal_cooldown_ms=500", &v);
+    int A = server_of(v.leader);
+    tsdb_sid id = last_put(A, me);
+    last_to_b("drain", "draining", A, leader_of(0), &B, &rid, me);
+    unlink(last_hold);
+    last_moved(B, A, 1, B, rid, id, me); /* THE CHECK */
+    struct state_want out = {ids[A], META_OUT, 0};
+    await_view(B, p_member_state, &out, "the drained server OUT");
+    move_dir_gone(A);
+    stop_all();
+    printf("  drained, server %d led the volume again when the new copy on server %d was damaged, and the drain ended with "
+           "every row\n", A, B);
+}
+
+/* movecanceldrain: the operator cancels that move, with the healing off (TSDB_CLUSTER_TEST heal_off): the lead must go
+ * back to A and B's copy be removed. A is still being drained, so a new move takes the volume off it. */
+static void scen_movecanceldrain(void)
+{
+    const char *me = "movecanceldrain";
+    struct meta_volume v;
+    char line[200];
+    int B;
+    uint64_t rid;
+    scenario(me);
+    last_up(3, 1, "vol_trace=1,heal_off=1", &v);
+    int A = server_of(v.leader);
+    tsdb_sid id = last_put(A, me);
+    int R = last_to_b("drain", "draining", A, leader_of(0), &B, &rid, me);
+    unlink(last_hold);
+    last_back(R, A, me);
+    move_op(R, A, B, 1, "cancelling");
+    snprintf(line, sizeof line, "move from node %" PRIu32 " to node %" PRIu32 " cancelled: the old set is back", ids[A],
+             ids[B]);
+    await_log(R, line, 30000, "movecanceldrain: the cancel has not ended"); /* THE CHECK */
+    last_moved(B, A, 1, B, rid, id, me);
+    struct state_want out = {ids[A], META_OUT, 0};
+    await_view(B, p_member_state, &out, "the drained server OUT");
+    stop_all();
+    printf("  the move from server %d, being drained, to the damaged copy on server %d was cancelled, and the drain then "
+           "ended with every row\n", A, B);
+}
+
+/* movelastout: movelastgood with `node out` of A, whose server runs on. No client is sent to a server that is OUT, so it
+ * does not lead again; its copy stays, STATUS says what the operator can do, and a cancel, which would leave the volume
+ * on it, is dropped. A is then stopped, which does not make its copy a lost one yet, and started again: it is a member
+ * again and the volume heals from its copy. Mutant moveoutlost. */
+static void scen_movelastout(void)
+{
+    const char *me = "movelastout";
+    struct meta_volume v;
+    char line[240], want[240];
+    int B;
+    uint64_t rid;
+    scenario(me);
+    init_rebuild_after_s = 40; /* how long the copy of a server that is OUT and stopped counts */
+    last_up(3, 1, "vol_trace=1,heal_cooldown_ms=500", &v);
+    int A = server_of(v.leader), other = (A + 1) % 3, R = leader_of(other);
+    tsdb_sid id = last_put(A, me);
+    if (R == A) { /* its stop is not to take the Raft leader along, whose table of moves knows when it saw A's copy */
+        pause_server(A, 1);
+        for (uint64_t t0 = now_ms(); (R = leader_of(other)) == A || R < 0; usleep(100000))
+            if (now_ms() - t0 > 30000)
+                die("no Raft leader but server %d 30 s after it was paused", A);
+        pause_server(A, 0);
+        await_led(other, "plant", 1, 30000, &v);
+        struct state_want up = {ids[A], META_UP, 0};
+        await_view(other, p_member_state, &up, "the paused server UP again");
+    }
+    R = last_to_b("out", "marked out", A, R, &B, &rid, me);
+    unlink(last_hold);
+    snprintf(want, sizeof want, "node %" PRIu32 " is out of the cluster: start its server again", ids[A]);
+    for (uint64_t t0 = now_ms(); !last_says(B, want, ""); usleep(50000)) {
+        if (now_ms() - t0 > 20000)
+            die("%s: STATUS does not say that server %d has the last good copy and must be started again", me, A);
+    }
+    last_back(R, A, me);
+    move_op(R, A, B, 1, "cancelling");
+    snprintf(line, sizeof line, "the cancel of the move from node %" PRIu32 " to node %" PRIu32 " is dropped: the old "
+             "copy's server is out of the cluster", ids[A], ids[B]);
+    await_log(R, line, 20000, "movelastout: the cancel hangs");
+    stop(A, SIGTERM);
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 6000; usleep(50000)) { /* THE CHECK: long past the node timeout */
+        if (!vol_rec(R, "plant", &v) || rep_of(&v, A))
+            continue;
+        die("%s: the copy on server %d, the only good one, was removed %" PRIu64 " ms after its server stopped", me, A,
+            now_ms() - t0);
+    }
+    start(A);
+    for (uint64_t t0 = now_ms();; usleep(50000)) { /* one copy again, and not the damaged one */
+        const struct meta_replica *rb = NULL;
+        if (vol_rec(R, "plant", &v) && v.nrep == 1 && v.nisr == 1 && (!(rb = rep_of(&v, B)) || rb->rid != rid))
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after server %d is back plant has %" PRIu32 " members and an ISR of %" PRIu32, me, A, v.nrep,
+                v.nisr);
+    }
+    last_check(server_of(v.rep[0].node), id, me);
+    stop_all();
+    printf("  the last good copy, on server %d that is OUT, stayed while the one on server %d was damaged; started again, "
+           "it healed the volume with every row\n", A, B);
+}
+
+/* plant has two copies and min_isr 2, A's moves to B because of `op`, and after B joined, the copy of B (or of C, the
+ * other member) is damaged. A and the good one of the two are the ISR that the reset asks for: the move must end by
+ * itself, with two good copies and every row. */
+static void last_two(const char *me, const char *op, const char *want, int third)
+{
+    struct meta_volume v;
+    scenario(me);
+    init_min_isr = 2;
+    last_up(4, 2, "vol_trace=1,heal_cooldown_ms=500", &v);
+    int R = leader_of(0), A = server_of(v.leader), B = -1, C = -1;
+    if (A == R) /* `node out` of the Raft leader would hand that office on in the middle of it */
+        A = server_of(v.rep[server_of(v.rep[0].node) == R].node);
+    for (int i = 0; i < 4; i++)
+        if (i != A && rep_index(&v, i) >= 0)
+            C = i;
+    tsdb_sid id = last_put(server_of(v.leader), me);
+    await_isr(R, "plant", 2, 20000, "both copies in the ISR");
+    move_hold_set(1);
+    last_node_op(R, op, A, want);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(R, "plant", &v) && v.nrep == 3 && v.nisr == 3)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: no third copy in the ISR of plant 60 s after node %s of server %d", me, op, A);
+    }
+    for (int i = 0; i < 4; i++)
+        if (i != A && i != C && rep_index(&v, i) >= 0)
+            B = i;
+    int D = third ? C : B;
+    uint64_t rid = rep_of(&v, D)->rid;
+    last_damage(D, me);
+    move_hold_set(0);
+    last_moved(R, A, 2, D, rid, id, me); /* THE CHECK */
+    move_dir_gone(A);
+    stop_all();
+    printf("  node %s of server %d with the %s copy, on server %d, damaged: reset, and the move ended with two good "
+           "copies\n", op, A, third ? "third" : "new", D);
+}
+
+/* movedrainmin: mutant healuponly */
+static void scen_movedrainmin(void) { last_two("movedrainmin", "drain", "draining", 0); }
+static void scen_movedrainthird(void) { last_two("movedrainthird", "drain", "draining", 1); }
+static void scen_moveoutmin(void) { last_two("moveoutmin", "out", "marked out", 0); }
+
+/* movecancelmin: plant has two copies and min_isr 2; A's moves to B, B joined with a good copy, and the server of the
+ * other member C dies for good. The operator cancels. Without B the ISR would be A alone, and every write refused until
+ * C's copy has a new home: B stays, writes go on, STATUS says why the cancel waits. C comes back: the cancel ends.
+ * Mutant movecancelsmall. movecancelforce: C never comes back, and STATUS names the operator's way out, `--cancel
+ * --force`: B leaves all the same, and C's copy gets its new home. */
+static void cancel_min(const char *me, int force)
+{
+    struct meta_volume v;
+    char want[200];
+    scenario(me);
+    init_min_isr = 2;
+    init_rebuild_after_s = 6;
+    init_failstop_out_s = 2;
+    init_out_guard_pct = 60; /* one of four servers dies: no mass failure */
+    last_up(4, 2, "vol_trace=1", &v);
+    int R = leader_of(0), A = server_of(v.leader), B = -1, C = -1;
+    if (rep_index(&v, R) >= 0) /* C can die without the Raft leader, which knows of the cancel */
+        A = R;
+    for (int i = 0; i < 4; i++)
+        if (i != A && rep_index(&v, i) >= 0)
+            C = i;
+        else if (i != A && i != R)
+            B = i;
+    tsdb_sid id = last_put(server_of(v.leader), me);
+    await_isr(R, "plant", 2, 20000, "both copies in the ISR");
+    move_hold_set(1);
+    move_op(R, A, B, 0, "proposed");
+    struct mv_watch x = {.a = ids[A], .b = ids[B]};
+    await_joined(A, &x, 60000);
+    stop(C, SIGKILL);
+    struct state_want out = {ids[C], META_OUT, 0};
+    await_view(A, p_member_state, &out, "the dead server OUT");
+    await_isr(A, "plant", 2, 20000, "the dead server's copy out of the ISR");
+    move_op(R, A, B, 1, "cancelling");
+    move_hold_set(0);
+    snprintf(want, sizeof want, ", waits: node %" PRIu32 "'s copy stays, without it the ISR has 1 member and it must "
+             "keep 2", ids[B]);
+    int said = 0;
+    struct mvt last;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 6000; usleep(50000)) { /* THE CHECK: 6 rounds of the move's steps */
+        last_epoch(A, &last);
+        if (last.nisr < 2)
+            die("%s: the cancel left an ISR of %" PRIu32 ", below min_isr 2: no write is taken", me, last.nisr);
+        said |= last_says(A, want, "volume move --cancel --force");
+        int r = leader_of(A);
+        if (r >= 0 && r != R) /* an election: the new Raft leader does not know of the cancel */
+            move_op(R = r, A, B, 1, "cancelling");
+    }
+    if (!said)
+        die("%s: STATUS does not say why the cancel waits", me);
+    int L = server_of(last.leader);
+    tsdbc *c = client(L);
+    int64_t t = 1000;
+    set_write(c, rep_series(c, rep_names[0], "plant", 30000), &t, 3, 1);
+    tsdbc_close(c);
+    if (force) {
+        char p0[META_ADDR_MAX], args[PATH_MAX + 256], text[16384];
+        peer_of(R, p0, sizeof p0);
+        snprintf(args, sizeof args, "cluster volume move %s 1 --log --from %" PRIu32 " --to %" PRIu32 " --cancel --force "
+                 "--secret-file %s", p0, ids[A], ids[B], secret_path);
+        if (cli_run(args, NULL, text, sizeof text) != 0 || !strstr(text, "cancelling"))
+            die("%s: volume move --cancel --force failed:\n%s", me, text);
+    } else {
+        start(C);
+    }
+    await_move(A, &x, 1, 60000, force ? "the forced cancel" : "the cancel once the third server is back");
+    for (uint64_t t0 = now_ms();; usleep(50000)) { /* two copies again: A's, and C's own or its new home's */
+        if (vol_rec(R, "plant", &v) && v.nrep == 2 && v.nisr == 2 && rep_index(&v, A) >= 0 &&
+            (rep_index(&v, C) >= 0) == !force)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after the cancel plant has %" PRIu32 " members and an ISR of %" PRIu32, me, v.nrep, v.nisr);
+    }
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+    stop_all();
+    printf("  the cancel waited, with writes, while server %d was dead, and removed server %d's copy when %s\n", C, B,
+           force ? "it was forced" : "it was back");
+}
+
+static void scen_movecancelmin(void) { cancel_min("movecancelmin", 0); }
+static void scen_movecancelforce(void) { cancel_min("movecancelforce", 1); }
+
 /* R14 (r14-settings, D25): live cluster settings via `tsdb cluster settings show|set`, settings_version CAS,
  * D25 init-only whitelist, live consumer updates (rebuild_mb_s on active R4 snapshot, scrubd without TSDB_SCRUB_TEST,
  * live disk_stall_s probe threshold under outagefs), and per-member change logging.
@@ -55958,7 +56556,7 @@ int main(int argc, char **argv)
                {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
-               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"staleraft", scen_staleraft}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"grantlate", scen_grantlate}, {"leaseterm", scen_leaseterm}, {"leadlate", scen_leadlate}, {"faultback", scen_faultback}, {"faultraft", scen_faultraft}, {"ownlease", scen_ownlease}, {"oldfault", scen_oldfault}, {"downlease", scen_downlease}, {"cutstuck", scen_cutstuck}, {"silentlead", scen_silentlead}, {"openlease", scen_openlease}, {"openfeed", scen_openfeed}, {"openspin", scen_openspin}, {"openspin2", scen_openspin2}, {"openspin3", scen_openspin3}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forceheld", scen_forceheld}, {"forcedown", scen_forcedown}, {"forceback", scen_forceback}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecdepose", scen_ecdepose}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"minisrconv", scen_minisrconv}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"setcutoff", scen_setcutoff}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"divergefence", scen_divergefence}, {"refusedfence", scen_refusedfence}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"removeinst", scen_removeinst}, {"removeagain", scen_removeagain}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveforget", scen_moveforget}, {"movecanceldead", scen_movecanceldead}, {"movecancelfault", scen_movecancelfault}, {"movefault", scen_movefault}, {"movedamaged", scen_movedamaged}, {"movethirddead", scen_movethirddead}, {"movethirdfault", scen_movethirdfault}, {"movethirddamaged", scen_movethirddamaged}, {"moveold", scen_moveold},
+               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"staleraft", scen_staleraft}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"grantlate", scen_grantlate}, {"leaseterm", scen_leaseterm}, {"leadlate", scen_leadlate}, {"faultback", scen_faultback}, {"faultraft", scen_faultraft}, {"ownlease", scen_ownlease}, {"oldfault", scen_oldfault}, {"downlease", scen_downlease}, {"cutstuck", scen_cutstuck}, {"silentlead", scen_silentlead}, {"openlease", scen_openlease}, {"openfeed", scen_openfeed}, {"openspin", scen_openspin}, {"openspin2", scen_openspin2}, {"openspin3", scen_openspin3}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forceheld", scen_forceheld}, {"forcedown", scen_forcedown}, {"forceback", scen_forceback}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecdepose", scen_ecdepose}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"minisrconv", scen_minisrconv}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"setcutoff", scen_setcutoff}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"divergefence", scen_divergefence}, {"refusedfence", scen_refusedfence}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"removeinst", scen_removeinst}, {"removeagain", scen_removeagain}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveforget", scen_moveforget}, {"movecanceldead", scen_movecanceldead}, {"movecancelfault", scen_movecancelfault}, {"movefault", scen_movefault}, {"movedamaged", scen_movedamaged}, {"movethirddead", scen_movethirddead}, {"movethirdfault", scen_movethirdfault}, {"movethirddamaged", scen_movethirddamaged}, {"movelastgood", scen_movelastgood}, {"movelastmin", scen_movelastmin}, {"movelastdrain", scen_movelastdrain}, {"movecanceldrain", scen_movecanceldrain}, {"movelastout", scen_movelastout}, {"movedrainmin", scen_movedrainmin}, {"movedrainthird", scen_movedrainthird}, {"moveoutmin", scen_moveoutmin}, {"movecancelmin", scen_movecancelmin}, {"movecancelforce", scen_movecancelforce}, {"moveold", scen_moveold},
                {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
                {"leasedown", scen_leasedown}, {"leasequorum", scen_leasequorum}, {"hardslot", scen_hardslot},
                {"repcheck", scen_repcheck}, {"rdma", scen_rdma}, {"openfast", scen_openfast},

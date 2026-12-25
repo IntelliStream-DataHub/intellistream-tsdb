@@ -413,13 +413,56 @@ rules end it:
 - A shrink does not wait for a copy that is lost for good (`shrink_min` in `cmove.c`): one that is not in the ISR and
   whose server is OUT or DESTROYED, or that has reported `LOCAL_FAULT` for `failstop_out_s`, which is when the planner
   gives it a new home (not while an operator holds its server). The ISR keeps the size it had before B joined, less
-  such copies, and never fewer than the volume's `min_isr`. The move still takes no copy away: without it the ISR
+  such copies, and never fewer than the volume's `min_isr`, with one exception: a cancel whose B is itself damaged or
+  lost ends all the same, for C gets its new home only after it. The move still takes no copy away: without it the ISR
   would be as small, for it is C that was lost. C's new copy is started as soon as the move has ended. While C's
   server is only DOWN the move waits, for it may come back.
+- A move, or a cancel, whose A and B are both good then stays with both where the ISR without one of them would be
+  below `min_isr`: writes go on with the two, and they would be refused without. STATUS and the log say so (`...,
+  waits: node 3's copy stays, without it the ISR has 1 member and it must keep 2`). It ends when C's server comes back
+  (`test_cluster movecancelmin`, mutant `movecancelsmall`). When it never does, nothing in the cluster can end it, for
+  a volume has one move at a time: STATUS names the way out, `volume move ... --cancel --force`. B leaves then, no write
+  is taken until C's copy has its new home, and that is started at once (`test_cluster movecancelforce`).
 - A damaged C out of the ISR is reset as soon as B is in the ISR (`any_other_learner_or_move` in `cheal.c`): B's copy is
   complete then, and no two copies of a volume are ever filled at once. C joins again, and the move ends as planned.
 
 `test_cluster movethirddead movethirdfault movethirddamaged`, mutants `movekeeplost healwaitsmove`.
+
+*A move whose new copy is damaged* (Specular's D-43). That the ISR has enough members without A says nothing about
+them: a copy whose scrub found a bad granule stays in the ISR until the leader takes it out. The move removed A, the only
+good copy, for a damaged B, and handed B the lead before that. Now no step takes a good copy out of the volume, nor the
+lead from a good copy to a damaged one, unless enough good ones stay in the ISR without it (`keep_out` in `cmove.c`): at
+least one, and `min_isr` of them where the volume has as many copies that are not lost for good. *Good* is a member of the
+ISR on a server that is UP or DRAINING, heard now, whose report of this very instance (rid) says OK: not heard yet, as
+right after an election, is not good. The move, its transfer and the healing ask this one rule (`cl_copy_good` in
+`cluster.c`): a copy that is good enough to wait for and not good enough to lead or to heal from is a wait without an
+end. It is asked again at every step up to the REMOVE itself, for a cancel (which takes B out) as for a move:
+
+- The transfer goes to the preferred member, B, or any other one with a good copy, first to one whose server is UP;
+  with none, A keeps the lead.
+- A server that is being drained keeps its duties until its copies are gone: its copy may lead again and the damaged
+  one is made anew from it, and then the drain goes on. (An operator's `volume transfer` and the leader balance still
+  take only a server that is UP.)
+- A server that is OUT but runs (`node out` of a live one) counts for the healing, never as a leader: no client is
+  sent to it, so its lead would be an outage as long as the refill of the damaged copy. Where another good copy is
+  there to lead, the volume heals by itself. Where the OUT server has the last good one, the move waits and B leads
+  on: a query that meets the damage fails (with `verify_checksums` off it may answer wrong values, as from any damaged
+  copy). STATUS adds `node 1 is out of the cluster: start its server again and the others are made anew from it`. A
+  cancel, which would leave the volume on A, is dropped, and the log says so. While A's server is stopped for that
+  start, its copy still counts for `rebuild_after_s`, and a new Raft leader takes no copy for lost before it has heard
+  everybody once.
+- While the move waits, its DROP_MEMBER names the damaged copy instead of A, if the ISR without that one still has
+  `min_isr` members, all of them good, and else nobody. The order has to come from the move: the volume leader's own
+  removal of a damaged follower uses the same slot of the core (`repl_leave`) and stands back while a move runs
+  (`damaged_leader_sync_locked`). Out of the ISR the copy is reset by the healing, B joins again, and the move goes on.
+- If A had left the ISR already, the order that names nobody lets it back in, and the lead goes back to it.
+- With too few good copies for a reset, the move waits with A in place: STATUS names the copies that are missing
+  (`..., waits: node 0's copy stays, without it the ISR has 1 good copy of 2 (node 3 is damaged)`), the log says it
+  once, and `--cancel` ends the move with A as the copy that stays.
+
+A itself is not kept when it is damaged, lost for good or a learner, so a move that gets a volume off a bad copy
+goes on as before. `test_cluster movelastgood movelastmin movelastdrain movecanceldrain movelastout movedrainmin
+movedrainthird moveoutmin`, mutants `movelastgood transferuponly healuponly moveoutlost`.
 
 ### 3.3 Routing and names
 

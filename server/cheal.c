@@ -12,8 +12,9 @@
  *      proposes R4's REPLICA_RESET (new rid) once and lets R4's snapshot rebuild it (the server sets the old
  *      directory aside as v<N>.lost-<rid>, never deleted automatically).
  *   2. A CL_HEALTH_DAMAGED volume leader: starts R4's planned leader transfer (ctransfer.c) to a healthy
- *      (non-DAMAGED, UP, fresh) ISR member; once leadership moves and the old leader leaves the ISR, item 1 resets
- *      and rebuilds it. While the leader itself is DAMAGED, no follower is reset (snapshots copy from the leader).
+ *      (non-DAMAGED, fresh) ISR member, on an UP server or else on one that is being drained (cl_copy_good); once
+ *      leadership moves and the old leader leaves the ISR, item 1 resets and rebuilds it. While the leader itself is
+ *      DAMAGED, no follower is reset (snapshots copy from the leader).
  *      If no non-DAMAGED ISR member exists, nothing moves: logs why once and exposes the blocked metric.
  *   3. Safety & rate limiting (in memory on the Raft leader; restarts on a Raft leader change):
  *      - Never reset while the remaining healthy non-DAMAGED ISR count is < min_isr or < 1.
@@ -30,6 +31,7 @@
  *   - healrepeat:   skips cooldown and exponential backoff (allows immediate repeat resets)
  *   - healskipmove: never resets the damaged copy that a move is filling
  *   - healwaitsmove: never resets a damaged copy while the volume has a move, also one whose new copy has joined
+ *   - healuponly:   a copy on a server that is being drained is no good copy (nor one on a server that is OUT)
  */
 #include <inttypes.h>
 #include <pthread.h>
@@ -101,6 +103,7 @@ enum heal_mutant_kind {
     HM_HEALREPEAT = 3,
     HM_HEALSKIPMOVE = 4,
     HM_HEALWAITSMOVE = 5,
+    HM_HEALUPONLY = 6,
 };
 static int g_mutant;
 
@@ -225,6 +228,8 @@ void cheal_start(void)
             g_mutant = HM_HEALSKIPMOVE;
         else if (!strcmp(m, "healwaitsmove"))
             g_mutant = HM_HEALWAITSMOVE;
+        else if (!strcmp(m, "healuponly"))
+            g_mutant = HM_HEALUPONLY;
         if (g_mutant != HM_NONE)
             cl_say("MUTANT %s (tests only)", m);
     }
@@ -259,22 +264,14 @@ void cheal_stop(void)
     g_nhv = g_chv = 0;
 }
 
-/* 1 if member `node` is UP, heard fresh, and reports CL_HEALTH_OK for volume `v` (matching its current rid). */
-static int is_isr_healthy(const struct meta_state *sm, const struct meta_volume *v, uint32_t node, uint64_t now)
+/* cl_copy_good; the mutant healuponly judges as this file did when a move counted a drained server's copy as good and
+ * waited for a reset that never came */
+static int copy_good(const struct meta_volume *v, uint32_t node, int out_too, uint64_t now)
 {
-    const struct meta_member *mb = meta_member(sm, node);
-    if (!mb || mb->state != META_UP || !cl_heard_fresh(node, now))
+    const struct meta_member *mb = meta_member(cl_meta(), node);
+    if (g_mutant == HM_HEALUPONLY && mb && mb->state != META_UP)
         return 0;
-    const struct meta_replica *rp = meta_replica(v, node);
-    if (!rp)
-        return 0;
-    uint64_t vrid = 0;
-    int h = cl_vol_health(node, v->number, now, &vrid);
-    if (h != CL_HEALTH_OK)
-        return 0;
-    if (vrid && rp->rid && vrid != rp->rid)
-        return 0;
-    return 1;
+    return cl_copy_good(v, node, out_too, now);
 }
 
 /* 1 if replica `rp` is heard fresh and reports CL_HEALTH_DAMAGED for its current rid. */
@@ -475,10 +472,15 @@ void cheal_duty(uint64_t now)
             uint32_t cand = 0;
             for (uint32_t k = 0; k < v->nrep; k++) {
                 uint32_t m = v->rep[k].node;
-                if (m != v->leader && meta_volume_in_isr(v, m) && is_isr_healthy(sm, v, m, now)) {
+                if (m == v->leader || !copy_good(v, m, 0, now))
+                    continue;
+                const struct meta_member *mb = meta_member(sm, m);
+                if (mb && mb->state == META_UP) {
                     cand = m;
                     break;
                 }
+                if (!cand) /* on a server that is being drained: when no other is good */
+                    cand = m;
             }
             if (cand) {
                 hv->no_cand_logged = 0;
@@ -515,7 +517,7 @@ void cheal_duty(uint64_t now)
             hv->blocked_reason = HEAL_BLK_NONE;
 
         /* Only reset followers while the volume has a healthy leader able to serve a clean snapshot. */
-        if (!v->leader || !is_isr_healthy(sm, v, v->leader, now))
+        if (!v->leader || !copy_good(v, v->leader, 0, now))
             continue;
 
         /* Step 2: Find a CL_HEALTH_DAMAGED replica that is neither the leader nor in the ISR.
@@ -549,11 +551,12 @@ void cheal_duty(uint64_t now)
         if (any_other_learner_or_move(v, target))
             continue;
 
-        /* Count remaining healthy non-DAMAGED ISR members. */
+        /* Count remaining healthy non-DAMAGED ISR members. One on a server that is OUT but still runs counts: it is in the
+         * ISR and takes every write, and the move that takes it away waits for this very reset (cmove.c, keep_out). */
         uint32_t good_isr = 0;
         for (uint32_t k = 0; k < v->nisr; k++) {
             uint32_t m = v->isr[k];
-            if (m != target && is_isr_healthy(sm, v, m, now))
+            if (m != target && copy_good(v, m, 1, now))
                 good_isr++;
         }
         uint32_t min_isr = v->min_isr ? v->min_isr : 1;

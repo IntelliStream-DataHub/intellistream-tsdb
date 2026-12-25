@@ -77,7 +77,7 @@ static const char cl_help[] =
     "       tsdb cluster volume gc resume PEER VOLUME --secret-file F\n"
     "       tsdb cluster volume force-leader PEER VOLUME NODE --secret-file F\n"
     "       tsdb cluster volume transfer PEER VOLUME NODE --secret-file F\n"
-    "       tsdb cluster volume move PEER VOLUME --log --from NODE --to NODE [--cancel] --secret-file F\n"
+    "       tsdb cluster volume move PEER VOLUME --log --from NODE --to NODE [--cancel [--force]] --secret-file F\n"
     "       tsdb cluster volume move PEER VOLUME --pos P --to NODE --secret-file F\n"
     "       tsdb cluster volume redundancy PEER VOLUME (ec=K+M | replicas=N | --cancel) --secret-file F\n"
     "       tsdb cluster replica reset PEER VOLUME NODE --secret-file F\n"
@@ -169,7 +169,8 @@ static const char cl_help[] =
     "                      writes pause while the leader drains to it (at most --transfer-wait-ms).\n"
     "  volume move PEER VOLUME --log --from A --to B  moves the copy on node A to node B: B is added and filled,\n"
     "                      then A is removed (--log: B catches up from the log and a snapshot; --cancel stops a\n"
-    "                      move that has not removed A yet).\n"
+    "                      move that has not removed A yet; --force: even if the volume then takes no writes until\n"
+    "                      a lost copy has been replaced).\n"
     "  volume move PEER VOLUME --pos P --to B  moves stripe position P of erasure-coded volume VOLUME to node B\n"
     "                      (B is marked filling with the previous holder kept until whole).\n"
     "  volume redundancy PEER VOLUME (ec=K+M | replicas=N | --cancel)  converts VOLUME online between replicated\n"
@@ -379,10 +380,12 @@ static const char help_volume_transfer[] =
     "  Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
 
 static const char help_volume_move[] =
-    "usage: tsdb cluster volume move PEER VOLUME --log --from A --to B [--cancel] --secret-file F\n"
+    "usage: tsdb cluster volume move PEER VOLUME --log --from A --to B [--cancel [--force]] --secret-file F\n"
     "       tsdb cluster volume move PEER VOLUME --pos P --to B --secret-file F\n"
     "\n"
     "  Move a log replica (--log --from A --to B [--cancel]) or an EC stripe position (--pos P --to B).\n"
+    "  A cancel waits while the volume would have too few copies in sync for writes without the new one;\n"
+    "  --cancel --force ends it all the same (writes are refused until a lost copy has been replaced).\n"
     "  Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
 
 static const char help_volume_redundancy[] =
@@ -3395,6 +3398,10 @@ static int parse_flag_volume_move(struct cl_ctx *ctx, int argc, char **argv, int
         ctx->mv_flags |= CLUSTER_MOVE_CANCEL;
         return 1;
     }
+    if (!strcmp(argv[i], "--force")) {
+        ctx->mv_flags |= CLUSTER_MOVE_FORCE;
+        return 1;
+    }
     if (!strcmp(argv[i], "--pos") && i + 1 < argc) {
         char *end;
         const char *pv = argv[i + 1];
@@ -3865,6 +3872,10 @@ static int enc_volume_move(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t 
     }
     if (!(ctx->mv_flags & CLUSTER_MOVE_LOG) || !ctx->mv_from || !ctx->mv_to || ctx->mv_from == ctx->mv_to) {
         fprintf(stderr, "tsdb cluster volume move: --log, --from NODE and --to NODE (another node) are required\n");
+        return 2;
+    }
+    if ((ctx->mv_flags & CLUSTER_MOVE_FORCE) && !(ctx->mv_flags & CLUSTER_MOVE_CANCEL)) {
+        fprintf(stderr, "tsdb cluster volume move: --force goes with --cancel\n");
         return 2;
     }
     *req_len = cluster_volume_move_encode(vol, ctx->mv_from, ctx->mv_to, ctx->mv_flags, req);

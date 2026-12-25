@@ -619,12 +619,14 @@ cgroup, so `nice` does not keep your work out of its way.
   ADD of B with `replaces` A, wait for B in the ISR noting `min_isr`, a transfer first when A leads, DROP_MEMBER to the
   volume leader (`rset.c` -> `repl_leave(core, A, min_isr)`), REMOVE of A; resumed from the record by a new Raft leader;
   STATUS's `moves` counters and lines; crash points `move-added`, `move-shrunk`; TSDB_CLUSTER_MUTANT `moveshrinkfirst
-  movenoreplaces moveremovebeforeshrink moveleaderfirst movenominisr movekeepleave movekeepcancel movekeeplost`, `make move-mutants` (tests/move_mutants.sh);
-  `test_cluster move|movelag|moveleader|moverep0|moveraft|movekill|movecancel|moveforget|movecanceldead|movecancelfault|movethirddead|movethirdfault|moveold`, which follow every record of the volume
+  movenoreplaces moveremovebeforeshrink moveleaderfirst movenominisr movekeepleave movekeepcancel movekeeplost movelastgood transferuponly healuponly moveoutlost movecancelsmall`, `make move-mutants` (tests/move_mutants.sh);
+  `test_cluster move|movelag|moveleader|moverep0|moveraft|movekill|movecancel|moveforget|movecanceldead|movecancelfault|movethirddead|movethirdfault|movelastgood|movelastmin|movelastdrain|movecanceldrain|movelastout|movedrainmin|movedrainthird|moveoutmin|movecancelmin|movecancelforce|moveold`, which follow every record of the volume
   through `vol_trace` and require the ISR without A never smaller than before B joined; hooks TSDB_CMOVE_TEST
   `hold_remove=PATH`, `hold_shrink=PATH`; a cancel lives in its Raft leader's memory only, so one that resumes a move tells the volume
   leader every second that nobody leaves until B is in the ISR; it is dropped, and the move finishes, when A is OUT and only B is in
-  the ISR); jepsen-cluster's `churn` nemesis moves kvr's replicas at random (the same ISR check over every node's voltrace when it runs alone). Users are the metadata group's: `tsdb cluster user ...`, logins on every member
+  the ISR; no step takes a good copy out of the volume or the lead from it while the copies that stay are damaged, unheard or failed (`keep_out`,
+  asked up to the REMOVE itself, D-43): counting ISR members is never enough; what a good copy is, a server being drained included, has one
+  rule for `cmove.c`, `ctransfer.c` and `cheal.c`, `cl_copy_good` and `ctr_may_lead`: two rules are a wait for ever, `movelastdrain movedrainmin`); jepsen-cluster's `churn` nemesis moves kvr's replicas at random (the same ISR check over every node's voltrace when it runs alone). Users are the metadata group's: `tsdb cluster user ...`, logins on every member
   (Login and rights, below; docs/cluster-preview.md "Logins"). `tests/test_meta.c`: the state machine and a simulator of it under real Raft cores (`make meta-soak`
   for thousands of seeds; `make meta-mutants` plants bugs in meta.c and requires test_meta (its unit tests or the simulator's checker) to catch each);
   `tests/test_cluster.c`: tsdbd end to end (init, node add, leader killed, restart, witness, flags, retired, stalled
@@ -1893,10 +1895,13 @@ cgroup, so `nice` does not keep your work out of its way.
     (D-37; mutant `faulttarget`, `test_cluster movefault`), and a DAMAGED one is reset by `cheal.c` and the move goes on
     with the new copy (mutant `healskipmove`, `test_cluster movedamaged`). A third copy that is lost while the move
     waits to shrink the ISR (D-18): lost for good, `cmove.c`'s `shrink_min` does not wait for it (never below the
-    volume's `min_isr`; mutant `movekeeplost`); damaged and out of the ISR, `cheal.c` resets it once the copy that moves
+    volume's `min_isr`, but for a cancel that gives up a damaged or lost copy; mutants `movekeeplost movecancelsmall`); damaged and out of the ISR, `cheal.c` resets it once the copy that moves
     in has joined (mutant `healwaitsmove`, `test_cluster movethirddamaged`). Never let the repair of a copy wait for a
     move that waits for that copy. A cancel gives way by the same `copy_lost` of the old copy (`movecancelfault`):
-    judged apart, the shrink would drop the good new copy for the lost old one.
+    judged apart, the shrink would drop the good new copy for the lost old one. A move that waits because the copies
+    that would stay are damaged gives the order to take the damaged one out of the ISR itself (`wait_with_out`): the volume
+    leader's own removal (`damaged_leader_sync_locked`) stands back while a move runs, and `cheal.c` resets only a
+    copy out of the ISR.
     `tests/test_place.c` (`--mutant takebackwhole`), `tests/sim_place.c` / `tests/sim_place.sh` (`takebackwhole
     partialdelnow`), `test_cluster ecbackduring ecbackafterwhole logbackduring`, and `make return-mutants`
     (`takebackwhole partialdelnow`).

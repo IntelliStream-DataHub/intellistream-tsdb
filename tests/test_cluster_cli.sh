@@ -513,6 +513,9 @@ case $out in *"node $target_node leads at epoch "*) ;; *) fail "unexpected trans
 out=$("$T" cluster volume move "$p2" 99 --log --from 1 --to 2 --secret-file "$sec" 2>&1); rc=$?
 [ "$rc" -eq 1 ] || fail "volume move 99: exit $rc, want 1"
 case $out in *"no such volume"*) ;; *) fail "unexpected volume move error: $out" ;; esac
+out=$("$T" cluster volume move "$p2" 99 --log --from 1 --to 2 --force --secret-file "$sec" 2>&1); rc=$?
+[ "$rc" -eq 2 ] || fail "volume move --force without --cancel: exit $rc, want 2"
+case $out in *"--force goes with --cancel"*) ;; *) fail "unexpected volume move --force error: $out" ;; esac
 
 "$T" cluster volume move "$p1" 1 --log --from 2 --to 2 --secret-file "$sec" >/dev/null 2>&1; rc=$?
 [ "$rc" -eq 2 ] || fail "volume move --from 2 --to 2: exit $rc, want 2"

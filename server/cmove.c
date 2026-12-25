@@ -36,6 +36,21 @@
  * and B is the copy to keep. The move then goes on and removes A (Specular's D-38, test_cluster movecanceldead,
  * movecancelfault).
  * B's copy can be reset while it fills (a damaged one is, by cheal.c): the move goes on with the new copy.
+ * No step of a move or of its cancel takes a good copy out of the volume, or gives the lead from a good copy to a
+ * damaged one, before enough good copies are in the ISR without it (keep_out): that many members in sync says nothing
+ * when the copy that stays is the damaged one. Asked at every step up to the REMOVE, from the reports of that moment.
+ * A copy that left the ISR already is let back in. What ends the wait: the damaged copy leaves the ISR (wait_with_out)
+ * and is reset (cheal.c, with the good copy in place), and the move goes on with the new one; or, where too few good
+ * copies are there to reset it, the operator (Specular's D-43, test_cluster movelastgood, movelastmin; mutant
+ * movelastgood). A copy is good or not by one rule for this file, the transfer and the healing (cl_copy_good): most
+ * moves come from a drain, and a copy on the drained server that counted here only made the move wait for a transfer
+ * and a reset that never came (test_cluster movelastdrain, movedrainmin; mutants transferuponly, healuponly).
+ * The last good copy on a server that is OUT but still runs (`node out` of a live server) stays too, but does not lead
+ * again: clients are sent to no such server, and a volume with one bad granule would be away for the whole time of a
+ * rebuild. The move waits, STATUS says that a start of the server brings it back, and a cancel, which could only
+ * leave the volume there, is dropped (test_cluster movelastout; mutant moveoutlost).
+ * A cancel waits as well while the ISR without a good b would be below min_isr (shrink_min; test_cluster movecancelmin,
+ * mutant movecancelsmall). `--cancel --force` is the operator's word that it may (movecancelforce).
  *
  * Crash points (crashpt.h): move-added when this Raft leader first sees the move's REPLICA_ADD applied, move-shrunk
  * when it first sees A out of the ISR, before its REMOVE is proposed.
@@ -46,7 +61,9 @@
  * moveremovebeforeshrink (REMOVE of A while it is in the ISR: meta refuses it), moveleaderfirst (REMOVE of the
  * leader's replica without a transfer: refused by meta), movenominisr (DROP_MEMBER with min_isr 0), movekeepleave (a
  * resumed move does not say that nobody leaves), movekeepcancel (a cancel never gives way), movekeeplost (the shrink
- * waits for a copy that is lost for good).
+ * waits for a copy that is lost for good), movelastgood (nobody asks whether the copies that stay are good), moveoutlost
+ * (the copy on a server that is OUT is lost as soon as the server is not heard), movecancelsmall (a cancel gives up a
+ * good new copy although the ISR falls below min_isr).
  *
  * A move this Raft leader proposed is in g_mv before its REPLICA_ADD applies: until the record shows it (`seen`) the
  * duty does not take a record without it for the move's end, and after ADD_WAIT_NS unseen the entry goes as "not
@@ -55,9 +72,9 @@
  * TSDB_CMOVE_TEST (tests only, comma-separated): duty_at_propose=1 runs the duty right after the admin op proposes the
  * ADD, so the round before the ADD applies is never missed (test_cluster move*); cancel_lose_leave=1 sends a cancel's
  * REMOVE without its DROP_MEMBER(0), as if that frame were lost (test_cluster movecancel: the volume leader must stop
- * the old member `leaving` from the record alone); hold_remove=PATH holds a cancel's last step, the REMOVE of the new
- * member, while PATH exists (test_cluster moveforget); hold_shrink=PATH, last, holds the shrink step while PATH exists
- * (test_cluster movelag).
+ * the old member `leaving` from the record alone); hold_remove=PATH holds the last step, the REMOVE (a cancel's of the
+ * new member too), while PATH exists (test_cluster moveforget, movelastgood); hold_shrink=PATH, last, holds the shrink
+ * step while PATH exists (test_cluster movelag).
  *
  * The test hook TSDB_CLUSTER_TEST vol_trace=1 (cmove_trace) appends a line to <state-dir>/voltrace for every applied
  * entry that changed a replicated volume's set, epoch, leader or ISR: the test follows every committed record.
@@ -87,7 +104,10 @@ enum {
     MM_NOMINISR,
     MM_KEEPLEAVE,
     MM_KEEPCANCEL,
-    MM_KEEPLOST
+    MM_KEEPLOST,
+    MM_LASTGOOD,
+    MM_OUTLOST,
+    MM_CANCELSMALL
 };
 static int mv_mutant(void)
 {
@@ -104,6 +124,9 @@ static int mv_mutant(void)
             : !strcmp(e, "movekeepleave")          ? MM_KEEPLEAVE
             : !strcmp(e, "movekeepcancel")         ? MM_KEEPCANCEL
             : !strcmp(e, "movekeeplost")           ? MM_KEEPLOST
+            : !strcmp(e, "movelastgood")           ? MM_LASTGOOD
+            : !strcmp(e, "moveoutlost")            ? MM_OUTLOST
+            : !strcmp(e, "movecancelsmall")        ? MM_CANCELSMALL
                                                    : MM_NONE;
         if (m != MM_NONE)
             cl_say("MUTANT %s (tests only)", e);
@@ -121,10 +144,14 @@ struct mv {
     uint32_t vol, a, b; /* moving from a to b */
     uint64_t rid;       /* b's instance */
     uint32_t min_isr;   /* the ISR's size before b joined (have_min: known) */
-    int have_min, joined, mine, cancel, said_added, said_shrunk, said_lost, step;
+    int have_min, joined, mine, cancel, said_added, said_shrunk, said_lost, said_wait, step;
+    int force;    /* a cancel that may leave fewer than min_isr members in the ISR (`--cancel --force`) */
     int seen; /* the record has shown the move (b with `replaces` a and rid): only then does its absence end it */
     const char *why;    /* the transfer's last reason not to start, said once */
+    char wait[320];     /* why the move waits with the old copy in place (keep_out, STATUS); "": it does not */
     uint64_t t0, sent_ns;
+    uint32_t good_node; /* the last node whose copy was to leave and said that it is good, and when (copy_needed) */
+    uint64_t good_ns;
 };
 static struct mv g_mv[64];
 static uint32_t g_nmv;
@@ -233,16 +260,6 @@ static void remove_member(const struct meta_volume *v, uint32_t node)
     (void)cl_propose(&e); /* frees e; refused or lost: the next second proposes again while the condition holds */
 }
 
-/* the transfer away from `out`: rep[0] when that is neither side of the move and is up and in the ISR, else the other
- * side of the move (b for a move, a for a cancel), which takes or keeps rep[0]'s slot */
-static uint32_t transfer_target(const struct meta_volume *v, const struct mv *m, uint32_t out, uint64_t now)
-{
-    uint32_t pref = v->rep[0].node, other = out == m->a ? m->b : m->a;
-    if (pref != out && pref != other && meta_volume_in_isr(v, pref) && member_up(pref, now))
-        return pref;
-    return other;
-}
-
 /* 1 if rp's copy does not come back by itself: its server is out of the cluster, or the copy has failed for as long as
  * the planner waits before it gives such a copy a new home (place.c; not while an operator holds the server). */
 static int copy_lost(const struct meta_volume *v, const struct meta_replica *rp, uint64_t now)
@@ -257,18 +274,177 @@ static int copy_lost(const struct meta_volume *v, const struct meta_replica *rp,
     return !(mb->hold_until_ms > wall_ms || (sm->prepared_node == rp->node && sm->prepared_until_ms > wall_ms));
 }
 
+/* 1 if the copy on `node` is good and stays where it is (cl_copy_good: also on a server that is being drained) */
+static int copy_good(const struct meta_volume *v, uint32_t node, uint64_t now)
+{
+    return cl_copy_good(v, node, 0, now);
+}
+
+static int node_out(uint32_t node)
+{
+    const struct meta_member *mb = meta_member(cl_meta(), node);
+    return !mb || mb->state >= META_OUT;
+}
+
+/* 1 if rp, the copy that the move takes away, may be one that the volume needs. Not a learner, which never had all the
+ * rows, nor a damaged copy or one that is lost. A server that is OUT but alive can still have the only good copy, so
+ * what it says of it counts before its state. It counts for a while after it was last heard, too (rebuild_after_s, for
+ * which the cluster waits for any server): such a server comes back into the cluster by a restart, and the move must not
+ * take the copy away meanwhile. A Raft leader that has not heard everybody yet knows of no copy that it is lost. */
+static int copy_needed(const struct meta_volume *v, struct mv *m, const struct meta_replica *rp, uint64_t now)
+{
+    uint64_t rid = 0;
+    if (rp->learner)
+        return 0;
+    int h = cl_vol_health(rp->node, v->number, now, &rid);
+    if (h >= 0 && (!rid || !rp->rid || rid == rp->rid)) {
+        if (h == CL_HEALTH_OK) {
+            m->good_node = rp->node, m->good_ns = now;
+            return 1;
+        }
+        if (h == CL_HEALTH_DAMAGED)
+            return 0;
+    }
+    if (!copy_lost(v, rp, now))
+        return 1;
+    if (h >= 0 || mv_mutant() == MM_OUTLOST)
+        return 0;
+    uint64_t wait = (uint64_t)cl_meta()->set.rebuild_after_s * 1000 * MS;
+    return !cl_leader_settled(now) || (m->good_node == rp->node && since(now, m->good_ns) < wait);
+}
+
+/* NULL when `out` may leave the volume, else why not (m->wait): it is needed, and the ISR without it does not have as
+ * many good copies as it could have, min_isr at most and one at least. A copy that is lost for good is not waited for:
+ * its new home is another move, which starts when this one has ended (as in shrink_min). */
+static const char *keep_out(const struct meta_volume *v, struct mv *m, uint32_t out, uint64_t now)
+{
+    const struct meta_replica *ro = meta_replica(v, out);
+    if (!ro || mv_mutant() == MM_LASTGOOD || !copy_needed(v, m, ro, now))
+        return NULL;
+    uint32_t good = 0, can = 0;
+    char bad[96] = "";
+    size_t bl = 0;
+    for (uint32_t i = 0; i < v->nrep; i++) {
+        const struct meta_replica *rp = &v->rep[i];
+        if (rp->node == out)
+            continue;
+        if (copy_good(v, rp->node, now)) {
+            good++, can++;
+            continue;
+        }
+        if (!copy_lost(v, rp, now))
+            can++;
+        int h = cl_vol_health(rp->node, v->number, now, NULL);
+        int l = snprintf(bad + bl, sizeof bad - bl, "%snode %" PRIu32 " %s", bl ? ", " : "", rp->node,
+                         h == CL_HEALTH_DAMAGED              ? "is damaged"
+                         : h == CL_HEALTH_LOCAL_FAULT        ? "has failed"
+                         : h < 0                             ? "does not report its copy"
+                         : !meta_volume_in_isr(v, rp->node) ? "is not in the ISR"
+                                                             : "is not ready");
+        if (l > 0)
+            bl += (size_t)l < sizeof bad - bl ? (size_t)l : sizeof bad - bl - 1;
+    }
+    uint32_t need = v->min_isr < can ? v->min_isr : can;
+    if (!need)
+        need = 1;
+    if (good >= need)
+        return NULL;
+    int l = snprintf(m->wait, sizeof m->wait, "node %" PRIu32 "'s copy stays, without it the ISR has %" PRIu32
+                     " good cop%s of %" PRIu32 " (%s)", out, good, good == 1 ? "y" : "ies", need, bad);
+    if (l > 0 && (size_t)l < sizeof m->wait && node_out(out) && !good) /* nothing heals from it: no client reaches it */
+        snprintf(m->wait + l, sizeof m->wait - (size_t)l, "; node %" PRIu32 " is out of the cluster: start its server "
+                 "again and the others are made anew from it", out);
+    return m->wait;
+}
+
+/* The damaged copy that is to leave the ISR while the move waits, or 0: not the volume's leader (its lead goes to a
+ * good copy first: cheal.c), and only when the ISR without it still has min_isr members, and as many good copies as its
+ * reset asks for (counted as cheal.c does). */
+static uint32_t damaged_to_drop(const struct meta_volume *v, uint32_t out, uint64_t now)
+{
+    uint32_t good = 0, bad = 0;
+    for (uint32_t i = 0; i < v->nisr; i++) {
+        const struct meta_replica *rp = meta_replica(v, v->isr[i]);
+        uint64_t rid = 0;
+        if (cl_copy_good(v, v->isr[i], 1, now))
+            good++;
+        else if (!bad && rp && rp->node != out && rp->node != v->leader &&
+                 cl_vol_health(rp->node, v->number, now, &rid) == CL_HEALTH_DAMAGED &&
+                 (!rid || !rp->rid || rid == rp->rid))
+            bad = rp->node;
+    }
+    uint32_t min = v->min_isr ? v->min_isr : 1;
+    return v->nisr > min && good >= min ? bad : 0;
+}
+
+/* the move waits (m->wait): said once for each kind of reason, W_* */
+enum { W_NONE = 0, W_GOOD, W_SIZE, W_FORCE };
+static void say_wait(const struct meta_volume *v, struct mv *m, int kind)
+{
+    if (m->said_wait != kind)
+        cl_say("volume %" PRIu32 ": the move from node %" PRIu32 " to node %" PRIu32 "%s waits: %s", v->number, m->a,
+               m->b, m->cancel ? " (cancelling)" : "", m->wait);
+    m->said_wait = kind;
+}
+
+/* The move waits with the old copy in place: said once, shown in STATUS. What it waits for is mostly the reset of a
+ * damaged copy, which has to leave the ISR for that. The volume's leader sees to it by itself, but not while a move
+ * runs: the order to leave is the move's then (repld.c, damaged_leader_sync_locked), so it is given here. Else nobody is
+ * to leave: the leader may still have an earlier order to drop `out`, or keep out the member that it dropped. Every
+ * second, the frame can be lost. */
+static void wait_with_out(const struct meta_volume *v, struct mv *m, uint32_t out, uint64_t now)
+{
+    say_wait(v, m, W_GOOD);
+    m->sent_ns = now;
+    if (!v->leader)
+        return;
+    uint32_t bad = damaged_to_drop(v, out, now);
+    drop_member(v, bad, bad ? (v->min_isr ? v->min_isr : 1) : 0);
+}
+
+static void wait_over(struct mv *m) { m->said_wait = W_NONE, m->wait[0] = 0; }
+
+/* The transfer away from `out`: to rep[0] when that is neither side of the move, else to the other side of the move (b
+ * for a move, a for a cancel), which takes or keeps rep[0]'s slot, else to any other member. Before that, to a good copy,
+ * and to a server that is up rather than one that is being drained: the lead has to leave that one again. When no copy
+ * is good, 0 if `out` is good itself: the lead stays there. A copy that is no better than the others gives the lead away
+ * as if all were good. 0 as well when no other member may lead (ctr_may_lead). */
+static uint32_t transfer_target(const struct meta_volume *v, struct mv *m, uint32_t out, uint64_t now)
+{
+    uint32_t other = out == m->a ? m->b : m->a, best = 0;
+    int bs = -1, best_good = 0, blind = mv_mutant() == MM_LASTGOOD;
+    for (uint32_t i = 0; i < v->nrep; i++) {
+        uint32_t n = v->rep[i].node;
+        if (n == out || !meta_volume_in_isr(v, n) || !ctr_may_lead(n, now))
+            continue;
+        int good = blind || copy_good(v, n, now);
+        int s = 8 * good + 4 * member_up(n, now) + (n == other ? 1 : i == 0 ? 2 : 0);
+        if (s > bs)
+            bs = s, best = n, best_good = good;
+    }
+    return best_good || !copy_needed(v, m, meta_replica(v, out), now) ? best : 0;
+}
+
 /* How many members the ISR must keep without `out`: what it had before b joined (m->min_isr), but no more than it can
  * have, without the copies that are lost for good. The move did not lose those, and with no move the ISR would be as
  * small. Their new home is a move of its own, which starts when this one has ended: waiting for them, both waited for
- * ever (Specular's D-18; mutant movekeeplost). Never below the volume's min_isr: the writes go on. */
-static uint32_t shrink_min(const struct meta_volume *v, struct mv *m, uint32_t out, uint64_t now)
+ * ever (Specular's D-18; mutant movekeeplost). Never below the volume's min_isr: the writes go on. The one exception is
+ * a cancel that gives up a copy which is damaged or lost: nothing else gives the others their new home, and the
+ * operator asked for the old copy alone. A good b stays instead (Specular's D-43, test_cluster movecancelmin): two good
+ * copies that take writes are worth more than the end of the cancel. That wait has no end when the lost copy's server
+ * never comes back, so *force says that only an operator's `--cancel --force` ends it (movecancelforce). */
+static uint32_t shrink_min(const struct meta_volume *v, struct mv *m, uint32_t out, uint64_t now, int *force)
 {
     uint32_t can = 0;
+    *force = 0;
     for (uint32_t i = 0; i < v->nrep; i++)
         if (v->rep[i].node != out && (meta_volume_in_isr(v, v->rep[i].node) || !copy_lost(v, &v->rep[i], now)))
             can++;
-    if (can < v->min_isr)
+    if (can < v->min_isr && !(m->cancel && (m->force || mv_mutant() == MM_CANCELSMALL ||
+                                            !copy_needed(v, m, meta_replica(v, out), now)))) {
+        *force = can > 0;
         can = v->min_isr;
+    }
     if (m->min_isr <= can || !can || mv_mutant() == MM_KEEPLOST)
         return m->min_isr;
     if (!m->said_lost) {
@@ -278,6 +454,14 @@ static uint32_t shrink_min(const struct meta_volume *v, struct mv *m, uint32_t o
                v->number, m->a, m->b, can, out, m->min_isr);
     }
     return can;
+}
+
+/* the cancel can not end as one: the move goes on to b */
+static void cancel_dropped(const struct meta_volume *v, struct mv *m, const char *why)
+{
+    m->cancel = m->force = 0, m->sent_ns = 0, m->said_shrunk = 0;
+    cl_say("volume %" PRIu32 ": the cancel of the move from node %" PRIu32 " to node %" PRIu32 " is dropped: %s (the move "
+           "finishes)", v->number, m->a, m->b, why);
 }
 
 static int due(const struct mv *m, uint64_t now) { return !m->sent_ns || since(now, m->sent_ns) >= STEP_NS; }
@@ -296,6 +480,7 @@ static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
         m->min_isr = v->nisr; /* the last size seen before b joined */
         m->have_min = 1;
         m->step = ST_CATCHUP;
+        wait_over(m);
         /* A move that this Raft leader did not start: the one before it may have been cancelling, and the volume's
          * leader still have b as the member that leaves (it goes by the record alone only once b is out of it). Such a
          * member is never asked back into the ISR, so b would never join. Said again every second: the frame can be
@@ -318,17 +503,16 @@ static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
         for (uint32_t i = 0; i < v->nrep; i++)
             if (v->rep[i].node == m->a)
                 ra = &v->rep[i];
-        if (!ra || copy_lost(v, ra, now)) { /* a does not come back to make up b's place in the ISR */
-            m->cancel = 0, m->sent_ns = 0, m->said_shrunk = 0;
-            cl_say("volume %" PRIu32 ": the cancel of the move from node %" PRIu32 " to node %" PRIu32
-                   " is dropped: the copy on node %" PRIu32 " is lost and node %" PRIu32
-                   " has the volume's data (the move finishes)", v->number, m->a, m->b, m->a, m->b);
-        }
+        if (!ra || copy_lost(v, ra, now)) /* a does not come back to make up b's place in the ISR */
+            cancel_dropped(v, m, "the old copy is lost and the new one has the volume's data");
     }
     uint32_t out = m->cancel ? m->b : m->a;
     if (m->cancel && !b_in) {
         m->step = ST_REMOVE;
-        if (due(m, now) && !remove_held()) {
+        if (due(m, now) && keep_out(v, m, m->b, now)) { /* b joined, left again, and now a's copy is the damaged one */
+            wait_with_out(v, m, m->b, now);
+        } else if (due(m, now) && !remove_held()) {
+            wait_over(m);
             m->sent_ns = now;
             test_read();
             if (v->leader && !T.cancel_lose_leave) /* the test hook models a lost frame (test_cluster movecancel) */
@@ -338,12 +522,26 @@ static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
         return;
     }
     if (meta_volume_in_isr(v, out)) {
+        m->said_shrunk = 0; /* it left and was let back in */
         if (v->leader == out && mut != MM_LEADERFIRST) {
             m->step = ST_TRANSFER;
             if (cl_promo_running(v->number) || ctr_running(v->number) || !due(m, now))
                 return;
-            m->sent_ns = now;
             uint32_t to = transfer_target(v, m, out, now);
+            if (!to && m->cancel && node_out(m->a)) { /* a may still run, but its server leads nothing any more */
+                cancel_dropped(v, m, "the old copy's server is out of the cluster and can not lead the volume again");
+                return;
+            }
+            if (!to) {
+                if (!keep_out(v, m, out, now))
+                    snprintf(m->wait, sizeof m->wait, "node %" PRIu32 " leads the volume, and no other server that is up "
+                             "has %s copy of it in the ISR", out,
+                             copy_needed(v, m, meta_replica(v, out), now) ? "a good" : "a");
+                wait_with_out(v, m, out, now);
+                return;
+            }
+            wait_over(m);
+            m->sent_ns = now;
             const char *no = ctr_move_start(v->number, to, now);
             if (no && no != m->why)
                 cl_say("volume %" PRIu32 ": the move's transfer from node %" PRIu32 " to node %" PRIu32
@@ -354,13 +552,29 @@ static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
         m->step = ST_SHRINK;
         if (!due(m, now) || shrink_held())
             return;
+        if (keep_out(v, m, out, now)) {
+            wait_with_out(v, m, out, now);
+            return;
+        }
+        int force;
+        uint32_t min = shrink_min(v, m, out, now, &force);
+        if (v->nisr > min) {
+            wait_over(m);
+        } else {
+            snprintf(m->wait, sizeof m->wait, "node %" PRIu32 "'s copy stays, without it the ISR has %" PRIu32
+                     " member%s and it must keep %" PRIu32 "%s", out, v->nisr - 1, v->nisr == 2 ? "" : "s", min,
+                     force ? "; if the lost copy's server never comes back: volume move --cancel --force (no write is "
+                             "taken then until the volume has its copies again)"
+                           : "");
+            say_wait(v, m, force ? W_FORCE : W_SIZE);
+        }
         m->sent_ns = now;
         if (mut == MM_REMOVEBEFORESHRINK || (mut == MM_LEADERFIRST && v->leader == out))
             remove_member(v, out);
         else if (v->leader)
             drop_member(v, out, mut == MM_NOMINISR                   ? 0
                                : mut == MM_SHRINKFIRST && m->min_isr ? m->min_isr - 1 /* "b takes a's slot" */
-                                                                     : shrink_min(v, m, out, now));
+                                                                     : min);
         return;
     }
     if (!m->said_shrunk) {
@@ -372,8 +586,13 @@ static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
         m->sent_ns = 0;
     }
     m->step = ST_REMOVE;
-    if (!due(m, now))
+    if (!due(m, now) || remove_held())
         return;
+    if (keep_out(v, m, out, now)) { /* the copy that was to replace it is damaged: `out` joins the ISR again */
+        wait_with_out(v, m, out, now);
+        return;
+    }
+    wait_over(m);
     m->sent_ns = now;
     remove_member(v, out);
 }
@@ -512,7 +731,7 @@ void cmove_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n)
         return;
     }
     uint64_t now = cl_now_ns();
-    int cancel = (flags & CLUSTER_MOVE_CANCEL) != 0;
+    int cancel = (flags & CLUSTER_MOVE_CANCEL) != 0, force = (flags & CLUSTER_MOVE_FORCE) != 0;
     char what[112];
     snprintf(what, sizeof what, "%smove of volume %" PRIu32 " from node %" PRIu32 " to node %" PRIu32,
              cancel ? "cancel of the " : "", vol, from, to);
@@ -524,6 +743,7 @@ void cmove_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n)
     const char *no = !(flags & CLUSTER_MOVE_LOG)                  ? "--log is required (positions come with R8)"
                      : v->kind != META_VOL_REPLICATED || !v->nhist ? "not a replicated volume"
                      : from == to                                  ? "the same node twice"
+                     : force && !cancel                            ? "--force goes with --cancel"
                                                                    : NULL;
     const struct meta_replica *in = moving_in(v);
     if (!no && cancel) {
@@ -543,7 +763,9 @@ void cmove_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n)
             return;
         }
         m->cancel = 1, m->sent_ns = 0, m->said_shrunk = 0, m->seen = 1; /* the record shows it (checked above) */
-        cl_say("volume %" PRIu32 ": %s by the operator (step %s)", vol, what, step_name[m->step]);
+        m->force |= force;
+        cl_say("volume %" PRIu32 ": %s by the operator%s (step %s)", vol, what, force ? " with --force" : "",
+               step_name[m->step]);
         reply(conn, reqid, META_OK, "%s: cancelling (node %" PRIu32 " leaves, node %" PRIu32 " stays)\n", what, to,
               from);
         return;
@@ -630,8 +852,8 @@ size_t cmove_status(char *out, size_t n, uint64_t now)
     for (uint32_t i = 0; i < g_nmv && o + 1 < n; i++) {
         const struct mv *m = &g_mv[i];
         int l = snprintf(out + o, n - o, "move volume %" PRIu32 " node %" PRIu32 " -> node %" PRIu32 "%s: %s, %" PRIu64
-                         " s\n", m->vol, m->a, m->b, m->cancel ? " (cancelling)" : "", step_name[m->step],
-                         since(now, m->t0) / (1000 * MS));
+                         " s%s%s\n", m->vol, m->a, m->b, m->cancel ? " (cancelling)" : "", step_name[m->step],
+                         since(now, m->t0) / (1000 * MS), m->wait[0] ? ", waits: " : "", m->wait);
         if (l < 0)
             break;
         o += (size_t)l < n - o ? (size_t)l : n - o - 1;

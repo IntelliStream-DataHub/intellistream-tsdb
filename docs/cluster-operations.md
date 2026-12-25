@@ -283,7 +283,7 @@ Key volume health fields:
 
 ### Moving a log replica or stripe position
 
-Use `tsdb cluster volume move PEER VOLUME --log --from A --to B --secret-file F` (where `VOLUME` is the volume name or numeric ID, such as `1` for `plant`) to relocate one log replica from node `A` to node `B` while the volume stays online. The command returns immediately and runs in four steps: `B` opens a learner copy and catches up from a snapshot and WAL, joins the ISR, takes over leadership first if `A` was the leader, and then `A`'s copy is removed (`B` takes `A`'s slot in `replicas`). Pass `--log --from A --to B --cancel` to abort before `A` is removed. For EC volumes, use `--pos P --to B` to move stripe position `P` onto storage node `B` while keeping the previous holder until the new position is `WHOLE`.
+Use `tsdb cluster volume move PEER VOLUME --log --from A --to B --secret-file F` (where `VOLUME` is the volume name or numeric ID, such as `1` for `plant`) to relocate one log replica from node `A` to node `B` while the volume stays online. The command returns immediately and runs in four steps: `B` opens a learner copy and catches up from a snapshot and WAL, joins the ISR, takes over leadership first if `A` was the leader, and then `A`'s copy is removed (`B` takes `A`'s slot in `replicas`). Pass `--log --from A --to B --cancel` to abort before `A` is removed (add `--force` if a third copy was lost for good meanwhile and `status` says that the cancel waits for it). For EC volumes, use `--pos P --to B` to move stripe position `P` onto storage node `B` while keeping the previous holder until the new position is `WHOLE`.
 
 <!-- runbook move-replica -->
 ```sh

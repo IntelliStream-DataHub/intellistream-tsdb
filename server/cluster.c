@@ -13968,6 +13968,17 @@ uint64_t cl_vol_fault_s(uint32_t node, uint32_t vol, uint64_t now)
     return 0;
 }
 
+int cl_copy_good(const struct meta_volume *v, uint32_t node, int out_too, uint64_t now)
+{
+    const struct meta_member *mb = meta_member(&C.sm, node);
+    const struct meta_replica *rp = meta_replica(v, node);
+    uint64_t rid = 0;
+    if (!mb || !rp || !meta_volume_in_isr(v, node) ||
+        (mb->state != META_UP && mb->state != META_DRAINING && !(out_too && mb->state == META_OUT)))
+        return 0;
+    return cl_vol_health(node, v->number, now, &rid) == CL_HEALTH_OK && (!rid || !rp->rid || rid == rp->rid);
+}
+
 static int cl_vol_store_id(uint32_t node, uint32_t vol, uint64_t now, uint8_t store_id_out[16])
 {
     static struct cluster_report own;

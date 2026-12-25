@@ -4,7 +4,9 @@
  * cluster_int.h). Runs on the cluster thread only, like the rest of cluster.c's state.
  *
  * `tsdb cluster volume transfer PEER V NODE` (ctr_admin): NODE must be an ISR member of V, UP and heard, and not its
- * leader; one transfer per volume, none while a promotion of V runs. The Raft leader sends TRANSFER{V, epoch, NODE,
+ * leader; one transfer per volume, none while a promotion of V runs. A transfer that the cluster starts itself
+ * (ctr_move_start) may also go to a server that is being drained: a move or the healing takes the lead back there when
+ * the copy that leads is damaged and no other one is good. The Raft leader sends TRANSFER{V, epoch, NODE,
  * arg = the transfer's id} to the volume's leader (resent until READY), whose driver drains (rtransfer.c) and answers
  * READY{V, epoch, end, NODE, start = the id} to the current Raft leader. On READY the promotion starts as PLANNED with
  * the target and READY's end (promo_start_target): FENCE to every ISR member, every reply passes the candidate filter (ctr_reply_passes: the
@@ -84,7 +86,7 @@ static uint64_t g_last_balance; /* the last balance start */
 static atomic_ulong n_started, n_done, n_timedout, n_cancelled, n_fallback, n_balance;
 
 enum { CTM_NONE, CTM_ANYCAND, CTM_FEWREPLIES, CTM_BALANCEFLAP, CTM_NOCANCEL, CTM_READYNOCANCEL, CTM_DROPPROPOSED,
-       CTM_ADMINSELF, CTM_ADMINISR, CTM_ADMINUP, CTM_ADMINBUSY, CTM_NOBUSY, CTM_NOGAP, CTM_UPBREAK };
+       CTM_ADMINSELF, CTM_ADMINISR, CTM_ADMINUP, CTM_ADMINBUSY, CTM_NOBUSY, CTM_NOGAP, CTM_UPBREAK, CTM_UPONLY };
 /* TSDB_CLUSTER_MUTANT's names of this file (cluster.c's parser knows none of them) */
 static int ctr_mutant(void)
 {
@@ -106,6 +108,7 @@ static int ctr_mutant(void)
             : !strcmp(e, "balancenobusy")      ? CTM_NOBUSY
             : !strcmp(e, "balancenogap")       ? CTM_NOGAP
             : !strcmp(e, "balanceupbreak")     ? CTM_UPBREAK
+            : !strcmp(e, "transferuponly")     ? CTM_UPONLY
                                                : CTM_NONE;
         if (m != CTM_NONE)
             cl_say("MUTANT %s (tests only)", e);
@@ -158,6 +161,12 @@ static int member_up(uint32_t node, uint64_t now)
 {
     const struct meta_member *m = meta_member(cl_meta(), node);
     return m && m->state == META_UP && cl_heard_fresh(node, now);
+}
+
+int ctr_may_lead(uint32_t node, uint64_t now)
+{
+    const struct meta_member *m = meta_member(cl_meta(), node);
+    return m && (m->state == META_UP || m->state == META_DRAINING) && cl_heard_fresh(node, now);
 }
 
 /* Source of a planned transfer: UP, or a live DRAINING/OUT server being evacuated by cmove. */
@@ -224,7 +233,8 @@ static void tr_failed(struct ctr *t, uint64_t now)
 
 static void tr_remove(struct ctr *t) { *t = g_tr[--g_ntr]; }
 
-static const char *tr_check(const struct meta_volume *v, uint32_t node, uint64_t now)
+/* why v is not transferred to `node`, or NULL; drained: a server that is being drained will do (ctr_move_start) */
+static const char *tr_check(const struct meta_volume *v, uint32_t node, int drained, uint64_t now)
 {
     if (!v)
         return "no such volume";
@@ -237,7 +247,7 @@ static const char *tr_check(const struct meta_volume *v, uint32_t node, uint64_t
         return "the node leads it already";
     if (!meta_volume_in_isr(v, node) && m != CTM_ADMINISR)
         return "the node is not in its ISR";
-    if (!member_up(node, now) && m != CTM_ADMINUP)
+    if (!(drained && m != CTM_UPONLY ? ctr_may_lead(node, now) : member_up(node, now)) && m != CTM_ADMINUP)
         return "the node is not up";
     if (!leader_reachable(v->leader, now))
         return "its leader is not up";
@@ -282,7 +292,7 @@ void ctr_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n)
     }
     uint64_t now = cl_now_ns();
     const struct meta_volume *v = meta_volume(cl_meta(), vol);
-    const char *no = tr_check(v, node, now);
+    const char *no = tr_check(v, node, 0, now);
     if (no) {
         int l = snprintf(b, sizeof b, "volume %" PRIu32 " to node %" PRIu32 ": %s", vol, node, no);
         cl_admin_reply(conn, reqid, !v ? META_ERR_NOTFOUND : META_ERR_INVALID, b, (size_t)l);
@@ -448,7 +458,7 @@ static void transfers(uint64_t now)
 const char *ctr_move_start(uint32_t vol, uint32_t node, uint64_t now)
 {
     const struct meta_volume *v = meta_volume(cl_meta(), vol);
-    const char *no = tr_check(v, node, now);
+    const char *no = tr_check(v, node, 1, now);
     if (!no)
         tr_start(v, node, 0, now);
     return no;
@@ -518,7 +528,7 @@ static void balance(uint64_t now)
                        (!pref_rid || !v->rep[0].rid || pref_rid == v->rep[0].rid);
         const char *no = busy       ? "a transfer of its server is under way"
                          : pref_dmg ? "the preferred leader is damaged"
-                                    : tr_check(v, pref, now);
+                                    : tr_check(v, pref, 0, now);
         if (no) {
             if (no != c->why)
                 cl_say("leader balance: volume %" PRIu32 " stays on node %" PRIu32 " for now: %s", v->number,

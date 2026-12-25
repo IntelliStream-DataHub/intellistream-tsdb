@@ -74,7 +74,7 @@ enum cluster_admin_op {
     /* R4 (design-cluster-data.md §6.2; R4 plan D10, D13, D14), on the Raft leader; server/ctransfer.c, cmove.c and
      * cset.c. Reply: text for the operator. TRANSFER: body u32 volume, u32 node
      * (the new leader, an ISR member). MOVE: body u32 volume, u32 from, u32 to, u32 flags (CLUSTER_MOVE_LOG,
-     * CLUSTER_MOVE_CANCEL). RESET: body u32 volume, u32 node (neither leader nor in the ISR). */
+     * CLUSTER_MOVE_CANCEL, CLUSTER_MOVE_FORCE). RESET: body u32 volume, u32 node (neither leader nor in the ISR). */
     CLUSTER_OP_VOLUME_TRANSFER = 10,
     CLUSTER_OP_VOLUME_MOVE = 11,
     CLUSTER_OP_REPLICA_RESET = 12,
@@ -128,7 +128,8 @@ enum cluster_admin_op {
      * no body; the reply body is a line of text. META_ERR_STATE when no backup runs. */
     CLUSTER_OP_BACKUP_ABORT = 35,
 };
-enum { CLUSTER_MOVE_LOG = 1, CLUSTER_MOVE_CANCEL = 2 }; /* CLUSTER_OP_VOLUME_MOVE's flags */
+/* CLUSTER_OP_VOLUME_MOVE's flags; FORCE goes with CANCEL: the ISR may fall below min_isr for it */
+enum { CLUSTER_MOVE_LOG = 1, CLUSTER_MOVE_CANCEL = 2, CLUSTER_MOVE_FORCE = 4 };
 enum { CLUSTER_HOLD_RELEASE = 1 };                      /* CLUSTER_OP_NODE_HOLD's flags */
 enum { CLUSTER_DRAIN_CANCEL = 1 };                      /* CLUSTER_OP_NODE_DRAIN's flags */
 enum { CLUSTER_BALANCE_APPLY = 1 };                     /* CLUSTER_OP_BALANCE's flags */
