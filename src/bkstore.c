@@ -84,6 +84,8 @@ int bks_mutant_parse(const char *name)
         return BKS_MUT_NOSUMCHECK;
     if (strcmp(name, "skipbyname") == 0)
         return BKS_MUT_SKIPBYNAME;
+    if (strcmp(name, "stoplate") == 0)
+        return BKS_MUT_STOPLATE;
     return -1;
 }
 

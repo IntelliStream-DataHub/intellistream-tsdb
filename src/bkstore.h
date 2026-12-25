@@ -270,6 +270,7 @@ enum bks_mutant {
     BKS_MUT_MANIFEST_FIRST, /* manifestfirst: writes backups/<id>/MANIFEST before v<N>.man and files */
     BKS_MUT_NOSUMCHECK,     /* nosumcheck: skips byte/checksum verification in bks_verify */
     BKS_MUT_SKIPBYNAME,     /* skipbyname: skips copying a file if same filename existed in prior backup */
+    BKS_MUT_STOPLATE,       /* stoplate: a copy told to stop goes on to the end of its file (server/bkcopy.c) */
 };
 
 extern int bks_mutant;

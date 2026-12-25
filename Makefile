@@ -703,7 +703,7 @@ endif
 	$(MUT) --name test_bkcut --list "cutnolink cutpastp" -- ./$(B)/test_bkcut --mutant @M@ @D@ # p3-cut: planted cut bugs must fail it
 	$(if $(EC_OBJ),$(MUT) --name test_bkcut_ec --list "gcunderpin" -- ./$(B)/test_bkcut --mutant @M@ @D@) # p3-cut: planted GC pin bug must fail it
 	./$(B)/test_bkstore $(SCRATCH)
-	$(MUT) --name test_bkstore --list "manifestfirst nosumcheck skipbyname" -- ./$(B)/test_bkstore --mutant @M@ @D@ # p3-copy: planted backup store bugs must fail it
+	$(MUT) --name test_bkstore --list "manifestfirst nosumcheck skipbyname stoplate" -- ./$(B)/test_bkstore --mutant @M@ @D@ # p3-copy: planted backup store bugs must fail it
 	$(if $(filter Linux,$(UNAME_S)),$(if $(findstring fsanitize=address,$(CFLAGS)),,$(MUT) --name test_bkstore_ondisk --rc 1 --grep 'it is not whole after the target lost its power' --list "files@target above@target parent@target target cluster@target" -- env TSDB_ONDISK_MUTANT=skip:@M@ ./$(B)/test_bkstore @D@ --only power)) # a name on the target that nobody synced
 	./$(B)/test_cbackup $(SCRATCH)
 	./$(B)/test_bkexport $(SCRATCH)
@@ -1834,10 +1834,10 @@ ecgc-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 bkcut-mutants: $(B)/test_bkcut
 	$(MUT) --name test_bkcut --list "cutnolink cutpastp" -- ./$(B)/test_bkcut --mutant @M@ @D@
 	$(if $(EC_OBJ),$(MUT) --name test_bkcut_ec --list "gcunderpin" -- ./$(B)/test_bkcut --mutant @M@ @D@)
-# p3-copy: backup target store planted bugs (manifestfirst, nosumcheck, skipbyname), each must fail test_bkstore
+# p3-copy: backup target store planted bugs (manifestfirst, nosumcheck, skipbyname, stoplate), each must fail test_bkstore
 .PHONY: bkstore-mutants
 bkstore-mutants: $(B)/test_bkstore
-	$(MUT) --name test_bkstore --list "manifestfirst nosumcheck skipbyname" -- ./$(B)/test_bkstore --mutant @M@ @D@
+	$(MUT) --name test_bkstore --list "manifestfirst nosumcheck skipbyname stoplate" -- ./$(B)/test_bkstore --mutant @M@ @D@
 # p2-bkexp: offline backup export planted bug (bkexppastp), must fail test_bkexport
 .PHONY: bkexport-mutants
 bkexport-mutants: $(B)/test_bkexport

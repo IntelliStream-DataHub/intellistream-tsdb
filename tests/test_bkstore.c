@@ -26,7 +26,7 @@
  *                 one finishes the backup from what it finds, and the power goes: the backup must be whole. Planted bugs:
  *                 TSDB_ONDISK_MUTANT=skip:SITE with the sites of src/bkstore.c (src/ondisk.h).
  *
- * --mutant NAME plants manifestfirst, nosumcheck, or skipbyname; each must fail this test.
+ * --mutant NAME plants manifestfirst, nosumcheck, skipbyname, or stoplate; each must fail this test.
  */
 #define _GNU_SOURCE
 #include "internal.h"
@@ -221,6 +221,22 @@ static void capture_done(void *ctx, const struct bkcopy_result *res)
     c->called = true;
     c->res = *res;
     pthread_mutex_unlock(&c->mu);
+}
+
+/* waits until the active job `jid` is past `bytes` and `ticks`; false when it ended first, or after 30 s */
+static bool await_progress(struct bkcopy *bc, uint64_t jid, uint64_t bytes, uint64_t ticks, uint64_t *pb, uint64_t *pt)
+{
+    for (int i = 0; i < 30000; i++, usleep(1000)) {
+        struct bkcopy_stats st = {0};
+        bkcopy_stats(bc, &st);
+        if (bkcopy_progress(bc, jid, pb, pt) != 0) {
+            if (st.queued == 0 && st.active == 0)
+                return false; /* neither queued nor active: it is over */
+        } else if (*pt > ticks || *pb > bytes) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* ---- case 1: full round-trip + wrong UUID + size mismatch + pacing ---- */
@@ -431,9 +447,10 @@ static void case_roundtrip(void)
     bkcopy_stats(bc, &bcs);
     CHECK(bcs.jobs_done == 2 && bcs.jobs_failed == 0 && bcs.pace_wait_ns > 0);
 
-    /* Verify bkcopy_cancel and bkcopy_destroy interrupt a slow token-bucket wait immediately and call bk_release(). */
+    /* Verify bkcopy_cancel and bkcopy_destroy end a job that waits for its rate, and that its cut is released. */
     {
-        CHECK(put_f64_noisy(db, s0, T0 + 4 * DAY_MS, 100, 90000, 0xfedcba9876543210ULL) == 0);
+        /* about 4 s of copying at 1 MiB/s: the job is still at it when this thread gets to stop it */
+        CHECK(put_f64_noisy(db, s0, T0 + 4 * DAY_MS, 200, 400000, 0xfedcba9876543210ULL) == 0);
         CHECK(eng_flush(db) == 0);
         char slow_tdir[1200];
         snprintf(slow_tdir, sizeof slow_tdir, "%s/slow_target", dir);
@@ -442,7 +459,7 @@ static void case_roundtrip(void)
 
         struct bk_cut_info ci_c1 = {0};
         CHECK(bk_cut(db, vdir, 201, &ci_c1) == 0);
-        CHECK(ci_c1.bytes > 1024 * 1024);
+        CHECK(ci_c1.bytes > 3 * 1024 * 1024);
 
         struct bkcopy_cfg scfg = {.backup_mb_s = 1, .backup_max = 1, .unpaced = false};
         struct bkcopy *sbc = NULL;
@@ -457,32 +474,37 @@ static void case_roundtrip(void)
         job.done = capture_done;
         job.done_ctx = &ccap1;
 
-        struct timespec t0, t1;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
+        /* No check here is on a time: the copy syncs every file it writes, and how long that takes is the disk's
+         * business (the suite beside other jobs on one disk: a stop took more than 900 ms, all of it syncs). That a job
+         * told to stop does stop is counted instead: it begins no further wait for its rate. */
         uint64_t jid1 = 0;
         CHECK(bkcopy_submit(sbc, &job, &jid1) == 0);
-        usleep(40000);
         {
             /* live progress of the active job: what the worker reports to the Raft leader with its PIN */
             uint64_t pb = 0, pt = 0, pb2 = 0, pt2 = 0;
-            CHECK(bkcopy_progress(sbc, jid1, &pb, &pt) == 0 && pt > 0);
-            usleep(300000);
-            CHECK(bkcopy_progress(sbc, jid1, &pb2, &pt2) == 0 && pt2 >= pt && pb2 >= pb && (pt2 > pt || pb2 > pb));
+            CHECK(await_progress(sbc, jid1, 0, 0, &pb, &pt));
+            CHECK(await_progress(sbc, jid1, pb, pt, &pb2, &pt2) && pt2 >= pt && pb2 >= pb);
             CHECK(bkcopy_progress(sbc, jid1 + 1000, &pb, &pt) == -1 && pb == 0 && pt == 0); /* not the active job */
         }
+        struct bkcopy_stats at_wait = {0}, at_stop = {0}, at_end = {0};
+        for (int i = 0; i < 30000 && at_wait.pace_waits == 0; i++) { /* the job waits for its rate */
+            usleep(1000);
+            bkcopy_stats(sbc, &at_wait);
+        }
+        CHECK(at_wait.pace_waits > 0);
         CHECK(bkcopy_cancel(sbc, jid1) == 0);
+        bkcopy_stats(sbc, &at_stop);
         CHECK(bkcopy_wait(sbc, jid1) == 0);
+        bkcopy_stats(sbc, &at_end);
         {
             uint64_t pb = 1, pt = 1;
             CHECK(bkcopy_progress(sbc, jid1, &pb, &pt) == -1 && pb == 0 && pt == 0); /* finished */
         }
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        int64_t ms1 = (t1.tv_sec - t0.tv_sec) * 1000LL + (t1.tv_nsec - t0.tv_nsec) / 1000000LL;
         CHECK(ccap1.called && ccap1.res.status == TSDB_ERR_ABANDONED);
         CHECK(!path_exists(ci_c1.path));
-        CHECK(ms1 < 900);
+        CHECK(at_end.pace_waits == at_stop.pace_waits); /* mutant stoplate */
 
-        /* Also test bkcopy_destroy interrupting an active slow job immediately and releasing cut dir. */
+        /* bkcopy_destroy during a job abandons it too (the same question, told_to_stop) and releases its cut. */
         struct bk_cut_info ci_c2 = {0};
         CHECK(bk_cut(db, vdir, 202, &ci_c2) == 0);
         struct done_cap ccap2 = {.mu = PTHREAD_MUTEX_INITIALIZER};
@@ -494,15 +516,12 @@ static void case_roundtrip(void)
         job.done = capture_done;
         job.done_ctx = &ccap2;
 
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        CHECK(bkcopy_submit(sbc, &job, NULL) == 0);
-        usleep(40000);
+        uint64_t jid2 = 0, pb = 0, pt = 0;
+        CHECK(bkcopy_submit(sbc, &job, &jid2) == 0);
+        CHECK(await_progress(sbc, jid2, 0, 0, &pb, &pt));
         bkcopy_destroy(sbc);
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        int64_t ms2 = (t1.tv_sec - t0.tv_sec) * 1000LL + (t1.tv_nsec - t0.tv_nsec) / 1000000LL;
         CHECK(ccap2.called && ccap2.res.status == TSDB_ERR_ABANDONED);
         CHECK(!path_exists(ci_c2.path));
-        CHECK(ms2 < 900);
 
         bks_close(slow_st);
     }
