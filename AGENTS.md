@@ -1273,7 +1273,9 @@ cgroup, so `nice` does not keep your work out of its way.
   forward clock jump raised `soak_clock_ceiling_ms` to), the `arch` series (no retention, written once) is read back whole
   and is what the restore comparison compares, and `TSDBD_TEST_DROP_INSERTS=N` (tsdbd drops acknowledged insert frames of 16
   rows or more) must fail it; the soak refuses to run with faults unless power and slow are eligible (`--crashfs`,
-  `--outagefs`; soak.sh passes them). The rows check reads below the worker's `tick_floor`, requires only rows above the
+  `--outagefs`; soak.sh passes them);
+  a scheduled operation that came due 3 s before the end or earlier gets its first turn even past the end (they share one
+  thread; `tests/test_soakops.sh` 1b). The rows check reads below the worker's `tick_floor`, requires only rows above the
   retention cutoff of the end of the read, keeps a ring for the whole retention window and fails when a volume's check
   read no window; the soak's RSS check runs under crashfs too, whose directory-operation records are an arena compacted by
   `compact_dops` (its comment argues which records a power loss can still need: a durable rename only where an operation

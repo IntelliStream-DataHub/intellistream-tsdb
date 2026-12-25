@@ -3,6 +3,7 @@
 # Automated test suite for P6 soak scheduled operations & alert watch (E45, §10.5):
 #   1. Short-form live soak (5 nodes, 45 s) with prepare, backup, restore-compare,
 #      redundancy conversion, fault injection, and alert watch -> PASS.
+#   1b. A soak that ends while a step is still waiting runs it, and does not pass without it.
 #   2. Mutant 1 (extra-rule): copy of rules with `expr: vector(1)` added -> FAIL naming alert.
 #   3. Mutant 2 (missing-rule): copy of rules with required alert rule removed -> FAIL naming alert.
 set -eu
@@ -83,6 +84,34 @@ grep -q "soak operations summary" "$PASS_DIR/soak.log" || {
 [ -s "$PASS_DIR/ops.log" ] || { echo "FAIL: missing ops.log" >&2; exit 1; }
 [ -s "$PASS_DIR/events.jsonl" ] || { echo "FAIL: missing events.jsonl" >&2; exit 1; }
 echo "ok: live short-form soak passed with all 4 operations and alert watch PASS"
+
+echo "=== 1b. A step that is still waiting when the time is up gets its turn: the restore outlasts the run, prepare was due ==="
+# The restore builds a cluster of its own, which takes longer than the 3 s between its start and the last moment at which
+# a step may still begin. A soak that ended there said PASS without the prepare it was asked for (a slow disk, 2026-12-25).
+OWED_DIR="$SCRATCH/soakops-owed"
+rm -rf "$OWED_DIR"
+"$SOAK_SH" \
+    --bin "$BIN" \
+    --dir "$OWED_DIR" \
+    --nodes 5 \
+    --seconds 15 \
+    --sample-s 2 \
+    --redund-s 0 \
+    --fault-s 0 \
+    --backup-s 8 \
+    --restore-s 9 \
+    --prepare-s 12 \
+    --rate 1000 \
+    --budget-gb 0 \
+    --alert-poll-s 1
+for kind in backup restore-compare prepare; do
+    grep -q "^OP: kind=${kind} .*status=PASS" "$OWED_DIR/summary.txt" || {
+        echo "FAIL: the soak ended without the $kind that was due in it" >&2
+        cat "$OWED_DIR/summary.txt" >&2
+        exit 1
+    }
+done
+echo "ok: a step that was due before the end is not left out"
 
 echo "=== 2. Mutant 1 (extra-rule): added expr: vector(1) rule must fail naming unexpected alert ==="
 MUT1_RULES="$SCRATCH/rules-extra.yml"

@@ -8798,32 +8798,47 @@ static int run_soak(void)
     int64_t next_backup = eff_backup_s > 0 ? t_start + (int64_t)eff_backup_s * 1000LL : INT64_MAX;
     int64_t next_restore = eff_restore_s > 0 ? t_start + (int64_t)eff_restore_s * 1000LL : INT64_MAX;
     int64_t next_redund = eff_redund_s > 0 ? t_start + (int64_t)eff_redund_s * 1000LL : INT64_MAX;
-    int redund_done = 0;
+    int redund_done = 0, backups = 0, restores = 0, prepares = 0;
 
-    while (now_ms() < t_end) {
+    /* The operations take turns on this thread, so one that takes long (a restore on a slow disk) can use up the time of
+     * the next. One that came due in time for the run (3 s before its end) is owed its first turn, and the run goes on
+     * until it had it: a run that says PASS must not have left out an operation it was asked for without a word. Faults
+     * and second turns are not owed. Each operation has its own bounds on time, so the extra time has one too. */
+    for (;;) {
+        int64_t now = now_ms();
+        const int64_t last = t_end - 3000;
+        const int owe_redund = eff_redund_s > 0 && !redund_done && next_redund <= last;
+        const int owe_backup = eff_backup_s > 0 && !backups && next_backup <= last;
+        const int owe_restore = eff_restore_s > 0 && !restores && soak_have_bk && next_restore <= last;
+        const int owe_prepare = eff_prepare_s > 0 && !prepares && next_prepare <= last;
+        if (now >= t_end && !owe_redund && !owe_backup && !owe_restore && !owe_prepare)
+            break;
         check_unexpected_exits();
         soak_maybe_sample();
-        int64_t now = now_ms();
+        now = now_ms();
         if (now >= next_log) {
             soak_log_state((now - t_start) / 1000);
             next_log = now + (int64_t)soak_log_s * 1000LL;
         }
-        if (eff_redund_s > 0 && !redund_done && now >= next_redund && (t_end - now) >= 3000) {
+        if (eff_redund_s > 0 && !redund_done && now >= next_redund && (now <= last || owe_redund)) {
             redund_done = 1;
             soak_op_redundancy(t_start);
             continue;
         }
-        if (eff_backup_s > 0 && now >= next_backup && (t_end - now) >= 3000) {
+        if (eff_backup_s > 0 && now >= next_backup && (now <= last || owe_backup)) {
+            backups++;
             soak_op_backup(t_start);
             next_backup = now_ms() + (int64_t)eff_backup_s * 1000LL;
             continue;
         }
-        if (eff_restore_s > 0 && soak_have_bk && now >= next_restore && (t_end - now) >= 3000) {
+        if (eff_restore_s > 0 && soak_have_bk && now >= next_restore && (now <= last || owe_restore)) {
+            restores++;
             soak_op_restore(t_start);
             next_restore = now_ms() + (int64_t)eff_restore_s * 1000LL;
             continue;
         }
-        if (eff_prepare_s > 0 && now >= next_prepare && (t_end - now) >= 3000) {
+        if (eff_prepare_s > 0 && now >= next_prepare && (now <= last || owe_prepare)) {
+            prepares++;
             soak_op_prepare(t_start);
             next_prepare = now_ms() + (int64_t)eff_prepare_s * 1000LL;
             continue;
