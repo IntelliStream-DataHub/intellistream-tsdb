@@ -634,6 +634,26 @@ static void stop(int i, int sig)
     pids[i] = 0;
 }
 
+/* Kills servers a and b at one moment: both are signalled before either is waited for. For a volume's leader and the
+ * other member of its ISR, when the test wants nobody left to lead. Two stop() calls wait for the end of the first
+ * before they signal the second, and the end of a killed process may take long (a sanitizer build on a loaded machine:
+ * 10 s, ecgc 2026-12-25). The second was then promoted meanwhile, as it should, took the cut-off replica back into the
+ * ISR, and the force-leader the test was about was refused. */
+static void kill_two(int a, int b)
+{
+    const int two[2] = {a, b};
+    for (int k = 0; k < 2; k++)
+        signal_child(pids[two[k]], SIGKILL); /* a paused process dies of it as well */
+    for (int k = 0; k < 2; k++) {
+        const int i = two[k];
+        int status;
+        if (waitpid(pids[i], &status, 0) != pids[i])
+            die("waitpid %d: %s", (int)pids[i], strerror(errno));
+        pids[i] = 0;
+        stopped[i] = 0;
+    }
+}
+
 /* waits up to ms for server i to exit on its own: its exit status (128 + signal), or -1 when it did not */
 static int await_exit(int i, int ms)
 {
@@ -10170,8 +10190,7 @@ static void scen_divergeack(void)
     await_writer(&w, th, 5000, "the held write once B's syncs go on");
     rows++;
     uint32_t nisr = isr_of(L, "da", NULL);
-    stop(L, SIGKILL);
-    stop(B, SIGKILL);
+    kill_two(L, B);
     if (nisr != 3)
         die("the ISR had %" PRIu32 " members at the kill: the leader dropped A first, the test shows nothing", nisr);
 
@@ -19928,8 +19947,7 @@ static void scen_ecgc(void)
         die("expected orphan chunk before force-leader (before %d, now %d)", ch_before_fl, ch_with_orph);
     uint64_t e0 = e.epoch;
     uint32_t old_id = e.leader;
-    stop(L, SIGKILL);
-    stop(B, SIGKILL);
+    kill_two(L, B);
     unlink(trig_midput);
     for (uint64_t t0 = now_ms();; usleep(50000)) {
         view(nonrep, &v);
@@ -23122,8 +23140,7 @@ static void scen_ecadd(void)
         die("no record of e42");
     uint64_t e0 = f.epoch;
     uint32_t old = f.leader;
-    stop(Lv, SIGKILL);
-    stop(B, SIGKILL);
+    kill_two(Lv, B);
     for (uint64_t t0 = now_ms();; usleep(50000)) { /* the admin op follows NOTLEADER once: not to a killed server */
         view(via, &v);
         int ok = v.st.leader && v.st.leader != ids[Lv] && v.st.leader != ids[B];
@@ -23257,8 +23274,7 @@ static void scen_noowner(void)
         if (!vol_rec(Cs, "nw", &v) || v.epoch != e0 || v.leader != old)
             die("a refused force-leader moved nw (epoch %" PRIu64 ", leader %u)", v.epoch, v.leader);
     }
-    stop(L, SIGKILL);
-    stop(B, SIGKILL);
+    kill_two(L, B);
     uint64_t t0 = now_ms();
     c = client(Cs);
     tsdbc_set_retry(c, 0);
@@ -23783,8 +23799,7 @@ static void scen_forcestale(void)
     for (int k = 0; k < 3; k++)
         if (isr_of(surv[k], "nw", NULL) != 3)
             die("server %d applied the ISR shrink while holding what it is handed to apply", surv[k]);
-    stop(L, SIGKILL);
-    stop(B, SIGKILL);
+    kill_two(L, B);
     int Nl = -1;
     for (uint64_t t0 = now_ms(); Nl < 0; usleep(50000)) {
         for (int k = 0; k < 3 && Nl < 0; k++) {
@@ -29692,9 +29707,8 @@ static void openspin_two(int damaged)
     snprintf(opened, sizeof opened, "volume %" PRIu32 " (%s): open as the", num, name);
     int opens = log_count(Y, opened);
     pout_touch(L, "hbopening", NULL);
-    stop(L, SIGKILL); /* the leader first: it would drop Y from the ISR */
     envs[Y] = slow;
-    stop(Y, SIGKILL);
+    kill_two(L, Y); /* the leader first: it would drop Y from the ISR */
     start(Y);
     await_member_state(0, ids[L], META_DOWN, 30000);
     start(L);
