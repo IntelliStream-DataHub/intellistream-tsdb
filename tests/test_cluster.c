@@ -9273,6 +9273,32 @@ static uint64_t snap_verify_held(int i, uint32_t num, size_t *nfiles)
     return bytes;
 }
 
+/* server i keeps the n-th snapshot of volume num that it received (TSDB_REPLD_TEST=snaphold): it may receive those of its
+ * other volumes in between, so the wait names the volume, and "received" is logged before the copy has its name */
+static void await_held(int i, uint32_t num, int n, int ms, const char *what)
+{
+    char needle[96];
+    snprintf(needle, sizeof needle, "volume %" PRIu32 ": the snapshot is kept in ", num);
+    uint64_t t0 = now_ms();
+    while (log_count(i, needle) < n) {
+        if (now_ms() - t0 > (uint64_t)ms)
+            die("server %d, volume %" PRIu32 ", snapshot %d, not kept within %d ms: %s", i, num, n, ms, what);
+        usleep(50000);
+    }
+}
+
+/* how long the last snapshot of volume num that server i received took, in seconds, as its log says */
+static double snap_secs(int i, uint32_t num)
+{
+    char line[4096], needle[96];
+    snprintf(needle, sizeof needle, "volume %" PRIu32 ": snapshot received from node", num);
+    log_line(i, needle, line, sizeof line);
+    const char *in = strstr(line, " bytes in ");
+    if (!in)
+        die("server %d's log does not say how long the snapshot of volume %" PRIu32 " took", i, num);
+    return strtod(in + 10, NULL);
+}
+
 /* the leader's snap_* directories gone (released) within ms */
 static void await_released(int L, uint32_t num, int ms)
 {
@@ -9433,7 +9459,8 @@ static void scen_snapbusy(void)
     if (log_has(s.L, needle))
         die("a leader running rebuild_max sources made a snapshot");
     unlink(fakel);
-    await_log_count(s.R, "snapshot received from node", 2, 90000);
+    await_held(s.R, 1, 1, 90000, "the first volume's snapshot never arrived");
+    await_held(s.R, 2, 1, 90000, "the second volume's snapshot never arrived");
     if (!log_has(s.R, "needs a snapshot and waits"))
         die("two snapshots ran at once on the receiver with rebuild_max 1");
     size_t nf;
@@ -9475,6 +9502,7 @@ static void scen_snapsrckill(void)
         die("the receiver dropped the killed source's transfer for another reason than the new leader's notice");
     snprintf(needle, sizeof needle, "snapshot received from node %" PRIu32 ":", ids[s.O]);
     await_log(s.R, needle, 90000, "the new leader's snapshot never arrived");
+    await_held(s.R, 1, 1, 10000, "the new leader's snapshot arrived, but was not kept");
     size_t nf;
     uint64_t bytes = snap_verify_held(s.R, 1, &nf);
     stop_all();
@@ -30133,13 +30161,10 @@ static void scen_pace(void)
     penv[R4a] = "TSDB_REPLD_TEST=snaphold";
     start(R4a);
     mports[R4a] = th_mport;
-    await_log(R4a, "(snaphold)", 90000, "Phase 1 (margin 2) snapshot never arrived");
+    await_held(R4a, v4, 1, 90000, "Phase 1 (margin 2) snapshot never arrived");
     size_t nf = 0;
     uint64_t bytes4 = snap_verify_held(R4a, v4, &nf);
-    char line[4096];
-    log_line(R4a, "snapshot received from node", line, sizeof line);
-    const char *in = strstr(line, " bytes in ");
-    double secs_m2 = in ? strtod(in + 10, NULL) : 0.0;
+    double secs_m2 = snap_secs(R4a, v4);
     double least_m2 = (double)bytes4 / (double)(2ull << 20);
     if (secs_m2 < least_m2 * 0.8)
         die("margin-2 snapshot (%" PRIu64 " bytes) finished in %.2f s at 2 MiB/s (want >= %.2f s)", bytes4, secs_m2,
@@ -30156,11 +30181,9 @@ static void scen_pace(void)
     await_isr(L4, "pvol4", 2, 15000, "pvol4 R4a+R4b stopped (margin 1)");
     start(R4a);
     mports[R4a] = th_mport;
-    await_log_count(R4a, "(snaphold)", 2, 90000);
+    await_held(R4a, v4, 2, 90000, "Phase 2 (margin 1) snapshot never arrived");
     uint64_t bytes4_p2 = snap_verify_held(R4a, v4, &nf);
-    log_line(R4a, "snapshot received from node", line, sizeof line);
-    in = strstr(line, " bytes in ");
-    double secs_m1 = in ? strtod(in + 10, NULL) : 0.0;
+    double secs_m1 = snap_secs(R4a, v4);
     uint64_t m1_send = pace_metric_u64(mports[L4], "\ntsdb_pace_bytes_total{dir=\"send\",class=\"margin1\"} ");
     uint64_t m1_recv = pace_metric_u64(mports[R4a], "\ntsdb_pace_bytes_total{dir=\"recv\",class=\"margin1\"} ");
     if (m1_send < bytes4_p2 || m1_recv < bytes4_p2)
@@ -30211,11 +30234,10 @@ static void scen_pace(void)
     penv[R3a] = "TSDB_REPLD_TEST=snaphold";
     start(R3a);
     mports[R3a] = th_mport;
-    await_log(R3a, "(snaphold)", 60000, "Phase 3 (margin 0) snapshot never arrived");
+    /* R3a may be a member of pvol4 as well (its leader, even), and is then sent a snapshot of that volume too */
+    await_held(R3a, v3, 1, 60000, "Phase 3 (margin 0) snapshot never arrived");
     uint64_t bytes3 = snap_verify_held(R3a, v3, &nf);
-    log_line(R3a, "snapshot received from node", line, sizeof line);
-    in = strstr(line, " bytes in ");
-    double secs_m0 = in ? strtod(in + 10, NULL) : 0.0;
+    double secs_m0 = snap_secs(R3a, v3);
     uint64_t m0_send = pace_metric_u64(mports[L3], "\ntsdb_pace_bytes_total{dir=\"send\",class=\"margin0\"} ");
     uint64_t m0_recv = pace_metric_u64(mports[R3a], "\ntsdb_pace_bytes_total{dir=\"recv\",class=\"margin0\"} ");
     if (m0_send < bytes3 || m0_recv < bytes3)
