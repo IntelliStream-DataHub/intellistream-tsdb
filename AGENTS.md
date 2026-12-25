@@ -176,6 +176,10 @@ make test-pulsar-faults   # the Pulsar sink under kill -9 of tsdbd and of the si
                           # (podman, mvn, java and the Pulsar image; about 20 min; a weekly-gate step when runnable)
 tools/weekly-gate.sh      # the whole weekly gate (every test group under asan/tsan, jepsen, every *-mutants target, soaks, rdma,
                           # fuzz, pulsar) as detached fleet jobs; --list, --dry-run, --summary PREFIX, --list-excluded;
+                          # --detach starts it in the background and returns at once with its name (refused, exit 3, while another
+                          # full run is alive or, where the jobs run on this machine, when it has too little room); a name that has
+                          # results of an earlier run is refused too, detached or not: they would count for the new run; a cluster
+                          # lane in which no cell ran is NOT FINISHED, never a pass;
                           # tools/cluster-gate.sh is its cluster part (every lane of make jepsen-cluster, the selftests, upgrade,
                           # an RDMA lane on a host tagged ib); tests/test_gate_lists.sh (make test) requires a new mutants
                           # target, mutant script, selftest, soak or nemesis to be in the gate or its exclusion list with a
@@ -186,6 +190,11 @@ tools/weekly-gate.sh      # the whole weekly gate (every test group under asan/t
                           # --summary red (--allow-skip accepts skips), reruns are counted; --local runs 2 jobs at once
                           # (WG_LOCAL_JOBS, CG_LOCAL_JOBS). tools/release-gates.sh refuses a host with no
                           # ACTIVE InfiniBand/RoCE port (the release set holds rdma-qperr runs)
+tools/gate-report.py NAME # one full run in one page: GREEN, RED or still running, and EVERY job or cluster cell that did not pass
+                          # with its kind (violation, sanitizer, hang, crash, survivor, skipped ...), its seed and the lines that say
+                          # what failed; --wait SECONDS, --running, --explain LOG (the same reading of any one log). It excuses
+                          # nothing and has no option to: exit 0 green, 1 red, 10 still running, 2 no such run. The cheap model that
+                          # runs the gate (the skill full-test-run) hands this on as it is. tests/test_gate_rules.sh tests it
 make hooks                # once per clone: the commit-msg hook (no session links, sign-off last)
 make integration-tests    # tsdbd + CLI + C/Rust/Python/Java clients end to end, uring and epoll (~2 min, same tools);
                           # INTEG_ARGS="--only matrix,follower --io epoll"; logs in build/integ/logs/;
@@ -1173,7 +1182,14 @@ cgroup, so `nice` does not keep your work out of its way.
   `SE_REMOTES="user@hostA:3 user@hostB:8:tag"` in its config.sh that bgrun.sh picks a free slot from, `make test-se-fleet`;
   copy it to `~/.claude/skills/` to use it in other projects); `skills/jepsen-review/` is the adversarial
   review of durability, recovery and failover code in the Jepsen style (claims, faults, histories, a checker,
-  evidence); `skills/job-watchdog/` (with `agents/job-watchdog.md` and `subagent-economy/scripts/watchdog.sh`) checks the detached jobs hourly for ones that died or hang, stops a hung one by its own process group, fixes harness causes and reruns it; `agents/iso-waiter.md` waits on detached runs. Personal settings go in the ignored
+  evidence); `skills/job-watchdog/` (with `agents/job-watchdog.md` and `subagent-economy/scripts/watchdog.sh`) checks the detached jobs hourly for ones that died or hang, stops a hung one by its own process group, fixes harness causes and reruns it; `agents/iso-waiter.md` waits on detached runs.
+  A full test run and its failures: `skills/full-test-run/` (with `agents/gate-runner.md`) starts, follows and reports the weekly
+  gate on Haiku: the scripts judge (`tools/gate-report.py`), and that agent may report a failure but never call one harmless or
+  leave one out. `skills/debug-test-run/` sorts the failures of a red run into groups with one cause; `skills/debug-test-failure/`
+  (a check that failed, a surviving mutant, a build), `skills/debug-crash/` (crash, sanitizer report, hang) and
+  `skills/debug-jepsen/` (a violation, or a run that said INCONCLUSIVE three times) find the cause of one, on Opus, and end with
+  one of four verdicts and the proof `debug-test-run/PROOF.md` asks for: made to happen at will, and gone with the change. Each
+  runs as an agent of its own (`context: fork`) and hands over a patch; it never commits. Personal settings go in the ignored
   `.claude/settings.local.json`. `.githooks/commit-msg`: the commit rules for everyone (`make hooks`).
 - `.github/workflows/release.yml`: a pushed tag `vX.Y.Z` (or Actions -> release -> Run workflow with an existing tag)
   builds the tarball from exactly the tag (`.github/scripts/release-build.sh`: make dist, dist-test,
