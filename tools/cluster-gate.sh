@@ -30,7 +30,7 @@
 set -u
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 UID_=$(id -u)
-WORK=/var/tmp/tsdb-cg-$UID_
+WORK=${CG_WORK:-/var/tmp/tsdb-cg-$UID_}
 SE=$ROOT/.claude/skills/subagent-economy/scripts
 
 mode=run; REV=HEAD; SECS=120; NLANES=12; IOS=${CG_IO:-uring epoll}; SEED=; LOCAL=0; WAIT=0; ONLY=; PREFIX=; LANE=; SUMP=; ALLOW_SKIP=${CG_ALLOW_SKIP:-0}; JRC=; JTRY=
@@ -213,17 +213,18 @@ if [ $mode = summary ]; then
         [ -d "$d" ] || continue
         n=$((n + 1)); o=$d/out
         # judge a CELL line by what stands before its " :: " diagnostic: a failure text may itself say " rc=0 " or " SKIP "
-        cells=$(grep '^CELL ' "$o" 2>/dev/null | sed 's/ :: .*//')
+        cells=$(grep -a '^CELL ' "$o" 2>/dev/null | sed 's/ :: .*//')
         p=$(printf '%s\n' "$cells" | grep -c ' rc=0\( \|$\)'); s=$(printf '%s\n' "$cells" | grep -c ' SKIP\( \|$\)')
-        f=$(printf '%s\n' "$cells" | grep -v '^$' | grep -vc ' rc=0\( \|$\)\| SKIP\( \|$\)'); r=$(grep -c '^ATTEMPT ' "$o" 2>/dev/null)
+        f=$(printf '%s\n' "$cells" | grep -v '^$' | grep -vc ' rc=0\( \|$\)\| SKIP\( \|$\)'); r=$(grep -ac '^ATTEMPT ' "$o" 2>/dev/null)
         pass=$((pass + p)); skip=$((skip + s)); fail=$((fail + f)); reruns=$((reruns + r))
-        grep '^CELL ' "$o" 2>/dev/null | awk '{ h = $0; sub(/ :: .*/, "", h); if (h !~ / rc=0( |$)/ && h !~ / SKIP( |$)/) print }' |
+        grep -a '^CELL ' "$o" 2>/dev/null | awk '{ h = $0; sub(/ :: .*/, "", h); if (h !~ / rc=0( |$)/ && h !~ / SKIP( |$)/) print }' |
             sed "s|^|FAIL ($(basename "$d")) |"
-        grep '^CELL ' "$o" 2>/dev/null | awk '{ h = $0; sub(/ :: .*/, "", h); if (h ~ / SKIP( |$)/) print }' |
+        grep -a '^CELL ' "$o" 2>/dev/null | awk '{ h = $0; sub(/ :: .*/, "", h); if (h ~ / SKIP( |$)/) print }' |
             sed "s|^|SKIPPED ($(basename "$d")) |"
-        grep '^ATTEMPT ' "$o" 2>/dev/null | sed "s|^|RERAN ($(basename "$d")) |"
-        if ! grep -q '^LANE .* done' "$o" 2>/dev/null; then
+        grep -a '^ATTEMPT ' "$o" 2>/dev/null | sed "s|^|RERAN ($(basename "$d")) |"
+        if ! grep -aq '^LANE .* done' "$o" 2>/dev/null; then
             dead=$((dead + 1)); echo "NOT FINISHED: $(basename "$d") (rc $(cat "$d/rc" 2>/dev/null || echo running))"; tail -n 3 "$o" 2>/dev/null
+        elif [ -z "$cells" ]; then dead=$((dead + 1)); echo "NOT FINISHED: $(basename "$d") (no cell ran, it tested nothing)"
         fi
     done
     echo "== cluster-gate $SUMP: lanes=$n cells passed=$pass failed=$fail skipped=$skip reruns=$reruns lanes not finished=$dead lanes never started=$missing"
@@ -258,7 +259,8 @@ tree_prepare() { # prints the source dir; builds it once per rev under a lock
         ( cd "$dst/src" && make -j"$(nproc)" build/jepsen_cluster build/tsdbd build/tsdb build/libcrashfs.so \
               build/liboutagefs.so build/libclockjump.so ) >> "$dst/build.log" 2>&1 \
             || { echo "cluster-gate: build failed, see $dst/build.log" >&2; tail -n 20 "$dst/build.log" >&2; return 1; }
-        touch "$dst/src/build/.cg-built"
+        # without this mark the next lane would delete the tree and build again, under the feet of the lanes that run in it
+        touch "$dst/src/build/.cg-built" || { echo "cluster-gate: cannot mark the tree $dst as built" >&2; return 1; }
     fi
     flock -u 9
     echo "$dst"
@@ -313,7 +315,9 @@ run_cells() { # the cells of this lane, in the tree $1
             if [ $rc -eq 0 ]; then rm -rf "$dir" "$dir.log"; pass=$((pass + 1)); break; fi
             fail=$((fail + 1)); echo "KEPT $dir $dir.log"; break
         done
-    done < "$w/assign.$LANE"
+    done < <(assign)
+    # a lane is started only when it has cells: one that ran none tested nothing, and must not look like one that passed
+    [ $((pass + fail + skip)) -gt 0 ] || { echo "CELL lane-$LANE rc=2 t=0s seed=- io=- :: FAIL: no cell of this lane ran"; fail=1; }
     echo "LANE $LANE done: pass=$pass fail=$fail skip=$skip reruns=$reruns seed_base=$SEED"
     [ $fail -eq 0 ]
 }
@@ -337,7 +341,6 @@ if [ $mode = lane ]; then
         ok=0; for p in /sys/class/infiniband/*/ports/*/state; do [ -e "$p" ] && grep -q ACTIVE "$p" && ok=1; done
         if [ $ok = 0 ]; then echo "CELL rdma preflight rc=1 t=0s seed=- io=- :: FAIL no ACTIVE InfiniBand/RoCE port (the rdma lane needs a host tagged ib)"; echo "LANE rdma done: fail=1"; exit 1; fi;;
     esac
-    assign > "$(dirname "$src")/assign.$LANE"
     run_cells "$src"; exit $?
 fi
 
@@ -364,6 +367,7 @@ common="--rev $SHA --seconds $SECS --lanes $NLANES --io ${IOS// /,} --seed $SEED
 pids=(); started=(); failed_start=0
 if [ $mode != dry ]; then # what --summary expects to find
     RES=$WORK/local; [ $use_bg = 1 ] && RES=$RUNS
+    [ -e "$RES/$PREFIX.expected" ] && { echo "cluster-gate: not started: there are results of an earlier run named $PREFIX in $RES, and they would count for this one: take another --name" >&2; exit 3; }
     mkdir -p "$RES" && echo "${lanes[*]}" > "$RES/$PREFIX.expected"
 fi
 for l in "${lanes[@]}"; do
@@ -381,7 +385,7 @@ for l in "${lanes[@]}"; do
         if ( cd "$ROOT" && BGRUN_TAG=$tag "$SE/bgrun.sh" "$PREFIX-$l" $cmd ); then started+=("$l"); else echo "cluster-gate: could not start lane $l" >&2; failed_start=1; fi
     else
         mkdir -p "$WORK/local/$PREFIX-$l"; ( eval "$cmd" > "$WORK/local/$PREFIX-$l/out" 2>&1; echo $? > "$WORK/local/$PREFIX-$l/rc" ) &
-        pids+=($!)
+        pids+=($!); echo $! > "$WORK/local/$PREFIX-$l/pid"
         # one machine runs a few lanes at once, never all of them: a load-induced failure is no result (AGENTS.md)
         while [ "$(jobs -rp | wc -l)" -ge "${CG_LOCAL_JOBS:-2}" ]; do wait -n; done
     fi
