@@ -15308,6 +15308,7 @@ static uint64_t ow_first_write(int Nw, tsdb_sid id, uint32_t num, uint64_t e)
 
 enum { OW_PLAIN, OW_REPLAY, OW_SLOWGRANT };
 static void ow_slow_grant(int L, const char *name, tsdb_sid id, uint32_t num, uint64_t e0, uint64_t t0);
+static void await_read(int i, tsdb_sid id, int ms, const char *what);
 
 /* L leads `name` at e0 with `acked` rows of `id`, every server in its ISR: cut it one way (above), read on it through
  * the promotion and check that no read sent after the new leader's first acknowledged write is answered; then the links
@@ -15319,6 +15320,11 @@ static void ow_cut_promote(int L, const char *name, tsdb_sid id, int acked, uint
     struct meta_volume v;
     struct ow_reader rd;
     pthread_t th;
+    /* L has a lease before the cut. A new leader refuses reads until its first heartbeat as the leader was answered (a
+     * round trip to the Raft leader; design-cluster.md 7.1), and the writes made before this do not wait for that.
+     * grantlate takes a refused read after the cut for the end of L's lease: one of that first moment had it stall the
+     * disks 5 s early, before the promotion began (one run in four). */
+    await_read(L, id, 30000, "its volume before the cut");
     ow_read_start(&rd, &th, L, id);
     state_flag(L, "dropfence", 1);
     if (how == OW_REPLAY)
@@ -15502,8 +15508,9 @@ static void scen_oneway2(void)
 static void ow_slow_grant(int L, const char *name, tsdb_sid id, uint32_t num, uint64_t e0, uint64_t t0)
 {
     const int X = 3 - L;
-    char prop[80];
+    char prop[80], gone[96];
     snprintf(prop, sizeof prop, "proposes volume %" PRIu32 " leader ", num);
+    snprintf(gone, sizeof gone, "volume %" PRIu32 ": leader %" PRIu32 " at epoch %" PRIu64 " is gone", num, ids[L], e0);
     int rows;
     tsdbc *c = client(L); /* a read refused shows that R has held the lease back for its whole length: a member answered */
     tsdbc_set_retry(c, 0);
@@ -15513,6 +15520,8 @@ static void ow_slow_grant(int L, const char *name, tsdb_sid id, uint32_t num, ui
         usleep(5000);
     }
     tsdbc_close(c);
+    if (!log_count(0, gone))
+        die("server %d refused a read %" PRIu64 " ms after the cut, and nobody had begun to replace it", L, now_ms() - t0);
     if (log_count(0, prop))
         die("the grant was proposed before server %d's lease ran out", L);
     state_flag(0, "dropfence", 1);
