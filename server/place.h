@@ -128,6 +128,7 @@ enum place_mutant {
     PLACE_MUT_DEAD_TARGET = 21,    /* a move to a server that is out of the cluster goes on for ever */
     PLACE_MUT_DEAD_LEARNER = 22,   /* a learner on a server that is out of the cluster counts as a running move */
     PLACE_MUT_FAULT_TARGET = 23,   /* a move whose new copy has failed (LOCAL_FAULT) goes on for ever */
+    PLACE_MUT_FAULT_LEARNER = 24,  /* a learner (no move) whose copy has failed counts as a running move */
 };
 
 /* Active `node replace OLD NEW` intent (r9-ops records; place_plan sends each of OLD's positions to NEW). */

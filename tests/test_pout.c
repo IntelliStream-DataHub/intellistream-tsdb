@@ -673,6 +673,21 @@ static void test_replica_fault(void)
             (int)p->kind, p->volume, p->node, p->other_node, p->epoch, p->reason, p->margin);
     place_out_free(&out);
 
+    /* An operator holds the server: its copies are left alone (place.c says the same of its own look at the faults). */
+    for (uint32_t i = 0; i < sm.nmembers; i++)
+        if (sm.members[i].id == 3)
+            sm.members[i].hold_until_ms = 60000;
+    run_pout(&sm, pm, 2, 11000, &set, &out);
+    if (out.nprops != 0)
+        die("replica_fault: proposed replace for a server that an operator holds");
+    place_out_free(&out);
+    run_pout(&sm, pm, 2, 60000, &set, &out);
+    if (out.nprops != 1)
+        die("replica_fault: no replace once the operator's hold has ended");
+    place_out_free(&out);
+    for (uint32_t i = 0; i < sm.nmembers; i++)
+        sm.members[i].hold_until_ms = 0;
+
     /* Two replicas of volume 1 both faulted: only ONE replace emitted for volume 1 (R4 D10). */
     pm[1].nfaults = 1;
     pm[1].faults[0] = (struct place_vol_fault){.volume = 1, .fault_s = 5};

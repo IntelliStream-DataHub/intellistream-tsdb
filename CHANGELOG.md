@@ -163,6 +163,14 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   about it, because a copy was on its way: the volume stayed a copy short, and could not be moved or balanced, until an
   operator cancelled the move. A copy that has failed for a minute now ends the move, and the volume gets another one; a
   damaged one is thrown away and made again (found in a review with Specular).
+- **A copy that failed again after `replica reset` was never replaced** (clusters, 0.11.0 to 0.13.0). `tsdb cluster replica
+  reset` throws a server's copy away and lets the server make a new one. If the new one failed too, because the disk is
+  bad for example, the cluster went on waiting for it as long as the server itself was up, and the volume stayed a copy
+  short until somebody stepped in. After `failstop_out_s` (one minute) another server now gets the copy, as for
+  any other copy that fails (found in a review with Specular).
+- **`tsdb cluster node hold` did not cover a copy that failed** (clusters, 0.11.0 to 0.13.0). While an operator holds a
+  server, for maintenance say, the cluster must not move its copies away. It did so all the same for a copy that had
+  reported a failure for a minute. It now waits for the end of the hold.
 - **Moving a copy could wait for ever for another copy that was lost** (clusters, 0.11.0 to 0.13.0). A move adds the new
   copy first, and removes the old one only when the volume has as many up-to-date copies without it as before. When the
   server of a third copy died for good just then, or that copy failed or was damaged, the move waited for it. But a lost

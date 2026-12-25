@@ -1199,7 +1199,8 @@ static void test_r9_return(void)
 
 /* 10b. Servers that die for good while they fill a copy (Specular's D-16 and D-17): the volume must get its third copy on
  * another one. A move whose new server is out of the cluster is cancelled (mutant `deadtarget`), and a copy that was
- * reset on a server that is out now is placed again (mutant `deadlearner`). */
+ * reset on a server that is out now is placed again (mutant `deadlearner`). The same for a copy that fails on a server
+ * that lives (D-37, mutant `faulttarget`; D-42, mutant `faultlearner`). */
 static void test_gone_while_filling(void)
 {
     struct meta_state sm;
@@ -1308,6 +1309,30 @@ static void test_gone_while_filling(void)
               out.nprops);
         place_out_free(&out);
     }
+
+    /* D-42: node 3 is up, and the reset copy has failed there. No copy is being filled then: another server gets it,
+     * once the fault has lasted failstop_out_s, unless an operator holds node 3 */
+    set_member_state(&sm, 3, META_UP);
+    pm[2].nfaults = 1;
+    for (int k = 0; k < 4; k++) {
+        /* 0: too short; 1: of another volume; 2: long enough, node 3 held; 3: long enough */
+        pm[2].faults[0] = (struct place_vol_fault){.volume = k == 1 ? 2 : 1, .fault_s = k ? 60 : 59};
+        in = make_in(&sm, pm, 5);
+        sm.members[2].hold_until_ms = k == 2 ? in.now_ms + 1 : 0;
+        place_out_init(&out);
+        pout_plan(&in, &out); /* as on the Raft leader: its request and place_plan's own look must agree */
+        place_plan(&in, &out);
+        if (k == 3)
+            CHECK(out.nprops == 1 && out.props[0].kind == PLACE_PROP_REPLICA_ADD && out.props[0].other_node == 3 &&
+                      (out.props[0].node == 4 || out.props[0].node == 5),
+                  "node 3's reset copy failed 60 s ago: want another server in for it (got %u props)", out.nprops);
+        else
+            CHECK(out.nprops == 0, "a reset copy that must be left alone (case %d): got %u props", k, out.nprops);
+        place_out_free(&out);
+    }
+    pm[2].nfaults = 0;
+    set_member_state(&sm, 3, META_DOWN);
+    in = make_in(&sm, pm, 5);
     set_member_state(&sm, 3, META_OUT);
     place_out_init(&out);
     place_plan(&in, &out);

@@ -387,11 +387,13 @@ void pout_plan(const struct place_in *in, struct place_out *out)
 
     /* 4. Per-replica LOCAL_FAULT escalation (D6): an UP member reporting LOCAL_FAULT on a replicated volume
      *    continuously for >= failstop_out_s yields a replace-replica request (consumed by place.c as a log move with
-     *    replaces = that node). */
+     *    replaces = that node). A reset copy that failed, too: a learner that moves in for nobody is no move, here as in
+     *    place.c's rep_filling (D-42). A server that an operator holds or prepares is left alone, as in place.c. */
     uint32_t fault_s_lim = (mut == PLACE_MUT_FAILSTOP_SLOW) ? in->set.rebuild_after_s : in->set.failstop_out_s;
     for (uint32_t i = 0; i < sm->nmembers; i++) {
         const struct meta_member *m = &sm->members[i];
-        if (m->state != META_UP)
+        if (m->state != META_UP || m->hold_until_ms > in->now_ms ||
+            (sm->prepared_node == m->id && sm->prepared_until_ms > in->now_ms))
             continue;
         const struct place_member *pm = find_pm(in, m->id);
         if (!pm || !pm->nfaults || !pm_heard_fresh(pm, node_to_ms))

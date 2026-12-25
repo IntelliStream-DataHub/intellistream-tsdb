@@ -1889,7 +1889,8 @@ cgroup, so `nice` does not keep your work out of its way.
     A server that dies for good while it fills a copy (Specular's D-16, D-17): a move's target goes OUT like any other
     server, `place_cancel_gone` then cancels the move (target OUT or DESTROYED, not in the ISR; an operator's move too),
     and a learner that moves in for nobody (`replica reset`) counts as a move only while its server is in the cluster
-    (`rep_filling`), else the volume stayed a copy short for ever (`test_cluster gonetarget`; mutants `targetkept` in
+    and its copy has not failed for `failstop_out_s` (`rep_filling`; D-42: `test_cluster resetfault`, mutant `faultlearner`
+    in `test_place`), else the volume stayed a copy short for ever (`test_cluster gonetarget`; mutants `targetkept` in
     `test_pout`, `deadtarget deadlearner` in `test_place`, the first two in `sim_place` as well, all three in
     `make return-mutants`). A move whose new copy has been LOCAL_FAULT for `failstop_out_s` is cancelled the same way
     (D-37; mutant `faulttarget`, `test_cluster movefault`), and a DAMAGED one is reset by `cheal.c` and the move goes on

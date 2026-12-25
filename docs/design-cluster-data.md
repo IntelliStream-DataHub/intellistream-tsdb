@@ -693,6 +693,14 @@ the newest rows. A learner that moves in for nobody (a copy that was reset) coun
 server is in the cluster (`rep_filling`); after that it is a lost copy like any other. `test_cluster gonetarget`,
 `test_place`, `test_pout`, `sim_place`; mutants `targetkept deadtarget deadlearner`.
 
+**A reset copy that fails** (Specular's D-42). The same learner can fail on a server that stays up: its new directory
+cannot be made or opened, often on the very disk that made the reset necessary. It reports `LOCAL_FAULT`, and
+`pout_plan` asked for a new home after `failstop_out_s`, but `rep_filling` still counted it as a copy that was on its
+way, and the volume stayed a copy short until an operator reset it again. A learner whose copy has failed for that long is
+now replaced like any copy that has failed. `pout_plan` also leaves a server alone that an operator holds or prepares,
+as the planner's own look at the faults does. `test_cluster resetfault`, `test_place`, `test_pout`; mutant
+`faultlearner`.
+
 **A copy that breaks while it is filled** (Specular's D-37). A copy that fails anywhere else is replaced by a move,
 and a damaged one is reset; both left a copy alone that was itself part of a move, which waited for it to join. A copy
 that has reported `LOCAL_FAULT` for `failstop_out_s` now ends the move like a server that is gone

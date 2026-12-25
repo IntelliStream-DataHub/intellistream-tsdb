@@ -1534,7 +1534,8 @@ static void check_pout_output(struct sim *s, const struct place_in *in, const st
     /* 3. Per-replica LOCAL_FAULT fast path check (catches failstopslow on replica faults). */
     for (uint32_t i = 0; i < sm->nmembers; i++) {
         const struct meta_member *m = &sm->members[i];
-        if (m->state != META_UP)
+        if (m->state != META_UP || m->hold_until_ms > in->now_ms ||
+            (sm->prepared_node == m->id && sm->prepared_until_ms > in->now_ms))
             continue;
         const struct place_member *pm = NULL;
         for (uint32_t j = 0; j < in->nmembers; j++)
