@@ -340,6 +340,27 @@ static int soak_backup_s = -1;          /* --soak-backup-s S (-1: 21600s = 6h; 0
 static int soak_restore_s = -1;         /* --soak-restore-s S (-1: 86400s = 24h; 0: off) */
 static int soak_redund_s = -1;          /* --soak-redund-s S (-1: random hour in 72h; 0: off) */
 static const char *soak_mutant = "";    /* --soak-mutant leakseries|lostwrite|noretention; slowwrite and slowread are honest runs with a slow write and a slow read, smallring one whose record ring forgets while the check looks for the leader; nowindow reads no window; onlyrebuild draws only the rebuild fault, rebuildmoved too, whose first round loses the replica to a move */
+/* A soak on a machine whose transparent huge pages are "always" (AlmaLinux's default; docs/cluster-operations.md asks for
+ * madvise): the kernel fills the sparse heaps of malloc's arenas up with 2 MiB pages, a few every 10 s, for as long as it
+ * finds some. One server went from 115 to 371 MB in 8 minutes that way, 322 of them in huge pages, and stayed below 175
+ * with a single arena. The memory check would call it a leak, and a leak of tsdbd could hide in it: the soak's servers run
+ * as on a machine set up as documented, or without any huge pages where the kernel cannot tell the two apart. */
+static int soak_thp_off;
+static int thp_is_always(void)
+{
+    char b[128] = "";
+    FILE *f = fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
+    if (!f)
+        return 0;
+    const int on = fgets(b, sizeof b, f) && strstr(b, "[always]");
+    fclose(f);
+    return on;
+}
+static void soak_no_huge_pages(void) /* in the child, before the exec, which keeps it */
+{
+    if (prctl(PR_SET_THP_DISABLE, 1UL, 1UL << 1, 0UL, 0UL) != 0) /* PR_THP_DISABLE_EXCEPT_ADVISED, Linux 6.18 */
+        (void)prctl(PR_SET_THP_DISABLE, 1UL, 0UL, 0UL, 0UL);
+}
 static int soak_only_rebuild(void) { return !strcmp(soak_mutant, "onlyrebuild") || !strcmp(soak_mutant, "rebuildmoved"); }
 static const char *soak_check_csv;      /* --soak-check-csv FILE (standalone drift checker) */
 static int64_t soak_partition_ms = 60000;
@@ -1091,6 +1112,8 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
         int fd = open(n->log, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (fd >= 0)
             dup2(fd, 2);
+        if (soak_thp_off)
+            soak_no_huge_pages();
         /* lets dump_threads' gdb (not an ancestor of the node) attach under yama ptrace_scope 1; kept across exec */
         if (prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0) != 0) {
         }
@@ -5807,10 +5830,17 @@ struct soak_sample_pt {
     uint64_t rss;
     uint64_t fds;
     uint64_t thr;
+    unsigned roles;
 };
 
+/* The samples of one server life with one set of roles, and only those are compared. A role is a volume the server holds, a
+ * volume it leads, or the metadata group's lead (soak_roles_of), counted from the first time in this life on: what it costs is
+ * no drift, and is not all given back when the role goes. Taking over an erasure-coded volume (a move, the cluster's own after
+ * a server was OUT too) is 200 to 230 descriptors and 360 to 490 threads, leading a volume about 20 MB on top of 99. The
+ * set only grows, so it is soon full in a long run, and from there on any growth counts. */
 struct soak_inc_buf {
     int id;
+    unsigned roles;
     struct soak_sample_pt *pts;
     size_t n, cap;
 };
@@ -5866,15 +5896,18 @@ static int soak_check_pt_windows(const struct soak_sample_pt *pts, size_t m, int
         base_fds = floor_fds;
     if (floor_thr > base_thr)
         base_thr = floor_thr;
+    /* A short run is still warming up (the first merges, settles and queries of each thread): 8 MiB more is not a leak at any
+     * size. The slack once ended at a baseline of 40 MB, where the limit fell from 49.2 MB to 45: an honest run at 43.3 MB
+     * failed at 48.1. From 80 MB on the 110% are the larger of the two. */
     double rss_limit = base_rss * 1.10;
     int rss_slack_used = 0;
-    if (span_s < 300 && base_rss > 0.0 && base_rss < 40960.0 && base_rss + 8192.0 > rss_limit) {
+    if (span_s < 300 && base_rss > 0.0 && base_rss + 8192.0 > rss_limit) {
         rss_limit = base_rss + 8192.0;
         rss_slack_used = 1;
     }
     double fds_limit = base_fds * 1.10;
     int fds_slack_used = 0;
-    if (span_s < 300 && base_fds > 0.0 && base_fds < 250.0 && base_fds + 32.0 > fds_limit) {
+    if (span_s < 300 && base_fds > 0.0 && base_fds + 32.0 > fds_limit) { /* as for the memory: no step (at 250 it was) */
         fds_limit = base_fds + 32.0;
         fds_slack_used = 1;
     }
@@ -6013,7 +6046,9 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
         struct soak_sample_pt *all_pw = NULL;
         size_t n_pw = 0, c_pw = 0;
         unsigned leak_idx = 0;
-        int first_node_inc = -1;
+        int first_node_inc = -1, last_inc = -1;
+        unsigned last_roles = 0;
+        int64_t roles_since = INT64_MIN;
 
         while (fgets(ln, sizeof ln, f)) {
             if (ln[0] == '#' || ln[0] == '\n' || !strncmp(ln, "ts_s,", 5))
@@ -6021,13 +6056,19 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
             long long ts_s = 0, age_s = 0;
             int rnode = 0, inc = 0;
             unsigned long long rss = 0;
-            unsigned fds = 0, thr = 0;
-            if (sscanf(ln, "%lld,%d,%d,%lld,%llu,%u,%u", &ts_s, &rnode, &inc, &age_s, &rss, &fds, &thr) != 7)
+            unsigned fds = 0, thr = 0, roles = 0; /* roles: the last column, which a file of an older run does not have */
+            if (sscanf(ln, "%lld,%d,%d,%lld,%llu,%u,%u,%u", &ts_s, &rnode, &inc, &age_s, &rss, &fds, &thr, &roles) < 7)
                 continue;
             if (rnode != node)
                 continue;
             if (first_node_inc < 0)
                 first_node_inc = inc;
+            if (inc == last_inc && roles != last_roles)
+                roles_since = (int64_t)ts_s; /* a new role in this life: it settles in like a start */
+            else if (inc != last_inc)
+                roles_since = INT64_MIN;
+            last_inc = inc;
+            last_roles = roles;
             if (apply_leak_mut) {
                 unsigned k = leak_idx++;
                 rss = (unsigned long long)((double)rss * pow(1.03, (double)k));
@@ -6035,6 +6076,8 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
             if ((int64_t)ts_s - min_ts < warmup_s)
                 continue;
             if (inc != first_node_inc && (int64_t)age_s < inc_warmup_s)
+                continue;
+            if (roles_since != INT64_MIN && (int64_t)ts_s - roles_since < inc_warmup_s)
                 continue;
 
             struct soak_sample_pt pt = {
@@ -6044,6 +6087,7 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
                 .rss = (uint64_t)rss,
                 .fds = (uint64_t)fds,
                 .thr = (uint64_t)thr,
+                .roles = roles,
             };
             if (n_pw == c_pw) {
                 c_pw = c_pw ? c_pw * 2 : 128;
@@ -6056,7 +6100,7 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
 
             size_t found = ninc;
             for (size_t k = 0; k < ninc; k++)
-                if (incs[k].id == inc) {
+                if (incs[k].id == inc && incs[k].roles == roles) {
                     found = k;
                     break;
                 }
@@ -6068,7 +6112,7 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
                         die(2, "out of memory");
                     incs = ni;
                 }
-                incs[ninc++] = (struct soak_inc_buf){.id = inc, .pts = NULL, .n = 0, .cap = 0};
+                incs[ninc++] = (struct soak_inc_buf){.id = inc, .roles = roles, .pts = NULL, .n = 0, .cap = 0};
             }
             struct soak_inc_buf *ib = &incs[found];
             if (ib->n == ib->cap) {
@@ -6085,48 +6129,67 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
             snprintf(err, err_cap, "insufficient post-warmup samples on node %d (%zu < 3)", node, n_pw);
             rc = 1;
         } else {
-            int have_first_inc = 0, first_inc_id = -1;
-            double first_rss = 0.0, first_fds = 0.0, first_thr = 0.0;
-            for (size_t ik = 0; ik < ninc && rc == 0; ik++) {
-                if (incs[ik].n == 0)
+            /* each set of roles on its own: its first life is the baseline of its later ones */
+            for (size_t g = 0; g < ninc && rc == 0; g++) {
+                const unsigned roles = incs[g].roles;
+                int seen = 0;
+                for (size_t k = 0; k < g; k++)
+                    seen |= incs[k].roles == roles;
+                if (seen)
                     continue;
-                if (soak_check_pt_windows(incs[ik].pts, incs[ik].n, node, incs[ik].id, "steady",
-                                          have_first_inc ? first_rss : 0.0, have_first_inc ? first_fds : 0.0,
-                                          have_first_inc ? first_thr : 0.0, span_s, err, err_cap) != 0) {
-                    rc = 1;
-                    break;
-                }
-                double mr = 0.0, mf = 0.0, mt = 0.0;
-                (void)soak_inc_median(&incs[ik], &mr, &mf, &mt);
-                if (!have_first_inc) {
-                    first_rss = mr;
-                    first_fds = mf;
-                    first_thr = mt;
-                    first_inc_id = incs[ik].id;
-                    have_first_inc = 1;
-                } else {
-                    if (first_rss > 0.0 && mr > first_rss * 1.10) {
-                        snprintf(err, err_cap,
-                                 "RSS drift across incarnations on node %d (inc %d median %.0f kB > 110%% of inc %d median %.0f kB)",
-                                 node, incs[ik].id, mr, first_inc_id, first_rss);
+                int have_first_inc = 0, first_inc_id = -1;
+                double first_rss = 0.0, first_fds = 0.0, first_thr = 0.0;
+                size_t lives = 0;
+                for (size_t ik = g; ik < ninc && rc == 0; ik++) {
+                    if (incs[ik].n == 0 || incs[ik].roles != roles)
+                        continue;
+                    lives++;
+                    if (soak_check_pt_windows(incs[ik].pts, incs[ik].n, node, incs[ik].id, "steady",
+                                              have_first_inc ? first_rss : 0.0, have_first_inc ? first_fds : 0.0,
+                                              have_first_inc ? first_thr : 0.0, span_s, err, err_cap) != 0) {
                         rc = 1;
-                    } else if (first_fds > 0.0 && mf > first_fds * 1.10) {
-                        snprintf(err, err_cap,
-                                 "FDs drift across incarnations on node %d (inc %d median %.1f > 110%% of inc %d median %.1f)",
-                                 node, incs[ik].id, mf, first_inc_id, first_fds);
-                        rc = 1;
-                    } else if (first_thr > 0.0 && mt > first_thr * 1.10) {
-                        snprintf(err, err_cap,
-                                 "Threads drift across incarnations on node %d (inc %d median %.1f > 110%% of inc %d median %.1f)",
-                                 node, incs[ik].id, mt, first_inc_id, first_thr);
-                        rc = 1;
+                        break;
+                    }
+                    double mr = 0.0, mf = 0.0, mt = 0.0;
+                    (void)soak_inc_median(&incs[ik], &mr, &mf, &mt);
+                    if (!have_first_inc) {
+                        first_rss = mr;
+                        first_fds = mf;
+                        first_thr = mt;
+                        first_inc_id = incs[ik].id;
+                        have_first_inc = 1;
+                    } else {
+                        if (first_rss > 0.0 && mr > first_rss * 1.10) {
+                            snprintf(err, err_cap,
+                                     "RSS drift across incarnations on node %d (inc %d median %.0f kB > 110%% of inc %d median %.0f kB)",
+                                     node, incs[ik].id, mr, first_inc_id, first_rss);
+                            rc = 1;
+                        } else if (first_fds > 0.0 && mf > first_fds * 1.10) {
+                            snprintf(err, err_cap,
+                                     "FDs drift across incarnations on node %d (inc %d median %.1f > 110%% of inc %d median %.1f)",
+                                     node, incs[ik].id, mf, first_inc_id, first_fds);
+                            rc = 1;
+                        } else if (first_thr > 0.0 && mt > first_thr * 1.10) {
+                            snprintf(err, err_cap,
+                                     "Threads drift across incarnations on node %d (inc %d median %.1f > 110%% of inc %d median %.1f)",
+                                     node, incs[ik].id, mt, first_inc_id, first_thr);
+                            rc = 1;
+                        }
                     }
                 }
-            }
-            if (rc == 0 && ninc > 1 && n_pw >= 4) {
-                if (soak_check_pt_windows(all_pw, n_pw, node, -1, "cross-incarnation", 0.0, 0.0, 0.0, span_s, err,
-                                          err_cap) != 0)
-                    rc = 1;
+                if (rc == 0 && lives > 1) { /* and over its lives in the order of time */
+                    size_t n_g = 0;
+                    struct soak_sample_pt *gp = malloc(n_pw * sizeof *gp);
+                    if (!gp)
+                        die(2, "out of memory");
+                    for (size_t k = 0; k < n_pw; k++)
+                        if (all_pw[k].roles == roles)
+                            gp[n_g++] = all_pw[k];
+                    if (n_g >= 4 && soak_check_pt_windows(gp, n_g, node, -1, "cross-incarnation", 0.0, 0.0, 0.0, span_s, err,
+                                                          err_cap) != 0)
+                        rc = 1;
+                    free(gp);
+                }
             }
         }
 
@@ -7143,9 +7206,56 @@ static int64_t soak_disk_warmup_s(void)
     return w < 4 ? 4 : w;
 }
 
+/* Who leads each of the soak's volumes and the metadata group, as nodes, from the first server that answers (-1: nobody
+ * known). A role held for less than one sample is not seen, and costs little. */
+static void soak_leads(int vol_lead[SOAK_MAX_VOLS], int *raft_lead)
+{
+    for (int vi = 0; vi < SOAK_MAX_VOLS; vi++)
+        vol_lead[vi] = -1;
+    *raft_lead = r9_find_raft_leader();
+    for (int k = 0; k < nn; k++) {
+        const int i = *raft_lead >= 0 ? (*raft_lead + k) % nn : k;
+        pid_t pid;
+        struct view v;
+        node_snap(i, &pid, NULL, NULL);
+        if (pid <= 0 || node_paused(i) || view_get(i, &v, 2000) != 0)
+            continue;
+        for (uint32_t m = 0; m < v.m.nvolumes; m++)
+            for (int vi = 0; vi < soak_nvols; vi++)
+                if (v.m.volumes[m].number == soak_vols[vi].number)
+                    vol_lead[vi] = node_by_id(v.m.volumes[m].leader);
+        view_free(&v);
+        return;
+    }
+}
+
+/* the roles server i has had since its life `inc` began: bit vi a replica of volume vi, bit 8 + vi its lead, bit 16 the lead of
+ * the metadata group (control thread only) */
+static unsigned soak_roles_of(int i, int inc, const int vol_lead[SOAK_MAX_VOLS], int raft_lead)
+{
+    static unsigned had[MAXN];
+    static int of_inc[MAXN];
+    if (of_inc[i] != inc)
+        of_inc[i] = inc, had[i] = 0;
+    for (int vi = 0; vi < soak_nvols; vi++) {
+        char vd[PATH_MAX + 64];
+        struct stat vsb;
+        node_vol_dir(i, soak_vols[vi].number, vd, sizeof vd);
+        if (stat(vd, &vsb) == 0)
+            had[i] |= 1u << vi;
+        if (vol_lead[vi] == i)
+            had[i] |= 1u << (8 + vi);
+    }
+    if (raft_lead == i)
+        had[i] |= 1u << 16;
+    return had[i];
+}
+
 static void soak_sample_once(void)
 {
     int64_t ts_s = (now_ms() - soak_t0_ms) / 1000;
+    int vol_lead[SOAK_MAX_VOLS], raft_lead;
+    soak_leads(vol_lead, &raft_lead);
 
     /* 1. Sample /proc/<pid>/status + /proc/<pid>/fd and stream directly to resources.csv (O(1) RAM). */
     for (int i = 0; i < nn; i++) {
@@ -7166,19 +7276,19 @@ static void soak_sample_once(void)
         unsigned threads = 0;
         if (proc_status_rss_threads(pid, &rss_kb, &threads) != 0)
             continue;
-        unsigned fds = proc_count_fds(pid);
+        unsigned fds = proc_count_fds(pid), roles = soak_roles_of(i, inc, vol_lead, raft_lead);
         int64_t age_s = (now_ns() - proc_ns) / 1000000000LL;
         if (age_s < 0)
             age_s = 0;
         pthread_mutex_lock(&soak_res_mu);
         if (soak_csv_fp) {
-            fprintf(soak_csv_fp, "%" PRId64 ",%d,%d,%" PRId64 ",%" PRIu64 ",%u,%u\n",
-                    ts_s, i, inc, age_s, rss_kb, fds, threads);
+            fprintf(soak_csv_fp, "%" PRId64 ",%d,%d,%" PRId64 ",%" PRIu64 ",%u,%u,%u\n",
+                    ts_s, i, inc, age_s, rss_kb, fds, threads, roles);
             fflush(soak_csv_fp);
         }
         if (soak_csv_opt_fp) {
-            fprintf(soak_csv_opt_fp, "%" PRId64 ",%d,%d,%" PRId64 ",%" PRIu64 ",%u,%u\n",
-                    ts_s, i, inc, age_s, rss_kb, fds, threads);
+            fprintf(soak_csv_opt_fp, "%" PRId64 ",%d,%d,%" PRId64 ",%" PRIu64 ",%u,%u,%u\n",
+                    ts_s, i, inc, age_s, rss_kb, fds, threads, roles);
             fflush(soak_csv_opt_fp);
         }
         pthread_mutex_unlock(&soak_res_mu);
@@ -8627,11 +8737,11 @@ static int run_soak(void)
     soak_csv_fp = fopen(soak_csv_path, "w");
     soak_csv_opt_fp = strcmp(soak_csv_opt_path, soak_csv_path) ? fopen(soak_csv_opt_path, "w") : NULL;
     if (soak_csv_fp) {
-        fprintf(soak_csv_fp, "ts_s,node,incarnation,age_s,vm_rss_kb,fds,threads\n");
+        fprintf(soak_csv_fp, "ts_s,node,incarnation,age_s,vm_rss_kb,fds,threads,roles\n");
         fflush(soak_csv_fp);
     }
     if (soak_csv_opt_fp) {
-        fprintf(soak_csv_opt_fp, "ts_s,node,incarnation,age_s,vm_rss_kb,fds,threads\n");
+        fprintf(soak_csv_opt_fp, "ts_s,node,incarnation,age_s,vm_rss_kb,fds,threads,roles\n");
         fflush(soak_csv_opt_fp);
     }
 
@@ -8673,6 +8783,8 @@ static int run_soak(void)
     }
     char tbuf[32];
     soak_fmt_wall(tbuf, sizeof tbuf);
+    if (soak_thp_off)
+        printf("jepsen-cluster: transparent huge pages are \"always\" on this machine: the soak's servers run without them\n");
     printf("[%s] jepsen-cluster soak started: %d nodes (epoll), %d volumes, %d s, rate %d rows/s, "
            "sample %d s, fault interval %d s, prepare %d s, backup %d s, restore %d s, redund %d s, "
            "eligible release_set faults %d%s%s\n",
@@ -9546,6 +9658,7 @@ int main(int argc, char **argv)
     use_outagefs = (nemeses & (N_SLOW | N_SLOWLOSS | N_HDDEIO | N_NVMESTUCK | N_DISKBACK)) != 0 ||
                    (r13_disks_on && outagefs_so != NULL) || (soak_on && outagefs_so != NULL);
     use_clockjump = (nemeses & N_CLOCKJUMP) != 0 || (soak_on && clockjump_so != NULL && access(clockjump_so, R_OK) == 0);
+    soak_thp_off = soak_on && thp_is_always();
     r4_dynamic = (nemeses & (N_CHURN | N_OUT | N_BACK | N_TWO | N_SLOWLOSS | N_M1 | N_R13)) != 0 || r13_disks_on ||
                  r10_convert_on || soak_on;
     /* repl_retain_s: --retain-s; longdown 3 s (a replica down for longer needs a snapshot); a classes run until r4-replay

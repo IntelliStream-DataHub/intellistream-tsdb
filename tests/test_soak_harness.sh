@@ -247,6 +247,49 @@ echo "$out" | grep -q "FDs drift" || {
 }
 echo "ok: --soak-check-csv caught 2-sample FD tail drift at m=5 ($out)"
 
+echo "=== 4h. --soak-check-csv: a server that takes over a volume, or its lead, needs more, and that is no drift ==="
+# the last column says which roles the server has had (one bit each); $1 its value after the take-over, $2 a leak on top from ts 1140 on
+roles_csv() {
+    echo "ts_s,node,incarnation,age_s,vm_rss_kb,fds,threads,roles"
+    for k in $(seq 0 24); do
+        ts=$((k * 60)); rss=120000 fds=198 thr=362 roles=2
+        if [ "$k" -ge 12 ]; then rss=140000 fds=230 thr=489 roles=$1; fi
+        if [ "$k" -ge 19 ]; then rss=$((rss + $2)); fi
+        echo "$ts,0,1,$ts,$rss,$fds,$thr,$roles"
+    done
+}
+roles_csv 3 0 >"$SCRATCH/roles_gain.csv"
+roles_csv 2 0 >"$SCRATCH/roles_same.csv"
+roles_csv 3 20000 >"$SCRATCH/roles_leak.csv"
+"$BIN" --soak-check-csv "$SCRATCH/roles_gain.csv" || { echo "FAIL: a gained role was called drift" >&2; exit 1; }
+set +e
+out=$("$BIN" --soak-check-csv "$SCRATCH/roles_same.csv" 2>&1); rc=$?
+out2=$("$BIN" --soak-check-csv "$SCRATCH/roles_leak.csv" 2>&1); rc2=$?
+set -e
+if [ "$rc" -ne 1 ] || ! echo "$out" | grep -q "drift on node 0"; then
+    echo "FAIL: the same rise without a new role passed (exit $rc): $out" >&2; exit 1
+fi
+if [ "$rc2" -ne 1 ] || ! echo "$out2" | grep -q "RSS drift on node 0"; then
+    echo "FAIL: a leak after a gained role passed (exit $rc2): $out2" >&2; exit 1
+fi
+echo "ok: --soak-check-csv compares samples with the same roles only"
+
+echo "=== 4i. --soak-check-csv: the slack of a short run has no step ==="
+# an honest 100 s run went from 43.3 to 48.1 MB and failed, where one from 40.9 to 49.1 passed; more than 8 MiB fails at either size
+short_csv() {
+    echo "ts_s,node,incarnation,age_s,vm_rss_kb,fds,threads,roles"
+    for k in $(seq 0 20); do rss=$1; [ "$k" -ge 15 ] && rss=$2; echo "$((k * 5)),0,1,$((k * 5)),$rss,64,12,1"; done
+}
+short_csv 43300 48080 >"$SCRATCH/short_ok.csv"
+short_csv 43300 52000 >"$SCRATCH/short_bad.csv"
+short_csv 90000 100000 >"$SCRATCH/short_big.csv"
+"$BIN" --soak-check-csv "$SCRATCH/short_ok.csv" || { echo "FAIL: 4.8 MB in a short run were called drift" >&2; exit 1; }
+for b in short_bad short_big; do
+    set +e; out=$("$BIN" --soak-check-csv "$SCRATCH/$b.csv" 2>&1); rc=$?; set -e
+    [ "$rc" -eq 1 ] && echo "$out" | grep -q "RSS drift" || { echo "FAIL: $b passed (exit $rc): $out" >&2; exit 1; }
+done
+echo "ok: --soak-check-csv allows a short run 8 MiB or 10%, whichever is more"
+
 echo "=== 5. --soak-check-csv clean CSV with --soak-mutant leakseries ==="
 set +e
 out=$("$BIN" --soak-check-csv "$CLEAN_CSV" --soak-mutant leakseries 2>&1)
