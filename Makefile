@@ -852,6 +852,7 @@ test-units-b4:
 	$(if $(EC_OBJ),$(MUT) --name test_settle --grep 'OLD COPY UNDER THE INTENT' --list "oldsettled oldnosync" -- ./$(B)/test_settle --quick --case reencode --mutant @M@ @D@) # the same in a re-encode, and that file's removal not synced before the intent
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "nohaltstop" -- ./$(B)/test_settle --quick --case halt --mutant @M@ @D@) # a halt stops the settle
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "backoffhour" -- ./$(B)/test_settle --quick --case backoff --mutant @M@ @D@) # a transient refusal is retried in seconds, not an hour
+	$(if $(EC_OBJ),$(MUT) --name test_settle --grep "FAIL rebackoff" --list "reencodehour reencodenoforget" -- ./$(B)/test_settle --quick --case rebackoff --mutant @M@ @D@) # the same for a re-encode
 	$(if $(EC_OBJ),$(MUT) --name test_settle --grep "FAIL putstop" --list "putnogiveup" -- ./$(B)/test_settle --quick --case putstop --mutant @M@ @D@) # a stop ends the put its settle waits in
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "afterignored highnotoldest settledegraded" -- ./$(B)/test_settle --quick --case r15policy --mutant @M@ @D@) # R15 settle policy (tier_after_s, tier_high_pct, k'+m UP) must fail it
 test-units-b5:
@@ -1782,6 +1783,7 @@ tierscrub-mutants: $(B)/test_tierscrub $(B)/tsdb $(B)/tsdbd
 settle-policy-mutants: $(B)/test_settle
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "afterignored highnotoldest settledegraded" -- ./$(B)/test_settle --quick --case r15policy --mutant @M@ @D@)
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "backoffhour" -- ./$(B)/test_settle --quick --case backoff --mutant @M@ @D@)
+	$(if $(EC_OBJ),$(MUT) --name test_settle --grep "FAIL rebackoff" --list "reencodehour reencodenoforget" -- ./$(B)/test_settle --quick --case rebackoff --mutant @M@ @D@)
 
 # the replica set change mutants (server/rset.c, cvolset*.c, cset.c; tests/rset_mutants.sh pins each to its FAIL line)
 rset-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb

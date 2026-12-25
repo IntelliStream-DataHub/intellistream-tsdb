@@ -44,8 +44,11 @@
  * min_isr, the epoch moved, deposed) is no fault of the key: it is tried again after seconds, then minutes
  * (ecpolicy_settle_refused); one that failed for good (a check, CORRUPT, IO, a full store) waits an hour. A refusal or
  * failure is a log line with the key and the code (src/settle.c settle_engine; a refusal that goes on is said up to the
- * cap of its wait). A re-encode that failed, refused for now or not, waits an hour (ecpolicy_reencode_failed), said
- * once with the key and the code: the keys it combines are settled and readable meanwhile.
+ * cap of its wait). A re-encode refused or failed follows the same rules on a list of its own
+ * (ecpolicy_reencode_refused): the key stays readable and settles its new parts meanwhile, but every settle adds an .ec
+ * part (an open file and an object of k' + m chunks) that only the re-encode takes away, so a server away for seconds
+ * must not cost it an hour. Asking often is cheap: eccold_reencode asks the stripe group and the driver before it reads
+ * anything.
  */
 #include "settle.h"
 #include "chunk.h"
@@ -62,18 +65,10 @@
 
 atomic_uint ecpolicy_objects_max = ECPOLICY_OBJECTS_MAX_DEFAULT;
 
-static bool failed_recently(const ecpolicy_state *ps, int64_t key, int64_t now)
+static bool failed_recently(const ecpolicy_fails *fl, int64_t key, int64_t now)
 {
-    for (size_t i = 0; i < ps->nfail; i++)
-        if (ps->fail[i].key == key && now - ps->fail[i].at_ms < ps->fail[i].wait_ms)
-            return true;
-    return false;
-}
-
-static bool rfailed_recently(const ecpolicy_state *ps, int64_t key, int64_t now)
-{
-    for (size_t i = 0; i < ps->nrfail; i++)
-        if (ps->rfail[i].key == key && now - ps->rfail[i].at_ms < ECPOLICY_BACKOFF_MS)
+    for (size_t i = 0; i < fl->n; i++)
+        if (fl->e[i].key == key && now - fl->e[i].at_ms < fl->e[i].wait_ms)
             return true;
     return false;
 }
@@ -96,99 +91,98 @@ bool ecpolicy_transient(int rc)
 }
 
 /* under pmu: the entry of key, made (the oldest forgotten when the table is full) */
-static size_t fail_slot_locked(ecpolicy_state *ps, int64_t key, bool *found)
+static size_t fail_slot_locked(ecpolicy_fails *fl, int64_t key, bool *found)
 {
     size_t i = 0;
-    while (i < ps->nfail && ps->fail[i].key != key)
+    while (i < fl->n && fl->e[i].key != key)
         i++;
-    *found = i < ps->nfail;
-    if (i == ps->nfail) {
-        if (ps->nfail == ECPOLICY_FAILS) { /* forget the oldest */
+    *found = i < fl->n;
+    if (i == fl->n) {
+        if (fl->n == ECPOLICY_FAILS) { /* forget the oldest */
             size_t o = 0;
-            for (size_t j = 1; j < ps->nfail; j++)
-                if (ps->fail[j].at_ms < ps->fail[o].at_ms)
+            for (size_t j = 1; j < fl->n; j++)
+                if (fl->e[j].at_ms < fl->e[o].at_ms)
                     o = j;
             i = o;
         } else {
-            ps->nfail++;
+            fl->n++;
         }
     }
     return i;
 }
 
-static int64_t note_fail(eng *db, int64_t key, int64_t now_ms, bool transient, bool *again)
+/* key failed (transient: was refused for now) at now_ms, in the list of the settles or of the re-encodes. Returns how
+ * long it is left alone. */
+static int64_t note_fail(eng *db, bool reencode, int64_t key, int64_t now_ms, bool transient, bool *again)
 {
     if (again)
         *again = false;
     ecpolicy_state *ps = ecpolicy_of(db);
     if (!ps)
         return 0;
+    ecpolicy_fails *fl = reencode ? &ps->rfail : &ps->fail;
     pthread_mutex_lock(&ps->pmu);
     bool found;
-    size_t i = fail_slot_locked(ps, key, &found);
+    size_t i = fail_slot_locked(fl, key, &found);
     int64_t wait = ECPOLICY_BACKOFF_MS;
     if (transient) { /* refused again in a row: wait twice as long, up to the cap */
-        int64_t prev = found ? ps->fail[i].wait_ms : 0;
+        int64_t prev = found ? fl->e[i].wait_ms : 0;
         if (again)
             *again = prev == ECPOLICY_RETRY_MAX_MS;
         wait = prev >= ECPOLICY_RETRY_MS && prev < ECPOLICY_BACKOFF_MS ? prev * 2 : ECPOLICY_RETRY_MS;
         if (wait > ECPOLICY_RETRY_MAX_MS)
             wait = ECPOLICY_RETRY_MAX_MS;
     }
-    ps->fail[i].key = key;
-    ps->fail[i].at_ms = now_ms;
-    ps->fail[i].wait_ms = wait;
+    fl->e[i].key = key;
+    fl->e[i].at_ms = now_ms;
+    fl->e[i].wait_ms = wait;
     pthread_mutex_unlock(&ps->pmu);
     return wait;
 }
 
-void ecpolicy_failed(eng *db, int64_t key, int64_t now_ms)
-{
-    note_fail(db, key, now_ms, false, NULL);
-}
-
-int64_t ecpolicy_settle_refused(eng *db, int64_t key, int64_t now_ms, int rc, bool *again)
-{
-    return note_fail(db, key, now_ms, ecpolicy_transient(rc), again);
-}
-
-void ecpolicy_forget(eng *db, int64_t key)
+static void drop_fail(eng *db, bool reencode, int64_t key)
 {
     ecpolicy_state *ps = ecpolicy_of(db);
     if (!ps)
         return;
+    ecpolicy_fails *fl = reencode ? &ps->rfail : &ps->fail;
     pthread_mutex_lock(&ps->pmu);
-    for (size_t i = 0; i < ps->nfail; i++)
-        if (ps->fail[i].key == key) {
-            ps->fail[i] = ps->fail[--ps->nfail];
+    for (size_t i = 0; i < fl->n; i++)
+        if (fl->e[i].key == key) {
+            fl->e[i] = fl->e[--fl->n];
             break;
         }
     pthread_mutex_unlock(&ps->pmu);
 }
 
+void ecpolicy_failed(eng *db, int64_t key, int64_t now_ms)
+{
+    note_fail(db, false, key, now_ms, false, NULL);
+}
+
+int64_t ecpolicy_settle_refused(eng *db, int64_t key, int64_t now_ms, int rc, bool *again)
+{
+    return note_fail(db, false, key, now_ms, ecpolicy_transient(rc), again);
+}
+
+void ecpolicy_forget(eng *db, int64_t key)
+{
+    drop_fail(db, false, key);
+}
+
 void ecpolicy_reencode_failed(eng *db, int64_t key, int64_t now_ms)
 {
-    ecpolicy_state *ps = ecpolicy_of(db);
-    if (!ps)
-        return;
-    pthread_mutex_lock(&ps->pmu);
-    size_t i = 0;
-    while (i < ps->nrfail && ps->rfail[i].key != key)
-        i++;
-    if (i == ps->nrfail) {
-        if (ps->nrfail == ECPOLICY_FAILS) {
-            size_t o = 0;
-            for (size_t j = 1; j < ps->nrfail; j++)
-                if (ps->rfail[j].at_ms < ps->rfail[o].at_ms)
-                    o = j;
-            i = o;
-        } else {
-            ps->nrfail++;
-        }
-    }
-    ps->rfail[i].key = key;
-    ps->rfail[i].at_ms = now_ms;
-    pthread_mutex_unlock(&ps->pmu);
+    note_fail(db, true, key, now_ms, false, NULL);
+}
+
+int64_t ecpolicy_reencode_refused(eng *db, int64_t key, int64_t now_ms, int rc, bool *again)
+{
+    return note_fail(db, true, key, now_ms, ecpolicy_transient(rc), again);
+}
+
+void ecpolicy_reencode_forget(eng *db, int64_t key)
+{
+    drop_fail(db, true, key);
 }
 
 void ecpolicy_settled(eng *db, int64_t now_ms)
@@ -446,7 +440,7 @@ size_t ecpolicy_pick_locked(eng *db, int64_t now, int64_t *key, part **sel, size
                 b++;
             size_t lo_i = a, hi_i = b;
             a = b;
-            if (partition_dropping(db, k) || failed_recently(&snap, k, now))
+            if (partition_dropping(db, k) || failed_recently(&snap.fail, k, now))
                 continue;
             int64_t plo, phi;
             partition_range(db, k, &plo, &phi);
@@ -497,7 +491,7 @@ size_t ecpolicy_pick_locked(eng *db, int64_t now, int64_t *key, part **sel, size
             b++;
         size_t lo_i = a, hi_i = b;
         a = b;
-        if (partition_dropping(db, k) || failed_recently(&snap, k, now))
+        if (partition_dropping(db, k) || failed_recently(&snap.fail, k, now))
             continue;
         bool blocked = false;
         int64_t newest_settle = INT64_MIN;
@@ -1054,7 +1048,7 @@ size_t ecpolicy_pick_reencode(eng *db, int64_t now, int64_t *key, part **sel, si
             b++;
         size_t lo_i = a, hi_i = b;
         a = b;
-        if (hi_i - lo_i < 2 || partition_dropping(db, k) || rfailed_recently(&snap, k, now) ||
+        if (hi_i - lo_i < 2 || partition_dropping(db, k) || failed_recently(&snap.rfail, k, now) ||
             eckeep_key_pending(db, k))
             continue;
         if (cluster && expires_within(db, lo_i, hi_i, now, margin))
@@ -1189,7 +1183,7 @@ size_t ecpolicy_pick_reencode(eng *db, int64_t now, int64_t *key, part **sel, si
                     b++;
                 size_t lo_i = a, hi_i = b;
                 a = b;
-                if (hi_i - lo_i < 2 || partition_dropping(db, k) || rfailed_recently(&snap, k, now) ||
+                if (hi_i - lo_i < 2 || partition_dropping(db, k) || failed_recently(&snap.rfail, k, now) ||
                     eckeep_key_pending(db, k))
                     continue;
                 if (cluster && expires_within(db, lo_i, hi_i, now, margin))
@@ -1295,7 +1289,7 @@ size_t ecpolicy_pick_reencode(eng *db, int64_t now, int64_t *key, part **sel, si
             b++;
         size_t lo_i = a, hi_i = b;
         a = b;
-        if (partition_dropping(db, k) || rfailed_recently(&snap, k, now) || eckeep_key_pending(db, k))
+        if (partition_dropping(db, k) || failed_recently(&snap.rfail, k, now) || eckeep_key_pending(db, k))
             continue;
         if (cluster && expires_within(db, lo_i, hi_i, now, margin))
             continue;

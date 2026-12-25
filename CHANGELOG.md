@@ -384,6 +384,11 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   settle replaced for a day (`settle_keep_s`), as a second copy to fall back on. After a restart it deleted at once those
   that it had already compared with the settled data, because it worked out their time before it had set its clock. No rows
   were lost by this.
+- **Small settled files were left lying for an hour** (clusters with erasure-coded storage). Rows that arrive late for a day
+  that is already settled make a further small settled file, and tsdb joins the small files of a day into one now and then.
+  When that was refused once, because one server was away for a moment, it was tried again only an hour later. With many
+  late rows the files piled up meanwhile, each with an open file and its pieces on every server: 205 for one day after 15
+  minutes in a test. It is now tried again after 5 seconds, then after twice as long each time, up to 5 minutes.
 - **The disk numbers called old log files "young data"** (clusters). `tsdb_disk_bytes` on the metrics port splits a disk's use
   by kind, and `retained` is the part of the log that is kept for the other servers. The numbers in the file names are
   hexadecimal; files with a letter in their number were not recognized and counted as `young` instead. Only the split was

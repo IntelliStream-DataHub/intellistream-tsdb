@@ -128,7 +128,7 @@ int settle_mutant_parse(const char *name)
                                         "nullnosync",  "syncfailgo",  "nohaltstop",
                                         "reencodedroptomb", "reencoderankdown", "reencodemarkunavail",
                                         "afterignored", "highnotoldest", "settledegraded", "backoffhour",
-                                        "putnogiveup"};
+                                        "putnogiveup", "reencodehour", "reencodenoforget"};
     if (strcmp(name, "droptomb") == 0)
         return SETTLE_MUT_DROPTOMB;
     for (int i = 0; i < (int)(sizeof names / sizeof *names); i++)
@@ -1520,6 +1520,30 @@ static void settle_wake_siblings(eng *db)
     pthread_mutex_unlock(&st->mu);
 }
 
+/* A settle (or a re-encode) of key gave up with rc at `at`: how long the key is left alone, and one log line. A
+ * transient refusal is no fault of the key: seconds, then minutes, never the hour of a real failure. why:
+ * settle_note_why's. */
+static void settle_note_failed(eng *db, bool reencode, int64_t key, int64_t at, int rc, const char *why)
+{
+    int hour = reencode ? SETTLE_MUT_REENCODEHOUR : SETTLE_MUT_BACKOFFHOUR;
+    bool transient = ecpolicy_transient(rc) && settle_mut() != hour, again = false;
+    int64_t wait = ECPOLICY_BACKOFF_MS;
+    if (transient)
+        wait = reencode ? ecpolicy_reencode_refused(db, key, at, rc, &again)
+                        : ecpolicy_settle_refused(db, key, at, rc, &again);
+    else if (reencode)
+        ecpolicy_reencode_failed(db, key, at);
+    else
+        ecpolicy_failed(db, key, at);
+    if (again) /* a refusal that goes on is said while its wait doubles and once at the cap, not every few minutes */
+        return;
+    bool capped = transient && wait == ECPOLICY_RETRY_MAX_MS;
+    fprintf(stderr, "tsdb: %s: settle: %skey %lld %s (%d%s%s): tried again %s %lld s%s\n", db->dir,
+            reencode ? "the re-encode of " : "", (long long)key, transient ? "refused for now" : "failed", rc,
+            why ? ", " : "", why ? why : "", capped ? "every" : "in", (long long)(wait / 1000),
+            capped ? " while it is refused (said once)" : "");
+}
+
 /* one settle or re-encode of db, if the policy has one due: whether it completed one */
 static bool settle_engine(eng *db)
 {
@@ -1628,15 +1652,15 @@ static bool settle_engine(eng *db)
                     part_unref(rsel[i]);
             } else {
                 settle_wake_siblings(db);
+                settle_why = NULL;
                 int rc = eng_reencode_ex(db, key, rsel, rn, NULL, true);
                 ecpolicy_eager_reencode_done(db, now, rc == 0);
+                if (rc == 0 && settle_mut() != SETTLE_MUT_REENCODENOFORGET)
+                    ecpolicy_reencode_forget(db, key);
                 if (rc == CHUNK_ERR_FULL && settle_hit_store_cap(db))
                     settle_mark_store_full(db);
-                else if (rc != 0 && rc != TSDB_ERR_STOPPED && rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INDETERMINATE) {
-                    ecpolicy_reencode_failed(db, key, now);
-                    fprintf(stderr, "tsdb: %s: settle: the re-encode of key %lld failed (%d): tried again in %lld s\n",
-                            db->dir, (long long)key, rc, (long long)(ECPOLICY_BACKOFF_MS / 1000));
-                }
+                else if (rc != 0 && rc != TSDB_ERR_STOPPED && rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INDETERMINATE)
+                    settle_note_failed(db, true, key, eng_now_ms(db), rc, settle_why); /* from its end: see below */
                 if (db->ec_cluster) {
                     uint32_t bk = 0;
                     uint64_t bo = 0;
@@ -1699,20 +1723,8 @@ static bool settle_engine(eng *db)
         settle_mark_store_full(db);
     } else if (rc != TSDB_ERR_STOPPED && rc != TSDB_ERR_NOTFOUND) {
         /* a degraded settle's wait (eccold.c) is no refusal: it logged once and the key is asked again next round */
-        if (!settle_deg_waiting) {
-            /* a transient refusal is no fault of the key: seconds, then minutes, never the hour of a real failure */
-            bool transient = ecpolicy_transient(rc) && settle_mut() != SETTLE_MUT_BACKOFFHOUR, again = false;
-            int64_t wait = transient ? ecpolicy_settle_refused(db, key, done, rc, &again) : ECPOLICY_BACKOFF_MS;
-            if (!transient)
-                ecpolicy_failed(db, key, done);
-            /* a refusal that goes on is said while its wait doubles and once at the cap, not every few minutes */
-            if (!again)
-                fprintf(stderr, "tsdb: %s: settle: key %lld %s (%d%s%s): tried again %s %lld s%s\n", db->dir,
-                        (long long)key, transient ? "refused for now" : "failed", rc, settle_why ? ", " : "",
-                        settle_why ? settle_why : "", transient && wait == ECPOLICY_RETRY_MAX_MS ? "every" : "in",
-                        (long long)(wait / 1000),
-                        transient && wait == ECPOLICY_RETRY_MAX_MS ? " while it is refused (said once)" : "");
-        }
+        if (!settle_deg_waiting)
+            settle_note_failed(db, false, key, done, rc, settle_why);
     }
     settle_why = NULL;
     if (db->ec_cluster) {

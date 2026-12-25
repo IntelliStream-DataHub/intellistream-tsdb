@@ -149,8 +149,13 @@ void ecpolicy_forget(eng *db, int64_t key);
 void ecpolicy_settled(eng *db, int64_t now_ms);
 bool ecpolicy_eager_reserve(eng *db, int64_t now_ms);
 void ecpolicy_eager_done(eng *db, int64_t now_ms, bool settled);
-/* A re-encode of key failed (not STOPPED): per-key backoff for ECPOLICY_BACKOFF_MS. */
+/* The same three for a re-encode of key, kept apart from its settles (a key whose re-encode waits still settles its
+ * new parts): failed for good, the hour; refused with rc, ecpolicy_settle_refused's waits; combined, the entry goes.
+ * While a re-encode waits, each settle of the key adds one more .ec part, so an hour's wait for a server that was away
+ * for seconds let a key pile up hundreds of them. */
 void ecpolicy_reencode_failed(eng *db, int64_t key, int64_t now_ms);
+int64_t ecpolicy_reencode_refused(eng *db, int64_t key, int64_t now_ms, int rc, bool *again);
+void ecpolicy_reencode_forget(eng *db, int64_t key);
 /* A re-encode happened (eager mode counts them: at most ECPOLICY_EAGER_REENCODE_PER_MIN a minute per engine). */
 void ecpolicy_reencoded(eng *db, int64_t now_ms);
 bool ecpolicy_eager_reencode_reserve(eng *db, int64_t now_ms);
@@ -168,13 +173,16 @@ void ecpolicy_eager_reencode_done(eng *db, int64_t now_ms, bool reencoded);
 /* E6: max combinable .ec objects per key before re-encode triggers (default ECPOLICY_OBJECTS_MAX_DEFAULT = 4). */
 extern atomic_uint ecpolicy_objects_max;
 
+/* The keys whose last settle (or re-encode) failed or was refused, each left alone for wait_ms from at_ms */
+typedef struct ecpolicy_fails {
+    struct { int64_t key, at_ms, wait_ms; } e[ECPOLICY_FAILS];
+    size_t n;
+} ecpolicy_fails;
+
 /* The policy's per-engine state (db->ecstate->settle; src/settle.c makes it, src/ecpolicy.c uses it under pmu) */
 typedef struct ecpolicy_state {
     pthread_mutex_t pmu; /* a leaf */
-    struct { int64_t key, at_ms, wait_ms; } fail[ECPOLICY_FAILS]; /* wait_ms: the key is left alone that long */
-    size_t nfail;
-    struct { int64_t key, at_ms; } rfail[ECPOLICY_FAILS];
-    size_t nrfail;
+    ecpolicy_fails fail, rfail; /* of settles, of re-encodes */
     int64_t eager_win_ms; /* eager: the minute being counted, and its settles */
     int eager_n, eager_inflight;
     int64_t eager_rwin_ms; /* eager: the minute being counted for re-encodes */
@@ -246,7 +254,11 @@ enum { SETTLE_MUT_NONE = 0, SETTLE_MUT_RANKDOWN, SETTLE_MUT_NOCHECK, SETTLE_MUT_
         * a real failure, as before ecpolicy_settle_refused */
        SETTLE_MUT_BACKOFFHOUR,
        /* putnogiveup (test_settle --case putstop): a stop of the engine does not reach the put its settle waits in */
-       SETTLE_MUT_PUTNOGIVEUP };
+       SETTLE_MUT_PUTNOGIVEUP,
+       /* test_settle --case rebackoff: reencodehour: a transient refusal of a re-encode waits the hour of a real
+        * failure, as before ecpolicy_reencode_refused; reencodenoforget: a re-encode that succeeded leaves the key's
+        * entry, so the next refusal goes on doubling from the last wait */
+       SETTLE_MUT_REENCODEHOUR, SETTLE_MUT_REENCODENOFORGET };
 extern int settle_mutant;
 int settle_mutant_parse(const char *name); /* -1 when unknown */
 /* For tests: the streaming xxh64 the fill hashes the object with, fed lens[0..n) bytes of buf in turn (it must equal

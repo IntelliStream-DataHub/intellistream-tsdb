@@ -902,7 +902,10 @@ cgroup, so `nice` does not keep your work out of its way.
   most once per `coarse_s` from the newest `.ec` record's settle time; `eager` (jepsen) after a merge round or above
   1 MiB, 30 a minute; a failed key (a full store too) waits an hour, a key refused for now (`ecpolicy_transient`:
   UNAVAILABLE, deposed, fenced) 5 s doubling to 5 min (`ecpolicy_settle_refused`), said in the log with the key and the
-  code up to the cap (`test_settle --case backoff`, mutant `backoffhour`); a cluster settle asks the driver whether the
+  code up to the cap (`test_settle --case backoff`, mutant `backoffhour`), and a re-encode by the same rules on a list of
+  its own (`ecpolicy_reencode_refused`, the waits start over after a success; `--case rebackoff`, mutants `reencodehour
+  reencodenoforget`: with the hour for any refusal, a key settled again and again beside a member that had been away for
+  seconds went to 205 `.ec` parts in 15 minutes); a cluster settle asks the driver whether the
   volume would admit its COLD marker before any put (`eng_leader_admits`, `jr_ops.admit_probe`: below min_isr no
   orphans; `test_eccold --case down`, mutant `noadmitprobe`). `tests/test_settle.c` (mutants `ecrankdown settlenocheck
   settletwopass settlebusy coarsewhole`; the failure paths' handoffs `gcskip* gccommitted gcdouble` (gcpaths), `gcearly

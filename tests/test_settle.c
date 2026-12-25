@@ -28,6 +28,8 @@
  *             intent write whose name another sync made durable (intentio), after a failed discard sync (syncfail):
  *             an intent that rolls forward finds whole objects, nothing is left behind; a drop of two parts (its
  *             intent durable) is finished at the open and its retired .ec parts collected, one of one part is not
+ *   rebackoff the settle thread's re-encodes under failures: UNAVAILABLE is asked again after seconds, the wait doubling
+ *             to its cap and starting over after a success; CORRUPT waits the hour
  *   coldops   two volumes with recording ops and a provider (2, 3): settle by call and by the thread, a cold read, the
  *             gc's deletes and a reopen's sweep of volume 1 each go through volume 1's ops at its provider's epoch;
  *             provider 0 or ops not writable: nothing put or deleted; a failed attach keeps the registry's entry
@@ -35,8 +37,8 @@
  * Mutants (--mutant NAME, src/settle.h; each must fail it): ecrankdown (basic), settlenocheck (corrupt), settletwopass
  * (flip), settlebusy (policy), coarsewhole (coarse); gcskipput gcskipindex gcskipopen gcskipelse gcskipswap
  * gcskipdiscard gccommitted gcdouble (gcpaths), gcearly nullnosync syncfailgo (gcpower), nohaltstop (halt),
- * backoffhour (backoff), oldsettled (oldsettled, reencode), oldnosync (reencode). Usage: test_settle [--quick]
- * [--case NAME] [--mutant NAME] [SCRATCH]
+ * backoffhour (backoff), reencodehour reencodenoforget (rebackoff), oldsettled (oldsettled, reencode), oldnosync
+ * (reencode). Usage: test_settle [--quick] [--case NAME] [--mutant NAME] [SCRATCH]
  */
 #include "internal.h"
 #include "chunk.h"
@@ -2769,6 +2771,140 @@ static void *bp_waiter(void *arg)
     return NULL;
 }
 
+/* waits until the settle thread's re-encodes failed `want` times in all, and for the round that did to note its wait (it
+ * does at the round's end, before the clock may move); whether they did */
+static bool wait_refused(uint64_t want, int ms)
+{
+    for (int i = 0; i < ms / 10 && atomic_load(&reencode_failed) < want; i++)
+        sleep_ms(10);
+    bool ok = atomic_load(&reencode_failed) == want;
+    if (ok)
+        wait_rounds(1);
+    return ok;
+}
+
+/* n settled objects on key 0 and nothing in the granule cache, made while the re-encodes are paused and the reads work */
+static void rebackoff_objects(tier *t, eng *db, uint32_t s, int from, int n)
+{
+    atomic_store(&settle_reencode_pause, true);
+    wait_rounds(2); /* no re-encode in flight */
+    atomic_store(&seam_read_err, 0);
+    for (int k = from; k < from + n; k++) {
+        write_rows(db, s, k * 2000000, 2000, 1000, k);
+        CHECK(eng_flush(db) == 0);
+        CHECK(settle_key(db, 0, NULL) == 0);
+    }
+    for (int i = 0; i < 500 && eckeep_key_pending(db, 0); i++)
+        sleep_ms(10);
+    CHECK(!eckeep_key_pending(db, 0));
+    part *ps[16];
+    size_t np = key_parts(db, 0, ps, 16);
+    for (size_t i = 0; i < np; i++) {
+        struct ecpart *ep = atomic_load(&ps[i]->ec);
+        if (ep)
+            eccache_forget(t, 0, ep->rec.oid);
+    }
+    unref_all(ps, np);
+}
+
+/* The settle thread's re-encodes under failures. One refused for now (a store or a server away: UNAVAILABLE) is asked
+ * again after ECPOLICY_RETRY_MS, twice as long at each refusal in a row, never longer than ECPOLICY_RETRY_MAX_MS: every
+ * settle meanwhile adds an .ec part to the key, so the hour of a real failure let hundreds pile up after a member had
+ * been away for seconds (reencodehour). A re-encode that succeeds starts the waits over (reencodenoforget). A real
+ * failure (CORRUPT) keeps the hour. */
+static void rebackoff_case(void)
+{
+    where w;
+    fresh("rebackoff", &w);
+    tier_env(&w, QUIET_GRACE, 86400, 0); /* only re-encodes run by themselves */
+    atomic_store(&NOW, 1000);
+    atomic_store(&seam_read_err, 0);
+    SREC = coldops_dir;
+    SREC.name = "srec";
+    SREC.obj_read = s_obj_read;
+    eopts e = {.merge_threads = 0, .classes = 0, .lifetime_s = -1};
+    tsdb_options o;
+    opts_of(&e, &o);
+    tier *t = NULL;
+    eng *db = NULL;
+    atomic_store(&settle_reencode_pause, true);
+    CHECK(tier_open(w.db, &o, &t) == 0);
+    if (t) {
+        tier_attach a = {.ops = &SREC, .make = coldops_dir_make};
+        tier_want_attach(t, 0, &a);
+        CHECK(eng_open(w.db, &o, &db) == 0);
+        tier_want(NULL, 0);
+    }
+    if (db) {
+        uint32_t s = 0;
+        size_t all, ec;
+        CHECK(eng_series(db, "s", TSDB_FLOAT32, &s) == 0);
+        rebackoff_objects(t, db, s, 0, 5); /* one more than ECPOLICY_OBJECTS_MAX_DEFAULT: a re-encode is due */
+        uint64_t f = atomic_load(&reencode_failed);
+        atomic_store(&seam_read_err, TSDB_ERR_UNAVAILABLE);
+        atomic_store(&settle_reencode_pause, false);
+        CHECK(wait_refused(++f, 20000));
+        wait_rounds(5); /* the clock stands: not asked again */
+        CHECK(atomic_load(&reencode_failed) == f);
+        /* seconds later it is; and then only after twice as long */
+        atomic_fetch_add(&NOW, ECPOLICY_RETRY_MS + 1000);
+        if (!wait_refused(++f, 20000)) { /* reencodehour */
+            fprintf(stderr, "FAIL rebackoff: a re-encode refused for now was not asked again after seconds\n");
+            failures++;
+            goto close;
+        }
+        atomic_fetch_add(&NOW, ECPOLICY_RETRY_MS + 1000);
+        wait_rounds(5);
+        CHECK(atomic_load(&reencode_failed) == f);
+        atomic_fetch_add(&NOW, ECPOLICY_RETRY_MS);
+        CHECK(wait_refused(++f, 20000));
+        /* the wait stops growing at the cap: from here every ECPOLICY_RETRY_MAX_MS brings one attempt */
+        for (int i = 0; i < 6; i++) {
+            atomic_fetch_add(&NOW, ECPOLICY_RETRY_MAX_MS + 1000);
+            CHECK(wait_refused(++f, 20000));
+        }
+        key_count(db, 0, &all, &ec);
+        CHECK(all == 5 && ec == 5);
+        /* reads work again: combined at the next attempt */
+        atomic_store(&seam_read_err, 0);
+        atomic_fetch_add(&NOW, ECPOLICY_RETRY_MAX_MS + 1000);
+        CHECK(wait_parts(db, 0, 1, 1, 20000));
+        wait_rounds(2);
+        /* the next refusal of the key starts at the first wait again */
+        rebackoff_objects(t, db, s, 5, 4);
+        f = atomic_load(&reencode_failed);
+        atomic_store(&seam_read_err, TSDB_ERR_UNAVAILABLE);
+        atomic_store(&settle_reencode_pause, false);
+        CHECK(wait_refused(++f, 20000));
+        atomic_fetch_add(&NOW, ECPOLICY_RETRY_MS + 1000);
+        if (!wait_refused(++f, 20000)) { /* reencodenoforget: it went on at the cap */
+            fprintf(stderr, "FAIL rebackoff: the first refusal after a success did not start the waits over\n");
+            failures++;
+            goto close;
+        }
+        /* a real failure waits the hour, past the cap of the refusals */
+        atomic_store(&seam_read_err, TSDB_ERR_CORRUPT);
+        atomic_fetch_add(&NOW, 2 * ECPOLICY_RETRY_MS + 1000);
+        CHECK(wait_refused(++f, 20000));
+        atomic_fetch_add(&NOW, ECPOLICY_RETRY_MAX_MS + 1000);
+        wait_rounds(5);
+        CHECK(atomic_load(&reencode_failed) == f);
+        atomic_store(&seam_read_err, 0);
+        atomic_fetch_add(&NOW, HOUR);
+        CHECK(wait_parts(db, 0, 1, 1, 20000));
+        CHECK(digest(db, "s").n == 9 * 2000);
+    close:
+        atomic_store(&seam_read_err, 0);
+        CHECK(eng_close(db) == 0);
+    }
+    if (t)
+        tier_put(t);
+    atomic_store(&settle_reencode_pause, false);
+    atomic_store(&seam_read_err, 0);
+    printf("  rebackoff: a re-encode refused for now is asked again after seconds, the wait doubling up to its cap, and "
+           "from the start after a success; a failed one (CORRUPT) waits the hour\n");
+}
+
 static void reencode_case(void)
 {
     /* 1. Late-row multi-object re-encode (> ec_objects_max = 4): also verifies eckeep pending skip, mixed .ec + .part,
@@ -4193,6 +4329,7 @@ int main(int argc, char **argv)
     RUN(coldops);
     RUN(putstop);
     RUN(reencode);
+    RUN(rebackoff);
     RUN(r15policy);
     RUN(workers);
 #undef RUN
