@@ -375,9 +375,9 @@ cluster volume move PEER V --log --from A --to B` proposes REPLICA_ADD(V, B, fre
 once; the duty then drives every volume whose record has a learner with `replaces`, so a new Raft leader resumes the move
 from the record. Steps, each retried every second while its condition holds: wait until B is in the ISR, noting the ISR's
 size before B joined (`min_isr`; from the records the duty saw, or the replication factor when it resumes without them);
-if A leads, a planned transfer first (to rep[0] when that is not A and is in the ISR and up, else to B, which has just
-joined; the transfer's own check refuses a target behind the leader, and the move then waits and says why, never
-picking a third member); then VOLCMD DROP_MEMBER{V, epoch, A, min_isr} to the volume leader, whose core asks for the
+if A leads, a planned transfer first (to a good ISR member: rep[0] when that is neither side of the move, else B,
+else any other good ISR member, preferring UP over DRAINING; if none is in the ISR, the move waits and takes back any
+earlier leave order); then VOLCMD DROP_MEMBER{V, epoch, A, min_isr} to the volume leader, whose core asks for the
 ISR without A (`repl_leave`) only while that keeps at least `min_isr` members and never asks for A again; once that ISR
 is committed, REPLICA_REMOVE A, conditional on the epoch, which puts B in A's slot. `--cancel` removes the learner and
 sends `repl_leave(-1)`; the volume leader also clears a leaving member itself once its record names no member moving
@@ -463,6 +463,34 @@ end. It is asked again at every step up to the REMOVE itself, for a cancel (whic
 A itself is not kept when it is damaged, lost for good or a learner, so a move that gets a volume off a bad copy
 goes on as before. `test_cluster movelastgood movelastmin movelastdrain movecanceldrain movelastout movedrainmin
 movedrainthird moveoutmin`, mutants `movelastgood transferuponly healuponly moveoutlost`.
+
+*A stale leave order left behind by a cancel* (Specular's D-47). When a cancel (or a move before its cancel) had already
+told the volume leader to drop a member, that `DROP_MEMBER` order could still be in flight when a new Raft leader resumed
+the move forwards (after seeing B in the ISR) or when the operator cancelled while A was leaving. Once the target left
+the ISR on that order, the old transfer rule only ever tried the other side of the move and never cleared the leave, so
+the move hung for ever. Now:
+
+- A cancel (`cmove_admin` and `cmove_cancel_auto`) immediately sends `DROP_MEMBER{0}` to the volume leader so any earlier
+  order to leave is cleared at once. A repeat `--cancel` (or `--cancel --force`) while a cancel is already running is
+  accepted even if the old member temporarily left the ISR on an in-flight shrink.
+- When a move's transfer finds the preferred target outside the ISR, `transfer_target` falls back to any other good ISR
+  member (whose fresh leadership clears `r->leave`), and if no other good ISR member exists (e.g. a 1-copy or degraded
+  2-copy volume), `wait_with_out` sends `DROP_MEMBER{0}` every second so the target rejoins.
+- When B's copy is reset while a move runs (`cmove_duty`), `m->mine` is cleared so `ST_CATCHUP` sends `DROP_MEMBER{0}`
+  and removes any stale `DROP_MEMBER(A)` sent before the reset.
+
+`test_cluster moveresumeleave moveresume1 movecancelleave moveresetleave`, mutants `movetargetfixed
+movetransferkeepleave movecancelkeepleave moveresetkeepleave`.
+
+*A move and the healing passing leadership of a damaged copy back and forth* (Specular's D-48). While a third copy is
+down so the leaving member cannot yet be shrunk out, a damaged leader (either the new copy B, or the preferred leader
+`rep[0]` during another member's move) and the move could fight over leadership: `cheal.c` handed leadership to the first
+good member in `rep[]` (which could be the leaving member), and `cmove.c` handed leadership from the leaving member right
+back to the damaged copy. Now `transfer_target` never hands leadership from a good copy to a damaged one, and `cheal.c`
+asks `cmove_leaving` so it prefers a healthy non-leaving ISR member over the leaving member (falling back to the leaving
+member only when it is the only healthy ISR copy).
+
+`test_cluster moveleadflap moveprefflap`, mutants `movetransferdamaged healpickout`.
 
 ### 3.3 Routing and names
 

@@ -212,6 +212,14 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   is repaired while the move waits. A server that is only down for a while is still waited for. Cancelling a move whose
   old copy has failed meanwhile no longer waits for ever either: the move finishes, and the new copy is kept (found in a
   review with Specular).
+- **Moving a copy could wait for ever on a stale leave order, or bounce leadership through a leaving member** (clusters,
+  0.11.0 to 0.13.0). Cancelling a move while the volume leader still held an earlier order to drop the other copy did
+  not immediately clear that order, and a repeat `--cancel` was refused if the old copy temporarily left the ISR on an
+  in-flight shrink. Automatic damage healing also handed leadership of a damaged leader to the first healthy replica in
+  the record even when a move was actively taking that replica out, bouncing leadership through it unnecessarily. A
+  cancel now clears the leader's leave order at once and accepts repeat cancels while cancelling, resetting a moving-in
+  copy clears any prior leave order during catch-up, and damage healing avoids transferring leadership to the member a
+  running move is removing whenever another healthy copy is in the ISR (found in a review with Specular).
 - **Moving a copy could throw away the last good one** (clusters, 0.11.0 to 0.13.0). A move adds the new copy and then
   removes the old one once enough copies are up to date. It counted them, but did not ask whether they were healthy. If
   the new copy was found to be damaged just then (the background check found a bad block, say), the old one was removed

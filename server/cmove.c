@@ -15,8 +15,10 @@
  *      volume leader asks for it in the ISR. Meanwhile the duty notes the ISR's size (`min_isr`): the size before B
  *      joined. A Raft leader that resumes a move after B joined never saw it and takes the replication factor (the
  *      members but B).
- *   2. transfer: when A leads the volume, a planned transfer first (D15; ctransfer.c) to rep[0] when that is not A,
- *      else to B: B takes rep[0]'s slot at the end, so no balance transfer follows.
+ *   2. transfer: when A leads the volume, a planned transfer first (D15; ctransfer.c) to a good ISR member: rep[0] when
+ *      that is neither side of the move, else B (which takes rep[0]'s slot at the end, so no balance transfer follows),
+ *      else any other good ISR member, preferring UP over DRAINING; if none is in the ISR, wait and take back any
+ *      earlier leave order (wait_with_out).
  *   3. shrink: VOLCMD DROP_MEMBER{V, epoch, A, arg = term << 8 | min_isr} to the volume leader, whose driver calls
  *      repl_leave (rset.c; D11): the core asks for the ISR without A through its own ISR requests (only the leader
  *      changes the ISR, C11), and only while that keeps min_isr members, and never asks for A again. So the move never
@@ -25,8 +27,9 @@
  *      another move can replace it, and a volume has one at a time. A damaged one is made anew by cheal.c while the move
  *      waits (movethirddamaged).
  *   4. remove: once A is out of the ISR, REPLICA_REMOVE(V, epoch, A); A's server removes its directory (r4-setchg).
- * `--cancel` before A left the ISR runs the same steps with B in A's place (B shrunk out first when it joined, then
- * REPLICA_REMOVE of B) and sends DROP_MEMBER with node 0 (repl_leave(-1)), so A is not left `leaving`. A cancel lives
+ * `--cancel` before A left the ISR (or a repeat `--cancel` / `--cancel --force` while a cancel is already running, even
+ * if A temporarily left the ISR on an in-flight shrink) runs the same steps with B in A's place (B shrunk out first when
+ * it joined, then REPLICA_REMOVE of B) and sends DROP_MEMBER with node 0 (repl_leave(-1)), so A is not left `leaving`. A cancel lives
  * in this Raft leader's memory: a new one resumes the move forwards (the operator cancels again). The volume's leader
  * does remember whom it was told to drop, B for a cancel, and never asks a leaving member back into the ISR. So a Raft
  * leader that resumes a move whose B is not in the ISR says every second that nobody leaves, or the move would wait for
@@ -69,7 +72,13 @@
  * resumed move does not say that nobody leaves), movekeepcancel (a cancel never gives way), movekeeplost (the shrink
  * waits for a copy that is lost for good), movelastgood (nobody asks whether the copies that stay are good), moveoutlost
  * (the copy on a server that is OUT is lost as soon as the server is not heard), movecancelsmall (a cancel gives up a
- * good new copy although the ISR falls below min_isr).
+ * good new copy although the ISR falls below min_isr), movetargetfixed (transfer_target ignores ISR membership and
+ * health, picking only rep[0] or the other side of the move: Specular's D-47), movetransferkeepleave (a transfer that
+ * waits with no target in the ISR does not tell the volume leader that nobody leaves: Specular's D-47 on 1/2 copies),
+ * movecancelkeepleave (a cancel does not immediately send DROP_MEMBER(0) to clear an earlier leave order: Specular's
+ * D-47), movetransferdamaged (transfer_target ignores copy health while keep_out still checks it: Specular's D-48),
+ * moveresetkeepleave (resetting B does not clear m->mine so ST_CATCHUP leaves an earlier DROP_MEMBER(A) on the volume
+ * leader).
  *
  * A move this Raft leader proposed is in g_mv before its REPLICA_ADD applies: until the record shows it (`seen`) the
  * duty does not take a record without it for the move's end, and after ADD_WAIT_NS unseen the entry goes as "not
@@ -114,7 +123,12 @@ enum {
     MM_KEEPLOST,
     MM_LASTGOOD,
     MM_OUTLOST,
-    MM_CANCELSMALL
+    MM_CANCELSMALL,
+    MM_TARGETFIXED,
+    MM_TRANSFERKEEPLEAVE,
+    MM_CANCELKEEPLEAVE,
+    MM_TRANSFERDAMAGED,
+    MM_RESETKEEPLEAVE
 };
 static int mv_mutant(void)
 {
@@ -134,6 +148,11 @@ static int mv_mutant(void)
             : !strcmp(e, "movelastgood")           ? MM_LASTGOOD
             : !strcmp(e, "moveoutlost")            ? MM_OUTLOST
             : !strcmp(e, "movecancelsmall")        ? MM_CANCELSMALL
+            : !strcmp(e, "movetargetfixed")        ? MM_TARGETFIXED
+            : !strcmp(e, "movetransferkeepleave")  ? MM_TRANSFERKEEPLEAVE
+            : !strcmp(e, "movecancelkeepleave")    ? MM_CANCELKEEPLEAVE
+            : !strcmp(e, "movetransferdamaged")    ? MM_TRANSFERDAMAGED
+            : !strcmp(e, "moveresetkeepleave")     ? MM_RESETKEEPLEAVE
                                                    : MM_NONE;
         if (m != MM_NONE)
             cl_say("MUTANT %s (tests only)", e);
@@ -447,7 +466,14 @@ static void wait_over(struct mv *m) { m->said_wait = W_NONE, m->wait[0] = 0; }
 static uint32_t transfer_target(const struct meta_volume *v, struct mv *m, uint32_t out, uint64_t now)
 {
     uint32_t other = out == m->a ? m->b : m->a, best = 0;
-    int bs = -1, best_good = 0, blind = mv_mutant() == MM_LASTGOOD;
+    int mut = mv_mutant();
+    if (mut == MM_TARGETFIXED) { /* planted (D-47): pre-D-43 rule, never falls back to a third ISR member */
+        uint32_t pref = v->rep[0].node;
+        if (pref != out && pref != other && meta_volume_in_isr(v, pref) && member_up(pref, now))
+            return pref;
+        return other;
+    }
+    int bs = -1, best_good = 0, blind = mut == MM_LASTGOOD || mut == MM_TRANSFERDAMAGED;
     for (uint32_t i = 0; i < v->nrep; i++) {
         uint32_t n = v->rep[i].node;
         if (n == out || !meta_volume_in_isr(v, n) || !ctr_may_lead(n, now))
@@ -572,7 +598,12 @@ static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
                     snprintf(m->wait, sizeof m->wait, "node %" PRIu32 " leads the volume, and no other server that is up "
                              "has %s copy of it in the ISR", out,
                              copy_needed(v, m, meta_replica(v, out), now) ? "a good" : "a");
-                wait_with_out(v, m, out, now);
+                if (mut == MM_TRANSFERKEEPLEAVE) {
+                    say_wait(v, m, W_GOOD);
+                    m->sent_ns = now;
+                } else {
+                    wait_with_out(v, m, out, now);
+                }
                 return;
             }
             wait_over(m);
@@ -653,6 +684,8 @@ void cmove_duty(uint64_t now)
                    "): the move from node %" PRIu32 " goes on with it", m->vol, m->b, in->rid, m->a);
             m->rid = in->rid;
             m->joined = m->said_shrunk = m->said_lost = 0;
+            if (mv_mutant() != MM_RESETKEEPLEAVE)
+                m->mine = 0; /* the volume leader may still hold a DROP_MEMBER from before the reset; catch-up clears it */
             m->sent_ns = 0;
             i++;
             continue;
@@ -697,6 +730,18 @@ void cmove_duty(uint64_t now)
             continue;
         step(v, m, now);
     }
+}
+
+uint32_t cmove_leaving(uint32_t vol)
+{
+    if (!own_term())
+        return 0;
+    const struct meta_volume *v = meta_volume(cl_meta(), vol);
+    const struct meta_replica *in = v ? moving_in(v) : NULL;
+    if (!in)
+        return 0;
+    const struct mv *m = mv_find(vol);
+    return m && m->seen && m->a == in->replaces && m->b == in->node && m->cancel ? m->b : in->replaces;
 }
 
 static void reply(uint64_t conn, uint32_t reqid, int32_t rc, const char *fmt, ...)
@@ -785,10 +830,12 @@ void cmove_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n)
                      : force && !cancel                            ? "--force goes with --cancel"
                                                                    : NULL;
     const struct meta_replica *in = moving_in(v);
+    struct mv *m = mv_find(vol);
+    int cancelling = m && m->seen && m->a == from && m->b == to && m->cancel;
     if (!no && cancel) {
         if (!in || in->node != to || in->replaces != from)
             no = "no such move is running";
-        else if (!meta_volume_in_isr(v, from) && meta_volume_in_isr(v, to))
+        else if (!cancelling && !meta_volume_in_isr(v, from) && meta_volume_in_isr(v, to))
             no = "too late: the old member has left the ISR (the move finishes)";
     }
     if (no) {
@@ -796,15 +843,23 @@ void cmove_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n)
         return;
     }
     if (cancel) {
-        struct mv *m = mv_find(vol);
+        if (m && (m->a != from || m->b != to)) { /* stale entry of an unseen move */
+            *m = g_mv[--g_nmv];
+            m = NULL;
+        }
         if (!m && !(m = mv_new(vol, from, to, in->rid, now))) {
             reply(conn, reqid, CLUSTER_ERR_RETRY, "%s: too many moves under way", what);
             return;
         }
-        if (!m->cancel && copy_failed(v, to, now)) /* the operator was quicker than the planner */
+        int was_cancel = m->cancel;
+        if (!was_cancel && copy_failed(v, to, now)) /* the operator was quicker than the planner */
             note_bad(vol, to, now);
+        m->rid = in->rid;
         m->cancel = 1, m->sent_ns = 0, m->said_shrunk = 0, m->seen = 1; /* the record shows it (checked above) */
         m->force |= force;
+        test_read();
+        if (!was_cancel && v->leader && !T.cancel_lose_leave && mv_mutant() != MM_CANCELKEEPLEAVE)
+            drop_member(v, 0, 0); /* take back any DROP_MEMBER(from) sent before the cancel (Specular's D-47) */
         cl_say("volume %" PRIu32 ": %s by the operator%s (step %s)", vol, what, force ? " with --force" : "",
                step_name[m->step]);
         reply(conn, reqid, META_OK, "%s: cancelling (node %" PRIu32 " leaves, node %" PRIu32 " stays)\n", what, to,
@@ -877,6 +932,9 @@ const char *cmove_cancel_auto(uint32_t vol, uint32_t from, uint32_t to, uint64_t
     m->sent_ns = 0;
     m->said_shrunk = 0;
     m->seen = 1;
+    test_read();
+    if (v->leader && !T.cancel_lose_leave && mv_mutant() != MM_CANCELKEEPLEAVE)
+        drop_member(v, 0, 0);
     cl_say("volume %" PRIu32 ": move from node %" PRIu32 " to node %" PRIu32
            " cancelled automatically (%s)", vol, from, to, why);
     return NULL;

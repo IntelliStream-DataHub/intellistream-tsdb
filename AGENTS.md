@@ -619,8 +619,8 @@ cgroup, so `nice` does not keep your work out of its way.
   ADD of B with `replaces` A, wait for B in the ISR noting `min_isr`, a transfer first when A leads, DROP_MEMBER to the
   volume leader (`rset.c` -> `repl_leave(core, A, min_isr)`), REMOVE of A; resumed from the record by a new Raft leader;
   STATUS's `moves` counters and lines; crash points `move-added`, `move-shrunk`; TSDB_CLUSTER_MUTANT `moveshrinkfirst
-  movenoreplaces moveremovebeforeshrink moveleaderfirst movenominisr movekeepleave movekeepcancel movekeeplost movelastgood transferuponly healuponly moveoutlost movecancelsmall`, `make move-mutants` (tests/move_mutants.sh);
-  `test_cluster move|movelag|moveleader|moverep0|moveraft|movekill|movecancel|moveforget|movecanceldead|movecancelfault|movethirddead|movethirdfault|movelastgood|movelastmin|movelastdrain|movecanceldrain|movelastout|movedrainmin|movedrainthird|moveoutmin|movecancelmin|movecancelforce|moveold`, which follow every record of the volume
+  movenoreplaces moveremovebeforeshrink moveleaderfirst movenominisr movekeepleave movekeepcancel movekeeplost movelastgood transferuponly healuponly moveoutlost movecancelsmall movetargetfixed movetransferkeepleave movecancelkeepleave movetransferdamaged healpickout moveresetkeepleave`, `make move-mutants` (tests/move_mutants.sh);
+  `test_cluster move|movelag|moveleader|moverep0|moveraft|movekill|movecancel|moveforget|movecanceldead|movecancelfault|movethirddead|movethirdfault|movelastgood|movelastmin|movelastdrain|movecanceldrain|movelastout|movedrainmin|movedrainthird|moveoutmin|movecancelmin|movecancelforce|moveresumeleave|moveresume1|movecancelleave|moveresetleave|moveleadflap|moveprefflap|moveold`, which follow every record of the volume
   through `vol_trace` and require the ISR without A never smaller than before B joined; hooks TSDB_CMOVE_TEST
   `hold_remove=PATH`, `hold_shrink=PATH`; a cancel lives in its Raft leader's memory only, so one that resumes a move tells the volume
   leader every second that nobody leaves until B is in the ISR; it is dropped, and the move finishes, when A is OUT and only B is in

@@ -940,7 +940,7 @@ CLUSTER_SCEN_3 := ecbasic ecopendown ecdepose ecslow ec16 ec8 ecgc ecdegraded un
     transfermarkers transferkill transferraftkill transferraftdrain balance balancetwo balancecut balancehb \
     snapcatch snaprefused snapkill snappower snapfence snapdiverged divergeack divergeheld divergeset divergefence refusedfence addsnap classfailover removesnap removeinst removeagain move movelag \
     moveleader moverep0 moveraft movekill movecancel moveforget movecanceldead movecancelfault movefault resetfault badserver movedamaged movethirddead movethirdfault movethirddamaged movelastgood movelastmin movelastdrain movecanceldrain movelastout movedrainmin movedrainthird moveoutmin \
-    movecancelmin movecancelforce moveold ackdurable writerfail writerfailq diverged \
+    movecancelmin movecancelforce moveresumeleave moveresume1 movecancelleave moveresetleave moveleadflap moveprefflap moveold ackdurable writerfail writerfailq diverged \
     writerdepose lease hungloop leasedown leasequorum hardslot repcheck rdma openfast
 CLUSTER_SCEN_4 := outtimer outback outguard outhold outopening outfailstop replfault pace downkeep downbudget holdkeep outmove ecout metrics progress full fullnonisr shipdown ecrebuild ecwhole \
     nodehold nodeout nodedrain nodereplace nodedestroyed posmove youngscrub youngfault hooks scrubheal scrub scrubrepair ecback ecbackempty ecbackgc disks twodisks placeclass diskstall diskeio diskout \

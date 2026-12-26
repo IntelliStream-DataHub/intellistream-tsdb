@@ -11,7 +11,13 @@
 # although the one that replaces it is damaged) movelastgood; transferuponly (ctransfer.c: a move's transfer does not take
 # a server that is being drained) movelastdrain; healuponly (cheal.c: nor do the healing's good copies count one there)
 # movedrainmin; moveoutlost (the last good copy counts as lost once its server, which is OUT, is stopped) movelastout;
-# movecancelsmall (a cancel gives up a good copy although the ISR falls below min_isr) movecancelmin.
+# movecancelsmall (a cancel gives up a good copy although the ISR falls below min_isr) movecancelmin; movetargetfixed
+# (transfer_target ignores ISR membership and never picks a third member) moveresumeleave; movetransferkeepleave (a
+# transfer wait with no target in the ISR does not clear r->leave) moveresume1; movecancelkeepleave (a cancel does not
+# immediately send DROP_MEMBER(0) to clear an earlier leave order) movecancelleave; movetransferdamaged (transfer_target
+# ignores copy health) moveprefflap; healpickout (cheal.c ignores cmove_leaving and hands lead to the leaving member)
+# moveleadflap; moveresetkeepleave (resetting B keeps m->mine = 1 so ST_CATCHUP leaves r->leave = A on the leader)
+# moveresetleave.
 # Usage: tests/move_mutants.sh SCRATCH [MUTANT...]
 # (from the top of the tree, after make build/tsdbd build/test_cluster build/tsdb).
 set -u
@@ -31,6 +37,12 @@ scenario() { # the scenario of mutant $1 (s), and the FAIL line that it must giv
     healuponly) s=movedrainmin want='60 s after the damage the move away from server . has not ended' ;;
     moveoutlost) s=movelastout want='the only good one, was removed .* after its server stopped' ;;
     movecancelsmall) s=movecancelmin want='the cancel left an ISR of 1, below min_isr 2' ;;
+    movetargetfixed) s=moveresumeleave want='30 s after server . left the ISR the resumed move has not ended' ;;
+    movetransferkeepleave) s=moveresume1 want='30 s after server . left the ISR the resumed move has not ended' ;;
+    movecancelkeepleave) s=movecancelleave want='the cancel did not take back the volume leader'\''s order to leave' ;;
+    movetransferdamaged) s=moveprefflap want='the move handed the lead to the damaged preferred leader on server ' ;;
+    healpickout) s=moveleadflap want='the healing handed the lead to the leaving member on server ' ;;
+    moveresetkeepleave) s=moveresetleave want='resetting the new copy did not clear the volume leader'\''s leave order' ;;
     *) s=move ;;
     esac
 }
@@ -51,7 +63,8 @@ if [ "${1:-}" = --mutant-verify ]; then
 fi
 dir=${1:-/tmp}; shift || true
 muts=${*:-moveshrinkfirst moveremovebeforeshrink movenominisr movenoreplaces moveleaderfirst \
-movekeepleave movekeepcancel movekeeplost movelastgood transferuponly healuponly moveoutlost movecancelsmall}
+movekeepleave movekeepcancel movekeeplost movelastgood transferuponly healuponly moveoutlost movecancelsmall \
+movetargetfixed movetransferkeepleave movecancelkeepleave movetransferdamaged healpickout moveresetkeepleave}
 # a mutant is caught by a failure of its scenario (with the line of its row, if it has one); MUTANT_JOBS, MUTANT_URING_JOBS (tsdbd on io_uring), MUTANT_TIMEOUT
 exec "$(dirname "$0")/../tools/mutants.sh" --name move --tmp "$dir" --uring --timeout "${MUTANT_TIMEOUT:-600}" \
     --verify "$0" --list "$muts" -- "$0" --mutant-run @M@ @D@

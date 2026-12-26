@@ -43266,6 +43266,485 @@ static void cancel_min(const char *me, int force)
 static void scen_movecancelmin(void) { cancel_min("movecancelmin", 0); }
 static void scen_movecancelforce(void) { cancel_min("movecancelforce", 1); }
 
+/* First epoch > after in server w's voltrace where `node` led plant, or 0 if never. */
+static uint64_t trace_led_after(int w, uint64_t after, uint32_t node)
+{
+    char p[PATH_MAX + 96];
+    server_dir(w, p, sizeof p);
+    strcat(p, "/state/voltrace");
+    FILE *f = fopen(p, "r");
+    if (!f)
+        return 0;
+    char ln[1100];
+    struct mvt t;
+    uint64_t ep = 0;
+    while (fgets(ln, sizeof ln, f)) {
+        if (mvt_parse(ln, &t) && t.epoch > after && t.leader == node) {
+            ep = t.epoch;
+            break;
+        }
+    }
+    fclose(f);
+    return ep;
+}
+
+/* moveresumeleave / moveresume1 (Specular's D-47, first way): a move from L to X joined and transferred to X, then was
+ * cancelled (X transferred back to L), and L received DROP_MEMBER(X) with the ISR shrink held (holdisr) when the Raft
+ * leader died. The next Raft leader resumes the move forwards while X is still in the ISR (m->joined = 1), then L's
+ * in-flight shrink takes X out of the ISR while L still keeps X leaving. With 3 copies (moveresumeleave) the move
+ * transfers leadership to a third good ISR member (mutant movetargetfixed); with 1 copy (moveresume1) no third ISR
+ * member exists, so the move's transfer wait sends DROP_MEMBER(0) to clear the stale leave (mutant movetransferkeepleave). */
+static void move_resume_leave(const char *me, uint32_t copies)
+{
+    scenario(me);
+    int nserv = copies == 1 ? 3 : 5;
+    move_env(1);
+    for (int i = 0; i < nserv; i++) {
+        envs[i] = "vol_trace=1,hold_isr_file=1,lose_ready_file=1";
+        penv[i] = move_penv;
+        start(i);
+    }
+    set_cenv = NULL;
+    init_cluster(0, 600);
+    for (int i = 1; i < nserv; i++)
+        node_add(0, i);
+    unsigned want_v = (unsigned)nserv;
+    await_view(0, p_voters, &want_v, nserv == 5 ? "five voters" : "three voters");
+    uint32_t num;
+    int rc = vol_add(0, "plant", copies, &num);
+    if (rc != 0 || num != 1)
+        die("%s: volume add plant: %s, number %" PRIu32, me, cluster_strerror(rc), num);
+    struct meta_volume v;
+    await_led(0, "plant", copies, 30000, &v);
+    int R = leader_of(0);
+    if (rep_index(&v, R) >= 0) { /* move R's copy aside so killing R leaves all copies and spare X alive */
+        int spare = -1;
+        for (int i = 0; i < nserv; i++)
+            if (i != R && rep_index(&v, i) < 0) {
+                spare = i;
+                break;
+            }
+        if (spare < 0)
+            die("%s: no spare server to move Raft leader %d's copy to", me, R);
+        move_op(R, R, spare, 0, "proposed");
+        for (uint64_t t0 = now_ms();; usleep(50000)) {
+            if (vol_rec(R, "plant", &v) && !rep_of(&v, R) && v.nrep == copies && v.nisr == copies)
+                break;
+            if (now_ms() - t0 > 60000)
+                die("%s: setup move off Raft leader %d did not finish", me, R);
+        }
+    }
+    int L = server_of(v.rep[0].node), X = -1;
+    for (int i = 0; i < nserv; i++)
+        if (i != R && rep_index(&v, i) < 0) {
+            X = i;
+            break;
+        }
+    if (X < 0)
+        die("%s: no spare server besides Raft leader %d", me, R);
+    if (v.leader != ids[L]) {
+        char why[256] = "";
+        if (tr_transfer(1, ids[L], why, sizeof why) != 0)
+            die("%s: setup transfer to rep[0] server %d failed: %s", me, L, why);
+        for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[L]; usleep(50000))
+            if (now_ms() - t0 > 20000)
+                die("%s: server %d did not take lead", me, L);
+    }
+    tsdb_sid id = last_put(L, me);
+    move_hold_set(1);
+    move_op(R, L, X, 0, "proposed");
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[X] || v.nisr != copies + 1; usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("%s: server %d did not join and lead (nisr %" PRIu32 ", leader %d)", me, X, v.nisr, server_of(v.leader));
+    move_op(R, L, X, 1, "cancelling");
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[L] || v.nisr != copies + 1; usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("%s: cancel did not return lead to server %d", me, L);
+    state_flag(R, "holdisr", 1);
+    int pre_leave = log_count(L, "leaves: the ISR without it once it keeps");
+    move_hold_set(0);
+    await_log_count(L, "leaves: the ISR without it once it keeps", pre_leave + 1, 20000);
+    int pre_joined[5] = {0};
+    for (int i = 0; i < nserv; i++)
+        if (i != R) {
+            pre_joined[i] = log_count(i, "joined the ISR");
+            state_flag(i, "holdisr", 1);
+            state_flag(i, "loseready", 1);
+        }
+    stop(R, SIGKILL);
+    int W;
+    for (uint64_t t0 = now_ms(); (W = leader_of(L)) < 0 || W == R; usleep(50000))
+        if (now_ms() - t0 > 30000)
+            die("%s: no new Raft leader 30 s after kill of server %d", me, R);
+    /* Wait until W's cmove_duty sees X in the ISR (m->joined = 1) before letting L's stale shrink commit. */
+    await_log_count(W, "joined the ISR", pre_joined[W] + 1, 20000);
+    for (int i = 0; i < nserv; i++)
+        if (i != R)
+            state_flag(i, "holdisr", 0);
+    for (uint64_t t0 = now_ms(); !vol_rec(W, "plant", &v) || meta_volume_in_isr(&v, ids[X]); usleep(50000))
+        if (now_ms() - t0 > 30000)
+            die("%s: server %d did not leave the ISR on the stale cancel order", me, X);
+    /* Keep loseready until any transfer started before X left the ISR has timed out without fencing L. */
+    await_log(W, "timed out: no READY", 10000, "the pre-shrink transfer did not time out while loseready was set");
+    for (int i = 0; i < nserv; i++)
+        if (i != R)
+            state_flag(i, "loseready", 0);
+    for (uint64_t t0 = now_ms();; usleep(50000)) { /* THE CHECK */
+        if (vol_rec(W, "plant", &v) && !rep_of(&v, L) && rep_of(&v, X) && v.nrep == copies && v.nisr == copies)
+            break;
+        if (now_ms() - t0 > 30000)
+            die("%s: 30 s after server %d left the ISR the resumed move has not ended (%" PRIu32 " members, ISR of %"
+                PRIu32 ", led by server %d)", me, X, v.nrep, v.nisr, server_of(v.leader));
+    }
+    move_dir_gone(L);
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+    stop_all();
+    printf("  resumed %" PRIu32 "-copy move from %d to %d finished after stale cancel order dropped %d from ISR (new Raft "
+           "leader %d)\n", copies, L, X, X, W);
+}
+
+static void scen_moveresumeleave(void) { move_resume_leave("moveresumeleave", 3); }
+static void scen_moveresume1(void) { move_resume_leave("moveresume1", 1); }
+
+/* movecancelleave (Specular's D-47, second way): L moves to X, X leads and receives DROP_MEMBER(L) while holdisr holds
+ * the ISR shrink. Operator cancels: (1) cmove_admin immediately sends DROP_MEMBER(0) so X clears r->leave even before
+ * holdisr lifts; (2) when L leaves ISR on the already-queued ISR_REQ (and is paused so it stays out), a second --cancel
+ * is still accepted (not refused with "too late: the old member has left the ISR"); (3) once L resumes and loseready
+ * lifts, the cancel finishes cleanly with every row intact. */
+static void scen_movecancelleave(void)
+{
+    const char *me = "movecancelleave";
+    scenario(me);
+    move_env(1);
+    for (int i = 0; i < 4; i++) {
+        envs[i] = "vol_trace=1,hold_isr_file=1,lose_ready_file=1";
+        penv[i] = move_penv;
+        start(i);
+    }
+    set_cenv = NULL;
+    init_cluster(0, 600);
+    for (int i = 1; i < 4; i++)
+        node_add(0, i);
+    unsigned three = 3;
+    await_view(0, p_voters_any, &three, "three voters");
+    uint32_t num;
+    int rc = vol_add(0, "plant", 3, &num);
+    if (rc != 0 || num != 1)
+        die("%s: volume add plant: %s, number %" PRIu32, me, cluster_strerror(rc), num);
+    struct meta_volume v;
+    await_led(0, "plant", 3, 30000, &v);
+    int L = server_of(v.rep[0].node), X = -1;
+    for (int i = 0; i < 4; i++)
+        if (rep_index(&v, i) < 0)
+            X = i;
+    if (X < 0)
+        die("%s: no spare server", me);
+    int R = leader_of(0);
+    if (R == L) { /* L will be paused briefly so it stays out of ISR during the second cancel */
+        pause_server(L, 1);
+        for (uint64_t t0 = now_ms(); (R = leader_of(X)) == L || R < 0; usleep(50000))
+            if (now_ms() - t0 > 30000)
+                die("%s: no Raft leader other than server %d", me, L);
+        pause_server(L, 0);
+        struct state_want up = {ids[L], META_UP, 0};
+        await_view(R, p_member_state, &up, "server L UP again");
+        await_isr(R, "plant", 3, 20000, "all three copies back in ISR");
+        await_led(R, "plant", 3, 30000, &v);
+    }
+    if (v.leader != ids[L]) {
+        char why[256] = "";
+        if (tr_transfer(1, ids[L], why, sizeof why) != 0)
+            die("%s: setup transfer to rep[0] server %d failed: %s", me, L, why);
+        for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[L]; usleep(50000))
+            if (now_ms() - t0 > 20000)
+                die("%s: server %d did not take lead", me, L);
+    }
+    tsdb_sid id = last_put(L, me);
+    move_hold_set(1);
+    move_op(R, L, X, 0, "proposed");
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[X] || v.nisr != 4; usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("%s: server %d did not join and lead", me, X);
+    state_flag(R, "holdisr", 1);
+    move_hold_set(0);
+    await_log_count(X, "leaves: the ISR without it once it keeps", 1, 20000);
+    state_flag(R, "loseready", 1);
+    move_op(R, L, X, 1, "cancelling");
+    /* Check 1: cancel immediately sent DROP_MEMBER(0) to X while holdisr still held the shrink */
+    await_log(X, "no longer leaves", 10000, "movecancelleave: the cancel did not take back the volume leader's order to leave");
+    /* Check 2: L leaves ISR on X's queued shrink; while L is out of ISR (paused), a second --cancel must be accepted */
+    pause_server(L, 1);
+    state_flag(R, "holdisr", 0);
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || meta_volume_in_isr(&v, ids[L]); usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: server %d did not leave the ISR on the queued shrink", me, L);
+    move_op(R, L, X, 1, "cancelling");
+    pause_server(L, 0);
+    state_flag(R, "loseready", 0);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(R, "plant", &v) && !rep_of(&v, X) && rep_of(&v, L) && v.nrep == 3 && v.nisr == 3)
+            break;
+        if (now_ms() - t0 > 30000)
+            die("%s: 30 s after the cancel the move has not ended (%" PRIu32 " members, ISR of %" PRIu32 ", led by server %d)",
+                me, v.nrep, v.nisr, server_of(v.leader));
+    }
+    move_dir_gone(X);
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+    stop_all();
+    printf("  cancel cleared leader %d's leave order immediately, accepted a repeat cancel while %d was out of ISR, and "
+           "finished cleanly\n", X, L);
+}
+
+/* moveleadflap (Specular's D-48, first way): L (rep[0]) moves to X; X joins and leads, third copy C is down so L stays
+ * in ISR, and X is found damaged. Healing must transfer leadership directly X -> D (avoiding leaving member L; mutant
+ * healpickout) and never bounce back to damaged X. Once C returns, L is removed and damaged X is reset and rebuilt. */
+static void scen_moveleadflap(void)
+{
+    const char *me = "moveleadflap";
+    struct meta_volume v;
+    scenario(me);
+    last_up(4, 3, "vol_trace=1,heal_cooldown_ms=500", &v);
+    int R = leader_of(0), L = server_of(v.rep[0].node), X = -1, C = -1, D = -1;
+    for (int i = 0; i < 4; i++)
+        if (rep_index(&v, i) < 0)
+            X = i;
+        else if (i != L) {
+            if (C < 0 && i != R)
+                C = i;
+            else
+                D = i;
+        }
+    if (X < 0 || C < 0 || D < 0)
+        die("%s: could not assign L/C/D/X", me);
+    if (v.leader != ids[L]) {
+        char why[256] = "";
+        if (tr_transfer(1, ids[L], why, sizeof why) != 0)
+            die("%s: setup transfer to rep[0] server %d failed: %s", me, L, why);
+    }
+    tsdb_sid id = last_put(L, me);
+    move_hold_set(1);
+    move_op(R, L, X, 0, "proposed");
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[X] || v.nisr != 4; usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("%s: server %d did not join and lead", me, X);
+    stop(C, SIGKILL);
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || meta_volume_in_isr(&v, ids[C]); usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: dead server %d did not leave the ISR", me, C);
+    uint64_t rid_x = rep_of(&v, X)->rid, e0 = v.epoch;
+    last_damage(X, me);
+    for (uint64_t t0 = now_ms(); vol_health_in_status(R, ids[X], 1) != CL_HEALTH_DAMAGED; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: Raft leader does not hear that server %d is damaged", me, X);
+    move_hold_set(0);
+    /* THE CHECK: leadership goes directly X -> D (never through leaving member L and never back to damaged X) */
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[D]; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: damaged leader %d did not hand over to healthy non-leaving server %d (leader %d)", me, X, D,
+                server_of(v.leader));
+    usleep(4000000);
+    uint64_t ep = trace_led_after(D, e0, ids[L]);
+    if (ep)
+        die("%s: the healing handed the lead to the leaving member on server %d (epoch %" PRIu64 ")", me, L, ep);
+    ep = trace_led_after(D, e0, ids[X]);
+    if (ep)
+        die("%s: the lead went back to the damaged copy on server %d (epoch %" PRIu64 ")", me, X, ep);
+    start(C);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(R, "plant", &v)) {
+            const struct meta_replica *rx = rep_of(&v, X);
+            if (!rep_of(&v, L) && rx && rx->rid != rid_x && v.nrep == 3 && v.nisr == 3)
+                break;
+        }
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after server %d returned the move and heal have not finished (%" PRIu32 " members, ISR of %"
+                PRIu32 ")", me, C, v.nrep, v.nisr);
+    }
+    move_dir_gone(L);
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+    stop_all();
+    printf("  damaged leader %d handed directly to %d (skipping leaving %d), no flapping, then healed and finished\n", X, D,
+           L);
+}
+
+/* moveprefflap (Specular's D-48, second way): A (rep[1]) moves to X while preferred leader L (rep[0]) is damaged and
+ * third copy C is down. Part (a): damaged L leads -> healing transfers directly L -> X (avoiding leaving A; mutant
+ * healpickout). Part (b): leaving A leads while L is damaged -> move transfers A -> X (avoiding damaged rep[0] L;
+ * mutant movetransferdamaged). Once C returns, A is removed and damaged L is reset and rebuilt. */
+static void scen_moveprefflap(void)
+{
+    const char *me = "moveprefflap";
+    struct meta_volume v;
+    scenario(me);
+    last_up(4, 3, "vol_trace=1,heal_cooldown_ms=500", &v);
+    int R = leader_of(0), L = server_of(v.rep[0].node), X = -1, A = -1, C = -1;
+    for (int i = 0; i < 4; i++)
+        if (rep_index(&v, i) < 0)
+            X = i;
+        else if (i != L) {
+            if (C < 0 && i != R)
+                C = i;
+            else
+                A = i;
+        }
+    if (X < 0 || A < 0 || C < 0)
+        die("%s: could not assign L/A/C/X", me);
+    if (v.leader != ids[L]) {
+        char why[256] = "";
+        if (tr_transfer(1, ids[L], why, sizeof why) != 0)
+            die("%s: setup transfer to rep[0] server %d failed: %s", me, L, why);
+    }
+    tsdb_sid id = last_put(L, me);
+    move_hold_set(1);
+    move_op(R, A, X, 0, "proposed");
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.nisr != 4; usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("%s: server %d did not join the ISR", me, X);
+    stop(C, SIGKILL);
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || meta_volume_in_isr(&v, ids[C]); usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: dead server %d did not leave the ISR", me, C);
+    uint64_t rid_l = rep_of(&v, L)->rid, e0 = v.epoch;
+    if (v.leader != ids[L])
+        die("%s: server %d no longer leads before damage", me, L);
+    last_damage(L, me);
+    for (uint64_t t0 = now_ms(); vol_health_in_status(R, ids[L], 1) != CL_HEALTH_DAMAGED; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: Raft leader does not hear that server %d is damaged", me, L);
+    move_hold_set(0);
+    /* Part (a): damaged preferred leader L hands directly to X, never through leaving member A */
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[X]; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: damaged preferred leader %d did not hand over to server %d (leader %d)", me, L, X,
+                server_of(v.leader));
+    usleep(4000000);
+    uint64_t ep = trace_led_after(X, e0, ids[A]);
+    if (ep)
+        die("%s: the healing handed the lead to the leaving member on server %d (epoch %" PRIu64 ")", me, A, ep);
+    ep = trace_led_after(X, e0, ids[L]);
+    if (ep)
+        die("%s: the lead went back to the damaged preferred leader on server %d (epoch %" PRIu64 ")", me, L, ep);
+    /* Part (b): leaving member A leads while preferred leader L is damaged -> move hands A -> X, never A -> L */
+    if (!vol_rec(R, "plant", &v))
+        die("%s: no record of plant before part (b)", me);
+    uint64_t e_pre = v.epoch;
+    char why[256] = "";
+    if (tr_transfer(1, ids[A], why, sizeof why) != 0)
+        die("%s: part (b) transfer to leaving server %d failed: %s", me, A, why);
+    uint64_t e1 = 0;
+    for (uint64_t t0 = now_ms(); !(e1 = trace_led_after(X, e_pre, ids[A])); usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: voltrace did not record server %d leading after transfer", me, A);
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.epoch <= e1 || v.leader != ids[X]; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: leaving server %d did not hand over to server %d (epoch %" PRIu64 ", leader %d)", me, A, X, v.epoch,
+                server_of(v.leader));
+    usleep(4000000);
+    ep = trace_led_after(X, e1, ids[L]);
+    if (ep)
+        die("%s: the move handed the lead to the damaged preferred leader on server %d (epoch %" PRIu64 ")", me, L, ep);
+    start(C);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(R, "plant", &v)) {
+            const struct meta_replica *rl = rep_of(&v, L);
+            if (!rep_of(&v, A) && rl && rl->rid != rid_l && v.nrep == 3 && v.nisr == 3)
+                break;
+        }
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after server %d returned the move and heal have not finished (%" PRIu32 " members, ISR of %"
+                PRIu32 ")", me, C, v.nrep, v.nisr);
+    }
+    move_dir_gone(A);
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+    stop_all();
+    printf("  damaged preferred leader %d handed directly to %d (skipping leaving %d), and move off %d skipped damaged %d\n",
+           L, X, A, A, L);
+}
+
+/* moveresetleave: a move A -> X started by this Raft leader (m->mine = 1) sends DROP_MEMBER(A) to leader C while third
+ * copy D is down (so A stays in ISR, held by leave_min = 3). X then stops, leaves ISR, and is reset (REPLICA_RESET).
+ * Because A's rid did not change, repl_reconfig keeps r->leave = A on C. Clearing m->mine on reset lets ST_CATCHUP send
+ * DROP_MEMBER(0) so C clears r->leave = A while X refills (mutant moveresetkeepleave). */
+static void scen_moveresetleave(void)
+{
+    const char *me = "moveresetleave";
+    scenario(me);
+    move_env(1);
+    for (int i = 0; i < 5; i++) {
+        envs[i] = "vol_trace=1";
+        penv[i] = move_penv;
+        start(i);
+    }
+    set_cenv = NULL;
+    init_cluster(0, 600);
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    unsigned five = 5;
+    await_view(0, p_voters, &five, "five voters");
+    uint32_t num;
+    int rc = vol_add(0, "plant", 3, &num);
+    if (rc != 0 || num != 1)
+        die("%s: volume add plant: %s, number %" PRIu32, me, cluster_strerror(rc), num);
+    struct meta_volume v;
+    await_led(0, "plant", 3, 30000, &v);
+    int R = leader_of(0), C = server_of(v.leader), A = -1, D = -1, X = -1;
+    for (int i = 0; i < 5; i++) {
+        if (rep_index(&v, i) < 0) {
+            if (X < 0 && i != R)
+                X = i;
+        } else if (i != C) {
+            if (D < 0 && i != R)
+                D = i;
+            else
+                A = i;
+        }
+    }
+    if (A < 0 || D < 0 || X < 0)
+        die("%s: could not assign C/A/D/X", me);
+    tsdb_sid id = last_put(C, me);
+    move_hold_set(1);
+    move_op(R, A, X, 0, "proposed");
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.nisr != 4; usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("%s: server %d did not join the ISR", me, X);
+    stop(D, SIGKILL);
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || meta_volume_in_isr(&v, ids[D]); usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: dead server %d did not leave the ISR", me, D);
+    move_hold_set(0);
+    await_log_count(C, "leaves: the ISR without it once it keeps", 1, 20000);
+    stop(X, SIGKILL);
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || meta_volume_in_isr(&v, ids[X]); usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: dead server %d did not leave the ISR", me, X);
+    char paddr[META_ADDR_MAX + 1], args[PATH_MAX + 256], out[16384];
+    peer_of(R, paddr, sizeof paddr);
+    snprintf(args, sizeof args, "cluster replica reset %s 1 %" PRIu32 " --secret-file %s", paddr, ids[X], secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0)
+        die("%s: replica reset of server %d failed:\n%s", me, X, out);
+    /* THE CHECK: resetting X returns this Raft leader's own move to ST_CATCHUP, which must clear C's r->leave = A */
+    await_log(C, "no longer leaves", 10000,
+              "moveresetleave: resetting the new copy did not clear the volume leader's leave order");
+    start(X);
+    start(D);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(R, "plant", &v) && !rep_of(&v, A) && rep_of(&v, X) && v.nrep == 3 && v.nisr == 3)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after servers %d and %d returned the move has not ended (%" PRIu32 " members, ISR of %" PRIu32
+                ")", me, X, D, v.nrep, v.nisr);
+    }
+    move_dir_gone(A);
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+    stop_all();
+    printf("  resetting %d cleared leader %d's stale leave order for %d during catch-up, and the move finished\n", X, C, A);
+}
+
 /* R14 (r14-settings, D25): live cluster settings via `tsdb cluster settings show|set`, settings_version CAS,
  * D25 init-only whitelist, live consumer updates (rebuild_mb_s on active R4 snapshot, scrubd without TSDB_SCRUB_TEST,
  * live disk_stall_s probe threshold under outagefs), and per-member change logging.
@@ -57007,7 +57486,7 @@ int main(int argc, char **argv)
                {"killpower", scen_killpower}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
-               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"staleraft", scen_staleraft}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"grantlate", scen_grantlate}, {"leaseterm", scen_leaseterm}, {"leadlate", scen_leadlate}, {"faultback", scen_faultback}, {"faultraft", scen_faultraft}, {"ownlease", scen_ownlease}, {"oldfault", scen_oldfault}, {"downlease", scen_downlease}, {"cutstuck", scen_cutstuck}, {"silentlead", scen_silentlead}, {"openlease", scen_openlease}, {"openfeed", scen_openfeed}, {"openspin", scen_openspin}, {"openspin2", scen_openspin2}, {"openspin3", scen_openspin3}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forceheld", scen_forceheld}, {"forcedown", scen_forcedown}, {"forceback", scen_forceback}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecdepose", scen_ecdepose}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"minisrconv", scen_minisrconv}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"setcutoff", scen_setcutoff}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"divergefence", scen_divergefence}, {"refusedfence", scen_refusedfence}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"removeinst", scen_removeinst}, {"removeagain", scen_removeagain}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveforget", scen_moveforget}, {"movecanceldead", scen_movecanceldead}, {"movecancelfault", scen_movecancelfault}, {"movefault", scen_movefault}, {"resetfault", scen_resetfault}, {"badserver", scen_badserver}, {"movedamaged", scen_movedamaged}, {"movethirddead", scen_movethirddead}, {"movethirdfault", scen_movethirdfault}, {"movethirddamaged", scen_movethirddamaged}, {"movelastgood", scen_movelastgood}, {"movelastmin", scen_movelastmin}, {"movelastdrain", scen_movelastdrain}, {"movecanceldrain", scen_movecanceldrain}, {"movelastout", scen_movelastout}, {"movedrainmin", scen_movedrainmin}, {"movedrainthird", scen_movedrainthird}, {"moveoutmin", scen_moveoutmin}, {"movecancelmin", scen_movecancelmin}, {"movecancelforce", scen_movecancelforce}, {"moveold", scen_moveold},
+               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"staleraft", scen_staleraft}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"grantlate", scen_grantlate}, {"leaseterm", scen_leaseterm}, {"leadlate", scen_leadlate}, {"faultback", scen_faultback}, {"faultraft", scen_faultraft}, {"ownlease", scen_ownlease}, {"oldfault", scen_oldfault}, {"downlease", scen_downlease}, {"cutstuck", scen_cutstuck}, {"silentlead", scen_silentlead}, {"openlease", scen_openlease}, {"openfeed", scen_openfeed}, {"openspin", scen_openspin}, {"openspin2", scen_openspin2}, {"openspin3", scen_openspin3}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forceheld", scen_forceheld}, {"forcedown", scen_forcedown}, {"forceback", scen_forceback}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecdepose", scen_ecdepose}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"minisrconv", scen_minisrconv}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"setcutoff", scen_setcutoff}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"divergefence", scen_divergefence}, {"refusedfence", scen_refusedfence}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"removeinst", scen_removeinst}, {"removeagain", scen_removeagain}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveforget", scen_moveforget}, {"movecanceldead", scen_movecanceldead}, {"movecancelfault", scen_movecancelfault}, {"movefault", scen_movefault}, {"resetfault", scen_resetfault}, {"badserver", scen_badserver}, {"movedamaged", scen_movedamaged}, {"movethirddead", scen_movethirddead}, {"movethirdfault", scen_movethirdfault}, {"movethirddamaged", scen_movethirddamaged}, {"movelastgood", scen_movelastgood}, {"movelastmin", scen_movelastmin}, {"movelastdrain", scen_movelastdrain}, {"movecanceldrain", scen_movecanceldrain}, {"movelastout", scen_movelastout}, {"movedrainmin", scen_movedrainmin}, {"movedrainthird", scen_movedrainthird}, {"moveoutmin", scen_moveoutmin}, {"movecancelmin", scen_movecancelmin}, {"movecancelforce", scen_movecancelforce}, {"moveresumeleave", scen_moveresumeleave}, {"moveresume1", scen_moveresume1}, {"movecancelleave", scen_movecancelleave}, {"moveresetleave", scen_moveresetleave}, {"moveleadflap", scen_moveleadflap}, {"moveprefflap", scen_moveprefflap}, {"moveold", scen_moveold},
                {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
                {"leasedown", scen_leasedown}, {"leasequorum", scen_leasequorum}, {"hardslot", scen_hardslot},
                {"repcheck", scen_repcheck}, {"rdma", scen_rdma}, {"openfast", scen_openfast},

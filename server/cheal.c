@@ -32,6 +32,7 @@
  *   - healskipmove: never resets the damaged copy that a move is filling
  *   - healwaitsmove: never resets a damaged copy while the volume has a move, also one whose new copy has joined
  *   - healuponly:   a copy on a server that is being drained is no good copy (nor one on a server that is OUT)
+ *   - healpickout:  ignores cmove_leaving() when transferring a damaged leader, bouncing through the leaving member
  */
 #include <inttypes.h>
 #include <pthread.h>
@@ -104,6 +105,7 @@ enum heal_mutant_kind {
     HM_HEALSKIPMOVE = 4,
     HM_HEALWAITSMOVE = 5,
     HM_HEALUPONLY = 6,
+    HM_HEALPICKOUT = 7,
 };
 static int g_mutant;
 
@@ -230,6 +232,8 @@ void cheal_start(void)
             g_mutant = HM_HEALWAITSMOVE;
         else if (!strcmp(m, "healuponly"))
             g_mutant = HM_HEALUPONLY;
+        else if (!strcmp(m, "healpickout"))
+            g_mutant = HM_HEALPICKOUT;
         if (g_mutant != HM_NONE)
             cl_say("MUTANT %s (tests only)", m);
     }
@@ -468,19 +472,22 @@ void cheal_duty(uint64_t now)
                 }
                 continue;
             }
-            /* Pick a healthy non-DAMAGED ISR member to transfer leadership to. */
+            /* Pick a healthy non-DAMAGED ISR member to transfer leadership to, avoiding the member a running move is
+             * taking out so leadership does not bounce through it (Specular's D-48; mutant healpickout). Falls back to
+             * the leaving member when it is the only healthy ISR copy (e.g. movelastgood, movelastdrain). */
+            uint32_t leaving = g_mutant == HM_HEALPICKOUT ? 0 : cmove_leaving(v->number);
             uint32_t cand = 0;
+            int best = -1;
             for (uint32_t k = 0; k < v->nrep; k++) {
                 uint32_t m = v->rep[k].node;
                 if (m == v->leader || !copy_good(v, m, 0, now))
                     continue;
                 const struct meta_member *mb = meta_member(sm, m);
-                if (mb && mb->state == META_UP) {
+                int s = 2 * (m != leaving) + (mb && mb->state == META_UP);
+                if (s > best) {
+                    best = s;
                     cand = m;
-                    break;
                 }
-                if (!cand) /* on a server that is being drained: when no other is good */
-                    cand = m;
             }
             if (cand) {
                 hv->no_cand_logged = 0;
