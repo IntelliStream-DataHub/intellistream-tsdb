@@ -289,6 +289,32 @@ timing was repeated 5 times.</p>
 <p class="more"><a class="btn" href="docs/benchmarks.html">All the benchmark charts</a></p>
 </div>
 </section>
+<section class="section" aria-labelledby="testing">
+<div class="wrap">
+<h2 id="testing">How it is tested</h2>
+<p class="intro">Durability and replication claims are only as strong as the faults thrown at them. tsdb combines
+TLA+ formal verification, Jepsen fault injection, kernel and KVM power-cut testing, mutation testing, fuzzing, and
+deterministic simulation — and turns every confirmed bug into a permanent regression test (and planted mutant where
+applicable).</p>
+<div class="features">
+<a class="feature f1" href="docs/testing.html#formal"><h3>Formal verification (TLA+)</h3><p>TLA+ safety and liveness
+models of the replication core, driver, fencing, leases, moves, and healing, searched with TLC via Specular.</p></a>
+<a class="feature f2" href="docs/testing.html#jepsen"><h3>Jepsen fault injection</h3><p>Single-node, tiered, and
+5–22 node cluster runs under kills, partitions, pauses, disk <code>EIO</code>, bit-rot, clock jumps, and
+<code>crashfs</code> power loss.</p></a>
+<a class="feature f3" href="docs/testing.html#crash"><h3>Kernel &amp; KVM power cuts</h3><p>Real <code>ext4</code> and
+<code>XFS</code> filesystems tested with <code>dm-log-writes</code> barrier replay, <code>dm-flakey</code>, and hard
+QEMU/KVM single-node and 3-VM blackouts.</p></a>
+<a class="feature f4" href="docs/testing.html#mutation"><h3>Mutation testing</h3><p>Over 70 <code>*-mutants</code>
+suites plus Jepsen and integration selftests plant real bugs in production code to prove the tests catch them.</p></a>
+<a class="feature f5" href="docs/testing.html#fuzz"><h3>Fuzzing &amp; sanitizers</h3><p>26 fuzz harnesses across
+on-disk formats and wire frames, tested across x86-64-v2/v3/v4 under ASan, UBSan, and ThreadSanitizer.</p></a>
+<a class="feature f6" href="docs/testing.html#sim"><h3>Simulators &amp; gates</h3><p>Over 1M replication seeds,
+metadata and placement soaks, over 140 C test binaries, 4 client languages, RDMA, and Pulsar fault tests.</p></a>
+</div>
+<p class="more"><a class="btn" href="docs/testing.html">How tsdb is tested, in depth</a></p>
+</div>
+</section>
 <section class="section" aria-labelledby="try">
 <div class="wrap">
 <h2 id="try">Try it</h2>

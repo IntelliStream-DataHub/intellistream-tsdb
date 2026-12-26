@@ -863,3 +863,39 @@ tsdb import --server 192.0.2.11:7070 --login admin --password-file /etc/tsdb/adm
     cluster-012.tsdbdump --volume sensors=sensors
 tsdb cluster upgrade finish 192.0.2.11:7071 --secret-file /etc/tsdb/cluster.secret
 ```
+
+## Running the test suites
+
+```sh
+# Unit, integration, server, cluster, and corpus-replay tests (io_uring and epoll)
+make test
+
+# Multi-language clients (C, Rust, Python, Java), SQL/MCP, end-to-end integration, RDMA, and Pulsar faults
+make test-clients integration-tests
+make test-rdma
+make test-pulsar-faults
+
+# Fault injection: single-node/tier Jepsen, cluster Jepsen, and their selftests
+make jepsen
+make jepsen-cluster
+make jepsen-selftest jepsen-cluster-selftest
+
+# Deterministic simulators and mutation testing
+make meta-soak place-soak
+make move-mutants place-mutants lossy-mutants
+
+# Kernel block-layer (dm-log-writes / dm-flakey) and KVM hard power-cut suites
+make crash-tools
+sudo make test-crash-block
+make test-crash-vm
+
+# On-disk format fuzzers and wire-frame fuzzer (build-fuzz/ and build-fuzz-frames/, under ASan + UBSan)
+make fuzz FUZZ_SECONDS=600
+make fuzz-frames FUZZ_SECONDS=600
+
+# Sanitizers: make asan rebuilds build/ with ASan + UBSan (run `make clean && make` before
+# returning to non-ASan targets); make tsan builds into its own build-tsan/ directory
+make asan
+make clean && make
+make tsan
+```
