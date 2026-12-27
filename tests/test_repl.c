@@ -65,6 +65,8 @@
  *               earlier learner rid never permanently silence a live instance.
  *   stale_epoch a leader ignores an ACK carrying an older epoch even when its durable end is within r->written (MUT(8)).
  *   min_change  a lower min_isr lets the answers go that waited for it, at once (MUT(73)), a higher one refuses writes.
+ *   stalled_leader_no_drop  a leader whose own WAL sync is stalled (written > durable) does not evict a heartbeating
+ *               follower caught up to r->durable; once durable advances past it, the lagging follower is evicted.
  */
 #include "repl.h"
 
@@ -2494,6 +2496,56 @@ static void promote_epoch_pick(void)
     repl_free(r);
 }
 
+static void stalled_leader_no_drop(void)
+{
+    /* A leader whose own WAL sync is stalled (written > durable) must never evict a heartbeating follower caught up
+     * to r->durable; once the leader's own durable advances past the follower, the lagging follower is evicted. */
+    static struct drv d;
+    memset(&d, 0, sizeof d);
+    fill(&d, 1, 100, 1, 1);
+    struct repl_epoch h[1] = {{.epoch = 1, .start = 1}};
+    struct repl_config c = config(0, &d);
+    c.isr_lag_ticks = 50;
+    c.idle_heartbeat_ticks = 20;
+    struct repl_durable du = {.rid = 11, .fence = 1, .floor = 100, .log_end = 100, .hist = h, .nhist = 1};
+    struct repl *r = repl_open(&c, &du);
+    struct repl_msg m = meta_msg(0, 2, 0, 0x3, 0);
+    repl_recv(r, &m);
+    drain(r, &d, NULL);
+    repl_synced(r, repl_written(r)); /* EPOCH marker at 101 durable */
+    drain(r, &d, NULL);
+    CHECK(repl_is_leader(r), "stalled_leader: not leader");
+    struct repl_msg k1 = {.type = REPL_M_ACK, .from = 1, .to = 0, .epoch = 2, .leader = -1, .durable = 101,
+                          .written = 101, .rid = 22, .resync = 1};
+    repl_recv(r, &k1);
+    drain(r, &d, NULL);
+    /* Admit position 102 on the leader, but stall its own sync so durable stays at 101. */
+    uint64_t pos = 0;
+    CHECK(repl_write(r, 1, &pos) == REPL_OK && pos == 102, "stalled_leader: write 102 failed");
+    drain(r, &d, NULL);
+    CHECK(repl_written(r) == 102 && repl_durable_end(r) == 101, "stalled_leader: unexpected ends");
+    k1.resync = 0;
+    const struct repl_action *q = NULL;
+    for (int t = 1; t <= 3 * (int)c.isr_lag_ticks && !q; t++) {
+        repl_recv(r, &k1); /* follower keeps heartbeating at match=101 == leader's durable */
+        repl_tick(r);
+        drain(r, &d, NULL);
+        q = find_act(&d, REPL_A_SEND, REPL_M_ISR_REQ);
+    }
+    CHECK(!q, "stalled leader evicted healthy follower caught up to leader's durable end");
+    /* Once the leader's own sync completes (durable=102), a follower still stuck at 101 is dropped. */
+    repl_synced(r, 102);
+    drain(r, &d, NULL);
+    for (int t = 1; t <= 2 * (int)c.isr_lag_ticks && !q; t++) {
+        repl_recv(r, &k1);
+        repl_tick(r);
+        drain(r, &d, NULL);
+        q = find_act(&d, REPL_A_SEND, REPL_M_ISR_REQ);
+    }
+    CHECK(q && q->msg.meta.isr == 0x1, "follower lagging leader's durable end was not evicted");
+    repl_free(r);
+}
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_repl", 1200);
@@ -2561,6 +2613,7 @@ int main(int argc, char **argv)
     applied_floor();
     min_change();
     promote_epoch_pick();
+    stalled_leader_no_drop();
     if (failures) {
         fprintf(stderr, "test_repl: %d scenario(s) failed\n", failures);
         return 1;

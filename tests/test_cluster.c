@@ -58696,10 +58696,12 @@ static void scen_promotefail(void)
              d0a, ctl);
     penv[0] = pe[0];
     init_disk_stall_s = 2;
+    init_isr_lag_ms = 4000; /* keep isr_lag_ms > disk_stall_s so a stalled leader's disk probe fires first, while still dropping a dead follower on vb well within the settle budget */
     for (int i = 0; i < 3; i++)
         start(i);
     init_cluster(0, 600);
     init_disk_stall_s = 0;
+    init_isr_lag_ms = 0;
     node_add(0, 1);
     node_add(0, 2);
     unsigned three = 3;

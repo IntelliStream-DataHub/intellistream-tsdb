@@ -170,7 +170,7 @@ struct repl_config {
     int min_isr;                  /* acknowledge only while the ISR has at least this many members (1, D1); the
                                    * volume's record can change it while the core runs: repl_set_min_isr */
     uint32_t isr_lag_ticks;       /* an ISR member that has not made durable what the leader had written this many
-                                     ticks ago is removed (isr_lag_ms, §6.1) */
+                                     ticks ago (bounded by the leader's own durable end) is removed (isr_lag_ms, §6.1) */
     uint32_t resend_ticks;        /* resend unanswered appends, queries, ISR requests */
     uint32_t heartbeat_ticks;     /* an empty APPEND with the commit point at least this often (§4.2: 5 ms) */
     uint32_t idle_heartbeat_ticks; /* but only this often while a peer has nothing new: no positions to send and the

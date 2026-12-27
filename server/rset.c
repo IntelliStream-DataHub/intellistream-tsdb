@@ -46,7 +46,8 @@ struct rset {
     uint64_t drop_term;            /* DROP_MEMBER: the newest Raft term heard (arg >> 8); an older one is ignored */
     int drop_nomove;               /* 1 while a non-move DROP_MEMBER (R13 fast-disk OUT) holds repl_leave */
     uint64_t drop_nomove_until_ms; /* monotonic ms lease for drop_nomove (refreshed every 1 s; auto-expires in 5 s) */
-    uint64_t drop_said;            /* the last command said: (node << 40) ^ (min_isr << 32) ^ epoch */
+    uint64_t drop_said;            /* last command key: (node << 40) ^ (min_isr << 32) ^ epoch; deduped with drop_said_ok */
+    int drop_said_ok;              /* whether drop_said was accepted (1) or refused (0) */
 };
 
 static uint64_t ms_now(void)
@@ -329,6 +330,7 @@ void rset_cmd(struct rvol *rv, const struct cluster_volcmd *c, uint32_t from)
         s->drop_nomove = 0;
         s->drop_nomove_until_ms = 0;
         s->drop_said = 0;
+        s->drop_said_ok = 0;
         return;
     }
     int idx = -1;
@@ -347,11 +349,13 @@ void rset_cmd(struct rvol *rv, const struct cluster_volcmd *c, uint32_t from)
         s->drop_nomove = nomove ? 1 : 0;
         s->drop_nomove_until_ms = nomove ? (ms_now() + 5000) : 0;
     }
+    int ok = !no && rc == REPL_OK;
     uint64_t key = (uint64_t)c->node << 40 ^ (uint64_t)min_isr << 32 ^ c->epoch;
-    if (s->drop_said == key)
+    if (s->drop_said == key && s->drop_said_ok == ok)
         return;
     s->drop_said = key;
-    if (no || rc != REPL_OK)
+    s->drop_said_ok = ok;
+    if (!ok)
         say("volume %" PRIu32 ": DROP_MEMBER of node %" PRIu32 " at epoch %" PRIu64 " from node %" PRIu32 " refused: %s",
             rv->number, c->node, c->epoch, from, no ? no : "the core refuses it");
     else

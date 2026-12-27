@@ -732,6 +732,10 @@ static void isr_check(struct repl *r)
     uint32_t isr = r->meta.isr;
     int lagged = r->now - r->lead_tick >= r->cfg.isr_lag_ticks;
     uint64_t old = lagged ? wend_at(r, r->now - r->cfg.isr_lag_ticks) : 0;
+    /* While the leader's own WAL sync is stalled (e.g. a hung disk before disk_stall_s triggers), do not evict a
+     * heartbeating follower caught up to r->durable: dropping it cannot advance commit and can leave the volume with
+     * NO_OWNER when the leader dies. Keep unclamped `old` for learner joins below. */
+    uint64_t drop_old = min64(old, r->durable);
     /* A member the promotion kept without a fence reply (most often the old leader, dead) that has not acknowledged
      * soon after the takeover goes at once, not after isr_lag: until then it holds the commit point. */
     int grace = r->cfg.unanswered_ticks && r->now - r->lead_tick >= r->cfg.unanswered_ticks && !MUT(37);
@@ -740,7 +744,7 @@ static void isr_check(struct repl *r)
             continue;
         const struct peer *p = &r->peer[i];
         if ((p->rid && p->rid != r->meta.rid[i]) ||
-            (lagged && !MUT(29) && (p->rid != r->meta.rid[i] || p->match < old)) ||
+            (lagged && !MUT(29) && (p->rid != r->meta.rid[i] || p->match < drop_old)) ||
             /* silent for isr_lag (its stream broke, or it stopped): it goes even while nothing is written, so an
              * idle volume's ISR (and min_isr) says who is there; heartbeats keep a live member heard */
             (lagged && !MUT(29) && !MUT(40) && r->now - p->last_heard >= r->cfg.isr_lag_ticks) ||
