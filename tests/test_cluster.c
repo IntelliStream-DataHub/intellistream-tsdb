@@ -14293,13 +14293,22 @@ static void scen_fwddepose(void)
         die("a write forwarded to the deposed leader %d: %s, not MOVED", L, ers(rc));
     unlink(hold[E]);
     tsdbc *cn = client(Nw);
-    nrows = 0;
-    if ((rc = tsdbc_query_raw(cn, id, 5000, 5001, count_rows, NULL)) != 0) {
+    t0 = now_ms();
+    for (;;) {
+        nrows = 0;
+        rc = tsdbc_query_raw(cn, id, 5000, 5001, count_rows, NULL);
+        if (rc == 0)
+            break;
         tsdbc_err_info ei;
         int lrc = tsdbc_last_error(cn, &ei);
+        uint8_t why = (lrc == TSDB_ERR_UNAVAILABLE && ei.nunavail) ? ei.unavail[0].reason : 0;
+        /* strict_reads requires Nw's post-promotion per-volume read lease (TSDB_WHY_UNREACHABLE until next beat). */
+        if (rc == TSDB_ERR_UNAVAILABLE && why == TSDB_WHY_UNREACHABLE && now_ms() - t0 < 10000) {
+            usleep(100000);
+            continue;
+        }
         die("a read on the new leader: %s (detail %d, nunavail %u, reason %u)", ers(rc), lrc,
-            lrc == TSDB_ERR_UNAVAILABLE ? ei.nunavail : 0,
-            lrc == TSDB_ERR_UNAVAILABLE && ei.nunavail ? ei.unavail[0].reason : 0);
+            lrc == TSDB_ERR_UNAVAILABLE ? ei.nunavail : 0, why);
     }
     tsdbc_close(cn);
     if (nrows != 0)
@@ -58748,10 +58757,13 @@ struct ackstale_buf {
     char b[];
 };
 struct ackstale_conn {
+    struct ackstale_conn *next;
     int a, b;
     pthread_mutex_t mu;
     struct ackstale_buf *h, *t;
     _Atomic int delay_me;
+    pthread_t th[3];
+    int nth;
 };
 static _Atomic int ackstale_delay_ms, ackstale_stop, ackstale_to;
 static _Atomic uint32_t ackstale_b_id;
@@ -58842,6 +58854,7 @@ static void *ackstale_in(void *p)
 static void *ackstale_accept(void *p)
 {
     int ls = (int)(intptr_t)p, one = 1;
+    struct ackstale_conn *conns = NULL;
     while (!atomic_load(&ackstale_stop)) {
         struct pollfd pfd = {.fd = ls, .events = POLLIN};
         if (poll(&pfd, 1, 50) <= 0)
@@ -58861,14 +58874,37 @@ static void *ackstale_accept(void *p)
         setsockopt(a, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         setsockopt(b, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         struct ackstale_conn *c = calloc(1, sizeof *c);
+        if (!c)
+            die("ackstale: calloc");
         c->a = a;
         c->b = b;
         pthread_mutex_init(&c->mu, NULL);
-        pthread_t t;
         void *(*f[3])(void *) = {ackstale_in, ackstale_out, ackstale_back};
-        for (int i = 0; i < 3; i++)
-            if (pthread_create(&t, NULL, f[i], c) != 0 || pthread_detach(t) != 0)
+        for (int i = 0; i < 3; i++) {
+            if (pthread_create(&c->th[i], NULL, f[i], c) != 0)
                 die("ackstale: pthread_create");
+            c->nth++;
+        }
+        c->next = conns;
+        conns = c;
+    }
+    for (struct ackstale_conn *c = conns; c; c = c->next) {
+        shutdown(c->a, SHUT_RDWR);
+        shutdown(c->b, SHUT_RDWR);
+    }
+    while (conns) {
+        struct ackstale_conn *c = conns;
+        conns = c->next;
+        for (int i = 0; i < c->nth; i++)
+            pthread_join(c->th[i], NULL);
+        for (struct ackstale_buf *q = c->h, *nx; q; q = nx) {
+            nx = q->next;
+            free(q);
+        }
+        close(c->a);
+        close(c->b);
+        pthread_mutex_destroy(&c->mu);
+        free(c);
     }
     return NULL;
 }
@@ -59041,11 +59077,11 @@ static void scen_ackstale(void)
     int nl = rows_in(L, id, 0, 8000000000000LL, 10000);
     if (nl != 100 + 10 + 3 * TAIL + 40)
         die("ackstale: expected %d rows on L, got %d", 100 + 10 + 3 * TAIL + 40, nl);
-    atomic_store(&ackstale_stop, 1);
-    close(ls);
-    pthread_join(ath, NULL);
-    printf("  ackstale: late ACK of older epoch ignored; B caught up from WAL without a snapshot (%d rows intact)\n", nl);
     stop_all();
+    atomic_store(&ackstale_stop, 1);
+    pthread_join(ath, NULL);
+    close(ls);
+    printf("  ackstale: late ACK of older epoch ignored; B caught up from WAL without a snapshot (%d rows intact)\n", nl);
 }
 
 int main(int argc, char **argv)

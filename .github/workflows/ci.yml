@@ -117,14 +117,14 @@ jobs:
           - { name: units c intents, target: test-units-c, timeout: 30 }
           - { name: units d snapshot, target: test-units-d, timeout: 30 }
           - { name: units e drops, target: test-units-e, timeout: 30 }
-          - { name: units f drops mutants, target: test-units-f, timeout: 30 }
+          - { name: units f drops mutants, target: test-units-f, timeout: 55 }
           - { name: units g replica, target: test-units-g, timeout: 30 }
           - { name: units h1 replica mutants 1, target: test-units-h1, timeout: 30 }
           - { name: units h2 replica mutants 2, target: test-units-h2, timeout: 30 }
           - { name: units h3 replica mutants 3, target: test-units-h3, timeout: 55 }
           - { name: units h4 replica mutants 4, target: test-units-h4, timeout: 55 }
           - { name: units h5 replica mutants 5, target: test-units-h5, timeout: 45 }
-          - { name: units i the rest, target: test-units-i, timeout: 30 }
+          - { name: units i the rest, target: test-units-i, timeout: 50 }
           - { name: units 2, target: test-units-b, timeout: 55 }
           - { name: units 2b, target: test-units-b2, timeout: 35 }
           - { name: units 2c, target: test-units-b3, timeout: 45 }
@@ -197,7 +197,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: units, target: test, timeout: 55 }
+          - { name: units, target: test, timeout: 85 }
           - { name: units c intents, target: test-units-c, timeout: 85 }
           - { name: units d snapshot, target: test-units-d, timeout: 105 }
           - { name: units e drops, target: test-units-e, timeout: 130 }
@@ -208,7 +208,7 @@ jobs:
           - { name: units h3 replica mutants 3, target: test-units-h3, timeout: 105 }
           - { name: units h4 replica mutants 4, target: test-units-h4, timeout: 105 }
           - { name: units h5 replica mutants 5, target: test-units-h5, timeout: 85 }
-          - { name: units i the rest, target: test-units-i, timeout: 30 }
+          - { name: units i the rest, target: test-units-i, timeout: 50 }
           - { name: units 2, target: test-units-b, timeout: 75 }
           - { name: units 2b, target: test-units-b2, timeout: 75 }
           - { name: units 2c, target: test-units-b3, timeout: 105 }

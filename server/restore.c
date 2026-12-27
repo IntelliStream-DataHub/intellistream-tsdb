@@ -1740,15 +1740,19 @@ int restore_install_vol(const char *root, uint32_t volume, const char *backup_di
         eff_p = 0;
     }
     if (rc == 0 && g_stall_file[0] && access(g_stall_file, F_OK) == 0) {
-        char hit[PATH_MAX + 8];
+        char hit[PATH_MAX + 8], tmp[PATH_MAX + 64];
         snprintf(hit, sizeof hit, "%s.hit", g_stall_file);
-        int hfd = open(hit, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        snprintf(tmp, sizeof tmp, "%s.hit.tmp.%lu.%lu", g_stall_file, (unsigned long)getpid(),
+                 (unsigned long)pthread_self());
+        int hfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (hfd >= 0) {
             char buf[32];
             int l = snprintf(buf, sizeof buf, "%" PRIu32 "\n", volume);
-            if (l > 0)
-                (void)write_all_fd(hfd, buf, (size_t)l);
-            close(hfd);
+            int ok = (l > 0 && write_all_fd(hfd, buf, (size_t)l) == 0);
+            if (close(hfd) == 0 && ok)
+                (void)rename(tmp, hit);
+            else
+                (void)unlink(tmp);
         }
         cl_say("TEST: restore_install_vol volume %" PRIu32 " stalled at %s", volume, g_stall_file);
         while (access(g_stall_file, F_OK) == 0)
