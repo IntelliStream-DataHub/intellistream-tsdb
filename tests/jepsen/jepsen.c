@@ -389,16 +389,25 @@ static bool idle_mutant_long;       /* --mutant-longnap: naps of 5 s without wat
 static int hang_problems;           /* power: a server that did not die within PULL_WAIT_S of SIGUSR2 */
 static char markpath[PATH_MAX]; /* eio: crashfs writes the path of the file it failed here */
 static char pullpath[PATH_MAX]; /* power: crashfs appends a line here for each power loss a SIGUSR2 asked for */
-static char cutpath[PATH_MAX];  /* power: crashfs appends "<pid> <start_ns> <end_ns>" per power loss */
+static char cutpath[PATH_MAX];  /* power: crashfs appends "<pid> <start_ns> <end_ns> [<e_prev_ns> <nspans> <s:e>...]" per power loss */
 static char slogpath[PATH_MAX]; /* the stderr of the server's latest start */
 static int wal_sync_ms;         /* --wal-sync-ms N: passed to tsdbd; periodic WAL sync durability window */
 static atomic_bool wal_small_only; /* hold back large writes/deletes/replaces before a cut so mt_flush does not mask periodic sync */
+
+#define CUT_WAL_SPANS_MAX 16
+typedef struct wal_span {
+    int64_t s, e;
+} wal_span;
 
 typedef struct power_cut {
     pid_t pid;
     int64_t start_ns; /* monotonic time when power_loss() began (before rollback) or SIGKILL was sent */
     int64_t cut_ns;   /* monotonic time stamped right before _exit(99) or SIGKILL (reads completing before this ran on the old server) */
     int64_t dead_ns;  /* monotonic time recorded right after waitpid confirms exit */
+    int64_t e_prev_ns; /* end of the second-to-last completed WAL fdatasync before cut (0 if <2 completed) */
+    uint32_t nspans;
+    bool has_wal_io;
+    wal_span spans[CUT_WAL_SPANS_MAX];
 } power_cut;
 static pthread_mutex_t cut_mu = PTHREAD_MUTEX_INITIALIZER;
 static power_cut *reaped_cuts;
@@ -4879,17 +4888,19 @@ static void tier_single_copy_tick(uint64_t r)
  * returned) its own. A planted sleep that looked at `stop` alone outlasted an outage run by 210 s and failed it as stuck. */
 static bool nem_time_up(void) { return atomic_load(&stop) || atomic_load(&nem_stop); }
 
-static int wal_sync_slack_ms(void)
+static int wal_sync_slack_ms(bool has_wal_io)
 {
-    /* Scheduling and fsync jitter under crashfs on shared CI runners has been observed to reach 180.4 ms before a
-     * cut with wal_sync_ms=10 (crashfs serializes all real_fsync/real_fdatasync calls across flusher, merge, and
-     * walsync threads under a single global mutex). A 300 ms floor absorbs virtualized fsync spikes while still
-     * leaving >680 ms margin to catch the 100x-late (1000 ms) selftest. */
+    /* Under crashfs (has_wal_io), time spent inside WAL write/fdatasync/close calls (including contention on
+     * crashfs's global lock behind concurrent part/dir fsyncs) is subtracted via the cut's recorded WAL I/O spans
+     * and writes older than e_prev_ns are checked with zero slack, so 150 ms covers CPU scheduling jitter only.
+     * Without crashfs (kill), raw wall-clock age includes any real fdatasync stall so keep a 300 ms floor. */
+    int lo = has_wal_io ? 150 : 300;
+    int hi = has_wal_io ? 250 : 350;
     int s = wal_sync_ms / 2;
-    if (s < 300)
-        s = 300;
-    if (s > 350)
-        s = 350;
+    if (s < lo)
+        s = lo;
+    if (s > hi)
+        s = hi;
     return s;
 }
 
@@ -4947,7 +4958,7 @@ static void *nemesis_thread(void *arg)
              * out from under walsync_main's periodic sync timer right before the cut lands. Keep at least the
              * periodic loss window (wal_sync_ms + slack_ms) plus 200 ms of quiet small-only writes so a late sync
              * is always exposed past the window. */
-            int slack_ms = wal_sync_slack_ms();
+            int slack_ms = wal_sync_slack_ms(!strcmp(nemesis, "power") && crashfs != NULL);
             useconds_t min_quiet_us = (useconds_t)(wal_sync_ms + slack_ms + 200) * 1000u;
             useconds_t quiet_us = total_us / 2;
             if (quiet_us < min_quiet_us)
@@ -5725,20 +5736,45 @@ static void load_cuts(power_cut **out, size_t *nout)
         pid_t pid;
         int64_t start_ns;
         int64_t cut_ns;
+        int64_t e_prev_ns;
+        uint32_t nspans;
+        bool has_wal_io;
+        wal_span spans[CUT_WAL_SPANS_MAX];
         bool used;
     } *fc = NULL;
     size_t nfc = 0, fcap = 0;
     FILE *f = fopen(cutpath, "r");
     if (f) {
-        char buf[128];
+        char buf[1024];
         while (fgets(buf, sizeof buf, f)) {
             int pid = 0;
-            long long t1 = 0, t2 = 0;
-            int k = sscanf(buf, "%d %lld %lld", &pid, &t1, &t2);
+            long long t1 = 0, t2 = 0, eprev = 0;
+            unsigned nsp = 0;
+            int off = 0;
+            int k = sscanf(buf, "%d %lld %lld%n", &pid, &t1, &t2, &off);
             if (k < 2)
                 continue;
             if (k == 2)
                 t2 = t1;
+            struct file_cut rec = {
+                .pid = (pid_t)pid, .start_ns = (int64_t)t1, .cut_ns = (int64_t)t2, .used = false};
+            if (k >= 3 && off > 0) {
+                int off2 = 0;
+                if (sscanf(buf + off, " %lld %u%n", &eprev, &nsp, &off2) == 2) {
+                    rec.has_wal_io = true;
+                    rec.e_prev_ns = (int64_t)eprev;
+                    const char *p = buf + off + off2;
+                    for (unsigned i = 0; i < nsp && rec.nspans < CUT_WAL_SPANS_MAX; i++) {
+                        long long s0 = 0, e0 = 0;
+                        int adv = 0;
+                        if (sscanf(p, " %lld:%lld%n", &s0, &e0, &adv) != 2 || adv <= 0)
+                            break;
+                        if (s0 > 0 && e0 > s0)
+                            rec.spans[rec.nspans++] = (wal_span){.s = (int64_t)s0, .e = (int64_t)e0};
+                        p += adv;
+                    }
+                }
+            }
             if (nfc == fcap) {
                 size_t ncap = fcap ? fcap * 2 : 64;
                 struct file_cut *na = realloc(fc, ncap * sizeof *na);
@@ -5751,7 +5787,7 @@ static void load_cuts(power_cut **out, size_t *nout)
                 fc = na;
                 fcap = ncap;
             }
-            fc[nfc++] = (struct file_cut){.pid = (pid_t)pid, .start_ns = (int64_t)t1, .cut_ns = (int64_t)t2, .used = false};
+            fc[nfc++] = rec;
         }
         fclose(f);
     }
@@ -5775,6 +5811,11 @@ static void load_cuts(power_cut **out, size_t *nout)
             if (!fc[j].used && fc[j].pid == a[i].pid && fc[j].cut_ns > prev_dead && fc[j].cut_ns <= a[i].dead_ns) {
                 a[i].start_ns = fc[j].start_ns;
                 a[i].cut_ns = fc[j].cut_ns;
+                a[i].e_prev_ns = fc[j].e_prev_ns;
+                a[i].nspans = fc[j].nspans;
+                a[i].has_wal_io = fc[j].has_wal_io;
+                if (fc[j].nspans)
+                    memcpy(a[i].spans, fc[j].spans, fc[j].nspans * sizeof a[i].spans[0]);
                 fc[j].used = true;
                 break;
             }
@@ -5783,6 +5824,22 @@ static void load_cuts(power_cut **out, size_t *nout)
     free(fc);
     *out = a;
     *nout = n;
+}
+
+static int64_t wal_io_overlap_ns(const power_cut *c, int64_t lo, int64_t hi)
+{
+    if (!c->has_wal_io || c->nspans == 0 || hi <= lo)
+        return 0;
+    int64_t tot = 0, prev_e = lo;
+    for (uint32_t i = 0; i < c->nspans; i++) {
+        int64_t s = c->spans[i].s > prev_e ? c->spans[i].s : prev_e;
+        int64_t e = c->spans[i].e < hi ? c->spans[i].e : hi;
+        if (e > s) {
+            tot += e - s;
+            prev_e = e;
+        }
+    }
+    return tot;
 }
 
 /* True if write starting at `w_invoke` to key `k` of series `s` may have been settled into a .ec part retired by a
@@ -6067,8 +6124,9 @@ static int check(const uint32_t *final)
     uint64_t durable_before_cut = 0, window_acked = 0;
     if (wal_sync_ms > 0) {
         load_cuts(&cuts, &ncuts);
-        slack_ms = wal_sync_slack_ms();
-        int64_t win_ns = (int64_t)(wal_sync_ms + slack_ms) * 1000000LL;
+        slack_ms = wal_sync_slack_ms(!strcmp(nemesis, "power") && crashfs != NULL);
+        int64_t io_win_ns = (int64_t)(wal_sync_ms + wal_sync_slack_ms(true)) * 1000000LL;
+        int64_t raw_win_ns = (int64_t)(wal_sync_ms + wal_sync_slack_ms(false)) * 1000000LL;
         for (uint32_t w = 1; w < nw; w++) {
             if (eff_time[w] == INT64_MAX || ncuts == 0)
                 continue;
@@ -6087,7 +6145,23 @@ static int check(const uint32_t *final)
                  * stop when rollback() begins while in-memory WAL writes may still reply until cut_ns. */
                 bool wal_buffered = (writes[w].kind == W_INSERT && writes[w].nkeys < WAL_MAX_BATCH_ROWS) ||
                                     (writes[w].kind == W_NULL && (writes[w].hi - writes[w].lo) < WAL_MAX_BATCH_ROWS);
-                if (wal_buffered && cuts[lo].start_ns - eff_time[w] <= win_ns) {
+                bool in_window = false;
+                if (wal_buffered) {
+                    int64_t age_ns = cuts[lo].start_ns - eff_time[w];
+                    if (cuts[lo].has_wal_io) {
+                        /* Durability (0 slack): once a second WAL fdatasync completed after eff_time[w], w was
+                         * included in that sync's buffer swap and made durable, so it must survive.
+                         * Cadence: subtract time spent inside WAL write/fdatasync calls (including crashfs lock
+                         * contention behind concurrent part/dir fsyncs) before comparing against wal_sync_ms+slack. */
+                        bool past_prev = cuts[lo].e_prev_ns > 0 && eff_time[w] < cuts[lo].e_prev_ns;
+                        int64_t io_ns = wal_io_overlap_ns(&cuts[lo], eff_time[w], cuts[lo].start_ns);
+                        int64_t non_io_ns = age_ns > io_ns ? age_ns - io_ns : 0;
+                        in_window = !past_prev && non_io_ns <= io_win_ns;
+                    } else {
+                        in_window = age_ns <= raw_win_ns;
+                    }
+                }
+                if (in_window) {
                     cuttable[w] = true;
                     start_at[w] = cuts[lo].start_ns;
                     cut_at[w] = cuts[lo].cut_ns;

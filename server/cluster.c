@@ -1704,9 +1704,12 @@ static void fail_stop(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
+    flockfile(stderr);
     fputs("tsdbd: cluster: ", stderr);
     vfprintf(stderr, fmt, ap);
     fputs(": stopping (fail-stop)\n", stderr);
+    fflush(stderr);
+    funlockfile(stderr);
     va_end(ap);
     fail_stop_gasp();
     _exit(1);
@@ -1729,9 +1732,11 @@ static void say(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
+    flockfile(stderr);
     fputs("tsdbd: cluster: ", stderr);
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
+    funlockfile(stderr);
     va_end(ap);
 }
 

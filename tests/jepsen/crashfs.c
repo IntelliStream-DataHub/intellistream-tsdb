@@ -275,7 +275,9 @@ static struct { /* CRASHFS_MD_TARGET */
 static char lying_dir[PATH_MAX]; /* a directory whose syncs lie after the error */
 static char mark[PATH_MAX], eio_only[64], eio_on[16], eio_dir[PATH_MAX], exit_mark[PATH_MAX];
 static unsigned mark_slow_ms; /* CRASHFS_MARK_SLOW_MS: the mark file is created this long before its line is written (a thread that waits for a CPU does the same) */
+static unsigned sync_delay_ms; /* CRASHFS_SYNC_DELAY_MS: test-only delay injected into non-WAL fsyncs under lock */
 static char *fdpath[MAX_FDS];
+static uint8_t fd_wal[MAX_FDS]; /* 1 when fdpath[fd] names a wal_*.log file (atomic for pre-lock reads) */
 /* the file a tracked descriptor was opened on (round 14). A descriptor closed by a call the shim does not see (closedir
  * of a dup'ed directory descriptor; fclose) leaves its entry behind, and the next socket, pipe or eventfd of that number
  * would be taken for the file: a worker's wake-up write failed "on the directory" with EIO, the server went on, and the
@@ -338,8 +340,124 @@ REAL(posix_fadvise);
 static volatile sig_atomic_t power_losing; /* the power loss is rolling files back: another thread that reads a mapping of one gets SIGBUS */
 static volatile sig_atomic_t usr2_seen; /* only a SIGUSR2 sets it: the power loss line says so (jepsen counts the nemesis's own) */
 static char pull_file[PATH_MAX];        /* $CRASHFS_PULL_FILE: a line per power loss that a SIGUSR2 asked for, written by the shim */
-static char cut_file[PATH_MAX];         /* $CRASHFS_CUT_FILE: "<pid> <mono_ns>\n" per power loss, for wal_sync_ms window checks */
+static char cut_file[PATH_MAX];         /* $CRASHFS_CUT_FILE: "<pid> <start_ns> <end_ns> [<e_prev_ns> <nspans> <s:e>...]\n" per power loss */
 static int ignore_usr2;                 /* $CRASHFS_IGNORE_USR2: 1: a shim that does not honour the pull, 2: one that honours it and does not log it (jepsen's self-test of its count) */
+
+#define WAL_INFLIGHT_MAX 8
+#define WAL_SPAN_MAX 16
+struct wal_io_span {
+    int64_t s, e;
+};
+static int64_t wal_inflight_ns[WAL_INFLIGHT_MAX];
+static struct wal_io_span wal_spans[WAL_SPAN_MAX];
+static size_t wal_nspans;
+static int64_t wal_sync_last_ns, wal_sync_prev_ns;
+static int64_t cut_e_prev_ns;
+static struct wal_io_span cut_spans[WAL_SPAN_MAX + WAL_INFLIGHT_MAX];
+static size_t cut_nspans;
+static int cut_wal_ready;
+
+static uint8_t is_wal_log_path(const char *p)
+{
+    if (!p)
+        return 0;
+    const char *base = strrchr(p, '/');
+    base = base ? base + 1 : p;
+    size_t len = strlen(base);
+    return (len > 8 && strncmp(base, "wal_", 4) == 0 && strcmp(base + len - 4, ".log") == 0) ? 1 : 0;
+}
+
+static int64_t crash_mono_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static int wal_io_enter(int fd, int64_t *t0_out)
+{
+    *t0_out = 0;
+    if (!cut_file[0] || fd < 0 || fd >= MAX_FDS || !__atomic_load_n(&fd_wal[fd], __ATOMIC_ACQUIRE))
+        return -1;
+    int64_t t0 = crash_mono_ns();
+    if (t0 <= 0)
+        return -1;
+    *t0_out = t0;
+    for (int i = 0; i < WAL_INFLIGHT_MAX; i++) {
+        int64_t zero = 0;
+        if (__atomic_compare_exchange_n(&wal_inflight_ns[i], &zero, t0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return i;
+    }
+    return -1;
+}
+
+static void wal_span_record_locked(int64_t s, int64_t e)
+{
+    if (s <= 0 || e <= s)
+        return;
+    if (wal_nspans > 0 && s <= wal_spans[wal_nspans - 1].e) {
+        if (s < wal_spans[wal_nspans - 1].s)
+            wal_spans[wal_nspans - 1].s = s;
+        if (e > wal_spans[wal_nspans - 1].e)
+            wal_spans[wal_nspans - 1].e = e;
+        return;
+    }
+    if (wal_nspans == WAL_SPAN_MAX) {
+        memmove(&wal_spans[0], &wal_spans[1], (WAL_SPAN_MAX - 1) * sizeof wal_spans[0]);
+        wal_nspans--;
+    }
+    wal_spans[wal_nspans++] = (struct wal_io_span){.s = s, .e = e};
+}
+
+static void wal_io_leave_locked(int slot, int64_t t0, int64_t t1)
+{
+    if (slot >= 0)
+        __atomic_store_n(&wal_inflight_ns[slot], 0, __ATOMIC_RELEASE);
+    if (t0 > 0 && t1 > t0)
+        wal_span_record_locked(t0, t1);
+}
+
+static void wal_cut_freeze_locked(int64_t start_ns)
+{
+    if (!cut_file[0])
+        return;
+    size_t m = 0;
+    for (size_t i = 0; i < wal_nspans && m < WAL_SPAN_MAX; i++)
+        cut_spans[m++] = wal_spans[i];
+    for (int i = 0; i < WAL_INFLIGHT_MAX && m < WAL_SPAN_MAX + WAL_INFLIGHT_MAX; i++) {
+        int64_t t0 = __atomic_load_n(&wal_inflight_ns[i], __ATOMIC_ACQUIRE);
+        if (t0 > 0 && start_ns > t0)
+            cut_spans[m++] = (struct wal_io_span){.s = t0, .e = start_ns};
+    }
+    for (size_t i = 1; i < m; i++) {
+        struct wal_io_span cur = cut_spans[i];
+        size_t j = i;
+        while (j > 0 && cut_spans[j - 1].s > cur.s) {
+            cut_spans[j] = cut_spans[j - 1];
+            j--;
+        }
+        cut_spans[j] = cur;
+    }
+    size_t out = 0;
+    for (size_t i = 0; i < m; i++) {
+        if (cut_spans[i].s <= 0 || cut_spans[i].e <= cut_spans[i].s)
+            continue;
+        if (out > 0 && cut_spans[i].s <= cut_spans[out - 1].e) {
+            if (cut_spans[i].e > cut_spans[out - 1].e)
+                cut_spans[out - 1].e = cut_spans[i].e;
+        } else {
+            cut_spans[out++] = cut_spans[i];
+        }
+    }
+    if (out > WAL_SPAN_MAX) {
+        memmove(&cut_spans[0], &cut_spans[out - WAL_SPAN_MAX], WAL_SPAN_MAX * sizeof cut_spans[0]);
+        out = WAL_SPAN_MAX;
+    }
+    cut_e_prev_ns = wal_sync_prev_ns;
+    cut_nspans = out;
+    __atomic_store_n(&cut_wal_ready, 1, __ATOMIC_RELEASE);
+}
 
 /* The harness's proof of a plug it pulled is written where the signal is delivered, not where the process dies of it: a loss
  * drawn by the shim's own odds on another thread can win the race to the exit (the signal arriving while that loss is rolling
@@ -567,6 +685,8 @@ __attribute__((constructor)) static void init(void)
         snprintf(pull_file, sizeof pull_file, "%s", getenv("CRASHFS_PULL_FILE"));
     if (getenv("CRASHFS_CUT_FILE"))
         snprintf(cut_file, sizeof cut_file, "%s", getenv("CRASHFS_CUT_FILE"));
+    if (getenv("CRASHFS_SYNC_DELAY_MS"))
+        sync_delay_ms = (unsigned)atoi(getenv("CRASHFS_SYNC_DELAY_MS"));
     ignore_usr2 = getenv("CRASHFS_IGNORE_USR2") ? atoi(getenv("CRASHFS_IGNORE_USR2")) : 0;
     signal(SIGUSR2, on_usr2);
     signal(SIGBUS, on_bus);
@@ -1878,7 +1998,7 @@ static void log_cut_time(void)
     int64_t start_ns = __atomic_load_n(&cut_start_ns, __ATOMIC_ACQUIRE);
     if (start_ns == 0 || start_ns > end_ns)
         start_ns = end_ns;
-    char line[96];
+    char line[1024];
     int n = 0;
     long pid = (long)getpid();
     if (pid < 0)
@@ -1888,6 +2008,20 @@ static void log_cut_time(void)
     append_i64(line, &n, start_ns);
     line[n++] = ' ';
     append_i64(line, &n, end_ns);
+    if (__atomic_load_n(&cut_wal_ready, __ATOMIC_ACQUIRE)) {
+        line[n++] = ' ';
+        append_i64(line, &n, cut_e_prev_ns);
+        size_t avail = sizeof line > (size_t)n + 32 ? (sizeof line - (size_t)n - 32) / 48 : 0;
+        size_t fit = cut_nspans < avail ? cut_nspans : avail;
+        line[n++] = ' ';
+        append_i64(line, &n, (int64_t)fit);
+        for (size_t i = cut_nspans - fit; i < cut_nspans && n + 48 < (int)sizeof line; i++) {
+            line[n++] = ' ';
+            append_i64(line, &n, cut_spans[i].s);
+            line[n++] = ':';
+            append_i64(line, &n, cut_spans[i].e);
+        }
+    }
     line[n++] = '\n';
     int cfd = (int)syscall(SYS_openat, AT_FDCWD, cut_file, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (cfd >= 0) {
@@ -1924,10 +2058,12 @@ static void on_bus(int sig)
 __attribute__((noreturn)) static void power_loss(void)
 {
     struct timespec start_ts;
+    int64_t start_ns = 0;
     if (clock_gettime(CLOCK_MONOTONIC, &start_ts) == 0) {
-        int64_t t = (int64_t)start_ts.tv_sec * 1000000000LL + start_ts.tv_nsec;
-        __atomic_store_n(&cut_start_ns, t ? t : 1, __ATOMIC_RELAXED);
+        start_ns = (int64_t)start_ts.tv_sec * 1000000000LL + start_ts.tv_nsec;
+        __atomic_store_n(&cut_start_ns, start_ns ? start_ns : 1, __ATOMIC_RELAXED);
     }
+    wal_cut_freeze_locked(start_ns);
     __atomic_store_n(&power_losing, 1, __ATOMIC_RELEASE);
     rollback();
     char msg[200];
@@ -2513,11 +2649,14 @@ static void md_read(int fd, void *buf, size_t r, off_t off)
 
 static void fd_clear_locked(int fd)
 {
-    if (fd >= 0 && fd < MAX_FDS && fdpath[fd]) {
-        free(fdpath[fd]);
-        fdpath[fd] = NULL;
-        while (max_fd > 0 && !fdpath[max_fd - 1])
-            max_fd--;
+    if (fd >= 0 && fd < MAX_FDS) {
+        __atomic_store_n(&fd_wal[fd], 0, __ATOMIC_RELEASE);
+        if (fdpath[fd]) {
+            free(fdpath[fd]);
+            fdpath[fd] = NULL;
+            while (max_fd > 0 && !fdpath[max_fd - 1])
+                max_fd--;
+        }
     }
 }
 
@@ -2537,6 +2676,7 @@ static void fd_set_locked(int fd, const char *path, dev_t dev, ino_t ino)
     }
     free(fdpath[fd]);
     fdpath[fd] = path ? strdup(path) : NULL;
+    __atomic_store_n(&fd_wal[fd], is_wal_log_path(fdpath[fd]), __ATOMIC_RELEASE);
     fddev[fd] = dev;
     fdino[fd] = ino;
     if (fdpath[fd]) {
@@ -2791,11 +2931,14 @@ ssize_t write(int fd, const void *buf, size_t n)
         ssize_t r;
         return md_maybe_write(fd, buf, n, -1, false, &r) ? r : real_write(fd, buf, n);
     }
+    int64_t wal_t0 = 0;
+    int wal_slot = wal_io_enter(fd, &wal_t0);
     pthread_mutex_lock(&lock);
     maybe_crash();
     if (eio_now(fd, "write")) {
         if (n > 1 && real_write(fd, buf, n / 2) < 0) { /* a torn record */
         }
+        wal_io_leave_locked(wal_slot, wal_t0, wal_t0 ? crash_mono_ns() : 0);
         pthread_mutex_unlock(&lock);
         errno = EIO;
         return -1;
@@ -2803,6 +2946,7 @@ ssize_t write(int fd, const void *buf, size_t n)
     ssize_t r = real_write(fd, buf, n); /* tsdb only appends with write() */
     if (lie_pages && r > 0)
         relit_note(file_of_fd(fd), lseek(fd, 0, SEEK_CUR) - r, r);
+    wal_io_leave_locked(wal_slot, wal_t0, wal_t0 ? crash_mono_ns() : 0);
     pthread_mutex_unlock(&lock);
     return r;
 }
@@ -2815,6 +2959,8 @@ ssize_t pwrite(int fd, const void *buf, size_t n, off_t off)
         ssize_t r;
         return md_maybe_write(fd, buf, n, off, true, &r) ? r : real_pwrite(fd, buf, n, off);
     }
+    int64_t wal_t0 = 0;
+    int wal_slot = wal_io_enter(fd, &wal_t0);
     pthread_mutex_lock(&lock);
     maybe_crash();
     file *f = file_of_fd(fd);
@@ -2835,6 +2981,7 @@ ssize_t pwrite(int fd, const void *buf, size_t n, off_t off)
     }
     if (!fail && r > 0)
         relit_note(f, off, r);
+    wal_io_leave_locked(wal_slot, wal_t0, wal_t0 ? crash_mono_ns() : 0);
     pthread_mutex_unlock(&lock);
     if (fail) {
         errno = EIO;
@@ -3012,18 +3159,30 @@ static int do_sync(int fd, bool data_only)
 {
     if (!fd_tracked(fd) || md_mode)
         return data_only ? real_fdatasync(fd) : real_fsync(fd);
+    int64_t wal_t0 = 0;
+    int wal_slot = wal_io_enter(fd, &wal_t0);
     pthread_mutex_lock(&lock);
     maybe_crash();
     if (eio_now(fd, data_only ? "fdatasync" : "fsync")) { /* the pages are dropped: nothing becomes durable */
+        wal_io_leave_locked(wal_slot, wal_t0, wal_t0 ? crash_mono_ns() : 0);
         pthread_mutex_unlock(&lock);
         errno = EIO;
         return -1;
     }
+    if (sync_delay_ms > 0 && ops > warmup && !is_wal_log_path(fdpath[fd])) {
+        struct timespec req = {.tv_sec = (time_t)(sync_delay_ms / 1000),
+                               .tv_nsec = (long)((sync_delay_ms % 1000) * 1000000u)};
+        while (nanosleep(&req, &req) != 0 && errno == EINTR)
+            ;
+    }
     int r = data_only ? real_fdatasync(fd) : real_fsync(fd);
+    int64_t sync_end = wal_t0 ? crash_mono_ns() : 0;
     if (r == 0) {
         struct stat st;
-        if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        bool have_st = fstat(fd, &st) == 0;
+        if (have_st && S_ISDIR(st.st_mode)) {
             if (lying_dir[0] && !strcmp(lying_dir, fdpath[fd])) {
+                wal_io_leave_locked(wal_slot, wal_t0, sync_end);
                 pthread_mutex_unlock(&lock);
                 return 0;
             }
@@ -3044,18 +3203,27 @@ static int do_sync(int fd, bool data_only)
                 if (!strcmp(fdir, fdpath[fd]))
                     tsave_drop(&files[i]);
             }
-        } else {
+        } else if (have_st) {
             file *f = file_of_fd(fd);
             if (f && !f->lying) {
+                off_t prev_dur = f->durable;
                 f->durable = st.st_size;
                 f->ndirty = 0;
                 f->nold = 0;
                 tsave_drop(f); /* the truncation and the new content are durable */
+                if (is_wal_log_path(fdpath[fd]) && st.st_size > prev_dur) {
+                    int64_t t1 = sync_end ? sync_end : crash_mono_ns();
+                    if (t1 > 0) {
+                        wal_sync_prev_ns = wal_sync_last_ns;
+                        wal_sync_last_ns = t1;
+                    }
+                }
             } else if (f) {
                 relit_sync(f, fd, st.st_size);
             }
         }
     }
+    wal_io_leave_locked(wal_slot, wal_t0, sync_end);
     pthread_mutex_unlock(&lock);
     return r;
 }
@@ -3179,6 +3347,7 @@ static int do_rename(int ofd, const char *oldp, int nfd, const char *newp, bool 
                     if (n) {
                         free(fdpath[fd]);
                         fdpath[fd] = n;
+                        __atomic_store_n(&fd_wal[fd], is_wal_log_path(n), __ATOMIC_RELEASE);
                     }
                 }
         }
@@ -3201,6 +3370,7 @@ static int do_rename(int ofd, const char *oldp, int nfd, const char *newp, bool 
                 if (n) {
                     free(fdpath[fd]);
                     fdpath[fd] = n;
+                    __atomic_store_n(&fd_wal[fd], is_wal_log_path(n), __ATOMIC_RELEASE);
                 }
             }
         }
@@ -3412,6 +3582,8 @@ int close(int fd)
     if (fd >= 0 && fd < MAX_FDS && fdpath[fd]) {
         struct stat st;
         bool gone = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 0;
+        int64_t wal_t0 = 0;
+        int wal_slot = wal_io_enter(fd, &wal_t0);
         pthread_mutex_lock(&lock);
         fd_clear_locked(fd);
         for (int k = 0; gone && k < max_fd; k++)
@@ -3419,6 +3591,7 @@ int close(int fd)
                 gone = false;
         if (gone)
             record_drop(st.st_dev, st.st_ino);
+        wal_io_leave_locked(wal_slot, wal_t0, wal_t0 ? crash_mono_ns() : 0);
         pthread_mutex_unlock(&lock);
     }
     return real_close(fd);
