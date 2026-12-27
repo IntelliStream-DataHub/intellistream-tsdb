@@ -1624,6 +1624,7 @@ uint64_t repl_written(const struct repl *r) { return r->written; }
 uint64_t repl_durable_end(const struct repl *r) { return r->durable; }
 uint64_t repl_applied(const struct repl *r) { return r->applied; }
 uint64_t repl_commit(const struct repl *r) { return r->commit; }
+uint64_t repl_commit_epoch(const struct repl *r) { return r->commit ? epoch_at(r, r->commit) : 0; }
 
 uint64_t repl_peer_match(const struct repl *r, int idx)
 {
@@ -1711,7 +1712,9 @@ int repl_meta_promote_to(struct repl_vmeta *m, uint64_t basis_epoch, uint64_t ba
         isr |= 1u << node;
         if (node == target)
             tbest = i;
-        if (best < 0 || r[i].durable > r[best].durable || (r[i].durable == r[best].durable && node < r[best].node))
+        if (best < 0 || r[i].last_epoch > r[best].last_epoch ||
+            (r[i].last_epoch == r[best].last_epoch &&
+             (r[i].durable > r[best].durable || (r[i].durable == r[best].durable && node < r[best].node))))
             best = i;
     }
     /* A planned transfer: the target or nobody (its reply must show the end the old leader drained to) */

@@ -931,15 +931,15 @@ CLUSTER_SCEN_1 := secret relay initcrash dirsync exitthreads install reseed torn
     powersnap life copyback voterstale snapmove dirsyncshared installshared powervote pendshared copyfault volumes \
     volrefuse snapversion links fwdlinks replicate replindet replfail replflip replepoch repldesc drvcheck replmeta replbulk failover failoverhb failoverkeep manyepochs fencecrash \
     promotecrash deposecrash pause promoteslow openread openreadlead
-CLUSTER_SCEN_2 := jointpause loopstall leasestale staleraft resign refused cut cuthold deposetail lateappend readdepose oneway oneway2 grantlate leaseterm leadlate faultback faultraft ownlease downlease oldfault cutstuck silentlead openlease openfeed openspin openspin2 openspin3 manystuck \
-    noowner forceheld forcedown forceback forcestale isr topology copyhold movedself route forward fwdseries fwdseriesstrict fwdlease fwddepose \
+CLUSTER_SCEN_2 := jointpause loopstall leasestale staleraft resign refused cut cuthold deadshrink deposetail lateappend readdepose oneway oneway2 grantlate leaseterm leadlate faultback faultraft ownlease downlease oldfault cutstuck silentlead openlease openfeed openspin openspin2 openspin3 manystuck \
+    noowner forcedepoch forceheld forcedown forceback forcestale isr topology copyhold movedself route forward fwdseries fwdseriesstrict fwdlease fwddepose \
     fwdload fwdqcap viabench ccstress minisr minisrconv closegone writersync shipstall keepcap snapxfer snaplarge snapnospace \
     snapbusy snapsrckill snaplost snapstall rejoin rejoinsteady rejoinslow tickwall rejoinlate keepfloor \
     reopenhold promoteunstaged idxoom promotefail ackstale backpressure stallstop inboxshared idleseal chunksrv ecadd margins copycaught
 CLUSTER_SCEN_3 := ecbasic ecopendown ecdepose ecslow ec16 ec8 ecgc ecdegraded unsettle reencode reencodesum redund r4stubs r9stubs opening failgasp faultreason addreplica setnext addswitch removereplica removeindex removedown setstale setchurn resetlost setcutoff \
     volcmd transfer transferslow transferlag transferhold transfergrant transferadmin transferstale \
     transfermarkers transferkill transferraftkill transferraftdrain balance balancetwo balancecut balancehb \
-    snapcatch snaprefused snapkill snappower snapfence snapdiverged divergeack divergeheld divergeset divergefence refusedfence addsnap classfailover removesnap removeinst removeagain move movelag \
+    snapcatch snaprefused snapkill snappower snapfence snapdiverged divergeack divergeheld divergeset divergefence refusedfence snaprefusedack addsnap classfailover removesnap removeinst removeagain move movelag \
     moveleader moverep0 moveraft movekill movecancel moveforget movecanceldead movecancelfault movefault resetfault badserver movedamaged movethirddead movethirdfault movethirddamaged movelastgood movelastmin movelastdrain movecanceldrain movelastout movedrainmin movedrainthird moveoutmin \
     movecancelmin movecancelforce moveresumeleave moveresume1 movecancelleave moveresetleave moveleadflap moveprefflap moveold ackdurable writerfail writerfailq writerfailcommit diverged \
     writerdepose lease hungloop leasedown leasequorum hardslot repcheck rdma openfast
@@ -1706,7 +1706,7 @@ repld-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb $(B)/libcrashfs.so $(if $(
 	    refusedsilent feedbymgr divergeisr snapnoverify snapsamelink snapnospacecheck snapsrcpromoting snapnosrcmax snapsharedmax \
 	    snapnodonebits snapmakedown snapnowaitdone snapnostale snapnostall snapnosrcdown \
 	    snapstalekeep snapinstallstale snapservebeforeopen snapkeepdiverged snapsetnodefer snapclosekeep removeinst unnamedonce \
-	    snapdropafter snapnoendafter snapnofence snapdivlogend snapdivold snapdeadepoch stampdeposed appendanyleader heldanyleader heldanymember heldnorecheck heldearly snapnoheld snapstopnostall snapsetfrozen stopfencemute refusedfencemute minisrkept snapnoleftovers noenginepath installhbok replaystartlog nomsgcheck nometarefuse bulkframes \
+	    snapdropafter snapnoendafter snapnofence snapdivlogend snapdivold snapdeadepoch stampdeposed appendanyleader heldanyleader heldanymember heldnorecheck heldearly snapnoheld snapstopnostall snapsetfrozen stopfencemute refusedfencemute snaprefusedold minisrkept snapnoleftovers noenginepath installhbok replaystartlog nomsgcheck nometarefuse bulkframes \
 	    metafenceonly noepochbound nodescepoch nodesccmp checknocmp checkshort checklate downnocap keepafterout shipdead \
 	    promotekeepunstaged idxoomignore idxreadignore$(if $(EC_OBJ), promotefailedwriter) ackstalepeer
 # r9-retain: DOWN/held retention budget mutants (server/retain.c, server/repld.c; tests/repld_mutants.sh)

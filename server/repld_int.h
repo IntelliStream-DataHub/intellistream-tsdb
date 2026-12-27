@@ -307,7 +307,9 @@ enum {
     RM_IDXOOMIGNORE,     /* CR-D-28: failed realloc in idx_push returns silently, merging records and cutting acked rows */
     RM_PROMOTEFAILEDWRITER, /* CR-D-25: promotion sets M_WRITER without checking rv->failed after engine swap */
     RM_ACKSTALEPEER,     /* CR-D-27: handle() updates rv->peer[] from rejected/stale ACKs and promotion keeps old peers */
-    RM_IDXREADIGNORE     /* CR-D-28: index_log() swallows replica_read() I/O/OOM/corrupt errors, leaving a partial index */
+    RM_IDXREADIGNORE,    /* CR-D-28: index_log() swallows replica_read() I/O/OOM/corrupt errors, leaving a partial index */
+    RM_SNAPREFUSEDOLD    /* rsnap.c + snapinst_run.c: a refused-at-open copy (no driver) skips the on-disk log-end
+                          * check and installs a snapshot older than what it acknowledged under the same rid (CR-4) */
 };
 
 enum { FI_REC = 1, FI_EPOCH, FI_DESC }; /* TSDB_REPLD_TEST=flipin[=epoch|desc] (repld.c flip_received) */

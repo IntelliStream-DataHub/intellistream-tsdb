@@ -4972,3 +4972,144 @@ size_t replica_test_ndrops(eng *db)
     pthread_mutex_unlock(&rp->mu);
     return n;
 }
+
+int replica_disk_log_end(const char *vdir, const struct replfile_state *st, uint64_t *pos_out, uint64_t *epoch_out)
+{
+    *pos_out = 0;
+    *epoch_out = 0;
+    if (!st)
+        return 0;
+    if (st->unsure)
+        return TSDB_ERR_CORRUPT;
+    int dfd = open(vdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0)
+        return errno == ENOENT ? 0 : TSDB_ERR_IO;
+    DIR *d = dir_open_own(dfd);
+    if (!d) {
+        close(dfd);
+        return TSDB_ERR_IO;
+    }
+    wal_seg *segs = NULL;
+    size_t nseg = 0, cap = 0;
+    int rc = 0;
+    struct dirent *e;
+    for (errno = 0; (e = readdir(d)); errno = 0) {
+        uint64_t seq;
+        int consumed = 0;
+        if (!wal_file_name(e->d_name) || sscanf(e->d_name, "wal_%" SCNx64 ".log%n", &seq, &consumed) != 1 ||
+            e->d_name[consumed])
+            continue;
+        if (nseg == cap) {
+            size_t nc = cap ? cap * 2 : 16;
+            wal_seg *s = realloc(segs, nc * sizeof *s);
+            if (!s) {
+                rc = TSDB_ERR_NOMEM;
+                break;
+            }
+            segs = s;
+            cap = nc;
+        }
+        memset(&segs[nseg], 0, sizeof segs[nseg]);
+        segs[nseg].seq = seq;
+        snprintf(segs[nseg].name, sizeof segs[nseg].name, "%s", e->d_name);
+        nseg++;
+    }
+    if (rc == 0 && errno != 0)
+        rc = TSDB_ERR_IO;
+    closedir(d);
+    if (rc == 0 && nseg > 1)
+        qsort(segs, nseg, sizeof *segs, cmp_seg);
+
+    struct repl_epoch *seg_ep = NULL;
+    uint32_t nseg_ep = 0, seg_ep_cap = 0;
+    uint64_t last_ep = 0, prev_end = 0, wal_end = 0;
+
+    for (size_t k = 0; k < nseg && rc == 0; k++) {
+        uint8_t *buf = NULL;
+        size_t len = 0;
+        rc = read_file(dfd, segs[k].name, &buf, &len);
+        if (rc != 0)
+            break;
+        size_t pos = 0, rec;
+        uint64_t seg_first = 0, seg_end = 0;
+        wal_rec wr;
+        while ((rec = wal_record(buf + pos, len - pos, segs[k].seq, pos, &wr)) != 0) {
+            if (wr.fno >= FNO_BOUND_MAX || wr.span >= FNO_BOUND_MAX - wr.fno || wr.fno < seg_end) {
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
+            if (!seg_first)
+                seg_first = wr.fno;
+            seg_end = wr.fno + wr.span;
+            pos += rec;
+        }
+        if (rc == 0 && pos < len) {
+            if (k + 1 < nseg || wal_valid_after(buf, len, pos, segs[k].seq, 0))
+                rc = TSDB_ERR_CORRUPT;
+        }
+        free(buf);
+        if (rc != 0)
+            break;
+        if (seg_first) {
+            if (prev_end && seg_first < prev_end) {
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
+            prev_end = seg_end;
+            if (seg_end - 1 > wal_end)
+                wal_end = seg_end - 1;
+            uint64_t ep = segs[k].seq >> 40;
+            if (ep && ep > last_ep) {
+                if (nseg_ep == seg_ep_cap) {
+                    uint32_t nc = seg_ep_cap ? seg_ep_cap * 2 : 8;
+                    struct repl_epoch *p = realloc(seg_ep, nc * sizeof *p);
+                    if (!p) {
+                        rc = TSDB_ERR_NOMEM;
+                        break;
+                    }
+                    seg_ep = p;
+                    seg_ep_cap = nc;
+                }
+                seg_ep[nseg_ep++] = (struct repl_epoch){.epoch = ep, .start = seg_first};
+                last_ep = ep;
+            }
+        }
+    }
+    free(segs);
+    uint64_t fno_next = 0;
+    bool fno_torn = false;
+    int frc = rc == 0 ? fno_peek(dfd, &fno_next, &fno_torn) : 0;
+    (void)fno_torn;
+    close(dfd);
+
+    if (rc == 0 && frc == TSDB_ERR_IO)
+        rc = TSDB_ERR_IO;
+    if (rc == 0 && wal_end > 0 && wal_end < st->floor)
+        rc = TSDB_ERR_CORRUPT;
+    if (rc == 0) {
+        uint64_t log_end = MAX(st->floor, wal_end);
+        /* Match replica_open_log: when FNO is readable and proves the log once passed log_end, WAL records were lost
+         * or truncated and the true end is unknown. Corrupt/missing FNO alone is tolerated when WAL + REPL are intact
+         * (e.g. corrupt FNO that triggered the refused open, test_cluster snaprefused). */
+        if (frc == 0 && (fno_next >= FNO_BOUND_MAX || (fno_next > 0 && fno_next - 1 > log_end)))
+            rc = TSDB_ERR_CORRUPT;
+    }
+    if (rc == 0) {
+        uint64_t log_end = MAX(st->floor, wal_end);
+        struct repl_epoch *hist = NULL;
+        uint32_t nhist = 0;
+        rc = replfile_history(st, seg_ep, nseg_ep, log_end, &hist, &nhist);
+        if (rc == 0) {
+            uint64_t ep = 0;
+            for (uint32_t i = 0; i < nhist && hist[i].start <= log_end; i++)
+                ep = hist[i].epoch;
+            if (log_end > 0 && ep == 0)
+                rc = TSDB_ERR_CORRUPT;
+            else
+                *pos_out = log_end, *epoch_out = ep;
+        }
+        free(hist);
+    }
+    free(seg_ep);
+    return rc;
+}

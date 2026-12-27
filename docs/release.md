@@ -17,8 +17,8 @@ Machines and tools: a quiet x86-64 Linux machine with `gcc` 15 or 16, Podman (ne
     `tests/data/compat.txt`; if any tracked component macro changed without bumping its compat triple member (`disk`,
     `meta`, `peer`), bump the triple member and update `tests/data/compat.txt` when the release lands.
   - Whenever `META_SNAP_VERSION` bumps, generate and commit the golden metadata snapshot
-    `tests/data/meta-snap-v<META_SNAP_VERSION>.bin` (`./build/test_meta --golden tests/data/meta-snap-v14.bin` for the
-    current v14 baseline; `test_meta` fails if `META_SNAP_VERSION` differs from the newest golden in `tests/data/`).
+    `tests/data/meta-snap-v<META_SNAP_VERSION>.bin` (`./build/test_meta --golden tests/data/meta-snap-v15.bin` for the
+    current v15 baseline; `test_meta` fails if `META_SNAP_VERSION` differs from the newest golden in `tests/data/`).
     A bump of the disk or peer version alone keeps the file: it is what the last release wrote, and `test_golden_snapshot`
     names that release's triple.
   - Check that the refusal message (`STATEVER_WINDOW_MSG`) and the maintenance-window / export-import steps of

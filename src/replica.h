@@ -119,6 +119,14 @@ int replica_log_start(struct eng *db, uint64_t *first);
 int replica_log_epochs(struct eng *db, uint64_t *epochs, uint64_t *starts, uint32_t max_h, uint32_t *nh,
                        uint64_t *first);
 
+struct replfile_state;
+/* Scan a closed/unopened replica directory `vdir` using its on-disk REPL state `st` and WAL segments to recover the
+ * durable log end (*pos_out) and the epoch of that position (*epoch_out), without opening the engine or touching
+ * FNO/parts (used when a volume is refused at open due to a corrupt part/FNO so a snapshot install under the same rid
+ * never replaces a log with an older copy; design-cluster.md 8.1, CR-4). Returns 0 on success, TSDB_ERR_CORRUPT if
+ * REPL is unsure or WAL segments are damaged/inconsistent, TSDB_ERR_IO / TSDB_ERR_NOMEM on I/O or allocation error. */
+int replica_disk_log_end(const char *vdir, const struct replfile_state *st, uint64_t *pos_out, uint64_t *epoch_out);
+
 /* Promotion (design-cluster.md 6.2): the new leader appends its EPOCH marker (epoch >= 1: the segment epoch << 40, above
  * every segment of the log; its position is *pos) after the log it holds, tail included; the driver ships the log and
  * syncs, and when the commit point has passed the marker and replica_apply has applied it (to the end of the log)

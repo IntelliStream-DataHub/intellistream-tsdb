@@ -454,7 +454,8 @@ struct meta_volume {
     uint32_t nisr;
     uint32_t isr[META_REPLICAS_MAX]; /* node ids, ascending; shared: every candidate */
     uint64_t isr_version;
-    uint64_t isr_commit;    /* a shrink's commit point, when the leader gave one (item 22); 0: none */
+    uint64_t isr_commit;       /* a shrink's commit point, when the leader gave one (item 22); 0: none */
+    uint64_t isr_commit_epoch; /* the epoch of isr_commit (CR-5, snapshot version 15); 0 when isr_commit == 0 */
     uint64_t highest_seen;  /* shared: the highest epoch a CLAIM_REFUSED reported; never goes down */
     uint32_t series_reserved, states_reserved; /* shared: ids below these are the owner's to assign (M12) */
     uint64_t wm_gen;        /* shared: the drop watermark's generation */
@@ -814,9 +815,13 @@ void meta_op_volume_leader(struct meta_entry *e, const struct meta_grant *g);
 /* The leader a replicated VOLUME_LEADER with g's basis, fences and replies must name (repl_meta_promote over v);
  * g->leader is not read. META_OK, META_ERR_STALE (the basis is not v's) or META_ERR_INVALID (no candidate). */
 int meta_promote_pick(const struct meta_volume *v, const struct meta_grant *g, uint32_t *leader);
-/* `rid` parallel to `isr`; `commit` the leader's commit point (0: none; kept when given). */
+/* `rid` parallel to `isr`; `commit` the leader's commit point (0: none; kept when given) and `commit_epoch` its epoch
+ * (0: defaults to `v->epoch` at apply when `commit` is nonzero). */
 void meta_op_isr_change(struct meta_entry *e, uint32_t number, uint64_t epoch, uint64_t isr_version,
                         const uint32_t *isr, const uint64_t *rid, uint32_t nisr, uint64_t commit);
+void meta_op_isr_change_epoch(struct meta_entry *e, uint32_t number, uint64_t epoch, uint64_t isr_version,
+                              const uint32_t *isr, const uint64_t *rid, uint32_t nisr, uint64_t commit,
+                              uint64_t commit_epoch);
 /* `replaces` (replicated; 0: none): the member the new learner moves in for. One move per volume (a second while one
  * is pending: META_ERR_EXISTS); the replaced member must be a member and not itself moving in for another. A REMOVE
  * of the learner cancels the move; the REMOVE of the replaced member ends it, the learner taking its slot in rep[]. */
@@ -922,13 +927,13 @@ void meta_apply_other(struct meta_state *m, uint64_t index, uint64_t term, const
 int meta_snapshot_encode(const struct meta_state *m, uint8_t **out, size_t *len);
 /* The snapshot format (meta.c has its history). Until 1.0 a change of the state's layout bumps it, and an image of
  * another version is refused (a window upgrade, E39/E40). */
-#define META_SNAP_VERSION 14
+#define META_SNAP_VERSION 15
 #ifdef TSDB_TEST_BUMP_FORMAT_META
 enum { META_SNAP_VERSION_BUMPED = META_SNAP_VERSION + 1 };
 #undef META_SNAP_VERSION
 # define META_SNAP_VERSION META_SNAP_VERSION_BUMPED
 #endif
-/* 1 when the entry is one of a build of metadata snapshot version 13 or older (its magic): meta_apply says
+/* 1 when the entry is one of a build of metadata snapshot version 14 or older (its magic): meta_apply says
  * META_ERR_FORMAT for it, and the caller names both versions. */
 int meta_entry_older(const void *data, size_t len);
 /* Replaces `m` with the image; META_ERR_FORMAT (and `m` unchanged) when it does not verify or is not META_SNAP_VERSION;

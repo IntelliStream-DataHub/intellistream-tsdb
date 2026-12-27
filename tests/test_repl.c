@@ -2471,6 +2471,29 @@ static void applied_floor(void)
     repl_free(rf);
 }
 
+static void promote_epoch_pick(void)
+{
+    /* CR-5: promote picks by (last_epoch, durable) rather than durable alone (an older-epoch tail must never beat
+     * a newer epoch's committed prefix), and repl_commit_epoch tracks the epoch of r->commit. */
+    struct repl_vmeta vm = {.epoch = 2, .isr_version = 1, .leader = 1, .isr = 0x3, .rid = {11, 22, 0}};
+    struct repl_fence_reply fr[2] = {
+        {.node = 0, .durable = 65, .last_epoch = 1, .rid = 11}, /* stale long tail of epoch 1 */
+        {.node = 1, .durable = 15, .last_epoch = 2, .rid = 22}, /* newer epoch 2 with shorter position */
+    };
+    int rc = repl_meta_promote(&vm, 2, 1, 0x3, fr, 2);
+    CHECK(rc == REPL_OK && vm.leader == 1 && vm.epoch == 3,
+          "promote must prefer higher last_epoch (2, 15) over longer old-epoch tail (1, 65): rc=%d leader=%d",
+          rc, vm.leader);
+    static struct drv d;
+    struct repl_config c;
+    struct repl *r = join_leader(&d, &c);
+    CHECK(r && repl_is_leader(r), "join_leader failed");
+    CHECK(repl_commit(r) == 101 && repl_commit_epoch(r) == 2,
+          "repl_commit_epoch at EPOCH(2) marker 101: got %" PRIu64 " (commit %" PRIu64 ")",
+          repl_commit_epoch(r), repl_commit(r));
+    repl_free(r);
+}
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_repl", 1200);
@@ -2537,6 +2560,7 @@ int main(int argc, char **argv)
     idle_deadline();
     applied_floor();
     min_change();
+    promote_epoch_pick();
     if (failures) {
         fprintf(stderr, "test_repl: %d scenario(s) failed\n", failures);
         return 1;

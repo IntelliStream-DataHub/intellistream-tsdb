@@ -16,21 +16,41 @@ int snapinst_leftovers(const char *root, uint32_t number);
 /* The fence in the REPL of <root>/v<number>, for a volume that is not open; 0 when there is none that can be read */
 uint64_t snapinst_fence(const char *root, uint32_t number);
 
+struct repld_end;
+/* Cached on-disk inspection of an unopened/refused volume <root>/v<number>, scanned once on the snapshot worker
+ * thread (never on a peerlink I/O thread) and invalidated whenever the volume opens, installs, or its rid/REPL
+ * state changes. */
+struct snapinst_disk_info {
+    int have;          /* 1: REPL present and read, 0: no REPL, <0: REPL read error */
+    int unsure;        /* 1: REPL slot unsure */
+    int wal_rc;        /* 0: WAL/FNO scanned cleanly, != 0: unreadable/corrupt */
+    uint64_t rid;      /* REPL instance_id */
+    uint64_t open_gen; /* REPL open_gen */
+    uint64_t fence;    /* REPL fence */
+    uint64_t floor;    /* REPL floor */
+    uint64_t pos;      /* scanned log_end (valid when have == 1 && !unsure && wal_rc == 0) */
+    uint64_t epoch;    /* epoch of pos */
+};
+void snapinst_disk_inspect(const char *root, uint32_t number, struct snapinst_disk_info *out);
+void snapinst_disk_end_from_info(const struct snapinst_disk_info *info, uint64_t p_epoch, struct repld_end *out);
+
 /* What an install did (STATUS, the log, tests) */
 struct snapinst_result {
     int installed, stale;      /* swapped in; refused: fenced above the snapshot's epoch, or P at or below the log end
                                 * the stopped driver left */
+    int unknown_end;           /* stale because the on-disk log end could not be determined */
     int taken;                 /* not installed, and staged removed (or left with its SNAPDONE for snap_leftovers)
                                 * before the volume went back: the caller never removes it */
     uint64_t keep_fence;       /* the old REPL's fence (0: none) */
     uint64_t fence, open_gen;  /* the installed REPL's */
 };
 /* rsnap's worker, a complete copy in `staged` (<root>/v<N>.snap, every file synced) of P = p in epoch p_epoch: the
- * volume closed through cvol_install, the old REPL read, snap_install, the volume handed back to be opened. 0
- * installed, 1 refused (fenced above p_epoch, or P <= the stopped driver's log end), CVOL_NOT_TAKEN (not the manager's volume), or a TSDB_ERR_* of the
- * install. */
+ * volume closed through cvol_install, the old REPL read, snap_install, the volume handed back to be opened. `cached`
+ * (may be NULL) is an earlier worker-thread disk inspection reused when !had_engine and REPL is unchanged. 0
+ * installed, 1 refused (fenced above p_epoch, or P <= the stopped driver's log end), CVOL_NOT_TAKEN (not the manager's
+ * volume), or a TSDB_ERR_* of the install. */
 int snapinst_install(const char *root, uint32_t number, const char *staged, uint64_t p, uint64_t p_epoch,
-                     struct snapinst_result *out);
+                     const struct snapinst_disk_info *cached, struct snapinst_result *out);
 
 /* Test hook snapleftoversrace (nothing without it): the worker, about to remove a copy whose volume has gone back already
  * (which only the mutant snapdropafter does), waits until the volume's prepare has seen that copy, 10 s at most. */

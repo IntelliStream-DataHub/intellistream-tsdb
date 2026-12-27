@@ -208,7 +208,7 @@ struct cluster_unreach { /* a server this one shares a volume with and has not h
  * basis, so a request that is no longer current is refused at the apply. */
 struct cluster_isr_req {
     uint32_t volume;
-    uint64_t epoch, isr_version, commit;
+    uint64_t epoch, isr_version, commit, commit_epoch;
     uint32_t nisr;
     uint32_t node[META_REPLICAS_MAX];
     uint64_t rid[META_REPLICAS_MAX];

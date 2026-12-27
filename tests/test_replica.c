@@ -39,6 +39,7 @@
  */
 #define _GNU_SOURCE
 #include "replica.h"
+#include "replfile.h"
 #include "snapshot.h"
 #include "marker.h"
 #include "ecapply.h"
@@ -12238,6 +12239,104 @@ static void case_lossy_summary_leader(void)
     printf("  lossy_summary_leader: ok\n");
 }
 
+/* CR-4: replica_disk_log_end scans REPL + FNO + WAL without opening the engine (intact WAL, corrupt FNO with intact
+ * WAL, unsure REPL, WAL < floor, FNO > WAL end, damaged WAL). */
+static void case_disk_log_end(void)
+{
+    char dir[PATH_MAX], p[PATH_MAX + 64];
+    leader l;
+    unsigned rng = 31;
+    eng *db;
+    fresh(dir, "dle");
+    leader_init(&l);
+    l.seq = (UINT64_C(1) << 40) + 1;
+    for (int i = 0; i < 3; i++)
+        leader_rows(&l, 4, &rng);
+    l.seq = (UINT64_C(2) << 40) + 1;
+    l.off = 0;
+    for (int i = 0; i < 3; i++)
+        leader_rows(&l, 4, &rng);
+    CHECK_EQ(open_replica(dir, 0, &db), 0);
+    if (!db) {
+        leader_free(&l);
+        return;
+    }
+    CHECK_EQ(feed(db, &l, 0, l.n), 0);
+    CHECK_EQ(replica_sync(db), 0);
+    uint64_t end = l.r[l.n - 1].last;
+    CHECK_EQ(replica_apply(db, end), 0);
+    eng_close(db);
+
+    struct repl_epoch hist0 = {.epoch = 1, .start = 1};
+    struct replfile_state st = {.fence = 2, .floor = 1, .hist = &hist0, .nhist = 1};
+    uint64_t pos = 99, ep = 99;
+
+    /* NULL state / missing directory */
+    CHECK_EQ(replica_disk_log_end(dir, NULL, &pos, &ep), 0);
+    CHECK_EQ(pos, 0);
+    CHECK_EQ(ep, 0);
+    snprintf(p, sizeof p, "%s/does-not-exist", dir);
+    CHECK_EQ(replica_disk_log_end(p, &st, &pos, &ep), 0);
+    CHECK_EQ(pos, 0);
+    CHECK_EQ(ep, 0);
+
+    /* Intact 2-epoch WAL */
+    CHECK_EQ(replica_disk_log_end(dir, &st, &pos, &ep), 0);
+    CHECK_EQ(pos, end);
+    CHECK_EQ(ep, 2);
+
+    /* Unsure REPL must be refused */
+    st.unsure = true;
+    CHECK_EQ(replica_disk_log_end(dir, &st, &pos, &ep), TSDB_ERR_CORRUPT);
+    st.unsure = false;
+
+    /* WAL end < floor must be refused */
+    st.floor = end + 10;
+    CHECK_EQ(replica_disk_log_end(dir, &st, &pos, &ep), TSDB_ERR_CORRUPT);
+    st.floor = 1;
+
+    /* FNO > WAL end + 1 (records truncated/lost below FNO bound) must be refused */
+    snprintf(p, sizeof p, "%s/FNO", dir);
+    uint8_t pages[8192];
+    fno_slot_page(pages, end + 10, 5);
+    fno_slot_page(pages + 4096, end + 10, 4);
+    int fd = open(p, O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK_EQ(pwrite(fd, pages, sizeof pages, 0), (ssize_t)sizeof pages);
+        close(fd);
+    }
+    CHECK_EQ(replica_disk_log_end(dir, &st, &pos, &ep), TSDB_ERR_CORRUPT);
+
+    /* Corrupt FNO (both slots unreadable, as in test_cluster snaprefused) with intact WAL + REPL still succeeds */
+    fd = open(p, O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK_EQ(pwrite(fd, "CORRUPT!", 8, 0), 8);
+        CHECK_EQ(pwrite(fd, "CORRUPT!", 8, 4096), 8);
+        close(fd);
+    }
+    CHECK_EQ(replica_disk_log_end(dir, &st, &pos, &ep), 0);
+    CHECK_EQ(pos, end);
+    CHECK_EQ(ep, 2);
+
+    /* Damaged earlier WAL segment must be refused */
+    seg_file(p, sizeof p, dir, (UINT64_C(1) << 40) + 1);
+    fd = open(p, O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        uint8_t b = 0;
+        CHECK_EQ(pread(fd, &b, 1, 16), 1);
+        b ^= 0xff;
+        CHECK_EQ(pwrite(fd, &b, 1, 16), 1);
+        close(fd);
+    }
+    CHECK_EQ(replica_disk_log_end(dir, &st, &pos, &ep), TSDB_ERR_CORRUPT);
+
+    leader_free(&l);
+    printf("  replica_disk_log_end: intact, corrupt-FNO, unsure-REPL, floor-mismatch, FNO>WAL, and damaged-WAL checks ok\n");
+}
+
 int main(int argc, char **argv)
 {
     int a = 1;
@@ -12541,6 +12640,7 @@ int main(int argc, char **argv)
     case_class_exact();
     case_class_fresh_held();
     case_open_checks();
+    case_disk_log_end();
     case_seal();
     case_replay_skip();
     case_clock_source();

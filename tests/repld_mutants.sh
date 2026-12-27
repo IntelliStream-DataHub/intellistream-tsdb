@@ -176,6 +176,7 @@ table=(
     "snapsetfrozen|divergeset|a replica that stopped before the replica set changed is not rebuilt"
     "stopfencemute|divergefence|the replica fenced above its leader's epoch is not rebuilt"
     "refusedfencemute|refusedfence|the replica fenced above its leader's epoch is not rebuilt"
+    "snaprefusedold|snaprefusedack|snaprefusedack: acknowledged write w is gone after leader died"
     "minisrkept|minisrconv|a write after the conversion to two replicas, both in the ISR"
     "snapnoleftovers|snapkill|after the crash at snap-halfswap the receiver (fetched a copy again|still has)|the receiver restarted after its crash joins the ISR"
     "noenginepath|snaprefused|never installed a snapshot via no-engine path"

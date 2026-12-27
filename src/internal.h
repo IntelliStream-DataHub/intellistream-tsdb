@@ -2151,6 +2151,7 @@ struct fno_val { /* one slot */
 bool fno_floors_in_both(const struct eng *db); /* whether both slots of FNO hold floors */
 int fno_create(int dirfd, uint64_t next, bool sync);
 bool fno_file_intact(int dirfd);
+int fno_peek(int dirfd, uint64_t *next_out, bool *torn_out);
 void fno_slot_page(uint8_t *page, uint64_t next, uint64_t gen); /* 4096 bytes: a slot as FNO stores it */
 int fno_load(struct eng *db, uint64_t *next, uint64_t *gen, int *slot, bool *torn);
 int fno_require(struct eng *db, uint64_t v, uint64_t seq);

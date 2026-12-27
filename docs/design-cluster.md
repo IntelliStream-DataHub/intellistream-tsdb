@@ -951,6 +951,12 @@ at once; the Raft leader sees the volume reported failed in the next heartbeat a
   second makes it a move (a promotion with reason PLANNED: the old leader is fenced and its own answer is no candidate);
   a shrink below 2 that drops a member heard but not yet reporting waits up to 2 s for that report, and a move with no
   candidate in 2 s gives way to the shrink (`test_cluster cut`, `TSDB_REPLD_TEST=cutlinks`; mutant `cutshrinks`).
+  *Corrected 2026-12-27 (Specular D-32):* the Raft leader no longer commits an ISR shrink from a volume leader that has
+  died, disconnected, or gone silent (`leader_shrink_live` in `server/cluster.c`). A shrink to one member while a
+  dropped member is still heard requires an active connection, a recent heartbeat, and either a heartbeat received at
+  or after `cut_move`'s 2 s hold elapsed (so a leader that dies late in the hold is not shrunk to itself before
+  followers report it unreachable) or, when `cut_move` does not hold, one confirming heartbeat after first seeing the
+  request (`test_cluster deadshrink`, mutant `deadshrink`).
 - A tsdbd that hangs but keeps its sockets open stops heartbeating (heartbeats come from the event loop, which also
   serves the volumes), so it is treated as down. A slow disk shows as a replica falling behind: ISR removal, not
   failover.
@@ -1070,9 +1076,13 @@ one-member set on a fence reply the old instance sent before the loss). The form
 hold every acknowledged write, but the metadata group cannot tell whether the leader acknowledged anything alone
 after the shrink, so promoting it is an unclean election and D1's wait holds. An unclean promotion is safe exactly
 when no write was acknowledged after the last shrink. To let the operator judge that, **a shrink's `ISR_CHANGE`
-carries the leader's commit point when it asked**, and `force-leader` (and `tsdb cluster status`) shows, per
-remaining replica, whether its log end reaches that point: a replica that does holds everything acknowledged before
-the shrink, and only writes acknowledged by the lone leader afterwards can be lost.
+carries the leader's commit point and its epoch (`isr_commit_epoch`, snapshot version 15) when it asked**, and
+`force-leader` compares the forced replica's `(last_epoch, durable)` against `(isr_commit_epoch, isr_commit)` using
+Raft's log order (`repl_log_as_new`), never position alone (*corrected 2026-12-27, Specular CR-5*): a replica whose
+longer log ends in an older epoch's uncommitted tail is reported as having lost writes acknowledged before the shrink
+(`test_cluster forcedepoch`, mutant `forceepoch`). Promotion (`repl_meta_promote_to`) likewise compares
+`(last_epoch, durable)` so a returning old ISR member of a newer epoch beats a forced replica's longer older-epoch
+tail.
 
 *As built (r3e-failover).* `tsdb cluster volume force-leader PEER VOLUME NODE` asks the Raft leader, which accepts it
 only while no ISR member is up and NODE is an up replica outside the ISR. It adds NODE to the ISR (an `ISR_CHANGE`
@@ -1471,6 +1481,18 @@ position is not retained, and installs it. As it runs:
    The same holds for the replica set: a stopped replica applies no set change any more, so it asks by the newest record
    it was given (`rset_newest`), else a replica added or removed meanwhile left it refused as stale for good
    (`divergeset`, mutant `snapsetfrozen`).
+   The same holds for a replica refused at its open (`MV_REFUSED` / `CL_FAULT_CORRUPT_OPEN`, no driver, keeping its
+   `rid`, *corrected 2026-12-27, Specular CR-4*): `snapinst_disk_inspect` / `replica_disk_log_end` scan the on-disk
+   `REPL`, `FNO` and `wal_*.log` segments once on the snapshot worker thread (cached per `(vol, rid, root)`, never on a
+   peerlink I/O thread, without opening the engine or touching parts) and refuse any copy whose `(p_epoch, P)` is not at
+   least as new as `(last_epoch, log_end)` at SNAPMAN, before `snapinst_install`, and inside `inst_body`. When `WAL` is
+   unreadable or `FNO` exceeds the scanned WAL end while `REPL` is intact and sure, only a copy from a strictly newer
+   epoch `> keep.fence` is accepted under the same `rid`; when `REPL` itself is unreadable or unsure, no copy is
+   installed under the same `rid` (because `keep.fence` may be stale). When no copy can be accepted in the current
+   `(epoch, rid)`, the receiver stops requesting snapshots for that `(epoch, rid)` and logs that
+   `tsdb cluster replica reset` (or a newer leader epoch, when `REPL` is sure) is needed, waking immediately if `epoch`
+   or `rid` changes. Otherwise a copy cut below what the replica had acknowledged before crashing replaces its log while
+   the leader still holds the higher `match` under that `rid` (`test_cluster snaprefusedack`, mutant `snaprefusedold`).
    A copy is never installed below the receiver's fence. When a promotion to epoch e + 1 is given up after this
    replica saved the fence and before the leader of epoch e heard of it, no copy of that leader can be installed. A
    running replica answers the leader's next message with `REFUSE`, and the leader steps down; a replica that stopped,

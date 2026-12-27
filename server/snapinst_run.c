@@ -34,6 +34,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../src/replica.h"
 #include "../src/replfile.h"
 #include "../src/snapshot.h"
 #include "crashpt.h"
@@ -90,6 +91,72 @@ uint64_t snapinst_fence(const char *root, uint32_t number)
     return fence;
 }
 
+void snapinst_disk_end_from_info(const struct snapinst_disk_info *info, uint64_t p_epoch, struct repld_end *out)
+{
+    *out = (struct repld_end){.whole = true};
+    if (!info || info->have == 0)
+        return;
+    if (info->have < 0 || info->unsure) {
+        out->pos = REPLD_END_UNKNOWN;
+        return;
+    }
+    if (info->wal_rc != 0) {
+        /* Unreadable/corrupt WAL or FNO > WAL end while REPL is intact and sure: we cannot bound what this replica
+         * acknowledged in epochs <= fence, so refuse any snapshot from those epochs under the same rid. A snapshot
+         * from a strictly newer epoch (> fence) is guaranteed newer than any record this replica could have
+         * acknowledged, and that epoch's leader holds no prior match claim for it. */
+        if (p_epoch > info->fence) {
+            out->pos = 0;
+            out->epoch = info->fence;
+        } else {
+            out->pos = REPLD_END_UNKNOWN;
+        }
+        return;
+    }
+    out->pos = info->pos;
+    out->epoch = info->epoch;
+}
+
+void snapinst_disk_inspect(const char *root, uint32_t number, struct snapinst_disk_info *out)
+{
+    memset(out, 0, sizeof *out);
+    char vdir[PATH_MAX];
+    if ((size_t)snprintf(vdir, sizeof vdir, "%s/v%" PRIu32, root, number) >= sizeof vdir) {
+        out->have = TSDB_ERR_INVALID;
+        return;
+    }
+    struct replfile_state keep = {0};
+    int have = repl_read(vdir, &keep);
+    out->have = have;
+    if (have <= 0)
+        return;
+    out->unsure = keep.unsure ? 1 : 0;
+    out->rid = keep.rid;
+    out->open_gen = keep.open_gen;
+    out->fence = keep.fence;
+    out->floor = keep.floor;
+    if (!keep.unsure)
+        out->wal_rc = replica_disk_log_end(vdir, &keep, &out->pos, &out->epoch);
+    replfile_state_free(&keep);
+}
+
+static void disk_end_from_keep(const char *vdir, const struct replfile_state *keep, uint64_t p_epoch,
+                               struct repld_end *out)
+{
+    struct snapinst_disk_info info;
+    memset(&info, 0, sizeof info);
+    if (!keep) {
+        snapinst_disk_end_from_info(&info, p_epoch, out);
+        return;
+    }
+    info.have = 1;
+    info.unsure = keep->unsure ? 1 : 0;
+    info.fence = keep->fence;
+    if (!keep->unsure)
+        info.wal_rc = replica_disk_log_end(vdir, keep, &info.pos, &info.epoch);
+    snapinst_disk_end_from_info(&info, p_epoch, out);
+}
+
 #ifdef TSDB_TEST_HOOKS
 /* the whole of a small file (DIVERGED), malloc'd; NULL when missing */
 static uint8_t *file_read(const char *path, size_t *n)
@@ -121,6 +188,7 @@ struct inst {
     const char *root, *staged;
     uint32_t number;
     uint64_t p, p_epoch;
+    const struct snapinst_disk_info *cached;
     struct replfile_state pre; /* snapstalekeep: read before the close */
     int have_pre;              /* 1 read, -1 none there, 0 not read */
     struct snapinst_result *out;
@@ -154,17 +222,35 @@ static int inst_body(struct inst *in, const struct snap_ident *id, int had_engin
         return 1;
     }
     /* requirement 1 after the close: the driver ran on while the install waited for M.op and for its join, and a log
-     * it extended past P from a new leader holds positions the copy would truncate (rsnap.c checked before) */
-    if (had_engine && G.mutant != RM_SNAPINSTALLSTALE && G.mutant != RM_SNAPNOENDAFTER &&
-        repld_end_refuses(end, in->p, in->p_epoch)) {
-        if (end->pos == REPLD_END_UNKNOWN)
-            say("volume %" PRIu32 ": the snapshot is stale and not installed after the close: P %" PRIu64 ", the closed"
-                " driver had no log to compare it with (asked again)", in->number, in->p);
+     * it extended past P from a new leader holds positions the copy would truncate (rsnap.c checked before). For a
+     * refused/unopened copy (!had_engine) that keeps its rid (have > 0), scan the on-disk REPL + WAL the same way so
+     * an older snapshot never overwrites a log whose higher match the leader still counts under that rid (CR-4). */
+    struct repld_end disk_end;
+    const struct repld_end *chk = end;
+    int do_end_chk = had_engine;
+    if (!had_engine && have && G.mutant != RM_SNAPREFUSEDOLD) {
+        if (in->cached && in->cached->have == 1 && !in->cached->unsure && !keep.unsure &&
+            in->cached->rid == keep.rid && in->cached->open_gen == keep.open_gen &&
+            in->cached->fence == keep.fence && in->cached->floor == keep.floor)
+            snapinst_disk_end_from_info(in->cached, in->p_epoch, &disk_end);
         else
-            say("volume %" PRIu32 ": the snapshot is stale and not installed after the close: P %" PRIu64 ", this"
-                " replica's log ended at %" PRIu64 " when its driver stopped (asked again)", in->number, in->p, end->pos);
+            disk_end_from_keep(vdir, &keep, in->p_epoch, &disk_end);
+        chk = &disk_end;
+        do_end_chk = 1;
+    }
+    if (do_end_chk && G.mutant != RM_SNAPINSTALLSTALE && G.mutant != RM_SNAPNOENDAFTER &&
+        repld_end_refuses(chk, in->p, in->p_epoch)) {
+        if (chk->pos == REPLD_END_UNKNOWN)
+            say("volume %" PRIu32 ": the snapshot is stale and not installed after the close: P %" PRIu64 ", %s"
+                " had no readable log end to compare it with (run 'tsdb cluster replica reset' or wait for a newer"
+                " leader epoch)", in->number, in->p, had_engine ? "the closed driver" : "the unopened replica on disk");
+        else
+            say("volume %" PRIu32 ": the snapshot is stale and not installed after the close: P %" PRIu64 " of epoch %"
+                PRIu64 ", this replica's log ended at %" PRIu64 " of epoch %" PRIu64 " (asked again)", in->number,
+                in->p, in->p_epoch, chk->pos, chk->epoch);
         replfile_state_free(&keep);
         in->out->stale = 1;
+        in->out->unknown_end = chk->pos == REPLD_END_UNKNOWN;
         return 1;
     }
 #ifdef TSDB_TEST_HOOKS
@@ -253,10 +339,11 @@ static int inst_fn(void *ctx, const struct snap_ident *id, int had_engine, const
 }
 
 int snapinst_install(const char *root, uint32_t number, const char *staged, uint64_t p, uint64_t p_epoch,
-                     struct snapinst_result *out)
+                     const struct snapinst_disk_info *cached, struct snapinst_result *out)
 {
     memset(out, 0, sizeof *out);
-    struct inst in = {.root = root, .staged = staged, .number = number, .p = p, .p_epoch = p_epoch, .out = out};
+    struct inst in = {.root = root, .staged = staged, .number = number, .p = p, .p_epoch = p_epoch, .cached = cached,
+                      .out = out};
 #ifdef TSDB_TEST_HOOKS
     if (G.mutant == RM_SNAPSTALEKEEP) { /* planted: keep read while the driver may still save REPL */
         char vdir[PATH_MAX];

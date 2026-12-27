@@ -85,7 +85,7 @@ static inline uint32_t state_max_level(const struct meta_state *m)
     return (m && m->max_level) ? m->max_level : META_LEVEL;
 }
 
-#define ENTRY_MAGIC     0x42454d54u /* "TMEB": entries of snapshot version 14 (P3 backup and restore-data) */
+#define ENTRY_MAGIC     0x43454d54u /* "TMEC": entries of snapshot version 15 (isr_commit_epoch in ISR_CHANGE, CR-5) */
 #define ENTRY_MAGIC_V1  0x31454d54u /* "TME1": entries of the builds of versions 1-4, refused by name */
 #define ENTRY_MAGIC_V2  0x32454d54u /* "TME2": entries of the builds of version 5, refused by name */
 #define ENTRY_MAGIC_V3  0x33454d54u /* "TME3": entries of the builds of version 6, refused by name */
@@ -96,6 +96,7 @@ static inline uint32_t state_max_level(const struct meta_state *m)
 #define ENTRY_MAGIC_V8  0x38454d54u /* "TME8": entries of the builds of version 11, refused by name */
 #define ENTRY_MAGIC_V9  0x39454d54u /* "TME9": entries of the builds of version 12, refused by name */
 #define ENTRY_MAGIC_V10 0x41454d54u /* "TMEA": entries of the builds of version 13, refused by name */
+#define ENTRY_MAGIC_V11 0x42454d54u /* "TMEB": entries of the builds of version 14, refused by name */
 #define SNAP_MAGIC 0x31534d54u      /* "TMS1" */
 
 uint32_t iso_crc32c(uint32_t crc, const void *buf, size_t len); /* src/raft/compat.c */
@@ -1774,8 +1775,9 @@ void meta_op_volume_leader(struct meta_entry *e, const struct meta_grant *g)
     op_end(e, st);
 }
 
-void meta_op_isr_change(struct meta_entry *e, uint32_t number, uint64_t epoch, uint64_t isr_version,
-                        const uint32_t *isr, const uint64_t *rid, uint32_t nisr, uint64_t commit)
+void meta_op_isr_change_epoch(struct meta_entry *e, uint32_t number, uint64_t epoch, uint64_t isr_version,
+                              const uint32_t *isr, const uint64_t *rid, uint32_t nisr, uint64_t commit,
+                              uint64_t commit_epoch)
 {
     struct wr w;
     size_t st = op_begin(e, &w, META_OP_ISR_CHANGE);
@@ -1786,7 +1788,14 @@ void meta_op_isr_change(struct meta_entry *e, uint32_t number, uint64_t epoch, u
     for (uint32_t i = 0; i < nisr; i++)
         put64(&w, rid ? rid[i] : 0);
     put64(&w, commit);
+    put64(&w, commit_epoch);
     op_end(e, st);
+}
+
+void meta_op_isr_change(struct meta_entry *e, uint32_t number, uint64_t epoch, uint64_t isr_version,
+                        const uint32_t *isr, const uint64_t *rid, uint32_t nisr, uint64_t commit)
+{
+    meta_op_isr_change_epoch(e, number, epoch, isr_version, isr, rid, nisr, commit, 0);
 }
 
 void meta_op_replica_add(struct meta_entry *e, uint32_t number, uint64_t epoch, uint32_t node, uint64_t rid,
@@ -3042,7 +3051,7 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
     case META_OP_REPLICA_REMOVE:
     case META_OP_REPLICA_RESET: {
         uint32_t number = get32(r);
-        uint64_t epoch = get64(r), isr_version = 0, rid = 0, commit = 0, rids[META_REPLICAS_MAX];
+        uint64_t epoch = get64(r), isr_version = 0, rid = 0, commit = 0, commit_epoch = 0, rids[META_REPLICAS_MAX];
         uint32_t node = 0, replaces = 0, ids[META_REPLICAS_MAX], n = 0;
         if (kind == META_OP_ISR_CHANGE) {
             isr_version = get64(r);
@@ -3050,6 +3059,8 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
             for (uint32_t i = 0; i < n; i++)
                 rids[i] = get64(r);
             commit = get64(r);
+            if (r->off < r->len)
+                commit_epoch = get64(r);
         } else {
             node = get32(r);
             if (kind != META_OP_REPLICA_REMOVE)
@@ -3071,14 +3082,18 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
                 return META_ERR_INVALID;
             if (n < 1 || !ids_valid(v, ids, n) || !has_id(ids, n, v->leader))
                 return META_ERR_INVALID;
+            if (commit_epoch > v->epoch)
+                return META_ERR_INVALID;
             for (uint32_t i = 0; i < n; i++) /* a member whose instance differs is not the one in the record */
                 if (rids[i] != v->rep[replica_at(v, ids[i])].rid && !MUT(10))
                     return META_ERR_INVALID;
             isr_set(v, ids, n);
             v->isr_version++;
             v->set_version += MUT(41); /* setverraiseisr: the ISR is not the replica set */
-            if (commit)
+            if (commit) {
                 v->isr_commit = commit;
+                v->isr_commit_epoch = commit_epoch ? commit_epoch : v->epoch;
+            }
             for (uint32_t i = 0; i < v->nrep; i++)
                 v->rep[i].unanswered = 0; /* the new leader has heard or dropped them (item 16) */
             for (uint32_t i = 0; i < n; i++) /* a learner that joined the ISR is a full replica */
@@ -4320,7 +4335,7 @@ int meta_entry_older(const void *data, size_t len)
     return (magic == ENTRY_MAGIC_V1 || magic == ENTRY_MAGIC_V2 || magic == ENTRY_MAGIC_V3 ||
             magic == ENTRY_MAGIC_V4 || magic == ENTRY_MAGIC_V5 || magic == ENTRY_MAGIC_V6 ||
             magic == ENTRY_MAGIC_V7 || magic == ENTRY_MAGIC_V8 || magic == ENTRY_MAGIC_V9 ||
-            magic == ENTRY_MAGIC_V10) &&
+            magic == ENTRY_MAGIC_V10 || magic == ENTRY_MAGIC_V11) &&
            !r.bad;
 }
 
@@ -4420,6 +4435,7 @@ static void put_volume(struct wr *w, const struct meta_volume *v)
     put_ids(w, v->isr, v->nisr);
     put64(w, v->isr_version);
     put64(w, v->isr_commit);
+    put64(w, v->isr_commit_epoch);
     put64(w, v->highest_seen);
     put32(w, v->series_reserved);
     put32(w, v->states_reserved);
@@ -4626,6 +4642,9 @@ static int get_volume(struct rd *r, struct meta_volume *v)
     v->nisr = get_ids(r, v->isr);
     v->isr_version = get64(r);
     v->isr_commit = get64(r);
+    v->isr_commit_epoch = get64(r);
+    if ((!v->isr_commit && v->isr_commit_epoch) || v->isr_commit_epoch > v->epoch)
+        return -1;
     v->highest_seen = get64(r);
     v->series_reserved = get32(r);
     v->states_reserved = get32(r);

@@ -11,10 +11,16 @@ disk format and the wire protocol.
 Wire protocol **18** (floor still 16) and embedded C ABI **10**. The disk format stays 13 and a 0.13.0 database opens as
 it is. A 0.13.0 server refuses the new requests with `TSDB_ERR_INVALID`, and a new client does not send them to one.
 
-**Clusters need a maintenance window.** Servers forward client requests to each other, so the new protocol raises the
-peer protocol too: the compat triple goes from `13 14 14` to **`13 14 15`**, and a rolling upgrade from 0.13.0 is
-refused. The disk and metadata formats are the same, so nothing is exported or converted: stop every `tsdbd`, install the
-new version on all of them, start them and run `tsdb cluster upgrade finish` (docs/cluster-operations.md, "Format change").
+**Clusters need a maintenance window.** Servers forward client requests to each other (`PL_CL_VERSION` 14 -> 15) and
+the metadata format records the epoch of the last ISR shrink's commit point (`META_SNAP_VERSION` 14 -> 15, `TMEB` ->
+`TMEC`), so the compat triple goes from `13 14 14` to **`13 15 15`**, and a rolling upgrade from 0.13.0 is refused
+(`upgrade check`, `node prepare`, peer `HELLO`, and startup state-file checks name both versions). Because the metadata
+format changed, carry data over by backup/export/import: take a full `tsdb cluster backup` while serving -> stop every
+writer -> take a final `tsdb cluster backup` and `backup verify` -> stop every `tsdbd` -> export the final backup with
+0.13.0's `tsdb` (`tsdb cluster backup export DIR --id ID -o cluster.tsdbdump`) -> install the new version and start
+`tsdbd` on new, empty directories (`cluster init`, `node add`, `volume add`, recreate logins/grants) -> `tsdb import
+--server ... cluster.tsdbdump --volume NAME=NAME` -> `tsdb cluster upgrade finish`. Rows acknowledged after the final
+backup's `P` are not carried over (docs/cluster-operations.md, "Format change").
 
 ### Added
 
@@ -87,6 +93,28 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
     validated leadership, epoch, and replica instance, and `rv->peer[]` was not cleared at promotion, allowing premature
     WAL segment deletion. The driver now updates peer ACK state only when `repl_last_ack_accepted()` holds and resets
     per-epoch peer state on both promotion and demotion.
+- **A cluster replica refused at open could install a snapshot older than what it had acknowledged under the same
+  instance id.** When a volume failed to open because of a damaged part or `FNO`, it had no open driver, so its
+  no-driver snapshot install skipped the log-end comparison while keeping the same `rid`. With a large `isr_lag_ms` and
+  automatic damage heal blocked, a copy cut below the replica's acknowledged position could be installed while the
+  leader still held the higher match claim, letting the leader acknowledge writes the rebuilt replica lacked or keeping
+  it out of the ISR for the rest of the epoch. Unopened and refused-at-open copies now scan their on-disk `REPL`, `FNO`
+  and WAL segments (`replica_disk_log_end`, `snapinst_disk_inspect`) and refuse any snapshot older than their log under
+  the same `rid` (`test_cluster snaprefusedack`).
+- **The Raft leader could commit an ISR shrink to a dead volume leader, leaving the volume without a leader.** When
+  followers stalled past `isr_lag_ms` and resumed, and the volume leader died shortly after requesting a shrink to
+  itself (either in the last second of `cut_move`'s 2 s hold or before the Raft leader's next duty tick), the Raft
+  leader still acted on the shrink cached from the dead leader's last heartbeat and left only the dead leader in the
+  ISR (`NO_OWNER` even with `min_isr` 2 and healthy followers). The Raft leader now checks that a remote leader
+  requesting a shrink is connected and freshly heard, holds `cut_move` past its 2 s window until a post-hold heartbeat
+  confirms the leader is still alive, and requires a confirming heartbeat before shrinking to one member when a dropped
+  member is still heard (`test_cluster deadshrink`).
+- **`tsdb cluster volume force-leader` compared the forced replica's log end with the last shrink's commit point by
+  position alone, ignoring epoch.** A replica whose log ended in a longer uncommitted tail from an older epoch was
+  logged as holding every write acknowledged before a newer epoch's shrink even though it lacked all of them.
+  `META_OP_ISR_CHANGE` now records the commit point's epoch (`isr_commit_epoch`, metadata snapshot version 15),
+  `force-leader` compares `(last_epoch, durable)` against `(isr_commit_epoch, isr_commit)` with `repl_log_as_new`, and
+  promotion (`repl_meta_promote_to`) likewise compares `(last_epoch, durable)` (`test_cluster forcedepoch`).
 - **A start could build on data that was only in memory, and a later power loss then took acknowledged data with it.**
   What a program writes stays readable in the machine's memory before it is on the disk. When `tsdbd` (or a program with
   tsdb inside) was killed between a write and its sync, or stopped because a sync had failed, the next start read that

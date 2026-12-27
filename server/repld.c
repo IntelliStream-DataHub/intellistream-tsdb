@@ -4688,6 +4688,7 @@ void repld_init(tsdb *t, const char *dir)
                : !strcmp(mu, "promotefailedwriter") ? RM_PROMOTEFAILEDWRITER
                : !strcmp(mu, "ackstalepeer")   ? RM_ACKSTALEPEER
                : !strcmp(mu, "idxreadignore")  ? RM_IDXREADIGNORE
+               : !strcmp(mu, "snaprefusedold") ? RM_SNAPREFUSEDOLD
                                                : RM_NONE;
     if (G.mutant == RM_PROMOTEKEEPUNSTAGED) {
         repl_test_promote_keep_tail(1);
@@ -5180,6 +5181,7 @@ unsigned repld_isr_requests(struct cluster_isr_req *out, unsigned max)
             o->epoch = q->epoch;
             o->isr_version = q->isr_version;
             o->commit = repl_commit(rv->core);
+            o->commit_epoch = repl_commit_epoch(rv->core);
             for (uint32_t k = 0; k < rv->rec.nrep && k < META_REPLICAS_MAX; k++)
                 if (q->isr & (1u << k)) {
                     o->node[o->nisr] = rv->rec.rep[k].node;

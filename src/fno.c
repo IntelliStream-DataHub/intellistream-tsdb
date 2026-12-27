@@ -192,6 +192,42 @@ bool fno_file_intact(int dirfd)
     return r == (ssize_t)sizeof pages && slot_parse(pages, &v) && slot_parse(pages + FNO_PAGE, &v);
 }
 
+/* Read-only inspect of FNO in dirfd: returns 0 with the higher valid generation's `next` and whether one slot was torn,
+ * TSDB_ERR_NOTFOUND when missing, TSDB_ERR_CORRUPT when neither slot parses, or TSDB_ERR_IO on I/O error. */
+int fno_peek(int dirfd, uint64_t *next_out, bool *torn_out)
+{
+    uint8_t pages[2 * FNO_PAGE];
+    int fd = openat(dirfd, FNO_FILE, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+    size_t got = 0;
+    while (got < sizeof pages) {
+        ssize_t r = pread(fd, pages + got, sizeof pages - got, (off_t)got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0) {
+            close(fd);
+            return TSDB_ERR_IO;
+        }
+        if (r == 0)
+            break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got < sizeof pages)
+        memset(pages + got, 0, sizeof pages - got);
+    fno_val v[2] = {{0}, {0}};
+    bool ok[2] = {slot_parse(pages, &v[0]), slot_parse(pages + FNO_PAGE, &v[1])};
+    if (!ok[0] && !ok[1])
+        return TSDB_ERR_CORRUPT;
+    int best = !ok[0] || (ok[1] && v[1].gen > v[0].gen) ? 1 : 0;
+    if (next_out)
+        *next_out = v[best].next;
+    if (torn_out)
+        *torn_out = !(ok[0] && ok[1]);
+    return 0;
+}
+
 /* Reads FNO: *next is the valid slot with the higher generation; its floors go into db->fno_block and db->fno_seq (0:
  * none known). A release before the floors wrote that slot without any: then the other slot's, which are too low at worst.
  * *slot is the one to keep: the next store overwrites the other.

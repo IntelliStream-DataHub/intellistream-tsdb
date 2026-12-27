@@ -238,7 +238,13 @@ static void test_state_machine(void)
     isr_chg(&e, meta_volume(&m, 0), 1, 1, isr2, 2, 77);
     CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_OK);
     v = meta_volume(&m, 0);
-    CHECK(v->isr_commit == 77);
+    CHECK(v->isr_commit == 77 && v->isr_commit_epoch == 1);
+    /* explicit commit_epoch from an earlier epoch (CR-5): stored and preserved; commit_epoch > v->epoch refused */
+    {
+        uint64_t rids2[2] = {rid_of(0, 0), rid_of(0, 2)};
+        meta_op_isr_change_epoch(&e, 0, 1, 2, isr2, rids2, 2, 77, 2); /* commit_epoch > v->epoch (1) -> INVALID */
+        CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_ERR_INVALID);
+    }
     isr_chg(&e, meta_volume(&m, 0), 1, 1, isr2, 2, 0);
     CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_ERR_STALE);
     uint32_t noleader[1] = {4};
@@ -860,9 +866,9 @@ static void test_replica_set(void)
         size_t len;
         meta_snapshot_encode(&m, &img, &len);
 #ifdef TSDB_TEST_BUMP_FORMAT_META
-        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 15);
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 16);
 #else
-        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 14);
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 15);
 #endif
         struct meta_state back;
         meta_init(&back);
@@ -889,8 +895,10 @@ static void test_replica_set(void)
     {
         meta_op_replica_reset(&e, 2, 3, 3, 7200);
         meta_entry_finish(&e);
-        CHECK(e.len >= 8 && !meta_entry_older(e.buf, e.len) && memcmp(e.buf, "TMEB", 4) == 0);
+        CHECK(e.len >= 8 && !meta_entry_older(e.buf, e.len) && memcmp(e.buf, "TMEC", 4) == 0);
         uint64_t h = meta_hash(&m);
+        memcpy(e.buf, "TMEB", 4);
+        CHECK(meta_entry_older(e.buf, e.len));
         memcpy(e.buf, "TMEA", 4);
         CHECK(meta_entry_older(e.buf, e.len));
         memcpy(e.buf, "TME9", 4);
@@ -3318,9 +3326,9 @@ static void test_r14_settings(void)
         size_t len = 0;
         CHECK(meta_snapshot_encode(&m, &img, &len) == META_OK);
 #ifdef TSDB_TEST_BUMP_FORMAT_META
-        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 15);
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 16);
 #else
-        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 14);
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 15);
 #endif
         struct meta_state back;
         meta_init(&back);
@@ -3614,9 +3622,9 @@ static void test_p1_meta(void)
         size_t len = 0;
         CHECK(meta_snapshot_encode(&m, &img, &len) == META_OK);
 #ifdef TSDB_TEST_BUMP_FORMAT_META
-        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 15);
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 16);
 #else
-        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 14);
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 15);
 #endif
         struct meta_state back;
         meta_init(&back);
@@ -4004,7 +4012,7 @@ static void test_p3_meta(void)
         uint8_t *img = NULL;
         size_t len = 0;
         CHECK(meta_snapshot_encode(&m, &img, &len) == META_OK);
-        CHECK(meta_snapshot_version(img, len) == 14);
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION);
         struct meta_state back;
         meta_init(&back);
         CHECK(meta_snapshot_decode(&back, img, len) == META_OK && meta_hash(&back) == meta_hash(&m));
@@ -4625,10 +4633,10 @@ static void test_golden_snapshot(const char *argv0)
     CHECK(meta_snapshot_decode(&dec, raw, (size_t)sz) == META_OK);
     CHECK(dec.initialised && meta_cluster_version(&dec) == META_LEVEL && dec.nmembers == 7 && dec.nvolumes == 2 &&
           dec.nusers == 2 && dec.npend == 1 && dec.slot_home[0] == 0 && dec.slot_home[32768] == 1);
-    /* The compat triple of the build that wrote the file (0.13.0), not of this one: a release may raise the peer version
+    /* The compat triple of the build that wrote the file, not of this one: a release may raise the peer version
      * alone, and then opens the metadata that the old one left (the maintenance window of docs/cluster-operations.md). A new
      * golden (--golden, a new META_SNAP_VERSION) needs its own numbers here. */
-    static const uint32_t gtr[3] = {13, 14, 14};
+    static const uint32_t gtr[3] = {13, 15, 15};
     uint32_t tr[3], pn = 0, ptr[3] = {0};
     uint64_t pu = 0;
     meta_triple(&dec, tr);
@@ -4657,7 +4665,7 @@ static void test_golden_snapshot(const char *argv0)
     CHECK(meta_snapshot_encode(&dec, &reenc, &reenc_len) == META_OK);
     CHECK(reenc_len == (size_t)sz && memcmp(reenc, raw, reenc_len) == 0);
 
-    /* Patching the golden snapshot to v13 (META_SNAP_VERSION - 1) must be refused while naming both versions */
+    /* Patching the golden snapshot to v14 (META_SNAP_VERSION - 1) must be refused while naming both versions */
     uint8_t *old = malloc((size_t)sz);
     memcpy(old, raw, (size_t)sz);
     uint32_t oldv = META_SNAP_VERSION - 1;
@@ -4668,23 +4676,27 @@ static void test_golden_snapshot(const char *argv0)
     CHECK(meta_snapshot_decode(&dec, old, (size_t)sz) == META_ERR_FORMAT);
     free(old);
 
-    /* The previous v13 golden snapshot file must remain intact and be refused while naming version 13 */
-    snprintf(gpath, sizeof gpath, "%s/meta-snap-v13.bin", ddir);
-    FILE *f13 = fopen(gpath, "rb");
-    CHECK(f13 != NULL);
-    if (f13) {
-        fseek(f13, 0, SEEK_END);
-        long sz13 = ftell(f13);
-        fseek(f13, 0, SEEK_SET);
-        CHECK(sz13 > 28);
-        if (sz13 > 28) {
-            uint8_t *raw13 = malloc((size_t)sz13);
-            CHECK(raw13 != NULL && fread(raw13, 1, (size_t)sz13, f13) == (size_t)sz13);
-            CHECK(meta_snapshot_version(raw13, (size_t)sz13) == 13);
-            CHECK(meta_snapshot_decode(&dec, raw13, (size_t)sz13) == META_ERR_FORMAT);
-            free(raw13);
+    /* Previous golden snapshot files (v13 and v14) must remain intact and be refused while naming their version */
+    static const uint32_t prev_vers[] = {13, 14};
+    for (size_t pi = 0; pi < sizeof prev_vers / sizeof prev_vers[0]; pi++) {
+        uint32_t pv = prev_vers[pi];
+        snprintf(gpath, sizeof gpath, "%s/meta-snap-v%" PRIu32 ".bin", ddir, pv);
+        FILE *fp = fopen(gpath, "rb");
+        CHECK(fp != NULL);
+        if (fp) {
+            fseek(fp, 0, SEEK_END);
+            long szp = ftell(fp);
+            fseek(fp, 0, SEEK_SET);
+            CHECK(szp > 28);
+            if (szp > 28) {
+                uint8_t *rawp = malloc((size_t)szp);
+                CHECK(rawp != NULL && fread(rawp, 1, (size_t)szp, fp) == (size_t)szp);
+                CHECK(meta_snapshot_version(rawp, (size_t)szp) == pv);
+                CHECK(meta_snapshot_decode(&dec, rawp, (size_t)szp) == META_ERR_FORMAT);
+                free(rawp);
+            }
+            fclose(fp);
         }
-        fclose(f13);
     }
 
     free(reenc);

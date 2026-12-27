@@ -123,6 +123,7 @@
 #include "pace.h"
 #include "peerlink.h"
 #include "place.h"
+#include "repl.h"
 #include "raft/raft.h"
 #include "raft/raft_log.h"
 #include "raft/raft_wire.h"
@@ -227,7 +228,7 @@ enum {
 
 /* the sections of a heartbeat (after its address fields) */
 enum { HBS_NODE = 1, HBS_VOLUMES = 2, HBS_DOMAINS = 3, HBS_LEASE = 4, HBS_UNREACH = 5, HBS_ISR = 6, HBS_STORES = 7,
-       HBS_FILL = 8, HBS_LIVE_OBJS = 9 };
+       HBS_FILL = 8, HBS_LIVE_OBJS = 9, HBS_ISR_EPOCH = 16 };
 #define FREE_MIN_DEFAULT (1ull << 30) /* a state directory below this is not voter_ok (M11) */
 
 /* ------------------------------------------------------------------ bytes */
@@ -1939,7 +1940,9 @@ enum cl_mutant {
                                * although that one leads the volume again (faultback) */
     CLM_FAULTEARLY = 66,      /* nor does one that a new Raft leader begins, although an earlier one may have given the old
                                * leader a lease after its copy worked again (faultraft) */
-    CLM_DAMAGEDOPEN = 70      /* like CLM_NAMEDOPEN for a volume reported DAMAGED, which the start loads before any open (openspin3) */
+    CLM_DAMAGEDOPEN = 70,     /* like CLM_NAMEDOPEN for a volume reported DAMAGED, which the start loads before any open (openspin3) */
+    CLM_DEADSHRINK = 71,      /* propose_isr / cut_move act on a dead or unconfirmed leader's ISR shrink (CR-D-32) */
+    CLM_FORCEEPOCH = 72       /* promo_step compares forced leader's end with v->isr_commit by position only (CR-5) */
 };
 
 static int cl_mutant(void);
@@ -2381,6 +2384,21 @@ static struct conn *conn_to(uint32_t id)
     return dial_conn(peer, id);
 }
 
+/* 1 if there is currently an authenticated (CS_READY), live connection to `id` (or id == C.id); never dials. */
+static int peer_conn_ready(uint32_t id)
+{
+    if (!id)
+        return 0;
+    if (id == C.id)
+        return 1;
+    for (size_t i = 0; i < C.nconns; i++) {
+        const struct conn *c = C.conns[i];
+        if (!c->dead && c->state == CS_READY && c->id == id)
+            return 1;
+    }
+    return 0;
+}
+
 static int cl_compat_log_allow(uint32_t id, const char *peer)
 {
     const char *p = (peer && peer[0]) ? peer : "";
@@ -2596,6 +2614,8 @@ static int cl_mutant(void)
             : !strcmp(e, "copyrebuild")     ? CLM_COPYREBUILD
             : !strcmp(e, "volrebuild")      ? CLM_VOLREBUILD
             : !strcmp(e, "bothrebuild")     ? CLM_BOTHREBUILD
+            : !strcmp(e, "deadshrink")      ? CLM_DEADSHRINK
+            : !strcmp(e, "forceepoch")      ? CLM_FORCEEPOCH
                                             : CLM_NONE;
         atomic_store_explicit(&m, v, memory_order_relaxed);
     }
@@ -4620,6 +4640,7 @@ static void heard_sections(struct heard *h, struct rd *r, uint64_t now)
                 q->epoch = get64(&s);
                 q->isr_version = get64(&s);
                 q->commit = get64(&s);
+                q->commit_epoch = 0;
                 q->nisr = get32(&s);
                 if (q->nisr > META_REPLICAS_MAX)
                     s.bad = 1;
@@ -4634,6 +4655,21 @@ static void heard_sections(struct heard *h, struct rd *r, uint64_t now)
                 return;
             }
             h->nisr = n;
+        } else if (type == HBS_ISR_EPOCH) {
+            uint32_t n = get32(&s);
+            if (s.bad || n > CLUSTER_REPORT_ISR || (size_t)n * 8 > len) {
+                r->bad = 1;
+                return;
+            }
+            for (uint32_t i = 0; i < n && !s.bad; i++) {
+                uint64_t ce = get64(&s);
+                if (i < h->nisr)
+                    h->isr[i].commit_epoch = ce;
+            }
+            if (s.bad) {
+                r->bad = 1;
+                return;
+            }
         } else if (type == HBS_NODE) {
             uint8_t flags = get8(&s), dropped = get8(&s), rb = get8(&s);
             uint64_t fr = get64(&s);
@@ -5266,9 +5302,9 @@ static void apply_entry(struct meta_state *m, int own, uint64_t index, uint64_t 
             if (arc == META_ERR_LEVEL)
                 fail_stop_level(meta_need_level(m));
             if (meta_entry_older(data, len))
-                fail_stop("entry %" PRIu64 " (term %" PRIu64 ") was written by a build of metadata snapshot version 9 "
+                fail_stop("entry %" PRIu64 " (term %" PRIu64 ") was written by a build of metadata snapshot version %d "
                           "or older and this build reads version %d — " STATEVER_WINDOW_MSG, index, term,
-                          META_SNAP_VERSION);
+                          META_SNAP_VERSION - 1, META_SNAP_VERSION);
             fail_stop("entry %" PRIu64 " (term %" PRIu64 ") does not decode: this build cannot apply it", index,
                       term);
         }
@@ -8434,8 +8470,9 @@ static void on_probe_reply(struct conn *c, struct rd *r)
 struct vstate {
     uint32_t vol;
     uint32_t promo;                     /* 1 + the index of its promotion in g_promo: a hint promo_find checks */
-    uint8_t cut_held, dep_seen, cut_failed, forced, resigned;
+    uint8_t cut_held, cut_confirmed, shrink_held, dep_seen, cut_failed, forced, resigned;
     uint64_t cut_epoch, cut_version, cut_ns; /* cut_move: when a shrink of this basis was first held */
+    uint64_t shrink_epoch, shrink_version, shrink_hb_ns; /* propose_isr: first leader beat carrying a shrink < 2 */
     uint32_t dep_leader;                /* leader_deposed: since when this leader of this epoch does not lead, or */
     uint64_t dep_epoch, dep_ns;         /* names no such volume */
     uint64_t fail_epoch, fail_version;  /* a move given up for this basis: the shrink goes ahead */
@@ -8547,10 +8584,12 @@ static void admin_volume_force(struct conn *c, uint32_t reqid, struct rd *r)
     struct vstate *vs = vs_find(number);
     if (vs)
         vs->forced = 1, vs->forced_node = node, vs->forced_epoch = v->epoch;
+    uint64_t want_epoch = v->isr_commit ? (v->isr_commit_epoch ? v->isr_commit_epoch : v->epoch) : 0;
     int tl = snprintf(text, sizeof text, "volume %" PRIu32 ": node %" PRIu32 " joins the ISR of epoch %" PRIu64
-                      " and is promoted (unclean). The last shrink's commit point is %" PRIu64 "; writes "
-                      "acknowledged past node %" PRIu32 "'s log end are lost (the promotion's log line compares the two)%s",
-                      number, node, v->epoch, v->isr_commit, node,
+                      " and is promoted (unclean). The last shrink's commit point is %" PRIu64 " (epoch %" PRIu64
+                      "); writes acknowledged past node %" PRIu32 "'s log end are lost (the promotion's log line "
+                      "compares epoch and position)%s",
+                      number, node, v->epoch, v->isr_commit, want_epoch, node,
                       v->redundancy == META_RED_EC ? ". Orphan collection is suspended until `tsdb cluster volume gc "
                                                      "resume`" : "");
     say("%s", text);
@@ -9555,6 +9594,13 @@ static void put_sections(struct buf *b, uint64_t now)
         }
     }
     sec_end(b, at);
+    if (rep.nisr > 0) {
+        at = sec_begin(b, HBS_ISR_EPOCH);
+        put32(b, rep.nisr);
+        for (uint32_t i = 0; i < rep.nisr; i++)
+            put64(b, rep.isr[i].commit_epoch);
+        sec_end(b, at);
+    }
     at = sec_begin(b, HBS_STORES);
     put32(b, atomic_load_explicit(&g_chunk_stores, memory_order_relaxed));
     sec_end(b, at);
@@ -11136,10 +11182,11 @@ static void propose_isr_one(const struct cluster_isr_req *q, uint64_t epoch, uin
 {
     struct meta_entry e;
     meta_entry_init(&e);
-    meta_op_isr_change(&e, q->volume, epoch, version, q->node, q->rid, q->nisr, q->commit);
+    meta_op_isr_change_epoch(&e, q->volume, epoch, version, q->node, q->rid, q->nisr, q->commit, q->commit_epoch);
     if (propose(&e, 0, 0, 0) == ISO_OK)
         say("proposes volume %" PRIu32 " ISR of %" PRIu32 " members (epoch %" PRIu64 ", ISR version %" PRIu64
-            ", commit point %" PRIu64 ")", q->volume, q->nisr, epoch, version, q->commit);
+            ", commit point %" PRIu64 " of epoch %" PRIu64 ")", q->volume, q->nisr, epoch, version, q->commit,
+            q->commit_epoch);
 }
 
 static int isr_same_members(const struct cluster_isr_req *a, const struct cluster_isr_req *b)
@@ -11153,6 +11200,57 @@ static int isr_same_members(const struct cluster_isr_req *a, const struct cluste
 }
 
 static int cut_move(const struct meta_volume *v, const struct cluster_isr_req *q, uint64_t now);
+static int heard_fresh(uint32_t id, uint64_t now);
+
+/* 1 if a remote volume leader asking to shrink the ISR is actively alive right now (CR-D-32):
+ *   - connected (CS_READY, not closed/dead), not fail-stopping, and heard within a tight heartbeat window (not
+ *     node_timeout_ms, which is seconds longer than a crash/hold race);
+ *   - when shrinking to a lone leader (< 2) while a dropped ISR member is still heard_fresh and cut_move did not
+ *     already hold and confirm the leader past CUT_HOLD_NS, require one confirming heartbeat after first seeing the
+ *     request on this (epoch, isr_version) so a leader that dies right after sending its shrink heartbeat (including
+ *     without a TCP FIN) does not leave the volume leaderless (NO_OWNER) with healthy followers holding every write. */
+static int leader_shrink_live(const struct meta_volume *v, const struct cluster_isr_req *q, const struct heard *h,
+                              uint64_t now)
+{
+    if (v->leader == C.id || q->nisr >= v->nisr || cl_mutant() == CLM_DEADSHRINK || cl_mutant() == CLM_NOCUTHOLD)
+        return 1;
+    if (!h || h->failstop || !peer_conn_ready(v->leader))
+        return 0;
+    const struct meta_settings *s = settings();
+    uint64_t hb_ns = s->heartbeat_ms ? (uint64_t)s->heartbeat_ms * MS : 200 * MS;
+    uint64_t fresh_ns = 3 * hb_ns;
+    uint64_t to_ns = (uint64_t)s->node_timeout_ms * MS;
+    if (to_ns && fresh_ns > to_ns)
+        fresh_ns = to_ns;
+    uint64_t last = heard_at(h, now);
+    if (!last || since(now, last) >= fresh_ns)
+        return 0;
+    if (q->nisr < 2) {
+        int drop_alive = 0;
+        for (uint32_t i = 0; i < v->nisr && !drop_alive; i++) {
+            uint32_t m = v->isr[i], kept = 0;
+            for (uint32_t k = 0; k < q->nisr && k < META_REPLICAS_MAX; k++)
+                kept |= q->node[k] == m;
+            if (m != v->leader && !kept && heard_fresh(m, now))
+                drop_alive = 1;
+        }
+        if (drop_alive) {
+            struct vstate *vs = vs_find(v->number);
+            if (vs && !(vs->cut_confirmed && vs->cut_epoch == v->epoch && vs->cut_version == v->isr_version)) {
+                if (!vs->shrink_held || vs->shrink_epoch != v->epoch || vs->shrink_version != v->isr_version) {
+                    vs->shrink_held = 1;
+                    vs->shrink_epoch = v->epoch;
+                    vs->shrink_version = v->isr_version;
+                    vs->shrink_hb_ns = h->ns;
+                    return 0;
+                }
+                if (h->ns <= vs->shrink_hb_ns)
+                    return 0;
+            }
+        }
+    }
+    return 1;
+}
 
 static void propose_isr(uint64_t now)
 {
@@ -11167,6 +11265,7 @@ static void propose_isr(uint64_t now)
         if (v->kind != META_VOL_REPLICATED)
             continue;
         const struct cluster_isr_req *qs = NULL;
+        const struct heard *lh = NULL;
         uint32_t nq = 0;
         if (v->leader == C.id) {
             if (!have_own) {
@@ -11178,10 +11277,10 @@ static void propose_isr(uint64_t now)
             qs = own.isr;
             nq = own.nisr > CLUSTER_REPORT_ISR ? 0 : own.nisr;
         } else {
-            struct heard *h = heard_get(v->leader);
-            if (h) {
-                qs = h->isr;
-                nq = h->nisr;
+            lh = heard_get(v->leader);
+            if (lh) {
+                qs = lh->isr;
+                nq = lh->nisr;
             }
         }
         for (uint32_t j = 0; j < nq; j++) {
@@ -11193,6 +11292,8 @@ static void propose_isr(uint64_t now)
                 continue; /* the leader has not seen the record move yet; its next heartbeat drops it */
             if (cut_move(v, q, now))
                 continue; /* the leader is the one cut off: it steps aside rather than shrink the others out */
+            if (!leader_shrink_live(v, q, lh, now))
+                continue; /* CR-D-32: do not commit a shrink from a dead, disconnected, or unconfirmed leader */
             struct isr_sent *s = NULL;
             for (uint32_t k = 0; k < nisr_sent && !s; k++)
                 if (isr_sent[k].q.volume == q->volume && isr_sent[k].q.epoch == q->epoch &&
@@ -11793,9 +11894,12 @@ static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now
         p->said = 1;
         return 0;
     }
+    uint64_t best_epoch = 0;
     for (uint32_t i = 0; i < g.nreplies; i++)
-        if (g.reply[i].node == g.leader)
+        if (g.reply[i].node == g.leader) {
             best = g.reply[i].durable;
+            best_epoch = g.reply[i].last_epoch;
+        }
     /* the first position the new leader writes (its EPOCH marker) is past its durable end; recorded, not a condition */
     uint64_t last = v->nhist ? v->hist[v->nhist - 1].start : 0;
     g.start = best + 1 > last + 1 ? best + 1 : last + 1;
@@ -11813,11 +11917,16 @@ static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now
     const struct meta_member *gm = meta_member(&C.sm, g.leader);
     if (fs)
         fs->down_epoch = gm && gm->state == META_DOWN ? g.new_epoch : 0; /* down_elected */
-    if (fs && fs->forced && fs->forced_node == g.leader && fs->forced_epoch == p->epoch)
-        say("volume %" PRIu32 ": forced leader %" PRIu32 " ends at %" PRIu64 ", the last shrink's commit point is "
-            "%" PRIu64 ": %s", p->vol, g.leader, best, v->isr_commit,
-            best >= v->isr_commit ? "it holds every write acknowledged before that shrink"
-                                  : "writes acknowledged before that shrink are lost");
+    if (fs && fs->forced && fs->forced_node == g.leader && fs->forced_epoch == p->epoch) {
+        uint64_t want_epoch = v->isr_commit ? (v->isr_commit_epoch ? v->isr_commit_epoch : v->epoch) : 0;
+        int holds = cl_mutant() == CLM_FORCEEPOCH ? best >= v->isr_commit
+                                                  : repl_log_as_new(best_epoch, best, want_epoch, v->isr_commit);
+        say("volume %" PRIu32 ": forced leader %" PRIu32 " ends at %" PRIu64 " (epoch %" PRIu64
+            "), the last shrink's commit point is %" PRIu64 " (epoch %" PRIu64 "): %s",
+            p->vol, g.leader, best, best_epoch, v->isr_commit, want_epoch,
+            holds ? "it holds every write acknowledged before that shrink"
+                  : "writes acknowledged before that shrink are lost");
+    }
     return 1;
 }
 
@@ -11870,10 +11979,13 @@ static int cut_move(const struct meta_volume *v, const struct cluster_isr_req *q
     for (uint32_t i = 0; i < v->nrep; i++)
         if (v->rep[i].node != v->leader && !v->rep[i].learner && heard_fresh(v->rep[i].node, now))
             other_alive++;
-    if (other_alive < 2)
+    if (other_alive < 2) {
+        vs->cut_confirmed = 0;
         return 0;
+    }
     if (!vs->cut_held || vs->cut_epoch != v->epoch || vs->cut_version != v->isr_version)
-        vs->cut_held = 1, vs->cut_epoch = v->epoch, vs->cut_version = v->isr_version, vs->cut_ns = now;
+        vs->cut_held = 1, vs->cut_confirmed = 0, vs->cut_epoch = v->epoch, vs->cut_version = v->isr_version,
+        vs->cut_ns = now;
     uint64_t held_ns = vs->cut_ns;
     static struct cluster_report own;
     int cut = 0, alive = 0;
@@ -11904,10 +12016,27 @@ static int cut_move(const struct meta_volume *v, const struct cluster_isr_req *q
         for (uint32_t k = 0; k < nu; k++)
             cut |= u[k].node == v->leader;
     }
-    if (!alive)
+    if (!alive) {
+        vs->cut_confirmed = 0;
         return 0;
-    if (!cut) /* a member heard here but not (yet) saying it lost the leader: its report is at most a second late */
-        return since(now, held_ns) < CUT_HOLD_NS && cl_mutant() != CLM_NOCUTHOLD;
+    }
+    if (!cut) { /* a member heard here but not (yet) saying it lost the leader: its report is at most a second late */
+        if (cl_mutant() == CLM_NOCUTHOLD)
+            return 0;
+        if (since(now, held_ns) < CUT_HOLD_NS)
+            return 1;
+        /* CR-D-32: never let the hold expire into a shrink to {leader} if the leader died during the hold (its
+         * followers report it unreachable ~1 s + hb later). Require a fresh heartbeat received at or after the hold
+         * ended and an active connection; while absent, keep holding so the followers' cut report or node_timeout
+         * promotes a healthy follower instead of stranding the volume in NO_OWNER. */
+        if (v->leader != C.id && cl_mutant() != CLM_DEADSHRINK) {
+            const struct heard *lh = heard_get(v->leader);
+            if (!lh || lh->failstop || !peer_conn_ready(v->leader) || lh->ns < held_ns + CUT_HOLD_NS)
+                return 1;
+        }
+        vs->cut_confirmed = 1;
+        return 0;
+    }
     promo_start(v, META_GR_PLANNED, now);
     return promo_find(v->number) != NULL;
 }

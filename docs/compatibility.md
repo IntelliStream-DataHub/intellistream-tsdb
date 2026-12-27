@@ -8,12 +8,12 @@ protocol** (what tsdbd and its clients say to each other). Both have a version n
 |---|---|---|
 | release version | the file `VERSION`, `tsdb.h` (`TSDB_VERSION`), `tsdbd --version`, `tsdb --version` | 0.13.0 |
 | disk format version (`disk`) | `FORMAT_VERSION` in `src/internal.h`, in the `META` and `MANIFEST` files | 13 (0.12.x wrote 11, 0.11.0 wrote 10, 0.10.x wrote 9, 0.9.0 and 0.9.1 wrote 8) |
-| metadata snapshot version (`meta`) | `META_SNAP_VERSION` in `server/meta.h`, in cluster snapshots and `meta.snap` | 14 |
+| metadata snapshot version (`meta`) | `META_SNAP_VERSION` in `server/meta.h`, in cluster snapshots and `meta.snap` | 15 on main (0.13.0: 14) |
 | peer protocol version (`peer`) | `PL_CL_VERSION` in `server/peerlink.h` (covers client ops too, via forwarding) | 15 on main (0.13.0: 14) |
 | wire protocol version | `TSDB_PROTOCOL_VERSION` in `include/tsdb_protocol.h`, answered to `HELLO` | 18 on main (0.13.0: 17) |
 | oldest protocol spoken (the floor) | `TSDB_PROTOCOL_MIN` in `include/tsdb_protocol.h` | 16 |
 | embedded C ABI version | `TSDB_ABI_VERSION` in `include/tsdb.h`, `tsdb_abi_version()` | 10 on main (0.13.0: 9) |
-| compat triple (`disk meta peer`) | `src/compat_triple.h`, `tsdbd --compat`, `tsdb --compat` | `13 14 15` on main (0.13.0: `13 14 14`; `level 1`) |
+| compat triple (`disk meta peer`) | `src/compat_triple.h`, `tsdbd --compat`, `tsdb --compat` | `13 15 15` on main (0.13.0: `13 14 14`; `level 1`) |
 
 **What each release reads and speaks:**
 
@@ -34,10 +34,13 @@ two ops; everything of 17 is as it was. A new client sends none of these to an o
 `requires=feedlog` in META, and 0.13.0 no longer opens it (`feed disable` with the new version takes the word away).
 
 A **cluster** needs a maintenance window for this step, not a rolling upgrade: servers forward client requests to each
-other, so protocol 18 also raises the peer protocol (14 to 15) and the compat triple to `13 14 15`, and servers of the
-two versions refuse each other. No data has to be converted: stop every `tsdbd`, install the new version everywhere,
-start them again and run `tsdb cluster upgrade finish` (the in-place case of
-[cluster-operations.md](cluster-operations.md#format-change)).
+other (`PL_CL_VERSION` 14 to 15) and the metadata format records the epoch of the last ISR shrink's commit point
+(`META_SNAP_VERSION` 14 to 15, `TMEB` to `TMEC`), raising the compat triple from `13 14 14` to `13 15 15`, so servers
+of the two versions refuse each other and new binaries refuse v14 metadata snapshots/logs at startup. Carry data over
+with the backup/export/import window of [cluster-operations.md](cluster-operations.md#format-change) (full backup while
+serving, stop writers, final backup + verify, stop all `tsdbd`, export with 0.13.0's `tsdb cluster backup export`,
+initialize fresh directories on the new version, `tsdb import`, `tsdb cluster upgrade finish`; rows acknowledged after
+the final backup's `P` are not carried over).
 
 0.10.0 changed the disk format (8 to 9), the wire protocol (12 to 14: 13 adds the HA reply bodies of docs/ha.md section
 15.4, 14 adds `QUERY_LATEST`) and the C ABI (3 to 7: the statistics, the latest table and the tenants added fields to

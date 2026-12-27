@@ -326,6 +326,8 @@ uint64_t repl_written(const struct repl *r);
 uint64_t repl_durable_end(const struct repl *r);
 uint64_t repl_applied(const struct repl *r);
 uint64_t repl_commit(const struct repl *r);
+/* The epoch of r->commit from the epoch history (0 when commit == 0 or unknown). */
+uint64_t repl_commit_epoch(const struct repl *r);
 /* Leader: the durable end member idx acknowledged in this epoch as the instance its record names (the ISR's rid, or
  * the requested one for a member joining); this leader's own durable end for itself; 0 otherwise. A planned transfer
  * (D14) drains until commit = written = the target's value here. */
