@@ -54,6 +54,23 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
 
 ### Fixed
 
+- **A committed large write (or delete/replace) could be missing on an old leader after a crash** (clusters, 0.11.0 to
+  0.13.0). If a leader flushed a WAL segment while a large insert, delete, replace or settle whose marker lay in that
+  segment was past its commit wait but had not yet finished listing its parts, `RSTATE.kept` advanced past that segment
+  and the leader could even unlink it. On restart the old leader skipped replaying the segment, rejoined the ISR without
+  the write, and after a later large write and restart could be promoted and serve 0 of those rows with no error. A
+  leader now holds `RSTATE.kept` and segment removal behind any unpublished `COMMIT` or `COLD` marker until its publish
+  records `done` (draining deferred segments in the same RSTATE save), and replica open refuses (`TSDB_ERR_CORRUPT`) any
+  `RSTATE.kept` that skips an unapplied `COMMIT`/`COLD` marker (found in a review with Specular).
+- **A leader whose flush failed after logging a `DROP` marker, or whose WAL sync failed on a `COMMIT`/`COLD` marker,
+  returned a plain error instead of fail-stopping with an indeterminate outcome** (clusters, 0.11.0 to 0.13.0). When a
+  `tsdb_drop_before` flush failed to write a `tmp_` part after its `DROP` marker was already appended and shipped, the
+  leader returned `TSDB_ERR_IO` and stayed healthy without carrying out the drop while replicas dropped the rows; and
+  when a leader's own WAL `fdatasync` failed on a `COMMIT` marker (large insert, delete or replace) whose bytes had
+  already been sent to replicas, the server sent a `TSDB_ERR_IO` reply on an open connection instead of closing it as
+  indeterminate (D12). Both paths now fail-stop the leader (unless already deposed) and return `TSDB_ERR_INDETERMINATE`
+  so `tsdbd` closes the connection without a plain error reply (found in a review with Specular).
+
 - **A start could build on data that was only in memory, and a later power loss then took acknowledged data with it.**
   What a program writes stays readable in the machine's memory before it is on the disk. When `tsdbd` (or a program with
   tsdb inside) was killed between a write and its sync, or stopped because a sync had failed, the next start read that

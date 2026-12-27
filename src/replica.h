@@ -105,6 +105,7 @@ extern int (*replica_test_apply_hook)(struct eng *db, int at);
 extern void (*replica_test_stage_hook)(struct eng *db);
 extern void (*leader_test_marker_hook)(struct eng *db, uint64_t fno); /* test hook: a COMMIT's marker appended and
                                                                          * synced, before leader_commit goes on */
+extern void (*leader_test_after_commit_wait)(struct eng *db, uint64_t fno); /* test hook: COMMIT committed, before publish_lock */
 int replica_read(struct eng *db, uint64_t from, uint8_t **buf, size_t *len, size_t cap, uint64_t *seq, uint64_t *off,
                  uint64_t *last);
 /* First position currently retained in db's WAL segments (0 if none), from the in-memory segment index without

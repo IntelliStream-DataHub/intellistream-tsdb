@@ -1380,6 +1380,116 @@ static void test_deposeappend(void)
     printf("  deposeappend: deposed between the append and the commit: INDETERMINATE, the object kept\n");
 }
 
+/* CR-1 for COLD: a flush between ECCOLD_STEP_MARKER (MK_COLD committed) and ec_swap_commit (jr_cold_commit) must
+ * keep RSTATE.kept and segment unlinking behind the unpublished COLD marker, then drain on jr_cold_commit. */
+static _Atomic uint64_t CK_SEG;
+static _Atomic int CK_RAN;
+static void ck_hook(eng *db, int step)
+{
+    if (step != ECCOLD_STEP_MARKER)
+        return;
+    pthread_mutex_lock(&db->buf_lock);
+    uint64_t seg = db->wal_seq;
+    pthread_mutex_unlock(&db->buf_lock);
+    /* Write small rows on a different series/partition (outside KEY's fence) into `seg`, then flush `seg`. */
+    int64_t ts[4];
+    float v[4];
+    for (int i = 0; i < 4; i++)
+        ts[i] = (KEY + 5) * DAY_MS + 1000LL * i, v[i] = (float)(10 + i);
+    CHECK(eng_insert_series(db, TSDB_FLOAT32, CUR_L->s[1], ts, v, 4) == 0);
+    pthread_mutex_lock(&db->buf_lock);
+    uint64_t end = db->fno_next - 1;
+    pthread_mutex_unlock(&db->buf_lock);
+    eng_leader_keep_floor(db, end, end);
+    CHECK(eng_flush(db) == 0);
+    uint64_t kept = 0;
+    CHECK(rs_kept_seq(db, &kept) == 0);
+    if (kept >= seg) {
+        fprintf(stderr, "coldkept: RSTATE.kept (%" PRIu64 ") passed unpublished COLD in segment %" PRIu64 "\n",
+                kept, seg);
+        failures++;
+    }
+    char nm[64], p[PATH_MAX + 80];
+    wal_name(nm, sizeof nm, seg);
+    snprintf(p, sizeof p, "%s/%s", CUR_L->dir, nm);
+    if (access(p, F_OK) != 0) {
+        fprintf(stderr, "coldkept: segment %" PRIu64 " was unlinked before COLD published\n", seg);
+        failures++;
+    }
+    atomic_store(&CK_SEG, seg);
+    atomic_store(&CK_RAN, 1);
+}
+static void test_coldkept(void)
+{
+    lt L;
+    if (!start("coldkept", &L))
+        return;
+    make_i(&L);
+    CUR_L = &L;
+    atomic_store(&CK_SEG, 0);
+    atomic_store(&CK_RAN, 0);
+    atomic_store(&CASE_HOOK, ck_hook);
+    int rc = settle_key(L.db, KEY);
+    atomic_store(&CASE_HOOK, NULL);
+    CHECK(rc == 0);
+    CHECK(atomic_load(&CK_RAN) == 1);
+    uint64_t seg = atomic_load(&CK_SEG), kept = 0;
+    CHECK(seg > 0 && rs_kept_seq(L.db, &kept) == 0 && kept >= seg);
+    if (kept < seg)
+        fprintf(stderr, "coldkept: RSTATE.kept (%" PRIu64 ") did not advance to %" PRIu64 " after jr_cold_commit\n",
+                kept, seg);
+    lclose(&L);
+    printf("  coldkept: RSTATE.kept and segment unlinking hold behind unpublished COLD and drain on jr_cold_commit\n");
+}
+
+/* CR-9 secondary for COLD: when jr_cold_ex's WAL fdatasync fails after jr_ops.bytes handed MK_COLD to replicas,
+ * jr_cold_ex fail-stops the leader and returns TSDB_ERR_INDETERMINATE (never raw TSDB_ERR_IO), keeping chunks. */
+static eng *CSF_TARGET;
+static void csf_sync_hook(eng *db)
+{
+    if (db != CSF_TARGET)
+        return;
+    CSF_TARGET = NULL;
+    int pfd[2];
+    if (pipe(pfd) == 0) {
+        (void)dup2(pfd[0], db->wal_fd);
+        close(pfd[0]);
+        close(pfd[1]);
+    }
+}
+static void csf_step_hook(eng *db, int step)
+{
+    if (step == ECCOLD_STEP_PRE_MARKER) {
+        atomic_store(&NC_HOOK, chunks(CUR_L));
+        CSF_TARGET = db;
+        __atomic_store_n(&wal_test_sync_hook, csf_sync_hook, __ATOMIC_RELEASE);
+    }
+}
+static void test_coldsyncfail(void)
+{
+    lt L;
+    if (!start("coldsyncfail", &L))
+        return;
+    make_i(&L);
+    CUR_L = &L;
+    atomic_store(&CASE_HOOK, csf_step_hook);
+    int rc = settle_key(L.db, KEY);
+    atomic_store(&CASE_HOOK, NULL);
+    __atomic_store_n(&wal_test_sync_hook, NULL, __ATOMIC_RELEASE);
+    CHECK(CSF_TARGET == NULL);
+    CHECK(rc == TSDB_ERR_INDETERMINATE);
+    CHECK(eng_check(L.db) != 0);
+    for (int i = 0; i < 10; i++) {
+        graveyard_purge(L.db, false);
+        ecgc_tier_work(L.db->tier);
+        msleep(20);
+    }
+    int nc = chunks(&L);
+    CHECK(nc > 0 && nc == atomic_load(&NC_HOOK));
+    lclose(&L);
+    printf("  coldsyncfail: COLD WAL sync failure fail-stops and returns INDETERMINATE, keeping chunks\n");
+}
+
 /* killed (as kill -9) right after the append, and right after the commit before the swap: the reopen as leader opens
  * and answers the same rows from the source part (the swap never ran) */
 static void crash_marker(eng *db, uint64_t fno) { (void)db, (void)fno, _exit(99); }
@@ -2386,6 +2496,8 @@ int main(int argc, char **argv)
         eng_test_mutant = MUT_JR_BARGE; /* jr_serial a plain mutex again: ticket must fail */
     } else if (!strcmp(mutant, "salvageanswer")) {
         eng_test_mutant = MUT_LEADER_SALVAGE_ANSWER; /* a salvage answered at the commit point: salvage must fail */
+    } else if (!strcmp(mutant, "leaderkeptunpub")) {
+        eng_test_mutant = MUT_LEADER_KEPT_UNPUB; /* RSTATE.kept ignores unpublished COLD/COMMIT: coldkept must fail */
     } else if (strcmp(mutant, "none")) {
         int m = eccold_mutant_parse(mutant);
         if (m < 0) {
@@ -2422,7 +2534,8 @@ int main(int argc, char **argv)
                  {"drop", test_drop},     {"indexfail", test_indexfail}, {"ymerging", test_ymerging},
                  {"swappower", test_swappower}, {"toomany", test_toomany}, {"turns", test_turns},
                  {"ticket", test_ticket}, {"jrpair", test_jrpair}, {"degraded", test_degraded},
-                 {"ybelow", test_ybelow}, {"salvage", test_salvage}};
+                 {"ybelow", test_ybelow}, {"salvage", test_salvage},
+                 {"coldkept", test_coldkept}, {"coldsyncfail", test_coldsyncfail}};
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
         if (!only || !strcmp(only, cases[i].name))
             cases[i].fn();

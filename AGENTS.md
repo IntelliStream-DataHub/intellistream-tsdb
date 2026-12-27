@@ -1469,10 +1469,18 @@ cgroup, so `nice` does not keep your work out of its way.
   and in force is no failure of the change (`manifest_publish_done`: 0; followers see it with the next one).
   `lead_pos`, the marker's position kept for the publish on the same thread, belongs to one operation: `jr_intent`
   clears it, or a delete that matches no part records another volume's position as `done` and a later replica skips
-  COMMITs silently. The same holds for a call over several cluster volumes (`insert_slots`): once one volume has its
+  COMMITs silently. The same holds when `leader_drop`'s `mt_flush_held` fails after `MK_DROP` is logged (`fno != 0`, e.g.
+  `tmp_` part ENOSPC/EIO where `mt_flush_do_inner` still syncs and ships the marker) or when `leader_commit` / `jr_cold_ex`'s
+  WAL `fdatasync` fails after `jr_ops.bytes` handed the marker to replicas: unless deposed, the leader fail-stops via
+  `leader_marked` and returns `TSDB_ERR_INDETERMINATE` (never raw `TSDB_ERR_IO`, so `tsdbd` closes the connection; `test_cluster writerfailcommit`).
+  `leader_rs_kept` and `lk_unlink_upto` never advance `RSTATE.kept` or unlink a segment past an unpublished `COMMIT`/`COLD`
+  marker (`!keep && fno > rs->done` in `db->lf`), draining deferred segments in `jr_commit`/`jr_cold_commit`;
+  `replica_open_log` refuses (`TSDB_ERR_CORRUPT`) an `RSTATE.kept` that skips an unapplied `COMMIT`/`COLD` marker
+  (`case_kept_unpub_commit`, `TEST_REPLICA_KEPT_ONLY=1`, mutants `leaderkeptunpub ropenskipcm`).
+  The same holds for a call over several cluster volumes (`insert_slots`): once one volume has its
   rows, a refusal of the next that means "send it again" (UNAVAILABLE, READONLY) is INDETERMINATE. `test_replica`
   `case_leader_marked`, `case_lead_pos_left` (`TEST_REPLICA_MARKED=1` alone; mutants `leadposleft markedgoeson markedrc
-  preparelate manifestrc`; hook `eng_test_fails`), `test_cvol` `test_split` (mutant `splitrefused`).
+  preparelate manifestrc dropflushrc commitsyncrc`; hook `eng_test_fails`), `test_cvol` `test_split` (mutant `splitrefused`).
 - **Below `min_isr` a leader works on and holds its answers** (`src/memtable.c`; design-cluster.md 5.1). Two points: the
   commit point (`lead_commit`: what the whole ISR holds) drives everything in the engine, as on every replica (visible
   rows, flushes, dictionary records, drops, a snapshot's cut); the answer point (`lead_ack`) is how far a client may be

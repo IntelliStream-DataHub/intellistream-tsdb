@@ -536,6 +536,17 @@ int replica_open_log(eng *db, uint64_t floor, int (*cut_tails)(eng *))
     }
     if ((rc = rs_load(db, &rp->rs)) == 0)
         rc = open_scan(db, rp);
+    /* Invariant: a segment skipped via RSTATE.kept must never contain an unapplied COMMIT/COLD marker
+     * (last > rs.done). open_scan scanned every segment on disk and entered all such markers in rp->cm; one
+     * below rp->apply_next would never be replayed and a later COMMIT raising rs.done would hide it for good. */
+    for (size_t i = 0; rc == 0 && i < rp->ncm && eng_test_mutant != MUT_REPLICA_OPEN_SKIP_CM; i++) {
+        if (rp->cm[i].first < rp->apply_next) {
+            fprintf(stderr, "tsdb: %s: RSTATE kept (%" PRIu64 ") skips unapplied COMMIT/COLD marker at %" PRIu64
+                            " (done %" PRIu64 ", apply_next %" PRIu64 "): rebuild the replica\n",
+                    db->dir, kept_eff, rp->cm[i].first, rp->rs.done, rp->apply_next);
+            rc = TSDB_ERR_CORRUPT;
+        }
+    }
     /* Nothing refuses the open any more, and the apply below takes block numbers. Not the segments' numbers: those are the
      * leader's. */
     if (rc == 0)
@@ -563,6 +574,9 @@ void replica_free(eng *db)
     free(db->lk); /* the leader's kept segments: they stay on disk */
     db->lk = NULL;
     db->nlk = db->caplk = 0;
+    free(db->lkq);
+    db->lkq = NULL;
+    db->nlkq = db->caplkq = 0;
     struct replica *rp = db->rp;
     if (!rp)
         return;
@@ -3975,6 +3989,7 @@ void leader_links_sweep(eng *db, bool stages)
  * sends it to a snapshot (r3a2 R5). A link noted and then dropped with its
  * segment between the lookup and the open is ENOENT: NOTFOUND too. */
 void (*leader_test_marker_hook)(eng *db, uint64_t fno);
+void (*leader_test_after_commit_wait)(eng *db, uint64_t fno);
 
 int eng_leader_file_open(eng *db, uint64_t pos, const char *name)
 {
@@ -4159,7 +4174,14 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
         if (has_sess)
             sess_tab_pin_cancel(db->sess);
         free(sessions);
-        return rc; /* the marker may be in the log (a failed sync): the engine is failed by the WAL's own rules */
+        if (!fno)
+            return leader_unappended(rc); /* no marker in the log: definitely not applied */
+        if (eng_test_mutant == MUT_LEADER_COMMIT_SYNC_RC) /* planted: raw code on failed sync */
+            return rc;
+        if (atomic_load(&db->lead_deposed))
+            return TSDB_ERR_INDETERMINATE; /* deposed: next leader's log decides */
+        /* the marker's bytes were handed to replicas before fdatasync: outcome is unknown (D12) */
+        return leader_marked(db, rc, "a COMMIT marker was appended but its WAL sync failed");
     }
     if (has_sess) {
         if (fno)
@@ -4183,6 +4205,8 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
     if (rc == 0) /* published now, answered by leader_answer */
         leader_owe(db, fno);
     lead_pos = rc == 0 ? fno : 0;
+    if (rc == 0 && leader_test_after_commit_wait)
+        leader_test_after_commit_wait(db, fno);
     return rc;
 }
 
@@ -4260,8 +4284,13 @@ int jr_cold_ex(eng *db, mk *m, const char *const *src, size_t n, uint64_t *pos, 
         leader_links_unlink(db, keys, n); /* no marker names them */
     }
     free(keys);
-    if (rc)
-        return rc; /* the marker may be in the log (a failed sync): the engine is failed by the WAL's own rules */
+    if (rc) {
+        if (!fno)
+            return leader_unappended(rc);
+        if (atomic_load(&db->lead_deposed))
+            return TSDB_ERR_INDETERMINATE;
+        return leader_marked(db, rc, "a COLD marker was appended but its WAL sync failed");
+    }
     rc = leader_marker_wait(db, fno, "a COLD marker was appended but its commit point did not come");
     if (rc == 0)
         *pos = fno;
@@ -4283,6 +4312,9 @@ int jr_cold_precommit(eng *db, uint64_t pos, int64_t key)
     return rs_save(db, rs);
 }
 
+static uint64_t leader_lkq_drain_locked(eng *db, const struct rstate *rs, uint64_t *end_out);
+static void lead_replay_note(eng *db, uint64_t fno_end);
+
 int jr_cold_commit(eng *db, uint64_t pos)
 {
     struct rstate *rs = db->lrs;
@@ -4291,7 +4323,21 @@ int jr_cold_commit(eng *db, uint64_t pos)
     rs->done = MAX(rs->done, pos);
     rs->cold_pos = 0;
     rs->cold_key = 0;
-    return rs_save(db, rs); /* fails the engine on error: reopened as a replica it would carry the COLD out again */
+    uint64_t kend = 0;
+    uint64_t kseq = eng_test_mutant != MUT_LEADER_KEPT_NOSAVE ? leader_lkq_drain_locked(db, rs, &kend) : 0;
+    if (kseq > rs->kept) {
+        rs->kept = kseq;
+        if (eng_test_mutant == MUT_REPLAY_START_UNSAVED)
+            lead_replay_note(db, kend);
+        if (replica_test_kept_hook)
+            replica_test_kept_hook(db);
+    } else {
+        kend = 0;
+    }
+    int rc = rs_save(db, rs); /* fails the engine on error: reopened as a replica it would carry the COLD out again */
+    if (rc == 0 && kend && eng_test_mutant != MUT_REPLAY_START_UNSAVED)
+        lead_replay_note(db, kend);
+    return rc;
 }
 
 int jr_cold_pending(eng *db, uint64_t *pos, int64_t *key)
@@ -4324,8 +4370,17 @@ static int leader_drop(eng *db, int64_t ts)
         return leader_unappended(nrc);
     /* eng_drop_before holds flush_lock until the retire (planted MUT_LEADER_DROP_UNHELD: it does not, as before) */
     int rc = eng_test_mutant == MUT_LEADER_DROP_UNHELD ? mt_flush_ex(db, &m, &fno) : mt_flush_held(db, &m, &fno);
-    if (rc)
-        return fno ? rc : leader_unappended(rc); /* no marker in the log: definitely not applied */
+    if (rc) {
+        if (!fno)
+            return leader_unappended(rc); /* no marker in the log: definitely not applied */
+        if (eng_test_mutant == MUT_LEADER_DROP_FLUSH_RC) /* planted: raw code, no fail-stop */
+            return rc;
+        if (atomic_load(&db->lead_deposed))
+            return TSDB_ERR_INDETERMINATE; /* deposed: next leader's log decides */
+        /* DROP marker entered the log (and mt_flush_do_inner synced/shipped it even after a flush write failure):
+         * replicas may carry out the drop, so fail-stop and answer outcome unknown. */
+        return leader_marked(db, rc, "a flush or WAL sync failed after a DROP marker was logged");
+    }
     if (fno == 0) /* a backstop: never retire without the marker */
         return TSDB_ERR_IO;
     rc = leader_marker_wait(db, fno, "a DROP marker was appended but its commit point did not come");
@@ -4599,6 +4654,66 @@ int leader_rs_open(eng *db)
     return 0;
 }
 
+/* Lowest log position of an unpublished COMMIT or COLD marker of this leadership (publish_lock held; 0: none).
+ * Every MK_COMMIT (leader_commit) and MK_COLD (jr_cold_ex) notes its files in db->lf with keep=false under buf_lock
+ * before its WAL segment can be sealed, and raises rs->done under publish_lock once published. */
+static uint64_t leader_unpub_min_locked(eng *db, const struct rstate *rs)
+{
+    if (eng_test_mutant == MUT_LEADER_KEPT_UNPUB)
+        return 0; /* planted: ignores unpublished COMMIT/COLD markers */
+    uint64_t lo = 0;
+    pthread_mutex_lock(&db->lead_mu);
+    for (size_t i = 0; i < db->nlf; i++)
+        if (!db->lf[i].keep && db->lf[i].fno > rs->done && (!lo || db->lf[i].fno < lo))
+            lo = db->lf[i].fno;
+    pthread_mutex_unlock(&db->lead_mu);
+    if (rs->doing_pos > rs->done && (!lo || rs->doing_pos < lo))
+        lo = rs->doing_pos;
+    if (rs->cold_pos > rs->done && (!lo || rs->cold_pos < lo))
+        lo = rs->cold_pos;
+    return lo;
+}
+
+static uint64_t leader_kept_pin_locked(eng *db, const struct rstate *rs)
+{
+    uint64_t pin = leader_unpub_min_locked(db, rs);
+    uint64_t lpin = atomic_load_explicit(&db->lead_lossy_pin, memory_order_acquire);
+    if (lpin && (!pin || lpin < pin))
+        pin = lpin;
+    return pin;
+}
+
+/* Drains deferred flushed segments in db->lkq whose end lies strictly below any active publish/lossy pin
+ * (publish_lock held). Returns the highest unblocked segment seq (0: none) and its fno_end in *end_out. */
+static uint64_t leader_lkq_drain_locked(eng *db, const struct rstate *rs, uint64_t *end_out)
+{
+    uint64_t pin = leader_kept_pin_locked(db, rs);
+    size_t n = 0;
+    uint64_t seq = 0, end = 0;
+    while (n < db->nlkq && (!pin || db->lkq[n].fno_end <= pin)) {
+        seq = db->lkq[n].seq;
+        end = db->lkq[n].fno_end;
+        n++;
+    }
+    if (n) {
+        memmove(db->lkq, db->lkq + n, (db->nlkq - n) * sizeof *db->lkq);
+        db->nlkq -= n;
+    }
+    *end_out = end;
+    return seq;
+}
+
+uint64_t leader_unpub_pin(eng *db)
+{
+    struct rstate *rs = db->lrs;
+    if (!rs)
+        return 0;
+    pthread_mutex_lock(&db->publish_lock);
+    uint64_t pin = leader_unpub_min_locked(db, rs);
+    pthread_mutex_unlock(&db->publish_lock);
+    return pin;
+}
+
 int leader_rs_kept(eng *db, uint64_t seq, uint64_t fno_end)
 {
     struct rstate *rs = db->lrs;
@@ -4607,14 +4722,40 @@ int leader_rs_kept(eng *db, uint64_t seq, uint64_t fno_end)
     pthread_mutex_lock(&db->publish_lock); /* RSTATE's other writers (jr_precommit, jr_commit, leader_rs_drop) hold it */
     int rc = 0;
     if (seq > rs->kept) {
-        rs->kept = seq;
-        if (eng_test_mutant == MUT_REPLAY_START_UNSAVED) /* planted: told before the save is durable */
-            lead_replay_note(db, fno_end);
-        if (replica_test_kept_hook)
-            replica_test_kept_hook(db);
-        rc = rs_save(db, rs);
-        if (rc == 0 && eng_test_mutant != MUT_REPLAY_START_UNSAVED) /* a writer's open replays from the segment above */
-            lead_replay_note(db, fno_end);
+        uint64_t pin = leader_kept_pin_locked(db, rs);
+        uint64_t kseq = 0, kend = 0;
+        if (!pin || fno_end <= pin) {
+            /* This segment and every earlier deferred one lie below all active pins (flushes go in segment order). */
+            db->nlkq = 0;
+            kseq = seq;
+            kend = fno_end;
+        } else {
+            /* Blocked by an unpublished COMMIT/COLD or MK_LOSSY pin: drain any strictly earlier unblocked segments
+             * and defer (seq, fno_end) until the publish finishes (jr_commit / jr_cold_commit / later flush). */
+            kseq = leader_lkq_drain_locked(db, rs, &kend);
+            if (db->nlkq == db->caplkq) {
+                size_t c = db->caplkq ? db->caplkq * 2 : 8;
+                void *p = realloc(db->lkq, c * sizeof *db->lkq);
+                if (p) {
+                    db->lkq = p;
+                    db->caplkq = c;
+                }
+                /* realloc failure is safe: kept stays lower (never higher), an open replays the segment, and
+                 * lk_unlink_upto still pins the segment while any unpublished COMMIT/COLD lies in it. */
+            }
+            if (db->nlkq < db->caplkq)
+                db->lkq[db->nlkq++] = (struct lkept){seq, fno_end};
+        }
+        if (kseq > rs->kept) {
+            rs->kept = kseq;
+            if (eng_test_mutant == MUT_REPLAY_START_UNSAVED) /* planted: told before the save is durable */
+                lead_replay_note(db, kend);
+            if (replica_test_kept_hook)
+                replica_test_kept_hook(db);
+            rc = rs_save(db, rs);
+            if (rc == 0 && eng_test_mutant != MUT_REPLAY_START_UNSAVED) /* a writer's open replays from the segment above */
+                lead_replay_note(db, kend);
+        }
     }
     pthread_mutex_unlock(&db->publish_lock);
     return rc;
@@ -4677,7 +4818,20 @@ void jr_commit(eng *db, enum jr_kind kind, const void *arg)
         return;
     rs->done = MAX(rs->done, pos);
     rs->doing_pos = rs->doing_b0 = rs->doing_n = 0;
-    rs_save(db, rs); /* fails the engine on error: a replica reopened from here would apply the COMMIT again */
+    uint64_t kend = 0;
+    uint64_t kseq = eng_test_mutant != MUT_LEADER_KEPT_NOSAVE ? leader_lkq_drain_locked(db, rs, &kend) : 0;
+    if (kseq > rs->kept) {
+        rs->kept = kseq;
+        if (eng_test_mutant == MUT_REPLAY_START_UNSAVED)
+            lead_replay_note(db, kend);
+        if (replica_test_kept_hook)
+            replica_test_kept_hook(db);
+    } else {
+        kend = 0;
+    }
+    int rc = rs_save(db, rs); /* fails the engine on error: a replica reopened from here would apply the COMMIT again */
+    if (rc == 0 && kend && eng_test_mutant != MUT_REPLAY_START_UNSAVED)
+        lead_replay_note(db, kend);
 }
 
 int leader_rs_drop(eng *db, int64_t ts)

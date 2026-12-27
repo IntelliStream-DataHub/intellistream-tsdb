@@ -776,7 +776,8 @@ test-units-h4:
 	TEST_REPLICA_ATOMIC_ONLY=1 $(MUT) --name test_replica --rc 1 --grep 'CHECK failed: atomic_load\(&r\.bad\)' --list "applysplit" -- ./$(B)/test_replica --mutant @M@ @D@ # case N: a row record made visible in two steps must be seen half
 test-units-h5:
 	TEST_REPLICA_ANSWERS=1 $(MUT) --name test_replica --rc 1 --grep '^LA: ' --list "onepoint answerheld batchanswer seenheld unloggedok" -- ./$(B)/test_replica --mutant @M@ @D@ # below min_isr only the answers wait, and with no lock; a write that logs nothing is judged like a read
-	TEST_REPLICA_MARKED=1 $(MUT) --name test_replica --rc 1 --grep '^(LM|LP): |CHECK failed' --list "leadposleft markedgoeson markedrc preparelate manifestrc" -- ./$(B)/test_replica --mutant @M@ @D@ # what a leader does when a step after (or before) its marker fails
+	TEST_REPLICA_MARKED=1 $(MUT) --name test_replica --rc 1 --grep '^(LM|LP): |CHECK failed' --list "leadposleft markedgoeson markedrc preparelate manifestrc dropflushrc commitsyncrc" -- ./$(B)/test_replica --mutant @M@ @D@ # what a leader does when a step after (or before) its marker fails
+	TEST_REPLICA_KEPT_ONLY=1 $(MUT) --name test_replica --rc 1 --grep '^(KU: |CHECK failed)' --list "leaderkeptunpub ropenskipcm" -- ./$(B)/test_replica --mutant @M@ @D@ # RSTATE.kept must not pass an unpublished COMMIT/COLD, and replica_open_log refuses one that does
 	$(MUT) --name test_replica --list "leaderpruneall notelate switchunattached freshunattached replicadropsfiles replaystartlog replaystarthigh replaystartunsaved replayleadnofloor replayopennone replayopennofloor roseqtails roonetail ropendropflush droplatesave" -- ./$(B)/test_replica --mutant @M@ @D@
 test-units-i:
 	$(if $(filter Darwin,$(UNAME_S)),,./$(B)/test_crashfs_old $(CURDIR)/$(B)/libcrashfs.so $(SCRATCH))
@@ -940,7 +941,7 @@ CLUSTER_SCEN_3 := ecbasic ecopendown ecdepose ecslow ec16 ec8 ecgc ecdegraded un
     transfermarkers transferkill transferraftkill transferraftdrain balance balancetwo balancecut balancehb \
     snapcatch snaprefused snapkill snappower snapfence snapdiverged divergeack divergeheld divergeset divergefence refusedfence addsnap classfailover removesnap removeinst removeagain move movelag \
     moveleader moverep0 moveraft movekill movecancel moveforget movecanceldead movecancelfault movefault resetfault badserver movedamaged movethirddead movethirdfault movethirddamaged movelastgood movelastmin movelastdrain movecanceldrain movelastout movedrainmin movedrainthird moveoutmin \
-    movecancelmin movecancelforce moveresumeleave moveresume1 movecancelleave moveresetleave moveleadflap moveprefflap moveold ackdurable writerfail writerfailq diverged \
+    movecancelmin movecancelforce moveresumeleave moveresume1 movecancelleave moveresetleave moveleadflap moveprefflap moveold ackdurable writerfail writerfailq writerfailcommit diverged \
     writerdepose lease hungloop leasedown leasequorum hardslot repcheck rdma openfast
 CLUSTER_SCEN_4 := outtimer outback outguard outhold outopening outfailstop replfault pace downkeep downbudget holdkeep outmove ecout metrics progress full fullnonisr shipdown ecrebuild ecwhole \
     nodehold nodeout nodedrain nodereplace nodedestroyed posmove youngscrub youngfault hooks scrubheal scrub scrubrepair ecback ecbackempty ecbackgc disks twodisks placeclass diskstall diskeio diskout \

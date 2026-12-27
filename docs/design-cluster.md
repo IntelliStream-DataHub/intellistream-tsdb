@@ -875,7 +875,11 @@ and every marker in it is applied durably, and keeps sealed segments for catch-u
   leader's record that reached its file uncommitted would hide the next leader's different record at that offset;
   deposed while it waits, the leader answers `TSDB_ERR_INDETERMINATE` and its file stays as it was. What the leader's own
   write needs (the open file, memory) is there before the marker, where its lack is a plain refusal; a write that fails
-  after the commit point fails the engine (the replicas have the record), and the answer is INDETERMINATE too.
+  after the commit point fails the engine (the replicas have the record), and the answer is INDETERMINATE too. The same
+  holds when a leader's flush or WAL sync fails after a `DROP`, `COMMIT` or `COLD` marker has already entered the log
+  (`leader_drop`, `leader_commit`, `jr_cold_ex`): unless the leader was deposed (where the next leader's log decides),
+  the engine fail-stops and answers `TSDB_ERR_INDETERMINATE` (so `tsdbd` closes the client connection without a plain
+  error answer).
 - **Users**: in the metadata group (C22).
 
 ### 5.6 Merges
@@ -1562,7 +1566,10 @@ the durably saved `kept`, never below the log start), and the leader's replay fl
 replay starts, not their log starts: a new leader's class switches wait seconds after a failover, not up to
 `repl_retain_s` (`test_cluster classfailover`: a switch 2 s after every member was back, at the default caps; the mutant
 `replaystartlog` fails it). A leader's own replay start passes a kept segment only once the commit floor the driver
-saved covers it. A fresh series' first switch never waits. A member with an empty log (a learner before its first
+saved covers it, and `leader_rs_kept` never advances `RSTATE.kept` (nor does `lk_unlink_upto` unlink a segment) past an
+unpublished `COMMIT` or `COLD` marker (`rs->done < fno` in `db->lf`); deferred segments drain into `RSTATE.kept` when
+`jr_commit` or `jr_cold_commit` saves `rs->done`. As defense in depth, `replica_open_log` refuses (`TSDB_ERR_CORRUPT`)
+an `RSTATE.kept` that skips an unapplied `COMMIT`/`COLD` marker (`cm[i].first < apply_next`). A fresh series' first switch never waits. A member with an empty log (a learner before its first
 position or its install) reports "nothing to replay", and the leader counts it with the lowest position it sent it in
 the epoch and its own log start: while a learner fills, the floor sits at the leader's log start, and a class switch
 decided by an idle merge waits for it (`test_cluster addswitch`, measured before r4-replay with `repl_retain_s` 5: a switch

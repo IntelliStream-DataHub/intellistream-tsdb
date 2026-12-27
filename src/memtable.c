@@ -2884,7 +2884,15 @@ void wal_open_retire(eng *db)
  * below the head goes first. flush_lock held. */
 static void lk_unlink_upto(eng *db, uint64_t bound)
 {
+    if (db->lk_stuck || db->nlk == 0 || db->lk[0].fno_end - 1 > bound)
+        return; /* fast path: nothing due, avoid taking publish_lock on every 1 s floor save */
     size_t n = 0;
+    uint64_t upin = leader_unpub_pin(db);
+    if (upin && upin - 1 < bound)
+        bound = upin - 1;
+    uint64_t lpin = atomic_load_explicit(&db->lead_lossy_pin, memory_order_acquire);
+    if (lpin && lpin - 1 < bound)
+        bound = lpin - 1;
     if (db->sess) {
         uint64_t pin = sess_tab_min_pin(db->sess);
         if (pin && pin - 1 < bound)
@@ -3002,11 +3010,9 @@ static int lk_push(eng *db, uint64_t seq, uint64_t fno_end)
 static void leader_flushed(eng *db, uint64_t seq, uint64_t fno_end)
 {
     /* RSTATE names it as holding nothing outside the parts before it can outlive a drop of its rows: a writer's open
-     * neither replays nor removes it (fails the engine on error). C1: do not advance kept past an active MK_LOSSY
-     * WAL pin while the leader is still syncing LOSSY/SERIES. */
-    uint64_t lpin = atomic_load_explicit(&db->lead_lossy_pin, memory_order_acquire);
-    if (!lpin || fno_end <= lpin)
-        leader_rs_kept(db, seq, fno_end);
+     * neither replays nor removes it (fails the engine on error). leader_rs_kept defers advancing kept past any
+     * unpublished COMMIT/COLD marker or active MK_LOSSY WAL pin (C1). */
+    leader_rs_kept(db, seq, fno_end);
     if (lk_push(db, seq, fno_end) != 0) {
         db->lk_stuck = true; /* the segment stays; a later one must not go before it */
         return;
@@ -3149,7 +3155,7 @@ static int flush_waiting_collect(eng *db, memtable **retired, size_t *nretired, 
         bool held = cls_freeze(db); /* one history from placing its rows until they are listed (classes.c) */
         if (db->ppos) /* the parts' positions from m's map (src/ppos.h), through parts_commit's ppos_record */
             ppos_flush_begin(db, m);
-        rc = mt_write(db, m, &pl);
+        rc = eng_test_fails(db, TF_DROP_FLUSH) ? TSDB_ERR_IO : mt_write(db, m, &pl);
         bool keep_wt = db->cls_on || (atomic_load_explicit(&db->has_lossy, memory_order_relaxed) &&
                                       lossy_mutant_get() != LOSSY_MUT_WTAIL_NO_CLASS);
         struct cls_wtail *wt =

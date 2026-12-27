@@ -870,10 +870,11 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
     rc = cold_marker(db, &cut, recs, ec, np, y, ny, &pos);
     cut.pos = pos;
     if (rc) {
-        settle_note_why(rc == TSDB_ERR_INDETERMINATE ? "deposed after the COLD marker went out"
+        settle_note_why(rc == TSDB_ERR_INDETERMINATE ? "deposed or WAL sync failed after the COLD marker went out"
                                                      : "the COLD marker was not appended or committed");
-        /* INDETERMINATE (deposed), or the engine failed: a marker may name the objects, so nothing is removed (the
-         * reopen as a replica, or the next open, decides); refused before the append: no marker names them */
+        /* INDETERMINATE (deposed, or WAL sync failed after bytes went to replicas), or the engine failed: a marker may
+         * name the objects, so nothing is removed (the reopen as a replica, or the next open, decides); refused before
+         * the append: no marker names them */
         drop_ec(db, ec, np, rc != TSDB_ERR_INDETERMINATE && !eng_check(db));
         goto out;
     }

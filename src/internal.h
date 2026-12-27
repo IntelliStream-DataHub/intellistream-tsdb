@@ -113,12 +113,13 @@ enum { MUT_NONE = 0, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MARKER_ROWS, MUT_
        MUT_REPLICA_STAGE_STALE, MUT_LEADER_PEND_LATE, MUT_LEADER_POS_LEFT, MUT_LEADER_MARKED_GOES_ON,
        MUT_LEADER_MARKED_RC, MUT_LEADER_PREPARE_LATE, MUT_SPLIT_REFUSED, MUT_MANIFEST_RC,
        MUT_LEADER_ONE_POINT, MUT_LEADER_ANSWER_HELD, MUT_LEADER_BATCH_ANSWER, MUT_LEADER_SEEN_HELD,
-       MUT_LEADER_SALVAGE_ANSWER, MUT_LEADER_UNLOGGED_OK };
+       MUT_LEADER_SALVAGE_ANSWER, MUT_LEADER_UNLOGGED_OK,
+       MUT_LEADER_KEPT_UNPUB, MUT_REPLICA_OPEN_SKIP_CM, MUT_LEADER_DROP_FLUSH_RC, MUT_LEADER_COMMIT_SYNC_RC };
 extern int eng_test_mutant;
 /* tests: the next allocation of this step (TF_*; TF_NONE: none) of an operation of engine eng_test_fail_db fails, once.
  * The engine is named because a harness applies a leader's records to a replica on the leader's own thread. Set the
  * engine before the step. */
-enum { TF_NONE = 0, TF_DROP_RETIRE, TF_CLASS_RECORDS, TF_DELETE_PUBLISH, TF_RETENTION_TABLE, TF_MANIFEST };
+enum { TF_NONE = 0, TF_DROP_RETIRE, TF_DROP_FLUSH, TF_CLASS_RECORDS, TF_DELETE_PUBLISH, TF_RETENTION_TABLE, TF_MANIFEST };
 extern atomic_int eng_test_fail_step;
 extern const struct eng *eng_test_fail_db;
 bool eng_test_fails(const struct eng *db, int step);
@@ -2116,6 +2117,8 @@ int rs_settle_doing(struct eng *db);
 int leader_rs_drop(struct eng *db, int64_t ts);
 int leader_rs_open(struct eng *db);
 int leader_rs_kept(struct eng *db, uint64_t seq, uint64_t fno_end);
+/* Lowest log position of an unpublished COMMIT/COLD marker of this leadership (publish_lock > lead_mu; 0: none). */
+uint64_t leader_unpub_pin(struct eng *db);
 /* After the driver saved a commit floor (eng_leader_keep_floor, lead_saved): lead_replay rises to the end of every kept
  * segment whose last position the floor covers (D17: never above what a reopen at that floor replays). */
 void leader_replay_floor(struct eng *db);
@@ -2630,6 +2633,12 @@ struct eng {
     pthread_mutex_t lrq_mu;
     uint64_t *lrq;
     size_t nlrq, caplrq;
+    /* Flushed segments deferred from RSTATE.kept while an unpublished COMMIT/COLD or MK_LOSSY pin holds them
+     * (publish_lock); drained into RSTATE.kept once the blocking publish finishes (jr_commit / jr_cold_commit / next flush). */
+    struct lkept {
+        uint64_t seq, fno_end;
+    } *lkq;
+    size_t nlkq, caplkq;
     uint64_t wal_unlink_next; /* the first flushed segment whose unlink failed, to try again (flush_lock); 0: none */
     uint64_t wal_open_removed; /* wal_open: the segments up to this are gone (a failed unlink or rename at open stops it) */
     /* the change feed (feed.h, feedfile.c, feedclean.c). Lock order: feed_lock is a leaf, never held while an engine
