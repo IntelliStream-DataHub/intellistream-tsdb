@@ -101,7 +101,7 @@ scenarios="30:follower_damage 34:promote 35:sync_cut 36:trim 36:cut_applied 37:u
            47:snapshot 48:leave 49:leave 50:target 51:hold 52:hold 53:hold 54:reconfig 55:unans_remap 56:join_remap
            57:busy_drop 58:replay_floor 59:below_start 32:below_start 33:below_start
            64:ack_bound 65:stale_replay 66:stale_rid 67:idle_shrink 8:stale_epoch
-           68:old_epoch 69:old_epoch 70:old_epoch 71:old_epoch 72:log_as_new 73:min_change"
+           68:old_epoch 69:old_epoch 70:old_epoch 71:old_epoch 72:log_as_new 73:min_change 74:promote_unstaged"
 
 # One planted bug (tools/mutants.sh runs them in parallel, each in a scratch directory of its own, and asks this
 # script, with --mutant-verify, whether it was killed): "sim:M[@N]" is the simulator with MUT(M) for N seeds (the

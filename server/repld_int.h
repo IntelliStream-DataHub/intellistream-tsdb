@@ -302,7 +302,12 @@ enum {
                           * next write is refused; naps in between (minisr) */
     RM_SETNODEPOSE,      /* rset.c: a replaced leader applies a set change of a later epoch without stepping down first
                           * (setcutoff) */
-    RM_HISTDROP          /* the oldest epoch is forgotten once there are as many as REPL stores (manyepochs) */
+    RM_HISTDROP,         /* the oldest epoch is forgotten once there are as many as REPL stores (manyepochs) */
+    RM_PROMOTEKEEPUNSTAGED, /* CR-3: promotion keeps an undurable/unstaged COMMIT or COLD tail, staying PROMOTING */
+    RM_IDXOOMIGNORE,     /* CR-D-28: failed realloc in idx_push returns silently, merging records and cutting acked rows */
+    RM_PROMOTEFAILEDWRITER, /* CR-D-25: promotion sets M_WRITER without checking rv->failed after engine swap */
+    RM_ACKSTALEPEER,     /* CR-D-27: handle() updates rv->peer[] from rejected/stale ACKs and promotion keeps old peers */
+    RM_IDXREADIGNORE     /* CR-D-28: index_log() swallows replica_read() I/O/OOM/corrupt errors, leaving a partial index */
 };
 
 enum { FI_REC = 1, FI_EPOCH, FI_DESC }; /* TSDB_REPLD_TEST=flipin[=epoch|desc] (repld.c flip_received) */
@@ -351,6 +356,9 @@ struct repld_g {
     int drop_bulk; /* TSDB_REPLD_TEST=dropbulk (a fault, tests only): the first bulk file received is not staged */
     int promote_wait; /* TSDB_REPLD_TEST=promotewait (tests only): 1 s between the promotion's swap and M_WRITER */
     int promote_slow; /* TSDB_REPLD_TEST=promoteslow (tests only): 5 s before the promotion's swap, a slow reopen, and 1 s in it */
+    int promote_swap_hold; /* TSDB_REPLD_TEST=promoteswaphold (tests only): holds inside promote_fn while <dir>/promoteswaphold exists */
+    int idx_oom;      /* TSDB_REPLD_TEST=idxoom (tests only): fails idx_push realloc at cidx == 1024 when <dir>/idxoom exists */
+    int idx_read_fail; /* TSDB_REPLD_TEST=idxreadfail (tests only): fails index_log replica_read with TSDB_ERR_IO when <dir>/idxreadfail exists */
     int fail_demote;  /* TSDB_REPLD_TEST=faildemote (tests only): force one demote() to fail when <dir>/faildemote exists */
     int open_slow;    /* TSDB_REPLD_TEST=openslow (tests only): 3 s between the engine's open and the manager's MV_OPEN */
     int late_wal; /* TSDB_REPLD_TEST=latewal (tests only): repld_stop leaves its writers in place and waits 2.5 s after

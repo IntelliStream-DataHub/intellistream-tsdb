@@ -693,6 +693,11 @@ void tsdb_test_replica_drops_files(void)
     eng_test_mutant = MUT_REPLICA_DROP_APPLIED_FILES;
 }
 
+void tsdb_test_replica_epoch_unstaged(void)
+{
+    eng_test_mutant = MUT_REPLICA_EPOCH_UNSTAGED;
+}
+
 void replica_keep_cap(eng *db, uint64_t max_bytes, uint64_t max_ms)
 {
     struct replica *rp = db->rp;
@@ -3574,10 +3579,11 @@ int replica_log_epochs(eng *db, uint64_t *epochs, uint64_t *starts, uint32_t max
 
 /* -------------------------------------------------------------------- promotion (design-cluster.md 6.2 steps 3-4) */
 
-/* The new leader's first record: an EPOCH marker as the first record of the segment `epoch << 40`, at the end of the log
- * it has (the old epoch's tail included: it keeps every record, as Raft does). The only record a replica engine makes
- * itself, and its number is the next one of the log, never a new sequence. The driver ships the log to the other
- * members, and when the commit point passes the marker (and so the tail) calls replica_apply and then replica_promote. */
+/* The new leader's first record: an EPOCH marker as the first record of the segment `epoch << 40`, at the end of the
+ * durable log it has (the old epoch's durable tail included, as Raft does; any unstaged COMMIT/COLD marker must be cut
+ * first, CR-3). The only record a replica engine makes itself, and its number is the next one of the log, never a new
+ * sequence. The driver ships the log to the other members, and when the commit point passes the marker (and so the
+ * tail) calls replica_apply and then replica_promote. */
 int replica_epoch_begin(eng *db, uint64_t epoch, const char *owner, uint64_t *pos)
 {
     struct replica *rp = db->rp;
@@ -3590,6 +3596,10 @@ int replica_epoch_begin(eng *db, uint64_t epoch, const char *owner, uint64_t *po
     uint64_t fno = db->fno_next;
     /* the segment must be above every one the log has and every one in parts: a lower epoch's leader is not ours */
     if (rc == 0 && ((db->wal_fd >= 0 && seq <= db->wal_seq) || seq <= rp->sealed_seq || seq <= rp->act_seq))
+        rc = TSDB_ERR_INVALID;
+    /* an unstaged COMMIT or COLD marker in the tail would hold durable_next below the EPOCH marker forever (CR-3):
+     * the caller must cut the undurable tail before beginning the new epoch */
+    if (rc == 0 && hold_cap(rp) != UINT64_MAX && eng_test_mutant != MUT_REPLICA_EPOCH_UNSTAGED)
         rc = TSDB_ERR_INVALID;
     pthread_mutex_unlock(&rp->mu);
     if (rc)

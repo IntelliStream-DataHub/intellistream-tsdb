@@ -70,7 +70,23 @@ new version on all of them, start them and run `tsdb cluster upgrade finish` (do
   already been sent to replicas, the server sent a `TSDB_ERR_IO` reply on an open connection instead of closing it as
   indeterminate (D12). Both paths now fail-stop the leader (unless already deposed) and return `TSDB_ERR_INDETERMINATE`
   so `tsdbd` closes the connection without a plain error reply (found in a review with Specular).
-
+- **Cluster replication driver and promotion safety fixes.**
+  - A member promoted while its WAL ended in an unstaged `COMMIT` or `COLD` marker (whose source leader died before
+    shipping the part files) kept the undurable tail, stayed `M_PROMOTING` permanently, and spun asking itself for the
+    missing file. `lead()` now truncates any undurable tail (`r->durable < r->written`) before writing the new `EPOCH`
+    marker, `replica_epoch_begin()` refuses a log held by an unstaged marker, and `do_sync()` never fetches from itself
+    and backs off in `M_PROMOTING`.
+  - A failed `realloc` in `server/repld.c`'s WAL record index (`idx_push`) previously returned silently without
+    recording the entry, merging two records in `idx_find` so a subsequent `cut()` could round down past an acknowledged
+    record. `idx_push()` now propagates `TSDB_ERR_NOMEM` and fail-stops or refuses to open the volume.
+  - A volume failing (e.g. fast disk probe DOWN) while its promotion's `tsdb_cvol_replace()` engine swap was in flight
+    previously still entered `M_WRITER` with an undeposed, unquiesced writer whose background settles could hold the
+    server's entire settle pool. Promotion now checks `rv->failed`/`rv->stop` around the swap and deposes and quiesces
+    the newly installed writer.
+  - A late `ACK` of an older epoch arriving on a stalled connection previously updated `rv->peer[]` before the core
+    validated leadership, epoch, and replica instance, and `rv->peer[]` was not cleared at promotion, allowing premature
+    WAL segment deletion. The driver now updates peer ACK state only when `repl_last_ack_accepted()` holds and resets
+    per-epoch peer state on both promotion and demotion.
 - **A start could build on data that was only in memory, and a later power loss then took acknowledged data with it.**
   What a program writes stays readable in the machine's memory before it is on the disk. When `tsdbd` (or a program with
   tsdb inside) was killed between a write and its sync, or stopped because a sync had failed, the next start read that

@@ -766,7 +766,7 @@ test-units-h1:
 	$(MUT) --name test_replica --list "applyall ackunsynced keepcut nofloor walclock nopos classmax noclasspurge opensync gapcheck noleftover gapbyseq gapnokept torncut floorcheck durablegate applycontig rotsync cutsync cutdirsync replayskip nonow commitclock earlyseal sealedrule cutgen nostagehold cutnohold nocommitflush nodoneskip keepstaged nodropskip nodropflush nostagesync promoteunapplied promotekeepsegs" -- ./$(B)/test_replica --mutant @M@ @D@
 	$(MUT) --name test_replica --rc 1 --grep 'REMOVED A RETIRED FILE' --list "earlyready" -- ./$(B)/test_replica --mutant @M@ @D@ # a refused open has stored its numbers already
 test-units-h2:
-	$(MUT) --name test_replica --list "epochseg nodropserial stagetrunc namepid cutshared stageunseen stagestale coldnostage coldkeyany coldnameany ppostale noorphans leadervisible leaderflush deposefails admitafter bytesaftersync markerrc gatenohook nosynced dictearly wtaillocal classmarkerlate nowtailfrom markersplit droppedglobal wtailnocap wtailfoldall wtailfoldmin wtailfoldnewer wtailfolddropold wtailsortnomax wtailremoved nocutoff zerorate noraisefrom pruneoff1 freshunchecked leaderclose leadernorstate" -- ./$(B)/test_replica --mutant @M@ @D@
+	$(MUT) --name test_replica --list "epochseg epochunstaged nodropserial stagetrunc namepid cutshared stageunseen stagestale coldnostage coldkeyany coldnameany ppostale noorphans leadervisible leaderflush deposefails admitafter bytesaftersync markerrc gatenohook nosynced dictearly wtaillocal classmarkerlate nowtailfrom markersplit droppedglobal wtailnocap wtailfoldall wtailfoldmin wtailfoldnewer wtailfolddropold wtailsortnomax wtailremoved nocutoff zerorate noraisefrom pruneoff1 freshunchecked leaderclose leadernorstate" -- ./$(B)/test_replica --mutant @M@ @D@
 test-units-h3:
 	$(MUT) --name test_replica --list "rscommittedtrue rscommittedfalse nohardlink readgap cursoranyway tailoksealed closewait keepignored promotenocarry keptreplayed leaderkeptnosave applyholdsmu" -- ./$(B)/test_replica --mutant @M@ @D@
 	$(if $(filter Darwin,$(UNAME_S)),,TEST_REPLICA_BLOCK_ONLY=1 $(MUT) --name test_replica --rc 1 --grep 'BR: .*LOST' --list "doingnodirsync doingnoclear" -- ./$(B)/test_replica --mutant @M@ @D@) # case BR (needs crashfs): RSTATE calls a COMMIT done before its names are durable; `not begun` is not saved, and a second restart asks again
@@ -935,7 +935,7 @@ CLUSTER_SCEN_2 := jointpause loopstall leasestale staleraft resign refused cut c
     noowner forceheld forcedown forceback forcestale isr topology copyhold movedself route forward fwdseries fwdseriesstrict fwdlease fwddepose \
     fwdload fwdqcap viabench ccstress minisr minisrconv closegone writersync shipstall keepcap snapxfer snaplarge snapnospace \
     snapbusy snapsrckill snaplost snapstall rejoin rejoinsteady rejoinslow tickwall rejoinlate keepfloor \
-    reopenhold backpressure stallstop inboxshared idleseal chunksrv ecadd margins copycaught
+    reopenhold promoteunstaged idxoom promotefail ackstale backpressure stallstop inboxshared idleseal chunksrv ecadd margins copycaught
 CLUSTER_SCEN_3 := ecbasic ecopendown ecdepose ecslow ec16 ec8 ecgc ecdegraded unsettle reencode reencodesum redund r4stubs r9stubs opening failgasp faultreason addreplica setnext addswitch removereplica removeindex removedown setstale setchurn resetlost setcutoff \
     volcmd transfer transferslow transferlag transferhold transfergrant transferadmin transferstale \
     transfermarkers transferkill transferraftkill transferraftdrain balance balancetwo balancecut balancehb \
@@ -1698,8 +1698,8 @@ meta-mutants: $(B)/test_meta_mut
 # replicate, or ackdurable (power loss of the replicas) or writerfail (D13 on the writer), or repcheck (floor, unsure
 # REPL, admit check, fast path, a peer's cursor below what it acknowledged), or the ISR, keep, ship, backpressure, close and
 # rejoin scenarios (tests/repld_mutants.sh pins each to its FAIL line); hbnoclamp is not listed: no scenario delays a link yet
-repld-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb $(B)/libcrashfs.so
-	CRASHFS_SO=$(B)/libcrashfs.so TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb tests/repld_mutants.sh $(SCRATCH) commitbyleader floornotsaved ackbeforesync nodepose noquiesce floornottold \
+repld-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb $(B)/libcrashfs.so $(if $(filter Darwin,$(UNAME_S)),,$(B)/liboutagefs.so)
+	CRASHFS_SO=$(B)/libcrashfs.so $(if $(filter Darwin,$(UNAME_S)),,OUTAGEFS_LIB=$(B)/liboutagefs.so )TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb tests/repld_mutants.sh $(SCRATCH) commitbyleader floornotsaved ackbeforesync nodepose noquiesce floornottold \
 	    unsureignored admitnocheck nofastpath nocursorup commitpastremoved nominisr ackbelowminisr shipperfile nocap noseal \
 	    noinboxbound nospill keepignorespeers keepwritten nologstartcheck histdrop stopnodepose lateclock syncbyrep inboxwaitall shipnoisr fastride \
 	    nojoinhold inboxstarve opennohold promotenone tickstretch stepcurrentonly stallcatchup keepunanswered fencenosync nomoved deposemoved demotestaleidx \
@@ -1707,7 +1707,8 @@ repld-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb $(B)/libcrashfs.so
 	    snapnodonebits snapmakedown snapnowaitdone snapnostale snapnostall snapnosrcdown \
 	    snapstalekeep snapinstallstale snapservebeforeopen snapkeepdiverged snapsetnodefer snapclosekeep removeinst unnamedonce \
 	    snapdropafter snapnoendafter snapnofence snapdivlogend snapdivold snapdeadepoch stampdeposed appendanyleader heldanyleader heldanymember heldnorecheck heldearly snapnoheld snapstopnostall snapsetfrozen stopfencemute refusedfencemute minisrkept snapnoleftovers noenginepath installhbok replaystartlog nomsgcheck nometarefuse bulkframes \
-	    metafenceonly noepochbound nodescepoch nodesccmp checknocmp checkshort checklate downnocap keepafterout shipdead
+	    metafenceonly noepochbound nodescepoch nodesccmp checknocmp checkshort checklate downnocap keepafterout shipdead \
+	    promotekeepunstaged idxoomignore idxreadignore$(if $(EC_OBJ), promotefailedwriter) ackstalepeer
 # r9-retain: DOWN/held retention budget mutants (server/retain.c, server/repld.c; tests/repld_mutants.sh)
 retain-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb tests/repld_mutants.sh $(SCRATCH) downnocap keepafterout

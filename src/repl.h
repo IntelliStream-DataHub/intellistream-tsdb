@@ -319,6 +319,8 @@ int repl_log_as_new(uint64_t epoch, uint64_t end, uint64_t than_epoch, uint64_t 
 
 /* Introspection, for drivers and checkers. */
 int repl_is_leader(const struct repl *r);
+/* 1 if the last repl_recv() accepted an ACK (leading, matching epoch, valid bounds/rid/order); 0 otherwise. */
+int repl_last_ack_accepted(const struct repl *r);
 uint64_t repl_epoch(const struct repl *r);
 uint64_t repl_written(const struct repl *r);
 uint64_t repl_durable_end(const struct repl *r);
@@ -361,6 +363,10 @@ int repl_meta_promote_to(struct repl_vmeta *m, uint64_t basis_epoch, uint64_t ba
 #ifdef REPL_MUTANTS
 /* tests/sim_repl.c's mutation runs: bit n plants bug n of repl.c (MUT(n)); 0: none. */
 extern uint64_t repl_mutants, repl_mutants2;
+#endif
+#ifdef TSDB_TEST_HOOKS
+/* Planted bug for tsdbd (TSDB_REPLD_MUTANT=promotekeepunstaged): lead() keeps an undurable tail (CR-3). */
+void repl_test_promote_keep_tail(int on);
 #endif
 
 #endif

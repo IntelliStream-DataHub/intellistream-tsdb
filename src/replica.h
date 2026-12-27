@@ -62,6 +62,8 @@ void tsdb_test_replay_start_log(void); /* the engine's mutant replaystartlog, pl
 /* tests: plants mutant replicadropsfiles (a replica removes an applied COMMIT's files at once, and a deposed leader its
  * own, so a member promoted later cannot serve them); TSDB_REPLD_MUTANT=replicadropsfiles in tsdbd */
 void tsdb_test_replica_drops_files(void);
+/* tests: plants mutant epochunstaged (replica_epoch_begin accepts a log with an unstaged COMMIT/COLD marker, CR-3) */
+void tsdb_test_replica_epoch_unstaged(void);
 /* Cuts the log after position `last` (a record end, or 0): the segment that holds it is truncated there, later
  * segments are removed, the cut is durable before it returns. TSDB_ERR_CORRUPT (nothing changed) when `last` is below
  * the applied end (the core never asks: damage or a bug) or is not a record end. */

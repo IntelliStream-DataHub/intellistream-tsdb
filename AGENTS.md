@@ -571,7 +571,16 @@ cgroup, so `nice` does not keep your work out of its way.
   over the bulk link; commit point; promotion of the record's leader); a leader's WAL record stays below
   `jr_rec_max_rows` so that it fits one peer frame; its index of record starts (`idx_*`, rec_find) is sorted and is
   rebuilt whole by `core_build` (a deposed writer's engine writes what it admitted until demote closes it: an entry
-  kept from that window stopped the volume at the cut of its uncommitted tail; `test_cluster deposetail`). A deposed
+  kept from that window stopped the volume at the cut of its uncommitted tail; `test_cluster deposetail`); `idx_push`
+  returns `TSDB_ERR_NOMEM` on allocation failure and `index_log` propagates `replica_read`/`wal_rec_hdr` I/O, OOM, and
+  corruption errors, failing/refusing the volume rather than leaving an index hole (`test_cluster idxoom`, knobs
+  `idxoom` and `idxreadfail`, mutants `idxoomignore` and `idxreadignore`). Promotion cuts any undurable tail (`r->durable < r->written`,
+  covering unstaged `COMMIT` and `COLD` markers) in `lead()` before writing `EPOCH`, `replica_epoch_begin` refuses a
+  held log, and `do_sync` never fetches from self (`test_cluster promoteunstaged`, `test_repl promote_unstaged`, mutants
+  `promotekeepunstaged`, `MUT(74)`, `epochunstaged`); a failure arriving during `tsdb_cvol_replace` deposes and quiesces
+  the new writer instead of entering `M_WRITER` (`test_cluster promotefail`, knob `promoteswaphold`, mutant
+  `promotefailedwriter`); `handle` updates `rv->peer[]` only after `repl_last_ack_accepted()` and resets per-epoch peer
+  state on promotion and demotion (`test_cluster ackstale`, mutant `ackstalepeer`). A deposed
   leader's core follows a newer epoch before its driver demotes, so whatever sends records outside the core (`op_bytes`,
   `catch_up`) asks `may_append_locked` first: `repl_epoch()` is another leader's epoch then. A receiver refuses an APPEND of
   its record's epoch from anyone but the record's leader (`msg_refused`; `test_cluster lateappend`, knobs `lateappend`,

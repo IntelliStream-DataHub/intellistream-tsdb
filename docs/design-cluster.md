@@ -158,7 +158,7 @@ change.
 | 3 | §2.1, §4.3, §6.2, §8.5 | **Replica instances.** Every fresh replica directory gets a new instance id (`rid`); the ISR names each member's rid; fence replies and ACKs carry it; only a member whose rid matches is promoted or counted, and a server never leads an epoch the record gave another instance of it. Otherwise a wiped disk answering a fence (log end 0) could be promoted, or take over its predecessor's epoch. | mutants 13 and 11+13, seed 1 |
 | 4 | §6.1, §6.2, §4.3 | **A restarted leader never resumes the epoch it led**: REPL records `led`, and a replica that led epoch e before a restart resigns (`REPL_M_RESIGN`); the metadata group promotes again at e+1. Its sends of e may have outlived its own unsynced log, so a second incarnation would write other records at the same (position, epoch). | mutant 5, seed 1 (seed 2 in the 20,000-seed run) |
 | 5 | §6.2 step 2 | The ISR after a promotion is not "the members that answered": slow replies would shrink it to one copy. Superseded by gap 11's rule. | seed 183 (an earlier configuration); mutant 14, the old rule, killed at seed 25 since 9f2cf49 |
-| 6 | §6.3 | Reworded: what makes acknowledged writes safe is that the new leader keeps every record it has and was in the old leader's ISR. The fence (refusing epoch e's records once fenced) keeps the followers of e+1 from mixing in the deposed leader's records; it is not what makes acks safe. | mutant 2 (no epoch check at all), caught only at seed 1905, through a cut below the applied end |
+| 6 | §6.3 | Reworded: what makes acknowledged writes safe is that the new leader keeps every durable record it has and was in the old leader's ISR. The fence (refusing epoch e's records once fenced) keeps the followers of e+1 from mixing in the deposed leader's records; it is not what makes acks safe. | mutant 2 (no epoch check at all), caught only at seed 1905, through a cut below the applied end |
 | 7 | §2.1, §4.3 | The epoch history reaches back to the oldest epoch a returning replica may still hold, bounded by the retained segments, not "the last 64 epochs". | the core's QUERY/ANSWER needs it; no mutant (the core keeps the whole history, 16 bytes per epoch) |
 | 8 | §6.2, §6.3 | The promotion's metadata commit is conditional on the **ISR version** as well as the epoch (the basis the fences were sent for); else an ISR change the deposed leader got committed after the fences went out is undone by the promotion. | mutant 10, seed 1103 (seed 2092 in the final simulator) |
 | 9 | §4.2 | Driver contracts: `repl_synced` reports what is durable now; a cut, and a SAVE of the REPL state (a fence, `led`, the commit floor), are durable before the next action. | mutant 22 (a raised fence not saved), seed 1, caught by the simulator's check that nothing is sent before an outstanding SAVE |
@@ -1041,9 +1041,22 @@ For a volume whose leader is down:
    commit). The same grant can be ahead of the next Raft leader's record, committed and not applied there. So a Raft
    leader gives no lease before it has applied an entry of its own term (`lease_to_give`, `leaseterm`, mutant
    `leaseunapplied`).
-3. The new leader writes an `EPOCH` marker as its first record (a new segment `(e+1) << 40 | 0`), keeps every record
-   it has (the old epoch's tail included, as Raft does), and sends it all to the other ISR members. When they have it,
-   the commit point passes the old tail and the tail is committed.
+3. The new leader cuts any undurable tail above its durable end (such as an unstaged `COMMIT` or `COLD` marker whose
+   source leader is gone; every position committed in an earlier epoch was durable on every ISR member, so nothing
+   above the durable end was committed), writes an `EPOCH` marker as its first record (a new segment `(e+1) << 40 | 0`),
+   keeps every durable record it has (the old epoch's durable tail included, as Raft does), and sends it all to the
+   other ISR members. When they have it, the commit point passes the old tail and the tail is committed.
+   *As built (CR-3, CR-D-25, CR-D-27, CR-D-28):* `lead()` emits `REPL_A_TRUNCATE(durable)` before `REPL_A_WRITE` of the
+   `EPOCH` marker, `replica_epoch_begin()` also refuses a log held by an unstaged `COMMIT` or `COLD` marker, and
+   `do_sync()` never sends a `FETCH` to itself and applies its retry back-off while `M_PROMOTING` (`test_cluster
+   promoteunstaged`, `test_repl promote_unstaged`, `test_replica`, mutants `promotekeepunstaged`, `MUT(74)`,
+   `epochunstaged`). If the volume fails or stops while `rv->mu` is released for `tsdb_cvol_replace()` during promotion,
+   the newly installed writer engine is deposed and quiesced instead of entering `M_WRITER` (`test_cluster promotefail`,
+   mutant `promotefailedwriter`). The driver updates per-peer `acked`/`full`/`damaged` state only after the core
+   accepts an `ACK` (`repl_last_ack_accepted`, matching leader/epoch/bounds/rid/order) and clears per-epoch peer state
+   on both promotion and demotion (`test_cluster ackstale`, mutant `ackstalepeer`). `idx_push()` returns
+   `TSDB_ERR_NOMEM` on allocation failure and fails/refuses the volume rather than leaving a hole in the WAL record
+   index that merges adjacent records across `cut()` (`test_cluster idxoom`, mutant `idxoomignore`).
 4. Replicas whose log has records the new leader does not have cut them (§8.2).
 
 If no ISR member answers (all down), the volume waits: UNAVAILABLE(NO_OWNER) to clients, an alert, and a promotion
@@ -1082,7 +1095,7 @@ the commit point, has it durable; and every new leader is chosen from that ISR.
 
 *Corrected 2026-11-06 (gap 6; mutant 2, which drops the epoch check altogether, was caught only at seed 1905, through
 a cut below the applied end).* What makes acknowledged writes safe is the second and third bullets below: the new
-leader was in L's ISR, and it **keeps every record it has**. The fence (a fenced replica refusing epoch e's records)
+leader was in L's ISR, and it **keeps every durable record it has**. The fence (a fenced replica refusing epoch e's records)
 is not what keeps acks safe; it keeps the followers of epoch e+1 from taking records of the deposed leader into a log
 that the new epoch's commit point then counts, which would corrupt them. Both are needed; only the first is the
 argument for acknowledged writes.

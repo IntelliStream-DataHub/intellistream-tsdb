@@ -30,6 +30,13 @@ uint64_t repl_mutants, repl_mutants2; /* bugs 0-63, 64-127 */
 #else
 #define MUT(n) 0
 #endif
+#ifdef TSDB_TEST_HOOKS
+static int repl_mut_promote_keep_tail;
+void repl_test_promote_keep_tail(int on) { repl_mut_promote_keep_tail = on; }
+#define MUT_PROMOTE_KEEP_TAIL (MUT(74) || repl_mut_promote_keep_tail)
+#else
+#define MUT_PROMOTE_KEEP_TAIL MUT(74)
+#endif
 
 enum { F_IDLE, F_TRUNC, F_FOLLOW };
 
@@ -106,6 +113,7 @@ struct repl {
 
     struct repl_action *act;
     size_t nact, cact, hact;
+    int ack_ok; /* 1 when the last repl_recv() accepted an ACK */
     int failed, fail_told;
     const char *fail_reason;
     char fail_buf[256]; /* a reason with the positions and epochs that made it (failf) */
@@ -793,6 +801,13 @@ static void lead(struct repl *r, const struct repl_vmeta *v)
         r->led = v->epoch;
         save(r);
     }
+    /* Cut any undurable tail before writing EPOCH (CR-3): every position committed in an earlier epoch was durable on
+     * every ISR member, so nothing above r->durable was committed. Without this, an unstaged COMMIT or COLD marker in
+     * the tail holds r->durable below the EPOCH marker forever because no server will send the missing file. */
+    if (r->durable < r->written && !MUT_PROMOTE_KEEP_TAIL) {
+        if (cut(r, r->durable) < 0)
+            return;
+    }
     r->leading = 1;
     r->fstate = F_IDLE;
     r->resigning = 0;
@@ -816,7 +831,7 @@ static void lead(struct repl *r, const struct repl_vmeta *v)
         r->wend[i] = r->written;
     if (r->commit < r->applied)
         r->commit = r->applied;
-    /* The epoch's first record; the old epoch's tail stays before it (§6.2 step 3). */
+    /* The epoch's first record; the old epoch's durable tail stays before it (§6.2 step 3). */
     struct repl_action *a = push(r, REPL_A_WRITE);
     if (!a || hist_push(r, r->epoch, r->written + 1) < 0)
         return;
@@ -923,6 +938,7 @@ static void on_ack(struct repl *r, const struct repl_msg *m)
         if (m->durable < p->match && !MUT(65) && !(MUT(58) && !m->replay))
             return;
     }
+    r->ack_ok = 1;
     if (m->durable > p->match)
         p->match = m->durable;
     uint64_t app = min64(m->commit, m->durable);
@@ -994,6 +1010,7 @@ static void on_fence(struct repl *r, const struct repl_msg *m)
 
 void repl_recv(struct repl *r, const struct repl_msg *m)
 {
+    r->ack_ok = 0;
     if (r->failed)
         return;
     /* Indexes mean members only within one set version: a message of another names others (D8). A FENCE names none. */
@@ -1601,6 +1618,7 @@ int repl_log_as_new(uint64_t epoch, uint64_t end, uint64_t than_epoch, uint64_t 
 }
 
 int repl_is_leader(const struct repl *r) { return r->leading; }
+int repl_last_ack_accepted(const struct repl *r) { return r->ack_ok; }
 uint64_t repl_epoch(const struct repl *r) { return r->epoch; }
 uint64_t repl_written(const struct repl *r) { return r->written; }
 uint64_t repl_durable_end(const struct repl *r) { return r->durable; }

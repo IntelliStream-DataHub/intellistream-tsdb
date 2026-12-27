@@ -326,6 +326,102 @@ static void open_hold(void)
     repl_free(r);
 }
 
+/* CR-3: a member promoted while its log holds an undurable tail (an unstaged COMMIT or COLD marker held at 7, or
+ * unsynced records above durable 6) cuts to its durable end before writing its EPOCH marker so promotion completes. */
+static void promote_unstaged(void)
+{
+    static struct drv d;
+    memset(&d, 0, sizeof d);
+    fill(&d, 1, 10, 1, 1);
+    struct repl_config c = config(1, &d);
+    struct repl_epoch h[1] = {{.epoch = 1, .start = 1}};
+    struct repl_durable du = {.rid = 22, .fence = 1, .floor = 5, .log_end = 10, .hold = 7, .hist = h, .nhist = 1};
+    struct repl *r = repl_open(&c, &du);
+    CHECK(r && !repl_failed(r) && repl_durable_end(r) == 6 && repl_written(r) == 10, "open with hold at 7");
+    struct repl_msg m = meta_msg(1, 2, 1, 0x2, 0);
+    m.meta.rid[1] = 22;
+    repl_recv(r, &m);
+    drain(r, &d, NULL);
+    int trunc_idx = -1, epoch_idx = -1;
+    uint64_t trunc_pos = 0, epoch_pos = 0;
+    for (int i = 0; i < d.nact; i++) {
+        if (d.act[i].type == REPL_A_TRUNCATE && trunc_idx < 0)
+            trunc_idx = (int)i, trunc_pos = d.act[i].pos;
+        if (d.act[i].type == REPL_A_WRITE && d.act[i].src == REPL_SRC_EPOCH && epoch_idx < 0)
+            epoch_idx = (int)i, epoch_pos = d.act[i].rec.pos;
+    }
+    CHECK(trunc_idx >= 0 && trunc_pos == 6 && epoch_idx > trunc_idx && epoch_pos == 7,
+          "lead() did not cut undurable tail before EPOCH (trunc_idx=%d pos=%llu epoch_idx=%d pos=%llu)", trunc_idx,
+          (unsigned long long)trunc_pos, epoch_idx, (unsigned long long)epoch_pos);
+    CHECK(repl_written(r) == 7 && repl_durable_end(r) == 6, "written %llu durable %llu",
+          (unsigned long long)repl_written(r), (unsigned long long)repl_durable_end(r));
+    /* Syncing the EPOCH marker succeeds only if the held tail at 7 was cut; without the cut the hold keeps durable at 6 */
+    repl_synced(r, trunc_idx >= 0 ? 7 : 6);
+    drain(r, &d, NULL);
+    CHECK(repl_durable_end(r) == 7 && repl_commit(r) == 7 && repl_applied(r) == 7,
+          "promotion did not commit EPOCH (durable=%llu commit=%llu applied=%llu)",
+          (unsigned long long)repl_durable_end(r), (unsigned long long)repl_commit(r),
+          (unsigned long long)repl_applied(r));
+    repl_free(r);
+}
+
+/* CR-D-27: repl_last_ack_accepted() reports 1 only when on_ack() actually accepted the ACK (leading, matching epoch,
+ * valid bounds, rid, and monotonic durable end). */
+static void ack_accepted(void)
+{
+    static struct drv d;
+    memset(&d, 0, sizeof d);
+    struct repl_config c = config(0, &d);
+    struct repl_durable du = {.rid = 11};
+    struct repl *r = repl_open(&c, &du);
+    /* Follower (not leading): ACK must not be accepted. */
+    struct repl_msg a = {.type = REPL_M_ACK, .from = 1, .to = 0, .epoch = 1, .durable = 1, .written = 1, .rid = 22};
+    repl_recv(r, &a);
+    CHECK(!repl_last_ack_accepted(r), "follower accepted ACK");
+    drain(r, &d, NULL);
+    /* Promote to lead epoch 2. */
+    struct repl_msg m = meta_msg(0, 2, 0, 0x3, 0);
+    m.meta.rid[0] = 11;
+    m.meta.rid[1] = 22;
+    repl_recv(r, &m);
+    drain(r, &d, NULL);
+    repl_synced(r, 1);
+    drain(r, &d, NULL);
+    uint64_t p2 = 0;
+    CHECK(repl_write(r, 1, &p2) == REPL_OK && p2 == 2, "write pos 2");
+    drain(r, &d, NULL);
+    /* Older epoch ACK while leading epoch 2: rejected. */
+    a = (struct repl_msg){.type = REPL_M_ACK, .from = 1, .to = 0, .epoch = 1, .durable = 2, .written = 2, .rid = 22};
+    repl_recv(r, &a);
+    CHECK(!repl_last_ack_accepted(r), "leader accepted older-epoch ACK");
+    drain(r, &d, NULL);
+    /* Out-of-bounds ACK (written > r->written): rejected. */
+    a = (struct repl_msg){.type = REPL_M_ACK, .from = 1, .to = 0, .epoch = 2, .durable = 5, .written = 5, .rid = 22};
+    repl_recv(r, &a);
+    CHECK(!repl_last_ack_accepted(r), "leader accepted out-of-bounds ACK");
+    drain(r, &d, NULL);
+    /* Valid ACK of epoch 2: accepted. */
+    a = (struct repl_msg){.type = REPL_M_ACK, .from = 1, .to = 0, .epoch = 2, .durable = 2, .written = 2, .rid = 22};
+    repl_recv(r, &a);
+    CHECK(repl_last_ack_accepted(r), "leader rejected valid ACK");
+    drain(r, &d, NULL);
+    /* Stale lower-durable ACK of same rid: rejected. */
+    a = (struct repl_msg){.type = REPL_M_ACK, .from = 1, .to = 0, .epoch = 2, .durable = 1, .written = 1, .rid = 22};
+    repl_recv(r, &a);
+    CHECK(!repl_last_ack_accepted(r), "leader accepted stale lower-durable ACK");
+    drain(r, &d, NULL);
+    /* Non-ACK message resets repl_last_ack_accepted() to 0. */
+    struct repl_msg q = {.type = REPL_M_QUERY, .from = 1, .to = 0, .epoch = 2, .last_epoch = 2, .written = 2, .rid = 22};
+    repl_recv(r, &q);
+    CHECK(!repl_last_ack_accepted(r), "QUERY left ack_ok set");
+    drain(r, &d, NULL);
+    /* Higher epoch ACK deposes and is not accepted. */
+    a = (struct repl_msg){.type = REPL_M_ACK, .from = 1, .to = 0, .epoch = 3, .durable = 2, .written = 2, .rid = 22};
+    repl_recv(r, &a);
+    CHECK(!repl_last_ack_accepted(r) && !repl_is_leader(r), "higher-epoch ACK accepted or did not depose");
+    repl_free(r);
+}
+
 static void cut_applied(void)
 {
     static struct drv d;
@@ -2410,6 +2506,8 @@ int main(int argc, char **argv)
     old_epoch();
     log_as_new();
     open_hold();
+    promote_unstaged();
+    ack_accepted();
     cut_applied();
     sync_cut();
     promote();

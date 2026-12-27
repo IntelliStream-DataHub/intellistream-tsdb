@@ -75,6 +75,7 @@
 #include <ftw.h>
 #include <inttypes.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -57548,6 +57549,945 @@ static void scen_coordinator(void)
     printf("  under voters=5, 3 coordinators + 2 non-voting compute,storage nodes converged cleanly to 3/3 coordinator quorum\n");
 }
 
+/* ------------------------------------------------------------------ CR-3, CR-D-28, CR-D-25, CR-D-27 regressions */
+
+/* CR-3: a member promoted with an unstaged COMMIT marker in its log (both surviving followers dropped its bulk file
+ * and withheld FETCH, and the old leader was killed before dropping them from the ISR) must cut the undurable tail
+ * before writing EPOCH, promote to M_WRITER, and serve writes within seconds (including after a restart of the
+ * promoted member while the old leader stays dead). TSDB_REPLD_MUTANT=promotekeepunstaged fails it. */
+static void scen_promoteunstaged(void)
+{
+    scenario("promoteunstaged");
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "plant", 3, &num)) != 0 || num != 1)
+        die("volume add plant: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "plant", i, 1, 0);
+    struct meta_volume v;
+    await_led(0, "plant", 3, 30000, &v);
+    int L = server_of(v.leader);
+    if (L < 0 || L > 2)
+        die("the leader of plant is node %u", v.leader);
+    uint64_t e0 = v.epoch;
+    tsdbc *c = client(L);
+    tsdb_sid id0 = rep_series(c, rep_names[0], "plant", 30000), id2 = rep_series(c, rep_names[2], "plant", 30000);
+    for (int j = 0; j < 50; j++) {
+        int64_t ts = 1000 + 1000LL * j;
+        float val = (float)j;
+        if ((rc = tsdbc_insert_series(c, id0, &ts, &val, 1)) != 0)
+            die("small insert %d: %s", j, ers(rc));
+    }
+    tsdbc_close(c);
+    await_isr(L, "plant", 3, 15000, "all three in ISR before dropbulk restart");
+    /* Restart both followers with dropbulk,nofetch so both drop the large write's part file and hold durable_end
+     * below the COMMIT marker without fetching it. */
+    for (int i = 0; i < 3; i++) {
+        if (i == L)
+            continue;
+        stop(i, SIGTERM);
+        penv[i] = "TSDB_REPLD_TEST=dropbulk,nofetch";
+        start(i);
+        penv[i] = NULL;
+        await_open_gen(L, "plant", i, 2, 0);
+    }
+    await_isr(L, "plant", 3, 20000, "both followers back in ISR with dropbulk,nofetch");
+    struct rep_writer wb = {cports[L], id2, 2000000000, 0, 0, 0, 100000, 0};
+    rep_timeout_ms = 15000;
+    pthread_t th;
+    if (pthread_create(&th, NULL, rep_write_thread, &wb) != 0)
+        die("pthread_create");
+    for (uint64_t t0 = now_ms();; usleep(10000)) {
+        int have = 0;
+        for (int i = 0; i < 3; i++)
+            have += i != L && log_has(i, "withholds the FETCH of ");
+        if (have == 2)
+            break;
+        if (now_ms() - t0 > 20000)
+            die("followers did not receive the unstaged COMMIT marker in 20 s");
+    }
+    if (__atomic_load_n(&wb.done, __ATOMIC_ACQUIRE) && wb.rc == 0)
+        die("large write was acknowledged despite both followers lacking its part file");
+    stop(L, SIGKILL);
+    pthread_join(th, NULL);
+    int via = (L + 1) % 3;
+    int A = await_promoted(via, "plant", ids[L], e0, &v);
+    if (A < 0 || A == L)
+        die("promoteunstaged: no surviving follower was promoted (got %d)", A);
+    /* The promoted member must cut the unstaged COMMIT marker and become writable within 15 s. */
+    int64_t nts = 500000000;
+    float nv = 7.0f;
+    int wrote = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(100000)) {
+        for (int i = 0; i < 3 && !wrote; i++) {
+            if (pids[i] <= 0)
+                continue;
+            tsdbc *wc = NULL;
+            if (tsdbc_connect("127.0.0.1", cports[i], &wc) != 0)
+                continue;
+            tsdbc_set_retry(wc, 0);
+            tsdbc_set_timeout(wc, 2000);
+            tsdb_sid wid;
+            if (tsdbc_series_at(wc, rep_names[0], "plant", &wid) == 0 &&
+                tsdbc_insert_series(wc, wid, &nts, &nv, 1) == 0)
+                wrote = 1;
+            tsdbc_close(wc);
+        }
+        if (wrote)
+            break;
+    }
+    if (!wrote)
+        die("promoteunstaged: volume did not become writable within 15 s after failover with an unstaged COMMIT marker");
+    /* Restart the promoted member while L stays away; volume must remain writable and keep all 51 acknowledged rows. */
+    stop(A, SIGKILL);
+    start(A);
+    int other = 3 - L - A;
+    int64_t nts2 = 500001000;
+    wrote = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 20000; usleep(100000)) {
+        int cur = -1;
+        if (vol_rec(other, "plant", &v))
+            cur = server_of(v.leader);
+        if (cur < 0 || pids[cur] <= 0)
+            continue;
+        tsdbc *wc = NULL;
+        if (tsdbc_connect("127.0.0.1", cports[cur], &wc) != 0)
+            continue;
+        tsdbc_set_retry(wc, 0);
+        tsdbc_set_timeout(wc, 2000);
+        tsdb_sid wid;
+        if (tsdbc_series_at(wc, rep_names[0], "plant", &wid) == 0 &&
+            tsdbc_insert_series(wc, wid, &nts2, &nv, 1) == 0)
+            wrote = 1;
+        tsdbc_close(wc);
+        if (wrote)
+            break;
+    }
+    if (!wrote)
+        die("promoteunstaged: volume did not stay writable after restarting promoted server %d", A);
+    vol_rec(other, "plant", &v);
+    int cur = server_of(v.leader);
+    int got = rows_in(cur, id0, 0, 600000000, 10000);
+    if (got != 52)
+        die("promoteunstaged: expected 52 rows on server %d, got %d", cur, got);
+    /* Bring old leader L back: all 3 must rejoin ISR cleanly. */
+    start(L);
+    await_isr(cur, "plant", 3, 25000, "all three in ISR after old leader returns");
+    printf("  promoteunstaged: promoted follower cut unstaged COMMIT marker, served writes, survived restart, and L rejoined ISR\n");
+    stop_all();
+}
+
+static int idxoom_cmp64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static uint64_t idxoom_count_recs(int i, uint32_t vol)
+{
+    char dir[PATH_MAX + 80];
+    server_dir(i, dir, sizeof dir);
+    snprintf(dir + strlen(dir), sizeof dir - strlen(dir), "/v%" PRIu32, vol);
+    uint64_t seqs[64], ord = 0;
+    int ns = 0;
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        uint64_t s;
+        int c = 0;
+        if (wal_file_name(e->d_name) && sscanf(e->d_name, "wal_%" SCNx64 ".log%n", &s, &c) == 1 && !e->d_name[c] && ns < 64)
+            seqs[ns++] = s;
+    }
+    if (d)
+        closedir(d);
+    qsort(seqs, (size_t)ns, sizeof *seqs, idxoom_cmp64);
+    for (int k = 0; k < ns; k++) {
+        char f[PATH_MAX + 200];
+        snprintf(f, sizeof f, "%s/wal_%016" PRIx64 ".log", dir, seqs[k]);
+        FILE *fp = fopen(f, "rb");
+        if (!fp)
+            continue;
+        struct stat st;
+        if (fstat(fileno(fp), &st) != 0 || st.st_size <= 0) {
+            fclose(fp);
+            continue;
+        }
+        uint8_t *b = malloc((size_t)st.st_size);
+        if (!b) {
+            fclose(fp);
+            die("malloc");
+        }
+        size_t n = fread(b, 1, (size_t)st.st_size, fp), off = 0;
+        fclose(fp);
+        wal_rec wr;
+        for (size_t stp; off < n && (stp = wal_record(b + off, n - off, seqs[k], off, &wr)); off += stp)
+            ord++;
+        free(b);
+    }
+    return ord;
+}
+
+/* CR-D-28: a failed realloc in idx_push() at entry 1025 (at open in index_log, on a running follower in
+ * exec_write_batch, or on a running leader in op_bytes) and a replica_read error in index_log must fail-stop/refuse
+ * the volume instead of leaving a hole in rv->idx that merges adjacent records across cut().
+ * TSDB_REPLD_MUTANT=idxoomignore and TSDB_REPLD_MUTANT=idxreadignore fail it. */
+static void scen_idxoom(void)
+{
+    scenario("idxoom");
+    epoll_after_two = 1;
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=cutlinks,noclock,idxoom,idxreadfail";
+        start(i);
+    }
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want3 = 3;
+    await_view(0, p_voters, &want3, "three voters");
+    struct meta_volume v;
+    char name[16];
+    uint32_t num = 0;
+    int rc;
+    for (int k = 0;; k++) {
+        if (k == 8)
+            die("no 2-replica volume without server 0");
+        snprintf(name, sizeof name, "vol%d", k);
+        if ((rc = vol_add(0, name, 2, &num)) != 0)
+            die("volume add %s: %s", name, cluster_strerror(rc));
+        if (!vol_rec(0, name, &v))
+            die("no record of %s", name);
+        if (!rep_of(&v, 0))
+            break;
+    }
+    await_led(0, name, 2, 30000, &v);
+    int L = server_of(v.leader), F = 3 - L;
+    uint64_t e0 = v.epoch;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], name, 30000);
+    int acked = 0;
+    while (acked < 1000) {
+        int64_t ts = 1000000 + 1000LL * acked;
+        float val = (float)acked;
+        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+            die("write %d: %s", acked, ers(rc));
+        acked++;
+    }
+    uint64_t tot = idxoom_count_recs(L, num);
+    if (tot < 1000 || tot > 1020)
+        die("unexpected WAL record count %" PRIu64 " after 1000 rows", tot);
+    while (tot < 1024) {
+        int64_t ts = 1000000 + 1000LL * acked;
+        float val = (float)acked;
+        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+            die("write %d: %s", acked, ers(rc));
+        acked++;
+        tot = idxoom_count_recs(L, num);
+    }
+    const int64_t last_ts = 1000000 + 1000LL * (acked - 1);
+    const int64_t t1 = 7300000123LL, t2 = 7400000321LL;
+    /* Two uncommitted tail records (1025 and 1026) on L only, then kill L so F leads e1 without the tail. */
+    cut_file(F, L, 1);
+    struct rep_writer w[2] = {{.port = cports[L], .id = id, .t0 = t1, .count = 1},
+                              {.port = cports[L], .id = id, .t0 = t2, .count = 1}};
+    pthread_t t[2];
+    for (int k = 0; k < 2; k++) {
+        if (pthread_create(&t[k], NULL, rep_write_thread, &w[k]) != 0)
+            die("pthread_create");
+        for (uint64_t t0 = now_ms(); !wal_vol_holds_ts(L, num, k ? t2 : t1); usleep(500))
+            if (now_ms() - t0 > 10000)
+                die("tail write %d did not appear in server %d's log", k, L);
+    }
+    stop(L, SIGKILL);
+    tsdbc_close(c);
+    for (int k = 0; k < 2; k++) {
+        pthread_join(t[k], NULL);
+        if (w[k].rc == 0)
+            die("uncommitted tail write %d was acknowledged", k);
+    }
+    cut_file(F, L, 0);
+    if (await_promoted(0, name, ids[L], e0, &v) != F)
+        die("server %d did not take over %s", F, name);
+    /* Arm idxoom on L so record 1025's idx_push realloc fails during index_log at open. */
+    char flag[PATH_MAX + 96];
+    server_dir(L, flag, sizeof flag);
+    strcat(flag, "/idxoom");
+    touch_file(flag);
+    start(L);
+    await_log(L, "failing idx_push realloc at 1024 entries (idxoom)", 15000, "idxoom hook fired on L");
+    /* Wait for L either to refuse the open ("the log index of") or (under idxoomignore) to cut its tail. */
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 5000; usleep(20000)) {
+        if (log_has(L, "the log index of") || !wal_vol_holds_ts(L, num, t1))
+            break;
+    }
+    if (!wal_vol_holds_ts(L, num, last_ts))
+        die("idxoom: acknowledged record 1024 was cut from server %d's log after idx_push OOM", L);
+    if (!log_has(L, "the log index of"))
+        die("idxoom: server %d did not refuse volume open after idx_push OOM", L);
+    /* Part 2: index_log replica_read error at open must also refuse volume open instead of swallowing the error. */
+    stop(L, SIGTERM);
+    unlink(flag);
+    char rflag[PATH_MAX + 96], rneed[96];
+    server_dir(L, rflag, sizeof rflag);
+    snprintf(rflag + strlen(rflag), sizeof rflag - strlen(rflag), "/idxreadfail.%" PRIu32, num);
+    snprintf(rneed, sizeof rneed, "volume %" PRIu32 ": the log index of", num);
+    touch_file(rflag);
+    int nidx_before = log_count(L, rneed);
+    start(L);
+    await_log(L, "failing index_log replica_read", 15000, "idxreadfail hook fired on L");
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 5000; usleep(20000)) {
+        if (log_count(L, rneed) > nidx_before || !wal_vol_holds_ts(L, num, t1))
+            break;
+    }
+    if (log_count(L, rneed) <= nidx_before)
+        die("idxoom: server %d did not refuse volume open after index_log read error", L);
+    if (!wal_vol_holds_ts(L, num, last_ts))
+        die("idxoom: acknowledged record 1024 was cut from server %d's log after index_log read error", L);
+    /* Clean restart without faults: L must open, cut only the uncommitted tail, keep record 1024, and rejoin ISR. */
+    stop(L, SIGTERM);
+    unlink(rflag);
+    start(L);
+    await_isr(0, name, 2, 20000, "L rejoined ISR after clean restart");
+    int got = rows_in(L, id, 0, 8000000000LL, 10000);
+    if (got != acked)
+        die("idxoom: server %d has %d rows after rejoin, expected %d", L, got, acked);
+
+    /* Part 3: running follower exec_write_batch idx_push OOM at entry 1025 must fail-stop the follower volume. */
+    uint32_t num_f = 0;
+    if ((rc = vol_add(0, "rtfol", 2, &num_f)) != 0)
+        die("volume add rtfol: %s", cluster_strerror(rc));
+    await_led(0, "rtfol", 2, 30000, &v);
+    int Lf = server_of(v.leader), Ff = -1;
+    for (uint32_t k = 0; k < v.nrep; k++)
+        if (server_of(v.rep[k].node) != Lf)
+            Ff = server_of(v.rep[k].node);
+    if (Ff < 0)
+        die("idxoom: no follower for rtfol");
+    tsdbc *cf = client(Lf);
+    tsdb_sid idf = rep_series(cf, rep_names[0], "rtfol", 30000);
+    int ack_f = 0;
+    while (ack_f < 1000) {
+        int64_t ts = 2000000 + 1000LL * ack_f;
+        float val = (float)ack_f;
+        if ((rc = tsdbc_insert_series(cf, idf, &ts, &val, 1)) != 0)
+            die("rtfol write %d: %s", ack_f, ers(rc));
+        ack_f++;
+    }
+    uint64_t tot_f = idxoom_count_recs(Ff, num_f);
+    while (tot_f < 1024) {
+        int64_t ts = 2000000 + 1000LL * ack_f;
+        float val = (float)ack_f;
+        if ((rc = tsdbc_insert_series(cf, idf, &ts, &val, 1)) != 0)
+            die("rtfol write %d: %s", ack_f, ers(rc));
+        ack_f++;
+        tot_f = idxoom_count_recs(Ff, num_f);
+    }
+    char fflag[PATH_MAX + 96], fstop[96];
+    server_dir(Ff, fflag, sizeof fflag);
+    strcat(fflag, "/idxoom");
+    snprintf(fstop, sizeof fstop, "volume %" PRIu32 ": stopped: a write of the log failed: out of memory", num_f);
+    touch_file(fflag);
+    for (int extra = 0; extra < 4; extra++) {
+        int64_t ts = 2000000 + 1000LL * ack_f;
+        float val = (float)ack_f;
+        if ((rc = tsdbc_insert_series(cf, idf, &ts, &val, 1)) != 0)
+            die("rtfol post-oom write %d: %s", extra, ers(rc));
+        ack_f++;
+    }
+    tsdbc_close(cf);
+    await_log(Ff, "failing idx_push realloc at 1024 entries (idxoom)", 10000, "idxoom hook fired on follower Ff");
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 5000 && !log_has(Ff, fstop); usleep(20000))
+        ;
+    if (!log_has(Ff, fstop))
+        die("idxoom: follower %d did not fail-stop on exec_write_batch idx_push OOM", Ff);
+    int got_f = rows_in(Lf, idf, 0, 8000000000LL, 10000);
+    if (got_f != ack_f)
+        die("idxoom: rtfol leader %d has %d rows, expected %d", Lf, got_f, ack_f);
+
+    /* Part 4: running leader op_bytes idx_push OOM at entry 1025 must fail-stop and depose the leader,
+     * failing over cleanly to the healthy follower with all acknowledged rows intact. */
+    uint32_t num_l = 0;
+    if ((rc = vol_add(0, "rtlead", 2, &num_l)) != 0)
+        die("volume add rtlead: %s", cluster_strerror(rc));
+    await_led(0, "rtlead", 2, 30000, &v);
+    int Ll = server_of(v.leader), Fl = -1;
+    uint64_t el0 = v.epoch;
+    for (uint32_t k = 0; k < v.nrep; k++)
+        if (server_of(v.rep[k].node) != Ll)
+            Fl = server_of(v.rep[k].node);
+    if (Fl < 0)
+        die("idxoom: no follower for rtlead");
+    tsdbc *cl = client(Ll);
+    tsdb_sid idl = rep_series(cl, rep_names[0], "rtlead", 30000);
+    int ack_l = 0;
+    while (ack_l < 1000) {
+        int64_t ts = 3000000 + 1000LL * ack_l;
+        float val = (float)ack_l;
+        if ((rc = tsdbc_insert_series(cl, idl, &ts, &val, 1)) != 0)
+            die("rtlead write %d: %s", ack_l, ers(rc));
+        ack_l++;
+    }
+    uint64_t tot_l = idxoom_count_recs(Ll, num_l);
+    while (tot_l < 1024) {
+        int64_t ts = 3000000 + 1000LL * ack_l;
+        float val = (float)ack_l;
+        if ((rc = tsdbc_insert_series(cl, idl, &ts, &val, 1)) != 0)
+            die("rtlead write %d: %s", ack_l, ers(rc));
+        ack_l++;
+        tot_l = idxoom_count_recs(Ll, num_l);
+    }
+    char lflag[PATH_MAX + 96], lstop[96];
+    server_dir(Ll, lflag, sizeof lflag);
+    strcat(lflag, "/idxoom");
+    snprintf(lstop, sizeof lstop, "volume %" PRIu32 ": stopped: out of memory growing the WAL record index", num_l);
+    touch_file(lflag);
+    /* Write one more row on Ll: op_bytes hits idx_push OOM at 1024 and fail-stops/deposes Ll. */
+    int64_t extra_ts = 3000000 + 1000LL * ack_l;
+    float extra_v = (float)ack_l;
+    tsdbc_set_retry(cl, 0);
+    tsdbc_set_timeout(cl, 5000);
+    (void)tsdbc_insert_series(cl, idl, &extra_ts, &extra_v, 1);
+    tsdbc_close(cl);
+    await_log(Ll, "failing idx_push realloc at 1024 entries (idxoom)", 10000, "idxoom hook fired on leader Ll");
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 5000 && !log_has(Ll, lstop); usleep(20000))
+        ;
+    if (!log_has(Ll, lstop))
+        die("idxoom: leader %d did not fail-stop on op_bytes idx_push OOM", Ll);
+    if (await_promoted(0, "rtlead", ids[Ll], el0, &v) != Fl)
+        die("idxoom: rtlead did not fail over to follower %d after leader op_bytes OOM", Fl);
+    char flead[64];
+    snprintf(flead, sizeof flead, "volume %" PRIu32 ": leads epoch %" PRIu64 " ", num_l, v.epoch);
+    await_log(Fl, flead, 20000, "rtlead new leader promoted to M_WRITER");
+    int got_l = rows_in(Fl, idl, 0, 8000000000LL, 10000);
+    if (got_l < ack_l)
+        die("idxoom: rtlead new leader %d has %d rows, expected at least %d acknowledged", Fl, got_l, ack_l);
+    printf("  idxoom: open idx_push OOM, open index_log read error, follower exec_write_batch OOM, and leader op_bytes OOM all fail-stopped cleanly (%d/%d/%d rows intact)\n",
+           got, got_f, got_l);
+    stop_all();
+}
+
+#ifdef TSDB_EC
+static int pf_ec_count(const char *disk, uint32_t vol, int parts)
+{
+    char p[PATH_MAX + 32];
+    snprintf(p, sizeof p, "%s/v%" PRIu32, disk, vol);
+    DIR *d = opendir(p);
+    int n = 0;
+    for (struct dirent *e; d && (e = readdir(d));) {
+        size_t l = strlen(e->d_name);
+        n += parts ? (l > 5 && e->d_name[0] == 'p' && !strcmp(e->d_name + l - 5, ".part")) : ec_file_name(e->d_name);
+    }
+    if (d)
+        closedir(d);
+    return n;
+}
+
+static void pf_put_days(tsdbc *c, const tsdb_sid *id, int64_t start, int step, int first, int n)
+{
+    static int64_t ts[ECB_ROWS];
+    static float val[ECB_ROWS];
+    for (int b = 0; b < 2; b++) {
+        for (int d = first; d < first + n; d++)
+            for (int s = 0; s < 2; s++) {
+                ecb_rows_of(s, b, start + (int64_t)d * step * 86400000LL, ts, val);
+                int rc;
+                for (uint64_t t0 = now_ms(); (rc = tsdbc_insert_series(c, id[s], ts, val, 8000)) != 0; usleep(50000))
+                    if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED) || now_ms() - t0 > 30000)
+                        die("promotefail: insert day %d: %s", d, ers(rc));
+            }
+        usleep(500000);
+    }
+}
+#endif
+
+/* CR-D-25: a volume whose log disk fails (fast disk probe DOWN) while its promotion's tsdb_cvol_replace() engine swap
+ * is in flight must depose and quiesce the newly installed writer instead of setting M_WRITER and leaving an undeposed
+ * writer that starves the shared settle pool for healthy volumes on other disks. TSDB_REPLD_MUTANT=promotefailedwriter
+ * fails it. */
+static void scen_promotefail(void)
+{
+    scenario("promotefail");
+#ifndef TSDB_EC
+    printf("  promotefail: skipped (built without TSDB_EC)\n");
+    return;
+#else
+    const char *so, *skip = outagefs_skip(&so);
+    if (skip) {
+        printf("  promotefail: skipped (%s)\n", skip);
+        return;
+    }
+    static char d0a[PATH_MAX], d0b[PATH_MAX], h[3][PATH_MAX], nv[3][PATH_MAX];
+    static char xa[3][PATH_MAX * 3 + 512], pe[3][PATH_MAX * 3 + 256];
+    char ctl[104], ctlx[3][104], cmd[PATH_MAX + 32], out[256], text[256];
+    snprintf(d0a, sizeof d0a, "%s/d0a", base);
+    snprintf(d0b, sizeof d0b, "%s/d0b", base);
+    disk_make(d0a, "nvme");
+    disk_make(d0b, "nvme");
+    const char *ec = "--ec-settle-grace-s 0 --ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200";
+    for (int i = 0; i < 3; i++) {
+        snprintf(h[i], sizeof h[i], "%s/h%d", base, i);
+        snprintf(nv[i], sizeof nv[i], "%s/nv%d", base, i);
+        disk_make(h[i], "hdd");
+        if (i)
+            disk_make(nv[i], "nvme");
+        no_auto_disk[i] = omit_dir[i] = 1;
+        if (i)
+            snprintf(xa[i], sizeof xa[i], "--disk %s:nvme --disk %s:hdd %s", nv[i], h[i], ec);
+        else /* d0b first so server 0's G.dir is on the healthy disk, never hung when d0a stalls */
+            snprintf(xa[i], sizeof xa[i], "--disk %s:nvme --disk %s:nvme --disk %s:hdd %s", d0b, d0a, h[i], ec);
+        xargs[i] = xa[i];
+        snprintf(ctlx[i], sizeof ctlx[i], "%s/x%d.ctl", base, i);
+        snprintf(pe[i], sizeof pe[i], "LD_PRELOAD=%s OUTAGEFS_ROOTS=%s OUTAGEFS_CTL=%s TSDB_SETTLE_HOLD=1", so, nv[i],
+                 ctlx[i]);
+        penv[i] = pe[i];
+    }
+    if ((size_t)snprintf(ctl, sizeof ctl, "%s/o.ctl", base) >= sizeof ctl - 1)
+        die("promotefail: control socket path too long");
+    snprintf(pe[0], sizeof pe[0], "LD_PRELOAD=%s OUTAGEFS_ROOTS=%s OUTAGEFS_CTL=%s TSDB_REPLD_TEST=promoteswaphold", so,
+             d0a, ctl);
+    penv[0] = pe[0];
+    init_disk_stall_s = 2;
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    init_disk_stall_s = 0;
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned three = 3;
+    await_view(0, p_voters, &three, "three voters");
+    struct disks_want w0 = {ids[0], 3, META_ROLE_BOTH, META_CAP_BOTH}, w1 = {ids[1], 2, META_ROLE_BOTH, META_CAP_BOTH},
+                      w2 = {ids[2], 2, META_ROLE_BOTH, META_CAP_BOTH};
+    await_view(0, p_member_disks, &w0, "server 0 disks");
+    await_view(0, p_member_disks, &w1, "server 1 disks");
+    await_view(0, p_member_disks, &w2, "server 2 disks");
+    for (uint64_t t0 = now_ms(); outagefs_cmd(ctl, "state", out, sizeof out) != 0; usleep(50000))
+        if (now_ms() - t0 > 10000)
+            die("promotefail: no outagefs control socket");
+    enum { NV = 6 };
+    uint32_t num[NV], va = 0, vb = 0;
+    char nm[NV][8], na[8] = "", nb[8] = "";
+    int rc, X = -1;
+    for (int k = 0; k < NV; k++) {
+        snprintf(nm[k], sizeof nm[k], "e%d", k);
+        for (uint64_t t0 = now_ms(); (rc = vol_add_ec(0, nm[k], 0, 2, 1, &num[k], text, sizeof text)) != 0; usleep(100000))
+            if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+                die("promotefail: vol_add_ec: %s (%s)", cluster_strerror(rc), text);
+    }
+    struct meta_volume mv;
+    for (int k = 0; k < NV; k++) {
+        await_led(0, nm[k], 0, 60000, &mv);
+        await_isr(0, nm[k], (int)mv.nrep, 40000, "new EC volume ISR");
+        char p[PATH_MAX + 32], q[PATH_MAX + 32];
+        snprintf(p, sizeof p, "%s/v%" PRIu32, d0a, num[k]);
+        snprintf(q, sizeof q, "%s/v%" PRIu32, d0b, num[k]);
+        if (!va && access(p, F_OK) == 0) {
+            va = num[k];
+            snprintf(na, sizeof na, "%s", nm[k]);
+            for (uint32_t r = 0; r < mv.nrep; r++)
+                if (mv.rep[r].node != ids[0])
+                    X = server_of(mv.rep[r].node);
+        } else if (!vb && access(q, F_OK) == 0) {
+            vb = num[k];
+            snprintf(nb, sizeof nb, "%s", nm[k]);
+        }
+    }
+    if (!va || !vb || X < 1)
+        die("promotefail: no volume pair on server 0's two disks (va %u, vb %u)", va, vb);
+    r13_transfer_leader(0, va, na, X);
+    r13_transfer_leader(0, vb, nb, 0);
+    tsdbc *ca = client(X), *cb = client(0);
+    tsdb_sid ia[2], ib[2];
+    for (int s = 0; s < 2; s++) {
+        char n[16];
+        snprintf(n, sizeof n, "a.s%d", s);
+        ia[s] = ecb_series(ca, n, na);
+        snprintf(n, sizeof n, "b.s%d", s);
+        ib[s] = ecb_series(cb, n, nb);
+    }
+    /* Baseline: vb settles one partition cleanly. */
+    uint64_t t = now_ms();
+    pf_put_days(cb, ib, 1577836800000LL, 30, 0, 1);
+    while (pf_ec_count(d0b, vb, 0) < 1) {
+        if (now_ms() - t > 40000)
+            die("promotefail: vb baseline partition did not settle");
+        usleep(100000);
+    }
+    /* Backlog on va: 8 due partitions (> 4 settle workers), unsettled on X because of TSDB_SETTLE_HOLD=1. */
+    pf_put_days(ca, ia, 1325376000000LL, 364, 0, 8);
+    tsdbc_close(ca);
+    await_isr(0, na, 2, 20000, "va ISR before failover");
+    /* Hold va inside promote_fn (slot empty) when server 0 promotes it. */
+    char hold[PATH_MAX + 32];
+    snprintf(hold, sizeof hold, "%s/promoteswaphold", d0b);
+    touch_file(hold);
+    char leads[64], stopped_l[64], swaphold_l[96];
+    snprintf(leads, sizeof leads, "volume %" PRIu32 ": leads epoch", va);
+    snprintf(stopped_l, sizeof stopped_l, "volume %" PRIu32 ": stopped: fast disk probe DOWN", va);
+    snprintf(swaphold_l, sizeof swaphold_l, "volume %" PRIu32 ": promote_fn held inside engine swap", va);
+    int nlead = log_count(0, leads);
+    vol_rec(0, na, &mv);
+    uint64_t e0 = mv.epoch;
+    snprintf(cmd, sizeof cmd, "hang %s", nv[X]);
+    if (outagefs_cmd(ctlx[X], cmd, out, sizeof out) != 0)
+        die("promotefail: %s: %s", cmd, out);
+    for (uint64_t t0 = now_ms(); !vol_rec(0, na, &mv) || mv.leader != ids[0] || mv.epoch <= e0 || mv.nisr != 1;
+         usleep(20000))
+        if (now_ms() - t0 > 30000)
+            die("promotefail: va did not fail over to server 0 alone");
+    await_log(0, swaphold_l, 20000, "promotefail: server 0 entered promote_fn");
+    /* Stall d0a while va's slot is empty inside tsdb_cvol_replace(), until disk probe reports DOWN. */
+    snprintf(cmd, sizeof cmd, "hang %s", d0a);
+    if (outagefs_cmd(ctl, cmd, out, sizeof out) != 0)
+        die("promotefail: %s: %s", cmd, out);
+    await_log(0, stopped_l, 20000, "promotefail: server 0 reported va stopped on fast disk probe DOWN");
+    /* Let promote_fn finish installing the writer engine, then keep d0a slow (> 1 s probe) so it stays DOWN. */
+    snprintf(cmd, sizeof cmd, "heal %s", d0a);
+    outagefs_cmd(ctl, cmd, out, sizeof out);
+    unlink(hold);
+    usleep(1000000);
+    snprintf(cmd, sizeof cmd, "slow %s 400", d0a);
+    if (outagefs_cmd(ctl, cmd, out, sizeof out) != 0)
+        die("promotefail: %s: %s", cmd, out);
+    /* Wait briefly so any undeposed leftover writer can grab settle workers, then write a new partition to vb. */
+    usleep(3000000);
+    int before = pf_ec_count(d0b, vb, 0);
+    t = now_ms();
+    pf_put_days(cb, ib, 1577836800000LL, 30, 1, 1);
+    int settled = 0;
+    while (!settled && now_ms() - t < 15000) {
+        if (pf_ec_count(d0b, vb, 0) > before)
+            settled = 1;
+        else
+            usleep(100000);
+    }
+    tsdbc_close(cb);
+    snprintf(cmd, sizeof cmd, "heal %s", d0a);
+    outagefs_cmd(ctl, cmd, out, sizeof out);
+    snprintf(cmd, sizeof cmd, "heal %s", nv[X]);
+    outagefs_cmd(ctlx[X], cmd, out, sizeof out);
+    if (!settled)
+        die("promotefail: healthy volume vb did not settle within 15 s (settle pool starved by undeposed failed writer)");
+    if (log_count(0, leads) != nlead)
+        die("promotefail: failed volume va promoted to M_WRITER after fast disk probe DOWN");
+    printf("  promotefail: failed promotion deposed writer; healthy volume vb settled cleanly\n");
+    stop_all();
+#endif
+}
+
+/* CR-D-27 TCP proxy: sits behind L's --peer-advertise, passes every connection at full speed except B's PL_KIND_LOG
+ * stream to L, which is delayed by ackstale_delay_ms while keeping FIFO order. */
+struct ackstale_buf {
+    struct ackstale_buf *next;
+    uint64_t due;
+    ssize_t n;
+    char b[];
+};
+struct ackstale_conn {
+    int a, b;
+    pthread_mutex_t mu;
+    struct ackstale_buf *h, *t;
+    _Atomic int delay_me;
+};
+static _Atomic int ackstale_delay_ms, ackstale_stop, ackstale_to;
+static _Atomic uint32_t ackstale_b_id;
+static _Atomic uint64_t ackstale_late_bytes;
+
+static void *ackstale_back(void *p)
+{
+    struct ackstale_conn *c = p;
+    char b[65536];
+    ssize_t n;
+    while (!atomic_load(&ackstale_stop) && (n = read(c->b, b, sizeof b)) > 0)
+        if (send(c->a, b, (size_t)n, MSG_NOSIGNAL) != n)
+            break;
+    shutdown(c->a, SHUT_RDWR);
+    return NULL;
+}
+
+static void *ackstale_out(void *p)
+{
+    struct ackstale_conn *c = p;
+    for (;;) {
+        if (atomic_load(&ackstale_stop))
+            break;
+        pthread_mutex_lock(&c->mu);
+        struct ackstale_buf *q = c->h;
+        if (q && q->due <= now_ms()) {
+            if (!(c->h = q->next))
+                c->t = NULL;
+        } else {
+            q = NULL;
+        }
+        pthread_mutex_unlock(&c->mu);
+        if (!q) {
+            usleep(1000);
+            continue;
+        }
+        if (q->n <= 0 || send(c->b, q->b, (size_t)q->n, MSG_NOSIGNAL) != q->n) {
+            free(q);
+            break;
+        }
+        if (atomic_load(&c->delay_me) && atomic_load(&ackstale_delay_ms))
+            atomic_fetch_add(&ackstale_late_bytes, (uint64_t)q->n);
+        free(q);
+    }
+    shutdown(c->b, SHUT_RDWR);
+    shutdown(c->a, SHUT_RDWR);
+    return NULL;
+}
+
+static void *ackstale_in(void *p)
+{
+    struct ackstale_conn *c = p;
+    int first = 1;
+    for (;;) {
+        struct ackstale_buf *q = malloc(sizeof *q + 65536);
+        if (!q)
+            break;
+        q->next = NULL;
+        q->n = read(c->a, q->b, 65536);
+        if (first && q->n > 5 + 76 && (uint8_t)q->b[4] == 1) {
+            first = 0;
+            uint32_t id = (uint32_t)(uint8_t)q->b[10] | ((uint32_t)(uint8_t)q->b[11] << 8) |
+                          ((uint32_t)(uint8_t)q->b[12] << 16) | ((uint32_t)(uint8_t)q->b[13] << 24);
+            size_t al = (size_t)(uint8_t)q->b[5 + 73] | ((size_t)(uint8_t)q->b[5 + 74] << 8);
+            int kind = (5 + 75 + al < (size_t)q->n) ? (uint8_t)q->b[5 + 75 + al] : -1;
+            uint32_t bid = atomic_load(&ackstale_b_id);
+            if (bid && id == bid && kind == PL_KIND_LOG)
+                atomic_store(&c->delay_me, 1);
+        }
+        int dms = atomic_load(&c->delay_me) ? atomic_load(&ackstale_delay_ms) : 0;
+        q->due = now_ms() + (uint64_t)dms;
+        ssize_t n = q->n;
+        pthread_mutex_lock(&c->mu);
+        if (c->t && q->due < c->t->due)
+            q->due = c->t->due;
+        if (c->t)
+            c->t->next = q;
+        else
+            c->h = q;
+        c->t = q;
+        pthread_mutex_unlock(&c->mu);
+        if (n <= 0 || atomic_load(&ackstale_stop))
+            return NULL;
+    }
+    return NULL;
+}
+
+static void *ackstale_accept(void *p)
+{
+    int ls = (int)(intptr_t)p, one = 1;
+    while (!atomic_load(&ackstale_stop)) {
+        struct pollfd pfd = {.fd = ls, .events = POLLIN};
+        if (poll(&pfd, 1, 50) <= 0)
+            continue;
+        int a = accept(ls, NULL, NULL);
+        if (a < 0)
+            continue;
+        int to = atomic_load(&ackstale_to);
+        struct sockaddr_in s = {.sin_family = AF_INET, .sin_port = htons((uint16_t)to)};
+        s.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int b = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (!to || connect(b, (struct sockaddr *)&s, sizeof s) != 0) {
+            close(a);
+            close(b);
+            continue;
+        }
+        setsockopt(a, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        setsockopt(b, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        struct ackstale_conn *c = calloc(1, sizeof *c);
+        c->a = a;
+        c->b = b;
+        pthread_mutex_init(&c->mu, NULL);
+        pthread_t t;
+        void *(*f[3])(void *) = {ackstale_in, ackstale_out, ackstale_back};
+        for (int i = 0; i < 3; i++)
+            if (pthread_create(&t, NULL, f[i], c) != 0 || pthread_detach(t) != 0)
+                die("ackstale: pthread_create");
+    }
+    return NULL;
+}
+
+static void ackstale_write(int at, tsdb_sid id, int64_t t0, int n, int flush)
+{
+    int64_t *ts = malloc((size_t)n * sizeof *ts);
+    float *val = malloc((size_t)n * sizeof *val);
+    if (!ts || !val)
+        die("malloc");
+    for (int j = 0; j < n; j++)
+        ts[j] = t0 + j, val[j] = (float)(j % 613);
+    tsdbc *c = client(at);
+    tsdbc_set_retry(c, 10000);
+    int rc = tsdbc_insert_series(c, id, ts, val, n);
+    if (rc == 0 && flush)
+        rc = tsdbc_flush(c);
+    if (rc != 0)
+        die("ackstale: write of %d rows on server %d: %s", n, at, ers(rc));
+    tsdbc_close(c);
+    free(ts);
+    free(val);
+}
+
+/* CR-D-27: a late ACK of an older epoch arriving on a stalled connection while the receiver follows (or leads a new
+ * epoch) must not overwrite rv->peer[].acked and make the leader unlink WAL segments the absent replica still needs.
+ * TSDB_REPLD_MUTANT=ackstalepeer fails it. */
+static void scen_ackstale(void)
+{
+    enum { C = 0, L = 1, B = 2, TAIL = 5000, DELAY_MS = 4500 };
+    scenario("ackstale");
+    atomic_store(&ackstale_delay_ms, 0);
+    atomic_store(&ackstale_stop, 0);
+    atomic_store(&ackstale_to, 0);
+    atomic_store(&ackstale_b_id, 0);
+    atomic_store(&ackstale_late_bytes, 0);
+    struct sockaddr_in sa = {.sin_family = AF_INET};
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t sl = sizeof sa;
+    int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (ls < 0 || bind(ls, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(ls, 64) != 0 ||
+        getsockname(ls, (struct sockaddr *)&sa, &sl) != 0)
+        die("ackstale: proxy socket: %s", strerror(errno));
+    int pport = ntohs(sa.sin_port);
+    pthread_t ath;
+    if (pthread_create(&ath, NULL, ackstale_accept, (void *)(intptr_t)ls) != 0)
+        die("ackstale: pthread_create");
+    static char adv[64];
+    snprintf(adv, sizeof adv, "--peer-advertise 127.0.0.1:%d", pport);
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=cutlinks";
+        if (i == L)
+            xargs[i] = adv;
+        start(i);
+        if (i == L) {
+            atomic_store(&ackstale_to, pports[L]);
+            pports[L] = pport;
+        }
+    }
+    for (int i = 3; i < 5; i++) {
+        char wdir[PATH_MAX + 80];
+        is_witness[i] = 1;
+        xargs[i] = "--peer-port 0";
+        server_dir(i, wdir, sizeof wdir);
+        if (mkdir(wdir, 0755) != 0 && errno != EEXIST)
+            die("mkdir %s: %s", wdir, strerror(errno));
+        start(i);
+    }
+    init_balance_off = 1;
+    init_min_isr = 2;
+    init_isr_lag_ms = 3000;
+    init_cluster(0, 600);
+    init_balance_off = 0;
+    init_min_isr = 0;
+    init_isr_lag_ms = 0;
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    atomic_store(&ackstale_b_id, ids[B]);
+    unsigned want5 = 5;
+    await_view(0, p_voters, &want5, "five voters");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "ack", 3, &num)) != 0 || num != 1)
+        die("ackstale: volume add: %s", cluster_strerror(rc));
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "ack", i, 1, 0);
+    struct meta_volume v;
+    await_led(0, "ack", 3, 30000, &v);
+    char why[256];
+    if (server_of(v.leader) != L && (rc = tr_lead(num, ids[L], why, sizeof why)) != 0)
+        die("ackstale: transfer to L: %s %s", cluster_strerror(rc), why);
+    /* Restart B once ids[B] is known so B's dialed PL_KIND_LOG connection to L is tagged by the proxy. */
+    stop(B, SIGTERM);
+    start(B);
+    tsdbc *c = client(L);
+    tsdbc_set_retry(c, 10000);
+    tsdb_sid id = rep_series(c, rep_names[0], "ack", 30000);
+    tsdbc_close(c);
+    ackstale_write(L, id, 1000, 100, 1);
+    for (uint64_t t1 = now_ms(); !wal_holds_ts(B, 1099); usleep(20000))
+        if (now_ms() - t1 > 15000)
+            die("ackstale: B did not catch up through proxy");
+    await_isr(0, "ack", 3, 15000, "all three in ISR");
+    if (!vol_rec(0, "ack", &v) || server_of(v.leader) != L)
+        die("ackstale: L does not lead");
+    uint64_t e0 = v.epoch;
+    /* Delay B->L LOG frames by 4.5 s, write tail to B (cut from C), kill B after it ACKs, pause L so C leads e1. */
+    atomic_store(&ackstale_delay_ms, DELAY_MS);
+    cut_file(C, L, 1);
+    uint64_t t0 = now_ms();
+    struct rep_writer w = {.port = cports[L], .id = id, .t0 = 7300000000LL, .big = TAIL};
+    pthread_t wt;
+    if (pthread_create(&wt, NULL, rep_write_thread, &w) != 0)
+        die("ackstale: pthread_create");
+    for (; !wal_holds_ts(B, w.t0); usleep(2000))
+        if (now_ms() - t0 > 5000)
+            die("ackstale: tail did not reach B");
+    usleep(150000);
+    stop(B, SIGKILL);
+    pause_server(L, 1);
+    while (!(vol_rec(0, "ack", &v) && v.epoch > e0)) {
+        usleep(10000);
+        if (now_ms() - t0 > 10000)
+            die("ackstale: C did not take over within 10 s");
+    }
+    if (server_of(v.leader) != C)
+        die("ackstale: server %d leads epoch %" PRIu64 ", not C", server_of(v.leader), v.epoch);
+    cut_file(C, L, 0);
+    pause_server(L, 0);
+    /* Grow L's log past B's e0 tail end so msg_refused does not reject the late ACK for exceeding log end. */
+    ackstale_write(C, id, 20000, 10, 1);
+    ackstale_write(C, id, 100000, 3 * TAIL, 1);
+    pthread_join(wt, NULL);
+    if (w.rc == 0)
+        die("ackstale: uncommitted tail was acknowledged");
+    while (now_ms() - t0 < (uint64_t)DELAY_MS + 1000)
+        usleep(20000);
+    if (atomic_load(&ackstale_late_bytes) == 0)
+        die("ackstale: proxy delivered 0 delayed bytes from B to L");
+    /* Transfer lead back to L and advance its saved floor while B is still away. */
+    for (uint64_t t1 = now_ms(); (rc = tr_lead(num, ids[L], why, sizeof why)) != 0; usleep(200000))
+        if (now_ms() - t1 > 15000)
+            die("ackstale: transfer back to L failed: %s %s", cluster_strerror(rc), why);
+    for (int k = 0; k < 4; k++) {
+        ackstale_write(L, id, 900000 + 1000 * k, 10, 1);
+        usleep(700000);
+    }
+    atomic_store(&ackstale_delay_ms, 0);
+    /* Kill C so L is below min_isr=2, restart B, and confirm B catches up from WAL with 0 snapshots. */
+    int said = log_count(L, "writes are refused until it grows");
+    stop(C, SIGKILL);
+    for (uint64_t t2 = now_ms(); !(vol_rec(L, "ack", &v) && v.nisr == 1 && server_of(v.leader) == L); usleep(20000))
+        if (now_ms() - t2 > 15000)
+            die("ackstale: ISR did not shrink to L");
+    await_log_count(L, "writes are refused until it grows", said + 1, 10000);
+    start(B);
+    c = client(L);
+    tsdbc_set_retry(c, 0);
+    tsdbc_set_timeout(c, 10000);
+    int64_t tw = 9000000000000LL;
+    float vw = 1.0f;
+    for (uint64_t t1 = now_ms(); (rc = tsdbc_insert_series(c, id, &tw, &vw, 1)) == TSDB_ERR_UNAVAILABLE; usleep(20000))
+        if (now_ms() - t1 > 25000)
+            die("ackstale: writes did not resume 25 s after B restarted");
+    if (rc != 0)
+        die("ackstale: write after B restart: %s", ers(rc));
+    tsdbc_close(c);
+    if (log_has(B, "snapshot installed") || log_has(B, "it needs a snapshot"))
+        die("ackstale: late ACK of older epoch made leader unlink WAL segments B still needed (snapshot required)");
+    int nl = rows_in(L, id, 0, 8000000000000LL, 10000);
+    if (nl != 100 + 10 + 3 * TAIL + 40)
+        die("ackstale: expected %d rows on L, got %d", 100 + 10 + 3 * TAIL + 40, nl);
+    atomic_store(&ackstale_stop, 1);
+    close(ls);
+    pthread_join(ath, NULL);
+    printf("  ackstale: late ACK of older epoch ignored; B caught up from WAL without a snapshot (%d rows intact)\n", nl);
+    stop_all();
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -57596,7 +58536,7 @@ int main(int argc, char **argv)
                {"killpower", scen_killpower}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
-               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"staleraft", scen_staleraft}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"grantlate", scen_grantlate}, {"leaseterm", scen_leaseterm}, {"leadlate", scen_leadlate}, {"faultback", scen_faultback}, {"faultraft", scen_faultraft}, {"ownlease", scen_ownlease}, {"oldfault", scen_oldfault}, {"downlease", scen_downlease}, {"cutstuck", scen_cutstuck}, {"silentlead", scen_silentlead}, {"openlease", scen_openlease}, {"openfeed", scen_openfeed}, {"openspin", scen_openspin}, {"openspin2", scen_openspin2}, {"openspin3", scen_openspin3}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forceheld", scen_forceheld}, {"forcedown", scen_forcedown}, {"forceback", scen_forceback}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecdepose", scen_ecdepose}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"minisrconv", scen_minisrconv}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"setcutoff", scen_setcutoff}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"divergefence", scen_divergefence}, {"refusedfence", scen_refusedfence}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"removeinst", scen_removeinst}, {"removeagain", scen_removeagain}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveforget", scen_moveforget}, {"movecanceldead", scen_movecanceldead}, {"movecancelfault", scen_movecancelfault}, {"movefault", scen_movefault}, {"resetfault", scen_resetfault}, {"badserver", scen_badserver}, {"movedamaged", scen_movedamaged}, {"movethirddead", scen_movethirddead}, {"movethirdfault", scen_movethirdfault}, {"movethirddamaged", scen_movethirddamaged}, {"movelastgood", scen_movelastgood}, {"movelastmin", scen_movelastmin}, {"movelastdrain", scen_movelastdrain}, {"movecanceldrain", scen_movecanceldrain}, {"movelastout", scen_movelastout}, {"movedrainmin", scen_movedrainmin}, {"movedrainthird", scen_movedrainthird}, {"moveoutmin", scen_moveoutmin}, {"movecancelmin", scen_movecancelmin}, {"movecancelforce", scen_movecancelforce}, {"moveresumeleave", scen_moveresumeleave}, {"moveresume1", scen_moveresume1}, {"movecancelleave", scen_movecancelleave}, {"moveresetleave", scen_moveresetleave}, {"moveleadflap", scen_moveleadflap}, {"moveprefflap", scen_moveprefflap}, {"moveold", scen_moveold},
+               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"staleraft", scen_staleraft}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"grantlate", scen_grantlate}, {"leaseterm", scen_leaseterm}, {"leadlate", scen_leadlate}, {"faultback", scen_faultback}, {"faultraft", scen_faultraft}, {"ownlease", scen_ownlease}, {"oldfault", scen_oldfault}, {"downlease", scen_downlease}, {"cutstuck", scen_cutstuck}, {"silentlead", scen_silentlead}, {"openlease", scen_openlease}, {"openfeed", scen_openfeed}, {"openspin", scen_openspin}, {"openspin2", scen_openspin2}, {"openspin3", scen_openspin3}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forceheld", scen_forceheld}, {"forcedown", scen_forcedown}, {"forceback", scen_forceback}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"promoteunstaged", scen_promoteunstaged}, {"idxoom", scen_idxoom}, {"promotefail", scen_promotefail}, {"ackstale", scen_ackstale}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecdepose", scen_ecdepose}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"minisrconv", scen_minisrconv}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"setcutoff", scen_setcutoff}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"divergefence", scen_divergefence}, {"refusedfence", scen_refusedfence}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"removeinst", scen_removeinst}, {"removeagain", scen_removeagain}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveforget", scen_moveforget}, {"movecanceldead", scen_movecanceldead}, {"movecancelfault", scen_movecancelfault}, {"movefault", scen_movefault}, {"resetfault", scen_resetfault}, {"badserver", scen_badserver}, {"movedamaged", scen_movedamaged}, {"movethirddead", scen_movethirddead}, {"movethirdfault", scen_movethirdfault}, {"movethirddamaged", scen_movethirddamaged}, {"movelastgood", scen_movelastgood}, {"movelastmin", scen_movelastmin}, {"movelastdrain", scen_movelastdrain}, {"movecanceldrain", scen_movecanceldrain}, {"movelastout", scen_movelastout}, {"movedrainmin", scen_movedrainmin}, {"movedrainthird", scen_movedrainthird}, {"moveoutmin", scen_moveoutmin}, {"movecancelmin", scen_movecancelmin}, {"movecancelforce", scen_movecancelforce}, {"moveresumeleave", scen_moveresumeleave}, {"moveresume1", scen_moveresume1}, {"movecancelleave", scen_movecancelleave}, {"moveresetleave", scen_moveresetleave}, {"moveleadflap", scen_moveleadflap}, {"moveprefflap", scen_moveprefflap}, {"moveold", scen_moveold},
                {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"writerfailcommit", scen_writerfailcommit}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
                {"leasedown", scen_leasedown}, {"leasequorum", scen_leasequorum}, {"hardslot", scen_hardslot},
                {"repcheck", scen_repcheck}, {"rdma", scen_rdma}, {"openfast", scen_openfast},

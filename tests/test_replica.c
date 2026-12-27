@@ -6700,13 +6700,83 @@ static void case_promote_refused(void)
     x.withhold = true;
     x.noapply = true;
     xp_rows(&x, 0, 5, 40, 2000); /* its file is withheld: the marker waits for it */
+    /* CR-3: replica_epoch_begin must refuse while an unstaged COMMIT marker holds durable_next */
+    CHECK_EQ(replica_epoch_begin(x.rep, 1, "node-a", &pos), TSDB_ERR_INVALID);
+    /* Once the file is staged, replica_epoch_begin succeeds, and replica_promote still refuses unapplied COMMIT */
+    CHECK_EQ(replica_stage(x.rep, x.held_name, x.held, x.held_len), 0);
     CHECK_EQ(replica_epoch_begin(x.rep, 1, "node-a", &pos), 0);
     CHECK_EQ(replica_sync(x.rep), 0);
-    CHECK_EQ(replica_apply(x.rep, pos), 0);
     n = NULL;
     CHECK_EQ(replica_promote(&x.rep, pos, &n), TSDB_ERR_INVALID);
     CHECK(x.rep && !n);
     xp_stop(&x);
+
+    /* CR-3: cutting an unstaged COMMIT marker at replica_durable_end lets promotion succeed cleanly */
+    xp_start(&x, "kpwc");
+    xp_rows(&x, 0, 0, 10, 100);
+    xp_step(&x, "N: before cut");
+    uint64_t before_dur = replica_durable_end(x.rep);
+    x.withhold = true;
+    x.noapply = true;
+    xp_rows(&x, 0, 5, 40, 2000);
+    CHECK_EQ(replica_sync(x.rep), 0);
+    CHECK_EQ(replica_durable_end(x.rep), before_dur);
+    CHECK_EQ(replica_epoch_begin(x.rep, 1, "node-a", &pos), TSDB_ERR_INVALID);
+    CHECK_EQ(replica_cut(x.rep, before_dur), 0);
+    CHECK_EQ(replica_epoch_begin(x.rep, 1, "node-a", &pos), 0);
+    CHECK_EQ(pos, before_dur + 1);
+    CHECK_EQ(replica_sync(x.rep), 0);
+    CHECK_EQ(replica_apply(x.rep, pos), 0);
+    n = NULL;
+    CHECK_EQ(replica_promote(&x.rep, pos, &n), 0);
+    CHECK(!x.rep && n != NULL);
+    if (n)
+        eng_close(n);
+    eng_close(x.ld);
+    free(x.held);
+
+    /* CR-3: same for an unstaged COLD marker (MK_COLD) */
+    {
+        char cdir[PATH_MAX];
+        fresh(cdir, "kpcold");
+        leader l;
+        unsigned rng = 29;
+        leader_init(&l);
+        for (int i = 0; i < 4; i++)
+            leader_rows(&l, 5, &rng);
+        static const char ecname[] = "p5_1_4_1.ec";
+        uint8_t body[1024];
+        memset(body, 0x5a, sizeof body);
+        mk_file f = {ecname, (uint32_t)strlen(ecname), sizeof body, xxh64(body, sizeof body, 0), 0, MK_FILE_EC};
+        uint8_t files[256], rec[8] = {1, 2, 3, 4, 5, 6, 7, 8}, oid[MK_OID] = {7};
+        size_t fl = mk_file_put(files, &f);
+        uint8_t objs[256];
+        size_t ol = mk_cold_obj_put(objs, oid, rec, sizeof rec);
+        mk m = {.type = MK_COLD};
+        m.u.cold = (mk_cold){.z = 1, .flush_through = 0, .stripe_version = 1, .key = 21, .nobjs = 1, .nfiles = 1,
+                             .objs = objs, .objs_len = ol, .files = files, .files_len = fl};
+        lrec *cm = leader_marker(&l, &m, T0 + (int64_t)l.next);
+        eng *db = NULL;
+        CHECK_EQ(open_replica(cdir, 0, &db), 0);
+        if (db) {
+            CHECK_EQ(feed(db, &l, 0, l.n), 0);
+            CHECK_EQ(replica_sync(db), 0);
+            uint64_t cdur = replica_durable_end(db);
+            CHECK(cdur < cm->last);
+            CHECK_EQ(replica_epoch_begin(db, 1, "node-a", &pos), TSDB_ERR_INVALID);
+            CHECK_EQ(replica_cut(db, cdur), 0);
+            CHECK_EQ(replica_epoch_begin(db, 1, "node-a", &pos), 0);
+            CHECK_EQ(pos, cdur + 1);
+            CHECK_EQ(replica_sync(db), 0);
+            CHECK_EQ(replica_apply(db, pos), 0);
+            n = NULL;
+            CHECK_EQ(replica_promote(&db, pos, &n), 0);
+            CHECK(!db && n != NULL);
+            if (n)
+                eng_close(n);
+        }
+        leader_free(&l);
+    }
 }
 
 /* ------------------------------------------------------------ L: the leader's commit point (C7, design-cluster.md 5.1)
@@ -9854,6 +9924,7 @@ static int mutant_of(const char *m)
                         : strcmp(m, "ppostale") == 0 ? MUT_LEADER_PPOS_STALE
                         : strcmp(m, "noorphans") == 0 ? MUT_REPLICA_NO_STAGE_ORPHANS
                         : strcmp(m, "epochseg") == 0 ? MUT_REPLICA_EPOCH_SEG
+                        : strcmp(m, "epochunstaged") == 0 ? MUT_REPLICA_EPOCH_UNSTAGED
                         : strcmp(m, "leadervisible") == 0 ? MUT_LEADER_VISIBLE_DURABLE
                         : strcmp(m, "leaderflush") == 0 ? MUT_LEADER_FLUSH_UNCOMMITTED
                         : strcmp(m, "deposefails") == 0 ? MUT_LEADER_DEPOSE_FAILS

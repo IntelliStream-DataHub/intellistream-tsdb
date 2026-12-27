@@ -185,8 +185,13 @@ table=(
     "keepafterout|holdkeep|holdkeep: after META_OUT, leader still keeps [0-9]+ WAL segments"
     "fullafteradmit|full|full: refused row .* appeared"
     "youngleavebelow|youngscrub|left ISR below min_isr"
+    "promotekeepunstaged|promoteunstaged|promoteunstaged: volume did not become writable"
+    "idxoomignore|idxoom|idxoom: (acknowledged record 1024 was cut|server [0-9]+ did not refuse volume open|follower [0-9]+ did not fail-stop|leader [0-9]+ did not fail-stop)"
+    "idxreadignore|idxoom|idxoom: server [0-9]+ did not refuse volume open after index_log read error"
+    "promotefailedwriter|promotefail|promotefail: (healthy volume vb did not settle|failed volume va promoted)"
+    "ackstalepeer|ackstale|ackstale: late ACK of older epoch made leader unlink WAL segments"
 )
-export CRASHFS_SO=${CRASHFS_SO:-build/libcrashfs.so} TSDBD=${TSDBD:-build/tsdbd} TSDB_CLI=${TSDB_CLI:-build/tsdb} TSDB_TEST_ACK_MS=${TSDB_TEST_ACK_MS:-3}
+export CRASHFS_SO=${CRASHFS_SO:-build/libcrashfs.so} OUTAGEFS_LIB=${OUTAGEFS_LIB:-build/liboutagefs.so} TSDBD=${TSDBD:-build/tsdbd} TSDB_CLI=${TSDB_CLI:-build/tsdb} TSDB_TEST_ACK_MS=${TSDB_TEST_ACK_MS:-3}
 export TEST_CLUSTER=${TEST_CLUSTER:-$(dirname "$TSDBD")/test_cluster} # the same build as tsdbd (make tsan: build-tsan)
 row_of() { # the table's row of mutant $1 (empty when there is none)
     local e
