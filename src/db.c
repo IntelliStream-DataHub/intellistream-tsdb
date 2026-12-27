@@ -1346,6 +1346,7 @@ int eng_reopen(eng *old, const char *dir, const tsdb_options *opts, sched *qs, e
 }
 
 int eng_test_flusher_fail;
+int eng_test_walsync_fail;
 
 int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **out)
 {
@@ -1467,6 +1468,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     tsdb_cond_init_mono(&db->merge_cv);
     tsdb_cond_init_mono(&db->merged_cv);
     tsdb_cond_init_mono(&db->flush_cv);
+    tsdb_cond_init_mono(&db->walsync_cv);
 
     int rc;
     db->dir = strdup(dir);
@@ -1650,7 +1652,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
             if (tsdb_thread_create(&db->mergers[db->nmergers], merge_thread_main, db) == 0)
                 db->nmergers++;
     }
-    /* The periodic WAL sync's clock starts here, with the flusher of every open (a volume's reopen included): left at
+    /* The periodic WAL sync's clock starts here, before the walsync thread starts (a volume's reopen included): left at
      * 0, the first wake would find the sync overdue on any machine up longer than wal_sync_ms and sync (closing the
      * open rows record) at once instead of wal_sync_ms after the open. Taken before the thread starts, not by it, so
      * a row acknowledged right after the open waits no longer than wal_sync_ms either. */
@@ -1666,6 +1668,16 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
             goto fail;
         }
         db->has_flusher = true;
+        if (db->wal_enabled && db->opt.wal_sync_ms > 0) {
+            trc = eng_test_walsync_fail > 0 ? (eng_test_walsync_fail--, EAGAIN)
+                                            : tsdb_thread_create(&db->walsync, walsync_main, db);
+            if (trc != 0) {
+                fprintf(stderr, "tsdb: %s: cannot start walsync thread: %s\n", dir, strerror(trc));
+                rc = TSDB_ERR_NOMEM;
+                goto fail;
+            }
+            db->has_walsync = true;
+        }
     }
     if (!ro && atomic_load(&db->feed_on) && (rc = feed_cleaner_start(db)) != 0)
         goto fail;
@@ -1703,13 +1715,20 @@ fail:
 void eng_halt(eng *db)
 {
     atomic_store(&db->halted, true);
-    if (db->has_flusher) {
+    if (db->has_flusher || db->has_walsync) {
         pthread_mutex_lock(&db->buf_lock);
         db->flusher_stop = true;
         pthread_cond_broadcast(&db->flush_cv);
+        pthread_cond_broadcast(&db->walsync_cv);
         pthread_mutex_unlock(&db->buf_lock);
-        pthread_join(db->flusher, NULL);
-        db->has_flusher = false;
+        if (db->has_walsync) {
+            pthread_join(db->walsync, NULL);
+            db->has_walsync = false;
+        }
+        if (db->has_flusher) {
+            pthread_join(db->flusher, NULL);
+            db->has_flusher = false;
+        }
     }
     if (db->has_follower) {
         pthread_mutex_lock(&db->buf_lock);
@@ -1805,12 +1824,20 @@ int eng_close(eng *db)
      * row; the directory opens as a replica (or a writer again) and replays it (internal.h, eng_leader_attach). */
     if (eng_jr(db) && eng_test_mutant != MUT_LEADER_CLOSE_WAIT)
         eng_leader_depose(db);
-    if (db->has_flusher) {
+    if (db->has_flusher || db->has_walsync) {
         pthread_mutex_lock(&db->buf_lock);
         db->flusher_stop = true;
         pthread_cond_broadcast(&db->flush_cv);
+        pthread_cond_broadcast(&db->walsync_cv);
         pthread_mutex_unlock(&db->buf_lock);
-        pthread_join(db->flusher, NULL);
+        if (db->has_walsync) {
+            pthread_join(db->walsync, NULL);
+            db->has_walsync = false;
+        }
+        if (db->has_flusher) {
+            pthread_join(db->flusher, NULL);
+            db->has_flusher = false;
+        }
     }
     if (db->has_follower) {
         pthread_mutex_lock(&db->buf_lock);
@@ -1931,6 +1958,7 @@ int eng_close(eng *db)
     pthread_cond_destroy(&db->merge_cv);
     pthread_cond_destroy(&db->merged_cv);
     pthread_cond_destroy(&db->flush_cv);
+    pthread_cond_destroy(&db->walsync_cv);
     tier_engine_detach(db); /* R7: after the parts went (an .ec part reaches the tier through its engine) */
     ecdiverge_close(db); /* after the tier's threads stopped (eckeep's digest appends to it) */
     free(db->dir);

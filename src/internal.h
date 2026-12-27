@@ -125,6 +125,7 @@ extern const struct eng *eng_test_fail_db;
 bool eng_test_fails(const struct eng *db, int step);
 extern int (*eng_test_retire_fail)(const char *name); /* memtable.c: a test plants a failed unlink/rename */
 extern int eng_test_flusher_fail; /* db.c: tests: the next n flusher thread starts fail */
+extern int eng_test_walsync_fail; /* db.c: tests: the next n walsync thread starts fail */
 extern bool eng_test_close_nosave; /* volumes.c: tests: tsdb_close leaves an engine whose reopen failed as a kill would. A
                                     * switch of its own, as eng_test_mutant is read by the engine's threads meanwhile. */
 #define MAX_GRANULE_ROWS 65536
@@ -2302,6 +2303,9 @@ void leader_link_name(char *buf, size_t cap, const struct lkfile *f, bool keep);
 uint64_t replica_replay_start(struct eng *db);
 /* RSTATE's `kept` as saved: no open of this replica replays a segment up to it (the WAL tail's bound, classes.c) */
 uint64_t replica_kept_seq(struct eng *db);
+/* Highest segment durably in a leader's RSTATE.kept and covered by its saved commit floor (neither writer nor replica
+ * reopen can replay it; used by sum_series_open_locked in merge.c). */
+uint64_t leader_kept_seq(struct eng *db);
 /* tests: the records a replica's applier applied since its open (the open's replay included) */
 uint64_t replica_test_napplied(struct eng *db);
 uint64_t replica_test_apply_reads(struct eng *db); /* tests: pread() calls made by replica_apply since open */
@@ -2320,6 +2324,7 @@ extern void (*wal_test_sync_hook)(struct eng *db);
 int wal_open(struct eng *db, int (*before_replay)(struct eng *));
 void wal_close(struct eng *db);
 void *flusher_main(void *arg);
+void *walsync_main(void *arg);
 
 /* What the replica engine (replica.c, docs/design-cluster.md 4-5) shares with the writer's WAL code. */
 typedef struct wal_seg {
@@ -2628,11 +2633,15 @@ struct eng {
     _Atomic uint64_t unsettle_hold_pos;  /* >0: leader MK_UNSETTLE in append..swap window (clamps floor & snap_make) */
     _Atomic bool replica_stop;           /* driver stopping: wakes replica apply retry loops before join */
     _Atomic uint64_t lead_replay; /* a leader's replay start: the end of the `kept` RSTATE holds durably (0: none) */
-    /* The ends of the kept segments (RSTATE holds them durably) whose last position is still above the commit floor
+    _Atomic uint64_t lead_kept_seq; /* highest segment seq durably in RSTATE.kept and covered by lead_saved */
+    /* The kept segments (RSTATE holds them durably) whose last position is still above the commit floor
      * the driver saved (lead_saved): the same directory reopened as a replica at that floor replays them
-     * (replica_open_log), so lead_replay passes one only once the floor does (leader_replay_floor). lrq_mu is a leaf. */
+     * (replica_open_log), so lead_replay and lead_kept_seq pass one only once the floor does (leader_replay_floor).
+     * lrq_mu is a leaf. */
     pthread_mutex_t lrq_mu;
-    uint64_t *lrq;
+    struct lrq_ent {
+        uint64_t seq, fno_end;
+    } *lrq;
     size_t nlrq, caplrq;
     /* Flushed segments deferred from RSTATE.kept while an unpublished COMMIT/COLD or MK_LOSSY pin holds them
      * (publish_lock); drained into RSTATE.kept once the blocking publish finishes (jr_commit / jr_cold_commit / next flush). */
@@ -2779,6 +2788,7 @@ struct eng {
     uint32_t wal_rec_rows;         /* its rows so far: put in its header when it closes (wal_rec_close) */
     bool wal_rec_open;             /* the last record in wal_buf is a rows record that takes more */
     _Alignas(64) pthread_cond_t flush_cv;
+    pthread_cond_t walsync_cv;
     uint64_t lw_wakeups;           /* wake-ups of small writes waiting for one (buf_lock; tests) */
     /* tsdb_set_write_wait_hook: around a small write's wait for a fence, so a server with a fixed set of threads
      * starts another (buf_lock; a wait keeps the hook it counted with for its -1) */
@@ -2878,12 +2888,12 @@ struct eng {
     pthread_mutex_t fno_lock; /* after dir_sync_lock, before fail_lock; held across the store's I/O */
     atomic_uint_fast64_t st_fno_syncs;
     atomic_uint_fast64_t wal_durable; /* the last position durable (with the WAL on: an fno; see eng_leader_commit) */
-    /* the periodic sync's clock (the flusher's own after it starts): set by the open just before it starts the
-     * flusher, so the first sync is due wal_sync_ms after the open, not at the first wake. The st_ fields are for
-     * tests/test_fno.c (test_wal_clock, test_wal_cadence): the flusher's rounds done, its periodic syncs, the
-     * deadline of the first one as its first wait computed it, and the `now` of the first two. */
+    /* the periodic sync's clock (the walsync thread's own after it starts): set by the open just before it starts the
+     * walsync thread, so the first sync is due wal_sync_ms after the open, not at the first wake. The st_ fields are
+     * for tests/test_fno.c (test_wal_clock, test_wal_cadence): rounds done, periodic syncs, the deadline of the first
+     * one as its first wait computed it, and the `now` of the first two. */
     int64_t last_wal_sync_ms;
-    atomic_uint_fast64_t st_flusher_rounds, st_periodic_syncs;
+    atomic_uint_fast64_t st_flusher_rounds, st_walsync_rounds, st_periodic_syncs;
     atomic_int_fast64_t st_sync_due0, st_sync_at[2];
     /* reusable scratch for mt_write (memtable.c), guarded by flush_lock and freed in wal_close via tsdb_free_big */
     uint32_t *fl_s;
@@ -2893,7 +2903,9 @@ struct eng {
     size_t fl_rows_cap, fl_ids_cap;
     bool flusher_stop;
     bool has_flusher;
+    bool has_walsync;
     pthread_t flusher;
+    pthread_t walsync;
 
     atomic_uint_fast64_t st_merges, st_merged_rows, st_passthrough;
     atomic_uint_fast64_t st_wal_bytes, st_wal_syncs; /* tsdb_get_volume_stats; bumped by the WAL writer role */

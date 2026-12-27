@@ -1460,6 +1460,13 @@ static bool sum_series_open_locked(eng *db, uint32_t sid, int64_t iv_end, uint64
 #endif
     uint64_t synced = atomic_load(&db->wal_removed_synced);
     uint64_t removed = atomic_load(&db->wal_removed);
+    if (eng_jr(db) && !db->rp) {
+        /* Cluster leaders retain flushed WAL segments on disk for replica catch-up (repl_retain_s); segments durably
+         * recorded in RSTATE.kept and covered by the saved commit floor are never replayed on writer or replica reopen. */
+        uint64_t kept = leader_kept_seq(db);
+        if (kept > synced)
+            synced = kept;
+    }
     if (p_max_wal > synced) {
         *sync_wal |= (p_max_wal <= removed);
         return true;

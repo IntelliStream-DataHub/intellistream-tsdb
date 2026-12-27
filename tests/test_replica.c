@@ -12236,6 +12236,84 @@ static void case_lossy_summary_leader(void)
         CHECK(hold > 0 && hold <= eng_wal_durable_fno(x.ld));
         xp_stop(&x);
     }
+
+    /* 5. Retained WAL segments on a promoted leader (wal_removed_synced == 0 while RSTATE.kept and lead_saved cover
+     *    the part's wal_seq): sum_key_is_open_locked must stay true before eng_leader_keep_floor confirms REPL.floor,
+     *    and become false once eng_leader_keep_floor covers the kept segment even with keep == 0 (WAL kept on disk). */
+    {
+        xport x;
+        xp_start(&x, "lossy_sum_kept");
+        int64_t t_base = (T0 / 60000LL) * 60000LL;
+        int64_t key = floor_div(t_base, x.ld->partition_ms) * x.ld->cls_kmul;
+        uint32_t sid = 0;
+        CHECK_EQ(eng_series_ex(x.ld, "rep.sum.kept", TSDB_FLOAT64, 0, &sid), 0);
+        int64_t ts[60];
+        double v[60];
+        for (int i = 0; i < 60; i++) {
+            ts[i] = t_base + 1000LL * i;
+            v[i] = 1.0 + (double)i;
+            CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT64, sid, &ts[i], &v[i], 1), 0);
+        }
+        CHECK_EQ(eng_flush(x.ld), 0);
+        tsdb_summary_policy pol = {.summarize_after_ms = 3LL * DAY_MS, .interval_ms = 60000LL};
+        CHECK_EQ(eng_series_set_summary(x.ld, sid, &pol), 0);
+        xp_step(&x, "sum kept setup");
+
+        /* Promote replica (which still retains wal_00000001.log on disk) into a new leader. */
+        uint64_t pos = 0;
+        CHECK_EQ(replica_epoch_begin(x.rep, 2, "node-b", &pos), 0);
+        CHECK_EQ(replica_sync(x.rep), 0);
+        CHECK_EQ(replica_apply(x.rep, pos), 0);
+        eng *n = NULL;
+        CHECK_EQ(replica_promote(&x.rep, pos, &n), 0);
+        CHECK(x.rep == NULL && n != NULL);
+        if (n) {
+            CHECK_EQ(eng_leader_attach(n, &XOPS), 0);
+            CHECK_EQ(atomic_load(&n->wal_removed_synced), 0u);
+            int64_t now = eng_now_ms(n);
+            part *sel[16];
+            size_t nsel = 0;
+            sum_sel_plan sp = {0};
+            bool elig = false, sw = false;
+            pthread_mutex_lock(&n->flush_lock);
+            pthread_mutex_lock(&n->lock);
+            for (size_t i = 0; i < n->nparts && nsel < 16; i++) {
+                if (n->parts[i]->partition == key) {
+                    sel[nsel] = n->parts[i];
+                    part_ref(sel[nsel++]);
+                }
+            }
+            CHECK(nsel >= 1);
+            if (nsel >= 1) {
+                CHECK(sel[0]->wal_seq > 0);
+                CHECK_EQ(sum_build_plan_for_parts_locked(n, sel, nsel, now, &sp, &elig), 0);
+                CHECK(elig);
+                /* Before eng_leader_keep_floor confirms REPL.floor: kept segment could still be replayed as a replica. */
+                CHECK_EQ(leader_kept_seq(n), 0u);
+                CHECK(sum_key_is_open_locked(n, sel, nsel, now, &sp, &sw));
+            }
+            pthread_mutex_unlock(&n->lock);
+            pthread_mutex_unlock(&n->flush_lock);
+
+            /* Confirm saved floor covers the kept segment while keeping keep=0 so WAL stays on disk. */
+            eng_leader_keep_floor(n, 0, pos);
+            CHECK_EQ(atomic_load(&n->wal_removed_synced), 0u);
+            if (nsel >= 1) {
+                CHECK(leader_kept_seq(n) >= sel[0]->wal_seq);
+                pthread_mutex_lock(&n->flush_lock);
+                pthread_mutex_lock(&n->lock);
+                CHECK(!sum_key_is_open_locked(n, sel, nsel, now, &sp, &sw));
+                pthread_mutex_unlock(&n->lock);
+                pthread_mutex_unlock(&n->flush_lock);
+            }
+
+            sum_sel_plan_free(&sp);
+            for (size_t i = 0; i < nsel; i++)
+                part_unref(sel[i]);
+            eng_close(n);
+        }
+        xp_stop(&x);
+    }
     printf("  lossy_summary_leader: ok\n");
 }
 

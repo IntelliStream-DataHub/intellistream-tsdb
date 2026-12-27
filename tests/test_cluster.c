@@ -27263,6 +27263,58 @@ static void state_flag(int i, const char *name, int on)
         die("unlink %s: %s", f, strerror(errno));
 }
 
+struct tr_probe_arg {
+    int server;
+    tsdb_sid id;
+    int64_t ts;
+    int conn_rc;
+    int ins_rc;
+};
+static void *tr_probe_thread(void *a)
+{
+    struct tr_probe_arg *p = a;
+    tsdbc *c = NULL;
+    int crc = tsdbc_connect("127.0.0.1", __atomic_load_n(&cports[p->server], __ATOMIC_RELAXED), &c);
+    __atomic_store_n(&p->conn_rc, crc, __ATOMIC_RELEASE);
+    if (crc != 0)
+        return NULL;
+    tsdbc_set_retry(c, 0);
+    tsdbc_set_timeout(c, 15000);
+    float val = 1.0f;
+    int irc = tsdbc_insert_series(c, p->id, &p->ts, &val, 1);
+    __atomic_store_n(&p->ins_rc, irc, __ATOMIC_RELEASE);
+    tsdbc_close(c);
+    return NULL;
+}
+/* Highest WAL segment number and its file size in server i's volume `num` (detects a newly appended WAL record). */
+static void tr_wal_tip(int i, uint32_t num, uint64_t *seq_out, uint64_t *sz_out)
+{
+    char dir[PATH_MAX + 96];
+    server_dir(i, dir, sizeof dir);
+    snprintf(dir + strlen(dir), sizeof dir - strlen(dir), "/v%" PRIu32, num);
+    uint64_t best_seq = 0, best_sz = 0;
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            uint64_t seq = 0;
+            int n = 0;
+            if (sscanf(e->d_name, "wal_%" SCNx64 ".log%n", &seq, &n) == 1 && e->d_name[n] == '\0' && seq >= best_seq) {
+                char p[PATH_MAX + 360];
+                snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+                struct stat st;
+                if (stat(p, &st) == 0 && (seq > best_seq || (uint64_t)st.st_size > best_sz)) {
+                    best_seq = seq;
+                    best_sz = (uint64_t)st.st_size;
+                }
+            }
+        }
+        closedir(d);
+    }
+    *seq_out = best_seq;
+    *sz_out = best_sz;
+}
+
 enum { TR_DRAIN_TAIL_MAX = 4 * REP_NAMES }; /* log numbers a drain may still see written (tr_slow) */
 /* transferslow: the target stopped (SIGSTOP) for 3 s across a transfer: the drain times out (transfer_wait_ms 1000),
  * the leader admits again, the transfer is refused, the leader and epoch are unchanged, writes go on */
@@ -27277,16 +27329,38 @@ static void tr_slow(int lag)
     if (!vol_rec(0, "tv", &v))
         die("no record of tv");
     int L = server_of(v.leader), T = tr_other(L, 0);
+    tsdbc *pc = client(L);
+    tsdb_sid probe_id = rep_series(pc, "tr_pause_probe", "tv", 30000);
+    tsdbc_close(pc);
     int ready0 = log_count(L, ": READY at"), drains0 = log_count(L, ": drains (written");
     pause_server(T, 1);
+    /* Ensure L appends at least one WAL record strictly AFTER T is frozen: otherwise T's ACK for the last pre-pause
+     * write may already sit in the socket buffer, letting L drain and send READY before any new write lands (ASan). */
+    uint64_t wseq0 = 0, wsz0 = 0;
+    tr_wal_tip(L, x.num, &wseq0, &wsz0);
+    struct tr_probe_arg pa = {.server = L, .id = probe_id, .ts = 1000000};
+    pthread_t pth;
+    if (pthread_create(&pth, NULL, tr_probe_thread, &pa) != 0)
+        die("pthread_create(tr_probe)");
+    for (uint64_t wt = now_ms();; usleep(2000)) {
+        uint64_t wseq = 0, wsz = 0;
+        tr_wal_tip(L, x.num, &wseq, &wsz);
+        if ((wseq > wseq0 && wsz > 0) || (wseq == wseq0 && wsz > wsz0))
+            break;
+        if (now_ms() - wt > 10000)
+            die("%s: leader %d did not append probe WAL record after pausing %d (conn_rc=%d ins_rc=%d)",
+                lag ? "transferlag" : "transferslow", L, T, __atomic_load_n(&pa.conn_rc, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&pa.ins_rc, __ATOMIC_ACQUIRE));
+    }
     uint64_t t0 = now_ms();
     char why[256];
     int rc = tr_transfer(x.num, ids[T], why, sizeof why);
     uint64_t took = now_ms() - t0;
     if (lag) { /* the stopped target left the ISR during the drain: the commit point moved on without it */
         struct meta_volume s;
-        if (!vol_rec(0, "tv", &s) || s.nisr != 2)
-            die("transferlag: the stopped target is still in tv's ISR after the drain of %" PRIu64 " ms", took);
+        if (!tr_rec("tv", &s) || s.nisr != 2)
+            die("transferlag: the stopped target is still in tv's ISR after the drain of %" PRIu64 " ms (%s)", took,
+                why);
     }
     if (log_count(L, ": READY at") != ready0)
         die("server %d sent READY for a transfer to stopped server %d", L, T);
@@ -27325,6 +27399,7 @@ static void tr_slow(int lag)
     while (now_ms() - t0 < 3000)
         usleep(10000);
     pause_server(T, 0);
+    pthread_join(pth, NULL);
     if (tr_count(L, CL_TR_DRAIN_TIMEDOUT) != 1)
         die("server %d counts %" PRIu64 " drains timed out, not 1", L, tr_count(L, CL_TR_DRAIN_TIMEDOUT));
     await_isr(0, "tv", 3, 60000, "the stopped target back in the ISR");

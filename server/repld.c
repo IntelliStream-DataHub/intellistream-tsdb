@@ -3146,6 +3146,7 @@ static void exec(struct rvol *rv, struct repl_action *a)
                 break;
             }
             rv->mode = M_WRITER;
+            rv->ret_caps_set = 0; /* brand-new writer engine needs retain caps and saved floor (lead_saved) pushed */
             rv->led_beat_ns = 0; /* no heartbeat has said so yet: no read is answered before one was given a lease */
             cluster_beat_now();
             rv->synced_rep = a->pos;

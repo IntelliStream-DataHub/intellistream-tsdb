@@ -3544,6 +3544,46 @@ static int mt_flush_do_inner(eng *db, const mk *marker, uint64_t *fno, bool held
 
 /* ------------------------------------------------------- background work */
 
+/* Dedicated periodic WAL sync thread (wal_sync_ms > 0): runs independently of flusher_main so a slow mt_flush()
+ * (multi-part writes, MANIFEST, and directory fsyncs) cannot starve periodic WAL commits past the wal_sync_ms window. */
+void *walsync_main(void *arg)
+{
+    eng *db = arg;
+    tsdb_thread_name("tsdb-walsync");
+    pthread_mutex_lock(&db->buf_lock);
+    while (!db->flusher_stop) {
+        int64_t sync_due = db->last_wal_sync_ms + db->opt.wal_sync_ms; /* the clock starts at the open (db.c) */
+        if (atomic_load_explicit(&db->st_sync_due0, memory_order_relaxed) == 0)
+            atomic_store_explicit(&db->st_sync_due0, sync_due, memory_order_relaxed);
+        int64_t cur = mono_ms();
+        if (sync_due > cur || eng_check(db) != 0) {
+            int64_t wait = sync_due > cur ? sync_due - cur : db->opt.wal_sync_ms;
+            tsdb_cond_timedwait_ms(&db->walsync_cv, &db->buf_lock, wait);
+            if (db->flusher_stop)
+                break;
+        }
+        int64_t now = mono_ms();
+        bool sync = now - db->last_wal_sync_ms >= db->opt.wal_sync_ms;
+        uint64_t target = atomic_load_explicit(&db->wal_appended, memory_order_relaxed);
+        pthread_mutex_unlock(&db->buf_lock);
+        int rc = eng_check(db); /* a failed engine writes nothing more */
+        if (rc == 0 && sync) {
+            rc = wal_commit(db, target);
+            uint64_t k = atomic_load_explicit(&db->st_periodic_syncs, memory_order_relaxed);
+            if (k < 2)
+                atomic_store_explicit(&db->st_sync_at[k], now, memory_order_relaxed);
+            atomic_fetch_add_explicit(&db->st_periodic_syncs, 1, memory_order_release);
+            db->last_wal_sync_ms = now;
+        }
+        pthread_mutex_lock(&db->buf_lock);
+        if (rc && !db->bg_error && rc != TSDB_ERR_INDETERMINATE)
+            db->bg_error = rc;
+        atomic_fetch_add_explicit(&db->st_walsync_rounds, 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&db->buf_lock);
+    return NULL;
+}
+
 void *flusher_main(void *arg)
 {
     eng *db = arg;
@@ -3552,12 +3592,6 @@ void *flusher_main(void *arg)
     while (!db->flusher_stop) {
         int64_t interval = db->opt.flush_interval_ms > 0 ? db->opt.flush_interval_ms : 1000;
         int64_t due = db->active->rows ? db->active->created_ms + interval : mono_ms() + interval;
-        if (db->opt.wal_sync_ms > 0) {
-            int64_t sync_due = db->last_wal_sync_ms + db->opt.wal_sync_ms; /* the clock starts at the open (db.c) */
-            due = MIN(due, sync_due);
-            if (atomic_load_explicit(&db->st_sync_due0, memory_order_relaxed) == 0)
-                atomic_store_explicit(&db->st_sync_due0, sync_due, memory_order_relaxed);
-        }
         /* a leader's clock duties (eng_leader_clock): the next NOW marker, the idle seal of the active memtable */
         uint64_t now_every = atomic_load(&db->lead_now_ms), seal_ms = atomic_load(&db->lead_seal_ms);
         bool lead = eng_jr(db) && !db->rp;
@@ -3579,8 +3613,6 @@ void *flusher_main(void *arg)
         int64_t now = mono_ms();
         bool flush = db->active->rows &&
                      (db->active->rows >= db->opt.buffer_rows || now - db->active->created_ms >= interval);
-        bool sync = db->opt.wal_sync_ms > 0 && now - db->last_wal_sync_ms >= db->opt.wal_sync_ms;
-        uint64_t target = atomic_load_explicit(&db->wal_appended, memory_order_relaxed);
         lead = eng_jr(db) && !db->rp;
         now_every = atomic_load(&db->lead_now_ms);
         seal_ms = atomic_load(&db->lead_seal_ms);
@@ -3603,14 +3635,6 @@ void *flusher_main(void *arg)
             pthread_mutex_unlock(&db->lock);
         }
         int rc = eng_check(db); /* a failed engine writes nothing more */
-        if (rc == 0 && sync) {
-            rc = wal_commit(db, target);
-            uint64_t k = atomic_load_explicit(&db->st_periodic_syncs, memory_order_relaxed);
-            if (k < 2)
-                atomic_store_explicit(&db->st_sync_at[k], now, memory_order_relaxed);
-            atomic_fetch_add_explicit(&db->st_periodic_syncs, 1, memory_order_release);
-            db->last_wal_sync_ms = now;
-        }
         if (rc == 0 && flush)
             rc = mt_flush(db);
         else if (rc == 0 && seal && feedlog_test_mutant != FL_MUT_NO_SEAL)

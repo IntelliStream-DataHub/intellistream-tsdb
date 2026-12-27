@@ -869,6 +869,18 @@ static void flusher_round(eng *db)
     CHECK(atomic_load_explicit(&db->st_flusher_rounds, memory_order_acquire) > r0);
 }
 
+static void walsync_round(eng *db)
+{
+    uint64_t r0 = atomic_load_explicit(&db->st_walsync_rounds, memory_order_acquire);
+    for (int i = 0; i < 60000 && atomic_load_explicit(&db->st_walsync_rounds, memory_order_acquire) == r0; i++) {
+        pthread_mutex_lock(&db->buf_lock);
+        pthread_cond_signal(&db->walsync_cv);
+        pthread_mutex_unlock(&db->buf_lock);
+        usleep(1000);
+    }
+    CHECK(atomic_load_explicit(&db->st_walsync_rounds, memory_order_acquire) > r0);
+}
+
 static void test_wal_clock(void)
 {
     char dir[PATH_MAX + 32];
@@ -879,7 +891,9 @@ static void test_wal_clock(void)
     CHECK(eng_series(db, "s", TSDB_FLOAT32, &s) == 0);
     rows(db, s, T0, 5);
     flusher_round(db);
-    flusher_round(db); /* the second one woke after the rows were appended */
+    flusher_round(db);
+    walsync_round(db);
+    walsync_round(db); /* the second one woke after the rows were appended */
     pthread_mutex_lock(&db->buf_lock);
     uint64_t appended = db->wal_appended;
     pthread_mutex_unlock(&db->buf_lock);
@@ -891,7 +905,7 @@ static void test_wal_clock(void)
     size_t k = read_records(dir, r, 4);
     CHECK(k == 1 && r[0].kind == WAL_KIND_ROWS && r[0].n == 10 && r[0].fno == 1); /* one record: never closed early */
     CHECK(eng_close(db) == 0);
-    printf("  the periodic WAL sync is due wal_sync_ms after the open: the flusher's wakes before it sync nothing\n");
+    printf("  the periodic WAL sync is due wal_sync_ms after the open: wakes before it sync nothing\n");
 }
 
 /* The other half of the clock: the first periodic sync is due wal_sync_ms after the open, not later (a clock that
@@ -937,6 +951,58 @@ static void test_wal_cadence(void)
     printf("  the first periodic WAL sync is due wal_sync_ms after the open, the next a period later, and syncs\n");
 }
 
+static atomic_bool flush_hold_in, flush_hold_go;
+static void hold_before_seal(eng *db)
+{
+    (void)db;
+    atomic_store_explicit(&flush_hold_in, true, memory_order_release);
+    while (!atomic_load_explicit(&flush_hold_go, memory_order_acquire))
+        usleep(1000);
+}
+
+/* Periodic WAL syncs must not be starved while flusher_main is blocked in mt_flush() (slow disk / crashfs):
+ * hold flusher_main inside mt_flush, append rows, and verify walsync_main advances wal_durable before releasing it. */
+static void test_wal_sync_during_flush(void)
+{
+    char dir[PATH_MAX + 32];
+    fresh("walsyncflush", dir, sizeof dir);
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.merge_threads = 0;
+    o.create_volumes = 0;
+    o.buffer_rows = 4;
+    o.flush_interval_ms = 3600000;
+    o.wal_sync_ms = 20;
+    eng *db;
+    CHECK(eng_open(dir, &o, &db) == 0);
+    uint32_t s;
+    CHECK(eng_series(db, "s", TSDB_FLOAT32, &s) == 0);
+
+    atomic_store_explicit(&flush_hold_in, false, memory_order_relaxed);
+    atomic_store_explicit(&flush_hold_go, false, memory_order_relaxed);
+    __atomic_store_n(&mt_test_before_seal, hold_before_seal, __ATOMIC_RELEASE);
+
+    /* Trigger flusher_main into mt_flush and wait until it is parked inside hold_before_seal. */
+    rows(db, s, T0, 4);
+    for (int i = 0; i < 10000 && !atomic_load_explicit(&flush_hold_in, memory_order_acquire); i++)
+        usleep(1000);
+    CHECK(atomic_load_explicit(&flush_hold_in, memory_order_acquire));
+
+    /* Append more rows while flusher_main is blocked; walsync_main must still make them durable. */
+    rows(db, s, T0 + 100, 3);
+    pthread_mutex_lock(&db->buf_lock);
+    uint64_t appended = db->wal_appended;
+    pthread_mutex_unlock(&db->buf_lock);
+    for (int i = 0; i < 10000 && atomic_load(&db->wal_durable) < appended; i++)
+        usleep(1000);
+    CHECK(atomic_load(&db->wal_durable) >= appended);
+
+    atomic_store_explicit(&flush_hold_go, true, memory_order_release);
+    __atomic_store_n(&mt_test_before_seal, NULL, __ATOMIC_RELEASE);
+    CHECK(eng_close(db) == 0);
+    printf("  periodic WAL sync keeps advancing wal_durable while flusher_main is blocked in mt_flush\n");
+}
+
 /* F7: if the flusher/syncer thread fails to start (e.g. with wal_sync_ms > 0), eng_open / tsdb_open must fail
  * cleanly and release all resources (lock, descriptors, memory, mergers) rather than succeeding with nothing syncing. */
 static void test_flusher_start_fail(void)
@@ -971,6 +1037,13 @@ static void test_flusher_start_fail(void)
     rc = tsdb_open(dir, &o, &tdb);
     CHECK(rc != 0 && tdb == NULL);
     CHECK(eng_test_flusher_fail == 0);
+
+    /* Also verify walsync thread start failure unwinds with flusher already running, releases LOCK, and allows reopen. */
+    eng_test_walsync_fail = 1;
+    db = (eng *)0x1;
+    rc = eng_open(dir, &o, &db);
+    CHECK(rc != 0 && db == NULL);
+    CHECK(eng_test_walsync_fail == 0);
 
     CHECK(tsdb_open(dir, &o, &tdb) == 0 && tdb != NULL);
     tsdb_sid sid;
@@ -1711,6 +1784,7 @@ int main(int argc, char **argv)
         test_wal_split();
         test_wal_clock();
         test_wal_cadence();
+        test_wal_sync_during_flush();
         test_flusher_start_fail();
         test_wal_flush_tail();
         test_wal_races();

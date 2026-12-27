@@ -4323,7 +4323,7 @@ int jr_cold_precommit(eng *db, uint64_t pos, int64_t key)
 }
 
 static uint64_t leader_lkq_drain_locked(eng *db, const struct rstate *rs, uint64_t *end_out);
-static void lead_replay_note(eng *db, uint64_t fno_end);
+static void lead_replay_note(eng *db, uint64_t seq, uint64_t fno_end);
 
 int jr_cold_commit(eng *db, uint64_t pos)
 {
@@ -4338,7 +4338,7 @@ int jr_cold_commit(eng *db, uint64_t pos)
     if (kseq > rs->kept) {
         rs->kept = kseq;
         if (eng_test_mutant == MUT_REPLAY_START_UNSAVED)
-            lead_replay_note(db, kend);
+            lead_replay_note(db, kseq, kend);
         if (replica_test_kept_hook)
             replica_test_kept_hook(db);
     } else {
@@ -4346,7 +4346,7 @@ int jr_cold_commit(eng *db, uint64_t pos)
     }
     int rc = rs_save(db, rs); /* fails the engine on error: reopened as a replica it would carry the COLD out again */
     if (rc == 0 && kend && eng_test_mutant != MUT_REPLAY_START_UNSAVED)
-        lead_replay_note(db, kend);
+        lead_replay_note(db, kseq, kend);
     return rc;
 }
 
@@ -4599,22 +4599,33 @@ static void lead_replay_raise(eng *db, uint64_t end)
     }
 }
 
+static void lead_kept_seq_raise(eng *db, uint64_t seq)
+{
+    uint64_t cur = atomic_load(&db->lead_kept_seq);
+    while (cur < seq && !atomic_compare_exchange_weak(&db->lead_kept_seq, &cur, seq)) {
+    }
+}
+
 static void lrq_pop_locked(eng *db)
 {
-    uint64_t floor = atomic_load(&db->lead_saved), hi = 0;
+    uint64_t floor = atomic_load(&db->lead_saved), hi = 0, hi_seq = 0;
     size_t k = 0;
     for (size_t i = 0; i < db->nlrq; i++) {
-        if (db->lrq[i] - 1 <= floor || eng_test_mutant == MUT_REPLAY_LEAD_NOFLOOR)
-            hi = MAX(hi, db->lrq[i]);
-        else
+        if (db->lrq[i].fno_end - 1 <= floor || eng_test_mutant == MUT_REPLAY_LEAD_NOFLOOR) {
+            hi = MAX(hi, db->lrq[i].fno_end);
+            hi_seq = MAX(hi_seq, db->lrq[i].seq);
+        } else {
             db->lrq[k++] = db->lrq[i];
+        }
     }
     db->nlrq = k;
     if (hi)
         lead_replay_raise(db, hi);
+    if (hi_seq)
+        lead_kept_seq_raise(db, hi_seq);
 }
 
-static void lead_replay_note(eng *db, uint64_t fno_end)
+static void lead_replay_note(eng *db, uint64_t seq, uint64_t fno_end)
 {
     if (!fno_end)
         return;
@@ -4629,7 +4640,7 @@ static void lead_replay_note(eng *db, uint64_t fno_end)
         db->lrq = p;
         db->caplrq = c;
     }
-    db->lrq[db->nlrq++] = fno_end;
+    db->lrq[db->nlrq++] = (struct lrq_ent){seq, fno_end};
     lrq_pop_locked(db); /* lead_saved is stored before leader_replay_floor takes lrq_mu: one of the two sees both */
     pthread_mutex_unlock(&db->lrq_mu);
 }
@@ -4659,7 +4670,7 @@ int leader_rs_open(eng *db)
     pthread_mutex_lock(&db->flush_lock);
     for (size_t i = 0; i < db->nlk; i++)
         if (db->lk[i].seq <= rs->kept && eng_test_mutant != MUT_REPLAY_OPEN_NONE)
-            lead_replay_note(db, db->lk[i].fno_end);
+            lead_replay_note(db, db->lk[i].seq, db->lk[i].fno_end);
     pthread_mutex_unlock(&db->flush_lock);
     return 0;
 }
@@ -4759,12 +4770,12 @@ int leader_rs_kept(eng *db, uint64_t seq, uint64_t fno_end)
         if (kseq > rs->kept) {
             rs->kept = kseq;
             if (eng_test_mutant == MUT_REPLAY_START_UNSAVED) /* planted: told before the save is durable */
-                lead_replay_note(db, kend);
+                lead_replay_note(db, kseq, kend);
             if (replica_test_kept_hook)
                 replica_test_kept_hook(db);
             rc = rs_save(db, rs);
             if (rc == 0 && eng_test_mutant != MUT_REPLAY_START_UNSAVED) /* a writer's open replays from the segment above */
-                lead_replay_note(db, kend);
+                lead_replay_note(db, kseq, kend);
         }
     }
     pthread_mutex_unlock(&db->publish_lock);
@@ -4833,7 +4844,7 @@ void jr_commit(eng *db, enum jr_kind kind, const void *arg)
     if (kseq > rs->kept) {
         rs->kept = kseq;
         if (eng_test_mutant == MUT_REPLAY_START_UNSAVED)
-            lead_replay_note(db, kend);
+            lead_replay_note(db, kseq, kend);
         if (replica_test_kept_hook)
             replica_test_kept_hook(db);
     } else {
@@ -4841,7 +4852,7 @@ void jr_commit(eng *db, enum jr_kind kind, const void *arg)
     }
     int rc = rs_save(db, rs); /* fails the engine on error: a replica reopened from here would apply the COMMIT again */
     if (rc == 0 && kend && eng_test_mutant != MUT_REPLAY_START_UNSAVED)
-        lead_replay_note(db, kend);
+        lead_replay_note(db, kseq, kend);
 }
 
 int leader_rs_drop(eng *db, int64_t ts)
@@ -4926,6 +4937,8 @@ uint64_t replica_replay_start(eng *db)
 }
 
 uint64_t replica_kept_seq(eng *db) { return db->rp ? atomic_load(&db->rp->kept_saved) : 0; }
+
+uint64_t leader_kept_seq(eng *db) { return atomic_load(&db->lead_kept_seq); }
 
 bool replica_test_mu_free(eng *db)
 {

@@ -60,6 +60,16 @@ backup's `P` are not carried over (docs/cluster-operations.md, "Format change").
 
 ### Fixed
 
+- **Slow memtable flushes could stretch the `wal_sync_ms > 0` periodic WAL sync window.** Periodic WAL commits ran on
+  the same background thread as memtable flushes (`flusher_main`), so a slow flush could delay periodic `fdatasync`s
+  past `wal_sync_ms` and enlarge the power-loss window for acknowledged writes. Periodic WAL syncs now run on their own
+  dedicated thread (`tsdb-walsync`, started only when `wal_sync_ms > 0`).
+- **Promoted cluster leaders retaining WAL segments delayed summary re-encodes and compaction** (clusters). When a
+  promoted leader kept flushed WAL segments on disk for replica catch-up (`repl_retain_s`), `sum_series_open_locked`
+  checked only `wal_removed_synced` and ignored segments already durable in `RSTATE.kept` and covered by the saved
+  commit floor (`REPL.floor`), stalling summary compaction and Trigger 3 EC summary re-encodes until the retained
+  segments expired. Promoted leaders now track the kept-and-floor-covered segment bound (`lead_kept_seq`) and push
+  retained-WAL caps and floor immediately on promotion.
 - **A committed large write (or delete/replace) could be missing on an old leader after a crash** (clusters, 0.11.0 to
   0.13.0). If a leader flushed a WAL segment while a large insert, delete, replace or settle whose marker lay in that
   segment was past its commit wait but had not yet finished listing its parts, `RSTATE.kept` advanced past that segment
