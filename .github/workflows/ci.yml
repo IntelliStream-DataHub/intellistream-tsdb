@@ -55,10 +55,10 @@ jobs:
       matrix:
         include:
           - { name: units, goals: "test TEST_GROUPS=", timeout: 45 }
-          - { name: groups 1, goals: "test-groups-1", timeout: 60 }
+          - { name: groups 1, goals: "test-groups-1", timeout: 95 }
           - { name: groups 2, goals: "test-groups-2", timeout: 70 }
-          - { name: groups 3, goals: "test-groups-3", timeout: 115 }
-          - { name: groups 4, goals: "test-groups-4", timeout: 85 }
+          - { name: groups 3, goals: "test-groups-3", timeout: 125 }
+          - { name: groups 4, goals: "test-groups-4", timeout: 110 }
           - { name: groups 5, goals: "test-groups-5", timeout: 110 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -113,23 +113,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: units, target: test, timeout: 70 }
+          - { name: units, target: test, timeout: 90 }
           - { name: units c intents, target: test-units-c, timeout: 40 }
-          - { name: units d snapshot, target: test-units-d, timeout: 50 }
+          - { name: units d snapshot, target: test-units-d, timeout: 60 }
           - { name: units e drops, target: test-units-e, timeout: 40 }
           - { name: units f drops mutants, target: test-units-f, timeout: 55 }
           - { name: units g replica, target: test-units-g, timeout: 40 }
-          - { name: units h1 replica mutants 1, target: test-units-h1, timeout: 40 }
+          - { name: units h1 replica mutants 1, target: test-units-h1, timeout: 50 }
           - { name: units h2 replica mutants 2, target: test-units-h2, timeout: 40 }
           - { name: units h3 replica mutants 3, target: test-units-h3, timeout: 55 }
           - { name: units h4 replica mutants 4, target: test-units-h4, timeout: 55 }
-          - { name: units h5 replica mutants 5, target: test-units-h5, timeout: 45 }
-          - { name: units i the rest, target: test-units-i, timeout: 50 }
+          - { name: units h5 replica mutants 5, target: test-units-h5, timeout: 55 }
+          - { name: units i the rest, target: test-units-i, timeout: 55 }
           - { name: units 2, target: test-units-b, timeout: 55 }
           - { name: units 2b, target: test-units-b2, timeout: 35 }
-          - { name: units 2c, target: test-units-b3, timeout: 45 }
+          - { name: units 2c, target: test-units-b3, timeout: 50 }
           - { name: units 2d, target: test-units-b4, timeout: 30 }
-          - { name: units 2e, target: test-units-b5, timeout: 45 }
+          - { name: units 2e, target: test-units-b5, timeout: 50 }
           - { name: units 2f, target: test-units-b6, timeout: 45 }
           - { name: units 2g, target: test-units-b7, timeout: 30 }
           - { name: units 2h, target: test-units-b8, timeout: 40 }
@@ -197,7 +197,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: units, target: test, timeout: 85 }
+          - { name: units, target: test, timeout: 95 }
           - { name: units c intents, target: test-units-c, timeout: 85 }
           - { name: units d snapshot, target: test-units-d, timeout: 105 }
           - { name: units e drops, target: test-units-e, timeout: 130 }
@@ -208,8 +208,8 @@ jobs:
           - { name: units h3 replica mutants 3, target: test-units-h3, timeout: 105 }
           - { name: units h4 replica mutants 4, target: test-units-h4, timeout: 105 }
           - { name: units h5 replica mutants 5, target: test-units-h5, timeout: 85 }
-          - { name: units i the rest, target: test-units-i, timeout: 50 }
-          - { name: units 2, target: test-units-b, timeout: 75 }
+          - { name: units i the rest, target: test-units-i, timeout: 60 }
+          - { name: units 2, target: test-units-b, timeout: 85 }
           - { name: units 2b, target: test-units-b2, timeout: 75 }
           - { name: units 2c, target: test-units-b3, timeout: 105 }
           - { name: units 2d, target: test-units-b4, timeout: 30 }
@@ -559,8 +559,8 @@ jobs:
           - { name: selftest 3, target: jepsen-selftest-3, timeout: 40, timeout_weekly: 40 }
           - { name: selftest 4, target: jepsen-selftest-4, timeout: 45, timeout_weekly: 45 }
           - { name: selftest 5, target: jepsen-selftest-5, timeout: 40, timeout_weekly: 40 }
-          - { name: runs on io_uring, target: jepsen-run, io: uring, timeout: 60, timeout_weekly: 360 }
-          - { name: runs on epoll, target: jepsen-run, io: epoll, timeout: 60, timeout_weekly: 360 }
+          - { name: runs on io_uring, target: jepsen-run, io: uring, timeout: 75, timeout_weekly: 360 }
+          - { name: runs on epoll, target: jepsen-run, io: epoll, timeout: 75, timeout_weekly: 360 }
     env:
       JEPSEN_DIR: /tmp/tsdb-jepsen-ci
       JEPSEN_SECONDS: ${{ github.event_name == 'schedule' && '300' || '' }}

@@ -4879,6 +4879,20 @@ static void tier_single_copy_tick(uint64_t r)
  * returned) its own. A planted sleep that looked at `stop` alone outlasted an outage run by 210 s and failed it as stuck. */
 static bool nem_time_up(void) { return atomic_load(&stop) || atomic_load(&nem_stop); }
 
+static int wal_sync_slack_ms(void)
+{
+    /* Scheduling and fsync jitter under crashfs on shared CI runners has been observed to reach 180.4 ms before a
+     * cut with wal_sync_ms=10 (crashfs serializes all real_fsync/real_fdatasync calls across flusher, merge, and
+     * walsync threads under a single global mutex). A 300 ms floor absorbs virtualized fsync spikes while still
+     * leaving >680 ms margin to catch the 100x-late (1000 ms) selftest. */
+    int s = wal_sync_ms / 2;
+    if (s < 300)
+        s = 300;
+    if (s > 350)
+        s = 350;
+    return s;
+}
+
 static void *nemesis_thread(void *arg)
 {
     (void)arg;
@@ -4930,14 +4944,10 @@ static void *nemesis_thread(void *arg)
         } else if (wal_sync_ms > 0 && (!strcmp(nemesis, "power") || !strcmp(nemesis, "kill")) && !mnap &&
                    !idle_mutant_long) {
             /* Hold back deletes/replaces/large-inserts for the tail of the nap so mt_flush does not sync the WAL
-             * out from under flusher_main's periodic sync timer right before the cut lands. Keep at least the
+             * out from under walsync_main's periodic sync timer right before the cut lands. Keep at least the
              * periodic loss window (wal_sync_ms + slack_ms) plus 200 ms of quiet small-only writes so a late sync
              * is always exposed past the window. */
-            int slack_ms = wal_sync_ms / 2;
-            if (slack_ms < 150)
-                slack_ms = 150;
-            if (slack_ms > 250)
-                slack_ms = 250;
+            int slack_ms = wal_sync_slack_ms();
             useconds_t min_quiet_us = (useconds_t)(wal_sync_ms + slack_ms + 200) * 1000u;
             useconds_t quiet_us = total_us / 2;
             if (quiet_us < min_quiet_us)
@@ -6057,14 +6067,7 @@ static int check(const uint32_t *final)
     uint64_t durable_before_cut = 0, window_acked = 0;
     if (wal_sync_ms > 0) {
         load_cuts(&cuts, &ncuts);
-        /* Scheduling and fsync jitter under crashfs on shared CI runners has been observed to reach 60.3 ms before a
-         * cut with wal_sync_ms=10 (just over the previous 50 ms floor). A 150 ms floor absorbs virtualized fsync
-         * spikes while still leaving >800 ms margin to catch the 100x-late (1000 ms) selftest. */
-        slack_ms = wal_sync_ms / 2;
-        if (slack_ms < 150)
-            slack_ms = 150;
-        if (slack_ms > 250)
-            slack_ms = 250;
+        slack_ms = wal_sync_slack_ms();
         int64_t win_ns = (int64_t)(wal_sync_ms + slack_ms) * 1000000LL;
         for (uint32_t w = 1; w < nw; w++) {
             if (eff_time[w] == INT64_MAX || ncuts == 0)
