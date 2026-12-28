@@ -156,6 +156,7 @@ void ecpolicy_eager_done(eng *db, int64_t now_ms, bool settled);
 void ecpolicy_reencode_failed(eng *db, int64_t key, int64_t now_ms);
 int64_t ecpolicy_reencode_refused(eng *db, int64_t key, int64_t now_ms, int rc, bool *again);
 void ecpolicy_reencode_forget(eng *db, int64_t key);
+bool ecpolicy_reencode_backed_off(eng *db, int64_t key, int64_t now_ms);
 /* A re-encode happened (eager mode counts them: at most ECPOLICY_EAGER_REENCODE_PER_MIN a minute per engine). */
 void ecpolicy_reencoded(eng *db, int64_t now_ms);
 bool ecpolicy_eager_reencode_reserve(eng *db, int64_t now_ms);

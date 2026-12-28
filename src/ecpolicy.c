@@ -185,6 +185,17 @@ void ecpolicy_reencode_forget(eng *db, int64_t key)
     drop_fail(db, true, key);
 }
 
+bool ecpolicy_reencode_backed_off(eng *db, int64_t key, int64_t now_ms)
+{
+    ecpolicy_state *ps = ecpolicy_of(db);
+    if (!ps)
+        return false;
+    pthread_mutex_lock(&ps->pmu);
+    bool b = failed_recently(&ps->rfail, key, now_ms);
+    pthread_mutex_unlock(&ps->pmu);
+    return b;
+}
+
 void ecpolicy_settled(eng *db, int64_t now_ms)
 {
     ecpolicy_state *ps = ecpolicy_of(db);
@@ -1016,12 +1027,6 @@ size_t ecpolicy_pick_reencode(eng *db, int64_t now, int64_t *key, part **sel, si
         if (ck <= 0 || cm <= 0)
             return 0; /* R10: redundancy is replicas (converting ec -> replicas=3): no automatic EC re-encodes */
     }
-    pthread_mutex_lock(&ps->pmu);
-    ecpolicy_state snap = *ps;
-    pthread_mutex_unlock(&ps->pmu);
-    if (!cluster && cfg->eager && now - snap.eager_rwin_ms < 60000 && now >= snap.eager_rwin_ms &&
-        snap.eager_rn + snap.eager_rinflight >= ECPOLICY_EAGER_REENCODE_PER_MIN)
-        return 0;
     uint64_t cap_ms = atomic_load(&db->lead_cap_ms);
     int64_t retain = cap_ms ? (int64_t)cap_ms : ECCOLD_RETAIN_S_DEFAULT * 1000LL;
     int64_t margin = cfg->keep_s * 1000 + retain + 3600 * 1000LL;
@@ -1041,6 +1046,18 @@ size_t ecpolicy_pick_reencode(eng *db, int64_t now, int64_t *key, part **sel, si
     size_t ncand = 0, nruns = 0;
 
     pthread_mutex_lock(&db->lock);
+    /* Snapshot only rfail and eager scalars under db->lock -> ps->pmu (never copy the live pthread_mutex_t) so any
+     * worker that recorded backoff before clearing settling=false is guaranteed to be observed once db->lock is held. */
+    pthread_mutex_lock(&ps->pmu);
+    ecpolicy_fails rfail = ps->rfail;
+    int64_t eager_rwin_ms = ps->eager_rwin_ms;
+    int eager_rn = ps->eager_rn, eager_rinflight = ps->eager_rinflight;
+    pthread_mutex_unlock(&ps->pmu);
+    if (!cluster && cfg->eager && now - eager_rwin_ms < 60000 && now >= eager_rwin_ms &&
+        eager_rn + eager_rinflight >= ECPOLICY_EAGER_REENCODE_PER_MIN) {
+        pthread_mutex_unlock(&db->lock);
+        return 0;
+    }
     for (size_t a = 0; a < db->nparts;) {
         size_t b = a + 1;
         int64_t k = db->parts[a]->partition;
@@ -1048,7 +1065,7 @@ size_t ecpolicy_pick_reencode(eng *db, int64_t now, int64_t *key, part **sel, si
             b++;
         size_t lo_i = a, hi_i = b;
         a = b;
-        if (hi_i - lo_i < 2 || partition_dropping(db, k) || failed_recently(&snap.rfail, k, now) ||
+        if (hi_i - lo_i < 2 || partition_dropping(db, k) || failed_recently(&rfail, k, now) ||
             eckeep_key_pending(db, k))
             continue;
         if (cluster && expires_within(db, lo_i, hi_i, now, margin))
@@ -1183,7 +1200,7 @@ size_t ecpolicy_pick_reencode(eng *db, int64_t now, int64_t *key, part **sel, si
                     b++;
                 size_t lo_i = a, hi_i = b;
                 a = b;
-                if (hi_i - lo_i < 2 || partition_dropping(db, k) || failed_recently(&snap.rfail, k, now) ||
+                if (hi_i - lo_i < 2 || partition_dropping(db, k) || failed_recently(&rfail, k, now) ||
                     eckeep_key_pending(db, k))
                     continue;
                 if (cluster && expires_within(db, lo_i, hi_i, now, margin))
@@ -1282,6 +1299,9 @@ size_t ecpolicy_pick_reencode(eng *db, int64_t now, int64_t *key, part **sel, si
     pthread_mutex_lock(&db->flush_lock);
     cls_wtail_sort_listed(db);
     pthread_mutex_lock(&db->lock);
+    pthread_mutex_lock(&ps->pmu);
+    rfail = ps->rfail;
+    pthread_mutex_unlock(&ps->pmu);
     for (size_t a = 0; a < db->nparts && picked == 0;) {
         size_t b = a + 1;
         int64_t k = db->parts[a]->partition;
@@ -1289,7 +1309,7 @@ size_t ecpolicy_pick_reencode(eng *db, int64_t now, int64_t *key, part **sel, si
             b++;
         size_t lo_i = a, hi_i = b;
         a = b;
-        if (partition_dropping(db, k) || failed_recently(&snap.rfail, k, now) || eckeep_key_pending(db, k))
+        if (partition_dropping(db, k) || failed_recently(&rfail, k, now) || eckeep_key_pending(db, k))
             continue;
         if (cluster && expires_within(db, lo_i, hi_i, now, margin))
             continue;
