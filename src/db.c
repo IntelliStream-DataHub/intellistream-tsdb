@@ -835,9 +835,10 @@ bool meta_tmp_name(const char *name)
 {
     if (strcmp(name, META_FILE ".tmp") == 0)
         return true;
-    if (strncmp(name, META_FILE ".tmp.", sizeof META_FILE + 4) != 0)
+    size_t pfx_len = sizeof META_FILE + 4;
+    if (strncmp(name, META_FILE ".tmp.", pfx_len) != 0)
         return false;
-    const char *host = name + sizeof META_FILE + 4, *tid = strrchr(host, '.');
+    const char *host = name + pfx_len, *tid = strrchr(host, '.');
     if (!tid || tid == host)
         return false;
     const char *pid = tid - 1;

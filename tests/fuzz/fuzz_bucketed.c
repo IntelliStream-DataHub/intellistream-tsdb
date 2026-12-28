@@ -467,11 +467,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         memcpy(hdr, data, size < sizeof hdr ? size : sizeof hdr);
 
     memcpy(mut_buf, orig_pay, total_pay);
-    size_t rem = size > sizeof hdr ? size - sizeof hdr : 0;
+    size_t hdr_sz = sizeof hdr;
+    size_t rem = size > hdr_sz ? size - hdr_sz : 0;
     if (rem > total_pay)
         rem = total_pay;
     if (rem)
-        memcpy(mut_buf, data + sizeof hdr, rem);
+        memcpy(mut_buf, data + hdr_sz, rem);
 
     if (pwrite_all(pfd[0], mut_buf, (size_t)pay_len[0], (off_t)pay_off[0]) != 0 ||
         pwrite_all(pfd[1], mut_buf + pay_len[0], (size_t)pay_len[1], (off_t)pay_off[1]) != 0)

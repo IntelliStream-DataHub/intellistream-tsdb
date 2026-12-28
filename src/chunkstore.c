@@ -298,21 +298,22 @@ static int meta_parse_buf(const char *buf, size_t got, uint8_t id[16], chunk_sto
      * 32 hex digits; the text is re-made from those and compared whole, so the sum line, the newlines and the length
      * are all checked at once */
     static const char first[] = "tsdb chunk store 1\nid=", cl[] = "cluster=", nd[] = "node=", dbl[] = "db=";
+    size_t first_len = sizeof first - 1, cl_len = sizeof cl - 1, nd_len = sizeof nd - 1, dbl_len = sizeof dbl - 1;
     uint8_t t[16];
     chunk_store_owner o = {0};
     char want[320];
-    if (got < sizeof first - 1 + 33 || memcmp(buf, first, sizeof first - 1) != 0 ||
-        !hex_parse(buf + sizeof first - 1, 32, t) || buf[sizeof first - 1 + 32] != '\n')
+    if (got < first_len + 33 || memcmp(buf, first, first_len) != 0 ||
+        !hex_parse(buf + first_len, 32, t) || buf[first_len + 32] != '\n')
         return TSDB_ERR_CORRUPT;
-    size_t at = sizeof first - 1 + 33;
-    if (got > at + sizeof cl - 1 + 33 && memcmp(buf + at, cl, sizeof cl - 1) == 0) {
-        if (!hex_parse(buf + at + sizeof cl - 1, 32, o.cluster) || buf[at + sizeof cl - 1 + 32] != '\n')
+    size_t at = first_len + 33;
+    if (got > at + cl_len + 33 && memcmp(buf + at, cl, cl_len) == 0) {
+        if (!hex_parse(buf + at + cl_len, 32, o.cluster) || buf[at + cl_len + 32] != '\n')
             return TSDB_ERR_CORRUPT;
-        at += sizeof cl - 1 + 33;
-        if (got < at + sizeof nd - 1 || memcmp(buf + at, nd, sizeof nd - 1) != 0)
+        at += cl_len + 33;
+        if (got < at + nd_len || memcmp(buf + at, nd, nd_len) != 0)
             return TSDB_ERR_CORRUPT;
         uint64_t v = 0;
-        size_t i = at + sizeof nd - 1, d0 = i;
+        size_t i = at + nd_len, d0 = i;
         while (i < got && buf[i] >= '0' && buf[i] <= '9' && i - d0 < 10)
             v = v * 10 + (uint64_t)(buf[i++] - '0');
         if (i == d0 || v > UINT32_MAX || i >= got || buf[i] != '\n')
@@ -321,8 +322,8 @@ static int meta_parse_buf(const char *buf, size_t got, uint8_t id[16], chunk_sto
         o.set = true;
         at = i + 1;
     }
-    if (got >= at + sizeof dbl - 1 + 33 && memcmp(buf + at, dbl, sizeof dbl - 1) == 0) {
-        if (!hex_parse(buf + at + sizeof dbl - 1, 32, o.db_id) || buf[at + sizeof dbl - 1 + 32] != '\n')
+    if (got >= at + dbl_len + 33 && memcmp(buf + at, dbl, dbl_len) == 0) {
+        if (!hex_parse(buf + at + dbl_len, 32, o.db_id) || buf[at + dbl_len + 32] != '\n')
             return TSDB_ERR_CORRUPT;
         o.db_set = true;
     }

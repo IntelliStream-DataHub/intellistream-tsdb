@@ -154,7 +154,7 @@ bool part_map_intact(const part *p)
     part_header h;
     part_footer f;
     memcpy(&h, p->map, sizeof h);
-    memcpy(&f, p->map + p->map_len - sizeof f, sizeof f);
+    memcpy(&f, p->map + (p->map_len - sizeof f), sizeof f);
     /* the geometry of the open, not the footer's now: damaged lengths must not move the read */
     size_t ilen = (size_t)p->index_len, tlen = p->map_len - sizeof f - (size_t)p->index_off - ilen;
     const uint8_t *ib = p->map + p->index_off;
@@ -262,7 +262,7 @@ int part_open_as(int dirfd, const char *file, const char *name, bool pin, part *
     part_footer f;
     memset(&h, 0, sizeof h);
     memcpy(&h, p->map, 24); /* magic and version are in the first 12 bytes */
-    memcpy(&f, p->map + size - sizeof f, sizeof f);
+    memcpy(&f, p->map + (size - sizeof f), sizeof f);
     int rc = TSDB_ERR_CORRUPT;
     if (memcmp(h.magic, PART_MAGIC, 8) != 0 || memcmp(f.magic, PART_END_MAGIC, 8) != 0)
         goto fail;
@@ -520,7 +520,7 @@ int part_scrub_pread(const part *p, uint32_t g_start, uint64_t bytes_budget, uin
     part_footer f;
     if (use_mmap) {
         memcpy(&h, p->map, sizeof h);
-        memcpy(&f, p->map + size - sizeof f, sizeof f);
+        memcpy(&f, p->map + (size - sizeof f), sizeof f);
     } else {
         if ((rc = scrub_pread_exact(fd, &h, sizeof h, 0)) != 0 ||
             (rc = scrub_pread_exact(fd, &f, sizeof f, size - sizeof f)) != 0)

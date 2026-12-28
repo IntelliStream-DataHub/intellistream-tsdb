@@ -187,17 +187,24 @@ fn live_and_the_server_stops() {
 
 #[test]
 fn rights_and_refusals() {
-    let srv = feed_server(Some("root-password"));
+    let seed = std::process::id();
+    let root_pw: String = (0u32..16)
+        .map(|i| (b'a' + ((seed.wrapping_add(i * 7)) % 26) as u8) as char)
+        .collect();
+    let eve_pw: String = (0u32..16)
+        .map(|i| (b'a' + ((seed.wrapping_add(i * 11 + 3)) % 26) as u8) as char)
+        .collect();
+    let srv = feed_server(Some(&root_pw));
     let as_user =
         |u: &str, pw: &str| Client::connect_opts(srv.addr(), &tsdb_client::ConnectOptions::new().user(u).password(pw));
-    let mut root = as_user("root", "root-password").unwrap();
+    let mut root = as_user("root", &root_pw).unwrap();
     let mine = root.series("mine.x").unwrap();
     let other = root.series("other.x").unwrap();
-    root.user_create("eve", "eve-password", false, None).unwrap();
+    root.user_create("eve", &eve_pw, false, None).unwrap();
     root.grant("eve", &Selector::Prefix("mine.".into()), Rights::READ).unwrap();
     root.insert_series(other, &[T0], &[1.0]).unwrap();
     root.insert_series(mine, &[T0], &[2.0]).unwrap();
-    let mut eve = as_user("eve", "eve-password").unwrap();
+    let mut eve = as_user("eve", &eve_pw).unwrap();
     let got = take(&mut eve, &FeedOpts { from_oldest: true, ..FeedOpts::default() }, 1);
     assert!(matches!(&got[0].0, Got::Rows(n, ..) if n == "mine.x"), "{got:?}");
 

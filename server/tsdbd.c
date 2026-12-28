@@ -12377,8 +12377,10 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             }
             pos += (size_t)w;
         }
-        if (trunc)
-            memcpy(g_rdma_ui_cfg.devices + sizeof g_rdma_ui_cfg.devices - 4, "...", 4);
+        if (trunc) {
+            size_t tail = sizeof g_rdma_ui_cfg.devices - 4;
+            memcpy(g_rdma_ui_cfg.devices + tail, "...", 4);
+        }
     }
 #ifdef TSDB_TEST_HOOKS
     /* Parse and validate mutant / test env hooks before opening the database or spawning background threads so an

@@ -2097,9 +2097,10 @@ static int raw_dial_try_rdma(int port)
         return -1;
     }
     uint8_t tr[512], mac[32];
-    memcpy(tr, hello, sizeof hello);
-    memcpy(tr + sizeof hello, abody, alen - 1);
-    test_hmac("tsdb-link-c", tr, sizeof hello + alen - 1, mac);
+    size_t hlen = sizeof hello;
+    memcpy(tr, hello, hlen);
+    memcpy(tr + hlen, abody, alen - 1);
+    test_hmac("tsdb-link-c", tr, hlen + alen - 1, mac);
     uint8_t fh[5] = {33, 0, 0, 0, 3};
     if (raw_send_all(fd, fh, 5) != 0 || raw_send_all(fd, mac, 32) != 0) {
         close(fd);

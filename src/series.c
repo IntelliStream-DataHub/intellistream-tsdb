@@ -62,7 +62,7 @@ static series_tab *series_tab_alloc(uint32_t cap)
             return NULL;
     }
     t->older = NULL;
-    t->names = (char **)((uint8_t *)t + sizeof *t);
+    t->names = (char **)(t + 1);
     t->lens = (uint16_t *)(t->names + cap);
     t->types = (uint8_t *)(t->lens + cap);
     t->flags = t->types + cap;

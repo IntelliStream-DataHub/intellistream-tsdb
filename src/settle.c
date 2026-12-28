@@ -676,7 +676,7 @@ static int sfill_prepare(sfill *f)
     if ((crc = bg_copy(p, "settle", f->early, p->map, f->hl)) != 0 ||
         (crc = bg_copy(p, "settle", f->early + f->hl, p->map + f->toff, f->tlen)) != 0)
         return crc; /* the mapping failed (busguard.h): the part is marked damaged; f->early is freed by sfill_free */
-    const uint8_t *idx = f->early + f->hl, *foot = f->early + f->hl + f->tlen - sizeof(part_footer);
+    const uint8_t *idx = f->early + f->hl, *foot = idx + (f->tlen - sizeof(part_footer));
     size_t il = (size_t)p->index_len, tl = (size_t)(f->tlen - sizeof(part_footer) - il);
     part_footer ft;
     memcpy(&ft, foot, sizeof ft);

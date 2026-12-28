@@ -75,11 +75,12 @@ static void slot_fill(uint8_t *page, const fno_val *v)
     fno_slot s = {FNO_MAGIC, v->next, v->gen, 0};
     s.hash = xxh64(&s, offsetof(fno_slot, hash), 0);
     memset(page, 0, FNO_PAGE);
-    memcpy(page, &s, sizeof s);
+    size_t ext_off = sizeof s;
+    memcpy(page, &s, ext_off);
     if (v->block || v->seq) {
         fno_ext x = {FNO_EXT_MAGIC, v->block, v->seq, v->gen, 0};
         x.hash = xxh64(&x, offsetof(fno_ext, hash), 0);
-        memcpy(page + sizeof s, &x, sizeof x);
+        memcpy(page + ext_off, &x, sizeof x);
     }
 }
 
@@ -88,8 +89,9 @@ static bool slot_parse(const uint8_t *page, fno_val *v)
     static const fno_ext none;
     fno_slot s;
     fno_ext x;
-    memcpy(&s, page, sizeof s);
-    memcpy(&x, page + sizeof s, sizeof x);
+    size_t ext_off = sizeof s;
+    memcpy(&s, page, ext_off);
+    memcpy(&x, page + ext_off, sizeof x);
     if (s.magic != FNO_MAGIC || s.hash != xxh64(&s, offsetof(fno_slot, hash), 0) || s.next == 0)
         return false;
     *v = (fno_val){.next = s.next, .gen = s.gen};

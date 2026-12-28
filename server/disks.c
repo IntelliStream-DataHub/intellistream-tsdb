@@ -1896,9 +1896,10 @@ static int sv_check_disks_file(const char *state_dir, char *err, size_t errlen)
     while (l > 0 && buf[l - 1] == '\r')
         buf[--l] = '\0';
     static const char pfx[] = "tsdb disks ";
-    if (strncmp(buf, pfx, sizeof pfx - 1) != 0)
+    size_t pfx_len = sizeof pfx - 1;
+    if (strncmp(buf, pfx, pfx_len) != 0)
         return 0;
-    const char *vp = buf + sizeof pfx - 1;
+    const char *vp = buf + pfx_len;
     if (*vp < '0' || *vp > '9')
         return 0;
     char *end = NULL;
