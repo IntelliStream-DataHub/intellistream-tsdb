@@ -43,7 +43,8 @@
 //! - **Series ids** are [`SeriesId`] (`u64`), handed out by the database: opaque numbers, not dense (list
 //!   them with `Db::series_ids`, not `0..series_count`). Protocol 11 carries all 64 bits; `u64::MAX` is
 //!   reserved (the marker of a request with a series per row) and refused as the id of an insert.
-//! - **Last write wins.** Writing a timestamp again replaces its value.
+//! - **Writing a timestamp again** adds a second row, unless the series was made with [`SERIES_UNIQUE_TS`]: there the
+//!   last write wins.
 //! - **Aggregates** ([`Client::query_agg`], [`Client::query_group`],
 //!   [`Client::query_bounds`]) return [`Bucket`]s with count, sum, min and
 //!   max; they skip nulls.
@@ -80,6 +81,7 @@ mod client;
 mod cluster;
 mod database;
 mod error;
+mod feed;
 mod filter;
 mod fluent;
 mod ha;
@@ -105,6 +107,7 @@ pub use cluster::{
 };
 pub use database::Database;
 pub use error::{Error, Result, Status, strerror};
+pub use feed::{FeedChange, FeedCursor, FeedEvent, FeedInfo, FeedOpts, FeedOrigin};
 pub use filter::{FilterConfig, FilterStats, SeriesFilter};
 pub use fluent::{AggregateQuery, DownsampleQuery, PointsQuery, SpreadQuery, TimeWeightedAverageQuery};
 pub use ha::{
@@ -124,12 +127,13 @@ pub use stats::{
 };
 pub use tls::{ReconnectOptions, TlsOptions};
 pub use types::{
-    Bucket, Buckets, Group, LOSSY_F_ABS, LOSSY_F_DEADBAND, LOSSY_F_REL, LOSSY_F_SUMMARY, LOSSY_F_SUMMARY_APPROX,
-    LOSSY_F_SWINGDOOR, LOSSY_HISTORY_MAX, LOSSY_MULTI_MAX, LOSSY_RULE_ALL_VOLUMES, LOSSY_RULE_EXISTING,
-    LOSSY_RULE_PAT_MAX, LOSSY_SEL_ALL, LOSSY_SEL_GLOB, LOSSY_SEL_NAME, LOSSY_SEL_PREFIX, LOSSY_TS_ALL, LOSSY_TS_NOW,
-    LossyBound, LossyConfig, LossyMode, LossyRule, LossySelector, MultiOpts, Order, Points, QueryOpts, QueryStats,
-    Rows, SERIES_UNIQUE_TS, SUMMARY_MAX_INTERVAL_MS, SUMMARY_MIN_HORIZON_MS, SUMMARY_MIN_INTERVAL_MS, SeriesInfo,
-    SeriesListPage, SpreadBucket, Stats, SummaryPolicy, SummaryRule, TwaBucket, TwaMethod, TwaOpts, Unit, WRITE_EXACT,
+    Bucket, Buckets, FirstLastBucket, Group, LOSSY_F_ABS, LOSSY_F_DEADBAND, LOSSY_F_REL, LOSSY_F_SUMMARY,
+    LOSSY_F_SUMMARY_APPROX, LOSSY_F_SWINGDOOR, LOSSY_HISTORY_MAX, LOSSY_MULTI_MAX, LOSSY_RULE_ALL_VOLUMES,
+    LOSSY_RULE_EXISTING, LOSSY_RULE_PAT_MAX, LOSSY_SEL_ALL, LOSSY_SEL_GLOB, LOSSY_SEL_NAME, LOSSY_SEL_PREFIX,
+    LOSSY_TS_ALL, LOSSY_TS_NOW, LossyBound, LossyConfig, LossyMode, LossyRule, LossySelector, MultiOpts, Order, Points,
+    QueryOpts, QueryStats, ResampleMethod, ResampleOpts, Rows, SERIES_UNIQUE_TS, SUMMARY_MAX_INTERVAL_MS,
+    SUMMARY_MIN_HORIZON_MS, SUMMARY_MIN_INTERVAL_MS, SeriesInfo, SeriesListPage, SpreadBucket, Stats, SummaryPolicy,
+    SummaryRule, TwaBucket, TwaMethod, TwaOpts, Unit, ValueFilter, WRITE_EXACT,
 };
 /// A series id: 64 bits, handed out by the database, valid for its life. Ids are not dense.
 pub type SeriesId = u64;
@@ -143,6 +147,7 @@ pub mod __private {
     pub use crate::batch::{chains, par_map};
     pub use crate::client::bounds;
     pub use crate::error::*;
+    pub use crate::feed::*;
     pub use crate::latest::*;
     pub use crate::types::*;
     pub use crate::value::*;

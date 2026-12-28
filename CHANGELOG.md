@@ -6,6 +6,488 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
+## [Unreleased]
+
+Wire protocol **18** (floor still 16) and embedded C ABI **10**. The disk format stays 13 and a 0.13.0 database opens as
+it is. A 0.13.0 server refuses the new requests with `TSDB_ERR_INVALID`, and a new client does not send them to one.
+
+**Clusters need a maintenance window.** Servers forward client requests to each other (`PL_CL_VERSION` 14 -> 15) and
+the metadata format records the epoch of the last ISR shrink's commit point (`META_SNAP_VERSION` 14 -> 15, `TMEB` ->
+`TMEC`), so the compat triple goes from `13 14 14` to **`13 15 15`**, and a rolling upgrade from 0.13.0 is refused
+(`upgrade check`, `node prepare`, peer `HELLO`, and startup state-file checks name both versions). Because the metadata
+format changed, carry data over by backup/export/import: take a full `tsdb cluster backup` while serving -> stop every
+writer -> take a final `tsdb cluster backup` and `backup verify` -> stop every `tsdbd` -> export the final backup with
+0.13.0's `tsdb` (`tsdb cluster backup export DIR --id ID -o cluster.tsdbdump`) -> install the new version and start
+`tsdbd` on new, empty directories (`cluster init`, `node add`, `volume add`, recreate logins/grants) -> `tsdb import
+--server ... cluster.tsdbdump --volume NAME=NAME` -> `tsdb cluster upgrade finish`. Rows acknowledged after the final
+backup's `P` are not carried over (docs/cluster-operations.md, "Format change").
+
+### Added
+
+- **Values on a regular grid (resampling).** `tsdb_query_resample` (`QUERY_RESAMPLE`, op 69; `tsdb DIR query S A B
+  resample 10s --method linear --max-gap 5m`) returns one value for each time start, start + step, ...: the previous
+  reading, the nearest one, or a point on a straight line, a PCHIP or an Akima curve through the readings. It rebuilds a
+  regular series from one stored on change (deadband, swinging door). A time without an answer is null, never made up:
+  before the first reading (except for nearest), next to a null, or too far from a reading. `max_gap_ms` says how far: from
+  the time to the reading for previous and nearest, between the two readings around it for the others.
+- **First and last value per bucket.** `tsdb_query_first_last` (`_group`, `_bounds`; CLI aggregates `first`, `last`,
+  `delta` and `ohlc`): candles, and the change of a meter as `last - first`, exact for int64 and counters. Whole granules
+  are answered from their index entry.
+- **Value filter.** `tsdb_query_opts.filter` (CLI `--min`, `--max`, `--equals`) keeps only the rows whose value is in a
+  range, for raw queries, aggregates, spread, first and last, and LTTB. Granules whose minimum and maximum lie outside the
+  range are skipped and those wholly inside are aggregated from their statistics, neither one decoded.
+- **The change feed can be read** (docs/feed.md). `tsdb_feed_open` / `_next` / `_position` / `_close` in the engine,
+  `FEED_SUBSCRIBE` (40) and `FEED_INFO` (41) on the wire, `feed()` and `feed_info()` in the clients: every insert, replace,
+  delete, `drop_before` and retention change of the selected series, in the order that decides last-write-wins, once a
+  crash can no longer take it back. A reader stores a 24-byte position per volume and goes on from it after a restart. An
+  event says whether its series keeps one row per time or several, since a copy must apply them differently. Rights are
+  checked for every record sent. `tsdbd --feed-streams` (64) bounds the streams; metrics `tsdb_feed_*` (docs/metrics.md).
+- All of it in the C, Rust, Python and Java clients and the embedded Rust, Python and Java bindings, and for the three
+  query features in `tsdb_query_multi` / `QUERY_MULTI` and through a cluster's entry node.
+
+### Changed
+
+- **The feed's log holds large writes too.** 0.13.0's feed kept only the WAL's rows, so large inserts, replaces,
+  deletes, `drop_before` and retention changes were missing from it. They are logged now. A database with the feed on gets
+  `requires=feedlog` in META at its first open by this version, which 0.13.0 then refuses to open, and its feed begins
+  anew with a new `feed_id`. With the feed on, a large write costs one more `fdatasync`. With it off nothing changes.
+- `tsdb_query_opts` and `tsdb_multi_query` grow (ABI 10): recompile what links libtsdb.
+- Rust: `QueryOpts` has a new public field `filter`; build it with `QueryOpts::asc()`, `QueryOpts::desc()` or
+  `..Default::default()`. Java: the record `QueryOptions` has a fourth component, `filter`.
+- **Grouping by local day, week, month or year is faster**, about 3 to 7 times in our benchmark. Such a query first looks for the
+  newest row of the series, and it used to decode a large block of rows for that; now it begins with a small one. Any query
+  with a small limit that reads from the newest row backwards gains the same way. The answers are the same.
+
+### Fixed
+
+- **Slow memtable flushes could stretch the `wal_sync_ms > 0` periodic WAL sync window.** Periodic WAL commits ran on
+  the same background thread as memtable flushes (`flusher_main`), so a slow flush could delay periodic `fdatasync`s
+  past `wal_sync_ms` and enlarge the power-loss window for acknowledged writes. Periodic WAL syncs now run on their own
+  dedicated thread (`tsdb-walsync`, started only when `wal_sync_ms > 0`).
+- **Promoted cluster leaders retaining WAL segments delayed summary re-encodes and compaction** (clusters). When a
+  promoted leader kept flushed WAL segments on disk for replica catch-up (`repl_retain_s`), `sum_series_open_locked`
+  checked only `wal_removed_synced` and ignored segments already durable in `RSTATE.kept` and covered by the saved
+  commit floor (`REPL.floor`), stalling summary compaction and Trigger 3 EC summary re-encodes until the retained
+  segments expired. Promoted leaders now track the kept-and-floor-covered segment bound (`lead_kept_seq`) and push
+  retained-WAL caps and floor immediately on promotion.
+- **A committed large write (or delete/replace) could be missing on an old leader after a crash** (clusters, 0.11.0 to
+  0.13.0). If a leader flushed a WAL segment while a large insert, delete, replace or settle whose marker lay in that
+  segment was past its commit wait but had not yet finished listing its parts, `RSTATE.kept` advanced past that segment
+  and the leader could even unlink it. On restart the old leader skipped replaying the segment, rejoined the ISR without
+  the write, and after a later large write and restart could be promoted and serve 0 of those rows with no error. A
+  leader now holds `RSTATE.kept` and segment removal behind any unpublished `COMMIT` or `COLD` marker until its publish
+  records `done` (draining deferred segments in the same RSTATE save), and replica open refuses (`TSDB_ERR_CORRUPT`) any
+  `RSTATE.kept` that skips an unapplied `COMMIT`/`COLD` marker (found in a review with Specular).
+- **A leader whose flush failed after logging a `DROP` marker, or whose WAL sync failed on a `COMMIT`/`COLD` marker,
+  returned a plain error instead of fail-stopping with an indeterminate outcome** (clusters, 0.11.0 to 0.13.0). When a
+  `tsdb_drop_before` flush failed to write a `tmp_` part after its `DROP` marker was already appended and shipped, the
+  leader returned `TSDB_ERR_IO` and stayed healthy without carrying out the drop while replicas dropped the rows; and
+  when a leader's own WAL `fdatasync` failed on a `COMMIT` marker (large insert, delete or replace) whose bytes had
+  already been sent to replicas, the server sent a `TSDB_ERR_IO` reply on an open connection instead of closing it as
+  indeterminate (D12). Both paths now fail-stop the leader (unless already deposed) and return `TSDB_ERR_INDETERMINATE`
+  so `tsdbd` closes the connection without a plain error reply (found in a review with Specular).
+- **Cluster replication driver and promotion safety fixes.**
+  - A member promoted while its WAL ended in an unstaged `COMMIT` or `COLD` marker (whose source leader died before
+    shipping the part files) kept the undurable tail, stayed `M_PROMOTING` permanently, and spun asking itself for the
+    missing file. `lead()` now truncates any undurable tail (`r->durable < r->written`) before writing the new `EPOCH`
+    marker, `replica_epoch_begin()` refuses a log held by an unstaged marker, and `do_sync()` never fetches from itself
+    and backs off in `M_PROMOTING`.
+  - A failed `realloc` in `server/repld.c`'s WAL record index (`idx_push`) previously returned silently without
+    recording the entry, merging two records in `idx_find` so a subsequent `cut()` could round down past an acknowledged
+    record. `idx_push()` now propagates `TSDB_ERR_NOMEM` and fail-stops or refuses to open the volume.
+  - A volume failing (e.g. fast disk probe DOWN) while its promotion's `tsdb_cvol_replace()` engine swap was in flight
+    previously still entered `M_WRITER` with an undeposed, unquiesced writer whose background settles could hold the
+    server's entire settle pool. Promotion now checks `rv->failed`/`rv->stop` around the swap and deposes and quiesces
+    the newly installed writer.
+  - A late `ACK` of an older epoch arriving on a stalled connection previously updated `rv->peer[]` before the core
+    validated leadership, epoch, and replica instance, and `rv->peer[]` was not cleared at promotion, allowing premature
+    WAL segment deletion. The driver now updates peer ACK state only when `repl_last_ack_accepted()` holds and resets
+    per-epoch peer state on both promotion and demotion.
+- **A cluster replica refused at open could install a snapshot older than what it had acknowledged under the same
+  instance id.** When a volume failed to open because of a damaged part or `FNO`, it had no open driver, so its
+  no-driver snapshot install skipped the log-end comparison while keeping the same `rid`. With a large `isr_lag_ms` and
+  automatic damage heal blocked, a copy cut below the replica's acknowledged position could be installed while the
+  leader still held the higher match claim, letting the leader acknowledge writes the rebuilt replica lacked or keeping
+  it out of the ISR for the rest of the epoch. Unopened and refused-at-open copies now scan their on-disk `REPL`, `FNO`
+  and WAL segments (`replica_disk_log_end`, `snapinst_disk_inspect`) and refuse any snapshot older than their log under
+  the same `rid` (`test_cluster snaprefusedack`).
+- **The Raft leader could commit an ISR shrink to a dead volume leader, leaving the volume without a leader.** When
+  followers stalled past `isr_lag_ms` and resumed, and the volume leader died shortly after requesting a shrink to
+  itself (either in the last second of `cut_move`'s 2 s hold or before the Raft leader's next duty tick), the Raft
+  leader still acted on the shrink cached from the dead leader's last heartbeat and left only the dead leader in the
+  ISR (`NO_OWNER` even with `min_isr` 2 and healthy followers). The Raft leader now checks that a remote leader
+  requesting a shrink is connected and freshly heard, holds `cut_move` past its 2 s window until a post-hold heartbeat
+  confirms the leader is still alive, and requires a confirming heartbeat before shrinking to one member when a dropped
+  member is still heard (`test_cluster deadshrink`).
+- **`tsdb cluster volume force-leader` compared the forced replica's log end with the last shrink's commit point by
+  position alone, ignoring epoch.** A replica whose log ended in a longer uncommitted tail from an older epoch was
+  logged as holding every write acknowledged before a newer epoch's shrink even though it lacked all of them.
+  `META_OP_ISR_CHANGE` now records the commit point's epoch (`isr_commit_epoch`, metadata snapshot version 15),
+  `force-leader` compares `(last_epoch, durable)` against `(isr_commit_epoch, isr_commit)` with `repl_log_as_new`, and
+  promotion (`repl_meta_promote_to`) likewise compares `(last_epoch, durable)` (`test_cluster forcedepoch`).
+- **A start could build on data that was only in memory, and a later power loss then took acknowledged data with it.**
+  What a program writes stays readable in the machine's memory before it is on the disk. When `tsdbd` (or a program with
+  tsdb inside) was killed between a write and its sync, or stopped because a sync had failed, the next start read that
+  data and took it as saved. A new series, state name, class, volume, user, store or retention limit could be used that
+  way: rows were written and acknowledged on top of it, and when the machine lost power before the system had written it
+  out, a database could refuse to open because its log named a series that was gone, a user, a limit or a whole volume
+  was missing, or an insert was there in part. A copy of a replicated volume could also report rows as saved that were
+  not, a volume that had been stopped because its copies differ could serve again, and a cluster server could lose the
+  end of its metadata log and refuse to start. After a failed sync the danger lasted until the machine was restarted:
+  the system does not write such data again, and does not say so. Now a start that may write first brings each file it
+  relies on to the disk and reads it back from there, and does the same with the directories that hold the files. If
+  that fails, the open answers `TSDB_ERR_IO` and one line names the file. On a cluster server, a data disk that fails it
+  at the start is reported as down, as a disk that is gone, and the server starts with its other disks. Read-only opens,
+  followers and databases opened with `fsync = 0` do nothing more than before. Opening a database takes about 1 ms
+  longer per volume (200 volumes: 1.0 s instead of 0.8 s, mean of 10 runs each); writes and queries cost the same. One
+  small file could also be cut short without anybody noticing: `ID`, the number that ties the volumes to their database.
+  A database whose very first start failed there went on with the number 0. It is now written again while there is no
+  volume, and with volumes the open says that it is damaged and where a copy of it is. **The first start after the
+  upgrade can show a loss that was there before:** if an earlier sync failed and the machine has not been restarted
+  since, records that were never on the disk are gone at that start instead of at the next power loss.
+- **A finished backup could be missing files after the backup target lost its power.** When a backup was interrupted, the
+  next one used the files and directories that the first had left on the target without making sure that their names were
+  on the target's disk. The same held for a target directory that the backup had to create. A power loss soon after a
+  backup that `tsdb cluster backup` had reported as finished could then take some of its files away, or all of it. A
+  backup now makes every name that it relies on durable before it reports success.
+
+- **Over InfiniBand or RoCE, some servers of a larger cluster could not replicate to each other** (clusters with
+  `--peer-rdma`, 0.11.0 to 0.13.0). Two servers have up to sixteen connections between them, and all of a server's RDMA
+  connections share one memory pool (`--peer-rdma-pool-mb`, 64 MiB). The first ones took as much as they liked until it
+  was empty, which could happen from 5 servers on (from 4 on with a pool of 256 MiB, whose pieces are larger). The
+  connections that came last, those that carry the writes to the other copies among them, got nothing for as long as the
+  others lived.
+  With `--peer-rdma on` such volumes took no writes, and each server tried again 20 times a second with two lines in its
+  log each time (148 MB in an hour and a half). With `auto` those connections stayed on TCP: everything worked, only slower,
+  and only the metric `tsdb_peer_rdma_fallbacks_total{reason="pool"}` said so. Every connection now gets its share of the
+  pool, and when servers are added the open connections give some of theirs back without being closed. The default pool
+  is enough for 17 servers; a larger cluster gets one line in the log that names the size to set. In a cluster of up to 3
+  servers nothing changes. A connection that cannot use RDMA is now tried again after a growing pause, up to two
+  seconds, and says so once a minute.
+- **A copy could stop with "Input/output error" right after its server started, on a healthy disk** (clusters with
+  erasure-coded volumes, 0.11.0 to 0.13.0). When a copy opens, a background thread removes the temporary files of digest
+  jobs that a crash left behind. If the copy applied a "settled" record of its log at that very moment, the thread could
+  take the file that the apply was just writing. The log line is "the digest job digest_... was not written: No such file or
+  directory"; the copy then took no more writes until the server was restarted or the copy rebuilt. Nothing was lost: the
+  other copies went on. The clean-up is now over before such a file is written.
+- **A volume could stay one copy short for ever after two servers died** (clusters, 0.11.0 to 0.13.0). When a server is
+  gone for good, the cluster copies its volumes to others. If the server that received such a copy died too before the
+  copy was complete, it was never given up, because a copy was on its way to it: that volume, and every other volume with a
+  copy on that server, waited for it until an operator stepped in. The same happened to a copy that was being rebuilt
+  after `replica reset`. Such a server is now given up after `rebuild_after_s` like any other, the unfinished copy is
+  cancelled, and another server gets it (found in a review with Specular).
+- **A volume could be left without a leader while the server that led it started again** (clusters, 0.11.0 to 0.13.0). A
+  leader that was killed and came back within three seconds was never taken for down, and the cluster waited for it to
+  say that it no longer led. It says so once it has opened the volume, which can take minutes on a slow disk or behind
+  another volume's long recovery, and all that time the volume took no writes and answered no reads although its other
+  copies were ready. The cluster now picks another leader when a server has been back for ten seconds without a word
+  about a volume it should lead (found in a review with Specular).
+- **After a change of leader, the old leader could be missing as a copy for half a minute** (clusters with erasure-coded
+  storage, 0.11.0 to 0.13.0). It happened while a server that stores a part of the volume's settled data was dead or
+  hung. A leader that is replaced closes the volume and opens it again as an ordinary copy, but first it waited for
+  its background clean-up, which was asking the dead server for a list of files and gave it up to 30 seconds to answer.
+  All that time the volume had one copy less, and with another copy away it took no writes. The clean-up, and a settle
+  that is uploading, now stop waiting when the volume closes: in our test the old leader is back in a few
+  milliseconds. The clean-up also no longer waits 30 seconds for each question to a server that is known to be gone.
+- **While a server opened one volume, it refused to answer for the others** (clusters, 0.11.0 to 0.13.0). It happened
+  when the server had just started again and held the only copy of the volume that it was opening. Nobody else could
+  lead that volume, but the cluster went on asking, and for as long as it asked it did not allow the server to answer
+  any reads: not for its other volumes either, although they were open, and no other server could take them over. Opening
+  a volume can take minutes on a slow disk. The cluster now holds reads back only when another server is ready to take
+  the volume (found in a review with Specular).
+- **While a server opened one volume, its other volumes heard no news from the cluster** (clusters, 0.11.0 to 0.13.0). Opening
+  a volume can take minutes (a slow disk, a long log to replay). For that time a volume that was open already did not
+  hear that its server had been made its leader, so it had none, and a leader did not hear that a dead server had left
+  its copies, so its writes waited. The news now goes to the open volumes at once (found in a review with
+  Specular).
+- **The server that leads the cluster's metadata did not check itself before it let itself answer reads** (clusters, 0.11.0 to
+  0.13.0). It allows every server to answer reads for a few seconds at a time, and refuses one that has been replaced as
+  a volume's leader and does not know it yet. It did not ask that about itself. Two things followed when its thread for
+  a volume hung: a volume it had to hand over got no new leader for as long as the thread hung, and, if it had been
+  replaced before it came to lead the metadata, it could answer reads without the newest rows. Both take several
+  faults at once (found in a review with Specular).
+- **A volume's only possible leader was elected about five times a second while it started** (clusters, 0.11.0 to 0.13.0). When
+  the last server that holds all of a volume's rows comes back, it is chosen as its leader at once, but counts as down
+  until it has opened its other volumes, which can take minutes. For that time the cluster chose it again and again,
+  each time with writes to disk on several servers. It is now chosen once. The same happened when another server with
+  all of the rows was up but still busy opening the volume, whether its copy was healthy or had been found damaged before;
+  that one now takes over as soon as it is ready (found in a review with Specular).
+- **An old leader could answer reads for up to two seconds after it was replaced** (clusters, 0.11.0 to 0.13.0). A server
+  that the cluster had just given up, but that was heard once more at that very moment, got a new permission to answer
+  reads (a lease, 2 s), and its volumes got new leaders without waiting for the end of it. If it was also stuck, so that it
+  did not notice, reads on it lacked the newest rows. No write was lost (found in a review with Specular).
+- **An old leader could answer reads beside the new one when the metadata was slow to be stored** (clusters, 0.11.0 to
+  0.13.0). Before a volume gets another leader, the server that leads the cluster's metadata stops giving the old one
+  permission to answer reads, until that one has confirmed that it stepped down. If it then took longer than five seconds
+  to store the decision, because the disks of the metadata servers were slow, it forgot that a decision was under way and
+  gave the old leader permission again. The decision was stored a moment later all the same. An old leader that could not
+  hear about it went on answering reads for up to the time of one permission (two seconds), without the rows written
+  meanwhile. The permission is now held back until the decision has taken effect, however long that takes. No write was
+  lost (found in a review with Specular).
+- **A server could answer reads of a volume that another server had taken over** (clusters, 0.11.0 to 0.13.0). The
+  permission to answer reads is one for the whole server, and it was also used for a volume that the server had begun to
+  lead after it was given. A server that was slow to open a volume as its new leader could be replaced before it was
+  done, and then it answered reads for up to two seconds although the new leader was taking writes. The same happened
+  with a server whose copy failed when it was made the leader, and that was restarted while the cluster was choosing
+  another one. A server now answers for a volume only when the permission was given after it said that it leads this
+  volume. A new leader says so at once, so the first read after a change of leader waits a few milliseconds for the
+  answer, and writes do not wait at all. The same could happen when the server that leads the cluster's metadata changed
+  just after a failed copy had been repaired: the next one had heard of the failure only, and now waits until permissions
+  given before its time are over. And a replaced leader could answer "done" to a delete that found no rows on it, although
+  the new leader had such rows (only for clients that send deletes without a session, which our own do not). No write was
+  lost (found in a review with Specular).
+- **A healthy leader could be replaced because of an old report** (clusters, 0.11.0 to 0.13.0). When a server reports that
+  its copy of a volume has failed, another server leads the volume at once. A server that got the lead of the cluster
+  back used such a report from its earlier time, although the copy had been repaired and led the volume again. It needed
+  a broken connection between those two servers, or a newer report would have been there. The volume changed its leader for
+  nothing, and for up to two seconds the old one could answer reads without the newest rows. No write was lost (found in a
+  review with Specular).
+- **After a conversion to fewer copies, a volume could refuse every write** (clusters, 0.11.0 to 0.13.0). `min_isr` says
+  how many up-to-date copies a write needs, and `tsdb cluster volume redundancy` lowers it when the volume has fewer
+  copies afterwards. Servers that had the volume open went on with the old number. A volume of three copies that needed
+  all three (`min_isr` 3) and was converted to two answered every write with "unavailable" until its servers were
+  restarted, and one converted from `ec=4+3` to `ec=4+2` did so as soon as one server was down. Reads went on and no
+  data was lost. The new number now applies at once (found in a review with Specular).
+- **Moving a copy to another server could wait for ever after it was cancelled** (clusters, 0.11.0 to 0.13.0). Only the
+  server that leads the cluster's metadata knows that `tsdb cluster volume move` was cancelled. If it died before the
+  cancel was done, the next one went on with the move, as documented, but the volume's leader still kept the new copy
+  out of the up-to-date copies as it had been told. So the move never ended, and the cluster could not move or balance
+  that volume again until an operator cancelled once more. The order is now taken back and the move finishes. The same
+  happened when the server that was to keep its copy died while the move was being cancelled: the cancel waited for that
+  copy. Once the server counts as lost, the cancel is now dropped and the move finishes (found in a review with Specular).
+- **A new copy that broke while it was being made was never replaced** (clusters, 0.11.0 to 0.13.0). When the cluster copies
+  a volume to another server and that new copy fails or turns out to be damaged before it is complete, nothing was done
+  about it, because a copy was on its way: the volume stayed a copy short, and could not be moved or balanced, until an
+  operator cancelled the move. A copy that has failed for a minute now ends the move, and the volume gets another one; a
+  damaged one is thrown away and made again (found in a review with Specular).
+- **A copy that failed again after `replica reset` was never replaced** (clusters, 0.11.0 to 0.13.0). `tsdb cluster replica
+  reset` throws a server's copy away and lets the server make a new one. If the new one failed too, because the disk is
+  bad for example, the cluster went on waiting for it as long as the server itself was up, and the volume stayed a copy
+  short until somebody stepped in. After `failstop_out_s` (one minute) another server now gets the copy, as for
+  any other copy that fails (found in a review with Specular).
+- **The cluster could try to copy a volume to the same broken server for ever** (clusters, 0.11.0 to 0.13.0). When a
+  volume needs a new copy, the cluster picks the server that suits best. If the copy failed there, because the disk is
+  bad for example, it picked that server again, every few seconds, although others were free, and the volume stayed a
+  copy short. It now remembers where a copy of a volume has failed and takes another server. If there is no other, it
+  tries the same one again after a minute, then two, then four, up to an hour. `tsdb cluster status` shows such servers;
+  `tsdb cluster volume move` still goes where you send it, and a restart of the server clears its record (found in a
+  review with Specular).
+- **`tsdb cluster node hold` did not cover a copy that failed** (clusters, 0.11.0 to 0.13.0). While an operator holds a
+  server, for maintenance say, the cluster must not move its copies away. It did so all the same for a copy that had
+  reported a failure for a minute. It now waits for the end of the hold.
+- **Moving a copy could wait for ever for another copy that was lost** (clusters, 0.11.0 to 0.13.0). A move adds the new
+  copy first, and removes the old one only when the volume has as many up-to-date copies without it as before. When the
+  server of a third copy died for good just then, or that copy failed or was damaged, the move waited for it. But a lost
+  copy is replaced, and a damaged one repaired, only when no move of the volume is running, so neither came to an end.
+  The move now finishes without a copy that is lost for good, and that copy is replaced right after it; a damaged copy
+  is repaired while the move waits. A server that is only down for a while is still waited for. Cancelling a move whose
+  old copy has failed meanwhile no longer waits for ever either: the move finishes, and the new copy is kept (found in a
+  review with Specular).
+- **Moving a copy could wait for ever on a stale leave order, or bounce leadership through a leaving member** (clusters,
+  0.11.0 to 0.13.0). Cancelling a move while the volume leader still held an earlier order to drop the other copy did
+  not immediately clear that order, and a repeat `--cancel` was refused if the old copy temporarily left the ISR on an
+  in-flight shrink. Automatic damage healing also handed leadership of a damaged leader to the first healthy replica in
+  the record even when a move was actively taking that replica out, bouncing leadership through it unnecessarily. A
+  cancel now clears the leader's leave order at once and accepts repeat cancels while cancelling, resetting a moving-in
+  copy clears any prior leave order during catch-up, and damage healing avoids transferring leadership to the member a
+  running move is removing whenever another healthy copy is in the ISR (found in a review with Specular).
+- **Moving a copy could throw away the last good one** (clusters, 0.11.0 to 0.13.0). A move adds the new copy and then
+  removes the old one once enough copies are up to date. It counted them, but did not ask whether they were healthy. If
+  the new copy was found to be damaged just then (the background check found a bad block, say), the old one was removed
+  all the same, and in a volume with no other good copy the damaged rows were gone. It could also make the damaged copy
+  the volume's leader. Cancelling a move had the same fault the other way round. Now no good copy leaves the volume, and
+  none gives the lead to a damaged one, before enough good copies are there without it. Until then the move waits, and
+  `tsdb cluster status` says what for; the damaged copy is made again from the good one, and the move goes on. Where too
+  few good copies are left for that, the move waits with the old copy in place until you repair a copy or cancel
+  the move. All of this holds for the moves of `tsdb cluster node drain` too: the drained server serves the volume again
+  until the damaged copy is made anew, and then the drain ends. If you marked a server with the last good copy
+  `out`, the status line asks you to start that server again. Cancelling a move also no longer takes a good new copy
+  away when the volume would then have too few copies to accept writes; the cancel waits, and the new
+  `tsdb cluster volume move ... --cancel --force` ends it all the same (found in a review with Specular).
+- **A server could fetch the same volume over and over and never use it** (clusters, 0.11.0 to 0.13.0). When the cluster
+  begins to elect a new leader for a volume and gives up half way, one server may have promised already not to follow
+  the old leader any more. If that server's copy then broke, it asked the old leader for a new one, had to refuse it
+  because of its promise, and asked again at once: the whole volume went over the network each time, and the volume stayed
+  one copy short. It now tells the leader, which steps down; the next leader's copy is taken (found in a review with
+  Specular).
+- **A removed copy could stay on the disk for ever** (clusters, 0.11.0 to 0.13.0). When a volume's copy is removed from a
+  server, the server deletes its files. If that server was just then putting a freshly fetched copy of the volume in
+  place, it forgot the volume first and finished the new copy after that: a whole copy that nobody used and nothing
+  deleted, until the next restart of the server. The removal now waits until the new copy is in place and then deletes
+  it. The same was left when a copy was removed, added again and removed once more while the server was busy opening or
+  closing other volumes: the server had looked at the first removal too late, when the copy had been added again, and did
+  not look at the second one. No data was wrong; it only took up space (found in a review with Specular).
+- **A server that was cut off for a while could stop one of its volumes until it was restarted** (clusters, 0.11.0 to 0.13.0).
+  It happened when it had led the volume, and the others elected a new leader and replaced one more copy of the volume while
+  it was away. Coming back it heard of both at once and took that for damage. No data was lost, but the volume was one copy
+  short until somebody restarted that server or, with a spare server, until the cluster made another copy. It now steps
+  down and catches up by itself (found in a review with Specular).
+- **A server could silently lack a delete, a replace or a large insert after it crashed as the leader** (clusters, 0.11.0
+  to 0.13.0). When a volume's leader lost power or was killed in the instant between noting that it was about to publish such
+  a write (a delete or a replace of any size) and naming the write's files, it could take another file for them when it came
+  back as a follower: one it had just written itself while it recovered. It then reported the write as applied and did not
+  have it, with no error. If it was made leader later, every answer missed the write (after a delete, the deleted rows were
+  back), and a copy rebuilt from it missed it too. It now decides which it was before it writes any file. The crash has to
+  fall into a few milliseconds while small writes wait to be stored, so this should be rare; a review with Specular found
+  it, and a test that cuts the power at every step of such a write reproduces it.
+  - **To check a volume that had such a crash:** only the leader answers reads, so make each copy the leader in turn
+    (`tsdb cluster volume transfer`) and compare the answers for the time ranges that were deleted, replaced or loaded in
+    bulk around the crash. Nothing on the disk says that a write is missing, and the upgrade does not bring it back.
+  - **To repair a wrong copy:** make a good copy the leader, stop the wrong copy's server, wait until
+    `tsdb cluster status volume V` no longer lists it under `isr`, run `tsdb cluster replica reset` for it, and start the
+    server again: it gets a new copy from the leader. (The reset is refused while the copy leads or is in sync.)
+- **Rows twice, or lost, after an outage and a power cut.** When a volume came back from a storage outage, `tsdbd
+  --health-domain` (and `tsdb_volume_reopen`) wrote the rows it had in memory into a new WAL segment and then removed the old
+  ones. A power cut or a kill in between left both: a counter then counted those rows twice, and a series that keeps several
+  rows per time held them twice. Series with one row per time were not affected. A second attempt after a failed reopen
+  truncated the new segment first, so a power cut there could lose rows that no other file held. The new files are now
+  written beside the old ones and take their places all at one moment, so a row is in one file whenever the power goes. A
+  flush that had failed after naming its parts is no longer replayed into them either.
+- **Other ways that reopen did harm when it was cut short.** An idempotent write that a client sent again afterwards could be
+  applied twice. When the reopen failed and the server or program then stopped cleanly, the rows it held in memory could be
+  written a second time beside those that the failed attempt had already stored. Where the storage had torn
+  more than one WAL segment, or had also lost entries of `SERIES`, the volume could be left so that it did not open again.
+  `tsdb_volume_resume` now refuses a volume whose reopen failed (`TSDB_ERR_INVALID`): its log and its threads are gone, only
+  a reopen or a restart brings it back.
+- **Old data under the name of new data, after a restart.** The files of a database have numbers in their names, and a
+  restart used to count on from the files it found. After retention or `drop_before` had removed the newest ones, new files
+  got names that had been used before. Three things went wrong with that:
+  - A follower (a read-only copy of tsdb that reads along in the same directory) kept answering with the rows that were dropped,
+    and never showed the new ones that had taken their name.
+  - When storage came back from an outage without one of its files, the loss could go unreported: the file written next had
+    taken the lost one's name, so nothing seemed to be missing.
+  - With erasure-coded storage, a power cut soon after a drop could bring the dropped rows back, or leave the volume so that it
+    did not open.
+
+  The numbers are now kept on the disk, so no name is used twice, and a file that an older release left behind is removed
+  before it can be taken for a new one.
+  0.13.0 can still open the database. **Restart followers once after the first start with this version** (and again after
+  going back to 0.13.0 and forward): until then one may hold on to a file from before.
+- **Acknowledged rows replaced after two power cuts in a container.** Temporary files are named after the process id, which
+  is always the same in a container. If the power failed while data was being stored, and again soon after the restart, a file of
+  the second run could take the place of one from the first. A restart now clears the leftovers for good before it writes
+  anything, and never puts a file in the place of one that is there.
+- **A server deleted its copy of a volume when it was made a voter while it ran** (clusters). A cluster has a few voters,
+  which decide on its settings and on where the volumes are. When one is lost, another server can take its place without a
+  restart. That server then reads the cluster's history again from the beginning, and until it was through it acted on what
+  it read: at a point from before a volume was placed on it, it took the volume for one that was taken away and deleted its copy.
+  The other copies were not touched, and the server then reported the volume as faulty (`tsdb cluster status`). After a
+  minute the cluster made a new copy on another server if it had one to spare; else the volume had one copy too few until
+  an operator ran `tsdb cluster replica reset`. The server's settings could also jump back for a moment. It now keeps
+  what it knows until it has read up to there. A review with Specular found this too.
+- **An acknowledged large write could be lost after two changes of leader** (clusters). Large inserts, deletes and replaces
+  are sent to the other servers as files. Their names were made of the leader's process id and a number that starts at 0, so
+  two leaders could name their files alike (in containers, where the process id is always the same, this is likely). When
+  the second leader went away before its write was finished, a server that threw that unfinished write away could remove the
+  file of the first leader's write with it, although it had confirmed that one. Mostly it then fetched the file again; if the
+  server that had it was gone, the write was lost. The names now hold a random number, and a file that another write still
+  needs is left alone.
+- **A server that lagged behind could stop a volume after two settles of the same days** (clusters with erasure-coded storage).
+  Rows that arrive late stay in a file of their own when their days are settled, and that file is sent along with the settle.
+  When the days were settled or re-encoded again soon after, the same file was sent along again, and a server that had
+  confirmed both but carried out neither put the file away with the first and then missed it for the second: it stopped its
+  copy of the volume, or after a crash no longer held all it had confirmed. A file that arrived at the very moment an
+  unfinished write was thrown away, or while another file of the same name was taking its place, could also be counted as
+  there when it was not. And on the leader, when an old log file was removed at the very moment of the second settle, the
+  file could go with it, and no server could be given a fresh copy of the volume until that part of the log was gone too.
+- **An acknowledged write could be lost when a damaged copy was replaced too early** (clusters with erasure-coded storage).
+  A server that finds its copy of a volume different from the others' stops using it and asks the leader for a fresh one.
+  It got one at once, as the leader's confirmed data stood at that moment. If the server had just confirmed a write that
+  was still on its way to the third server, the fresh copy did not hold that write, but the leader still counted the old
+  confirmation. If the leader and the third server then both went away, the write was lost.
+  A fresh copy is now taken only if it holds everything the server has confirmed. And when the leader changed while the
+  server was waiting, every request to the new leader was turned away until the server was restarted; that is fixed too.
+- **A volume with too few copies could stay read-only for good** (clusters). A volume can ask for a least number of
+  up-to-date copies (`min_isr`). When it has fewer, it takes no new writes, and a write that was under way gets its answer
+  only when enough copies are back. Such a waiting write also blocked the leader from making a fresh copy of the volume.
+  If a server needed a fresh copy to come back, both waited for each other until the leader was restarted. Now only the
+  answer waits, and the leader goes on with its work. The same server also gave up on a sender that had gone silent only
+  if it was still running normally; now it always does, and asks again. And if a copy was added to the volume or removed
+  from it while that server waited, every request it made was turned away until it was restarted. An insert sent a second
+  time with the same session number is also no longer told "done" while there are too few copies, and neither is
+  `tsdb cluster volume salvage`.
+- **A write could be confirmed and then lost after `tsdb cluster volume force-leader`** (clusters with `min_isr` above 1).
+  A leader without enough up-to-date copies holds back the answer to a write that was under way. If that leader was then
+  cut off from the others, and you made another server the leader by force, the old leader could come back, see that the
+  volume had enough copies again, and confirm the write. But those copies belonged to the new leader and did not hold it.
+  The old leader now confirms nothing once it has been replaced: the client is told that the outcome is unknown. The
+  same could happen a moment earlier, while the change was still under way: the server you chose is added to the volume's
+  up-to-date copies just before it takes over, and the old leader, if it heard of that first, counted it as a copy that
+  holds the write. A leader now confirms a write it held back only when every up-to-date copy really has it.
+- **After a change of leader, a healthy copy could stay out of step** (clusters). A leader that had just been replaced could,
+  for the blink of an eye, send its last write to the other servers as if it came from the new leader. A server that heard
+  that before it heard of the change itself then listened to the wrong server until the next change of leader. No confirmed
+  write was lost, but the volume had one good copy less all that time. A replaced leader now sends nothing more, and every
+  server checks that what it receives comes from the leader of the volume.
+- **A server could not be stopped while it salvaged a volume** (clusters with erasure-coded storage). When another copy of
+  the volume did not answer, `tsdb cluster volume salvage` waited for it, and a normal stop of the server (SIGTERM) waited
+  for the salvage, without an end. The stop now ends the wait, and the command reports that the outcome is unknown. The
+  server's log has a line with the position of each drop, so you can look it up afterwards.
+- **A server could hang when a whole cluster was stopped during a conversion** (`tsdb cluster volume redundancy`). A step of
+  the conversion waits until the other copies of the volume have it. When the other servers were stopped at the same
+  time, that never came, and the server ignored a normal stop (SIGTERM) until another server was started again. The stop
+  now gives such a step one second. The conversion goes on by itself once the cluster is up again.
+- **A copy that had been away for long could refuse to start for good** (clusters). A server that comes back asks the leader
+  where its own log stops matching. If the leader had been rebuilt from a snapshot in the meantime, it no longer knew the
+  time the returning server spoke of and answered as if the two had nothing in common. The returning copy of the volume
+  then stopped, with "a cut below the applied end" in its log, and did so again at every restart. In a cluster with a
+  spare server the volume was copied there after a minute; without one, the volume had one copy too few until an operator
+  reset it. No data was lost. The returning copy now gets a new snapshot from the leader by itself.
+- **A power cut at the wrong moment could keep a copy closed** (clusters). When a volume gets a new leader, each copy notes
+  the new leader's term in a small file before the first write of that term is on disk. A power cut between the two left a
+  note about a write that did not exist, and the copy then refused to open, at every start. The note is now ignored, and
+  the copy opens with what it has.
+- **After very many changes of leader, a returning copy could be turned away** (clusters). A copy remembered the last 247
+  terms and forgot older ones, even when the log it kept for a server that was away still had them. The server that came
+  back with such a term could not catch up from that log, and its copy could stop. All the terms of the log are now kept.
+- **A server short of memory or file handles could part from its copies** (clusters). A leader first writes a change to
+  the shared log, and once enough copies have it, every copy carries it out. When the leader then failed to do its own
+  part, because it had no memory left or could not open a file, it sometimes just answered with an error and went on:
+  - After a failed change of a retention limit, or of how a series is partitioned, the next such change stopped every copy
+    of the volume ("its history is not the leader's").
+  - After a failed `drop_before` the leader went on answering with rows that the copies had removed.
+  - After a failed large insert, delete or replace on one volume, a copy of **another** volume on the same server could
+    later skip acknowledged large writes without an error, once that server had been the leader and become a copy again.
+
+  What can run short is now made ready before the change goes into the log, so that a failure changes nothing anywhere.
+  If a step still fails afterwards, that copy of the volume stops and another server takes over, and the client's connection
+  is closed: the outcome is unknown, where it used to be told that nothing was written. An embedded database or single
+  server that cannot put a limit in force after storing it now stops as well (it said "failed", and applied the limit
+  at the next start).
+- **An insert that was half written was reported as not written** (clusters). One insert call can hold rows of several
+  volumes, which are written one after the other. If a later volume refused, the answer was "not written, try again",
+  although the first volumes had their rows: sent again, increments of a counter there counted twice. The connection is now
+  closed (outcome unknown), as for any write whose result cannot be told. An insert with an idempotency key can be sent
+  again safely, as before.
+- **Copies kept for a day were deleted at a restart** (clusters with erasure-coded storage). A replica keeps the files that a
+  settle replaced for a day (`settle_keep_s`), as a second copy to fall back on. After a restart it deleted at once those
+  that it had already compared with the settled data, because it worked out their time before it had set its clock. No rows
+  were lost by this.
+- **Small settled files were left lying for an hour** (clusters with erasure-coded storage). Rows that arrive late for a day
+  that is already settled make a further small settled file, and tsdb joins the small files of a day into one now and then.
+  When that was refused once, because one server was away for a moment, it was tried again only an hour later. With many
+  late rows the files piled up meanwhile, each with an open file and its pieces on every server: 205 for one day after 15
+  minutes in a test. It is now tried again after 5 seconds, then after twice as long each time, up to 5 minutes.
+- **The disk numbers called old log files "young data"** (clusters). `tsdb_disk_bytes` on the metrics port splits a disk's use
+  by kind, and `retained` is the part of the log that is kept for the other servers. The numbers in the file names are
+  hexadecimal; files with a letter in their number were not recognized and counted as `young` instead. Only the split was
+  wrong: the marks at which a disk counts as filling or full use the total.
+- **Python: asking a pool for its size could stop the whole program.** `pool.connections` and `repr(pool)`, called while another
+  thread closed the pool and a third had a query running, kept every Python thread waiting until that query was done.
+- **Pulsar sink, the README:** it said that a message delivered twice is always harmless. That is so for the series that the sink
+  creates. A series made beforehand without unique timestamps counts such a point twice.
+- **Much more memory than planned on RHEL and AlmaLinux** (0.10.0 to 0.13.0). A database keeps a small record in memory for each
+  series that has rows not yet written to a file. The table of these records is mostly empty, and only the parts in use
+  should take memory. Linux can hand out memory in pieces of 2 MiB ("transparent huge pages") instead of 4 KiB, and on RHEL
+  and AlmaLinux it does so by default: 64 series spread over a large table took 122 MB there, now less than 1 MB. Each such
+  piece was also cleared while every other write waited. Other systems, and servers set to `madvise` as
+  docs/cluster-operations.md recommends, were not affected.
+- **Built from source:** `make` in a directory that already held an older build could leave parts of `tsdbd` as they were, and
+  the server then took good erasure-coded data for damaged. `make` now compiles those parts again when a header of the
+  engine changes; for a `tsdbd` built that way before, run `make clean` once.
+- Java client: `TsdbClient.queryRaw` with a consumer failed on a chunk larger than its first buffer, and a bounds request
+  whose bounds filled the send buffer exactly failed with `BufferOverflowException`.
+
 ## [0.13.0] - 2026-12-21
 
 **Compat triple & maintenance window:** `0.13.0` moves the compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`, `PL_CL_VERSION`) from `11 14 13` (0.12.x) to **`13 14 14`** (`level 1`): `FORMAT_VERSION` moved `11 -> 13` (12 for `BLK_QUANT_STEP`, 13 for `GT_SUMMARY` summary granules), `META_SNAP_VERSION` stays `14`, and `PL_CL_VERSION` moved `13 -> 14` (wire protocol **`17`**, floor **`16`**; embedded C ABI **`8 -> 9`**). Rolling upgrades across the triple mismatch are refused (`tsdb cluster upgrade check`, `tsdb cluster node prepare`, and peer `HELLO` name both triples, and startup state-file preflight refuses mismatched files). Carry data over in a maintenance window:

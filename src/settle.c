@@ -127,7 +127,8 @@ int settle_mutant_parse(const char *name)
                                         "gcskipswap", "gcskipdiscard", "gccommitted", "gcdouble", "gcearly",
                                         "nullnosync",  "syncfailgo",  "nohaltstop",
                                         "reencodedroptomb", "reencoderankdown", "reencodemarkunavail",
-                                        "afterignored", "highnotoldest", "settledegraded", "backoffhour"};
+                                        "afterignored", "highnotoldest", "settledegraded", "backoffhour",
+                                        "putnogiveup", "reencodehour", "reencodenoforget"};
     if (strcmp(name, "droptomb") == 0)
         return SETTLE_MUT_DROPTOMB;
     for (int i = 0; i < (int)(sizeof names / sizeof *names); i++)
@@ -327,6 +328,7 @@ struct ecsettle_eng {
     eccold_deg_wait deg;  /* R9 (E10): degraded-settle wait tracking (protected by deg.mu) */
     unsigned active;      /* protected by tier->settle->mu: workers currently inside settle_engine(db) */
     union { atomic_bool stopping; uint64_t stopping_word_; }; /* ecsettle_eng_stop ran: a settle of this engine unwinds */
+    union { int give_up; uint64_t give_up_word_; }; /* the same as the abandon flag of a put (__atomic builtins only) */
     atomic_uint_fast32_t fill_pct;        /* R15 D6: last sampled volume fs used % (0..100) */
     atomic_int_fast64_t fill_sample_ms;   /* R15 D6: eng_mono_ms() of last fstatvfs sample (0: none yet) */
     union { atomic_bool fill_sampled; uint64_t fill_sampled_word_; }; /* true once at least one sample stored fill_pct */
@@ -674,7 +676,7 @@ static int sfill_prepare(sfill *f)
     if ((crc = bg_copy(p, "settle", f->early, p->map, f->hl)) != 0 ||
         (crc = bg_copy(p, "settle", f->early + f->hl, p->map + f->toff, f->tlen)) != 0)
         return crc; /* the mapping failed (busguard.h): the part is marked damaged; f->early is freed by sfill_free */
-    const uint8_t *idx = f->early + f->hl, *foot = f->early + f->hl + f->tlen - sizeof(part_footer);
+    const uint8_t *idx = f->early + f->hl, *foot = idx + (f->tlen - sizeof(part_footer));
     size_t il = (size_t)p->index_len, tl = (size_t)(f->tlen - sizeof(part_footer) - il);
     part_footer ft;
     memcpy(&ft, foot, sizeof ft);
@@ -848,12 +850,19 @@ static int settle_put_as(eng *db, part *p, ec_record *r, uint64_t *epoch_out, ui
         }
     }
 #endif
+    /* A put waits for stripe members, and a stop of the engine (ecsettle_eng_stop waits for this settle) must not: it
+     * raises the flag, and the put fails as for a member that is away. Around the put only: what a settle does after it
+     * (the cut, the marker, the swap) looks at the stop itself, at the steps where it may still turn back. */
+    const volatile int *was = cur_abandon;
+    if (settle_mutant != SETTLE_MUT_PUTNOGIVEUP)
+        cur_abandon = &db->ecstate->settle->give_up;
     if (posmask && cv->ops->put_stream_pos)
         rc = cv->ops->put_stream_pos(cv->ctx, r->oid, &g, r->writer_epoch, &src, posmask, &written, r->sums);
     else if (posmask && (posmask & full) != full)
         rc = TSDB_ERR_UNAVAILABLE;
     else
         rc = cv->ops->put_stream(cv->ctx, r->oid, &g, r->writer_epoch, &src, r->sums);
+    cur_abandon = was;
     if (rc == 0 && fail_at == SETTLE_FAIL_PUT) {
         int frc = atomic_load(&settle_test_fail_rc);
         rc = frc ? frc : TSDB_ERR_IO;
@@ -951,6 +960,9 @@ static bool listed_locked(eng *db, const part *p)
     return false;
 }
 
+static void settle_mark_store_full(eng *db);
+static void settle_note_failed(eng *db, bool reencode, int64_t key, int64_t at, int rc, const char *why);
+
 static int eng_settle_ex(eng *db, int64_t partition, part **sel, size_t n, size_t *settled, bool pre_pinned)
 {
     mut_init();
@@ -976,6 +988,10 @@ static int eng_settle_ex(eng *db, int64_t partition, part **sel, size_t n, size_
         early = TSDB_ERR_STOPPED;
     if (early) {
         if (pre_pinned && n) {
+            if (early == CHUNK_ERR_FULL && settle_hit_store_cap(db))
+                settle_mark_store_full(db);
+            else if (early != TSDB_ERR_STOPPED && early != TSDB_ERR_NOTFOUND && !settle_deg_waiting)
+                settle_note_failed(db, false, partition, eng_now_ms(db), early, settle_why);
             pthread_mutex_lock(&db->lock);
             for (size_t i = 0; i < n; i++)
                 sel[i]->settling = false;
@@ -988,6 +1004,8 @@ static int eng_settle_ex(eng *db, int64_t partition, part **sel, size_t n, size_
         free(pin);
         free(ec);
         if (pre_pinned && n) {
+            if (!settle_deg_waiting)
+                settle_note_failed(db, false, partition, eng_now_ms(db), TSDB_ERR_NOMEM, settle_why);
             pthread_mutex_lock(&db->lock);
             for (size_t i = 0; i < n; i++)
                 sel[i]->settling = false;
@@ -1058,6 +1076,18 @@ static int eng_settle_ex(eng *db, int64_t partition, part **sel, size_t n, size_
         }
     }
 unpin:
+    /* Record failure backoff BEFORE clearing settling=false under db->lock so sibling workers cannot re-pick the same
+     * failed key before its backoff is visible in ps->fail. The wait counts from the settle's end, not its start, so a
+     * slow store or stripe wait is not retried immediately. */
+    bool store_cap = rc == CHUNK_ERR_FULL && settle_hit_store_cap(db);
+    if (pre_pinned) {
+        if (rc == 0)
+            ecpolicy_forget(db, partition);
+        else if (store_cap)
+            settle_mark_store_full(db);
+        else if (rc != TSDB_ERR_STOPPED && rc != TSDB_ERR_NOTFOUND && !settle_deg_waiting)
+            settle_note_failed(db, false, partition, eng_now_ms(db), rc, settle_why);
+    }
     pthread_mutex_lock(&db->lock);
     for (size_t i = 0; i < np; i++)
         pin[i]->settling = false;
@@ -1079,7 +1109,7 @@ unpin:
                 np == 1 ? "" : "s", (long long)partition);
     } else if (rc == TSDB_ERR_STOPPED) {
         atomic_fetch_add(&settle_abandoned, 1);
-    } else if (rc != TSDB_ERR_NOTFOUND && !(rc == CHUNK_ERR_FULL && settle_hit_store_cap(db))) {
+    } else if (rc != TSDB_ERR_NOTFOUND && !store_cap) {
         atomic_fetch_add(&settle_failed, 1);
     }
     return rc;
@@ -1125,25 +1155,35 @@ static int eng_reencode_ex(eng *db, int64_t partition, part **sel, size_t n, siz
         early = TSDB_ERR_UNAVAILABLE;
     }
     if (early) {
-        if (take_refs && sel)
-            for (size_t i = 0; i < n; i++)
-                if (sel[i])
-                    part_unref(sel[i]);
+        if (take_refs) {
+            int64_t at = eng_now_ms(db);
+            if (early == CHUNK_ERR_FULL && settle_hit_store_cap(db))
+                settle_mark_store_full(db);
+            else if (early != TSDB_ERR_STOPPED && early != TSDB_ERR_NOTFOUND && early != TSDB_ERR_INDETERMINATE &&
+                     !ecpolicy_reencode_backed_off(db, partition, at))
+                settle_note_failed(db, true, partition, at, early, settle_why);
+            if (sel)
+                for (size_t i = 0; i < n; i++)
+                    if (sel[i])
+                        part_unref(sel[i]);
+        }
         return early;
     }
 
     part **pin = calloc(n, sizeof *pin);
     if (!pin) {
-        if (take_refs)
+        if (take_refs) {
+            settle_note_failed(db, true, partition, eng_now_ms(db), TSDB_ERR_NOMEM, settle_why);
             for (size_t i = 0; i < n; i++)
                 if (sel[i])
                     part_unref(sel[i]);
+        }
         return TSDB_ERR_NOMEM;
     }
     size_t np = 0;
     int rc = 0;
     pthread_mutex_lock(&db->lock);
-    if (!partition_dropping(db, partition)) {
+    if (!partition_dropping(db, partition) && (!take_refs || !ecpolicy_reencode_backed_off(db, partition, eng_now_ms(db)))) {
         for (size_t i = 0; i < n; i++) {
             part *p = sel[i];
             struct ecpart *ep = p ? atomic_load_explicit(&p->ec, memory_order_acquire) : NULL;
@@ -1350,6 +1390,17 @@ static int eng_reencode_ex(eng *db, int64_t partition, part **sel, size_t n, siz
     }
 
 unpin:
+    /* Record failure backoff BEFORE clearing settling=false under db->lock so sibling workers cannot re-pick the same
+     * failed key before its backoff is visible in ps->rfail. */
+    bool store_cap = rc == CHUNK_ERR_FULL && settle_hit_store_cap(db);
+    if (take_refs) {
+        if (rc == 0 && settle_mut() != SETTLE_MUT_REENCODENOFORGET)
+            ecpolicy_reencode_forget(db, partition);
+        if (store_cap)
+            settle_mark_store_full(db);
+        else if (rc != 0 && rc != TSDB_ERR_STOPPED && rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INDETERMINATE)
+            settle_note_failed(db, true, partition, eng_now_ms(db), rc, settle_why);
+    }
     pthread_mutex_lock(&db->lock);
     for (size_t i = 0; i < np; i++) {
         if (!pin[i])
@@ -1375,7 +1426,7 @@ unpin:
                 (long long)partition, tombs_below ? " (below)" : "");
     } else if (rc == TSDB_ERR_STOPPED) {
         atomic_fetch_add(&reencode_abandoned, 1);
-    } else if (rc != TSDB_ERR_NOTFOUND && !(rc == CHUNK_ERR_FULL && settle_hit_store_cap(db))) {
+    } else if (rc != TSDB_ERR_NOTFOUND && !store_cap) {
         atomic_fetch_add(&reencode_failed, 1);
     }
     return rc;
@@ -1511,6 +1562,30 @@ static void settle_wake_siblings(eng *db)
     pthread_mutex_unlock(&st->mu);
 }
 
+/* A settle (or a re-encode) of key gave up with rc at `at`: how long the key is left alone, and one log line. A
+ * transient refusal is no fault of the key: seconds, then minutes, never the hour of a real failure. why:
+ * settle_note_why's. */
+static void settle_note_failed(eng *db, bool reencode, int64_t key, int64_t at, int rc, const char *why)
+{
+    int hour = reencode ? SETTLE_MUT_REENCODEHOUR : SETTLE_MUT_BACKOFFHOUR;
+    bool transient = ecpolicy_transient(rc) && settle_mut() != hour, again = false;
+    int64_t wait = ECPOLICY_BACKOFF_MS;
+    if (transient)
+        wait = reencode ? ecpolicy_reencode_refused(db, key, at, rc, &again)
+                        : ecpolicy_settle_refused(db, key, at, rc, &again);
+    else if (reencode)
+        ecpolicy_reencode_failed(db, key, at);
+    else
+        ecpolicy_failed(db, key, at);
+    if (again) /* a refusal that goes on is said while its wait doubles and once at the cap, not every few minutes */
+        return;
+    bool capped = transient && wait == ECPOLICY_RETRY_MAX_MS;
+    fprintf(stderr, "tsdb: %s: settle: %skey %lld %s (%d%s%s): tried again %s %lld s%s\n", db->dir,
+            reencode ? "the re-encode of " : "", (long long)key, transient ? "refused for now" : "failed", rc,
+            why ? ", " : "", why ? why : "", capped ? "every" : "in", (long long)(wait / 1000),
+            capped ? " while it is refused (said once)" : "");
+}
+
 /* one settle or re-encode of db, if the policy has one due: whether it completed one */
 static bool settle_engine(eng *db)
 {
@@ -1619,15 +1694,10 @@ static bool settle_engine(eng *db)
                     part_unref(rsel[i]);
             } else {
                 settle_wake_siblings(db);
+                settle_why = NULL;
                 int rc = eng_reencode_ex(db, key, rsel, rn, NULL, true);
                 ecpolicy_eager_reencode_done(db, now, rc == 0);
-                if (rc == CHUNK_ERR_FULL && settle_hit_store_cap(db))
-                    settle_mark_store_full(db);
-                else if (rc != 0 && rc != TSDB_ERR_STOPPED && rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INDETERMINATE) {
-                    ecpolicy_reencode_failed(db, key, now);
-                    fprintf(stderr, "tsdb: %s: settle: the re-encode of key %lld failed (%d): tried again in %lld s\n",
-                            db->dir, (long long)key, rc, (long long)(ECPOLICY_BACKOFF_MS / 1000));
-                }
+                settle_why = NULL;
                 if (db->ec_cluster) {
                     uint32_t bk = 0;
                     uint64_t bo = 0;
@@ -1675,35 +1745,11 @@ static bool settle_engine(eng *db)
         free(sel);
     if (!n)
         return false;
-    /* the refusal's wait counts from its end, not from the round's start: a settle that took longer than the wait (a
-     * slow store, a stripe wait) would otherwise be asked again at once */
-    int64_t done = eng_now_ms(db);
     ecpolicy_eager_done(db, now, rc == 0);
-    if (rc == 0) {
-        ecpolicy_forget(db, key);
-        if (!db->ec_cluster) {
-            const tier_settings *cfg = db->tier ? tier_eng_settings(db) : NULL;
-            if (cfg && cfg->from_tiers && cfg->young_high_pct > 0)
-                tierfill_update(db, ecpolicy_sample_fill(db));
-        }
-    } else if (rc == CHUNK_ERR_FULL && settle_hit_store_cap(db)) {
-        settle_mark_store_full(db);
-    } else if (rc != TSDB_ERR_STOPPED && rc != TSDB_ERR_NOTFOUND) {
-        /* a degraded settle's wait (eccold.c) is no refusal: it logged once and the key is asked again next round */
-        if (!settle_deg_waiting) {
-            /* a transient refusal is no fault of the key: seconds, then minutes, never the hour of a real failure */
-            bool transient = ecpolicy_transient(rc) && settle_mut() != SETTLE_MUT_BACKOFFHOUR, again = false;
-            int64_t wait = transient ? ecpolicy_settle_refused(db, key, done, rc, &again) : ECPOLICY_BACKOFF_MS;
-            if (!transient)
-                ecpolicy_failed(db, key, done);
-            /* a refusal that goes on is said while its wait doubles and once at the cap, not every few minutes */
-            if (!again)
-                fprintf(stderr, "tsdb: %s: settle: key %lld %s (%d%s%s): tried again %s %lld s%s\n", db->dir,
-                        (long long)key, transient ? "refused for now" : "failed", rc, settle_why ? ", " : "",
-                        settle_why ? settle_why : "", transient && wait == ECPOLICY_RETRY_MAX_MS ? "every" : "in",
-                        (long long)(wait / 1000),
-                        transient && wait == ECPOLICY_RETRY_MAX_MS ? " while it is refused (said once)" : "");
-        }
+    if (rc == 0 && !db->ec_cluster) {
+        const tier_settings *cfg = db->tier ? tier_eng_settings(db) : NULL;
+        if (cfg && cfg->from_tiers && cfg->young_high_pct > 0)
+            tierfill_update(db, ecpolicy_sample_fill(db));
     }
     settle_why = NULL;
     if (db->ec_cluster) {
@@ -1882,6 +1928,7 @@ void ecsettle_eng_stop(eng *db)
         return;
     struct ecsettle_eng *se = db->ecstate->settle;
     atomic_store_explicit(&se->stopping, true, memory_order_release);
+    __atomic_store_n(&se->give_up, 1, __ATOMIC_RELEASE); /* a put that waits for a stripe member ends now */
     struct ecsettle_tier *st = db->tier ? db->tier->settle : NULL;
     if (!st)
         return;

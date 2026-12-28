@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* The DIVERGED file (ecdiverge.h has the design and the record layout). */
 #include "internal.h"
+#include "ondisk.h"
 #include "ecdiverge.h"
 #include "feed.h"
 
@@ -135,14 +136,14 @@ int ecdiverge_parse(const uint8_t *buf, size_t len, size_t *n)
 
 /* Reads DIVERGED in dirfd into d:
  0 (no file: no records), TSDB_ERR_IO, TSDB_ERR_CORRUPT (a bad record before a valid
- * one). `confirm`: a writer's open confirms a torn tail by a second read before it may be cut. */
-static int load(int dirfd, const char *dir, struct ecdiverge *d, bool confirm)
+ * one). `confirm`: a writer's open confirms a torn tail by a second read before it may be cut. `sync`: a writer's that syncs. */
+static int load(int dirfd, const char *dir, struct ecdiverge *d, bool confirm, bool sync)
 {
     int fd = openat(dirfd, DIV_FILE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0)
         return errno == ENOENT ? 0 : TSDB_ERR_IO;
     struct stat st;
-    if (fstat(fd, &st) != 0) {
+    if ((sync && ondisk_file(fd, DIV_FILE) != 0) || fstat(fd, &st) != 0) {
         close(fd);
         return TSDB_ERR_IO;
     }
@@ -189,7 +190,7 @@ int ecdiverge_open(struct eng *db)
     pthread_mutex_init(&d->mu, NULL);
     d->fd = -1;
     db->diverge = d;
-    int rc = load(db->dirfd, db->dir, d, !db->opt.read_only);
+    int rc = load(db->dirfd, db->dir, d, !db->opt.read_only, !db->opt.read_only && db->opt.fsync);
     if (rc)
         return rc;
     /* The name of a DIVERGED whose writer died between its fdatasync and its directory fsync is made durable by this
@@ -361,7 +362,7 @@ int ecdiverge_cli(const char *dir, bool clear, FILE *out)
     }
     struct ecdiverge d = {.fd = -1};
     if (rc == 0)
-        rc = load(dirfd, dir, &d, false);
+        rc = load(dirfd, dir, &d, false, false);
     if (rc == 0) {
         for (size_t i = 0; i < d.n; i++) {
             char line[160];

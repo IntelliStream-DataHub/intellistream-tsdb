@@ -101,6 +101,7 @@ static int rx_ship(void *ctx, struct eng *db, const char *name, const char *mnam
 
 static char S[PATH_MAX / 4];
 static const char *mutant = "none";
+static int open_mutant; /* eng_test_mutant as --mutant set it (sharedy sets another for a moment) */
 
 static int64_t clock_fn(void *arg)
 {
@@ -438,6 +439,17 @@ static int settle_key(eng *db, int64_t key)
     int rc = eng_settle(db, key, sel, n, NULL);
     unref_all(sel, n);
     return rc;
+}
+
+static size_t retired_names(const char *dir, char (*out)[256], size_t cap);
+
+/* The settle's kept source was compared with its object: until then the key is no candidate for a re-encode, and the
+ * thread that does it may come late */
+static void settled_checked(lt *L)
+{
+    char s0[8][256];
+    size_t n = retired_names(L->dir, s0, 8);
+    CHECK(n == 1 && eckeep_test_wait(L->db, s0[0], 20000) == ECKEEP_MATCHED);
 }
 
 static int chunks(const lt *L)
@@ -1085,6 +1097,164 @@ static void test_twice(void)
     }
     lclose(&L);
     printf("  twice: a second COLD of the key keeps the first .ec part and lists its object above it\n");
+}
+
+/* sharedy's leader while its second COLD is on its way: SY_FAIL: Y cannot be linked (its name is gone for a moment);
+ * SY_DROP: the first COLD's segment goes between the second one's links and its marker; SY_NOTED: the second one's own
+ * segment goes as soon as its marker is in the log */
+enum { SY_NONE, SY_FAIL, SY_DROP, SY_NOTED };
+static int sy_mode;
+static uint64_t sy_pos;
+static char sy_name[64];
+static int sy_ship(void *ctx, eng *db, const char *name, const char *mname, uint64_t size)
+{
+    int rc = rx_ship(ctx, db, name, mname, size);
+    if (sy_mode == SY_FAIL && !strcmp(name, mname) && part_file_name(name)) { /* Y: a listed part, by its own name */
+        snprintf(sy_name, sizeof sy_name, "%s", name);
+        CHECK(renameat(db->dirfd, name, db->dirfd, "sharedy-away") == 0);
+    }
+    return rc;
+}
+static int sy_ship_wait(void *ctx, eng *db, int failed)
+{
+    (void)ctx;
+    CHECK((failed != 0) == (sy_mode == SY_FAIL));
+    if (sy_mode == SY_FAIL)
+        CHECK(sy_name[0] && renameat(db->dirfd, "sharedy-away", db->dirfd, sy_name) == 0);
+    if (sy_mode == SY_DROP)
+        leader_links_drop(db, sy_pos + 1);
+    return 0;
+}
+
+static void sy_bytes(void *ctx, eng *db, uint64_t seq, uint64_t off, const void *buf, size_t len, uint64_t first,
+                     uint64_t last)
+{
+    rx_bytes(ctx, db, seq, off, buf, len, first, last);
+    const uint64_t pos = ((xport *)ctx)->cold_fno;
+    if (sy_mode == SY_NOTED && pos > sy_pos)
+        leader_links_drop(db, pos + 1);
+}
+
+/* Two COLDs in a row that carry the same late part along, unchanged: a settle with Y above its .ec part, then a
+ * re-encode of that .ec part. Both markers name Y alike, with the same bytes, so a replica stages one file for the two,
+ * and it holds both unapplied when it lags (feed appends and syncs everything first). Applying the first must leave the
+ * file to the second, which was acknowledged on the strength of it. `crash`: the replica stops after the first one's
+ * RSTATE and before it put the file away (the mutant keepstaged is that state), and its open does that instead. The
+ * leader has one link for the two as well: it serves the file for the second marker after the first one's segment went
+ * (without `crash`: went while the second was on its way), and for the first one after a second that failed at its links.
+ * Mutants applyshared, openshared, dropshared, droppending, relink. */
+static void sharedy_one(bool crash)
+{
+    const char *what = crash ? "sharedy after a crash" : "sharedy";
+    lt L;
+    rt R;
+    rec_reset();
+    if (!start(crash ? "sharedyc" : "sharedy", &L))
+        return;
+    make_replica(&L, &R);
+    eccold_cut c;
+    workload(&L, &c, false);
+    part *ec[4];
+    size_t ne = parts_of(L.db, KEY, ec, 4, true), done = 0, nship = NSHIP;
+    L.ops.ship = sy_ship;
+    L.ops.ship_wait = sy_ship_wait;
+    sy_mode = SY_FAIL;
+    sy_name[0] = 0;
+    CHECK(ne == 1 && eng_reencode(L.db, KEY, ec, ne, &done) != 0 && done == 0 && L.x.cold_fno == c.pos);
+    int fd = eng_leader_file_open(L.db, c.pos, sy_name);
+    CHECK(sy_name[0] && fd >= 0); /* the first marker's file is served as before */
+    if (fd >= 0)
+        close(fd);
+    while (NSHIP > nship)
+        free(SHIP[--NSHIP].b);
+    sy_mode = crash ? SY_NONE : SY_DROP;
+    sy_pos = c.pos;
+    CHECK(eng_reencode(L.db, KEY, ec, ne, &done) == 0 && done == 1);
+    unref_all(ec, ne);
+    uint64_t c2 = L.x.cold_fno, last = LAST;
+    CHECK(c2 > c.pos);
+    size_t same = 0; /* what the case is about: one file shipped twice under one name */
+    for (size_t i = 0; i < NSHIP; i++)
+        for (size_t k = 0; k < i; k++)
+            same += !strcmp(SHIP[i].m, SHIP[k].m) && SHIP[i].n == SHIP[k].n && !memcmp(SHIP[i].b, SHIP[k].b, SHIP[i].n);
+    CHECK(same == 1);
+    mk m;
+    mk_file f = {0};
+    size_t at = 0;
+    CHECK(L.x.cold && mk_decode(L.x.cold, L.x.ncold, &m) == 0 && m.type == MK_COLD);
+    while (f.kind != MK_FILE_Y && mk_cold_file_next(&m.u.cold, &at, &f)) {
+    }
+    char yn[64];
+    snprintf(yn, sizeof yn, "%.*s", (int)f.name_len, f.name);
+    leader_links_drop(L.db, c.pos + 1);
+    fd = eng_leader_file_open(L.db, c2, yn);
+    CHECK(f.kind == MK_FILE_Y && !strcmp(yn, sy_name) && fd >= 0);
+    if (fd >= 0)
+        close(fd);
+    CHECK(eng_leader_file_open(L.db, c.pos, yn) < 0); /* the first marker's own note is gone */
+    lstop(&L);
+    if (ropen(&L, &R, 0) != 0) {
+        CHECK(0);
+        lclose(&L);
+        return;
+    }
+    if (crash)
+        eng_test_mutant = MUT_REPLICA_KEEP_STAGED;
+    CHECK(feed(&R, crash ? c.pos : last) == 0);
+    CHECK(replica_durable_end(R.db) == last);
+    if (crash) {
+        eng_test_mutant = open_mutant;
+        rstop(&R);
+        if (ropen(&L, &R, c.pos) != 0) {
+            CHECK(0);
+            lclose(&L);
+            return;
+        }
+        CHECK(replica_durable_end(R.db) == last); /* what it acknowledged it still holds */
+        CHECK(replica_apply(R.db, last) == 0);
+    }
+    CHECK(eng_check(R.db) == 0 && !atomic_load(&R.db->diverged));
+    CHECK(replica_applied_end(R.db) == last);
+    check_listed(R.db, what);
+    CHECK(p_holds(R.db));
+    CHECK(count_names(R.dir, "stage_") == 0);
+    for (int i = 0; i < 2; i++) { /* each marker's .ec file and Y are kept, by its position */
+        char pre[32];
+        snprintf(pre, sizeof pre, "keep_%016" PRIx64 "_", i ? c2 : c.pos);
+        CHECK(count_names(R.dir, pre) == 2);
+    }
+    rstop(&R);
+    lclose(&L);
+}
+/* The links of a COLD whose marker's segment goes at once (every member has it): they go with it. Nothing would name
+ * them any more, and they would hold the disk space of their parts until the volume is opened again. Mutant pendlate. */
+static void sharedy_noted(void)
+{
+    lt L;
+    rec_reset();
+    if (!start("sharedyn", &L))
+        return;
+    eccold_cut c;
+    workload(&L, &c, false);
+    part *ec[4];
+    size_t ne = parts_of(L.db, KEY, ec, 4, true), done = 0;
+    CHECK(count_names(L.dir, "stage_") > 0);
+    L.ops.bytes = sy_bytes;
+    sy_pos = c.pos;
+    sy_mode = SY_NOTED;
+    CHECK(ne == 1 && eng_reencode(L.db, KEY, ec, ne, &done) == 0 && done == 1 && L.x.cold_fno > c.pos);
+    sy_mode = SY_NONE;
+    unref_all(ec, ne);
+    CHECK(count_names(L.dir, "stage_") == 0);
+    lstop(&L);
+    lclose(&L);
+}
+static void test_sharedy(void)
+{
+    sharedy_noted();
+    sharedy_one(false);
+    sharedy_one(true);
+    printf("  sharedy: a late part that two COLDs carry along stays staged until the second is applied\n");
 }
 
 /* A marker with one field damaged is refused by the replica's checks, nothing listed or renamed */
@@ -1740,7 +1910,8 @@ static void mid_exit(eng *db, int which)
 }
 /* The template of the recovery cases: the leader settled (one object, one Y), the replica applied through cpos - 1 and
  * closed, then killed in its apply of the COLD right after the .ec renames (cold-mid-intent): the intent durable, N
- * renamed, Y and R not. Without crashfs every byte the child wrote is on disk for the cases. */
+ * renamed, Y and R not. Without crashfs every byte the child wrote is on disk for the cases. Beside the own parts lie
+ * files settled_<name> of older parts: the recovery would take them for renames of this apply, so they must be gone. */
 static bool mid_template(lt *L, uint64_t *last, uint64_t *cpos)
 {
     rt R;
@@ -1759,6 +1930,16 @@ static bool mid_template(lt *L, uint64_t *last, uint64_t *cpos)
     if (pid == 0) {
         if (ropen(L, &R, *cpos - 1) != 0)
             _exit(2);
+        part *own[8];
+        size_t nown = parts_of(R.db, KEY, own, 8, false);
+        for (size_t i = 0; i < nown; i++) {
+            char old[sizeof own[i]->name + 16];
+            snprintf(old, sizeof old, "settled_%s", own[i]->name);
+            int fd = openat(R.db->dirfd, old, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+            if (fd < 0 || write(fd, "old", 3) != 3 || close(fd) != 0)
+                _exit(3);
+        }
+        unref_all(own, nown);
         atomic_store(&ecapply_crash_hook, mid_exit);
         (void)replica_apply(R.db, *last);
         _exit(5);
@@ -1770,6 +1951,11 @@ static bool mid_template(lt *L, uint64_t *last, uint64_t *cpos)
     char rep[PATH_MAX + 8];
     snprintf(rep, sizeof rep, "%s/rep", L->root);
     CHECK(count_names(rep, "txn_") == 1);
+    if (settled_of_key(rep) != 0) {
+        fprintf(stderr, "FAIL cold apply: OLD COPY UNDER THE INTENT: %d settled_ files before its renames\n",
+                settled_of_key(rep));
+        failures++;
+    }
     return st == 99;
 }
 /* the intent in dir: its N and Y names renamed back to their temporaries (nothing renamed, as a cut right after the
@@ -2027,7 +2213,8 @@ static bool rot_copy(rt *R, const char *name)
 /* The replica's retired copies wait for the leader's DIGEST. Modes:
  * digest: applied through the COLD only, they are held, bound by the unarmed job file the COLD wrote (flags 0), also
  *   across a restart (never ORPHAN); the DIGEST applied with the keep thread paused arms the job (durable before the
- *   apply goes on), which a restart loads and digests: MATCHED (flag written), the volume not DIVERGED.
+ *   apply goes on), which a restart loads and digests: MATCHED (flag written), the volume not DIVERGED. Another restart
+ *   leaves the copies there for keep_s (mutant keepnoclock).
  * digestalter: the copy's rows differ from the leader's with valid checksums (hook ecdigest_test_alter): DIVERGED and
  *   the copies kept (mutant digestnocompare).
  * supersede: a DIGEST of a later Z of the key arrives first (the COLD's leader was deposed before its DIGEST): the
@@ -2089,6 +2276,24 @@ static void test_digest(void)
             CHECK(job_flags(jp) >= 0 && (job_flags(jp) & ECDJ_MATCHED));
             CHECK(!atomic_load(&R.db->diverged));
             CHECK(p_holds(R.db) && d1_holds(R.db, true));
+            /* a restart does not cut their time short: the job is loaded as MATCHED before the open has set the clock,
+             * and the purges after it still leave the copies there, keep_s being an hour (mutant
+             * keepnoclock: gone at once) */
+            rstop(&R);
+            if (ropen(&L, &R, last) != 0) {
+                CHECK(0);
+                lclose(&L);
+                return;
+            }
+            uint64_t rounds = atomic_load(&R.db->st_flusher_rounds);
+            for (int i = 0; i < 2400 && atomic_load(&R.db->st_flusher_rounds) < rounds + 2; i++)
+                usleep(50000); /* a round a second, each with a purge */
+            CHECK(atomic_load(&R.db->st_flusher_rounds) >= rounds + 2);
+            if ((size_t)settled_of_key(R.dir) != n)
+                fprintf(stderr, "digest: %d of %zu matched copies left after a restart, long before their time\n",
+                        settled_of_key(R.dir), n);
+            CHECK((size_t)settled_of_key(R.dir) == n);
+            CHECK(copies_are(&R, ECKEEP_MATCHED, 300, "digest: matched before the restart"));
             /* the release: with keep_s 0 the open of a MATCHED job releases its copies without a second digest, and
              * the job file goes after the last one (mutant digestnojobremove) */
             rstop(&R);
@@ -2171,6 +2376,68 @@ static void test_digest(void)
     printf("  digest: retired copies bound at the COLD and held until the DIGEST, its job durable and loaded at an "
            "open, MATCHED; rows that differ: DIVERGED; a later DIGEST first: ORPHAN; rot or a missing copy: ROT, "
            "counted lost\n");
+}
+
+static atomic_int tmp_hook_ran;
+/* somebody lists the directory's job files just now, as the digest thread does at a moment of its own after an open */
+static void list_now(struct eng *db, const char *tmp)
+{
+    (void)tmp;
+    atomic_fetch_add(&tmp_hook_ran, 1);
+    eckeep_jobs_load(db);
+}
+
+/* The first listing of the job files removes every digest_*.tmp as the rest of a crash. It must be over before a job file
+ * is written: it took the .tmp of a COLD applied right after the replica's open, the apply failed ("not written: No
+ * such file or directory") and the engine with it. The digest thread is held before its listing, which the hook then
+ * asks for between a .tmp and its rename: nothing is left to list there. The same for a leader's re-encode job (mutant
+ * digestnotready). */
+static void test_jobsweep(void)
+{
+    lt L;
+    rt R;
+    rec_reset();
+    if (!start("jobsweep", &L))
+        return;
+    make_replica(&L, &R);
+    eccold_cut c;
+    workload(&L, &c, true);
+    uint64_t last = LAST;
+    lstop(&L);
+    atomic_store(&eckeep_test_hold_load, true);
+    atomic_store(&tmp_hook_ran, 0);
+    if (ropen(&L, &R, 0) == 0) {
+        atomic_store(&ecdigest_test_tmp_hook, list_now);
+        CHECK(feed(&R, last) == 0);
+        atomic_store(&ecdigest_test_tmp_hook, NULL);
+        atomic_store(&eckeep_test_hold_load, false);
+        CHECK(atomic_load(&tmp_hook_ran) >= 1);
+        CHECK(eng_check(R.db) == 0);
+        CHECK(!atomic_load(&R.db->diverged));
+        CHECK(settled_of_key(R.dir) >= 1);
+        CHECK(copies_are(&R, ECKEEP_MATCHED, 20000, "jobsweep"));
+        rstop(&R);
+    } else {
+        CHECK(0);
+    }
+    atomic_store(&eckeep_test_hold_load, false);
+    lclose(&L);
+
+    rec_reset();
+    atomic_store(&eckeep_test_hold_load, true);
+    atomic_store(&tmp_hook_ran, 0);
+    if (start("jobsweepldr", &L)) {
+        const char name[1][256] = {"settled_p1_1_1_1.part"};
+        atomic_store(&ecdigest_test_tmp_hook, list_now);
+        CHECK(ecdigest_leader_reencode_prebind(L.db, 1, 7, name, 1) == 0);
+        atomic_store(&ecdigest_test_tmp_hook, NULL);
+        CHECK(atomic_load(&tmp_hook_ran) == 1);
+        char jp[PATH_MAX + 64];
+        snprintf(jp, sizeof jp, "%s/digest_1_7", L.dir);
+        CHECK(job_flags(jp) == (long)ECDJ_LEADER);
+        lclose(&L);
+    }
+    atomic_store(&eckeep_test_hold_load, false);
 }
 
 /* the child under crashfs (root = the replica's directory) of digestpower: the replica, applied through the COLD,
@@ -3068,11 +3335,7 @@ static void test_reencode(void)
         CHECK(rows(L.db, L.s[0], 0, 0, 100, 1.0f) == 0);
         CHECK(eng_optimize(L.db) == 0);
         CHECK(settle_key(L.db, KEY) == 0);
-        {
-            char s0[8][256];
-            size_t ns0 = retired_names(L.dir, s0, 8);
-            CHECK(ns0 == 1 && eckeep_test_wait(L.db, s0[0], 20000) == ECKEEP_MATCHED);
-        }
+        settled_checked(&L);
         CHECK(rows(L.db, L.s[0], 0, 100, 100, 101.0f) == 0);
         CHECK(rows(L.db, L.s[0], 0, 200, 100, 201.0f) == 0);
         part *ec[8], *plain[8], *sel[16];
@@ -3245,11 +3508,7 @@ static void test_reencode(void)
         CHECK(rows(L.db, L.s[0], 0, 0, 200, 1.0f) == 0);
         CHECK(eng_optimize(L.db) == 0);
         CHECK(settle_key(L.db, KEY) == 0);
-        {
-            char s0[8][256];
-            size_t ns0 = retired_names(L.dir, s0, 8);
-            CHECK(ns0 == 1 && eckeep_test_wait(L.db, s0[0], 20000) == ECKEEP_MATCHED);
-        }
+        settled_checked(&L);
         CHECK(rows(L.db, L.s[0], 0, 200, 100, 201.0f) == 0);
         part *ec[8], *plain[8], *sel[16];
         size_t ne = parts_of(L.db, KEY, ec, 8, true);
@@ -3490,6 +3749,7 @@ static void test_reencode_summary(void)
     CHECK(rows(L.db, L.s[0], 0, 0, 180, 5.0f) == 0);
     CHECK(eng_optimize(L.db) == 0);
     CHECK(settle_key(L.db, KEY) == 0);
+    settled_checked(&L);
     part *ec[8];
     size_t ne = parts_of(L.db, KEY, ec, 8, true);
     CHECK(ne == 1 && !gix_may_have_summary(ec[0]));
@@ -3554,6 +3814,7 @@ static void test_reencode_summary(void)
         CHECK(rows(L2.db, L2.s[0], 0, 0, 30, 1.0f) == 0);
         CHECK(eng_optimize(L2.db) == 0);
         CHECK(settle_key(L2.db, KEY) == 0);
+        settled_checked(&L2);
         CHECK(rows(L2.db, L2.s[0], 0, 30, 30, 31.0f) == 0);
         CHECK(eng_flush(L2.db) == 0); /* materialize the young .part outside the .ec part */
         tsdb_summary_policy p2 = {.summarize_after_ms = 3 * DAY_MS, .interval_ms = 60000};
@@ -3617,11 +3878,44 @@ int main(int argc, char **argv)
             ecdigest_mutant = dm;
             m = 0;
         }
+        if (m < 0 && !strcmp(mutant, "oldsettled")) { /* older settled_ files stay (src/ecswap.c) */
+            eng_test_mutant = MUT_SWAP_OLDSETTLED;
+            m = 0;
+        }
+        if (m < 0 && !strcmp(mutant, "applyshared")) { /* src/replica.c: an apply takes a file another marker needs */
+            eng_test_mutant = MUT_REPLICA_APPLY_SHARED;
+            m = 0;
+        }
+        if (m < 0 && !strcmp(mutant, "openshared")) { /* and so does the open that puts an applied marker's files away */
+            eng_test_mutant = MUT_REPLICA_OPEN_SHARED;
+            m = 0;
+        }
+        if (m < 0 && !strcmp(mutant, "dropshared")) { /* and the leader, when the first marker's segment goes */
+            eng_test_mutant = MUT_LEADER_DROP_SHARED;
+            m = 0;
+        }
+        if (m < 0 && !strcmp(mutant, "droppending")) { /* a drop does not see the COLD under way */
+            eng_test_mutant = MUT_LEADER_DROP_PENDING;
+            m = 0;
+        }
+        if (m < 0 && !strcmp(mutant, "pendlate")) { /* a COLD's links stay pending after its marker is noted */
+            eng_test_mutant = MUT_LEADER_PEND_LATE;
+            m = 0;
+        }
+        if (m < 0 && !strcmp(mutant, "relink")) { /* a COLD removes a link that is there and makes it again */
+            eng_test_mutant = MUT_LEADER_RELINK;
+            m = 0;
+        }
+        if (m < 0 && !strcmp(mutant, "keepnoclock")) {
+            eckeep_mutant = ECKEEP_MUT_KEEPNOCLOCK;
+            m = 0;
+        }
         if (m < 0) {
             fprintf(stderr, "test_ecapply: unknown mutant %s\n", mutant);
             return 2;
         }
         ecapply_mutant = m;
+        open_mutant = eng_test_mutant;
     }
     signal(SIGALRM, alarm_exit);
     alarm(240);
@@ -3658,9 +3952,11 @@ int main(int argc, char **argv)
         const char *name;
         void (*fn)(void);
     } cases[] = {{"apply", test_apply}, {"above", test_above}, {"dropped", test_dropped}, {"merging", test_merging},
-                 {"multi", test_multi}, {"twice", test_twice}, {"tamper", test_tamper}, {"leader", test_leader},
+                 {"multi", test_multi}, {"twice", test_twice}, {"sharedy", test_sharedy},
+                 {"tamper", test_tamper}, {"leader", test_leader},
                  {"badft", test_badft}, {"leaderpower", test_leaderpower}, {"power", test_power},
                  {"recover", test_recover}, {"recpower", test_recpower}, {"digest", test_digest},
+                 {"jobsweep", test_jobsweep},
                  {"digestpower", test_digestpower}, {"degraded", test_degraded}, {"unsettle", test_unsettle},
                  {"reencode", test_reencode}, {"cold_summary", test_cold_summary},
                  {"reencode_summary", test_reencode_summary}};

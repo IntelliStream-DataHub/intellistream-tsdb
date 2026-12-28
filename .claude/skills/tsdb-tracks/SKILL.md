@@ -57,6 +57,10 @@ checked-in `tests/data/gate-manifest.txt` (a step or cell dropped is a diff; reg
 tests/data/gate-manifest.txt` when the change is meant), so extend the gate in the same change. `--summary` is red for a step that
 printed SKIPPED (no mvn, no podman, no erasure codec), a cell that failed, a lane that never started or finished
 (`--allow-skip` accepts skips), and prints how many cells were rerun (only an INCONCLUSIVE run is rerun, twice).
+`/full-test-run` starts the gate, follows it and lists every job that did not pass, on Haiku (`tools/weekly-gate.sh --detach`,
+`tools/gate-report.py`); `/debug-test-run NAME` then sorts the failures, and `/debug-test-failure`, `/debug-crash` and
+`/debug-jepsen` find the cause of one each, on Opus. Whoever reads a red run: a failure is listed until its cause is proved;
+"it passed when I ran it again" and "the machine was busy" are not causes.
 `make dist-test` when portability changed. What the gate finds becomes fix tracks. Never a 12-hour soak as a gate;
 long soaks only on idle machines.
 

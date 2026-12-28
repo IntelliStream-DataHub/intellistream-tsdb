@@ -434,6 +434,14 @@ sim-repl-mutants: $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_
 $(B)/test_fno: tests/test_fno.c src/internal.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
+# the numbers in the names of parts and WAL segments are used once (FNO's floors), whatever was dropped before a restart
+$(B)/test_names: tests/test_names.c tests/scratch.h tests/watchdog.h src/internal.h $(LIB) $(CRASHFS_SO)
+	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+
+# what a start may rely on: three lives of a directory under crashfs (src/ondisk.c); USERS is a file of tsdbd
+$(B)/test_ondisk: tests/test_ondisk.c tests/scratch.h tests/watchdog.h src/internal.h src/ondisk.h $(B)/users.o $(B)/tsdb_crypto.o $(LIB) $(CRASHFS_SO)
+	$(CC) $(CFLAGS) -Isrc -Iserver -Iclient -o $@ $< $(B)/users.o $(B)/tsdb_crypto.o $(LIB) $(LDLIBS)
+
 $(B)/test_retclock: tests/test_retclock.c src/internal.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
@@ -450,6 +458,10 @@ $(B)/test_diverge: tests/test_diverge.c tests/harness.h src/internal.h src/ecdiv
 $(B)/test_intents: tests/test_intents.c src/internal.h $(LIB) $(CRASHFS_SO)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 $(B)/test_drops: tests/test_drops.c src/internal.h $(LIB) $(CRASHFS_SO)
+	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+
+# a volume's log written again after a storage outage (src/memtable.c wal_relog), power lost at every step of it (crashfs)
+$(B)/test_relog: tests/test_relog.c tests/scratch.h tests/watchdog.h src/internal.h src/feedlog.h $(LIB) $(CRASHFS_SO)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
 # the REPL file of a replica directory (src/replfile.c, design-cluster.md 4.3): two checksummed slots, power loss at
@@ -504,6 +516,10 @@ $(B)/test_cvolfs: tests/test_cvolfs.c server/cvolfs.c server/cvolfs.h server/cvo
 $(B)/test_feedstore: tests/test_feedstore.c tests/jepsen/feedcheck.c src/internal.h src/feed.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/test_feedstore.c tests/jepsen/feedcheck.c $(LIB) $(LDLIBS)
 
+# the change feed as a consumer sees it (steps F2, F3): the feed's events must rebuild what tsdb holds, power losses included
+$(B)/test_feed: tests/test_feed.c src/internal.h src/feed.h src/feedlog.h $(LIB) $(CRASHFS_SO)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/test_feed.c $(LIB) $(LDLIBS)
+
 $(B)/test_failstop: tests/test_failstop.c src/internal.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
@@ -523,7 +539,7 @@ BT_TARGETS := test-groups-1 test-groups-2 test-groups-3 test-groups-4 test-group
 UNITS_GROUPS := test-units-c test-units-d test-units-e test-units-f test-units-g test-units-h1 test-units-h2 test-units-h3 test-units-h4 test-units-h5 test-units-i
 UNITS_B_GROUPS := test-units-b2 test-units-b3 test-units-b4 test-units-b5 test-units-b6 test-units-b7 test-units-b8 test-units-b9
 # the binaries of `make test`, once: the groups below build the same set, so that a binary added here is built for every group
-TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_dlopen $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_fno $(B)/test_retclock $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_sectoreio $(B)/test_harness_hooks $(B)/log-writes-replay $(B)/test_log_writes_replay $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cbackup $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_busguard $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_quant $(B)/test_lossy $(B)/test_summary $(B)/test_requantize $(B)/lossy-bench $(B)/test_delete $(B)/test_v012 $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_filter $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/test_hooks $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/sim_place $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat
+TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_dlopen $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_fno $(B)/test_names $(B)/test_retclock $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_relog $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_ondisk $(B)/test_sectoreio $(B)/test_harness_hooks $(B)/log-writes-replay $(B)/test_log_writes_replay $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cbackup $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_busguard $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(B)/test_feed $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_quant $(B)/test_lossy $(B)/test_summary $(B)/test_requantize $(B)/lossy-bench $(B)/test_delete $(B)/test_v012 $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_server_qf $(B)/test_server_feed $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_filter $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_qfeatures $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/test_hooks $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/sim_place $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat
 $(UNITS_GROUPS) test-groups $(BT_TARGETS): $(TEST_BINS)
 test: $(TEST_BINS)
 	./$(B)/test_tsdb $(SCRATCH)
@@ -532,7 +548,7 @@ test: $(TEST_BINS)
 	./$(B)/test_multi $(SCRATCH)
 	./$(B)/test_latest $(SCRATCH)
 	./$(B)/test_threads $(SCRATCH)
-	$(MUT) --name test_threads --rc 1 --grep 'answers differ from round-to-nearest' --list "twanofp$(if $(filter x86_64 amd64,$(shell uname -m)), spreadnox87)" -- ./$(B)/test_threads @D@ --mutant @M@ # a query that computes in the caller's mode (TWA; the x87 word left alone for long double variances) must fail the rounding-mode cases
+	$(MUT) --name test_threads --rc 1 --grep 'answers differ from round-to-nearest' --list "twanofp resamplenofp$(if $(filter x86_64 amd64,$(shell uname -m)), spreadnox87)" -- ./$(B)/test_threads @D@ --mutant @M@ # a query that computes in the caller's mode (TWA; the x87 word left alone for long double variances) must fail the rounding-mode cases
 	$(MUT) --name test_threads_lttb --rc 1 --grep "LTTB's callback ran in another mode" --list "lttbnohost" -- ./$(B)/test_threads @D@ --mutant @M@ # LTTB's host callback left at round-to-nearest must fail the callback's mode check
 	./$(B)/test_buckets $(SCRATCH)
 	LD_LIBRARY_PATH=$(B) DYLD_LIBRARY_PATH=$(B) ./$(B)/test_shared $(SCRATCH)
@@ -552,6 +568,11 @@ test: $(TEST_BINS)
 	$(MUT) --name test_fno --rc 1 --grep 'f > mx' --list "nosync" -- ./$(B)/test_fno --mutant @M@ @D@
 	$(MUT) --name test_fno --list "flushclose" -- ./$(B)/test_fno --mutant @M@ @D@ # a flush that leaves a record open crashes in the seal (status 139): the one planted bug whose symptom is a crash
 	$(MUT) --name test_fno --rc 1 --grep 'due0 >= t0 \+ N' --list "walclock" -- ./$(B)/test_fno --mutant @M@ @D@ # the periodic sync's clock from 0 must fail the cadence check
+	./$(B)/test_names $(SCRATCH)
+	$(MUT) --name test_names --rc 1 --grep 'HANDED OUT TWICE' --list "noload noblock offone closeseq noseq nonames nomarker markeralone noopen earlypurge farslot keepnewest onecopy behind" -- ./$(B)/test_names --mutant @M@ @D@ # each planted bug must fail it, with its own line
+	$(MUT) --name test_names --rc 1 --grep 'WRONG FLOORS' --list "nobelt oneslot" -- ./$(B)/test_names --mutant @M@ @D@
+	$(MUT) --name test_names --rc 1 --grep 'LOSS NOT REPORTED' --list "noreopen" -- ./$(B)/test_names --mutant @M@ @D@
+	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_names --rc 1 --grep 'STORED AFTER A FAILURE' --list "afterfail" -- ./$(B)/test_names --mutant @M@ @D@) # needs /dev/full
 	./$(B)/test_retclock $(SCRATCH)
 	$(MUT) --name test_retclock --rc 1 --grep 'stay hidden with the clock set back' --list "noload" -- ./$(B)/test_retclock --mutant @M@ @D@ # the floor not read at open
 	$(MUT) --name test_retclock --rc 1 --grep 'clean close stores exactly' --list "lower" -- ./$(B)/test_retclock --mutant @M@ @D@ # a save below a floor already used
@@ -583,7 +604,7 @@ TEST_GROUPS ?= $(UNITS_GROUPS) test-units-b $(UNITS_B_GROUPS) $(META_GROUPS) tes
 TEST_TARGET ?= test
 .PHONY: test-groups $(BT_TARGETS) test-units-b $(UNITS_GROUPS) $(UNITS_B_GROUPS) test-meta $(META_GROUPS) test-meta-mutants-1 test-meta-mutants-2 test-net
 TEST_B_BINS_1 := $(B)/test_ppos $(B)/test_chunk $(B)/test_chunksrv $(B)/test_chunkpeer $(B)/test_chunkrepair $(B)/test_chunk_heal $(B)/test_ecnames $(B)/test_settle_oracle $(B)/test_ecswap $(B)/test_ecunsettle $(B)/test_seam $(B)/test_ecpart $(B)/test_ecskip $(B)/test_tier $(B)/test_tierctl $(B)/test_tiersalv $(B)/test_tierscrub $(B)/test_ecgc $(B)/test_keep $(B)/test_ecdigest $(B)/test_settle $(B)/test_eccold $(B)/test_ecapply $(B)/test_marker
-TEST_B_BINS_2 := $(B)/test_props $(B)/test_watchdog $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_follow $(B)/test_volumes $(B)/test_rs $(B)/test_crypto $(B)/test_users $(B)/test_export $(B)/fuzz_frames $(B)/test_out_send $(B)/tsdb $(B)/tsdbd $(B)/tsdb-bench $(CLIB) $(CRASHFS_SO)
+TEST_B_BINS_2 := $(B)/test_props $(B)/test_watchdog $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_qfeatures $(B)/test_small_parts $(B)/test_classes $(B)/test_follow $(B)/test_volumes $(B)/test_rs $(B)/test_crypto $(B)/test_users $(B)/test_export $(B)/fuzz_frames $(B)/test_out_send $(B)/tsdb $(B)/tsdbd $(B)/tsdb-bench $(CLIB) $(CRASHFS_SO)
 $(UNITS_B_GROUPS) test-groups $(BT_TARGETS): $(if $(filter Linux,$(UNAME_S)),$(B)/libtsdb.so)
 $(UNITS_B_GROUPS) test-groups $(BT_TARGETS): $(TEST_B_BINS_1) $(TEST_B_BINS_2)
 test-units-b: $(if $(filter Linux,$(UNAME_S)),$(B)/libtsdb.so)
@@ -597,6 +618,7 @@ endif
 	./$(B)/test_group $(SCRATCH)
 	./$(B)/test_lttb $(SCRATCH)
 	B=$(B) tests/test_cli_lttb.sh
+	B=$(B) tests/test_cli_qfeatures.sh
 	B=$(B) tests/test_cli_latest.sh
 	./$(B)/test_twa $(SCRATCH)
 	./$(B)/test_spread $(SCRATCH)
@@ -607,6 +629,9 @@ endif
 	B=$(B) tests/test_bench_qps.sh
 	B=$(B) tests/test_fs_warning.sh
 	./$(B)/test_limits $(SCRATCH)
+	./$(B)/test_qfeatures $(SCRATCH)
+	$(MUT) --name test_qfeatures --rc 1 --grep 'checks failed' --list "rsgap rsdup rsnobefore vfreplaced vfround vfnan flstats flprio noplace unknown flushmode emptyok" -- ./$(B)/test_qfeatures @D@ --mutant @M@ # a gap filled over, the wrong one of two readings at a time, no reading before the range, a replaced value back through the filter, int64 bounds and ends rounded to double, a NaN let in by the statistics, the first of equal timestamps by chance, rows of one timestamp out of order beside a deletion, a first value lost to a later interval, subnormal values compared as 0, a wrong filter let through where there are no rows
+	$(MUT) --name test_qfeatures --rc 1 --grep 'checks failed|AddressSanitizer: heap-use-after-free' --list "rscuts" -- ./$(B)/test_qfeatures @D@ --mutant @M@ # a callback that reads the cut of the query that called it: a wrong answer, or ASan finds the freed cut first
 	./$(B)/test_small_parts $(SCRATCH)
 	./$(B)/test_classes $(SCRATCH)
 	./$(B)/test_follow $(SCRATCH)
@@ -618,9 +643,9 @@ endif
 	$(if $(EC_OBJ),$(MUT) --name test_chunk --fail --grep 'stream put .* differ from chunk_encode' --list "streamreread" -- ./$(B)/test_chunk --quick --mutant @M@ @D@) # pinned to its oracle's line
 	./$(B)/test_chunksrv $(SCRATCH)
 	$(if $(EC_OBJ),for c in header full; do ./$(B)/test_chunksrv $(SCRATCH) --net --check $$c || exit 1; done) # its peer links at the other check levels
-	$(if $(EC_OBJ),$(MUT) --name test_chunksrv --list "chunknofence chunkselfraise putokearly nocellcheck storeforeign nometacheck sumsonly noreqcheck noopmatch norespcheck" -- ./$(B)/test_chunksrv --quick --mutant @M@ @D@) # each planted bug must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_chunksrv --list "chunknofence chunkselfraise putokearly nocellcheck storeforeign nometacheck sumsonly noreqcheck noopmatch norespcheck nogiveup listnograce" -- ./$(B)/test_chunksrv --quick --mutant @M@ @D@) # each planted bug must fail it
 	./$(B)/test_chunkpeer $(SCRATCH)
-	$(if $(EC_OBJ),$(MUT) --name test_chunkpeer --list "ownepoch nosumcmp staleraise delbeforegc sticky unsuredown hedgeall noavoid hedgecorrupt readfromfilling" -- ./$(B)/test_chunkpeer --mutant @M@ @D@) # each planted bug must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_chunkpeer --list "ownepoch nosumcmp staleraise delbeforegc sticky unsuredown hedgeall noavoid hedgecorrupt readfromfilling putnoflag" -- ./$(B)/test_chunkpeer --mutant @M@ @D@) # each planted bug must fail it
 	./$(B)/test_chunkrepair $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_chunkrepair --list "repairnolive repairnosums repairownepoch" -- ./$(B)/test_chunkrepair --mutant @M@ @D@) # each planted bug must fail it
 	./$(B)/test_chunk_heal $(SCRATCH)
@@ -647,10 +672,24 @@ test-units-c:
 	./$(B)/test_dirscan $(SCRATCH)
 	./$(B)/test_intents $(SCRATCH)
 test-units-d:
-	$(MUT) --name test_intents --stdout-only --grep 'ROWS WRONG' --list "unlinkfirst" -- ./$(B)/test_intents --mutant @M@ @D@ # the old order must lose rows
+	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_intents --stdout-only --grep 'ROWS WRONG' --list "unlinkfirst" -- ./$(B)/test_intents --mutant @M@ @D@) # the old order must lose rows
+	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_intents --stdout-only --grep 'ROWS WRONG' --list "overwrite" -- ./$(B)/test_intents --mutant @M@ @D@) # another process's temporary over a committed part (a pid that comes again)
+	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_intents --stdout-only --grep 'OLD FILE PUBLISHED' --list "noopensync" -- ./$(B)/test_intents --mutant @M@ @D@) # old temporaries that a power loss brings back
+	$(MUT) --name test_intents --stdout-only --grep 'ROWS WRONG' --list "eioasgone" -- ./$(B)/test_intents --mutant @M@ @D@ # a lookup that failed read as "not there"
 	./$(B)/test_replfile $(SCRATCH)
-	$(MUT) --name test_replfile --list "nosync sameslot nochecksum" -- ./$(B)/test_replfile --mutant @M@ @D@ # each planted bug must fail it
+	$(MUT) --name test_replfile --list "nosync sameslot nochecksum histbeyond histoldest histend histfull" -- ./$(B)/test_replfile --mutant @M@ @D@ # each planted bug must fail it
 	./$(B)/test_crashfs $(SCRATCH)
+	./$(B)/test_ondisk $(SCRATCH) # what a start may rely on after a kill, or a failed sync, and then a power loss (src/ondisk.c)
+ifneq ($(UNAME_S),Darwin)
+	$(MUT) --name test_ondisk --rc 1 --grep 'noticed nosync' --list "nosync" -- ./$(B)/test_ondisk --mutant @M@ @D@ # nothing synced at the start
+	$(MUT) --name test_ondisk --rc 1 --grep 'series after eio.*noticed nodrop' --list "nodrop" -- ./$(B)/test_ondisk --mutant @M@ @D@ # synced, but the clean pages of a failed sync kept
+	$(MUT) --name test_ondisk --rc 1 --grep 'replicahole after eio.*noticed nowalanew' --list "nowalanew" -- ./$(B)/test_ondisk --mutant @M@ @D@ # a segment's records not stored anew
+	$(MUT) --name test_ondisk --rc 1 --grep 'noticed skip:' --list "SERIES STATES RETENTION CLASSES LOSSY VOLUMES VOLUMES@reload ROOT_ID ID ID@add FNO CLOCK FEEDSLOTS wal_0000000000000001.log REPL EPOCH USERS USERS@tail txn_" -- ./$(B)/test_ondisk --mutant skip:@M@ @D@ # one call that forgets a file
+	$(MUT) --name test_ondisk --rc 1 --grep 'noticed skip:' --list "parent parent@volume dir-of-VOLUMES@reload dir-of-VOLUMES@add dir-of-txn_ chunks store" -- ./$(B)/test_ondisk --mutant skip:@M@ @D@ # one directory
+	$(if $(EC_OBJ),$(MUT) --name test_ondisk --rc 1 --grep 'noticed skip:' --list "TIERS TIERS@poll dir-of-TIERS parent@store DIVERGED PPOS GCMK" -- ./$(B)/test_ondisk --mutant skip:@M@ @D@)
+	$(if $(findstring fsanitize=address,$(CFLAGS)),,$(MUT) --name killpower --rc 1 --grep 'FAIL: (server 0: harness: tsdbd .* before it listened|after the power loss server 0 holds)' --list "raft" -- env CRASHFS_SO=$(B)/libcrashfs.so TSDB_ONDISK_MUTANT=skip:@M@ \
+	    TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ killpower) # the metadata log's directory (under ASan tsdbd cannot take the shim)
+endif
 	./$(B)/test_sectoreio $(SCRATCH)
 	./$(B)/test_harness_hooks $(SCRATCH)
 	$(if $(filter 1,$(TSDB_TEST_HOOKS)),$(MUT) --name test_harness_hooks --stdout-only --grep 'FAIL' --list "noflip filewrite" -- ./$(B)/test_harness_hooks --mutant @M@ @D@) # each planted bug must fail it
@@ -664,7 +703,8 @@ test-units-d:
 	$(MUT) --name test_bkcut --list "cutnolink cutpastp" -- ./$(B)/test_bkcut --mutant @M@ @D@ # p3-cut: planted cut bugs must fail it
 	$(if $(EC_OBJ),$(MUT) --name test_bkcut_ec --list "gcunderpin" -- ./$(B)/test_bkcut --mutant @M@ @D@) # p3-cut: planted GC pin bug must fail it
 	./$(B)/test_bkstore $(SCRATCH)
-	$(MUT) --name test_bkstore --list "manifestfirst nosumcheck skipbyname" -- ./$(B)/test_bkstore --mutant @M@ @D@ # p3-copy: planted backup store bugs must fail it
+	$(MUT) --name test_bkstore --list "manifestfirst nosumcheck skipbyname stoplate" -- ./$(B)/test_bkstore --mutant @M@ @D@ # p3-copy: planted backup store bugs must fail it
+	$(if $(filter Linux,$(UNAME_S)),$(if $(findstring fsanitize=address,$(CFLAGS)),,$(MUT) --name test_bkstore_ondisk --rc 1 --grep 'it is not whole after the target lost its power' --list "files@target above@target parent@target target cluster@target" -- env TSDB_ONDISK_MUTANT=skip:@M@ ./$(B)/test_bkstore @D@ --only power)) # a name on the target that nobody synced
 	./$(B)/test_cbackup $(SCRATCH)
 	./$(B)/test_bkexport $(SCRATCH)
 	$(MUT) --name test_bkexport --list "bkexppastp" -- ./$(B)/test_bkexport --mutant @M@ @D@ # p2-bkexp: planted WAL-past-P bug must fail it
@@ -678,13 +718,35 @@ test-units-f:
 	$(MUT) --name test_drops --stdout-only --grep 'NAMES ACCEPTED' --list "novalidate" -- ./$(B)/test_drops --mutant @M@ @D@
 	$(MUT) --name test_drops --stdout-only --grep 'EIO AS GONE' --list "eioasgone" -- ./$(B)/test_drops --mutant @M@ @D@
 	$(MUT) --name test_drops --stdout-only --grep 'TTL FAIL-STOP' --list "ttlfailstop" -- ./$(B)/test_drops --mutant @M@ @D@
+	./$(B)/test_relog $(SCRATCH) # a power cut at every step of a reopen after an outage: each row once
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'ROWS TWICE' --list "newseg haltflush" -- ./$(B)/test_relog --mutant @M@ @D@ # the old way: rows in a further segment
+	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_relog --rc 1 --stdout-only --grep '(lost|restart): power lost before' --list "nosync nodirsync noendsync cached" -- ./$(B)/test_relog --mutant @M@ @D@) # by the power cuts, which need crashfs
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'NUMBERS GO BACK' --list "noend" -- ./$(B)/test_relog --mutant @M@ @D@
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'READ ON' --list "readon headguess sameino" -- ./$(B)/test_relog --mutant @M@ @D@ # a follower in the file that took a segment's name
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'STANDS STILL' --list "standstill" -- ./$(B)/test_relog --mutant @M@ @D@
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep '(silly|half).*ROWS LOST' --list "nofinish direct" -- ./$(B)/test_relog --mutant @M@ @D@ # killed between the two steps of a rename over an open file on NFS
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'DAMAGE NOT SAID' --list "dropbad" -- ./$(B)/test_relog --mutant @M@ @D@
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'NOT KEPT' --list "sessbad" -- ./$(B)/test_relog --mutant @M@ @D@
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'FORGOTTEN' --list "sessgone" -- ./$(B)/test_relog --mutant @M@ @D@
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'came_back: NEEDS' --list "once" -- ./$(B)/test_relog --mutant @M@ @D@
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'STILL OPEN' --list "keepopen" -- ./$(B)/test_relog --mutant @M@ @D@
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'DOES NOT OPEN' --list "latedicts sealforget" -- ./$(B)/test_relog --mutant @M@ @D@
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'REFUSED WRITE' --list "refused" -- ./$(B)/test_relog --mutant @M@ @D@
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'APPLIED TWICE' --list "nosess oldsess" -- ./$(B)/test_relog --mutant @M@ @D@
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'closed_healed: ROWS LOST' --list "haltnosave" -- ./$(B)/test_relog --mutant @M@ @D@ # a close after a reopen that failed
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'BACK IN SERVICE' --list "haltresume" -- ./$(B)/test_relog --mutant @M@ @D@
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'closed_blocked: CALLED APPLIED' --list "sessfirst" -- ./$(B)/test_relog --mutant @M@ @D@ # the idempotent writes before their rows
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'DROPPED ROWS ARE BACK' --list "keepfwal" -- ./$(B)/test_relog --mutant @M@ @D@
+	$(MUT) --name test_relog --rc 1 --stdout-only --grep 'LINKS LEFT' --list "nofirst" -- ./$(B)/test_relog --mutant @M@ @D@
 test-units-g:
 	./$(B)/test_replica $(SCRATCH)
 	$(if $(findstring -fsanitize=thread,$(CFLAGS)),TEST_REPLICA_RO_ONLY=1 $(MUT) --name test_replica --rc 66 --grep manifest_publish --list "walsequnlocked" -- ./$(B)/test_replica --mutant @M@ @D@) # under TSan the planted race (a rotation's wal_seq written unlocked) must fail it
 	$(if $(findstring -fsanitize=thread,$(CFLAGS)),TEST_REPLICA_CUT_PUBLISH_ONLY=1 $(MUT) --name test_replica --rc 66 --grep manifest_publish --grep replica_cut --list "cutwalsequnlocked" -- ./$(B)/test_replica --mutant @M@ @D@) # and a cut's
 	./$(B)/test_cvol $(SCRATCH)
+	$(MUT) --name test_cvol --rc 1 --grep '^SPLIT: ' --list "splitrefused" -- ./$(B)/test_cvol --mutant @M@ @D@ # a batch over two volumes, half written, answered "not written"
 	./$(B)/test_cvolfs $(SCRATCH)
 	$(MUT) --name test_cvolfs --list "nosync nodirsync nononce trustunsure tornstale samerid removenodirsync cvolfirstdisk cvoldupok" -- ./$(B)/test_cvolfs --mutant @M@ @D@ # each planted bug must fail it
+	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_cvolfs --rc 1 --grep 'v1 is gone with' --list "skip:parent@vN" -- ./$(B)/test_cvolfs --mutant @M@ @D@) # the open of a v<N> whose name nobody synced (src/ondisk.c)
 	./$(B)/test_disks $(SCRATCH)
 	$(if $(filter Darwin,$(UNAME_S)),,SECTOREIO_LIB=$(B)/libsectoreio.so )./$(B)/test_rawdisk $(SCRATCH)
 	$(MUT) --name test_disks --list "rotationalflip bindtwice disknosync marknoreserve" -- ./$(B)/test_disks --mutant @M@ @D@ # each planted bug must fail it
@@ -702,20 +764,53 @@ test-units-g:
 	$(MUT) --name test_chunkmove --list "moveunlinkfirst movekeepwrong" -- ./$(B)/test_chunkmove --mutant @M@ @D@ # each planted bug must fail it
 test-units-h1:
 	$(MUT) --name test_replica --list "applyall ackunsynced keepcut nofloor walclock nopos classmax noclasspurge opensync gapcheck noleftover gapbyseq gapnokept torncut floorcheck durablegate applycontig rotsync cutsync cutdirsync replayskip nonow commitclock earlyseal sealedrule cutgen nostagehold cutnohold nocommitflush nodoneskip keepstaged nodropskip nodropflush nostagesync promoteunapplied promotekeepsegs" -- ./$(B)/test_replica --mutant @M@ @D@
+	$(MUT) --name test_replica --rc 1 --grep 'REMOVED A RETIRED FILE' --list "earlyready" -- ./$(B)/test_replica --mutant @M@ @D@ # a refused open has stored its numbers already
 test-units-h2:
-	$(MUT) --name test_replica --list "epochseg nodropserial stagetrunc coldnostage coldkeyany coldnameany ppostale noorphans leadervisible leaderflush deposefails admitafter bytesaftersync markerrc gatenohook nosynced dictearly wtaillocal classmarkerlate nowtailfrom markersplit droppedglobal wtailnocap wtailfoldall wtailfoldmin wtailfoldnewer wtailfolddropold wtailsortnomax wtailremoved nocutoff zerorate noraisefrom pruneoff1 freshunchecked leaderclose leadernorstate" -- ./$(B)/test_replica --mutant @M@ @D@
+	$(MUT) --name test_replica --list "epochseg epochunstaged nodropserial stagetrunc namepid cutshared stageunseen stagestale coldnostage coldkeyany coldnameany ppostale noorphans leadervisible leaderflush deposefails admitafter bytesaftersync markerrc gatenohook nosynced dictearly wtaillocal classmarkerlate nowtailfrom markersplit droppedglobal wtailnocap wtailfoldall wtailfoldmin wtailfoldnewer wtailfolddropold wtailsortnomax wtailremoved nocutoff zerorate noraisefrom pruneoff1 freshunchecked leaderclose leadernorstate" -- ./$(B)/test_replica --mutant @M@ @D@
 test-units-h3:
 	$(MUT) --name test_replica --list "rscommittedtrue rscommittedfalse nohardlink readgap cursoranyway tailoksealed closewait keepignored promotenocarry keptreplayed leaderkeptnosave applyholdsmu" -- ./$(B)/test_replica --mutant @M@ @D@
+	$(if $(filter Darwin,$(UNAME_S)),,TEST_REPLICA_BLOCK_ONLY=1 $(MUT) --name test_replica --rc 1 --grep 'BR: .*LOST' --list "doingnodirsync doingnoclear" -- ./$(B)/test_replica --mutant @M@ @D@) # case BR (needs crashfs): RSTATE calls a COMMIT done before its names are durable; `not begun` is not saved, and a second restart asks again
+	$(if $(filter Darwin,$(UNAME_S)),,TEST_REPLICA_BLOCK_ONLY=1 $(MUT) --name test_replica --rc 1 --grep 'BR: .*TWICE' --list "doingnosave doingfirst" -- ./$(B)/test_replica --mutant @M@ @D@) # and `done` not saved, or asked of the first part only
 test-units-h4:
 	$(MUT) --name test_replica --list "b0off leaderlinknosync notfoundsealed nosweep linkbyname leadernoprune nocutgen dropunheld rowsholdmu promotenoapplymu replicadropsfloor replaykeptearly" -- ./$(B)/test_replica --mutant @M@ @D@
 	TEST_REPLICA_ATOMIC_ONLY=1 $(MUT) --name test_replica --rc 1 --grep 'CHECK failed: atomic_load\(&r\.bad\)' --list "applysplit" -- ./$(B)/test_replica --mutant @M@ @D@ # case N: a row record made visible in two steps must be seen half
 test-units-h5:
+	TEST_REPLICA_ANSWERS=1 $(MUT) --name test_replica --rc 1 --grep '^LA: ' --list "onepoint answerheld batchanswer seenheld unloggedok" -- ./$(B)/test_replica --mutant @M@ @D@ # below min_isr only the answers wait, and with no lock; a write that logs nothing is judged like a read
+	TEST_REPLICA_MARKED=1 $(MUT) --name test_replica --rc 1 --grep '^(LM|LP): |CHECK failed' --list "leadposleft markedgoeson markedrc preparelate manifestrc dropflushrc commitsyncrc" -- ./$(B)/test_replica --mutant @M@ @D@ # what a leader does when a step after (or before) its marker fails
+	TEST_REPLICA_KEPT_ONLY=1 $(MUT) --name test_replica --rc 1 --grep '^(KU: |CHECK failed)' --list "leaderkeptunpub ropenskipcm" -- ./$(B)/test_replica --mutant @M@ @D@ # RSTATE.kept must not pass an unpublished COMMIT/COLD, and replica_open_log refuses one that does
 	$(MUT) --name test_replica --list "leaderpruneall notelate switchunattached freshunattached replicadropsfiles replaystartlog replaystarthigh replaystartunsaved replayleadnofloor replayopennone replayopennofloor roseqtails roonetail ropendropflush droplatesave" -- ./$(B)/test_replica --mutant @M@ @D@
 test-units-i:
 	$(if $(filter Darwin,$(UNAME_S)),,./$(B)/test_crashfs_old $(CURDIR)/$(B)/libcrashfs.so $(SCRATCH))
 	./$(B)/test_feedstore $(SCRATCH)
-	$(MUT) --name test_feedstore --rc 1 --grep 'renamed before its data was synced' --list "noseal" -- ./$(B)/test_feedstore --mutant @M@ @D@ # a replayed segment renamed without its fdatasync must fail it
+	$(MUT) --name test_feedstore --rc 1 --grep 'renamed before its data was synced' --list "noseal" -- env TSDB_ONDISK_MUTANT=nosync ./$(B)/test_feedstore --mutant @M@ @D@ # a replayed segment renamed without its fdatasync must fail it (nor the sync at the open's start, which hides it)
 	$(MUT) --name test_feedstore --rc 1 --grep 'removed before the floor was durable' --list "latefloor" -- ./$(B)/test_feedstore --mutant @M@ @D@ # the cleaner's floor set after its unlinks must fail it
+	$(MUT) --name test_feedstore --rc 1 --grep 'OLD FEED ID KEPT' --list "earlyready" -- ./$(B)/test_feedstore --mutant @M@ @D@ # a refused open that writes FNO at its close must fail it
+	./$(B)/test_feed $(SCRATCH) # the change feed read back (F2, F3): its events rebuild what tsdb holds, at every power loss too
+	$(MUT) --name test_feed --rc 1 --grep 'CHECK failed' --list "nolink" -- env TSDB_FEED_ONLY=events ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'status == TSDB_ERR_FEED_RESET' --list "nocheck noid" -- env TSDB_FEED_ONLY=positions ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'SHOWN BEFORE DURABLE' --list "notdurable" -- env TSDB_FEED_ONLY=edges ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'SEGMENT LEFT EARLY' --list "noreread" -- env TSDB_FEED_ONLY=edges ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'NEITHER COPIED NOR FOLLOWED' --list "nowearly" -- env TSDB_FEED_ONLY=copy ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'A RECORD CUT SHORT' --list "turn" -- env TSDB_FEED_ONLY=volumes ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'ONE KEEPS THE TURN' --list "hog" -- env TSDB_FEED_ONLY=volumes ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'A VOLUME BEGUN SILENTLY' --list "unknownnow" -- env TSDB_FEED_ONLY=volumes ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'A LOST MARKER NOT TOLD' --list "relogsame" -- env TSDB_FEED_ONLY=volumes ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'ROWS UNDER TWO NUMBERS' --list "reloglate" -- env TSDB_FEED_ONLY=volumes ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'A POSITION WITHOUT ITS CHECK' --list "novcheck" -- env TSDB_FEED_ONLY=volumes ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'GONE THOUGH NOTHING' --list "latefirst" -- env TSDB_FEED_ONLY=volumes ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'LINKS FOR EVER' --list "noseal" -- env TSDB_FEED_ONLY=bounds ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'MORE REMOVED THAN ASKED' --list "linkscached" -- env TSDB_FEED_ONLY=bounds ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'THE OTHERS PAID' --list "gonecounted" -- env TSDB_FEED_ONLY=bounds ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'AN EMPTY SEGMENT KEPT' --list "keepempty" -- env TSDB_FEED_ONLY=empty ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'HALF A WRITE TAKEN FOR ALL OF IT' --list "endgroup" -- env TSDB_FEED_ONLY=edges ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'GAP NOT TOLD' --list "nofloor" -- env TSDB_FEED_ONLY=edges ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'FEED DIFFERS' --list "norecover intentearly nodropredo dropall" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'again before operation [0-9]* of the next open: .* DIFFERS' --list "sealfirst" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'LIMIT DIFFERS' --list "noretredo" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'COMMIT TWICE' --list "twice" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'STRAY LINK' --list "noorphans" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'STRAY LINK' --list "segmentfirst" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=cleaner ./$(B)/test_feed --mutant @M@ @D@
+	$(MUT) --name test_feed --rc 1 --grep 'OPEN FAILED' --list "linkless" -- env TSDB_FEED_JOBS=2 TSDB_FEED_ONLY=power ./$(B)/test_feed --mutant @M@ @D@
 	./$(B)/test_crafted $(SCRATCH)
 	./$(B)/test_gindex $(SCRATCH)
 	./$(B)/test_flush_tail
@@ -743,25 +838,33 @@ test-units-b2:
 test-units-b3:
 	./$(B)/test_ecswap $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_ecswap --list "swapearly swappartial swapnodirsync swapnodropcheck swapnolisted swapnofailcheck swapnostats swapmanifestrc swapbackongone swaplostsettled swaploggedgc" -- ./$(B)/test_ecswap --quick --mutant @M@ @D@) # each planted bug must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_ecswap --grep 'ANOTHER FILE PUBLISHED' --list "overwrite" -- ./$(B)/test_ecswap --quick --mutant @M@ @D@) # another process's temporaries under the names in a settle's, a re-encode's or a cold apply's intent
 	./$(B)/test_ecunsettle $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_ecunsettle --list "unsettlenodecodecheck unsettlerank" -- ./$(B)/test_ecunsettle --quick --mutant @M@ @D@) # R15 r15-reverse: each planted bug must fail it
 	./$(B)/test_ecgc $(SCRATCH)
-	$(if $(EC_OBJ),$(MUT) --name test_ecgc --list "gcunlinkfirst gcunrefleak gcnohold sweeplive sweepinflight sweepforeign unlistednoop noretrytimer gcuncommitted gcnamedorphan gcsuspendignored holdatretire gcreplicanoop releasenomark" -- ./$(B)/test_ecgc --quick --mutant @M@ @D@) # each planted bug must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_ecgc --list "gcunlinkfirst gcunrefleak gcnohold sweeplive sweepinflight sweepforeign unlistednoop noretrytimer gcuncommitted gcnamedorphan gcsuspendignored holdatretire gcreplicanoop releasenomark gcnogiveup" -- ./$(B)/test_ecgc --quick --mutant @M@ @D@) # each planted bug must fail it
 test-units-b4:
 	./$(B)/test_settle $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "ecrankdown settlenocheck settletwopass settlebusy coarsewhole" -- ./$(B)/test_settle --quick --mutant @M@ @D@) # each planted bug must fail it
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "reencodedroptomb reencoderankdown reencodemarkunavail" -- ./$(B)/test_settle --quick --case reencode --mutant @M@ @D@) # R10 re-encode mutants must fail it
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "gcskipput gcskipindex gcskipopen gcskipelse gcskipswap gcskipdiscard gccommitted gcdouble" -- ./$(B)/test_settle --quick --case gcpaths --mutant @M@ @D@) # each failure path's handoff (int-h)
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "gcearly nullnosync syncfailgo" -- ./$(B)/test_settle --quick --case gcpower --mutant @M@ @D@) # the handoff after the directory sync, never on a failed engine
+	$(if $(EC_OBJ),$(MUT) --name test_settle --grep 'DROPPED ROWS BACK' --list "oldsettled" -- ./$(B)/test_settle --quick --case oldsettled --mutant @M@ @D@) # an older part's settled_ file under the name of a part that settles
+	$(if $(EC_OBJ),$(MUT) --name test_settle --grep 'OLD COPY UNDER THE INTENT' --list "oldsettled oldnosync" -- ./$(B)/test_settle --quick --case reencode --mutant @M@ @D@) # the same in a re-encode, and that file's removal not synced before the intent
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "nohaltstop" -- ./$(B)/test_settle --quick --case halt --mutant @M@ @D@) # a halt stops the settle
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "backoffhour" -- ./$(B)/test_settle --quick --case backoff --mutant @M@ @D@) # a transient refusal is retried in seconds, not an hour
+	$(if $(EC_OBJ),$(MUT) --name test_settle --grep "FAIL rebackoff" --list "reencodehour reencodenoforget" -- ./$(B)/test_settle --quick --case rebackoff --mutant @M@ @D@) # the same for a re-encode
+	$(if $(EC_OBJ),$(MUT) --name test_settle --grep "FAIL putstop" --list "putnogiveup" -- ./$(B)/test_settle --quick --case putstop --mutant @M@ @D@) # a stop ends the put its settle waits in
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "afterignored highnotoldest settledegraded" -- ./$(B)/test_settle --quick --case r15policy --mutant @M@ @D@) # R15 settle policy (tier_after_s, tier_high_pct, k'+m UP) must fail it
 test-units-b5:
 	./$(B)/test_eccold $(SCRATCH)
-	$(if $(EC_OBJ),$(MUT) --name test_eccold --list "cutnogate cutnowait ttlsettling cutnorotate fencekeyonly stripewaitfenced pposswapnone pposswapafter jrbarge degtwo degnoupcheck degnopositions noadmitprobe" -- ./$(B)/test_eccold --mutant @M@ @D@) # each planted bug of the leader's gate and cut must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_eccold --list "cutnogate cutnowait ttlsettling cutnorotate fencekeyonly stripewaitfenced pposswapnone pposswapafter jrbarge degtwo degnoupcheck degnopositions noadmitprobe salvageanswer" -- ./$(B)/test_eccold --mutant @M@ @D@) # each planted bug of the leader's gate and cut must fail it
 	./$(B)/test_ecapply $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_ecapply --list "recnodirsync v5nodirsync coldnoflushthrough ycold ecabovey" -- ./$(B)/test_ecapply --mutant @M@ @D@) # each planted bug of a replica's COLD apply must fail it (part 1 of 3)
-	$(if $(EC_OBJ),$(MUT) --name test_ecapply_digest --list "digestnocompare digestanyz digestnosupersede digestnocrcwalk digestrotmatches digestnojobremove" -- ./$(B)/test_ecapply --case digest --mutant @M@ @D@) # r8j: each planted bug of a replica's digest job must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_ecapply_sharedy --list "applyshared openshared dropshared droppending relink pendlate" -- ./$(B)/test_ecapply --case sharedy --mutant @M@ @D@) # a late part that two COLDs carry along
+	$(if $(EC_OBJ),$(MUT) --name test_ecapply --grep 'OLD COPY UNDER THE INTENT' --list "oldsettled" -- ./$(B)/test_ecapply --case recover --mutant @M@ @D@) # an older part's settled_ file under an own part's name
+	$(if $(EC_OBJ),$(MUT) --name test_ecapply_digest --list "digestnocompare digestanyz digestnosupersede digestnocrcwalk digestrotmatches digestnojobremove keepnoclock" -- ./$(B)/test_ecapply --case digest --mutant @M@ @D@) # r8j: each planted bug of a replica's digest job must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_ecapply_jobsweep --grep 'was not written: No such file' --list "digestnotready" -- ./$(B)/test_ecapply --case jobsweep --mutant @M@ @D@) # a digest job written before the listing that removes leftover .tmp files
 	$(if $(EC_OBJ),$(MUT) --name test_ecapply_digestpower --list "digestjobnosync" -- ./$(B)/test_ecapply --case digestpower --mutant @M@ @D@) # r8j: the job file written without its fdatasync must fail it
 test-units-b8:
 	$(if $(EC_OBJ),$(MUT) --name test_ecapply --list "pposignored leaderswapnors pposafterswap mergekept notfoundzero noorder" -- ./$(B)/test_ecapply --mutant @M@ @D@) # each planted bug of a replica's COLD apply must fail it (part 2 of 3)
@@ -824,24 +927,25 @@ test-meta-1 test-meta-2: test-meta-%: $(B)/test_meta
 # none, or in two, fails tests/check_ci_groups.sh; test_cluster with no names runs them all, in one process, in the
 # table's order: `make test-meta` does not, it runs these)
 CLUSTER_SCEN_1 := secret relay initcrash dirsync exitthreads install reseed torn rebase slowinstall ids watch stall witness users \
-    login userimport userstale userpromote userreplay userlease flags hbsections retired feed syncrace power \
+    login userimport userstale userpromote userreplay voterreplay userlease flags hbsections retired feed syncrace power killpower \
     powersnap life copyback voterstale snapmove dirsyncshared installshared powervote pendshared copyfault volumes \
-    volrefuse snapversion links fwdlinks replicate replindet replfail replflip replepoch repldesc drvcheck replmeta replbulk failover failoverhb failoverkeep fencecrash \
+    volrefuse snapversion links fwdlinks replicate replindet replfail replflip replepoch repldesc drvcheck replmeta replbulk failover failoverhb failoverkeep manyepochs fencecrash \
     promotecrash deposecrash pause promoteslow openread openreadlead
-CLUSTER_SCEN_2 := jointpause loopstall leasestale resign refused cut cuthold deposetail readdepose oneway oneway2 cutstuck manystuck \
-    noowner forcestale isr topology copyhold movedself route forward fwdseries fwdseriesstrict fwdlease fwddepose \
-    fwdload fwdqcap viabench ccstress minisr closegone writersync shipstall keepcap snapxfer snaplarge snapnospace \
+CLUSTER_SCEN_2 := jointpause loopstall leasestale staleraft resign refused cut cuthold deadshrink deposetail lateappend readdepose oneway oneway2 grantlate leaseterm leadlate faultback faultraft ownlease downlease oldfault cutstuck silentlead openlease openfeed openspin openspin2 openspin3 manystuck \
+    noowner forcedepoch forceheld forcedown forceback forcestale isr topology copyhold movedself route forward fwdseries fwdseriesstrict fwdlease fwddepose \
+    fwdload fwdqcap viabench ccstress minisr minisrconv closegone writersync shipstall keepcap snapxfer snaplarge snapnospace \
     snapbusy snapsrckill snaplost snapstall rejoin rejoinsteady rejoinslow tickwall rejoinlate keepfloor \
-    reopenhold backpressure stallstop inboxshared idleseal chunksrv ecadd margins copycaught
-CLUSTER_SCEN_3 := ecbasic ecopendown ecslow ec16 ec8 ecgc ecdegraded unsettle reencode reencodesum redund r4stubs r9stubs opening failgasp faultreason addreplica setnext addswitch removereplica removeindex removedown setstale setchurn resetlost \
+    reopenhold promoteunstaged idxoom promotefail ackstale backpressure stallstop inboxshared idleseal chunksrv ecadd margins copycaught
+CLUSTER_SCEN_3 := ecbasic ecopendown ecdepose ecslow ec16 ec8 ecgc ecdegraded unsettle reencode reencodesum redund r4stubs r9stubs opening failgasp faultreason addreplica setnext addswitch removereplica removeindex removedown setstale setchurn resetlost setcutoff \
     volcmd transfer transferslow transferlag transferhold transfergrant transferadmin transferstale \
     transfermarkers transferkill transferraftkill transferraftdrain balance balancetwo balancecut balancehb \
-    snapcatch snaprefused snapkill snappower snapfence snapdiverged addsnap classfailover removesnap move movelag \
-    moveleader moverep0 moveraft movekill movecancel moveold ackdurable writerfail writerfailq diverged \
+    snapcatch snaprefused snapkill snappower snapfence snapdiverged divergeack divergeheld divergeset divergefence refusedfence snaprefusedack addsnap classfailover removesnap removeinst removeagain move movelag \
+    moveleader moverep0 moveraft movekill movecancel moveforget movecanceldead movecancelfault movefault resetfault badserver movedamaged movethirddead movethirdfault movethirddamaged movelastgood movelastmin movelastdrain movecanceldrain movelastout movedrainmin movedrainthird moveoutmin \
+    movecancelmin movecancelforce moveresumeleave moveresume1 movecancelleave moveresetleave moveleadflap moveprefflap moveold ackdurable writerfail writerfailq writerfailcommit diverged \
     writerdepose lease hungloop leasedown leasequorum hardslot repcheck rdma openfast
 CLUSTER_SCEN_4 := outtimer outback outguard outhold outopening outfailstop replfault pace downkeep downbudget holdkeep outmove ecout metrics progress full fullnonisr shipdown ecrebuild ecwhole \
     nodehold nodeout nodedrain nodereplace nodedestroyed posmove youngscrub youngfault hooks scrubheal scrub scrubrepair ecback ecbackempty ecbackgc disks twodisks placeclass diskstall diskeio diskout \
-    ecbackduring ecbackafterwhole logbackduring hddadd settings diskfill posbalance adopt salvage compat upgrade prepare preparequorum statever clock backup backup2 backupconv restore restorecopy restore2 restoreec salvagebackup storagegw clusterui iostat coordinator
+    ecbackduring ecbackafterwhole logbackduring gonetarget hddadd settings diskfill posbalance adopt salvage compat upgrade prepare preparequorum statever clock backup backup2 backupconv convstop restore restorecopy restore2 restoreec salvagebackup storagegw clusterui iostat coordinator
 # the planted bugs of the hooks scenario (heal harness): each must fail it, in the group that runs it
 HOOKS_RUN = env $(1) CRASHFS_SO=$(B)/libcrashfs.so TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb TSDBC_BENCH=$(B)/tsdbc-bench ./$(B)/test_cluster $(SCRATCH) hooks
 test-cluster-1 test-cluster-2 test-cluster-3 test-cluster-4: test-cluster-%: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO) $(if $(filter Darwin,$(UNAME_S)),,$(B)/liboutagefs.so)
@@ -852,24 +956,24 @@ test-cluster-4: $(if $(filter 1,$(TSDB_TEST_HOOKS)),$(B)/tsdbd-l2)
 test-links: $(B)/test_peerlink $(B)/test_replwire $(B)/test_fwd $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_stagepool $(B)/test_place $(B)/sim_place $(B)/test_sfill $(B)/test_sreconcile $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat $(B)/tsdbd $(B)/tsdb
 	./$(B)/test_peerlink $(SCRATCH)
 	for c in header full; do ./$(B)/test_peerlink $(SCRATCH) --quick --check $$c --only $(PL_KINDS_TESTS) || exit 1; done # every link kind at the other check levels
-	$(MUT) --name test_peerlink --list "notag noseq nosalt checktype samesalt notranscript dialanytype notype halfcmp seq8 sharedsocket nobackpressure accauth uuid endhash nothrottle zstdsize chunkoff resumebound nokick stopjobs queuedasunsent kindshared lateclose nocredit inboxwait inboxdrop chunkfirst wbwritten pausedead kindbucket noready closefirst wnoshort nhandall donestatus statusneg updownleak noidcheck nocreditcheck helloignorever" -- ./$(B)/test_peerlink @D@ --quick --mutant @M@ # each planted bug must fail it
+	$(MUT) --name test_peerlink --list "notag noseq nosalt checktype samesalt notranscript dialanytype notype halfcmp seq8 sharedsocket nobackpressure accauth uuid endhash nothrottle zstdsize chunkoff resumebound nokick stopjobs queuedasunsent kindshared lateclose nocredit inboxwait inboxdrop chunkfirst wbwritten pausedead kindbucket noready closefirst wnoshort nhandall donestatus statusneg updownleak upstatleak noidcheck nocreditcheck helloignorever" -- ./$(B)/test_peerlink @D@ --quick --mutant @M@ # each planted bug must fail it
 	./$(B)/test_margins
 	$(MUT) --name test_margins --list "marginoff youngrep lostasdown sharedcopies corruptfirst jepsenlost" -- ./$(B)/test_margins --mutant @M@ # each planted bug must fail it
 	./$(B)/test_pout
-	$(MUT) --name test_pout --list "noguard guardunbounded holdignored openingunbounded failstopslow" -- ./$(B)/test_pout --mutant @M@ # each planted bug must fail it
+	$(MUT) --name test_pout --list "noguard guardunbounded holdignored openingunbounded failstopslow targetkept" -- ./$(B)/test_pout --mutant @M@ # each planted bug must fail it
 	./$(B)/test_pace $(SCRATCH)
 	$(MUT) --name test_pace --list "pacefifo nohalve" -- ./$(B)/test_pace --mutant @M@ @D@ # each planted bug must fail it
 	./$(B)/test_stagepool
-	$(MUT) --name test_stagepool --list "onepool nosignal drainactive nobytes nogive noexpire noclear" -- ./$(B)/test_stagepool --mutant @M@ # the planted bug must fail it
+	$(MUT) --name test_stagepool --list "onepool nosignal drainactive nobytes nogive noexpire noclear activeunlocked" -- ./$(B)/test_stagepool --mutant @M@ # the planted bug must fail it
 	./$(B)/test_place
-	$(MUT) --name test_place --list "orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive loghdd mixstripe placefull takebackwhole balanceunbounded" -- ./$(B)/test_place --mutant @M@ # each planted bug must fail it
+	$(MUT) --name test_place --list "orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive loghdd mixstripe placefull takebackwhole balanceunbounded deadtarget deadlearner faulttarget faultlearner badagain balancebad" -- ./$(B)/test_place --mutant @M@ # each planted bug must fail it
 	B=$(B) tests/sim_place.sh quick # the step-by-step checker over 200 honest and 200 --classes seeds plus every planted bug (seconds); place-soak and place-mutants run weekly (tools/weekly-gate.sh)
 	./$(B)/test_sfill $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_sfill --list "fillnocheck fillfewerk fillsurvivortrust wholeearly" -- ./$(B)/test_sfill --mutant @M@ @D@) # each planted bug must fail it
 	./$(B)/test_sreconcile $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_sreconcile --list "backfullcopy backskipmissing" -- ./$(B)/test_sreconcile --mutant @M@ @D@) # each planted bug must fail it
 	./$(B)/test_plrdma $(SCRATCH)
-	$(MUT) --name test_plrdma --list "writtencqe noctl ctlstorm pausectl nodrain unsigearly nocredit splitoff room crown norecvmark norearm anchorbyte settleready noauth keepqueue seqbump nobackoff noipoib cmnoauth cmnofallback nofailbyte failbytealways closenoeof nolook errasexit gonoeof gonobyte noheadroom" -- ./$(B)/test_plrdma @D@ --quick --mutant @M@ # each planted bug must fail it
+	$(MUT) --name test_plrdma --list "writtencqe noctl ctlstorm pausectl nodrain unsigearly nocredit splitoff room crown norecvmark norearm anchorbyte settleready noauth keepqueue seqbump nobackoff noipoib cmnoauth cmnofallback nofailbyte failbytealways closenoeof nolook errasexit gonoeof gonobyte noheadroom noshare noshrink shrinkcredit shrinklive oldquarter eagerredial sayall" -- ./$(B)/test_plrdma @D@ --quick --mutant @M@ # each planted bug must fail it
 	./$(B)/test_replwire
 	$(MUT) --name test_replwire --list "checknocmp checkshort" -- ./$(B)/test_replwire --mutant @M@ # each planted bug must fail it
 	./$(B)/test_clock
@@ -896,7 +1000,7 @@ test-meta-mutants-1 test-meta-mutants-2: test-meta-mutants-%: $(B)/test_meta_mut
 	tests/meta_mutants.sh --part $*/2 $(B)/test_meta_mut
 
 RDMAFAKE_ON := $(and $(filter 1,$(TSDB_TEST_HOOKS)),$(filter Linux,$(UNAME_S)))
-test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_filter $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_server $(B)/test_server_multi $(B)/test_auth $(B)/test_auth_ops $(B)/test_stats_net $(B)/test_hooks $(B)/test_stability $(B)/busguard-client $(B)/tsdbd $(B)/tsdb $(CRASHFS_SO) $(if $(RDMAFAKE_ON),$(B)/tsdbd-rdmafake)
+test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_filter $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_server $(B)/test_server_multi $(B)/test_server_qf $(B)/test_server_feed $(B)/test_auth $(B)/test_auth_ops $(B)/test_stats_net $(B)/test_hooks $(B)/test_stability $(B)/busguard-client $(B)/tsdbd $(B)/tsdb $(CRASHFS_SO) $(if $(RDMAFAKE_ON),$(B)/tsdbd-rdmafake)
 	TSDBD=$(TSDBD) ./$(B)/test_ports
 	./$(B)/test_client
 	./$(B)/test_client_rdma_fallback
@@ -905,6 +1009,8 @@ test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_filter $
 	for io in $(IO); do echo "== tsdbd --io $$io"; \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_server && \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_server_multi && \
+	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_server_qf $(SCRATCH) && \
+	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_server_feed $(SCRATCH) && \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_auth && \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_auth_ops && \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_readonly $(SCRATCH) && \
@@ -922,6 +1028,9 @@ test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_filter $
 	    currenamefirst mkdirnosync closehidesfail wfailok weioplain drainon nowake closenosync mkdirmid flushnocursor \
 	    flushcloserace parentdenied mkdirkeep" \
 	    -- ./$(B)/test_spool --crash --mutant @M@ @D@)
+	$(MUT) --name test_server_feed --rc 1 --grep 'CHECK failed|did not end|test_server_feed.c:' --list "norights staleauth nocap nocancel latepos nofirstpos nomidpos posgroup" -- env TSDBD=$(TSDBD) ./$(B)/test_server_feed @D@ --mutant @M@ # rights left out or stale, no cap, CANCEL ignored, a cursor past what a login that ended was refused, no position at the start, none between events
+	$(MUT) --name test_server_feed --rc 1 --grep 'they take no worker' --grep 'test_server_feed.c:|auth_harness.h:[0-9]+: tsdbc_connect_auth' --list "nopark" -- env TSDBD=$(TSDBD) ./$(B)/test_server_feed @D@ --mutant @M@ # streams that keep the workers: no stream opens in that test, or not even a login gets one
+	$(MUT) --name test_server_feed --rc 1 --grep 'A POSITION AFTER THE LOGIN ENDED' --list "earlypos" -- env TSDBD=$(TSDBD) ./$(B)/test_server_feed @D@ --mutant @M@ # the first positions sent before the login is looked at
 
 # the portability headers (macOS shims) are part of these tests and of the server
 $(B)/test_classes $(B)/test_damage $(B)/test_export $(B)/test_failstop $(B)/test_follow $(B)/test_group $(B)/test_sched \
@@ -1355,7 +1464,7 @@ $(B)/restore.o: server/restore.c server/restore.h server/cluster.h server/cluste
 $(B)/clockinfo.o: server/clockinfo.c server/clockinfo.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 # R14 (r14-report): cluster heartbeat-section and metrics registries (creport.o: no engine/repld deps; creport_drv.o: repld lag bridge)
-$(B)/creport.o: server/creport.c server/creport.h | $(B)
+$(B)/creport.o: server/creport.c src/internal.h server/creport.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 $(B)/creport_drv.o: server/creport.c server/creport.h server/repld_int.h server/replwire.h server/cluster.h server/meta.h src/repl.h src/replfile.h src/internal.h | $(B)
 	$(CC) $(CFLAGS) -DCREPORT_DRV_ONLY -Isrc -c -o $@ $<
@@ -1393,7 +1502,7 @@ $(B)/chunksrv.o: server/chunksrv.c server/chunksrv.h server/peerlink.h src/chunk
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 # the cold ops of a cluster ec volume over its stripe group (server/chunkpeer.h, r8f); no cluster calls (test_chunkpeer
 # links it with chunksrv.o)
-$(B)/chunkpeer.o: server/chunkpeer.c server/chunkpeer.h server/chunksrv.h src/coldops.h src/chunk.h src/eccold.h | $(B)
+$(B)/chunkpeer.o: server/chunkpeer.c src/internal.h server/chunkpeer.h server/chunksrv.h src/coldops.h src/chunk.h src/eccold.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 $(B)/chunksrv_cluster.o: server/chunksrv_cluster.c server/chunksrv.h server/creport.h server/disks.h server/peerlink.h server/cluster.h server/meta.h src/chunk.h src/chunkscrub.h src/chunkmove.h client/tsdb_crypto.h src/chunk_priv.h src/internal.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -Isrc/raft/compat -Iclient -c -o $@ $<
@@ -1411,7 +1520,7 @@ $(B)/replwire.o: server/replwire.c server/replwire.h src/repl.h $(PLCHECK_HDR) |
 R4_CL_HDR := server/cluster_int.h server/cluster.h server/meta.h
 $(B)/ctransfer.o: server/ctransfer.c $(R4_CL_HDR) | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
-$(B)/cmove.o: server/cmove.c $(R4_CL_HDR) | $(B)
+$(B)/cmove.o: server/cmove.c $(R4_CL_HDR) server/place.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 $(B)/cset.o: server/cset.c $(R4_CL_HDR) | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
@@ -1437,7 +1546,7 @@ $(B)/pace.o: server/pace.c server/pace.h src/compat.h | $(B)
 $(B)/test_stagepool: tests/test_stagepool.c server/stagepool.h $(B)/stagepool.o | $(B)
 	$(CC) $(CFLAGS) -Iserver -Isrc -o $@ $< $(B)/stagepool.o -lpthread
 stagepool-mutants: $(B)/test_stagepool
-	$(MUT) --name test_stagepool --list "onepool nosignal drainactive nobytes nogive noexpire noclear" -- ./$(B)/test_stagepool --mutant @M@
+	$(MUT) --name test_stagepool --list "onepool nosignal drainactive nobytes nogive noexpire noclear activeunlocked" -- ./$(B)/test_stagepool --mutant @M@
 $(B)/stagepool.o: server/stagepool.c server/stagepool.h src/compat.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 $(B)/cnode.o: server/cnode.c $(R4_CL_HDR) | $(B)
@@ -1459,7 +1568,7 @@ $(B)/sim_place: tests/sim_place.c $(R9_PLACE_HDR) $(B)/place.o $(B)/pout.o $(B)/
 $(B)/test_pout: tests/test_pout.c $(R9_PLACE_HDR) $(B)/pout.o $(B)/place.o $(B)/meta.o $(B)/repl.o $(B)/raft_compat.o | $(B)
 	$(CC) $(CFLAGS) -Iserver -Isrc -o $@ tests/test_pout.c $(B)/pout.o $(B)/place.o $(B)/meta.o $(B)/repl.o $(B)/raft_compat.o
 pout-mutants: $(B)/test_pout
-	$(MUT) --name test_pout --list "noguard guardunbounded holdignored openingunbounded failstopslow" -- ./$(B)/test_pout --mutant @M@
+	$(MUT) --name test_pout --list "noguard guardunbounded holdignored openingunbounded failstopslow targetkept" -- ./$(B)/test_pout --mutant @M@
 PLACE_SEEDS       ?= 10000
 PLACE_CLASS_SEEDS ?= 0
 PLACE_SOAK_HOURS  ?= 4
@@ -1496,17 +1605,28 @@ reconcile-mutants: $(B)/test_sreconcile $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	$(MUT) --name ecback --list "backfullcopy backskipmissing" -- env TSDB_SRECONCILE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ ecback
 # R9 placement and balancer unit tests (server/place.c, server/balance.c; tracks r9-plan, r9-balance)
-$(B)/test_place: tests/test_place.c $(R9_PLACE_HDR) $(B)/place.o $(B)/balance.o $(B)/meta.o $(B)/repl.o $(B)/raft_compat.o | $(B)
-	$(CC) $(CFLAGS) -Iserver -Isrc -o $@ tests/test_place.c $(B)/place.o $(B)/balance.o $(B)/meta.o $(B)/repl.o $(B)/raft_compat.o
+$(B)/test_place: tests/test_place.c $(R9_PLACE_HDR) $(B)/place.o $(B)/pout.o $(B)/balance.o $(B)/meta.o $(B)/repl.o $(B)/raft_compat.o | $(B)
+	$(CC) $(CFLAGS) -Iserver -Isrc -o $@ tests/test_place.c $(B)/place.o $(B)/pout.o $(B)/balance.o $(B)/meta.o $(B)/repl.o $(B)/raft_compat.o
 place-plan-mutants: $(B)/test_place
-	$(MUT) --name test_place --list "orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive loghdd mixstripe placefull takebackwhole balanceunbounded" -- ./$(B)/test_place --mutant @M@
-# R9 returning-server mutants (track r9-return; E28, §5.4): takebackwhole must fail ecbackafterwhole, partialdelnow must fail ecbackduring
+	$(MUT) --name test_place --list "orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive loghdd mixstripe placefull takebackwhole balanceunbounded deadtarget deadlearner faulttarget faultlearner badagain balancebad" -- ./$(B)/test_place --mutant @M@
+# R9 returning-server mutants (track r9-return; E28, §5.4): takebackwhole must fail ecbackafterwhole, partialdelnow must fail ecbackduring;
+# a server that dies for good while it fills a copy: targetkept, deadtarget and deadlearner must fail gonetarget; a copy
+# that fails while it is filled: faulttarget must fail movefault, faultlearner (a reset copy) resetfault;
+# badagain (the next copy goes to the same server again) badserver
 return-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	@$(if $(EC_OBJ),true,echo "return-mutants: this build has no erasure codec (NO_EC=1): ecbackduring/ecbackafterwhole skip, nothing to plant"; false)
 	$(MUT) --name return-whole --list "takebackwhole" -- env TSDB_PLACE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ ecbackafterwhole
 	$(MUT) --name return-partial --list "partialdelnow" -- env TSDB_PLACE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ ecbackduring
+	$(MUT) --name return-gone --list "targetkept deadtarget deadlearner" -- env TSDB_PLACE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ gonetarget
+	$(MUT) --name return-failed --list "faulttarget" -- env TSDB_PLACE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ movefault
+	$(MUT) --name return-reset --list "faultlearner" -- env TSDB_PLACE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ resetfault
+	$(MUT) --name return-bad --list "badagain" -- env TSDB_PLACE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ badserver
 # R9 operator ops mutants (server/cnode.c, track r9-ops): drainleaves must fail nodedrain, replaceclear must fail nodereplace
 ops-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
 	$(MUT) --name ops-drain --list "drainleaves" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ nodedrain
@@ -1554,10 +1674,12 @@ $(B)/test_meta_mut: tests/test_meta.c server/meta.c server/meta.h src/internal.h
 	$(CC) $(CFLAGS) -DMETA_MUTANTS -Isrc -Isrc/raft/compat -o $@ tests/test_meta.c server/meta.c $(B)/repl.o $(RAFT_OBJ) \
 	    $(B)/raft_raft_sim.o -lm
 # The Raft simulators for long: the copied core's own chaos runs and the metadata state machine under real cores,
-# META_SOAK_SEEDS seeds of META_SOAK_SECONDS virtual seconds from META_SOAK_FIRST (a failure names its seed).
+# META_SOAK_SEEDS seeds of META_SOAK_SECONDS virtual seconds from META_SOAK_FIRST (a failure names its seed), on
+# META_SOAK_JOBS processes at once (tests/meta_soak.sh; about 3 hours of CPU, 15 MB each).
 META_SOAK_SEEDS   ?= 5000
 META_SOAK_SECONDS ?= 30
 META_SOAK_FIRST   ?= 1000
+META_SOAK_JOBS    ?= $(shell nproc 2>/dev/null || echo 4)
 # tsdbd --cluster end to end: five servers, init, node add, a leader killed and restarted (the cluster thread polls:
 # one run covers both IO backends)
 # cvol_check.o opens a replica directory in-process (the engine's headers; test_cluster speaks the client's)
@@ -1576,16 +1698,17 @@ meta-mutants: $(B)/test_meta_mut
 # replicate, or ackdurable (power loss of the replicas) or writerfail (D13 on the writer), or repcheck (floor, unsure
 # REPL, admit check, fast path, a peer's cursor below what it acknowledged), or the ISR, keep, ship, backpressure, close and
 # rejoin scenarios (tests/repld_mutants.sh pins each to its FAIL line); hbnoclamp is not listed: no scenario delays a link yet
-repld-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb $(B)/libcrashfs.so
-	CRASHFS_SO=$(B)/libcrashfs.so TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb tests/repld_mutants.sh $(SCRATCH) commitbyleader floornotsaved ackbeforesync nodepose noquiesce floornottold \
+repld-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb $(B)/libcrashfs.so $(if $(filter Darwin,$(UNAME_S)),,$(B)/liboutagefs.so)
+	CRASHFS_SO=$(B)/libcrashfs.so $(if $(filter Darwin,$(UNAME_S)),,OUTAGEFS_LIB=$(B)/liboutagefs.so )TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb tests/repld_mutants.sh $(SCRATCH) commitbyleader floornotsaved ackbeforesync nodepose noquiesce floornottold \
 	    unsureignored admitnocheck nofastpath nocursorup commitpastremoved nominisr ackbelowminisr shipperfile nocap noseal \
-	    noinboxbound nospill keepignorespeers keepwritten nologstartcheck stopnodepose lateclock syncbyrep inboxwaitall shipnoisr fastride \
+	    noinboxbound nospill keepignorespeers keepwritten nologstartcheck histdrop stopnodepose lateclock syncbyrep inboxwaitall shipnoisr fastride \
 	    nojoinhold inboxstarve opennohold promotenone tickstretch stepcurrentonly stallcatchup keepunanswered fencenosync nomoved deposemoved demotestaleidx \
-	    refusedsilent divergeisr snapnoverify snapsamelink snapnospacecheck snapsrcpromoting snapnosrcmax snapsharedmax \
+	    refusedsilent feedbymgr divergeisr snapnoverify snapsamelink snapnospacecheck snapsrcpromoting snapnosrcmax snapsharedmax \
 	    snapnodonebits snapmakedown snapnowaitdone snapnostale snapnostall snapnosrcdown \
-	    snapstalekeep snapinstallstale snapservebeforeopen snapkeepdiverged snapsetnodefer snapclosekeep \
-	    snapdropafter snapnoendafter snapnofence snapdivlogend snapnoleftovers noenginepath installhbok replaystartlog nomsgcheck nometarefuse bulkframes \
-	    metafenceonly noepochbound nodescepoch nodesccmp checknocmp checkshort checklate downnocap keepafterout shipdead
+	    snapstalekeep snapinstallstale snapservebeforeopen snapkeepdiverged snapsetnodefer snapclosekeep removeinst unnamedonce \
+	    snapdropafter snapnoendafter snapnofence snapdivlogend snapdivold snapdeadepoch stampdeposed appendanyleader heldanyleader heldanymember heldnorecheck heldearly snapnoheld snapstopnostall snapsetfrozen stopfencemute refusedfencemute snaprefusedold minisrkept snapnoleftovers noenginepath installhbok replaystartlog nomsgcheck nometarefuse bulkframes \
+	    metafenceonly noepochbound nodescepoch nodesccmp checknocmp checkshort checklate downnocap keepafterout shipdead \
+	    promotekeepunstaged idxoomignore idxreadignore$(if $(EC_OBJ), promotefailedwriter) ackstalepeer
 # r9-retain: DOWN/held retention budget mutants (server/retain.c, server/repld.c; tests/repld_mutants.sh)
 retain-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb tests/repld_mutants.sh $(SCRATCH) downnocap keepafterout
@@ -1601,8 +1724,8 @@ statever-mutants: $(B)/test_statever $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
 	$(MUT) --name test_statever --list "nodeversionskip" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_statever @D@
 	$(MUT) --name statever --list "nodeversionskip" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ statever
 # R13 (r13-start) start checks and disk binding planted bugs in tsdbd (TSDB_DISKS_MUTANT), each must fail test_cluster disks
-disks-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
-	$(MUT) --name disks --list "nodevcheck classsilent missingasnew" -- env TSDB_DISKS_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+disks-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(CRASHFS_SO)
+	$(MUT) --name disks --list "nodevcheck classsilent missingasnew syncrefuses" -- env CRASHFS_SO=$(B)/libcrashfs.so TSDB_DISKS_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ disks
 # R13 (r13-fault) per-disk fault domain planted bugs (TSDB_DISKS_MUTANT), each must fail diskstall or diskeio
 diskfault-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(B)/liboutagefs.so
@@ -1639,7 +1762,7 @@ settings-mutants: $(B)/test_meta_mut $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(if
 	    TSDB_CLI=$(B)/tsdb $(if $(filter Darwin,$(UNAME_S)),,OUTAGEFS_LIB=$(B)/liboutagefs.so )./$(B)/test_cluster @D@ settings
 # R13 (r13-fill) per-disk fill marks, per-volume FULL scope, early retired release and merge hold mutants (TSDB_DISKS_MUTANT)
 diskfill-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
-	$(MUT) --name diskfill --uring --list "fullall fullmergeon$(if $(EC_OBJ), fullnorelease)" -- env TSDB_DISKS_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	$(MUT) --name diskfill --uring --list "waldecimal fullall fullmergeon$(if $(EC_OBJ), fullnorelease)" -- env TSDB_DISKS_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ diskfill
 
 # TIERS catalog, db_id binding, device isolation and crashfs mutants (src/tiers.c, src/volumes.c, tests/test_tiers.c)
@@ -1662,6 +1785,7 @@ tierscrub-mutants: $(B)/test_tierscrub $(B)/tsdb $(B)/tsdbd
 settle-policy-mutants: $(B)/test_settle
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "afterignored highnotoldest settledegraded" -- ./$(B)/test_settle --quick --case r15policy --mutant @M@ @D@)
 	$(if $(EC_OBJ),$(MUT) --name test_settle --list "backoffhour" -- ./$(B)/test_settle --quick --case backoff --mutant @M@ @D@)
+	$(if $(EC_OBJ),$(MUT) --name test_settle --grep "FAIL rebackoff" --list "reencodehour reencodenoforget" -- ./$(B)/test_settle --quick --case rebackoff --mutant @M@ @D@)
 
 # the replica set change mutants (server/rset.c, cvolset*.c, cset.c; tests/rset_mutants.sh pins each to its FAIL line)
 rset-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
@@ -1690,6 +1814,10 @@ clock-mutants: $(B)/test_clock $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 heal-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	$(MUT) --name heal --uring --list "healleader healbelowmin healrepeat" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ scrubheal
+	$(MUT) --name heal-move --uring --list "healskipmove" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ movedamaged
+	$(MUT) --name heal-third --uring --list "healwaitsmove" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ movethirddamaged
 # r8f + r8n: the chunk peer's planted bugs in tsdbd (server/chunkpeer.c TSDB_CHUNKPEER_MUTANT), each must fail
 # test_cluster ecbasic or ecslow (nosumcmp and delbeforegc in test_chunkpeer: MK_GC now handles cluster deletes)
 chunkpeer-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
@@ -1703,15 +1831,17 @@ ecgc-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	@$(if $(EC_OBJ),true,echo "ecgc-mutants: this build has no erasure codec (NO_EC=1): ecgc skips, nothing to plant"; false)
 	$(MUT) --name ecgc --list "gcsuspendignored gcreplicanoop" -- env TSDB_ECGC_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ ecgc
+	$(MUT) --name ecdepose --grep "a replica again only after" --list "listnograce" -- env TSDB_CHUNKSRV_MUTANT=@M@ \
+	    TSDB_ECGC_MUTANT=gcnogiveup TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ ecdepose # both remedies off
 # p3-cut: backup cut & EC GC backup-pin planted bugs (cutnolink, cutpastp, gcunderpin), each must fail test_bkcut
 .PHONY: bkcut-mutants
 bkcut-mutants: $(B)/test_bkcut
 	$(MUT) --name test_bkcut --list "cutnolink cutpastp" -- ./$(B)/test_bkcut --mutant @M@ @D@
 	$(if $(EC_OBJ),$(MUT) --name test_bkcut_ec --list "gcunderpin" -- ./$(B)/test_bkcut --mutant @M@ @D@)
-# p3-copy: backup target store planted bugs (manifestfirst, nosumcheck, skipbyname), each must fail test_bkstore
+# p3-copy: backup target store planted bugs (manifestfirst, nosumcheck, skipbyname, stoplate), each must fail test_bkstore
 .PHONY: bkstore-mutants
 bkstore-mutants: $(B)/test_bkstore
-	$(MUT) --name test_bkstore --list "manifestfirst nosumcheck skipbyname" -- ./$(B)/test_bkstore --mutant @M@ @D@
+	$(MUT) --name test_bkstore --list "manifestfirst nosumcheck skipbyname stoplate" -- ./$(B)/test_bkstore --mutant @M@ @D@
 # p2-bkexp: offline backup export planted bug (bkexppastp), must fail test_bkexport
 .PHONY: bkexport-mutants
 bkexport-mutants: $(B)/test_bkexport
@@ -1740,13 +1870,16 @@ salvage-backup-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	@$(if $(EC_OBJ),true,echo "salvage-backup-mutants: this build has no erasure codec (NO_EC=1): salvagebackup skips, nothing to plant"; false)
 	$(MUT) --name salvage-overwrite --list "salvageoverwrite" -- env TSDB_SALVAGE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb $(if $(filter /%,$(B)),,$(CURDIR)/)$(B)/test_cluster @D@ salvagebackup
-# r14-salvage: node destroyed (salvageheard) and volume salvage (salvagenotlost) planted bugs must fail test_cluster salvage
+# r14-salvage: planted bugs of node destroyed (salvageheard), of volume salvage (salvagenotlost) and of a server's stop
+# during one (salvagestop) must fail test_cluster salvage
 .PHONY: salvage-mutants
 salvage-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	@$(if $(EC_OBJ),true,echo "salvage-mutants: this build has no erasure codec (NO_EC=1): salvage skips, nothing to plant"; false)
 	$(MUT) --name salvage-heard --list "salvageheard" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ salvage
 	$(MUT) --name salvage-notlost --list "salvagenotlost" -- env TSDB_SALVAGE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ salvage
+	$(MUT) --name salvage-stop --grep 'does not stop' --list "salvagestop" -- env TSDB_CVOL_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ salvage
 # r10-unsettle: cluster MK_UNSETTLE planted bugs in tsdbd (TSDB_ECUNSETTLE_MUTANT), each must fail test_cluster unsettle
 .PHONY: unsettle-mutants
@@ -1768,6 +1901,8 @@ redund-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	@$(if $(EC_OBJ),true,echo "redund-mutants: this build has no erasure codec (NO_EC=1): redund skips, nothing to plant"; false)
 	$(MUT) --name redund --list "dropearly shrinkfirst" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ redund
+	$(MUT) --name convstop --grep 'does not stop' --list "convstop" -- env TSDB_CHUNKPEER_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ convstop
 # p3-orch: Raft-leader backup orchestrator planted bug (donebeforeall), must fail test_cluster backup
 backup-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	$(MUT) --name backup --list "donebeforeall" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd \
@@ -1791,7 +1926,7 @@ copy-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 fwd-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb TEST_CLUSTER=$(B)/test_cluster tests/fwd_mutants.sh $(SCRATCH)
 meta-soak: $(B)/test_meta
-	./$(B)/test_meta $(SCRATCH) --seeds $(META_SOAK_SEEDS) --seconds $(META_SOAK_SECONDS) --first $(META_SOAK_FIRST)
+	B=$(B) tests/meta_soak.sh $(META_SOAK_SEEDS) $(META_SOAK_SECONDS) $(META_SOAK_FIRST) $(META_SOAK_JOBS) $(SCRATCH)
 
 # R4's files beside the replication driver and the volume manager (server/repld_int.h, cvolset.h, snapinst.h): stubs
 # until r4-xferlink, r4-xferinst, r4-setchg, r4-transfer fill them; compiled with repld.c wherever it is (and so is
@@ -1817,6 +1952,9 @@ $(B)/cluster_ui.o: server/cluster_ui.c server/cluster_ui.h $(B)/cluster_ui_html.
 	$(CC) $(CFLAGS) -I$(B) -Iserver -c -o $@ $<
 TSDBD_SRC := $(CP_SRC) server/tls.h server/cluster_ui.h server/chunkpeer.h server/csalvage.h server/chunkrepair.h server/sfill.h server/sreconcile.h server/place.h $(R4_SRC) $(R4_HDR) server/cbackup.h server/bkcopy.h server/scrubd.h server/stagepool.h server/clockinfo.h server/creport.h server/disks.h server/fwd.h server/fwdreq.h server/peerlink.h server/plrdma.h server/tsdbd_keys.h server/tsdbd_hooks.h tools/cfg.h server/tsdbd.c server/stbuf.h server/metrics.c server/metrics.h server/auth.c server/auth.h server/tenants.c server/tenants.h server/users.h \
              server/cluster.h server/restore.h server/cvol.h server/cvol.c server/cvolfs.h server/cvolfs.c server/statever.h server/repld.h server/repld.c server/replwire.h src/cvol.h src/replica.h src/repl.h src/replfile.h src/tiers.h src/tier.h src/tierfill.h src/settle.h src/bkrenc.h src/compat_triple.h server/meta.h server/domains.h server/epoll_compat.h include/tsdb_protocol.h include/tsdb_wire.h client/tsdb_pack.h client/tsdb_crypto.h
+# every header of the engine and the server: tsdbd's objects reach into struct eng, and one left with the old layout after a change
+# reads the wrong fields without a word from the compiler (tests/check_header_deps.py)
+TSDBD_SRC += $(wildcard src/*.h include/*.h server/*.h)
 TSDBD_CORE_SRCS := server/tsdbd.c server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC)
 TSDBD_CORE_OBJS := $(patsubst server/%.c,$(B)/tsdbd_core_%.o,$(TSDBD_CORE_SRCS))
 $(B)/tsdbd_core_%.o: server/%.c $(TSDBD_SRC) | $(B)
@@ -2057,6 +2195,12 @@ $(B)/test_out_send: tests/test_out_send.c $(TSDBD_SRC) $(B)/tls.o $(B)/cluster_u
                     $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
 	$(CC) $(CFLAGS) -DTSDBD_NO_URING -o $@ $< server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) $(B)/tls.o $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o \
 	    $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS)
+
+$(B)/test_server_qf: tests/test_server_qf.c tests/harness.h $(CLIB) $(LIB)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(LIB) $(LDLIBS)
+
+$(B)/test_server_feed: tests/test_server_feed.c tests/harness.h tests/auth_harness.h $(CLIB) $(LIB)
+	$(CC) $(CFLAGS) -Iclient -Iserver -o $@ $< $(CLIB) $(LIB) $(LDLIBS)
 
 $(B)/test_server_multi: tests/test_server_multi.c tests/harness.h $(CLIB)
 	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(LDLIBS)
@@ -2342,6 +2486,9 @@ $(B)/test_twa: tests/test_twa.c $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
 
 $(B)/test_spread: tests/test_spread.c src/internal.h src/ext80.h $(LIB)
+	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+
+$(B)/test_qfeatures: tests/test_qfeatures.c src/internal.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
 $(B)/test_limits: tests/test_limits.c $(LIB)
@@ -2699,6 +2846,12 @@ jepsen-selftest-3:
 	tests/jepsen/expect.sh valid 'a shim slow to write its mark (an empty name read as a file the server must stop on) made an honest eio run fail' \
 	    env CRASHFS_EIO_ONLY=tmp_ CRASHFS_MARK_SLOW_MS=300 ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis eio --seconds 20 \
 	    --crashfs $(B)/libcrashfs.so || exit 1; \
+	tests/jepsen/expect.sh valid 'an EIO on CLOCK, which stops no server by design (retention waits for the next store), was called a violation' \
+	    env CRASHFS_EIO_ONLY=CLOCK ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis eio --seconds 30 \
+	    --crashfs $(B)/libcrashfs.so || exit 1; \
+	tests/jepsen/expect.sh valid 'an EIO on CLOCK, after which tsdb goes on by design, was called a missing fail-stop (or the shim never failed CLOCK)' \
+	    env CRASHFS_EIO_ONLY=CLOCK ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis eio --seconds 30 \
+	    --crashfs $(B)/libcrashfs.so || exit 1; \
 	tests/jepsen/expect.sh violation 'it is hung' 'a server that hangs after a power pull (it went unnoticed or was counted as a pull)' \
 	    env JEPSEN_TSDBD=tests/jepsen/hang-tsdbd.sh timeout 300 ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis power \
 	    --seconds 20 --crashfs $(B)/libcrashfs.so || exit 1; \
@@ -2718,6 +2871,10 @@ jepsen-selftest-3:
 	    --outagefs $(B)/liboutagefs.so 2>&1); rc=$$?; \
 	    if [ $$rc -ne 0 ] || ! echo "$$out" | grep -q '^outage heals: [1-9][0-9]*, [0-9]* judged .*, 0 not judged$$'; then \
 	        echo "jepsen-selftest: an outage run left a heal unjudged, or did not say how many (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \
+	tests/jepsen/expect.sh valid 'the 60 s that tsdbd holds a flapping domain down made an honest outage nemesis look idle' \
+	    ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis outage --seconds 120 --seed 723 --outagefs $(B)/liboutagefs.so || exit 1; \
+	tests/jepsen/expect.sh gate 'was idle' 'an outage nemesis that works once and sleeps' ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest \
+	    --nemesis outage --seconds 40 --outagefs $(B)/liboutagefs.so --mutant-nemesis once || exit 1; \
 	printf '%s\n' 'tsdb: [100.500] storage domain /d/vola: a write probe took 900 ms (more than 400 ms): x' \
 	    'tsdb: [140.250] storage domain /d/volb: a write probe took 3000 ms (more than 400 ms): x' \
 	    'tsdb: [150.750] storage domain /d/vola: a write probe took 700 ms (more than 400 ms): x' \
@@ -3250,14 +3407,14 @@ jepsen-cluster-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashf
 # against the normal tsdbd: a short run of the kill, partition and pause nemeses (JEPSEN_SANITIZE_SECONDS). The objects
 # of the sanitized builds go to build-jc-tsan/ and build-jc-asan/.
 JEPSEN_SANITIZE_SECONDS ?= 45
-jepsen-cluster-sanitized: $(B)/tsdbd
+jepsen-cluster-sanitized: $(B)/tsdbd $(B)/tsdb
 	$(MAKE) B=build-jc-tsan ARCH= CFLAGS="-O1 -g -fsanitize=thread -fno-omit-frame-pointer" LDFLAGS="-fsanitize=thread" \
 	    build-jc-tsan/jepsen_cluster
 	$(MAKE) B=build-jc-asan ARCH= CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
 	    LDFLAGS="-fsanitize=address,undefined" build-jc-asan/jepsen_cluster
 	@set -e; for k in tsan asan; do \
 	    out=$$(TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1 \
-	        TSDBD=./$(B)/tsdbd ./build-jc-$$k/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR)-$$k --nemesis kill,partition,pause \
+	        TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb ./build-jc-$$k/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR)-$$k --nemesis kill,partition,pause \
 	        --seconds $(JEPSEN_SANITIZE_SECONDS) 2>&1) && rc=0 || rc=$$?; \
 	    if [ $$rc -ne 0 ] || echo "$$out" | grep -qE 'WARNING: ThreadSanitizer|ERROR: AddressSanitizer|runtime error'; then \
 	        echo "jepsen-cluster-sanitized ($$k): rc $$rc"; echo "$$out" | tail -n 40; exit 1; fi; \
@@ -3389,9 +3546,12 @@ check-site:
 test: test-gate-lists
 test-gate-lists:
 	tests/test_gate_lists.sh $(SCRATCH)
+	tests/rewind_mutants.sh --sites
+	python3 tests/integration/mutate.py --check
 test: test-gate-rules
 test-gate-rules:
 	tests/test_gate_rules.sh $(SCRATCH)
+	TMPDIR=$(SCRATCH) tests/test_meta_soak.sh
 
 test: test-release
 test-release:
@@ -3404,6 +3564,14 @@ test-release:
 test: test-ci-why
 test-ci-why:
 	tests/test_ci_why.sh
+
+# Every object that includes src/internal.h is compiled again when it changes: an object of tsdbd with the struct eng of
+# yesterday links, starts and reads the wrong fields. Half a second.
+test: check-header-deps
+.PHONY: check-header-deps
+check-header-deps:
+	python3 -I tests/check_header_deps.py --selftest
+	MAKE="$(MAKE)" python3 -I tests/check_header_deps.py $(B) $(B)/tsdbd $(B)/tsdb $(B)/test_cluster $(B)/test_chunkpeer
 
 # No atomic member under 8 bytes shares an 8-byte word with a plain member, in any struct or union of these binaries
 # (tests/check_atomic_words.py over their DWARF, with binutils' readelf): GCC 13 and 14 tested two plain bools beside the

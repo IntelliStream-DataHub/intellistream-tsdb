@@ -21,6 +21,7 @@ import ai.intellistream.tsdb.SummaryPolicy;
 import ai.intellistream.tsdb.SummaryRule;
 import ai.intellistream.tsdb.TsdbClient;
 import ai.intellistream.tsdb.TsdbException;
+import ai.intellistream.tsdb.ValueFilter;
 import ai.intellistream.tsdb.ValuePoints;
 import ai.intellistream.tsdb.ValueType;
 import ai.intellistream.tsdb.ValuesConsumer;
@@ -1700,7 +1701,7 @@ public final class NativeTsdbClient implements AutoCloseable {
      * @param start inclusive start timestamp (ms)
      * @param end exclusive end timestamp (ms)
      * @param stepMs bucket width in ms ({@code 0} for one bucket over the whole range)
-     * @param queryOpts order, limit, and approximate summary options
+     * @param queryOpts order, limit, approximate summary options and a filter on the value
      * @return list of buckets
      * @throws TsdbException on server or transport error
      */
@@ -1709,7 +1710,7 @@ public final class NativeTsdbClient implements AutoCloseable {
         Objects.requireNonNull(queryOpts, "queryOpts");
         MemorySegment h = enterHandle();
         try {
-            MemorySegment cOpts = fillQueryOpts(queryOpts.order(), queryOpts.limit(), queryOpts.flags());
+            MemorySegment cOpts = fillQueryOpts(queryOpts);
             outPtr.set(PTR, 0, MemorySegment.NULL);
             outSize.set(SIZE_T, 0, 0L);
             int rc;
@@ -1763,7 +1764,7 @@ public final class NativeTsdbClient implements AutoCloseable {
      * @param start inclusive start timestamp (ms)
      * @param end exclusive end timestamp (ms)
      * @param group calendar grouping
-     * @param queryOpts order, limit, and approximate summary options
+     * @param queryOpts order, limit, approximate summary options and a filter on the value
      * @return list of buckets
      * @throws TsdbException on server or transport error
      */
@@ -1773,7 +1774,7 @@ public final class NativeTsdbClient implements AutoCloseable {
         Objects.requireNonNull(queryOpts, "queryOpts");
         MemorySegment h = enterHandle();
         try {
-            MemorySegment cOpts = fillQueryOpts(queryOpts.order(), queryOpts.limit(), queryOpts.flags());
+            MemorySegment cOpts = fillQueryOpts(queryOpts);
             outPtr.set(PTR, 0, MemorySegment.NULL);
             outSize.set(SIZE_T, 0, 0L);
             int rc;
@@ -2609,20 +2610,26 @@ public final class NativeTsdbClient implements AutoCloseable {
     }
 
     private MemorySegment fillQueryOpts(Order order, long limit) {
-        return fillQueryOpts(order, limit, 0);
+        return fillQueryOpts(new QueryOptions(order, limit));
     }
 
-    private MemorySegment fillQueryOpts(Order order, long limit, int flags) {
-        Objects.requireNonNull(order, "order");
-        if (limit < 0)
-            throw new IllegalArgumentException("negative limit: " + limit);
-        if (order == Order.ASC && limit == 0 && flags == 0)
+    /** The options for one call in the reused struct, or NULL for the defaults. */
+    private MemorySegment fillQueryOpts(QueryOptions q) {
+        ValueFilter f = q.filter();
+        if (q.order() == Order.ASC && q.limit() == 0 && q.flags() == 0 && f == null)
             return MemorySegment.NULL;
-        queryOpts.set(JAVA_INT, 0, order == Order.DESC ? 1 : 0);
-        queryOpts.set(JAVA_INT, 4, 0);
-        queryOpts.set(SIZE_T, 8, limit);
-        queryOpts.set(JAVA_INT, 16, flags);
-        queryOpts.set(JAVA_INT, 20, 0);
+        queryOpts.fill((byte) 0); /* the filter of the call before must not stay */
+        queryOpts.set(JAVA_INT, 0, q.order() == Order.DESC ? 1 : 0);
+        queryOpts.set(SIZE_T, 8, q.limit());
+        queryOpts.set(JAVA_INT, 16, q.flags());
+        if (f != null) {
+            long at = NativeClientLib.offset(QUERY_OPTS, "filter");
+            queryOpts.set(JAVA_INT, at, f.exact() ? 2 : 1); /* TSDB_FILTER_INT, TSDB_FILTER_FLOAT */
+            queryOpts.set(JAVA_DOUBLE, at + 8, f.min());
+            queryOpts.set(JAVA_DOUBLE, at + 16, f.max());
+            queryOpts.set(JAVA_LONG, at + 24, f.imin());
+            queryOpts.set(JAVA_LONG, at + 32, f.imax());
+        }
         return queryOpts;
     }
 

@@ -84,9 +84,22 @@ int replfile_load(int dirfd, struct replfile **out, struct replfile_state *st, b
 /* Stores *st in the older slot and fdatasyncs it (`sync` of create/load is not kept: a save always syncs). Returns 0
  * only once the state is durable. TSDB_ERR_IO: the write or the sync failed, which is fail-stop for the caller; the
  * handle refuses every later save with TSDB_ERR_IO. TSDB_ERR_INVALID: nothing written (identity changed, a value went
- * back, led above fence, a history epoch above fence, log_start - 1 above floor, a history that does not fit: the entries wholly below position log_start - 1 are dropped from the stored copy first, and
- * if more than REPLFILE_MAX_HIST remain the save is refused). */
+ * back, led above fence, a history epoch above fence, log_start - 1 above floor, a history out of order).
+ * A history that does not fit: the entries wholly below position log_start - 1 are left out of the stored copy first,
+ * then the newest: those are epochs that begin inside the retained log, where each has a segment of its own that names
+ * it (replfile_history). They stay there only as long as those segments do: see replfile_hist_end. */
 int replfile_save(struct replfile *rf, const struct replfile_state *st);
+/* The last position whose epoch the stored copy of *st's history tells for sure: UINT64_MAX while all of it fits. The
+ * log may be removed up to there and no further before the next save: with the segments of the epochs that did not fit
+ * gone too, an open would take a position below its log start for one of an older epoch. */
+uint64_t replfile_hist_end(const struct replfile_state *st);
+/* The epoch history of a log at its open: what REPL says of the positions below the first epoch the segments name, then
+ * the segments' own (segs: one entry per epoch that a segment's number names, at its first position; ascending).
+ * REPL's entries that start beyond log_end are left out: REPL was saved with the epoch before the epoch's first record
+ * was synced, and the power went in between (or the record was cut, and REPL not saved again). The core refuses a
+ * history beyond its log, so such an entry kept the volume closed at every start. *out is malloc'd (NULL when empty). */
+int replfile_history(const struct replfile_state *st, const struct repl_epoch *segs, uint32_t nsegs, uint64_t log_end,
+                     struct repl_epoch **out, uint32_t *nout);
 /* The generation of the slot last read or written (tests). */
 uint64_t replfile_gen(const struct replfile *rf);
 bool replfile_failed(const struct replfile *rf);
@@ -113,8 +126,13 @@ bool replfile_parse(const uint8_t *page, size_t n, struct replfile_state *st, ui
 int replfile_pick(const uint8_t *pages, size_t got, struct replfile_state *st, uint64_t *gen, int *slot, bool *torn);
 
 /* Test hook: planted bugs, which tests/test_replfile.c requires to fail it. */
-enum { REPLFILE_MUT_NONE, REPLFILE_MUT_NOSYNC, REPLFILE_MUT_SAMESLOT, REPLFILE_MUT_NOCHECKSUM };
+/* histbeyond: replfile_history keeps REPL's entries beyond the log's end; histoldest: a history that does not fit loses
+ * its oldest entries, also those the retained log needs; histend: replfile_hist_end knows no bound; histfull:
+ * entries the log no longer needs stay while they just fit, so the slot stays full and the bound stays with it */
+enum { REPLFILE_MUT_NONE, REPLFILE_MUT_NOSYNC, REPLFILE_MUT_SAMESLOT, REPLFILE_MUT_NOCHECKSUM, REPLFILE_MUT_HISTBEYOND,
+       REPLFILE_MUT_HISTOLDEST, REPLFILE_MUT_HISTEND, REPLFILE_MUT_HISTFULL };
 extern int replfile_test_mutant;
+extern uint32_t replfile_test_max_hist; /* tests: how many entries a save stores (REPLFILE_MAX_HIST) */
 extern int replfile_test_nomem;    /* a slot with history fails its allocation */
 extern int replfile_test_eio_read; /* load's read fails with EIO (a read error is never end of file) */
 

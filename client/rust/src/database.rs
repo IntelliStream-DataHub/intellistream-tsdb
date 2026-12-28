@@ -11,7 +11,8 @@ use crate::error::Result;
 use crate::latest::{Latest, LatestOpts};
 use crate::stats::{SeriesStat, TenantOpts, TenantStats};
 use crate::types::{
-    Bucket, Buckets, Group, MultiOpts, Points, QueryOpts, QueryStats, Rows, SpreadBucket, Stats, TwaBucket, TwaOpts,
+    Bucket, Buckets, FirstLastBucket, Group, MultiOpts, Points, QueryOpts, QueryStats, ResampleOpts, Rows,
+    SpreadBucket, Stats, TwaBucket, TwaOpts,
 };
 use crate::value::{Column, ColumnRef, Value, ValueType};
 
@@ -141,6 +142,50 @@ pub trait Database {
         threshold: u64,
         opts: QueryOpts,
     ) -> Result<Rows>;
+    fn query_first_last(
+        &mut self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        interval_ms: i64,
+        opts: QueryOpts,
+    ) -> Result<Vec<FirstLastBucket>>;
+    fn query_first_last_group(
+        &mut self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        group: Option<&Group>,
+        opts: QueryOpts,
+    ) -> Result<Vec<FirstLastBucket>>;
+    fn query_first_last_bounds(
+        &mut self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        bounds: &[i64],
+        opts: QueryOpts,
+    ) -> Result<Vec<FirstLastBucket>>;
+    fn query_resample(
+        &mut self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        step_ms: i64,
+        opts: ResampleOpts,
+    ) -> Result<Rows>;
+    fn query_first_last_multi(
+        &mut self,
+        series: &[SeriesId],
+        range: impl RangeBounds<i64>,
+        b: Buckets<'_>,
+        opts: QueryOpts,
+        m: MultiOpts<'_>,
+    ) -> Result<Vec<Result<Vec<FirstLastBucket>>>>;
+    fn query_resample_multi(
+        &mut self,
+        series: &[SeriesId],
+        range: impl RangeBounds<i64>,
+        step_ms: i64,
+        opts: ResampleOpts,
+        m: MultiOpts<'_>,
+    ) -> Result<Vec<Result<Rows>>>;
     fn query_rows_multi(
         &mut self,
         series: &[SeriesId],
@@ -337,6 +382,24 @@ macro_rules! forward {
             }
             fn query_lttb(&mut self, series: SeriesId, range: impl RangeBounds<i64>, threshold: u64, opts: QueryOpts) -> Result<Rows> {
                 <$t>::query_lttb(self, series, range, threshold, opts)
+            }
+            fn query_first_last(&mut self, series: SeriesId, range: impl RangeBounds<i64>, interval_ms: i64, opts: QueryOpts) -> Result<Vec<FirstLastBucket>> {
+                <$t>::query_first_last(self, series, range, interval_ms, opts)
+            }
+            fn query_first_last_group(&mut self, series: SeriesId, range: impl RangeBounds<i64>, group: Option<&Group>, opts: QueryOpts) -> Result<Vec<FirstLastBucket>> {
+                <$t>::query_first_last_group(self, series, range, group, opts)
+            }
+            fn query_first_last_bounds(&mut self, series: SeriesId, range: impl RangeBounds<i64>, bounds: &[i64], opts: QueryOpts) -> Result<Vec<FirstLastBucket>> {
+                <$t>::query_first_last_bounds(self, series, range, bounds, opts)
+            }
+            fn query_resample(&mut self, series: SeriesId, range: impl RangeBounds<i64>, step_ms: i64, opts: ResampleOpts) -> Result<Rows> {
+                <$t>::query_resample(self, series, range, step_ms, opts)
+            }
+            fn query_first_last_multi(&mut self, series: &[SeriesId], range: impl RangeBounds<i64>, b: Buckets<'_>, opts: QueryOpts, m: MultiOpts<'_>) -> Result<Vec<Result<Vec<FirstLastBucket>>>> {
+                <$t>::query_first_last_multi(self, series, range, b, opts, m)
+            }
+            fn query_resample_multi(&mut self, series: &[SeriesId], range: impl RangeBounds<i64>, step_ms: i64, opts: ResampleOpts, m: MultiOpts<'_>) -> Result<Vec<Result<Rows>>> {
+                <$t>::query_resample_multi(self, series, range, step_ms, opts, m)
             }
             fn query_rows_multi(&mut self, series: &[SeriesId], range: impl RangeBounds<i64>, opts: QueryOpts, m: MultiOpts<'_>) -> Result<Vec<Result<Rows>>> {
                 <$t>::query_rows_multi(self, series, range, opts, m)

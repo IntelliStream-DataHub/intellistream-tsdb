@@ -532,8 +532,16 @@ static void child_run(const char *dir, const char *ackfile)
         ack(ackfile, o.gen, o.nonce);
         gen = o.gen, nonce = o.nonce;
     }
+    if (getenv("CRASHFS_STATE"))
+        exit(0); /* through the shim's destructor: the power goes there, or what is not synced is written down */
     _exit(0);
 }
+
+/* test_two_lives: 1: the child is killed at its step and what it had not synced is kept; 2: the child goes on from there, with the
+ * planted bug lives_mutant, and loses the power at its end; 0: every other test (the power goes at the child's step) */
+static int lives;
+static char lives_state[PATH_MAX + 32];
+static const char *lives_mutant;
 
 static int run_child(const char *dir, const char *ackfile, int warmup, int seed, const char *kind)
 {
@@ -557,6 +565,17 @@ static int run_child(const char *dir, const char *ackfile, int warmup, int seed,
         if (null >= 0) {
             dup2(null, 1);
             dup2(null, 2);
+        }
+        if (lives) {
+            setenv("CRASHFS_STATE", lives_state, 1);
+            if (lives == 1) {
+                setenv("CRASHFS_MODE", "kill", 1);
+                unsetenv("CRASHFS_AT_EXIT");
+            } else {
+                setenv("CRASHFS_PROB", "0", 1);
+                if (lives_mutant)
+                    setenv("TSDB_ONDISK_MUTANT", lives_mutant, 1);
+            }
         }
         if (kind)
             execl(SELF, "test_cvolfs", "--setchild", dir, ackfile, kind, (char *)NULL);
@@ -680,6 +699,45 @@ static void test_power_loss(void)
     printf("  power lost at each of %d steps of making v1 and %d opens (%d resumed runs lost it again): v1 absent or "
            "whole, REPL the acknowledged open or the one in flight, the next open accepted, no v1.tmp left\n", crashes,
            NOPENS, again);
+}
+
+/* A process killed at every step of making v1 and opening it, with the power on, then one that goes on with what it finds,
+ * acknowledges its opens to the metadata group, and loses the power. The name v1 may be one that the first never synced: the second
+ * must sync it (cvolfs_prepare, ondisk_parent), or the replica that the group counts is gone. */
+static void test_two_lives(void)
+{
+    if (access(SHIM, R_OK) != 0) {
+        printf("  two lives: skipped (no %s)\n", SHIM);
+        return;
+    }
+    char dir[PATH_MAX + 32], ackf[PATH_MAX + 32];
+    snprintf(ackf, sizeof ackf, "%s/tl.ack", S);
+    snprintf(lives_state, sizeof lives_state, "%s/tl.state", S);
+    int kills = 0, went_on = 0;
+    bool finished = false;
+    for (int k = 0; k < 600 && !finished; k++) {
+        fresh("tl-dir", dir, sizeof dir);
+        unlink(ackf);
+        unlink(lives_state);
+        lives = 1;
+        int code = run_child(dir, ackf, k, k + 1, NULL);
+        CHECK(code == 98 || code == 0);
+        if (code != 98 && code != 0)
+            break;
+        kills += code == 98;
+        finished = code == 0;
+        lives = 2;
+        code = run_child(dir, ackf, 0, k + 1000, NULL);
+        char t1[PATH_MAX + 40];
+        snprintf(t1, sizeof t1, "%s/v1.tmp", dir);
+        CHECK(code == 0 || (code == 4 && access(t1, F_OK) == 0)); /* 4: a leftover v1.tmp, as in test_power_loss */
+        went_on += code == 0;
+        check_after(dir, ackf, k);
+    }
+    lives = 0;
+    CHECK(finished && kills > 30 && went_on > 20);
+    printf("  killed at each of %d steps of making v1 and %d opens, %d times gone on from there by a process that lost the power at "
+           "its end: v1 absent or whole, every acknowledged open there\n", kills, NOPENS, went_on);
 }
 
 /* setpower (r4-setchg): power lost at every step of the replica set changes' directory moves. "removed": the removal
@@ -1244,6 +1302,11 @@ int main(int argc, char **argv)
         snprintf(SELF, sizeof SELF, "%s", argv[0]);
     char *slash = strrchr(SELF, '/');
     snprintf(SHIM, sizeof SHIM, "%.*s/libcrashfs.so", slash ? (int)(slash - SELF) : 1, slash ? SELF : ".");
+    if (mutant && !strncmp(mutant, "skip:", 5)) {
+        lives_mutant = mutant; /* TSDB_ONDISK_MUTANT (src/ondisk.c), of the second life only */
+        test_two_lives();
+        goto end;
+    }
     if (mutant)
         set_mutant(mutant);
     if (!mutant) {
@@ -1266,10 +1329,13 @@ int main(int argc, char **argv)
     if (!mutant || replfile_test_mutant == REPLFILE_MUT_NOSYNC || cvolfs_test_mutant == CVOLFS_MUT_NODIRSYNC ||
         cvolfs_test_mutant == CVOLFS_MUT_NONONCE)
         test_power_loss();
+    if (!mutant)
+        test_two_lives();
     if (!mutant || cvolfs_test_mutant == CVOLFS_MUT_REMOVENODIRSYNC)
         test_set_power();
     if (!mutant || cvolfs_test_mutant == CVOLFS_MUT_NODIRSYNC || cvolfs_test_mutant == CVOLFS_MUT_REMOVENODIRSYNC)
         test_second_disk_power();
+end:
     sh("rm -rf '%s'", S);
     if (failures)
         fprintf(stderr, "%d cvolfs checks FAILED\n", failures);

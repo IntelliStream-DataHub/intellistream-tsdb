@@ -19,7 +19,7 @@ Errors are raised as TsdbError; its code is one of the ERR_* numbers.
 
 import os
 import pathlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from types import TracebackType
 from typing import Any, Literal, TypedDict, final, overload
@@ -88,6 +88,10 @@ ERR_DENIED: int
 """The user may not do this (no grant covers the series, or not its admin)."""
 ERR_AUTH: int
 """The login failed or is required (an unknown user and a wrong password look alike)."""
+ERR_FEED_GONE: int
+"""The change feed no longer keeps what follows the position (-18): copy the volume again."""
+ERR_FEED_RESET: int
+"""The position belongs to another history of the change feed (-19): copy the volume again."""
 ERR_SUMMARIZED: int
 """Below the series' summary horizon (-20): never applied, never resend (final)."""
 RIGHT_READ: int
@@ -114,6 +118,11 @@ VALUE_TYPES: list[str]
 _Order = Literal["asc", "desc"]
 _Unit = Literal["second", "minute", "hour", "day", "week", "month", "quarter", "year"]
 _TwaMethod = Literal["step", "linear"]
+_ResampleMethod = Literal["previous", "nearest", "linear", "pchip", "akima"]
+# A filter on the value: (min, max), both inclusive and None for no bound, or one value to equal. ints compare as
+# int64, exact beyond 2**53, where -2**63 and 2**63 - 1 as ends are no bound either; a float makes it a comparison
+# of doubles.
+_ValueFilter = tuple[float | None, float | None] | float
 # Columns: a numpy array or array.array of the right element type (copied
 # without iterating), or any sequence of numbers.
 _Timestamps = Buffer | Sequence[int]
@@ -269,6 +278,30 @@ class Bucket:
     def stddev_samp(self) -> float:
         """Sample standard deviation (spread queries only)."""
     @property
+    def first_ts(self) -> int:
+        """Time of the first known value, ms (first and last queries only; AttributeError otherwise)."""
+    @property
+    def last_ts(self) -> int:
+        """Time of the last known value, ms (first and last queries only)."""
+    @property
+    def first(self) -> float:
+        """The first known value (first and last queries only). NaN when count is 0 and for a state series."""
+    @property
+    def last(self) -> float:
+        """The last known value (first and last queries only). NaN when count is 0 and for a state series."""
+    @property
+    def ifirst(self) -> int:
+        """The first known value, exact, of an int64, counter or bool series; a state's code."""
+    @property
+    def ilast(self) -> int:
+        """The last known value, exact, of an int64, counter or bool series; a state's code."""
+    @property
+    def delta(self) -> float:
+        """last - first: the change within the bucket (first and last queries only)."""
+    @property
+    def exact_delta(self) -> int:
+        """ilast - ifirst, exact, for int64 and counter series (a Python int, so it cannot overflow)."""
+    @property
     def window_start(self) -> datetime | None:
         """Bucket start as a UTC ``datetime.datetime``, or ``None`` when outside Python's representable year range (e.g. unbounded single bucket)."""
     @property
@@ -312,8 +345,10 @@ class Buckets(Sequence[Bucket]):
     b.counts.sum(); b.max.max()``. Reading a column copies it out of the
     result; keep it in a variable rather than reading it in a loop. The
     buckets of the spread queries (query_spread*()) have five more columns:
-    range, var_pop, var_samp, stddev_pop and stddev_samp; on other buckets
-    reading them raises AttributeError.
+    range, var_pop, var_samp, stddev_pop and stddev_samp, and those of the
+    first and last queries (query_first_last*()) first_ts, last_ts, first,
+    last, ifirst, ilast, delta and exact_delta; on other buckets reading them
+    raises AttributeError.
     """
 
     @property
@@ -358,6 +393,33 @@ class Buckets(Sequence[Bucket]):
     @property
     def stddev_samp(self) -> Any:
         """Sample standard deviations (float64; spread queries only)."""
+    @property
+    def first_ts(self) -> Any:
+        """Times of the first known values, ms (int64; first and last queries only)."""
+    @property
+    def last_ts(self) -> Any:
+        """Times of the last known values, ms (int64; first and last queries only)."""
+    @property
+    def first(self) -> Any:
+        """First known values (float64; first and last queries only)."""
+    @property
+    def last(self) -> Any:
+        """Last known values (float64; first and last queries only)."""
+    @property
+    def ifirst(self) -> Any:
+        """Exact first values of int64, counter and bool series, a state's codes (int64)."""
+    @property
+    def ilast(self) -> Any:
+        """Exact last values of int64, counter and bool series, a state's codes (int64)."""
+    @property
+    def delta(self) -> Any:
+        """last - first: the change within each bucket (float64; first and last queries only)."""
+    @property
+    def exact_delta(self) -> Any:
+        """ilast - ifirst, exact, for int64 and counter series (int64; first and last queries only).
+
+        When a change does not fit an int64, the column is one of Python ints (dtype object).
+        """
     @property
     def average(self) -> Any:
         """Readable alias for ``avg``."""
@@ -426,15 +488,17 @@ class Many(Sequence[Any]):
     the series) where each series' rows or buckets begin in the columns,
     which hold every series' results concatenated in series order. r[i] is
     series i's result as the single call returns it, and raises TsdbError
-    for a series that failed. Columns: r.ts and r.values for the values and
-    LTTB calls; r.buckets (a Buckets or TwaBuckets) for the bucket calls,
+    for a series that failed. Columns: r.ts and r.values for the values,
+    LTTB and resample calls; r.buckets (a Buckets or TwaBuckets) for the bucket calls,
     whose columns read straight from r too (r.counts, r.sum, r.twa, ...).
     Without numpy the columns are lists.
     """
 
     @property
-    def kind(self) -> Literal["values", "buckets", "spread", "twa", "lttb"]:
-        """The call that answered: "values", "buckets", "spread", "twa" or "lttb"."""
+    def kind(self) -> Literal["values", "buckets", "spread", "first_last", "twa", "lttb", "resample"]:
+        """The call that answered: "values", "buckets", "spread", "first_last",
+        "twa", "lttb" or "resample".
+        """
     @property
     def series(self) -> list[int]:
         """The series ids, in the order asked."""
@@ -451,7 +515,7 @@ class Many(Sequence[Any]):
         """The TsdbError of series i, or None if it succeeded."""
     @property
     def ts(self) -> Any:
-        """Every series' timestamps, concatenated (the values and LTTB calls)."""
+        """Every series' timestamps, concatenated (the values, LTTB and resample calls)."""
     @property
     def values(self) -> Any:
         """Every series' values, concatenated; TypeError when the series have different types (use r[i])."""
@@ -924,6 +988,94 @@ class LossyRule:
         """Lossy configuration applied by the rule."""
 
 @final
+class FeedCursor:
+    """A position in one volume's change feed: every event of ``volume`` up to ``event`` is behind it.
+
+    Store all of it (``bytes(cursor)``, 24 bytes that every client reads back with ``from_bytes()``) with what the
+    events were applied to, the last one of each volume.
+    """
+    def __new__(cls, feed_id: int, event: int, check: int, volume: int) -> FeedCursor: ...
+    @staticmethod
+    def from_bytes(data: bytes) -> FeedCursor:
+        """The position that ``bytes(cursor)`` wrote."""
+    def __bytes__(self) -> bytes: ...
+    def __hash__(self) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
+    @property
+    def feed_id(self) -> int:
+        """The history the numbers belong to; a position of another one ends in ERR_FEED_RESET."""
+    @property
+    def event(self) -> int:
+        """The last event behind the position."""
+    @property
+    def check(self) -> int:
+        """The check of the record that holds ``event`` (0: none)."""
+    @property
+    def volume(self) -> int:
+        """The volume."""
+
+@final
+class FeedEvent:
+    """One event of the change feed, given to the callback of ``feed()``."""
+    @property
+    def kind(self) -> Literal["rows", "delete", "retention", "drop", "position", "end"]:
+        """What happened: "rows", "delete", "retention", "drop", "position" or "end"."""
+    @property
+    def origin(self) -> str | None:
+        """The write behind "rows" and "delete": "wal", "bulk", "replace" or "delete"; else None."""
+    @property
+    def cursor(self) -> FeedCursor:
+        """The position right behind this event.
+
+        Do not store that of an "end" event: it says nothing new, and a volume that could not be read at all has none
+        (feed_id 0, which feed() refuses).
+        """
+    @property
+    def complete(self) -> bool:
+        """Whether the large insert or replace this event belongs to is complete with it (small writes always are).
+
+        A "position" or "end" event can come in the middle of one: then it is not.
+        """
+    @property
+    def commit_ms(self) -> int:
+        """The server's clock when the write was logged, ms."""
+    @property
+    def series(self) -> int:
+        """The series id, 0 when the event is of no single series."""
+    @property
+    def name(self) -> str:
+        """The series' name, "" when the event is of no single series."""
+    @property
+    def series_flags(self) -> int:
+        """The series' flags, as series_flags(): SERIES_UNIQUE_TS or 0; 0 when the event is of no single series.
+
+        They say how a copy applies rows. With SERIES_UNIQUE_TS a row replaces the one of its time, and applying an
+        event twice changes nothing. Without it a time may hold several rows, so add them; the rows of a "counter"
+        series are deltas that add up. Those two must be applied once.
+        """
+    @property
+    def value_type(self) -> str | None:
+        """"rows": the series' value type; else None."""
+    @property
+    def ts(self) -> Any:
+        """"rows": the timestamps, as query_values() returns them; else None. A time may repeat (see series_flags)."""
+    @property
+    def values(self) -> Any:
+        """"rows": the values, as query_values() returns them; else None."""
+    @property
+    def start(self) -> int | None:
+        """"delete": the first time deleted; else None."""
+    @property
+    def end(self) -> int | None:
+        """"delete": the first time kept; "drop": partitions wholly before it are gone; else None."""
+    @property
+    def limit_ms(self) -> int | None:
+        """"retention": the new limit in ms, 0 for none; else None."""
+    @property
+    def status(self) -> int:
+        """"end": the ERR_* code this volume's feed ended with; else 0."""
+
+@final
 class SummaryPolicy:
     """Per-series age-based summary policy (`tsdb_summary_policy`)."""
     def __new__(cls, summarize_after_ms: int = 0, interval_ms: int = 0) -> SummaryPolicy: ...
@@ -1293,8 +1445,8 @@ class Client:
     def insert_series(self, series: int, ts: _Timestamps, values: _Values) -> None:
         """Inserts float32 rows into one series and waits until the server has them.
 
-        Writing a timestamp that already has a value replaces it: the last
-        write wins.
+        Writing a timestamp that already has a value adds a second row; in a series
+        made with unique_ts=True it replaces the value: the last write wins.
 
         Args:
             series: The series id.
@@ -1385,6 +1537,7 @@ class Client:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         numpy: bool | None = None,
     ) -> tuple[Any, Any]:
         """Returns the raw rows of a float32 series.
@@ -1395,6 +1548,9 @@ class Client:
             end: Timestamp to stop before (ms); None for no upper limit.
             order: "asc" (oldest first) or "desc" (newest first).
             limit: At most this many rows; None for all, 0 for none.
+            filter: Only rows whose value lies in (min, max), both inclusive and
+                None for no bound, or equals one value; nulls and NaN never match.
+                ints compare exactly (one beyond int64 as a double), a float makes both doubles.
             numpy: True for numpy arrays, False for lists, None for numpy
                 arrays if numpy is installed.
 
@@ -1414,6 +1570,7 @@ class Client:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         numpy: bool | None = None,
     ) -> tuple[Any, Any]:
         """The same as query_raw() (its name in the Rust and C clients)."""
@@ -1425,6 +1582,7 @@ class Client:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         numpy: bool | None = None,
     ) -> tuple[Any, Any]:
         """Returns the raw rows of a series of any type, with nulls.
@@ -1445,6 +1603,7 @@ class Client:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         approximate: bool = False,
     ) -> Buckets:
         """Aggregates a series into buckets of a fixed length.
@@ -1457,6 +1616,9 @@ class Client:
                 since the epoch. 0 gives one bucket for the whole range.
             order: "asc" (oldest first) or "desc" (newest first).
             limit: At most this many buckets; None for all, 0 for none.
+            filter: Only rows whose value lies in (min, max), both inclusive and
+                None for no bound, or equals one value; nulls and NaN never match.
+                ints compare exactly (one beyond int64 as a double), a float makes both doubles.
 
         Returns:
             Buckets: a sequence of Bucket with a numpy array per field
@@ -1477,6 +1639,7 @@ class Client:
         timezone: _TimeZone | None = None,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         approximate: bool = False,
     ) -> Buckets:
         """Aggregates a series by calendar periods, such as days in a time zone.
@@ -1499,6 +1662,9 @@ class Client:
                 IANA name such as "Europe/Oslo", or a zoneinfo.ZoneInfo.
             order: "asc" (oldest first) or "desc" (newest first).
             limit: At most this many buckets; None for all.
+            filter: Only rows whose value lies in (min, max), both inclusive and
+                None for no bound, or equals one value; nulls and NaN never match.
+                ints compare exactly (one beyond int64 as a double), a float makes both doubles.
 
         Returns:
             Buckets (a sequence of Bucket, with numpy columns); empty buckets
@@ -1518,6 +1684,7 @@ class Client:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         approximate: bool = False,
     ) -> Buckets:
         """Aggregates a series into buckets that start at the given times.
@@ -1535,6 +1702,9 @@ class Client:
             end: Timestamp to stop before (ms); None for no upper limit.
             order: "asc" (oldest first) or "desc" (newest first).
             limit: At most this many buckets; None for all.
+            filter: Only rows whose value lies in (min, max), both inclusive and
+                None for no bound, or equals one value; nulls and NaN never match.
+                ints compare exactly (one beyond int64 as a double), a float makes both doubles.
 
         Returns:
             Buckets (a sequence of Bucket, with numpy columns); empty buckets
@@ -1552,6 +1722,7 @@ class Client:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         approximate: bool = False,
     ) -> Buckets:
         """Count, sum, min and max like query_agg(), and the spread of the values
@@ -1582,6 +1753,7 @@ class Client:
         timezone: _TimeZone | None = None,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         approximate: bool = False,
     ) -> Buckets:
         """The spread by calendar periods: query_group() with the columns of
@@ -1596,10 +1768,73 @@ class Client:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         approximate: bool = False,
     ) -> Buckets:
         """The spread in buckets that start at the given times: query_bounds()
         with the columns of query_spread(). Takes the arguments of query_bounds().
+        """
+    def query_first_last(
+        self,
+        series: int,
+        start: int | None = None,
+        end: int | None = None,
+        interval_ms: int = 0,
+        *,
+        order: _Order = "asc",
+        limit: int | None = None,
+        filter: _ValueFilter | None = None,
+        approximate: bool = False,
+    ) -> Buckets:
+        """Count, sum, min and max like query_agg(), and the first and the last
+        known value of each bucket with their times: open, high, low and close
+        of a candle, or a counter's change (last - first).
+
+        Takes the arguments of query_agg(). Nulls are skipped. Whole granules
+        answer from their metadata, so it costs about what query_agg() does.
+
+        Returns:
+            Buckets with the columns first_ts, last_ts, first, last, ifirst,
+            ilast (the exact values of int64, counter, bool and state series),
+            delta (last - first) and exact_delta beside the usual ones (and
+            Bucket objects with those fields). In a bucket of nulls only,
+            first and last are NaN.
+
+        Raises:
+            TsdbError: ERR_INVALID for a negative interval, or a server before
+                protocol version 18.
+        """
+    def query_first_last_group(
+        self,
+        series: int,
+        start: int | None = None,
+        end: int | None = None,
+        *,
+        unit: _Unit | None = None,
+        count: int = 1,
+        timezone: _TimeZone | None = None,
+        order: _Order = "asc",
+        limit: int | None = None,
+        filter: _ValueFilter | None = None,
+        approximate: bool = False,
+    ) -> Buckets:
+        """The first and last values by calendar periods: query_group() with the
+        columns of query_first_last(). Takes the arguments of query_group().
+        """
+    def query_first_last_bounds(
+        self,
+        series: int,
+        bounds: _Timestamps,
+        start: int | None = None,
+        end: int | None = None,
+        *,
+        order: _Order = "asc",
+        limit: int | None = None,
+        filter: _ValueFilter | None = None,
+        approximate: bool = False,
+    ) -> Buckets:
+        """The first and last values in buckets that start at the given times:
+        query_bounds() with the columns of query_first_last().
         """
     def query_twa(
         self,
@@ -1683,6 +1918,7 @@ class Client:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         numpy: bool | None = None,
     ) -> tuple[Any, Any]:
         """Downsamples a series for a chart: at most threshold rows that keep the
@@ -1699,6 +1935,9 @@ class Client:
             order: "asc" (oldest first) or "desc" (newest first): the same
                 rows, in that order.
             limit: At most this many of the chosen rows; None for all.
+            filter: Only rows whose value lies in (min, max), both inclusive and
+                None for no bound, or equals one value; nulls and NaN never match.
+                ints compare exactly (one beyond int64 as a double), a float makes both doubles.
             numpy: As for query_values().
 
         Returns:
@@ -1706,6 +1945,112 @@ class Client:
 
         Raises:
             TsdbError: ERR_INVALID for a threshold below 3 or a state series.
+        """
+    def feed(
+        self,
+        callback: Callable[[FeedEvent], object],
+        *,
+        series: Sequence[int] | Buffer | None = None,
+        select: Sequence[str] | None = None,
+        volumes: Sequence[int] | None = None,
+        cursors: Sequence[FeedCursor] | None = None,
+        from_oldest: bool = False,
+        numpy: bool | None = None,
+    ) -> None:
+        """Follows the change feed: calls ``callback(event)`` with every write of the
+        selected series, in the order that decides last-write-wins within a volume,
+        once a crash can no longer take the write back.
+
+        Blocks until the callback returns False (or raises). Use a client of its own for it:
+        any other call on this one raises ERR_INVALID meanwhile, also one that was already
+        waiting for its turn. The feed has to be on (``tsdb DIR feed enable``).
+
+        Store the last ``event.cursor`` of every volume, those of "position" events too (not of
+        "end" events), with what the events were applied to, and pass them all in ``cursors`` to
+        go on after a restart. What follows a stored position comes again, with the same numbers.
+        That does no harm to a series with unique timestamps; for the others (see
+        ``event.series_flags``) store the position in the same transaction as the rows.
+
+        Events of kind "position" say how far everything has come: one per volume first of all,
+        then about once a second those of the volumes that moved, and at least every 5 s when
+        nothing is written: a callback can stop there.
+
+        Args:
+            callback: Called with a FeedEvent; return False to stop, anything else goes on.
+            series: The series ids wanted; None for those of ``select``.
+            select: Names wanted: "all", "prefix:P", "name:N" or "glob:G"; with neither,
+                every series the user may read.
+            volumes: The volumes to read; None for all, also those added later.
+            cursors: FeedCursor positions to go on from, at most one per volume. A volume
+                without one starts at now when there are none at all, else at its oldest event,
+                because it was not read yet.
+            from_oldest: Every volume without a cursor starts at the oldest event still kept.
+            numpy: As for query_values().
+
+        Raises:
+            ValueError: ``series``, ``select`` or ``volumes`` is empty (leave it out for all).
+            TsdbError: Once every volume ended, the last one's status: ERR_FEED_GONE (events
+                after the position were removed already) and ERR_FEED_RESET (the position is
+                of another history) both mean: copy the volume again; ERR_INVALID without a
+                feed and from a server before protocol version 18; ERR_UNAVAILABLE when the
+                server stops; ERR_NOMEM when it serves as many streams as ``--feed-streams``
+                allows; ERR_IO when the connection is lost: go on from the stored positions with
+                a new client, or with this one when it has auto_reconnect. The subscription is
+                never sent again by itself.
+        """
+    def feed_info(self) -> list[dict[str, Any]]:
+        """The change feed of every volume: a list of dicts with ``volume``, ``on``, ``feed_id``,
+        ``floor_event`` (every event up to it was removed), ``last_event`` (the newest on
+        disk: how far behind a consumer is), ``retention_s``, ``min_free_pct``, ``max_bytes``,
+        ``retained_segments`` and ``retained_bytes``.
+        """
+    def query_resample(
+        self,
+        series: int,
+        start: int,
+        end: int,
+        step_ms: int,
+        *,
+        method: _ResampleMethod = "previous",
+        max_gap_ms: int = 0,
+        order: _Order = "asc",
+        limit: int | None = None,
+        approximate: bool = False,
+        numpy: bool | None = None,
+    ) -> tuple[Any, Any]:
+        """The values of a series on a regular grid: one for each time start,
+        start + step_ms, ... below end, made from the readings around it. It
+        rebuilds a regular series from one stored on change (deadband,
+        swinging door) and puts series of different rates on one time axis.
+
+        Args:
+            series: The series id.
+            start, end: The range (ms); both are needed.
+            step_ms: The distance between the times (0: for start alone).
+            method: "previous" (the last reading holds), "nearest" (the
+                earlier of two equally near), "linear" (the line between the
+                readings on either side), "pchip" (a smooth curve that never
+                leaves the range of the two readings around it) or "akima" (a
+                smooth curve that follows bends more closely and may
+                overshoot).
+            max_gap_ms: Null where the readings are more than this far apart
+                ("previous" and "nearest": the reading from the time); 0 for
+                any distance.
+            order: "asc" (oldest first) or "desc" (newest first).
+            limit: At most this many times, nulls included; None for all.
+            approximate: Allow the answer over summarized old data.
+            numpy: As for query_values().
+
+        Returns:
+            (timestamps, values), as query_values() returns them, with every
+            time of the grid: null before the first reading, after the last one
+            (except "previous" and "nearest") and beside a null reading. The
+            series' own type for "previous" and "nearest", else float64.
+
+        Raises:
+            TsdbError: ERR_INVALID for a negative step, for "linear", "pchip"
+                and "akima" on a bool or state series, and on a server before
+                protocol version 18; ERR_TOO_MANY_BUCKETS above 4 Mi times.
         """
     def time_weighted_average(
         self,
@@ -1749,6 +2094,7 @@ class Client:
         bounds: _Timestamps | None = None,
         newest_first: bool = False,
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
     ) -> Buckets:
         """Readable aggregate (count/sum/min/max/average) query accepting ``datetime``/``timedelta`` or ms."""
     def spread(
@@ -1764,8 +2110,27 @@ class Client:
         bounds: _Timestamps | None = None,
         newest_first: bool = False,
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
     ) -> Buckets:
         """Readable spread (variance, standard deviation, range) query accepting ``datetime``/``timedelta`` or ms."""
+    def first_last(
+        self,
+        series: int,
+        *,
+        start: _Timestamp | None = None,
+        end: _Timestamp | None = None,
+        every: _Duration | None = None,
+        unit: _Unit | None = None,
+        count: int = 1,
+        timezone: _TimeZone | None = None,
+        bounds: _Timestamps | None = None,
+        newest_first: bool = False,
+        limit: int | None = None,
+        filter: _ValueFilter | None = None,
+    ) -> Buckets:
+        """Readable first and last values per bucket (candles, a counter's change):
+        see query_first_last(). Accepts ``datetime``/``timedelta`` or ms.
+        """
     def downsample(
         self,
         series: int,
@@ -1775,9 +2140,26 @@ class Client:
         end: _Timestamp | None = None,
         newest_first: bool = False,
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         numpy: bool | None = None,
     ) -> tuple[Any, Any]:
         """Readable LTTB downsampling query accepting ``datetime`` or epoch milliseconds."""
+    def resample(
+        self,
+        series: int,
+        *,
+        every: _Duration,
+        start: _Timestamp,
+        end: _Timestamp,
+        method: _ResampleMethod = "previous",
+        max_gap: _Duration | None = None,
+        newest_first: bool = False,
+        limit: int | None = None,
+        numpy: bool | None = None,
+    ) -> tuple[Any, Any]:
+        """Readable resampling onto a regular grid (see query_resample()), accepting
+        ``datetime``/``timedelta`` or ms: ``every`` is the distance between the rows.
+        """
     def points(
         self,
         series: int,
@@ -1786,6 +2168,7 @@ class Client:
         end: _Timestamp | None = None,
         newest_first: bool = False,
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         typed: bool = True,
         numpy: bool | None = None,
     ) -> tuple[Any, Any]:
@@ -2155,6 +2538,7 @@ class Client:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
@@ -2173,6 +2557,9 @@ class Client:
             end: Timestamp to stop before, like start.
             order: "asc" or "desc", for each series.
             limit: At most this many rows of each series; None for all.
+            filter: Only rows whose value lies in (min, max), both inclusive and
+                None for no bound, or equals one value; nulls and NaN never match.
+                ints compare exactly (one beyond int64 as a double), a float makes both doubles.
             threads: Threads the request uses at most; 0 for the server's
                 --request-threads (Db: the database's request_threads).
             max_rows: Rows of all series together, at most (ERR_TOO_MANY_BUCKETS
@@ -2203,6 +2590,7 @@ class Client:
         bounds: _Timestamps | None = None,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
@@ -2244,6 +2632,7 @@ class Client:
         bounds: _Timestamps | None = None,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
@@ -2253,6 +2642,28 @@ class Client:
 
         Arguments and result as for query_buckets_multi(); the buckets have the
         spread columns (range, var_pop, ...).
+        """
+    def query_first_last_multi(
+        self,
+        series: _SeriesIds,
+        start: int | _Timestamps | None = None,
+        end: int | _Timestamps | None = None,
+        interval_ms: int | _Timestamps | None = None,
+        *,
+        unit: _Unit | None = None,
+        count: int = 1,
+        timezone: _TimeZone | None = None,
+        bounds: _Timestamps | None = None,
+        order: _Order = "asc",
+        limit: int | None = None,
+        filter: _ValueFilter | None = None,
+        threads: int = 0,
+        max_rows: int = 0,
+        errors: Literal["raise", "status"] = "raise",
+        approximate: bool = False,
+    ) -> Many:
+        """The first and last values (query_first_last()) of many series in one
+        request. Arguments and result as for query_buckets_multi().
         """
     def query_twa_multi(
         self,
@@ -2288,6 +2699,7 @@ class Client:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
@@ -2297,6 +2709,28 @@ class Client:
 
         Arguments and result as for query_values_multi(), with threshold as for
         query_lttb().
+        """
+    def query_resample_multi(
+        self,
+        series: _SeriesIds,
+        start: int | _Timestamps,
+        end: int | _Timestamps,
+        step_ms: int,
+        *,
+        method: _ResampleMethod = "previous",
+        max_gap_ms: int = 0,
+        order: _Order = "asc",
+        limit: int | None = None,
+        threads: int = 0,
+        max_rows: int = 0,
+        errors: Literal["raise", "status"] = "raise",
+        approximate: bool = False,
+        numpy: bool | None = None,
+    ) -> Many:
+        """Many series on one regular grid (query_resample()) in one request.
+
+        Arguments and result as for query_values_multi(), with step_ms, method
+        and max_gap_ms as for query_resample().
         """
     def last_query_stats(self) -> QueryStats:
         """Returns what the server did for this connection's previous query (a QueryStats).
@@ -2386,6 +2820,7 @@ class Pool:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
     ) -> list[tuple[Any, Any]]:
         """Runs many raw float32 queries over the connections at once.
 
@@ -2480,6 +2915,7 @@ class Pool:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
@@ -2499,6 +2935,7 @@ class Pool:
         bounds: _Timestamps | None = None,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
@@ -2518,12 +2955,33 @@ class Pool:
         bounds: _Timestamps | None = None,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
         approximate: bool = False,
     ) -> Many:
         """As Client.query_spread_multi() (on one of the connections)."""
+    def query_first_last_multi(
+        self,
+        series: _SeriesIds,
+        start: int | _Timestamps | None = None,
+        end: int | _Timestamps | None = None,
+        interval_ms: int | _Timestamps | None = None,
+        *,
+        unit: _Unit | None = None,
+        count: int = 1,
+        timezone: _TimeZone | None = None,
+        bounds: _Timestamps | None = None,
+        order: _Order = "asc",
+        limit: int | None = None,
+        filter: _ValueFilter | None = None,
+        threads: int = 0,
+        max_rows: int = 0,
+        errors: Literal["raise", "status"] = "raise",
+        approximate: bool = False,
+    ) -> Many:
+        """As Client.query_first_last_multi() (on one of the connections)."""
     def query_twa_multi(
         self,
         series: _SeriesIds,
@@ -2554,12 +3012,31 @@ class Pool:
         *,
         order: _Order = "asc",
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         threads: int = 0,
         max_rows: int = 0,
         errors: Literal["raise", "status"] = "raise",
         numpy: bool | None = None,
     ) -> Many:
         """As Client.query_lttb_multi() (on one of the connections)."""
+    def query_resample_multi(
+        self,
+        series: _SeriesIds,
+        start: int | _Timestamps,
+        end: int | _Timestamps,
+        step_ms: int,
+        *,
+        method: _ResampleMethod = "previous",
+        max_gap_ms: int = 0,
+        order: _Order = "asc",
+        limit: int | None = None,
+        threads: int = 0,
+        max_rows: int = 0,
+        errors: Literal["raise", "status"] = "raise",
+        approximate: bool = False,
+        numpy: bool | None = None,
+    ) -> Many:
+        """As Client.query_resample_multi() (on one of the connections)."""
 
 @final
 class ClusterClient:
@@ -2655,9 +3132,9 @@ class ClusterClient:
         """Inserts rows into one series, routed directly to its volume leader."""
     def insert(self, series: _SeriesIds, ts: _Timestamps, values: _TypedValues, *, value_type: _ValueType | None = None) -> None:
         """Inserts rows into many series, automatically grouping multi-volume rows by volume leader (not atomic across volumes)."""
-    def query_raw(self, series: int, start: int | None = None, end: int | None = None, *, order: _Order = "asc", limit: int | None = None, numpy: bool | None = None) -> tuple[Any, Any]:
+    def query_raw(self, series: int, start: int | None = None, end: int | None = None, *, order: _Order = "asc", limit: int | None = None, filter: _ValueFilter | None = None, numpy: bool | None = None) -> tuple[Any, Any]:
         """Queries float32 rows directly from `series`'s volume leader."""
-    def query_values(self, series: int, start: int | None = None, end: int | None = None, *, order: _Order = "asc", limit: int | None = None, numpy: bool | None = None) -> tuple[Any, Any]:
+    def query_values(self, series: int, start: int | None = None, end: int | None = None, *, order: _Order = "asc", limit: int | None = None, filter: _ValueFilter | None = None, numpy: bool | None = None) -> tuple[Any, Any]:
         """Queries typed rows (with nulls) directly from `series`'s volume leader."""
     def query_agg(self, series: int, start: int | None = None, end: int | None = None, interval_ms: int = 0) -> Buckets:
         """Queries aggregated buckets directly from `series`'s volume leader."""
@@ -2691,6 +3168,7 @@ class ClusterClient:
         bounds: _Timestamps | None = None,
         newest_first: bool = False,
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
     ) -> Buckets:
         """Readable aggregate query routed directly to `series`'s volume leader."""
     def spread(
@@ -2706,8 +3184,27 @@ class ClusterClient:
         bounds: _Timestamps | None = None,
         newest_first: bool = False,
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
     ) -> Buckets:
         """Readable spread query routed directly to `series`'s volume leader."""
+    def first_last(
+        self,
+        series: int,
+        *,
+        start: _Timestamp | None = None,
+        end: _Timestamp | None = None,
+        every: _Duration | None = None,
+        unit: _Unit | None = None,
+        count: int = 1,
+        timezone: _TimeZone | None = None,
+        bounds: _Timestamps | None = None,
+        newest_first: bool = False,
+        limit: int | None = None,
+        filter: _ValueFilter | None = None,
+    ) -> Buckets:
+        """Readable first and last values per bucket (candles, a counter's change):
+        see query_first_last(). Accepts ``datetime``/``timedelta`` or ms.
+        """
     def downsample(
         self,
         series: int,
@@ -2717,9 +3214,26 @@ class ClusterClient:
         end: _Timestamp | None = None,
         newest_first: bool = False,
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         numpy: bool | None = None,
     ) -> tuple[Any, Any]:
         """Readable LTTB downsampling query routed directly to `series`'s volume leader."""
+    def resample(
+        self,
+        series: int,
+        *,
+        every: _Duration,
+        start: _Timestamp,
+        end: _Timestamp,
+        method: _ResampleMethod = "previous",
+        max_gap: _Duration | None = None,
+        newest_first: bool = False,
+        limit: int | None = None,
+        numpy: bool | None = None,
+    ) -> tuple[Any, Any]:
+        """Readable resampling onto a regular grid (see query_resample()), accepting
+        ``datetime``/``timedelta`` or ms: ``every`` is the distance between the rows.
+        """
     def points(
         self,
         series: int,
@@ -2728,6 +3242,7 @@ class ClusterClient:
         end: _Timestamp | None = None,
         newest_first: bool = False,
         limit: int | None = None,
+        filter: _ValueFilter | None = None,
         typed: bool = True,
         numpy: bool | None = None,
     ) -> tuple[Any, Any]:

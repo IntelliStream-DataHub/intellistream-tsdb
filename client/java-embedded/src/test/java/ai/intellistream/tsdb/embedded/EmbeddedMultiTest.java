@@ -11,12 +11,16 @@ import ai.intellistream.tsdb.Column;
 import ai.intellistream.tsdb.Group;
 import ai.intellistream.tsdb.MultiOptions;
 import ai.intellistream.tsdb.Order;
+import ai.intellistream.tsdb.QueryOptions;
+import ai.intellistream.tsdb.ResampleMethod;
+import ai.intellistream.tsdb.ResampleOptions;
 import ai.intellistream.tsdb.SeriesResult;
 import ai.intellistream.tsdb.Status;
 import ai.intellistream.tsdb.TsdbClient;
 import ai.intellistream.tsdb.TsdbException;
 import ai.intellistream.tsdb.TwaOptions;
 import ai.intellistream.tsdb.Unit;
+import ai.intellistream.tsdb.ValueFilter;
 import ai.intellistream.tsdb.ValuePoints;
 import ai.intellistream.tsdb.ValueType;
 
@@ -32,6 +36,7 @@ import java.util.Map;
 
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
@@ -73,6 +78,10 @@ class EmbeddedMultiTest {
             return out;
         }
         return o;
+    }
+
+    static void assertRefused(Executable e) {
+        assertEquals(Status.ERR_INVALID, assertThrows(TsdbException.class, e).status());
     }
 
     static <T> void check(long[] ids, List<SeriesResult<T>> got, Single<T> single, String what) throws Exception {
@@ -169,6 +178,60 @@ class EmbeddedMultiTest {
                     check(known, db.queryTwaMulti(known, MIN, MAX, Buckets.bounds(bounds), t, dflt),
                             i -> db.queryTwaBounds(known[i], MIN, MAX, bounds, t), "twa bounds " + w);
                 }
+            /* protocol 18: a filter on the value (one the state series refuses), first and last, resampling */
+            long day = 86_400_000L;
+            for (ValueFilter vf : new ValueFilter[] {null, ValueFilter.between(-20, 1e5), ValueFilter.equalTo(codes[1])})
+                for (Order o : Order.values()) {
+                    QueryOptions q = QueryOptions.defaults().order(o).limit(50).filter(vf);
+                    String w = vf + " " + o;
+                    check(known, db.queryValuesMulti(known, MIN, MAX, q, dflt),
+                            i -> db.queryValues(known[i], MIN, MAX, q), "values " + w);
+                    check(known, db.queryLttbMulti(known, MIN, MAX, 40, q, dflt),
+                            i -> db.queryLttb(known[i], MIN, MAX, 40, q), "lttb " + w);
+                    check(known, db.queryFirstLastMulti(known, MIN, MAX, Buckets.intervals(iv), q, dflt),
+                            i -> db.queryFirstLast(known[i], MIN, MAX, iv[i], q), "first/last " + w);
+                    check(known, db.queryFirstLastMulti(known, MIN, MAX, Buckets.bounds(bounds), q, dflt),
+                            i -> db.queryFirstLastBounds(known[i], MIN, MAX, bounds, q), "first/last bounds " + w);
+                    for (Group g : new Group[] {utc, oslo, odd}) {
+                        check(known, db.queryBucketsMulti(known, MIN, MAX, Buckets.group(g), q, dflt),
+                                i -> db.queryGroup(known[i], MIN, MAX, g, q), g + " " + w);
+                        check(known, db.querySpreadMulti(known, MIN, MAX, Buckets.group(g), q, dflt),
+                                i -> db.querySpreadGroup(known[i], MIN, MAX, g, q), "spread " + g + w);
+                        check(known, db.queryFirstLastMulti(known, 0, 0, Buckets.group(g), q, ranges),
+                                i -> db.queryFirstLastGroup(known[i], starts[i], ends[i], g, q), "first/last " + g + w);
+                    }
+                }
+            for (ResampleMethod m : ResampleMethod.values()) {
+                ResampleOptions r = ResampleOptions.of(m).maxGapMs(61_000).order(Order.DESC).limit(3_000);
+                check(known, db.queryResampleMulti(known, T0 - 7, T0 + day, 13_000, r, dflt),
+                        i -> db.queryResample(known[i], T0 - 7, T0 + day, 13_000, r), "resample " + m);
+                check(known, db.queryResampleMulti(known, 0, 0, 7_001, ResampleOptions.of(m), ranges),
+                        i -> db.queryResample(known[i], starts[i], ends[i], 7_001, ResampleOptions.of(m)),
+                        "resample ranges " + m);
+            }
+            /* a filter that the type refuses is refused where there are no rows too, also in local periods, for which the
+             * rows are asked about first; and by many series in one call */
+            QueryOptions wrong = QueryOptions.defaults().filter(ValueFilter.between(-20, 1e5));
+            long[] two = {s, a};
+            for (Group g : new Group[] {utc, oslo, odd}) {
+                assertRefused(() -> db.queryGroup(s, 0, 1000, g, wrong));
+                assertRefused(() -> db.querySpreadGroup(s, 0, 1000, g, wrong));
+                assertRefused(() -> db.queryFirstLastGroup(s, 0, 1000, g, wrong));
+                assertEquals(0, db.queryGroup(a, 0, 1000, g, wrong).size());
+                for (List<? extends SeriesResult<?>> r : List.of(
+                        db.queryBucketsMulti(two, 0, 1000, Buckets.group(g), wrong, dflt),
+                        db.querySpreadMulti(two, 0, 1000, Buckets.group(g), wrong, dflt),
+                        db.queryFirstLastMulti(two, 0, 1000, Buckets.group(g), wrong, dflt))) {
+                    assertEquals(Status.ERR_INVALID, r.get(0).status(), g.toString());
+                    assertEquals(List.of(), r.get(1).get());
+                }
+            }
+            /* the comparisons above are between real answers: a row matched, a value was read off a curve */
+            assertEquals(Status.ERR_INVALID, db.queryValuesMulti(known, MIN, MAX,
+                    QueryOptions.defaults().filter(ValueFilter.between(-20, 1e5)), dflt).get(3).status());
+            assertTrue(db.queryValues(a, MIN, MAX, QueryOptions.defaults().filter(ValueFilter.atLeast(0))).size() > 0);
+            assertFalse(db.queryResample(a, T0 + 30_000, T0 + 30_001, 0, ResampleOptions.linear()).values().isNull(0));
+
             /* an unknown id has no rows (status 0), as over TCP; the cap on all rows fails the call */
             List<SeriesResult<ValuePoints>> u = db.queryValuesMulti(new long[] {(1L << 32) | 999_999, a}, MIN, MAX,
                     Order.ASC, 0, dflt);
@@ -190,7 +253,23 @@ class EmbeddedMultiTest {
                     dflt.threads(2)));
             tcp.put("intervals", x2 -> x2.queryBucketsMulti(all, MIN, MAX, Buckets.intervals(iv2), Order.ASC, 0,
                     dflt.threads(2)));
+            QueryOptions hot = QueryOptions.defaults().newestFirst().limit(20).filter(ValueFilter.atLeast(3));
+            embedded.put("filtered values", x2 -> x2.queryValuesMulti(all, MIN, MAX, hot, dflt));
+            tcp.put("filtered values", x2 -> x2.queryValuesMulti(all, MIN, MAX, hot, dflt));
+            embedded.put("filtered lttb", x2 -> x2.queryLttbMulti(all, MIN, MAX, 30, hot, dflt));
+            tcp.put("filtered lttb", x2 -> x2.queryLttbMulti(all, MIN, MAX, 30, hot, dflt));
+            embedded.put("filtered buckets", x2 -> x2.queryBucketsMulti(all, MIN, MAX, Buckets.intervals(iv2), hot, dflt));
+            tcp.put("filtered buckets", x2 -> x2.queryBucketsMulti(all, MIN, MAX, Buckets.intervals(iv2), hot, dflt));
+            embedded.put("first/last", x2 -> x2.queryFirstLastMulti(all, MIN, MAX, Buckets.intervals(iv2), hot, dflt));
+            tcp.put("first/last", x2 -> x2.queryFirstLastMulti(all, MIN, MAX, Buckets.intervals(iv2), hot, dflt));
+            for (ResampleMethod m : ResampleMethod.values()) {
+                ResampleOptions r = ResampleOptions.of(m).maxGapMs(600_000);
+                embedded.put("resample " + m, x2 -> x2.queryResampleMulti(all, T0, T0 + day, 45_000, r, dflt));
+                tcp.put("resample " + m, x2 -> x2.queryResampleMulti(all, T0, T0 + day, 45_000, r, dflt));
+            }
             for (Group g : new Group[] {utc, oslo, odd}) {
+                embedded.put("first/last " + g, x2 -> x2.queryFirstLastMulti(all, MIN, MAX, Buckets.group(g), hot, dflt));
+                tcp.put("first/last " + g, x2 -> x2.queryFirstLastMulti(all, MIN, MAX, Buckets.group(g), hot, dflt));
                 embedded.put("spread " + g, x2 -> x2.querySpreadMulti(all, MIN, MAX, Buckets.group(g), Order.DESC, 5,
                         dflt));
                 tcp.put("spread " + g, x2 -> x2.querySpreadMulti(all, MIN, MAX, Buckets.group(g), Order.DESC, 5,

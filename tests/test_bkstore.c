@@ -22,9 +22,11 @@
  *                 name tags (temporary names are random per process).
  *   power         crashfs power-loss sweep (CRASHFS_TEAR=1) on target dir at every step of backup:
  *                 backup is complete iff MANIFEST exists and validates, and every complete backup passes
- *                 bks_verify (kills manifestfirst).
+ *                 bks_verify (kills manifestfirst). Then the worker is killed at every step with the power on, the next
+ *                 one finishes the backup from what it finds, and the power goes: the backup must be whole. Planted bugs:
+ *                 TSDB_ONDISK_MUTANT=skip:SITE with the sites of src/bkstore.c (src/ondisk.h).
  *
- * --mutant NAME plants manifestfirst, nosumcheck, or skipbyname; each must fail this test.
+ * --mutant NAME plants manifestfirst, nosumcheck, skipbyname, or stoplate; each must fail this test.
  */
 #define _GNU_SOURCE
 #include "internal.h"
@@ -219,6 +221,22 @@ static void capture_done(void *ctx, const struct bkcopy_result *res)
     c->called = true;
     c->res = *res;
     pthread_mutex_unlock(&c->mu);
+}
+
+/* waits until the active job `jid` is past `bytes` and `ticks`; false when it ended first, or after 30 s */
+static bool await_progress(struct bkcopy *bc, uint64_t jid, uint64_t bytes, uint64_t ticks, uint64_t *pb, uint64_t *pt)
+{
+    for (int i = 0; i < 30000; i++, usleep(1000)) {
+        struct bkcopy_stats st = {0};
+        bkcopy_stats(bc, &st);
+        if (bkcopy_progress(bc, jid, pb, pt) != 0) {
+            if (st.queued == 0 && st.active == 0)
+                return false; /* neither queued nor active: it is over */
+        } else if (*pt > ticks || *pb > bytes) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* ---- case 1: full round-trip + wrong UUID + size mismatch + pacing ---- */
@@ -429,9 +447,10 @@ static void case_roundtrip(void)
     bkcopy_stats(bc, &bcs);
     CHECK(bcs.jobs_done == 2 && bcs.jobs_failed == 0 && bcs.pace_wait_ns > 0);
 
-    /* Verify bkcopy_cancel and bkcopy_destroy interrupt a slow token-bucket wait immediately and call bk_release(). */
+    /* Verify bkcopy_cancel and bkcopy_destroy end a job that waits for its rate, and that its cut is released. */
     {
-        CHECK(put_f64_noisy(db, s0, T0 + 4 * DAY_MS, 100, 90000, 0xfedcba9876543210ULL) == 0);
+        /* about 4 s of copying at 1 MiB/s: the job is still at it when this thread gets to stop it */
+        CHECK(put_f64_noisy(db, s0, T0 + 4 * DAY_MS, 200, 400000, 0xfedcba9876543210ULL) == 0);
         CHECK(eng_flush(db) == 0);
         char slow_tdir[1200];
         snprintf(slow_tdir, sizeof slow_tdir, "%s/slow_target", dir);
@@ -440,7 +459,7 @@ static void case_roundtrip(void)
 
         struct bk_cut_info ci_c1 = {0};
         CHECK(bk_cut(db, vdir, 201, &ci_c1) == 0);
-        CHECK(ci_c1.bytes > 1024 * 1024);
+        CHECK(ci_c1.bytes > 3 * 1024 * 1024);
 
         struct bkcopy_cfg scfg = {.backup_mb_s = 1, .backup_max = 1, .unpaced = false};
         struct bkcopy *sbc = NULL;
@@ -455,32 +474,37 @@ static void case_roundtrip(void)
         job.done = capture_done;
         job.done_ctx = &ccap1;
 
-        struct timespec t0, t1;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
+        /* No check here is on a time: the copy syncs every file it writes, and how long that takes is the disk's
+         * business (the suite beside other jobs on one disk: a stop took more than 900 ms, all of it syncs). That a job
+         * told to stop does stop is counted instead: it begins no further wait for its rate. */
         uint64_t jid1 = 0;
         CHECK(bkcopy_submit(sbc, &job, &jid1) == 0);
-        usleep(40000);
         {
             /* live progress of the active job: what the worker reports to the Raft leader with its PIN */
             uint64_t pb = 0, pt = 0, pb2 = 0, pt2 = 0;
-            CHECK(bkcopy_progress(sbc, jid1, &pb, &pt) == 0 && pt > 0);
-            usleep(300000);
-            CHECK(bkcopy_progress(sbc, jid1, &pb2, &pt2) == 0 && pt2 >= pt && pb2 >= pb && (pt2 > pt || pb2 > pb));
+            CHECK(await_progress(sbc, jid1, 0, 0, &pb, &pt));
+            CHECK(await_progress(sbc, jid1, pb, pt, &pb2, &pt2) && pt2 >= pt && pb2 >= pb);
             CHECK(bkcopy_progress(sbc, jid1 + 1000, &pb, &pt) == -1 && pb == 0 && pt == 0); /* not the active job */
         }
+        struct bkcopy_stats at_wait = {0}, at_stop = {0}, at_end = {0};
+        for (int i = 0; i < 30000 && at_wait.pace_waits == 0; i++) { /* the job waits for its rate */
+            usleep(1000);
+            bkcopy_stats(sbc, &at_wait);
+        }
+        CHECK(at_wait.pace_waits > 0);
         CHECK(bkcopy_cancel(sbc, jid1) == 0);
+        bkcopy_stats(sbc, &at_stop);
         CHECK(bkcopy_wait(sbc, jid1) == 0);
+        bkcopy_stats(sbc, &at_end);
         {
             uint64_t pb = 1, pt = 1;
             CHECK(bkcopy_progress(sbc, jid1, &pb, &pt) == -1 && pb == 0 && pt == 0); /* finished */
         }
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        int64_t ms1 = (t1.tv_sec - t0.tv_sec) * 1000LL + (t1.tv_nsec - t0.tv_nsec) / 1000000LL;
         CHECK(ccap1.called && ccap1.res.status == TSDB_ERR_ABANDONED);
         CHECK(!path_exists(ci_c1.path));
-        CHECK(ms1 < 900);
+        CHECK(at_end.pace_waits == at_stop.pace_waits); /* mutant stoplate */
 
-        /* Also test bkcopy_destroy interrupting an active slow job immediately and releasing cut dir. */
+        /* bkcopy_destroy during a job abandons it too (the same question, told_to_stop) and releases its cut. */
         struct bk_cut_info ci_c2 = {0};
         CHECK(bk_cut(db, vdir, 202, &ci_c2) == 0);
         struct done_cap ccap2 = {.mu = PTHREAD_MUTEX_INITIALIZER};
@@ -492,15 +516,12 @@ static void case_roundtrip(void)
         job.done = capture_done;
         job.done_ctx = &ccap2;
 
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        CHECK(bkcopy_submit(sbc, &job, NULL) == 0);
-        usleep(40000);
+        uint64_t jid2 = 0, pb = 0, pt = 0;
+        CHECK(bkcopy_submit(sbc, &job, &jid2) == 0);
+        CHECK(await_progress(sbc, jid2, 0, 0, &pb, &pt));
         bkcopy_destroy(sbc);
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        int64_t ms2 = (t1.tv_sec - t0.tv_sec) * 1000LL + (t1.tv_nsec - t0.tv_nsec) / 1000000LL;
         CHECK(ccap2.called && ccap2.res.status == TSDB_ERR_ABANDONED);
         CHECK(!path_exists(ci_c2.path));
-        CHECK(ms2 < 900);
 
         bks_close(slow_st);
     }
@@ -1337,7 +1358,11 @@ static int child_delete(const char *tdir, const char *ackf)
     exit(0);
 }
 
-static int run_crash_child(const char *mode, const char *tdir, const char *arg2, const char *ackf, int warmup, int seed)
+/* The child under crashfs, which watches `root`. `state` NULL: the power goes at operation `warmup`, or at the end of the child.
+ * Else two lives of one page cache (CRASHFS_STATE): with `warmup` >= 0 the child is killed there (exit 98, the power stays on; 0
+ * when it ended before), with -1 it goes on from what an earlier one left, to its end, and the power goes then. */
+static int run_crash_child(const char *root, const char *mode, const char *tdir, const char *arg2, const char *ackf, int warmup,
+                           int seed, const char *state)
 {
     pid_t pid = fork();
     if (pid == 0) {
@@ -1348,11 +1373,17 @@ static int run_crash_child(const char *mode, const char *tdir, const char *arg2,
         snprintf(w, sizeof w, "%d", warmup);
         snprintf(sd, sizeof sd, "%d", seed);
         setenv("LD_PRELOAD", SHIM, 1);
-        setenv("CRASHFS_ROOT", tdir, 1);
-        setenv("CRASHFS_PROB", "1", 1);
+        setenv("CRASHFS_ROOT", root, 1);
+        setenv("CRASHFS_PROB", warmup < 0 ? "0" : "1", 1);
         setenv("CRASHFS_WARMUP", w, 1);
-        setenv("CRASHFS_AT_EXIT", "1", 1);
-        setenv("CRASHFS_TEAR", "1", 1);
+        if (state)
+            setenv("CRASHFS_STATE", state, 1); /* (no tearing: what nobody synced is gone for certain) */
+        if (state && warmup >= 0)
+            setenv("CRASHFS_MODE", "kill", 1);
+        else
+            setenv("CRASHFS_AT_EXIT", "1", 1);
+        if (!state)
+            setenv("CRASHFS_TEAR", "1", 1);
         setenv("CRASHFS_SEED", sd, 1);
         int null = open("/dev/null", O_WRONLY);
         if (null >= 0) {
@@ -1413,7 +1444,7 @@ static void case_power(void)
     for (int k = 0; k < 2000 && !done && fails == f0; k++) {
         sh("rm -rf '%s' && mkdir -p '%s'", tdir, tdir);
         unlink(ackf);
-        int code = run_crash_child("--child-backup", tdir, ci.path, ackf, k, k * 37 + 1);
+        int code = run_crash_child(tdir, "--child-backup", tdir, ci.path, ackf, k, k * 37 + 1, NULL);
         CHECK(code == 99 || code == 0);
         if (code != 99 && code != 0)
             break;
@@ -1449,6 +1480,35 @@ static void case_power(void)
         }
     }
     CHECK(done && crashes > 0 && wholes > 0 && incompletes > 0);
+
+    /* Phase 1b: the worker is killed at step k, the power stays on; the next attempt finds what it left (files, directories, a
+     * whole target), finishes the backup and says so; then the target loses its power. What it said must hold. The target is
+     * two directories below one that is there, so that the names on the way count too. */
+    char state[1200], root2[1200], tdir2[1300];
+    snprintf(state, sizeof state, "%s/pwr.state", dir);
+    snprintf(root2, sizeof root2, "%s/again", dir);
+    snprintf(tdir2, sizeof tdir2, "%s/a/b", root2);
+    int kills = 0;
+    done = false;
+    f0 = fails;
+    for (int k = 0; k < 2000 && !done && fails == f0; k++) {
+        sh("rm -rf '%s' && mkdir -p '%s'", root2, root2);
+        unlink(ackf);
+        unlink(state);
+        int code = run_crash_child(root2, "--child-backup", tdir2, ci.path, ackf, k, 1, state);
+        CHECK(code == 98 || code == 0);
+        kills += code == 98;
+        done = code == 0;
+        unlink(ackf);
+        code = run_crash_child(root2, "--child-backup", tdir2, ci.path, ackf, -1, 1, state);
+        CHECK(code == 0 && path_exists(ackf));
+        if (code == 0 && bks_verify(tdir2, UUID_A, 1, NULL) != 0) {
+            fprintf(stderr, "power: the worker killed at step %d: the next one reported the backup finished, and it is not whole "
+                            "after the target lost its power\n", k);
+            fails++;
+        }
+    }
+    CHECK(done && kills > 20);
     CHECK(bk_release(vdir, 1) == 0);
 
     /* Phase 2: crashfs power-loss sweep on bks_delete (with Backup 1 & Backup 2 sharing keys). */
@@ -1482,7 +1542,7 @@ static void case_power(void)
     for (int k = 0; k < 1000 && !del_done && fails == f1; k++) {
         sh("rm -rf '%s' && cp -a '%s' '%s'", tdir, tmpl_tdir, tdir);
         unlink(ackf);
-        int code = run_crash_child("--child-delete", tdir, "1", ackf, k, k * 41 + 7);
+        int code = run_crash_child(tdir, "--child-delete", tdir, "1", ackf, k, k * 41 + 7, NULL);
         CHECK(code == 99 || code == 0);
         if (code != 99 && code != 0)
             break;
@@ -1515,8 +1575,8 @@ static void case_power(void)
         }
     }
     CHECK(del_done && del_crashes > 0 && del_b1_whole > 0 && del_b1_gone > 0);
-    printf("  power: backup (%d crashes, %d incomplete, %d complete) + delete (%d crashes, %d b1-whole, %d b1-gone) OK\n",
-           crashes, incompletes, wholes, del_crashes, del_b1_whole, del_b1_gone);
+    printf("  power: backup (%d crashes, %d incomplete, %d complete; %d killed and done again) + delete (%d crashes, %d b1-whole, "
+           "%d b1-gone) OK\n", crashes, incompletes, wholes, kills, del_crashes, del_b1_whole, del_b1_gone);
 }
 #else
 static void case_power(void) { printf("  power: skipped (crashfs is Linux only)\n"); }

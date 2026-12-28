@@ -165,6 +165,7 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `insert.zstd.level` | `--insert-zstd-level` | integer | 0 | The zstd level of parts that inserts and flushes write; 0 none, -1 the level merges use. |
 | `query.threads` | `--query-threads` | integer | unset | Threads one tsdbd uses for queries. Default: the number of CPUs. |
 | `query.request.threads` | `--request-threads` | integer | unset | Most threads one request may use. Default: all of them. |
+| `feed.streams` | `--feed-streams` | integer | 64 | Most change feed streams served at once; each keeps a worker thread. |
 | `query.multi.max.rows` | `--multi-max-rows` | integer | 268435456 | Most rows one QUERY_MULTI answer may carry. |
 | `query.lttb.max.threshold` | `--lttb-max-threshold` | integer | 16777216 | Most points an LTTB query may ask for. |
 | `metrics.port` | `--metrics-port` | string | unset | The Prometheus port (a number, or auto for one the kernel chooses). Off by default. |
@@ -191,7 +192,7 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `cluster.peer.rdma` | `--peer-rdma` | off,auto,on | auto | Upgrade data links between members to RDMA verbs (docs/design-rdma.md): off (TCP only), auto (upgrade where both ends can, else TCP), or on (a data link that cannot upgrade ends, and tsdbd refuses to start without an RDMA pool). |
 | `cluster.peer.rdma.device` | `--peer-rdma-device` | list | unset | RDMA device and port (NAME[:PORT], comma-separated list for multiple fabrics). Default: the first active InfiniBand port (RoCE and iWARP ports are used only when named). |
 | `cluster.peer.rdma.kinds` | `--peer-rdma-kinds` | list | log,bulk,fwd,fwdq,snap,chunk,chunkb,chunkr | Data link kinds that upgrade to RDMA (comma-separated; the metadata link always stays TCP). |
-| `cluster.peer.rdma.pool_mb` | `--peer-rdma-pool-mb` | size (plain: MiB) | 64 | Registered memory per tsdbd and RDMA device, shared by its peerlinks (default 64 MiB: 32 KiB slots, 1 MiB per connection; pools under 16 MiB use compact slots automatically; needs LimitMEMLOCK above this plus QP and io_uring rings). |
+| `cluster.peer.rdma.pool_mb` | `--peer-rdma-pool-mb` | size (plain: MiB) | 64 | Registered memory per tsdbd and RDMA device, shared by its peerlinks (default 64 MiB: 32 KiB slots, up to 1 MiB per link, less when a larger cluster needs more links: up to 17 servers fit; pools under 16 MiB use compact slots automatically; needs LimitMEMLOCK above this plus QP and io_uring rings). |
 | `cluster.peer.rdma.sl` | `--peer-rdma-sl` | list | 0 | InfiniBand service level (0 to 15) of RDMA queue pairs: one number for every kind, or KIND=SL entries (log=1,bulk=2,snap=2). |
 | `cluster.peer.rdma.retry_s` | `--peer-rdma-retry-s` | duration (plain: s) | 600s | How long a data link that settled on TCP after a transient RDMA failure waits before offering RDMA again on the live link (0 disables re-offers). |
 | `cluster.peer.rdma.poll_us` | `--peer-rdma-poll-us` | integer | 0 | Microseconds to busy-poll an RDMA completion queue before sleeping on completion events (0 to 10000). |

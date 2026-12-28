@@ -4,6 +4,7 @@
  * (src/tiers.h, docs/design-cluster-data.md §15.7, R15 D2, D3, D18).
  */
 #include "internal.h"
+#include "ondisk.h"
 #include "tiers.h"
 #include "chunk.h"
 
@@ -699,10 +700,12 @@ static int write_at_exact(int fd, const uint8_t *buf, size_t len, uint64_t off)
     return 0;
 }
 
-int tiers_load_fd(int fd, bool cut, bool sync, const char *label, tiers_view *out)
+static int load_fd(int fd, bool cut, bool sync, const char *site, const char *label, tiers_view *out)
 {
     const char *lbl = label ? label : TIERS_FILE;
     tiers_view_init(out);
+    if (sync && ondisk_file(fd, site) != 0)
+        return TSDB_ERR_IO;
     struct stat st;
     if (fstat(fd, &st) != 0) {
         fprintf(stderr, "tsdb: %s: fstat failed: %s\n", lbl, strerror(errno));
@@ -760,7 +763,17 @@ int tiers_load_fd(int fd, bool cut, bool sync, const char *label, tiers_view *ou
     return rc;
 }
 
+int tiers_load_fd(int fd, bool cut, bool sync, const char *label, tiers_view *out)
+{
+    return load_fd(fd, cut, sync, TIERS_FILE, label, out);
+}
+
 int tiers_load(int rootfd, bool cut, bool sync, tiers_view *out)
+{
+    return tiers_load_at(rootfd, cut, sync, TIERS_FILE, out);
+}
+
+int tiers_load_at(int rootfd, bool cut, bool sync, const char *site, tiers_view *out)
 {
     tiers_view_init(out);
     int fd = openat(rootfd, TIERS_FILE, (cut ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC);
@@ -770,19 +783,21 @@ int tiers_load(int rootfd, bool cut, bool sync, tiers_view *out)
         fprintf(stderr, "tsdb: %s: open failed: %s\n", TIERS_FILE, strerror(errno));
         return TSDB_ERR_IO;
     }
-    int rc = tiers_load_fd(fd, cut, sync, TIERS_FILE, out);
+    int rc = load_fd(fd, cut, sync, site, TIERS_FILE, out);
     close(fd);
     return rc;
 }
 
-/* Appends an already-encoded record at `off` into open `fd`, syncing data and (if created or off==0) rootfd.
+/* Appends an already-encoded record at `off` into open `fd`, syncing data and rootfd (TIERS may be new, or made
+ * by a process that died before it could sync its name).
  * On failure, cuts back to `off` (best effort, as USERS) and returns TSDB_ERR_IO. */
-static int append_raw_locked(int rootfd, int fd, bool created, uint64_t off, const uint8_t *rec, size_t len, bool sync)
+static int append_raw_locked(int rootfd, int fd, uint64_t off, const uint8_t *rec, size_t len, bool sync)
 {
+    const bool forgot = off > 0 && ondisk_mutant("skip:dir-of-TIERS");
     int rc = write_at_exact(fd, rec, len, off);
     if (rc == 0 && sync && tiers_mut() != TIERS_MUT_NOSYNC && tsdb_fdatasync(fd) != 0)
         rc = TSDB_ERR_IO;
-    if (rc == 0 && (created || off == 0) && sync && tiers_mut() != TIERS_MUT_NOSYNC && tsdb_fsync(rootfd) != 0)
+    if (rc == 0 && sync && !forgot && tiers_mut() != TIERS_MUT_NOSYNC && tsdb_fsync(rootfd) != 0)
         rc = TSDB_ERR_IO;
     if (rc != 0) {
         int e = errno;
@@ -795,32 +810,28 @@ static int append_raw_locked(int rootfd, int fd, bool created, uint64_t off, con
     return rc;
 }
 
-static int open_for_append(int rootfd, bool sync, int *fd_out, bool *created_out, tiers_view *view_out)
+static int open_for_append(int rootfd, bool sync, int *fd_out, tiers_view *view_out)
 {
     *fd_out = -1;
-    *created_out = false;
-    bool existed = faccessat(rootfd, TIERS_FILE, F_OK, AT_SYMLINK_NOFOLLOW) == 0;
     int fd = openat(rootfd, TIERS_FILE, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) {
         fprintf(stderr, "tsdb: %s: open failed: %s\n", TIERS_FILE, strerror(errno));
         return TSDB_ERR_IO;
     }
-    int rc = tiers_load_fd(fd, true, sync, TIERS_FILE, view_out);
+    int rc = load_fd(fd, true, sync, "TIERS@append", TIERS_FILE, view_out);
     if (rc != 0) {
         close(fd);
         return rc;
     }
     *fd_out = fd;
-    *created_out = !existed;
     return 0;
 }
 
 int tiers_append_store(int rootfd, bool sync, const uint8_t id[16], uint8_t cls, bool single_copy, const char *path)
 {
     int fd = -1;
-    bool created = false;
     tiers_view v;
-    int rc = open_for_append(rootfd, sync, &fd, &created, &v);
+    int rc = open_for_append(rootfd, sync, &fd, &v);
     if (rc != 0)
         return rc;
 
@@ -835,7 +846,7 @@ int tiers_append_store(int rootfd, bool sync, const uint8_t id[16], uint8_t cls,
             rc = TSDB_ERR_INVALID;
     }
     if (rc == 0)
-        rc = append_raw_locked(rootfd, fd, created, v.file_end, rec, (size_t)rlen, sync);
+        rc = append_raw_locked(rootfd, fd, v.file_end, rec, (size_t)rlen, sync);
     close(fd);
     tiers_view_free(&v);
     return rc;
@@ -845,9 +856,8 @@ int tiers_append_state(int rootfd, bool sync, const uint8_t id[16], uint8_t stat
                        bool new_single_copy, const uint8_t new_id[16], const char *new_path)
 {
     int fd = -1;
-    bool created = false;
     tiers_view v;
-    int rc = open_for_append(rootfd, sync, &fd, &created, &v);
+    int rc = open_for_append(rootfd, sync, &fd, &v);
     if (rc != 0)
         return rc;
 
@@ -861,7 +871,7 @@ int tiers_append_state(int rootfd, bool sync, const uint8_t id[16], uint8_t stat
             rc = TSDB_ERR_INVALID;
     }
     if (rc == 0)
-        rc = append_raw_locked(rootfd, fd, created, v.file_end, rec, (size_t)rlen, sync);
+        rc = append_raw_locked(rootfd, fd, v.file_end, rec, (size_t)rlen, sync);
     close(fd);
     tiers_view_free(&v);
     return rc;
@@ -870,9 +880,8 @@ int tiers_append_state(int rootfd, bool sync, const uint8_t id[16], uint8_t stat
 int tiers_append_settings(int rootfd, bool sync, uint32_t volume, const tiers_settings *s)
 {
     int fd = -1;
-    bool created = false;
     tiers_view v;
-    int rc = open_for_append(rootfd, sync, &fd, &created, &v);
+    int rc = open_for_append(rootfd, sync, &fd, &v);
     if (rc != 0)
         return rc;
 
@@ -886,7 +895,7 @@ int tiers_append_settings(int rootfd, bool sync, uint32_t volume, const tiers_se
             rc = TSDB_ERR_INVALID;
     }
     if (rc == 0)
-        rc = append_raw_locked(rootfd, fd, created, v.file_end, rec, (size_t)rlen, sync);
+        rc = append_raw_locked(rootfd, fd, v.file_end, rec, (size_t)rlen, sync);
     close(fd);
     tiers_view_free(&v);
     return rc;

@@ -2093,10 +2093,12 @@ static void sweep(const char *mode, int nstores, int stride)
         }
         int code = run_child(dir, ackf, mode, k, k + 1, nstores);
         bool power = strcmp(mode, "power") == 0;
-        if (!(code == 0 || (power && code == 99)))
+        /* an open whose own sync of the store's directory failed is refused, before anything was acknowledged */
+        bool refused = !power && code == 2 && count_lines(ackf) == 0;
+        if (!(code == 0 || refused || (power && code == 99)))
             fprintf(ERR, "  %s step %d: the child exited with %d\n", mode, k, code);
-        CHECK(code == 0 || (power && code == 99));
-        if (code != 0 && !(power && code == 99))
+        CHECK(code == 0 || refused || (power && code == 99));
+        if (code != 0 && !refused && !(power && code == 99))
             break;
         crashes += code == 99;
         steps++;

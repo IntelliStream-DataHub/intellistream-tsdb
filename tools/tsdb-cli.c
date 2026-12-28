@@ -354,7 +354,10 @@ static void usage(void)
             "         [--skip-existing|--merge]   import an export stream into a running tsdbd or cluster\n"
             "  query <series> <start> <end> [raw|count|sum|min|max|avg|all] [group] [--tz ZONE]\n"
             "        also range, stddev_pop, stddev_samp, var_pop, var_samp (stddev, var: the _pop ones)\n"
+            "        first, last, delta (last - first), ohlc (first, max, min, last)\n"
             "        [--desc] [--limit N]         newest first; at most N rows or buckets\n"
+            "        [--min V] [--max V] [--equals V]  only the values in the range, or equal to V (also lttb;\n"
+            "                                     bool and state series: --equals alone)\n"
             "  query <series> <start> <end> lttb N  N points that keep the shape (for charts);\n"
             "                                     --desc and --limit as above\n"
             "  query <series> <start> <end> twa [group] [--linear] [--max-gap INTERVAL] [--tz ZONE]\n"
@@ -362,6 +365,10 @@ static void usage(void)
             "                                     long it held (step; --linear: interpolated), not\n"
             "                                     across gaps over --max-gap; columns twa, area\n"
             "                                     (value x ms), covered_ms, count\n"
+            "  query <series> <start> <end> resample STEP [--method M] [--max-gap INTERVAL]\n"
+            "                                     a value at start, start + STEP, ...: M is previous (the\n"
+            "                                     default), nearest, linear, pchip or akima; \\N where there\n"
+            "                                     is none, or the readings are over --max-gap apart\n"
             "  create <series> [path] [--type T] [--unique-ts] [--lossy SPEC]\n"
             "                                     create a series of type T (float32, float64, int64, bool,\n"
             "                                     state, counter), lossless by default; --lossy opts in\n"
@@ -953,13 +960,141 @@ static int query_twa(tsdb *db, tsdbc *c, tsdb_sid id, int64_t start, int64_t end
     return 0;
 }
 
+/* A value of --min, --max or --equals for a series of this type; false: not one. A bool or state value becomes its
+ * integer; a state name that the volume does not know matches nothing (*unknown). */
+typedef struct filter_val {
+    double d;
+    int64_t i;
+} filter_val;
+
+static bool parse_filter_val(tsdb *db, tsdbc *c, tsdb_sid id, tsdb_type t, const char *s, filter_val *v, bool *unknown)
+{
+    char *e;
+    errno = 0;
+    if (t == TSDB_BOOL) {
+        v->i = strcmp(s, "true") == 0 || strcmp(s, "1") == 0;
+        return v->i || strcmp(s, "false") == 0 || strcmp(s, "0") == 0;
+    }
+    if (t == TSDB_STATE) {
+        uint32_t code = 0;
+        int rc = c ? tsdbc_state_lookup(c, id, s, &code) : tsdb_state_lookup(db, id, s, &code);
+        if (rc == TSDB_ERR_NOTFOUND)
+            *unknown = true;
+        else if (rc)
+            die(s, rc);
+        v->i = code;
+        return true;
+    }
+    if (t == TSDB_INT64 || t == TSDB_COUNTER) {
+        v->i = strtoll(s, &e, 10);
+        return e != s && !*e && errno == 0;
+    }
+    v->d = strtod(s, &e);
+    return e != s && !*e && !isnan(v->d);
+}
+
+/* --min, --max and --equals as the query's filter. Returns 0, 1 when nothing can match, or -1 (said why). */
+static int make_filter(tsdb *db, tsdbc *c, tsdb_sid id, tsdb_type t, const char *lo, const char *hi, const char *eq,
+                       tsdb_value_filter *f)
+{
+    bool ints = t != TSDB_FLOAT32 && t != TSDB_FLOAT64, unknown = false;
+    *f = (tsdb_value_filter){.kind = ints ? TSDB_FILTER_INT : TSDB_FILTER_FLOAT, .min = -INFINITY, .max = INFINITY,
+                             .imin = INT64_MIN, .imax = INT64_MAX};
+    if (eq ? lo || hi : t == TSDB_BOOL || t == TSDB_STATE) {
+        fprintf(stderr, eq ? "tsdb: --equals goes without --min and --max\n"
+                           : "tsdb: a bool or state series is filtered with --equals\n");
+        return -1;
+    }
+    if (eq)
+        lo = hi = eq;
+    const char *txt[2] = {lo, hi};
+    for (int k = 0; k < 2; k++) {
+        filter_val v = {0, 0};
+        if (!txt[k])
+            continue;
+        if (!parse_filter_val(db, c, id, t, txt[k], &v, &unknown)) {
+            fprintf(stderr, "tsdb: \"%s\" is not a value of this series\n", txt[k]);
+            return -1;
+        }
+        if (k == 0)
+            f->min = ints ? f->min : v.d, f->imin = v.i;
+        else
+            f->max = ints ? f->max : v.d, f->imax = v.i;
+    }
+    /* a range nothing lies in is an empty answer here, as an unknown series is */
+    return unknown || (ints ? f->imin > f->imax : f->min > f->max);
+}
+
+/* first, last, delta and ohlc */
+static int query_first_last(tsdb *db, tsdbc *c, tsdb_sid id, tsdb_type t, int64_t start, int64_t end,
+                            const tsdb_group *g, int64_t interval, const tsdb_query_opts *q, const char *mode)
+{
+    bool ints = t != TSDB_FLOAT32 && t != TSDB_FLOAT64, ohlc = strcmp(mode, "ohlc") == 0;
+    bool delta = strcmp(mode, "delta") == 0, first = strcmp(mode, "first") == 0;
+    if (t == TSDB_STATE && (ohlc || delta)) {
+        fprintf(stderr, "tsdb: a state series has no %s\n", mode);
+        return 1;
+    }
+    tsdb_first_last_bucket *b = NULL;
+    size_t nb = 0;
+    int rc = c ? (g ? tsdbc_query_first_last_group(c, id, start, end, g, q, &b, &nb)
+                    : tsdbc_query_first_last(c, id, start, end, interval, q, &b, &nb))
+               : (g ? tsdb_query_first_last_group_local(db, id, start, end, g, q, &b, &nb)
+                    : tsdb_query_first_last(db, id, start, end, interval, q, &b, &nb));
+    if (rc)
+        die("query", rc);
+    if (ohlc)
+        printf("time\topen\thigh\tlow\tclose\n");
+    for (size_t i = 0; i < nb; i++) {
+        const tsdb_first_last_bucket *x = &b[i];
+        char tb[40];
+        format_time(x->b.start, tb, sizeof tb);
+        bool no_first = x->first_ts == TSDB_TS_MIN; /* unknown, over a summarized interval that began with a null */
+        if (!x->b.count || (no_first && (first || delta))) {
+            printf(ohlc ? "%s\t\\N\t\\N\t\\N\t\\N\n" : "%s\t\\N\n", tb);
+        } else if (t == TSDB_STATE) {
+            uint32_t code = (uint32_t)(first ? x->ifirst : x->ilast);
+            char buf[65536];
+            const char *name = buf;
+            if (!c)
+                name = tsdb_state_name(db, id, code);
+            else if (tsdbc_state_name(c, id, code, buf, sizeof buf) != 0)
+                name = NULL;
+            printf("%s\t", tb);
+            put_name(stdout, name ? name : "?");
+            putchar('\n');
+        } else if (ints) {
+            char open[32] = "\\N";
+            if (!no_first)
+                snprintf(open, sizeof open, "%" PRId64, x->ifirst);
+            if (ohlc)
+                printf("%s\t%s\t%" PRId64 "\t%" PRId64 "\t%" PRId64 "\n", tb, open, x->b.imax, x->b.imin, x->ilast);
+            else if (delta) { /* exact: 65 bits hold any difference */
+                bool neg = x->ilast < x->ifirst;
+                uint64_t a = neg ? (uint64_t)x->ifirst - (uint64_t)x->ilast : (uint64_t)x->ilast - (uint64_t)x->ifirst;
+                printf("%s\t%s%" PRIu64 "\n", tb, neg ? "-" : "", a);
+            } else
+                printf("%s\t%" PRId64 "\n", tb, first ? x->ifirst : x->ilast);
+        } else if (ohlc) {
+            char open[32] = "\\N";
+            if (!no_first)
+                snprintf(open, sizeof open, "%.17g", x->first);
+            printf("%s\t%s\t%.17g\t%.17g\t%.17g\n", tb, open, x->b.max, x->b.min, x->last);
+        } else
+            printf("%s\t%.17g\n", tb, delta ? x->last - x->first : first ? x->first : x->last);
+    }
+    free(b);
+    print_stats_impl(c, "buckets");
+    return 0;
+}
+
 static int cmd_query_impl(tsdb *db, tsdbc *c, int argc, char **argv)
 {
     /* positional arguments, then --tz, --desc, --limit anywhere after them */
     const char *pos[5] = {0};
     int npos = 0;
-    tsdb_query_opts q = {TSDB_ASC, 0, 0};
-    const char *zone = NULL;
+    tsdb_query_opts q = {.order = TSDB_ASC};
+    const char *zone = NULL, *vmin = NULL, *vmax = NULL, *veq = NULL, *method = NULL;
     tsdb_twa_opts tw = {.method = TSDB_TWA_STEP, .order = TSDB_ASC};
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--linear") == 0)
@@ -987,6 +1122,14 @@ static int cmd_query_impl(tsdb *db, tsdbc *c, int argc, char **argv)
         }
         else if (strcmp(argv[i], "--tz") == 0 && i + 1 < argc)
             zone = argv[++i];
+        else if (strcmp(argv[i], "--min") == 0 && i + 1 < argc)
+            vmin = argv[++i];
+        else if (strcmp(argv[i], "--max") == 0 && i + 1 < argc)
+            vmax = argv[++i];
+        else if (strcmp(argv[i], "--equals") == 0 && i + 1 < argc)
+            veq = argv[++i];
+        else if (strcmp(argv[i], "--method") == 0 && i + 1 < argc)
+            method = argv[++i];
         else if (npos < 5)
             pos[npos++] = argv[i];
         else
@@ -1006,6 +1149,50 @@ static int cmd_query_impl(tsdb *db, tsdbc *c, int argc, char **argv)
         return 1;
     }
     const char *mode = npos > 3 ? pos[3] : "raw";
+    bool resample = strcmp(mode, "resample") == 0;
+    if (method && !resample) {
+        fprintf(stderr, "tsdb: --method is for resample\n");
+        return 1;
+    }
+    if (vmin || vmax || veq) {
+        if (resample || strcmp(mode, "twa") == 0) {
+            fprintf(stderr, "tsdb: %s takes no value filter\n", mode);
+            return 1;
+        }
+        tsdb_type t = TSDB_FLOAT32;
+        rc = c ? tsdbc_series_type(c, id, &t) : tsdb_series_type(db, id, &t);
+        if (rc)
+            die(pos[0], rc);
+        int none = make_filter(db, c, id, t, vmin, vmax, veq, &q.filter);
+        if (none)
+            return none < 0 ? 1 : 0;
+    }
+    if (resample) {
+        static const char *const methods[] = {"previous", "nearest", "linear", "pchip", "akima"};
+        tsdb_resample_opts ro = {.method = tw.method == TSDB_TWA_LINEAR ? TSDB_RESAMPLE_LINEAR : TSDB_RESAMPLE_PREVIOUS,
+                                 .max_gap_ms = tw.max_gap_ms, .order = q.order, .limit = q.limit, .flags = q.flags};
+        size_t m = 0;
+        while (method && m < 5 && strcmp(method, methods[m]) != 0)
+            m++;
+        int64_t step = 0;
+        if (m == 5 || npos < 5 || !parse_interval(pos[4], &step) || step <= 0) {
+            fprintf(stderr, m == 5 ? "tsdb: --method wants previous, nearest, linear, pchip or akima\n"
+                                   : "tsdb: resample needs a step, as 10s or 5m\n");
+            return 1;
+        }
+        if (method)
+            ro.method = (tsdb_resample_method)m;
+        raw_out o = {.f = stdout, .db = db, .c = c, .series = id};
+        rc = c ? tsdbc_query_resample(c, id, start, end, step, &ro, print_raw, &o)
+               : tsdb_query_resample(db, id, start, end, step, &ro, print_raw, &o);
+        if (rc != 0) {
+            free(o.srows);
+            die("query", rc);
+        }
+        flush_remote_states(&o);
+        print_stats_impl(c, "rows");
+        return 0;
+    }
     tsdb_group g = {0, 0, zone};
     bool grouped = false;
     if (npos > 4) {
@@ -1048,6 +1235,14 @@ static int cmd_query_impl(tsdb *db, tsdbc *c, int argc, char **argv)
     }
     if (strcmp(mode, "twa") == 0)
         return query_twa(db, c, id, start, end, grouped ? &g : NULL, interval, &tw, &q);
+    if (strcmp(mode, "first") == 0 || strcmp(mode, "last") == 0 || strcmp(mode, "delta") == 0 ||
+        strcmp(mode, "ohlc") == 0) {
+        tsdb_type t = TSDB_FLOAT32;
+        rc = c ? tsdbc_series_type(c, id, &t) : tsdb_series_type(db, id, &t);
+        if (rc)
+            die(pos[0], rc);
+        return query_first_last(db, c, id, t, start, end, grouped ? &g : NULL, interval, &q, mode);
+    }
     /* the spread costs a second pass over the rows: asked for only by the modes that print it */
     static const char *const spread_modes[] = {"all", "range", "stddev", "stddev_pop", "stddev_samp",
                                                "var", "var_pop", "var_samp"};
@@ -2956,6 +3151,7 @@ static int tier_check_root_meta(int rootfd, const char *dir)
                 const char *c = memchr(p, ',', (size_t)(end - p));
                 size_t tl = c ? (size_t)(c - p) : (size_t)(end - p);
                 bool ok_tok = (tl == 0) || (tl == 4 && memcmp(p, "feed", 4) == 0) ||
+                              (tl == 7 && memcmp(p, "feedlog", 7) == 0) ||
                               (tl == 4 && memcmp(p, "tier", 4) == 0) || (tl == 2 && memcmp(p, "ec", 2) == 0) ||
                               (tl == 5 && memcmp(p, "lossy", 5) == 0) ||
                               (tl == 11 && memcmp(p, "lossyfilter", 11) == 0);

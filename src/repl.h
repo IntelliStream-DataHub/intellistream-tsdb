@@ -89,8 +89,9 @@ enum repl_msg_type {
     REPL_M_QUERY,                 /* replica -> leader: my last epoch (last_epoch) and log end (written); end = a
                                      query number */
     REPL_M_ANSWER,                /* leader -> replica: last_epoch = its largest epoch <= the asked one, written = the
-                                     last position of that epoch in its log; prev_epoch, prev_pos, end: the query's
-                                     last_epoch, written and number, echoed */
+                                     last position of that epoch in its log; last_epoch 0: every epoch it knows is
+                                     later, and its history begins at written + 1 (above 1 after a snapshot); prev_epoch,
+                                     prev_pos, end: the query's last_epoch, written and number, echoed */
     REPL_M_FENCE,                 /* metadata -> replica: refuse every epoch below `epoch` */
     REPL_M_FENCE_REPLY,           /* replica -> metadata: durable, last_epoch, rid, start */
     REPL_M_META,                  /* metadata -> replica: the volume's record (meta) */
@@ -166,9 +167,10 @@ struct repl_action {
 struct repl_config {
     int self;                     /* this replica's node index */
     int nnodes;                   /* replicas of the volume */
-    int min_isr;                  /* acknowledge only while the ISR has at least this many members (1, D1) */
+    int min_isr;                  /* acknowledge only while the ISR has at least this many members (1, D1); the
+                                   * volume's record can change it while the core runs: repl_set_min_isr */
     uint32_t isr_lag_ticks;       /* an ISR member that has not made durable what the leader had written this many
-                                     ticks ago is removed (isr_lag_ms, §6.1) */
+                                     ticks ago (bounded by the leader's own durable end) is removed (isr_lag_ms, §6.1) */
     uint32_t resend_ticks;        /* resend unanswered appends, queries, ISR requests */
     uint32_t heartbeat_ticks;     /* an empty APPEND with the commit point at least this often (§4.2: 5 ms) */
     uint32_t idle_heartbeat_ticks; /* but only this often while a peer has nothing new: no positions to send and the
@@ -263,7 +265,8 @@ uint64_t repl_applied_floor(const struct repl *r);
  * the record, a pending ISR request and the leave mark move with their members. REPL_E_INVALID: a bad map, this
  * replica not kept (a removed replica's core is closed instead), or, on a leader, a removed member that its record
  * has in the ISR with no pending request of its own that drops it (the metadata group never removes an ISR member, so
- * that leader is deposed: the driver reopens the core). A leader that accepts a change removing a member of its
+ * that leader was deposed: the driver, whose record then has a later epoch, makes the core step down first, with a
+ * REFUSE of that epoch). A leader that accepts a change removing a member of its
  * record's ISR (its shrink was applied, the record not yet adopted) moves no commit point and asks for no ISR change
  * until it has adopted a record of the new set version: a deposed leader with a pending shrink would otherwise count
  * without a member the next epoch fenced. A follower whose leader was removed forgets it (waits for a later epoch).
@@ -279,6 +282,14 @@ uint64_t repl_get_set_version(const struct repl *r);
  * the contract above hands over. */
 uint64_t repl_dropped(const struct repl *r);
 uint64_t repl_dropped_meta(const struct repl *r);
+
+/* The record's min_isr, which a conversion of the volume changes (RECORD, and a cancel) without a new ISR version or
+ * set version: a record alone tells the core nothing. On every member, since any of them may lead next. On a leader a
+ * lower one lets the answers go that waited for it alone (REPL_A_REPLY). With a record whose ISR changes as well, a
+ * higher one goes before the record and a lower one after it: the core then never answers on the old ISR's size and
+ * the new minimum mixed. n < 1 is 1. */
+void repl_set_min_isr(struct repl *r, int n);
+int repl_min_isr(const struct repl *r);
 
 /* A move's shrink (D11): on the leader, member idx is leaving: never asked for in the ISR again (no join hold
  * either), and the core asks for the ISR without it, through its ISR requests, while the ISR without it still has at
@@ -300,17 +311,30 @@ int repl_isr_why(const struct repl *r);
  * not clear it: committed state at a cut P above everything written is safe to install. */
 int repl_snapshot_wanted(const struct repl *r, uint64_t p);
 
+/* 1 if a log whose last record is of `epoch` at `end` is as new as one that ends with than_epoch at than_end: Raft's
+ * comparison of two logs. A later last epoch wins whatever the lengths: that epoch's leader decided what lies below
+ * its first record, and what the other log holds beyond was never committed. In one epoch there is one leader, so the
+ * longer log holds the shorter one. */
+int repl_log_as_new(uint64_t epoch, uint64_t end, uint64_t than_epoch, uint64_t than_end);
+
 /* Introspection, for drivers and checkers. */
 int repl_is_leader(const struct repl *r);
+/* 1 if the last repl_recv() accepted an ACK (leading, matching epoch, valid bounds/rid/order); 0 otherwise. */
+int repl_last_ack_accepted(const struct repl *r);
 uint64_t repl_epoch(const struct repl *r);
 uint64_t repl_written(const struct repl *r);
 uint64_t repl_durable_end(const struct repl *r);
 uint64_t repl_applied(const struct repl *r);
 uint64_t repl_commit(const struct repl *r);
+/* The epoch of r->commit from the epoch history (0 when commit == 0 or unknown). */
+uint64_t repl_commit_epoch(const struct repl *r);
 /* Leader: the durable end member idx acknowledged in this epoch as the instance its record names (the ISR's rid, or
  * the requested one for a member joining); this leader's own durable end for itself; 0 otherwise. A planned transfer
  * (D14) drains until commit = written = the target's value here. */
 uint64_t repl_peer_match(const struct repl *r, int idx);
+/* Leader: 1 if member idx is counted in the commit point: it is in the ISR, or asked for, or a learner the commit point
+ * is held for (isr_check). */
+int repl_counted(const struct repl *r, int idx);
 unsigned long repl_debug(const struct repl *r, char *buf, unsigned long cap);
 int repl_failed(const struct repl *r);
 /* One line of the state behind the commit point (written, durable, commit, the ISR, each peer's match), for a driver's
@@ -341,6 +365,10 @@ int repl_meta_promote_to(struct repl_vmeta *m, uint64_t basis_epoch, uint64_t ba
 #ifdef REPL_MUTANTS
 /* tests/sim_repl.c's mutation runs: bit n plants bug n of repl.c (MUT(n)); 0: none. */
 extern uint64_t repl_mutants, repl_mutants2;
+#endif
+#ifdef TSDB_TEST_HOOKS
+/* Planted bug for tsdbd (TSDB_REPLD_MUTANT=promotekeepunstaged): lead() keeps an undurable tail (CR-3). */
+void repl_test_promote_keep_tail(int on);
 #endif
 
 #endif

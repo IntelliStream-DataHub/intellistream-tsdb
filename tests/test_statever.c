@@ -24,7 +24,8 @@
  *    10. <disk>/v<N>/META             FORMAT_VERSION=10 ("version=10\n", src/db.c, server/cvolfs.c, server/disks.c)
  *    11. <disk>/v<N>/REPL             version 2 (DS_BREP2 2x4KiB slots + xxh64, src/replfile.c, server/cvolfs.c)
  *    12. <disk>/v<N>/RSTATE           version 2 (2RSTATST + trailing xxh64, src/replica.c, server/disks.c)
- *    13. <disk>/v<N>/FNO              version 1 (TSDBFNO1 2x4KiB slots + xxh64, src/fno.c, server/disks.c)
+ *    13. <disk>/v<N>/FNO              version 1 (TSDBFNO1 2x4KiB slots + xxh64, src/fno.c, server/disks.c; the floors
+ *                                     behind a slot, TSDBFLR1, are ignored by a release without them)
  *    14. <disk>/chunks/META           CHUNK_STORE_VERSION=1 ("tsdb chunk store 1\n...sum=\n", src/chunkstore.c)
  *    15. <disk>/chunks/s<vol>/EPOCH   version 1 (TSDBEPO1 2x4KiB slots + xxh64, src/chunkstore.c)
  *

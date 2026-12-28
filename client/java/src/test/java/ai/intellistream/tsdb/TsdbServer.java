@@ -75,6 +75,15 @@ final class TsdbServer implements AutoCloseable {
             throw new IllegalStateException("tsdb user " + String.join(" ", args) + ": " + out);
     }
 
+    /** Turns the change feed of the database in {@code dir} on, with the CLI, as an operator does (no server on it). */
+    static void enableFeed(Path dir) throws IOException, InterruptedException {
+        Process p = new ProcessBuilder(binary().resolveSibling("tsdb").toString(), dir.toString(), "feed", "enable")
+                .redirectErrorStream(true).start();
+        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        if (p.waitFor() != 0)
+            throw new IllegalStateException("feed enable: " + out);
+    }
+
     /** Starts the server on {@code dir}, with login required ({@code auth}) or {@code --no-auth}. */
     static TsdbServer start(Path dir, boolean auth) throws IOException, InterruptedException {
         return start(dir, auth, new String[0]);

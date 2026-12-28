@@ -1184,7 +1184,7 @@ static int query_twa_summary(twa_run *R, const summary_list *sl, int64_t start, 
                     dmin = r->ts[lo];
                 if (r->ts[hi - 1] > dmax)
                     dmax = r->ts[hi - 1];
-                clipped[i] = (mem_run){r->ts + lo, r->v + lo * w, hi - lo};
+                clipped[i] = mem_run_cut(r, lo, hi, w);
                 rc = sum_src_push_mem(&sv, &clipped[i], mem_prio(sn, i), type);
             }
         }

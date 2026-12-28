@@ -158,7 +158,7 @@ change.
 | 3 | §2.1, §4.3, §6.2, §8.5 | **Replica instances.** Every fresh replica directory gets a new instance id (`rid`); the ISR names each member's rid; fence replies and ACKs carry it; only a member whose rid matches is promoted or counted, and a server never leads an epoch the record gave another instance of it. Otherwise a wiped disk answering a fence (log end 0) could be promoted, or take over its predecessor's epoch. | mutants 13 and 11+13, seed 1 |
 | 4 | §6.1, §6.2, §4.3 | **A restarted leader never resumes the epoch it led**: REPL records `led`, and a replica that led epoch e before a restart resigns (`REPL_M_RESIGN`); the metadata group promotes again at e+1. Its sends of e may have outlived its own unsynced log, so a second incarnation would write other records at the same (position, epoch). | mutant 5, seed 1 (seed 2 in the 20,000-seed run) |
 | 5 | §6.2 step 2 | The ISR after a promotion is not "the members that answered": slow replies would shrink it to one copy. Superseded by gap 11's rule. | seed 183 (an earlier configuration); mutant 14, the old rule, killed at seed 25 since 9f2cf49 |
-| 6 | §6.3 | Reworded: what makes acknowledged writes safe is that the new leader keeps every record it has and was in the old leader's ISR. The fence (refusing epoch e's records once fenced) keeps the followers of e+1 from mixing in the deposed leader's records; it is not what makes acks safe. | mutant 2 (no epoch check at all), caught only at seed 1905, through a cut below the applied end |
+| 6 | §6.3 | Reworded: what makes acknowledged writes safe is that the new leader keeps every durable record it has and was in the old leader's ISR. The fence (refusing epoch e's records once fenced) keeps the followers of e+1 from mixing in the deposed leader's records; it is not what makes acks safe. | mutant 2 (no epoch check at all), caught only at seed 1905, through a cut below the applied end |
 | 7 | §2.1, §4.3 | The epoch history reaches back to the oldest epoch a returning replica may still hold, bounded by the retained segments, not "the last 64 epochs". | the core's QUERY/ANSWER needs it; no mutant (the core keeps the whole history, 16 bytes per epoch) |
 | 8 | §6.2, §6.3 | The promotion's metadata commit is conditional on the **ISR version** as well as the epoch (the basis the fences were sent for); else an ISR change the deposed leader got committed after the fences went out is undone by the promotion. | mutant 10, seed 1103 (seed 2092 in the final simulator) |
 | 9 | §4.2 | Driver contracts: `repl_synced` reports what is durable now; a cut, and a SAVE of the REPL state (a fence, `led`, the commit floor), are durable before the next action. | mutant 22 (a raised fence not saved), seed 1, caught by the simulator's check that nothing is sent before an outstanding SAVE |
@@ -375,15 +375,122 @@ cluster volume move PEER V --log --from A --to B` proposes REPLICA_ADD(V, B, fre
 once; the duty then drives every volume whose record has a learner with `replaces`, so a new Raft leader resumes the move
 from the record. Steps, each retried every second while its condition holds: wait until B is in the ISR, noting the ISR's
 size before B joined (`min_isr`; from the records the duty saw, or the replication factor when it resumes without them);
-if A leads, a planned transfer first (to rep[0] when that is not A and is in the ISR and up, else to B, which has just
-joined; the transfer's own check refuses a target behind the leader, and the move then waits and says why, never
-picking a third member); then VOLCMD DROP_MEMBER{V, epoch, A, min_isr} to the volume leader, whose core asks for the
+if A leads, a planned transfer first (to a good ISR member: rep[0] when that is neither side of the move, else B,
+else any other good ISR member, preferring UP over DRAINING; if none is in the ISR, the move waits and takes back any
+earlier leave order); then VOLCMD DROP_MEMBER{V, epoch, A, min_isr} to the volume leader, whose core asks for the
 ISR without A (`repl_leave`) only while that keeps at least `min_isr` members and never asks for A again; once that ISR
 is committed, REPLICA_REMOVE A, conditional on the epoch, which puts B in A's slot. `--cancel` removes the learner and
 sends `repl_leave(-1)`; the volume leader also clears a leaving member itself once its record names no member moving
 in (a cancel's DROP_MEMBER(0) is not resent after the REMOVE applied). A move a Raft leader resumes after B joined
 waits for the ISR without A to reach the replication factor (the original leader's smaller pre-join size is not in
-the record), so with another member down it waits until that member is back. Crash points `move-added` and `move-shrunk`; STATUS lists the moves running with step and age.
+the record), so with another member down it waits until that member is back or lost for good (below). Crash points
+`move-added` and `move-shrunk`; STATUS lists the moves running with step and age.
+
+*A cancel that its Raft leader did not live to finish* (Specular's D-36). The cancel is in that Raft leader's memory
+only, and the next one resumes the move forwards. The volume leader does remember: after the cancel's DROP_MEMBER{B}
+it counts B as leaving, never asks it back into the ISR, and forgets that by itself only once the record has no B. A
+resumed move whose B is not in the ISR therefore sends DROP_MEMBER{0}, nobody leaves, every second until B has joined;
+0.13.0 did not, and the volume kept its extra copy and its move for ever, with no other move or balancing of it.
+`test_cluster moveforget`, mutant `movekeepleave`.
+
+*A cancel whose old member dies* (Specular's D-38). A cancel after B joined takes B out of the ISR again, and like
+every shrink of a move only while that keeps `min_isr` members, the size before B joined. When A dies meanwhile, it
+falls out of the ISR and does not come back, so the ISR without B never has that size again. Once A's copy is lost for
+good (its server is OUT or DESTROYED, or the copy has reported `LOCAL_FAULT` for `failstop_out_s`) and B is in the ISR,
+the cancel is dropped, with a line in the log, and the move finishes: B is as good a copy as any, and A's slot is what
+it was to fill. While A is only DOWN the cancel waits: it may come back. The two rules must judge A alike: a shrink
+does not wait for a lost copy (below), so a cancel that went on would give B up for a copy that is gone.
+`test_cluster movecanceldead movecancelfault`, mutant `movekeepcancel`.
+
+*A move that loses its third copy* (Specular's D-18 and the first case of D-38). Once B has joined, the move waits until
+the ISR without A has `min_isr` members. When another copy C of the volume is lost at that point, or a Raft leader
+that resumes the move takes the replication factor for `min_isr` while C is away, the ISR never has that size again:
+C on a server that is out of the cluster, or C failed on a server that is up, is given a new home by another move, and
+a volume has one move at a time; C damaged is reset by the healing, which left a volume with a move alone. Each waited
+for the other, a cancel waited the same way, and an operator could end it only where C's server was still there. Two
+rules end it:
+
+- A shrink does not wait for a copy that is lost for good (`shrink_min` in `cmove.c`): one that is not in the ISR and
+  whose server is OUT or DESTROYED, or that has reported `LOCAL_FAULT` for `failstop_out_s`, which is when the planner
+  gives it a new home (not while an operator holds its server). The ISR keeps the size it had before B joined, less
+  such copies, and never fewer than the volume's `min_isr`, with one exception: a cancel whose B is itself damaged or
+  lost ends all the same, for C gets its new home only after it. The move still takes no copy away: without it the ISR
+  would be as small, for it is C that was lost. C's new copy is started as soon as the move has ended. While C's
+  server is only DOWN the move waits, for it may come back.
+- A move, or a cancel, whose A and B are both good then stays with both where the ISR without one of them would be
+  below `min_isr`: writes go on with the two, and they would be refused without. STATUS and the log say so (`...,
+  waits: node 3's copy stays, without it the ISR has 1 member and it must keep 2`). It ends when C's server comes back
+  (`test_cluster movecancelmin`, mutant `movecancelsmall`). When it never does, nothing in the cluster can end it, for
+  a volume has one move at a time: STATUS names the way out, `volume move ... --cancel --force`. B leaves then, no write
+  is taken until C's copy has its new home, and that is started at once (`test_cluster movecancelforce`).
+- A damaged C out of the ISR is reset as soon as B is in the ISR (`any_other_learner_or_move` in `cheal.c`): B's copy is
+  complete then, and no two copies of a volume are ever filled at once. C joins again, and the move ends as planned.
+
+`test_cluster movethirddead movethirdfault movethirddamaged`, mutants `movekeeplost healwaitsmove`.
+
+*A move whose new copy is damaged* (Specular's D-43). That the ISR has enough members without A says nothing about
+them: a copy whose scrub found a bad granule stays in the ISR until the leader takes it out. The move removed A, the only
+good copy, for a damaged B, and handed B the lead before that. Now no step takes a good copy out of the volume, nor the
+lead from a good copy to a damaged one, unless enough good ones stay in the ISR without it (`keep_out` in `cmove.c`): at
+least one, and `min_isr` of them where the volume has as many copies that are not lost for good. *Good* is a member of the
+ISR on a server that is UP or DRAINING, heard now, whose report of this very instance (rid) says OK: not heard yet, as
+right after an election, is not good. The move, its transfer and the healing ask this one rule (`cl_copy_good` in
+`cluster.c`): a copy that is good enough to wait for and not good enough to lead or to heal from is a wait without an
+end. It is asked again at every step up to the REMOVE itself, for a cancel (which takes B out) as for a move:
+
+- The transfer goes to the preferred member, B, or any other one with a good copy, first to one whose server is UP;
+  with none, A keeps the lead.
+- A server that is being drained keeps its duties until its copies are gone: its copy may lead again and the damaged
+  one is made anew from it, and then the drain goes on. (An operator's `volume transfer` and the leader balance still
+  take only a server that is UP.)
+- A server that is OUT but runs (`node out` of a live one) counts for the healing, never as a leader: no client is
+  sent to it, so its lead would be an outage as long as the refill of the damaged copy. Where another good copy is
+  there to lead, the volume heals by itself. Where the OUT server has the last good one, the move waits and B leads
+  on: a query that meets the damage fails (with `verify_checksums` off it may answer wrong values, as from any damaged
+  copy). STATUS adds `node 1 is out of the cluster: start its server again and the others are made anew from it`. A
+  cancel, which would leave the volume on A, is dropped, and the log says so. While A's server is stopped for that
+  start, its copy still counts for `rebuild_after_s`, and a new Raft leader takes no copy for lost before it has heard
+  everybody once.
+- While the move waits, its DROP_MEMBER names the damaged copy instead of A, if the ISR without that one still has
+  `min_isr` members, all of them good, and else nobody. The order has to come from the move: the volume leader's own
+  removal of a damaged follower uses the same slot of the core (`repl_leave`) and stands back while a move runs
+  (`damaged_leader_sync_locked`). Out of the ISR the copy is reset by the healing, B joins again, and the move goes on.
+- If A had left the ISR already, the order that names nobody lets it back in, and the lead goes back to it.
+- With too few good copies for a reset, the move waits with A in place: STATUS names the copies that are missing
+  (`..., waits: node 0's copy stays, without it the ISR has 1 good copy of 2 (node 3 is damaged)`), the log says it
+  once, and `--cancel` ends the move with A as the copy that stays.
+
+A itself is not kept when it is damaged, lost for good or a learner, so a move that gets a volume off a bad copy
+goes on as before. `test_cluster movelastgood movelastmin movelastdrain movecanceldrain movelastout movedrainmin
+movedrainthird moveoutmin`, mutants `movelastgood transferuponly healuponly moveoutlost`.
+
+*A stale leave order left behind by a cancel* (Specular's D-47). When a cancel (or a move before its cancel) had already
+told the volume leader to drop a member, that `DROP_MEMBER` order could still be in flight when a new Raft leader resumed
+the move forwards (after seeing B in the ISR) or when the operator cancelled while A was leaving. Once the target left
+the ISR on that order, the old transfer rule only ever tried the other side of the move and never cleared the leave, so
+the move hung for ever. Now:
+
+- A cancel (`cmove_admin` and `cmove_cancel_auto`) immediately sends `DROP_MEMBER{0}` to the volume leader so any earlier
+  order to leave is cleared at once. A repeat `--cancel` (or `--cancel --force`) while a cancel is already running is
+  accepted even if the old member temporarily left the ISR on an in-flight shrink.
+- When a move's transfer finds the preferred target outside the ISR, `transfer_target` falls back to any other good ISR
+  member (whose fresh leadership clears `r->leave`), and if no other good ISR member exists (e.g. a 1-copy or degraded
+  2-copy volume), `wait_with_out` sends `DROP_MEMBER{0}` every second so the target rejoins.
+- When B's copy is reset while a move runs (`cmove_duty`), `m->mine` is cleared so `ST_CATCHUP` sends `DROP_MEMBER{0}`
+  and removes any stale `DROP_MEMBER(A)` sent before the reset.
+
+`test_cluster moveresumeleave moveresume1 movecancelleave moveresetleave`, mutants `movetargetfixed
+movetransferkeepleave movecancelkeepleave moveresetkeepleave`.
+
+*A move and the healing passing leadership of a damaged copy back and forth* (Specular's D-48). While a third copy is
+down so the leaving member cannot yet be shrunk out, a damaged leader (either the new copy B, or the preferred leader
+`rep[0]` during another member's move) and the move could fight over leadership: `cheal.c` handed leadership to the first
+good member in `rep[]` (which could be the leaving member), and `cmove.c` handed leadership from the leaving member right
+back to the damaged copy. Now `transfer_target` never hands leadership from a good copy to a damaged one, and `cheal.c`
+asks `cmove_leaving` so it prefers a healthy non-leaving ISR member over the leaving member (falling back to the leaving
+member only when it is the only healthy ISR copy).
+
+`test_cluster moveleadflap moveprefflap`, mutants `movetransferdamaged healpickout`.
 
 ### 3.3 Routing and names
 
@@ -504,7 +611,14 @@ with `fdatasync` before the replica acts on a new epoch.
 - **The epoch history** reaches back to the oldest epoch whose records this replica still holds (its log start), not
   a fixed count: the leader answers a returning replica's last epoch from its own history (§8.2), and that replica
   may hold any epoch back to its oldest retained segment. Where the history outgrows a slot, the oldest entries below
-  the log start are dropped (16 bytes per epoch: a 4 KiB slot holds about 200).
+  the log start are dropped (16 bytes per epoch: a 4 KiB slot holds 247).
+  *Corrected 2026-12-23:* a retained log can hold more epochs than that (a cluster whose leadership goes back and forth
+  while a member is away). The driver keeps all of them in memory; the stored copy then lacks the *newest*, each of which
+  begins in a segment of its own whose number names it, so an open reads them from there. It used to forget the oldest,
+  and told a member that returned with one of those that the two logs had nothing in common. The log may be removed only
+  up to the last position whose epoch the stored copy tells (`replfile_hist_end`), or both places would lack an epoch.
+  And at an open an entry that begins beyond the log's end is ignored: REPL is saved with a new epoch before the epoch's
+  first record is on disk, so a power cut in between leaves such an entry, and the volume refused to open with it.
 - **The open generation** is raised at every open and registered with the metadata group before the replica takes
   part (§8.5).
 
@@ -638,6 +752,20 @@ marker names, hard linked beside the retained segment that holds the marker, unt
 snapshot. At
 open, a cluster replica keeps `tmp_*` files that a marker above the commit floor names; others are removed as today.
 
+*Added 2026-12-22* (a review with Specular, finding D-1). Whether a crash came before or after a `COMMIT`'s parts got
+their names is asked **at the open and nowhere else**. Before the names, the leader and every replica save `doing` in RSTATE:
+the marker's position, the first block number its parts are about to take, and how many they are. Up to 0.13.0 a
+block number said whose part it was only until the next one was handed out: an open counted on from the highest block it found
+listed, so a `COMMIT` that did not get to its names left its numbers to whatever was published next. (`FNO` holds a floor for the
+block numbers now, so an open goes on above them; the first open of a directory from before has none.) So the open looks for those blocks right
+after it listed the parts (all or none are there: the intent files ran before) and saves the answer in RSTATE, `done` or not
+begun, before anything can publish; when the answer is `done` it first syncs the directory, whose newest names may be in the
+page cache only (`rs_settle_doing`, `src/replica.c`). Until then the question was asked when the replay reached the marker.
+That was too late on a deposed leader that lost power there with a sealed segment still to be flushed: the flush, which goes
+by the saved commit floor and does not wait for the marker, had taken the number, the replica took that part for the
+`COMMIT`'s and passed an acknowledged write it did not have. `tests/test_replica.c` case BR cuts the power at every step of
+the publish and, for a delete, at every step of the open after it until the answer is on disk.
+
 ### 5.3 Flushes and segments
 
 Each replica flushes its memtables when it likes (`buffer_rows`, `flush_interval_ms`), with two limits: only
@@ -685,7 +813,10 @@ and every marker in it is applied durably, and keeps sealed segments for catch-u
   the commit point, and a refusal is ignored: the next second sends another); a replica's engine runs with
   `opt.clock_ms` returning the last applied `NOW` (retention.c:176-190 already takes a clock hook and keeps it from
   going back). A new leader starts from
-  `max(own clock, last NOW)`. A replica therefore clamps up to a second later than the leader: visible only to a read
+  `max(own clock, last NOW)`. As built the marker carries the leader's wall clock + 2 s (`RET_CLOCK_FAILOVER_MARGIN_MS`,
+  a bound that the leader itself never passes, so "now" does not go back when it changes): right after a failover the
+  new leader's "now" is up to 2 s ahead of the wall clock, and rows expire that much early until the clock catches up.
+  A replica therefore clamps up to a second later than the leader: visible only to a read
   that asked for a replica.
 - **Merges** drop expired rows with the replica's clock; queries clamp to the cutoff anyway, so the answer is the
   same.
@@ -742,7 +873,13 @@ and every marker in it is applied durably, and keeps sealed segments for catch-u
   (`jr_markers`), then the file; the record is held in memory until then, and a new id is not visible. A replica
   applies RETENTION and CLASS records by offset and skips an offset below its file's end (a replay), so a deposed
   leader's record that reached its file uncommitted would hide the next leader's different record at that offset;
-  deposed while it waits, the leader answers `TSDB_ERR_INDETERMINATE` and its file stays as it was.
+  deposed while it waits, the leader answers `TSDB_ERR_INDETERMINATE` and its file stays as it was. What the leader's own
+  write needs (the open file, memory) is there before the marker, where its lack is a plain refusal; a write that fails
+  after the commit point fails the engine (the replicas have the record), and the answer is INDETERMINATE too. The same
+  holds when a leader's flush or WAL sync fails after a `DROP`, `COMMIT` or `COLD` marker has already entered the log
+  (`leader_drop`, `leader_commit`, `jr_cold_ex`): unless the leader was deposed (where the next leader's log decides),
+  the engine fail-stops and answers `TSDB_ERR_INDETERMINATE` (so `tsdbd` closes the client connection without a plain
+  error answer).
 - **Users**: in the metadata group (C22).
 
 ### 5.6 Merges
@@ -780,11 +917,28 @@ at once; the Raft leader sees the volume reported failed in the next heartbeat a
   the metadata group committed it (mutant `commitpastremoved`). A grow (§8.1 step 5) takes the same path.
   **Below `min_isr`** a leader refuses writes before the engine (`UNAVAILABLE`, WHY `unreachable`, retry after 1 s) and
   keeps serving reads. A write admitted while the ISR was large enough but committed after a shrink below `min_isr` is
-  not answered until the ISR grows back: the writer's waits go by the commit point the driver hands the engine
-  (`eng_leader_commit`), so the driver holds that point while the record's ISR is short (`ackbelowminisr`; the core's
-  own `min_isr` check only held its REPLY, which the engine does not wait for). With `min_isr` 3 and two of three
-  servers down the Raft group has no quorum either, so no change of the ISR commits at all (`test_cluster minisr`
-  takes one replica away, `isr` kills one and restarts it).
+  not answered until the ISR grows back (mutant `ackbelowminisr`; the core's own `min_isr` check only held its REPLY,
+  which the engine does not wait for). *Corrected 2026-12-23:* only the answer is held. The driver used to keep the whole
+  commit point from the engine, so everything in it that waits for that point waited too, with its locks: a flush, a
+  drop, a new series. A snapshot needs those locks, and a member that can come back only through one (it stopped, or was
+  away for longer than the log is kept) never came back: the ISR stayed short for ever, until the leader was restarted.
+  Now the engine has two points. The commit point moves as on every replica: rows up to it are visible, memtables are
+  flushed, dictionaries written, snapshots cut there. The answer point follows once the ISR is back at `min_isr`
+  (`eng_leader_commit_held`, then `eng_leader_commit`), and an operation waits for it last, with no lock held
+  (`leader_answer`). So a read may show a write that is not answered yet, as it always may between the commit point and
+  the answer. An idempotent write sent again is not told "done" from its session record while the leader would refuse it
+  as a new one (`leader_seen`): after a restart below `min_isr` that record says no more than "committed".
+  The ISR that counts is the leader's own: the record must name this member as the leader, at the epoch its core is in
+  (`may_answer_locked`). A leader that was cut off and replaced by `volume force-leader` found two members in the ISR of
+  its successor's record, took them for its own ISR grown back, and answered OK a write that neither had (Specular D-6;
+  `test_cluster forceheld`, mutant `heldanyleader`). And every member of that ISR must have the held position
+  (`repl_peer_match`): an ISR that the leader itself made grow has it, but `force-leader` first adds its replica in a
+  record of the OLD epoch that still names the old leader (6.2), and promotes it in the next one. A leader that got the
+  first record without the fence counted that replica, answered OK, and the promotion threw the write away (Specular
+  D-33; `forcedown`, mutant `heldanymember`). If the replica gets the write before it is promoted, its ACK lets the
+  answer go, with no new record (`forceback`, mutant `heldnorecheck`). With `min_isr` 3 and two of three servers down
+  the Raft group has no quorum either, so no change of the ISR commits at all (`test_cluster minisr` takes one replica
+  away, `isr` kills one and restarts it).
 - **A large write's files** (§5.2 step 3) go out at once and are waited for under one deadline per `COMMIT`: 3 s or
   twice `isr_lag_ms`, whichever is more, plus a second per 32 MiB; a peer that leaves the ISR meanwhile is no longer
   waited for (it fetches the files when it comes back). Waiting 30 s per file, as R3's first driver did, held
@@ -797,6 +951,12 @@ at once; the Raft leader sees the volume reported failed in the next heartbeat a
   second makes it a move (a promotion with reason PLANNED: the old leader is fenced and its own answer is no candidate);
   a shrink below 2 that drops a member heard but not yet reporting waits up to 2 s for that report, and a move with no
   candidate in 2 s gives way to the shrink (`test_cluster cut`, `TSDB_REPLD_TEST=cutlinks`; mutant `cutshrinks`).
+  *Corrected 2026-12-27 (Specular D-32):* the Raft leader no longer commits an ISR shrink from a volume leader that has
+  died, disconnected, or gone silent (`leader_shrink_live` in `server/cluster.c`). A shrink to one member while a
+  dropped member is still heard requires an active connection, a recent heartbeat, and either a heartbeat received at
+  or after `cut_move`'s 2 s hold elapsed (so a leader that dies late in the hold is not shrunk to itself before
+  followers report it unreachable) or, when `cut_move` does not hold, one confirming heartbeat after first seeing the
+  request (`test_cluster deadshrink`, mutant `deadshrink`).
 - A tsdbd that hangs but keeps its sockets open stops heartbeating (heartbeats come from the event loop, which also
   serves the volumes), so it is treated as down. A slow disk shows as a replica falling behind: ISR removal, not
   failover.
@@ -806,6 +966,31 @@ at once; the Raft leader sees the volume reported failed in the next heartbeat a
   open it **resigns** (`RESIGN(v, e)` to the metadata group) and follows; the metadata group promotes as for a dead
   leader (§6.2), at e+1, and the restarted server may be chosen again under the new epoch. It happens before the
   node timeout would, so a quick restart costs one promotion, not 3 s.
+- **A leader that is up and does not lead** (`leader_deposed` in `server/cluster.c`) counts as resigned too, so that a
+  volume never waits for a word nobody will say. Two cases: its report says it follows the epoch it should lead (a
+  fence deposed it and no promotion came of it; after 3 s, `test_cluster cutstuck`), or its report does not name the
+  volume at all (after 10 s, `silentlead`, mutant `silentlead`). The second is a server that was killed and came back
+  within the node timeout: it is never DOWN, and it cannot resign before it has opened the volume, which a slow disk or
+  another volume's long recovery can put off for minutes. The wait is longer because a server that was given a volume
+  a moment ago says the same of it.
+  The promotion that follows keeps the read lease from the old leader until it answers the fence (§6.2), and that lease
+  is one for the whole server. So it is kept back only once another member answered and there is somebody to promote
+  (`promo_candidate` in `promo_holds_lease`): a server that holds the only copy of a volume, and takes long to open it,
+  goes on serving its other volumes, which nobody else could take over either (Specular D-34; `test_cluster openlease`,
+  mutant `leasenocand`). No promotion depends on what is kept back: it waits for the last lease that was given to run
+  out (`promote_safe_ns`).
+- **A leader elected while it is DOWN is elected once** (`down_elected`). A server that is back stays DOWN until all of
+  its volumes are open, but the one that has all of a volume's rows is elected before that, for want of another. A DOWN
+  leader is replaced as soon as somebody else can lead, and that is an ISR member that is up and reports the start of
+  its log: a member that only names the volume is still opening it and would answer no fence, so the same server would
+  be elected again at every round. A copy that was found damaged is reported so from the server's start on, before it is
+  open, so that says nothing either; its report has the start of the log once it is open, as a healthy one's has
+  (`test_cluster openspin`, `openspin2`, `openspin3`; mutants `openspin`, `namedopen`, `damagedopen`).
+- **Records reach the open volumes whatever the volume manager is doing** (`feed_main` in `server/cvol.c`). The manager
+  opens and closes volumes one after the other, and one open can take minutes. The new records of the volumes that are
+  open go to their drivers on a thread of their own: else a server elected leader meanwhile never hears of it and is
+  elected again and again, and a leader never hears that a dead member left the ISR (`test_cluster openfeed`, mutant
+  `feedbymgr`). A record carries the number of the push it came with, so a driver never goes back to an older one.
 - **The serving loop's stamp** (closed the known gap of step 1, 2026-11-16). Heartbeats are still sent by the
   cluster thread (`server/cluster.c`, its own poll loop), but the loop that serves the volumes stores a monotonic
   stamp every round and every tick (`cluster_loop_stamp`, at least once a second), and the cluster thread sends no
@@ -852,9 +1037,32 @@ For a volume whose leader is down:
    minimum durable end across the entire ISR, never a `min_isr` quorum), so leaving out a reply cannot lose an
    acknowledged write. On `META_GR_UNHEARD` an unheard `p->old` is also held out until it is `heard_fresh` again, at
    which point a sole-ISR leader is re-elected immediately.
-3. The new leader writes an `EPOCH` marker as its first record (a new segment `(e+1) << 40 | 0`), keeps every record
-   it has (the old epoch's tail included, as Raft does), and sends it all to the other ISR members. When they have it,
-   the commit point passes the old tail and the tail is committed.
+   *As built (a proposed grant has no time limit).* Once the entry of step 2 is in the Raft log it commits, however late:
+   slow metadata disks can take many seconds. So a promotion whose grant is proposed ends only when that entry has been
+   **applied** (the record moved, or the entry was refused) or with the Raft term of the leader that proposed it, and
+   until then the old leader gets no read lease unless it answered the fence, which goes on being sent to it. The first
+   form forgot the promotion five seconds after the proposal. The old leader got a lease again, the grant committed, and
+   an old leader that no data link reached answered reads beside the new one (Specular D-40; `test_cluster grantlate`,
+   mutant `grantgiveup`; `transfergrant` for a planned transfer, which is not cancelled either while its grant may still
+   commit). The same grant can be ahead of the next Raft leader's record, committed and not applied there. So a Raft
+   leader gives no lease before it has applied an entry of its own term (`lease_to_give`, `leaseterm`, mutant
+   `leaseunapplied`).
+3. The new leader cuts any undurable tail above its durable end (such as an unstaged `COMMIT` or `COLD` marker whose
+   source leader is gone; every position committed in an earlier epoch was durable on every ISR member, so nothing
+   above the durable end was committed), writes an `EPOCH` marker as its first record (a new segment `(e+1) << 40 | 0`),
+   keeps every durable record it has (the old epoch's durable tail included, as Raft does), and sends it all to the
+   other ISR members. When they have it, the commit point passes the old tail and the tail is committed.
+   *As built (CR-3, CR-D-25, CR-D-27, CR-D-28):* `lead()` emits `REPL_A_TRUNCATE(durable)` before `REPL_A_WRITE` of the
+   `EPOCH` marker, `replica_epoch_begin()` also refuses a log held by an unstaged `COMMIT` or `COLD` marker, and
+   `do_sync()` never sends a `FETCH` to itself and applies its retry back-off while `M_PROMOTING` (`test_cluster
+   promoteunstaged`, `test_repl promote_unstaged`, `test_replica`, mutants `promotekeepunstaged`, `MUT(74)`,
+   `epochunstaged`). If the volume fails or stops while `rv->mu` is released for `tsdb_cvol_replace()` during promotion,
+   the newly installed writer engine is deposed and quiesced instead of entering `M_WRITER` (`test_cluster promotefail`,
+   mutant `promotefailedwriter`). The driver updates per-peer `acked`/`full`/`damaged` state only after the core
+   accepts an `ACK` (`repl_last_ack_accepted`, matching leader/epoch/bounds/rid/order) and clears per-epoch peer state
+   on both promotion and demotion (`test_cluster ackstale`, mutant `ackstalepeer`). `idx_push()` returns
+   `TSDB_ERR_NOMEM` on allocation failure and fails/refuses the volume rather than leaving a hole in the WAL record
+   index that merges adjacent records across `cut()` (`test_cluster idxoom`, mutant `idxoomignore`).
 4. Replicas whose log has records the new leader does not have cut them (§8.2).
 
 If no ISR member answers (all down), the volume waits: UNAVAILABLE(NO_OWNER) to clients, an alert, and a promotion
@@ -868,9 +1076,13 @@ one-member set on a fence reply the old instance sent before the loss). The form
 hold every acknowledged write, but the metadata group cannot tell whether the leader acknowledged anything alone
 after the shrink, so promoting it is an unclean election and D1's wait holds. An unclean promotion is safe exactly
 when no write was acknowledged after the last shrink. To let the operator judge that, **a shrink's `ISR_CHANGE`
-carries the leader's commit point when it asked**, and `force-leader` (and `tsdb cluster status`) shows, per
-remaining replica, whether its log end reaches that point: a replica that does holds everything acknowledged before
-the shrink, and only writes acknowledged by the lone leader afterwards can be lost.
+carries the leader's commit point and its epoch (`isr_commit_epoch`, snapshot version 15) when it asked**, and
+`force-leader` compares the forced replica's `(last_epoch, durable)` against `(isr_commit_epoch, isr_commit)` using
+Raft's log order (`repl_log_as_new`), never position alone (*corrected 2026-12-27, Specular CR-5*): a replica whose
+longer log ends in an older epoch's uncommitted tail is reported as having lost writes acknowledged before the shrink
+(`test_cluster forcedepoch`, mutant `forceepoch`). Promotion (`repl_meta_promote_to`) likewise compares
+`(last_epoch, durable)` so a returning old ISR member of a newer epoch beats a forced replica's longer older-epoch
+tail.
 
 *As built (r3e-failover).* `tsdb cluster volume force-leader PEER VOLUME NODE` asks the Raft leader, which accepts it
 only while no ISR member is up and NODE is an up replica outside the ISR. It adds NODE to the ISR (an `ISR_CHANGE`
@@ -893,7 +1105,7 @@ the commit point, has it durable; and every new leader is chosen from that ISR.
 
 *Corrected 2026-11-06 (gap 6; mutant 2, which drops the epoch check altogether, was caught only at seed 1905, through
 a cut below the applied end).* What makes acknowledged writes safe is the second and third bullets below: the new
-leader was in L's ISR, and it **keeps every record it has**. The fence (a fenced replica refusing epoch e's records)
+leader was in L's ISR, and it **keeps every durable record it has**. The fence (a fenced replica refusing epoch e's records)
 is not what keeps acks safe; it keeps the followers of epoch e+1 from taking records of the deposed leader into a log
 that the new epoch's commit point then counts, which would corrupt them. Both are needed; only the first is the
 argument for acknowledged writes.
@@ -909,6 +1121,17 @@ argument for acknowledged writes.
 - So every write L acknowledged is on N. L learns of e+1 from any replica's refusal (`FENCED(e+1, leader)`), from the
   metadata watch, or from its next heartbeat; it then answers MOVED. None of this uses a clock.
 - The same argument covers a leader that pauses (SIGSTOP, a VM pause) and resumes: its old-epoch records are refused.
+
+*Corrected 2026-12-23 (Specular D-5).* L's core follows e+1 as soon as it hears the metadata record of it, and L's engine
+is closed a moment later, after REPL is saved. What its WAL writer finished in that moment was sent to the replicas under
+the core's epoch, and that was e+1 now, which N leads: a third member that had not handled the record of e+1 yet took L
+for the leader of e+1. The record that followed did not correct it, because its epoch was no newer, so the member asked L
+for records, for ever, and left the ISR until the next failover. Nothing acknowledged was lost (N's records are the ones
+that count), but the volume was one failure closer to a stop. Two rules close it, each enough by itself: **only the leader
+of the core's epoch sends records** (`may_append_locked` in `server/repld.c`, asked by both paths that send outside the
+core), and **a replica takes records of the epoch its metadata record names only from the leader that record names**
+(`msg_refused`), which also covers a server that does not have the first rule yet. `test_cluster lateappend`, mutants
+`stampdeposed` and `appendanyleader`.
 
 ### 6.4 Clients and the Pulsar sink
 
@@ -974,7 +1197,7 @@ Through the entry node, end to end (S2-2, s2h-via). `tsdbc-bench via` sends the 
 member that forwards it (`test_cluster viabench` runs it in a few seconds). jepsen-cluster's workload `kv-via` is kv on
 3 replicas with every client on a random member, so most operations are forwarded, and checks read-your-writes (check 6:
 the read on the connection of an acknowledged write sees it or newer). Its nemesis `fwdstall` makes a member that does not
-lead hold its forwards for 2 s (`TSDBD_TEST_FWD_STALL`, a file in its directory) and requires that no write that began in
+lead hold its forwards for 1.8 s (`TSDBD_TEST_FWD_STALL`, a file in its directory) and requires that no write that began in
 that window, lasted 1.3 s or more and was acknowledged (check 7, "old frame"). `make jepsen-cluster-selftest` plants
 `TSDBD_FWD_MUTANT=fwdoldframe` (check 7 must fail) and replicas that answer reads (`TSDB_REPLICA_READS=1`, no mutant:
 a replica applies at the commit point, after the leader's acknowledgement, so check 6 must fail; this proves check 6
@@ -1044,8 +1267,16 @@ client's final value.
 
 A leader serves reads while it holds a **lease**: each heartbeat answer from the Raft leader extends it to
 `send time + lease_ms × (1 − drift)` on the leader's monotonic clock (`lease_ms` 2 s, drift from A5). The Raft leader
-does not promote another leader for the volume before `lease_ms × (1 + drift)` after the last answer it gave, and
-`node_timeout` (3 s) is longer than the lease anyway. A leader whose lease ran out answers reads with UNAVAILABLE and
+does not promote another leader for the volume before `lease_ms × (1 + drift)` after the last answer it gave (unless the
+old leader answered its fence, or reported the volume failed), whatever the member's state says: a server can be heard,
+and be given a lease, after it was proposed DOWN (`test_cluster downlease`; 0.13.0 took DOWN for the end), and
+`node_timeout` (3 s) is longer than the lease anyway. The report of a failed volume ends the wait only when it is about
+the leadership that is being replaced: from a server heard within `node_timeout`, and of the record's epoch
+(`vol_reports_fault`), and only when nobody can have given that server a lease since (`promo_fault_passes`, below). A
+Raft leader keeps the last heartbeat of every server. One that is elected again, and has not
+heard the server since because the link between the two is broken, may hold a report from before the copy was made again
+and was given the leadership once more, with a lease from the Raft leader in between (`test_cluster oldfault`, mutant
+`oldfault`). A leader whose lease ran out answers reads with UNAVAILABLE and
 retry, and the client refreshes TOPOLOGY. So while the Raft majority is lost, no leader reads are served after
 `lease_ms`; clients that accept it read with `REPLICA_OK` (§7.2). A read lease granted by
 the ISR instead, which would keep leader reads going, is under "Later".
@@ -1061,6 +1292,39 @@ replica later refuses. So "writes go on while ISRs answer" of §6.7 holds only w
 `test_cluster lease` pauses the Raft leader and checks with timestamped reads that the volume leader answers nothing
 from `lease_ms × (1 − drift)` after it, and that a paused volume leader answers nothing once it comes back while no
 one renews its lease.
+
+**For which volumes a lease counts.** A server has one lease for all its volumes, and the Raft leader judges by the
+heartbeat that asks for it: a server that says it is the leader (`OWNER`) of a volume which the record or a promotion
+gives to another one gets none. A lease therefore says something only about the volumes named in the heartbeat that
+earned it. It counts for volume V, led in epoch E, only if that heartbeat, or an earlier one of the same leadership,
+said that the server leads V (`repld_led_report` notes when it was built, `cluster_lease_covers` compares; `cvol_why`
+refuses the rest with WHY `UNREACHABLE`). Without this rule a server could hold a lease, begin to lead V late, and answer
+reads that nobody had vouched for:
+
+- It was made the leader in E, and its reopen as the writer, or its copy of the record, took seconds. Meanwhile it was
+  fenced and another server became the leader in E + 1. The promotion was over by the time it began to lead, so nothing
+  held a lease back from it any more (`test_cluster leadlate`, mutant `leaseanybeat`).
+- It was made the leader in E and its copy failed before it led. A promotion for a failed copy waits for no lease, since
+  such a copy answers nothing. But it had not led E, so after a restart it might, and it did, while the grant to the next
+  leader was on its way (Specular D-46; `faultback`). Here the Raft leader does its part as well: as soon as the old
+  leader's report says that it leads the volume again, the promotion waits for its lease like any other
+  (`promo_leads_again`, mutant `faultlease`). It can only see what it hears itself. A new Raft leader may have heard the
+  failure and nothing after it, because the link to that server broke, while its predecessor heard the server lead again
+  and gave it a lease. So for the first `lease_ms × (1 + drift)` of its time a Raft leader waits for every old leader,
+  one with a failed copy too, as it does before it takes a server for DOWN (`promo_fault_passes`; `test_cluster
+  faultraft`, mutant `faultearly`). The cost: a copy that fails within that time after a change of the Raft leader gets
+  its successor up to one lease later than before.
+
+A new leader sends the heartbeat that says so at once (`cluster_beat_now`; at most one every 20 ms, however many
+volumes begin), so its first read waits for one round trip to the Raft leader and not for `heartbeat_ms`; a client
+that comes earlier is told to try again after 20 ms. Writes do not wait: any lease of the server lets them through
+(`cvol_why_write`), because the replicas acknowledge them, and a replica that was fenced for a new leader does not
+answer the old one. A write that finds nothing to change, and so logs nothing, is the exception: a delete of a range
+without rows that carries no session, or a compression setting that is the setting already. Its "done" says how the
+volume is, so it is judged like a read once the engine has looked (`leader_unlogged`, `jr_ops.read_probe`): a leader that
+was replaced would else call a row deleted that it had never heard of (`leadlate`; `test_replica` mutant `unloggedok`).
+A heartbeat that reports the copy failed takes the volume out of the lease again. A volume without
+a replication driver has one copy, and nobody can be promoted over it: any lease counts.
 
 Leader reads see every acknowledged write (C7): read-your-writes, and monotonic reads within a session as long as
 the leader does not change. After a failover the new leader has every acknowledged write, so it stays so.
@@ -1199,6 +1463,43 @@ position is not retained, and installs it. As it runs:
    The reopen is a new open (a new generation, served only after REPLICA_OPEN). A copy whose P is not above the receiver's
    log end, or whose epoch is below the receiver's fence, is refused as stale, before and after the volume is closed,
    and asked for again.
+   *Corrected 2026-12-23: a replica that has stopped as DIVERGED* asks for its rebuild at once, while it is still in the
+   ISR, and its log is replaced whole. It used to take any copy. But the leader still counts on every position the
+   replica has acknowledged, under the instance id the rebuilt replica keeps, and its commit point may lie below them: a
+   copy cut there left the replica without a write that the leader then committed on the strength of the old ACK, and a
+   failover to that replica lost it. The copy must now be **as new as the log it replaces**, compared as in an election:
+   the later last epoch, or the same one and an end at or above the log's (`repl_log_as_new`). Such a copy holds all
+   that the replica acknowledged to any leader. A live leader always gets there: its log holds what the replica
+   acknowledged to it, and its commit point passes that, or its own first record, at the latest once the silent replica
+   has left the ISR, also when that takes the ISR below `min_isr` (5.1: the answers wait, the commit point does not):
+   the replica may be the one that the ISR waits for. An older copy is refused as soon as SNAPMAN has arrived, before
+   any other file is sent. The request
+   names the epoch of the metadata record, not the one the replica's driver stopped in: after a change of leader the
+   new one refused the old epoch as stale, every second, until the replica's server was restarted. (`log_end_of`,
+   `repld_end_refuses` in `server/repld.c`; `test_cluster divergeack`, mutants `snapdivold` and `snapdeadepoch`;
+   `divergeheld`, mutants `snapnoheld` and, for the stall timer of a stopped replica's transfer, `snapstopnostall`.)
+   The same holds for the replica set: a stopped replica applies no set change any more, so it asks by the newest record
+   it was given (`rset_newest`), else a replica added or removed meanwhile left it refused as stale for good
+   (`divergeset`, mutant `snapsetfrozen`).
+   The same holds for a replica refused at its open (`MV_REFUSED` / `CL_FAULT_CORRUPT_OPEN`, no driver, keeping its
+   `rid`, *corrected 2026-12-27, Specular CR-4*): `snapinst_disk_inspect` / `replica_disk_log_end` scan the on-disk
+   `REPL`, `FNO` and `wal_*.log` segments once on the snapshot worker thread (cached per `(vol, rid, root)`, never on a
+   peerlink I/O thread, without opening the engine or touching parts) and refuse any copy whose `(p_epoch, P)` is not at
+   least as new as `(last_epoch, log_end)` at SNAPMAN, before `snapinst_install`, and inside `inst_body`. When `WAL` is
+   unreadable or `FNO` exceeds the scanned WAL end while `REPL` is intact and sure, only a copy from a strictly newer
+   epoch `> keep.fence` is accepted under the same `rid`; when `REPL` itself is unreadable or unsure, no copy is
+   installed under the same `rid` (because `keep.fence` may be stale). When no copy can be accepted in the current
+   `(epoch, rid)`, the receiver stops requesting snapshots for that `(epoch, rid)` and logs that
+   `tsdb cluster replica reset` (or a newer leader epoch, when `REPL` is sure) is needed, waking immediately if `epoch`
+   or `rid` changes. Otherwise a copy cut below what the replica had acknowledged before crashing replaces its log while
+   the leader still holds the higher `match` under that `rid` (`test_cluster snaprefusedack`, mutant `snaprefusedold`).
+   A copy is never installed below the receiver's fence. When a promotion to epoch e + 1 is given up after this
+   replica saved the fence and before the leader of epoch e heard of it, no copy of that leader can be installed. A
+   running replica answers the leader's next message with `REFUSE`, and the leader steps down; a replica that stopped,
+   or that was refused at its open, has no core to answer, and fetched whole copies and threw them away for as long as
+   that leader led (Specular's D-39). It now sends the same `REFUSE` itself (`fenced_above` in `server/rsnap.c`,
+   `rd_tell_fence`), once a second, and asks for a copy only when its record's epoch has reached the fence
+   (`divergefence` and `refusedfence`, mutants `stopfencemute` and `refusedfencemute`).
 4. **Catch-up and join** as written above, from the log at P + 1 out of the leader's retained segments.
 
 Measured on the build machine (one NVMe, 146 M rows, 1 GB in 147 parts): a make takes 0.44 s with the files cached and
@@ -1225,6 +1526,18 @@ A former leader goes through the same steps; its unacknowledged tail is what get
 nothing more is cut (the leader answers with the largest epoch of its history not above the replica's last epoch and
 that epoch's last position; the replica cuts after the smaller of that and the end of the same epoch in its own log,
 KIP-279), and a cut below the applied end is never made: the core fails instead (damage or a bug, never silently).
+
+*Corrected 2026-12-23: a replica older than the leader's whole history.* A leader that was itself filled by a snapshot
+knows its epochs only from the snapshot's segments on, so it may know none as old as the asker's last one. It answers
+epoch 0 and the position before its history begins (it used to answer position 0, the end of an empty log: the replica
+was to cut below what it had applied, failed, and did so again at every restart). The replica removes what it has from
+there on, which is of an older epoch than the leader's records at those positions, and keeps the rest, but nobody can
+compare that rest any more: only its applied part counts as verified, and no APPEND, an empty one included, makes
+the tail good. (An empty APPEND at its end names epoch 0, since the leader's history does not reach there: up to the
+applied end that is no difference between the logs, above it the append is refused.) Its ACK names the applied end;
+the leader no longer holds the position after it and tells the replica to install a snapshot (§8.1), which replaces
+the log. (`src/repl.c` `on_query`, `on_answer`, `on_append`; `test_repl` `old_epoch`, mutants 68 to 71; the
+simulator's histories now begin where a snapshot's would.)
 
 **What a cut may remove** (*corrected 2026-11-06, gap 10*; 8 seeds of the first 1M-seed soak, 200636 among them).
 A replica that has not yet heard of epoch e+1 and still follows epoch e's deposed leader cuts by that leader's history,
@@ -1288,7 +1601,10 @@ the durably saved `kept`, never below the log start), and the leader's replay fl
 replay starts, not their log starts: a new leader's class switches wait seconds after a failover, not up to
 `repl_retain_s` (`test_cluster classfailover`: a switch 2 s after every member was back, at the default caps; the mutant
 `replaystartlog` fails it). A leader's own replay start passes a kept segment only once the commit floor the driver
-saved covers it. A fresh series' first switch never waits. A member with an empty log (a learner before its first
+saved covers it, and `leader_rs_kept` never advances `RSTATE.kept` (nor does `lk_unlink_upto` unlink a segment) past an
+unpublished `COMMIT` or `COLD` marker (`rs->done < fno` in `db->lf`); deferred segments drain into `RSTATE.kept` when
+`jr_commit` or `jr_cold_commit` saves `rs->done`. As defense in depth, `replica_open_log` refuses (`TSDB_ERR_CORRUPT`)
+an `RSTATE.kept` that skips an unapplied `COMMIT`/`COLD` marker (`cm[i].first < apply_next`). A fresh series' first switch never waits. A member with an empty log (a learner before its first
 position or its install) reports "nothing to replay", and the leader counts it with the lowest position it sent it in
 the epoch and its own log start: while a learner fills, the floor sits at the leader's log start, and a class switch
 decided by an idle merge waits for it (`test_cluster addswitch`, measured before r4-replay with `repl_retain_s` 5: a switch
@@ -1305,7 +1621,13 @@ name when its marker is applied, a replica's open (a deposed leader's included) 
 or below RSTATE's `done` that match what the marker names, and the files go with their segment (`unlink_due`,
 `leader_unlink_due`). At the attach a leader serves the keep_ files it finds by position and key; the position in the
 name is what keeps r3a2 R5 (a file of an earlier leadership is never served for a later marker that names the same
-key). A replica's open also hands the segments it finds wholly in parts and applied to the same rule (before, a deposed
+key). (*2026-12-23*: a COMMIT's names no longer repeat across leaderships, they hold a number drawn at the attach instead of
+the pid. A COLD's still can, logs of older versions hold pid names, and two COLDs in a row carry the same Y part, name and
+bytes, when it stayed above the .ec parts. So a staged file goes only with the last marker that needs it: a cut leaves it
+(before, it took the file of an acknowledged COMMIT when a marker above it named its file alike), an apply and the open
+make the keep_ file a second link of it (before, a replica that held two such COLDs unapplied stopped at the second), and
+the leader's link goes with the last marker that names it, the COLD whose marker is not in the log yet included.)
+A replica's open also hands the segments it finds wholly in parts and applied to the same rule (before, a deposed
 writer's kept segments stayed until a promotion). `test_replica keepfiles` (mutant `replicadropsfiles`, also
 `TSDB_REPLD_MUTANT=replicadropsfiles` in tsdbd).
 
@@ -1331,16 +1653,22 @@ protocol is version 8 with R8's frame check; D9, an older cluster is initialised
 `replaces`; one move per volume. The driver (`server/rset.c`) adopts a new version on the volume's thread: it waits while
 this member is not named, while a snapshot is being installed or a test file holds it, remaps by node and rid (a reset
 member is a new one), drains the core's actions, calls `repl_reconfig`, remaps its own per-index state and logs "replica
-set version A -> B" and the new set with the acks it carried over; a message of another version is dropped and counted. The volume
+set version A -> B" and the new set with the acks it carried over; a message of another version is dropped and counted. A
+leader that was cut off can hear of its successor and of a set change in one and the same record: it steps down first (a
+REFUSE of the record's epoch to its core), because a leader's core refuses to lose a member of its ISR and the driver
+would stop the volume for that (mutant `setnodepose`). The volume
 manager (`server/cvolset.c`, `cvolset_mgr.c`; D12, D13): a replica removed by a committed REMOVE closes its driver and
 engine, renames `v<N>` to `v<N>.removed-<rid>`, syncs the root and deletes it in the background (the owner's decision: a
-removed member is never in the ISR, so the ISR members hold every committed position); at prepare a `v<N>` whose REPL
-holds another rid than the record's is set aside as `v<N>.stale-<rid>` (`v<N>.lost-<rid>` when this server saw the reset;
-neither is ever deleted by tsdb, and a line names it) and never opened, so a server that was down through a REMOVE and
-is added again later starts fresh; a `v<N>` that is missing while the group recorded an open of that replica is refused
-with a line that names `tsdb cluster replica reset`, never made again by itself (an unmounted disk looks the same).
-Tests: `test_cluster addreplica removereplica removeindex removedown setstale resetlost setchurn addswitch`,
-`test_cvolfs` (power loss at every step of a set-aside), `make rset-mutants`.
+removed member is never in the ISR, so the ISR members hold every committed position); a volume that the pushed records
+leave out while the metadata copy still names this server, or names it again, is kept and looked at in every later round
+of the manager, so that a replica that is added and removed again while the manager is busy goes too (`removeagain`,
+mutant `unnamedonce`); at prepare a `v<N>` whose REPL holds another rid than the record's is set aside as
+`v<N>.stale-<rid>` (`v<N>.lost-<rid>` when this server saw the reset; neither is ever deleted by tsdb, and a line names
+it) and never opened, so a server that was down through a REMOVE and is added again later starts fresh; a `v<N>` that is
+missing while the group recorded an open of that replica is refused with a line that names `tsdb cluster replica reset`,
+never made again by itself (an unmounted disk looks the same).
+Tests: `test_cluster addreplica removereplica removeagain removeindex removedown setstale resetlost setcutoff setchurn
+addswitch`, `test_cvolfs` (power loss at every step of a set-aside), `make rset-mutants`.
 
 ### 8.4 Priorities
 
@@ -1519,7 +1847,7 @@ applies to memory as to the rest.
 | WAL record version 2 with `fno` and `commit_ms` (design-cdc.md §2.1), format 9 | **yes** | The record is the replication unit. Changing it after the freeze would be a break. Shared with the change feed. |
 | Marker records (kind 1) in the WAL; replay skips kinds it does not need | **yes** (the kind field; the cluster's kinds come later) | A 1.0 replay must not choke on a kind it does not know in a cluster volume it should not open anyway; a single server writes only rows (and feed markers). |
 | A position range `fno_lo, fno_hi` in the part header, covered by its checksum (0 when unknown; a merge takes the min and max), and `written_ms`; **the range covers the rows records a part holds, never markers** (settled in S0) | **yes** | The cold move (§9.3), partial rebuild and the change feed need to know what a part holds; a part claiming the numbers of markers it does not hold could make a rebuild skip a CLASS or RETENTION marker. |
-| `FNO`, two checksummed slots in every volume: the durable bound of the numbers (design-cdc.md §2.1), written before a segment is unlinked | **yes** | The log's numbers never go back across opens whatever was removed; MANIFEST cannot hold the bound (unsynced, rewritten in place). |
+| `FNO`, two checksummed slots in every volume: the durable bound of the numbers, since after 0.13.0 also of the block and segment numbers in file names (design-cdc.md §2.1), written before a segment is unlinked | **yes** | The log's numbers never go back across opens whatever was removed; MANIFEST cannot hold the bound (unsynced, rewritten in place). |
 | META `requires=<feature>,...`: an open refuses a feature it does not know | **yes** | A 1.0 server must refuse a cluster volume (and any later feature) instead of opening and writing it. |
 | `wal_seq` with an epoch in the high bits | no | Segment numbers are 64-bit already; a single server's epoch is 0. |
 | REPL, the slot index, `.cold` index files | no | New files in cluster volumes only, behind `requires=cluster`. |

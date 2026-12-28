@@ -44,6 +44,7 @@
  * read again later.
  */
 #include "internal.h"
+#include "ondisk.h"
 #include "qstats.h"
 #include "cvol.h"
 #include "replica.h"
@@ -315,6 +316,8 @@ static int volumes_parse(int fd, bool cut, bool sync, char ***out, size_t *n, of
     *n = 0;
     char *txt;
     size_t len;
+    if (cut && sync && ondisk_file(fd, "VOLUMES@reload") != 0) /* an add that died before its sync: its line is a line now, or gone */
+        return TSDB_ERR_IO;
     int rc = read_fd_all(fd, &txt, &len);
     if (rc)
         return rc;
@@ -376,11 +379,13 @@ static void paths_free(char **p, size_t n)
  * or crashed add of the same directory leaves) stay allowed. */
 static bool engine_file_name(const char *name)
 {
-    static const char *const fixed[] = {"STATES", "RETENTION", "CLASSES", "LOSSY", "META.tmp", "CLOCK", "CLOCK.tmp"};
+    static const char *const fixed[] = {"STATES", "RETENTION", "CLASSES", "LOSSY", "META.tmp", "CLOCK", "CLOCK.tmp",
+                                        WAL_RELOG_FILE, WAL_RELOG_TMP, SESS_FILE, SESS_RELOG};
     for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++)
         if (strcmp(name, fixed[i]) == 0)
             return true;
-    return wal_file_name(name) || part_file_name(name) || part_tmp_name(name) || intent_file_name(name) ||
+    return wal_file_name(name) || wal_relog_name(name) || part_file_name(name) || part_tmp_name(name) ||
+           intent_file_name(name) || sess_tmp_name(name) ||
            (strncmp(name, "retired_", 8) == 0 && part_file_name(name + 8)) ||
            /* R7: an .ec part, its temporary, a retired one, a settle's source */
            ec_file_name(name) || ec_tmp_name(name) || ec_retired_name(name) || settled_part_name(name);
@@ -402,6 +407,29 @@ static int engine_file_find(int fd, char *name, size_t cap)
         }
     closedir(d);
     return 0;
+}
+
+/* ID and ROOT_ID hold one number, 16 hex digits and a newline. */
+static bool id_whole(const char *txt, size_t len)
+{
+    return len == 17 && strspn(txt, "0123456789abcdef") == 16 && txt[16] == '\n';
+}
+
+/* The database's number, which every volume's ROOT_ID repeats. TSDB_ERR_NOTFOUND: no ID; TSDB_ERR_CORRUPT: it holds no number, as
+ * one whose first sync failed does (it reads as zeros, and two databases with the "number" 0 would take each other's volumes). */
+static int id_read(int dirfd, bool sync, const char *site, uint64_t *id)
+{
+    char *txt;
+    size_t len;
+    int rc = sync ? ondisk_name(dirfd, ID_FILE, site) : 0;
+    if (rc == 0 && (rc = read_file_all(dirfd, ID_FILE, &txt, &len)) == 0) {
+        if (id_whole(txt, len))
+            *id = strtoull(txt, NULL, 16);
+        else
+            rc = TSDB_ERR_CORRUPT;
+        free(txt);
+    }
+    return rc;
 }
 
 /* What a new volume's directory may hold: nothing of another database (its ID
@@ -431,7 +459,12 @@ static int volume_dir_prepare(const char *canon, uint64_t id, bool sync)
         engine |= faccessat(fd, eng_files[i], F_OK, AT_SYMLINK_NOFOLLOW) == 0;
     char *txt = NULL;
     size_t len;
-    int rc = why ? 0 : read_file_all(fd, ROOT_ID_FILE, &txt, &len);
+    int rc = why || !sync ? 0 : ondisk_name(fd, ROOT_ID_FILE, "ROOT_ID");
+    rc = rc || why ? rc : read_file_all(fd, ROOT_ID_FILE, &txt, &len);
+    if (!why && rc == 0 && !id_whole(txt, len) && !engine && !meta) { /* an add that died while it wrote it: begun again */
+        free(txt);
+        rc = unlinkat(fd, ROOT_ID_FILE, 0) == 0 ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+    }
     bool ours = false;
     if (!why && rc == 0) {
         if (strtoull(txt, NULL, 16) != id)
@@ -753,8 +786,8 @@ static int volume_add(int dirfd, const char *root, uint64_t id, const char *path
         if (rc || found)
             break;
         if (!prepared) { /* refused or not, nothing was written into the directory before this */
-            if (made && sync)
-                rc = sync_parent(canon);
+            if (sync) /* made here, or by an add that died before it could say so */
+                rc = made ? sync_parent(canon) : ondisk_parent(canon, "parent@volume");
             if (rc == 0)
                 rc = volume_dir_prepare(canon, id, sync);
             if (rc)
@@ -796,12 +829,12 @@ static int volume_add(int dirfd, const char *root, uint64_t id, const char *path
             if (fail)
                 eng_fail(fail, "append to " VOLUMES_FILE, err);
             rc = TSDB_ERR_IO;
-        } else if (size == 0 && sync) { /* the file may be new */
-            rc = fail ? eng_sync_dir(fail, VOLUMES_FILE) : tsdb_fsync(dirfd) == 0 ? 0 : TSDB_ERR_IO;
         }
         if (rc == 0)
             *index = (uint32_t)(n + 1);
     }
+    if (rc == 0 && sync) /* the file may be new, made by this add or by one that died before this sync */
+        rc = fail ? eng_sync_dir(fail, VOLUMES_FILE) : ondisk_dir(dirfd, "dir-of-VOLUMES@add");
     if (rc && made)
         rmdir(path); /* refused: leave nothing behind (fails if files were written) */
     close(fd); /* and the lock */
@@ -853,7 +886,7 @@ static int volume_dir_check(tsdb *t, const char *path, uint32_t index, bool *met
         return TSDB_ERR_IO;
     char *txt;
     size_t len;
-    int rc = read_file_all(fd, ROOT_ID_FILE, &txt, &len);
+    int rc = read_file_all(fd, ROOT_ID_FILE, &txt, &len); /* on the disk since before the line that names the volume (volume_add) */
     if (rc == 0) {
         rc = strtoull(txt, NULL, 16) == t->id ? 0 : TSDB_ERR_INVALID; /* a volume of another database */
         free(txt);
@@ -950,7 +983,10 @@ static int load_layout(tsdb *t)
     bool writer = !t->opt.read_only;
     char *txt;
     size_t len;
-    int rc = read_file_all(t->dirfd, VOLUMES_FILE, &txt, &len);
+    int rc = writer && t->opt.fsync ? ondisk_name(t->dirfd, VOLUMES_FILE, "VOLUMES") : 0;
+    if (rc)
+        return rc;
+    rc = read_file_all(t->dirfd, VOLUMES_FILE, &txt, &len);
     if (rc == TSDB_ERR_NOTFOUND)
         rc = 0; /* no extra volumes */
     else if (rc)
@@ -1086,20 +1122,25 @@ int tsdb_open(const char *dir, const tsdb_options *opts, tsdb **out)
     t->paths[0] = strdup(t->dir);
     t->nvols = 1;
 
-    char *txt;
-    size_t len;
-    rc = read_file_all(t->dirfd, ID_FILE, &txt, &len);
-    if (rc == 0) {
-        t->id = strtoull(txt, NULL, 16);
-        free(txt);
-    } else if (rc == TSDB_ERR_NOTFOUND && !t->opt.read_only) {
+    rc = id_read(t->dirfd, !t->opt.read_only && t->opt.fsync, "ID", &t->id);
+    if (rc == TSDB_ERR_CORRUPT) {
+        /* An add of a volume reads ID, whole and on the disk, before it appends a line: without a line nothing holds the number
+         * yet, and this is a first open that died while it wrote it. It is written again. */
+        struct stat st;
+        if (fstatat(t->dirfd, VOLUMES_FILE, &st, 0) == 0 ? st.st_size > 0 : errno != ENOENT)
+            fprintf(stderr, "tsdb: %s/%s holds no number (16 hex digits), but the database has volumes: it is damaged, and the open "
+                    "fails. The file %s in the directory of any of its volumes is a copy of it\n", t->dir, ID_FILE, ROOT_ID_FILE);
+        else
+            rc = t->opt.read_only || unlinkat(t->dirfd, ID_FILE, 0) == 0 ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+    }
+    if (rc == TSDB_ERR_NOTFOUND && !t->opt.read_only) {
         if (getrandom(&t->id, sizeof t->id, 0) != sizeof t->id)
             t->id = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32);
         char buf[32];
         int n = snprintf(buf, sizeof buf, "%016" PRIx64 "\n", t->id);
         rc = append_file(t->dirfd, ID_FILE, buf, (size_t)n, t->opt.fsync);
     } else if (rc == TSDB_ERR_NOTFOUND) {
-        rc = 0; /* read only, written by an older version: no volumes */
+        rc = 0; /* read only, written by an older version or cut short in its first open: no volumes */
     }
     /* a writer may cut a torn tail of VOLUMES or TIERS: always under VOLUMES's OFD write lock (never while
      * tsdb-cli appends a volume or a tier store). Create VOLUMES only if TIERS exists without one. */
@@ -1121,7 +1162,7 @@ int tsdb_open(const char *dir, const tsdb_options *opts, tsdb **out)
     size_t tier_stores = 0;
     if (rc == 0) {
         tiers_view tv;
-        rc = tiers_load(t->dirfd, vfd >= 0, t->opt.fsync, &tv);
+        rc = tiers_load(t->dirfd, vfd >= 0, !t->opt.read_only && t->opt.fsync, &tv);
         if (rc == 0) {
             tier_stores = tv.nstores;
             tiers_view_free(&tv);
@@ -1150,12 +1191,66 @@ int tsdb_open(const char *dir, const tsdb_options *opts, tsdb **out)
     return 0;
 }
 
+/* What a halted engine holds in memory and the storage may not have (ha.md 15.5 step 3): the names, then the rows, back in
+ * their own segments. Nothing here changes what the engine knows, so it can be done again. */
+static int volume_save(eng *old, const char *path, tsdb_volume_report *rep)
+{
+    old->saved = false;
+    int rc = wal_verify_tail(old, path);
+    if (rc == 1) {
+        rep->wal_mismatch = 1;
+        rc = 0;
+    }
+    /* The names before the rows: a log that names a series SERIES lacks does not open, and a server that dies between
+     * the two would leave exactly that. */
+    const bool late = eng_test_mutant == MUT_RELOG_LATEDICTS;
+    if (rc == 0 && !late)
+        rc = reval_dicts(old, path, &rep->series_repaired, &rep->states_repaired);
+    /* async WAL: rows past wal_durable were acknowledged and exist only in memory, and the tail of the log matches
+     * whatever the storage did: the open would drop them. Always carry them over. And once an attempt has begun to write
+     * the log again, every later one does, matching tail or not: what the last one left may count (RELOG) and be damaged. */
+    if (rc == 0 && (rep->wal_mismatch || (old->wal_enabled && old->opt.wal_sync_ms > 0) ||
+                    (old->relogging && eng_test_mutant != MUT_RELOG_ONCE))) {
+        old->relogging = true;
+        rc = wal_relog(old, path, &rep->relogged_rows);
+    }
+    if (rc == 0 && late)
+        rc = reval_dicts(old, path, &rep->series_repaired, &rep->states_repaired);
+    old->saved = rc == 0;
+    return rc;
+}
+
+bool eng_test_close_nosave;
+
+/* A volume whose reopen failed is closed for good: what the attempt had not yet written goes into the log now, for the
+ * next open. It cannot be flushed into parts: the attempt may have made parts of the same rows already. */
+static int volume_save_last(tsdb *t, uint32_t vol)
+{
+    eng *e = t->vols[vol];
+    if (!e || !atomic_load(&e->halted) || e->saved || eng_jr(e) || eng_test_mutant == MUT_HALT_NOSAVE ||
+        eng_test_close_nosave)
+        return 0;
+    tsdb_volume_report rep;
+    memset(&rep, 0, sizeof rep);
+    int rc = vol ? volume_dir_check(t, t->paths[vol], vol, NULL) : 0; /* the root has no ROOT_ID (only tests halt it) */
+    if (rc == 0)
+        rc = volume_save(e, t->paths[vol], &rep);
+    if (rc)
+        fprintf(stderr, "tsdb: %s: closed after it could not be opened again, and what its memory held could not be written "
+                        "(%s): the last writes may be missing\n", t->paths[vol], tsdb_strerror(rc));
+    return rc;
+}
+
 int tsdb_close(tsdb *t)
 {
     if (!t)
         return 0;
     int rc = 0;
     tier_quiesce(t->tier); /* R7: no settle runs on an engine being closed */
+    for (size_t i = 0; i < t->nvols; i++) {
+        int r = volume_save_last(t, (uint32_t)i);
+        rc = rc ? rc : r;
+    }
     for (size_t i = 0; i < t->nvols; i++) {
         int r = eng_close(t->vols[i]);
         rc = rc ? rc : r;
@@ -1553,6 +1648,8 @@ static int reload_volumes(tsdb *t)
             rc = TSDB_ERR_CORRUPT;
         }
     pthread_rwlock_unlock(&t->lock);
+    if (rc == 0 && t->opt.fsync && n >= open_vols) /* the adder may have died before the file's name was durable */
+        rc = ondisk_dir(t->dirfd, "dir-of-VOLUMES@reload");
     /* without the lock: a volume on a hung file system holds up only the requests that name it (create_lock) */
     bool meta_bad = false;
     size_t i = open_vols - 1;
@@ -1772,13 +1869,35 @@ int tsdb_feed_info_get(tsdb *t, uint32_t volume, tsdb_feed_info *out)
         out->min_free_pct = e->feed.min_free_pct;
         out->max_bytes = e->feed.max_bytes;
         out->floor_event = e->feed_floor_event;
+        out->last_event = MAX(atomic_load(&e->wal_durable), out->floor_event);
+        /* a writer answers from the cleaner's index: the directory may be on a storage that is down */
+        const bool scan = e->opt.read_only || e->opt.follow;
+        for (size_t i = 0; i < e->nfidx && !scan; i++)
+            out->retained_bytes += e->fidx[i].size;
+        if (!scan) {
+            out->retained_segments = e->nfidx;
+            out->retained_bytes += e->feed_link_bytes;
+        }
         pthread_mutex_unlock(&e->feed_lock);
-        /* from the files: a handle without a cleaner (read-only, or just opened) has no index yet */
-        feed_scan_retained(e->dirfd, &out->retained_segments, &out->retained_bytes);
+        if (scan)
+            feed_scan_retained(e->dirfd, &out->retained_segments, &out->retained_bytes);
     }
     eng_unref(&e);
     return 0;
 }
+
+eng *feed_volume_ref(tsdb *t, uint32_t volume)
+{
+    pthread_rwlock_rdlock(&t->lock);
+    eng *e = volume < t->nvols ? t->vols[volume] : NULL;
+    if (e && !eng_refused(e))
+        eng_ref(e);
+    else
+        e = NULL;
+    pthread_rwlock_unlock(&t->lock);
+    return e;
+}
+void feed_volume_unref(eng **e) { eng_unref(e); }
 
 int tsdb_volume_add_dir(const char *dir, const char *path, uint32_t *index)
 {
@@ -1788,14 +1907,13 @@ int tsdb_volume_add_dir(const char *dir, const char *path, uint32_t *index)
     int dirfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0)
         return TSDB_ERR_IO;
-    char *txt;
-    size_t len;
-    int rc = read_file_all(dirfd, ID_FILE, &txt, &len); /* NOTFOUND: not a database */
-    if (rc == 0) {
-        uint64_t id = strtoull(txt, NULL, 16);
-        free(txt);
+    uint64_t id;
+    int rc = id_read(dirfd, true, "ID@add", &id); /* NOTFOUND: not a database */
+    if (rc == TSDB_ERR_CORRUPT)
+        fprintf(stderr, "tsdb: %s/%s holds no number (16 hex digits): no volume is added. Open the database as a writer first: it "
+                "writes the file again when there is no volume yet, and says what to do when there is\n", root, ID_FILE);
+    else if (rc == 0)
         rc = volume_add(dirfd, root, id, path, true, NULL, index);
-    }
     close(dirfd);
     return rc;
 }
@@ -2096,8 +2214,8 @@ static int tier_add_impl(int rootfd, const char *root, bool sync, const char *pa
         *have_db_id = true;
 
     /* Step 2: initialize store META (bound to db_id) durably BEFORE TIERS records it. */
-    if (rc == 0 && made && sync && tier_add_mut() != TIERS_MUT_NOSYNC)
-        rc = sync_parent(canon);
+    if (rc == 0 && sync && tier_add_mut() != TIERS_MUT_NOSYNC)
+        rc = made ? sync_parent(canon) : ondisk_parent(canon, "parent@store");
     if (rc == 0) {
         if (adopt) {
             if (sync && tier_add_mut() != TIERS_MUT_NOSYNC)
@@ -3369,6 +3487,9 @@ int tsdb_volume_resume(tsdb *t, size_t vol)
 {
     pthread_rwlock_wrlock(&t->lock);
     int rc = vol < t->nvols && t->vols[vol] ? 0 : TSDB_ERR_INVALID;
+    /* a reopen that failed has stopped this engine for good, and its log may be gone: only a reopen helps */
+    if (rc == 0 && atomic_load(&t->vols[vol]->halted) && eng_test_mutant != MUT_HALT_RESUME)
+        rc = TSDB_ERR_INVALID;
     if (rc == 0)
         atomic_store_explicit(&t->vols[vol]->quiesced, false, memory_order_release);
     pthread_rwlock_unlock(&t->lock);
@@ -3547,16 +3668,8 @@ int tsdb_volume_reopen(tsdb *t, size_t vol, tsdb_volume_report *report)
     reval_part *exp = NULL;
     size_t nexp = 0;
     int rc = reval_capture(old, &exp, &nexp);
-    if (rc == 0 && (rc = wal_verify_tail(old, path)) == 1) {
-        rep->wal_mismatch = 1;
-        rc = wal_relog(old, path, &rep->relogged_rows);
-    } else if (rc == 0 && old->wal_enabled && old->opt.wal_sync_ms > 0) {
-        /* async WAL: rows past wal_durable were acknowledged and exist only in memory, and the tail of the log
-         * matches whatever the storage did: the open would drop them. Always carry them over. */
-        rc = wal_relog(old, path, &rep->relogged_rows);
-    }
     if (rc == 0)
-        rc = reval_dicts(old, path, &rep->series_repaired, &rep->states_repaired);
+        rc = volume_save(old, path, rep);
     eng *e = NULL;
     reval_check chk = {.x = exp, .nx = nexp};
     uint32_t tlgen = 0;
@@ -4170,11 +4283,22 @@ static int insert_slots(tsdb *t, int type, const tsdb_sid *series, const int64_t
         partcap_test_after_precheck(partcap_test_after_precheck_arg);
     if (rc == 0) {
         bool prev_skip = partcap_set_skip(true);
+        bool applied = false; /* a volume of the batch has its rows */
         for (size_t v = 0; rc == 0 && v < nv; v++)
-            if (vols[v])
+            if (vols[v]) {
                 rc = eng_insert_ex(vols[v], type, ls + cnt[v], lt + cnt[v], lv + cnt[v] * w, cnt[v + 1] - cnt[v],
                                    write_flags);
+                applied |= rc == 0;
+            }
         partcap_set_skip(prev_skip);
+        /* Two cluster volumes led here are written one after the other, and the second leader may refuse by then (its
+         * lease lapsed, a transfer drains it, it was deposed, the disk is full). UNAVAILABLE and READONLY (which tsdbd
+         * turns into MOVED) tell the client "nothing was written, send it again", and a client did: the increments of a
+         * counter in the first volume then counted twice (Specular D-24). The outcome is unknown instead. An error that
+         * no retry changes (a row below a summary's horizon) keeps its code: the client must learn why. */
+        if (applied && t->cluster && eng_test_mutant != MUT_SPLIT_REFUSED &&
+            (rc == TSDB_ERR_UNAVAILABLE || rc == TSDB_ERR_READONLY || rc == TSDB_ERR_ABANDONED))
+            rc = TSDB_ERR_INDETERMINATE;
     }
 cleanup:
     for (size_t ti = 0; ti < nrefd; ti++)
@@ -4529,6 +4653,30 @@ int tsdb_drop_before(tsdb *t, int64_t ts)
 __thread qstats *cur_qstats;
 __thread bool cur_qstats_probe;
 __thread uint32_t cur_qopt_flags;
+__thread const tsdb_value_filter *cur_vfilter; /* the value filter of the calling thread's active query, or NULL */
+
+/* A query's flags and filter for the engine below, and what an outer query had set: the engine's entries read them on
+ * the calling thread (the filter once, vf_resolve; helpers get the resolved one). */
+typedef struct qopt_scope {
+    uint32_t flags;
+    const tsdb_value_filter *vf;
+} qopt_scope;
+
+static qopt_scope qopt_enter(uint32_t flags, const tsdb_value_filter *vf)
+{
+    qopt_scope s = {cur_qopt_flags, cur_vfilter};
+    cur_qopt_flags = flags;
+    cur_vfilter = vf && vf->kind != TSDB_FILTER_NONE ? vf : NULL;
+    return s;
+}
+
+static void qopt_leave(qopt_scope s)
+{
+    cur_qopt_flags = s.flags;
+    cur_vfilter = s.vf;
+}
+
+static bool qopts_ok(const tsdb_query_opts *o) { return !o || (!(o->flags & ~TSDB_QOPT_APPROXIMATE) && vf_valid(&o->filter)); }
 static __thread tsdb_query_stats last_stats;
 static __thread uint64_t last_young_bytes;
 
@@ -4668,8 +4816,7 @@ static int f32_cb(void *arg, const int64_t *ts, const void *v, size_t n)
 int tsdb_query_raw_ex(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const tsdb_query_opts *opts,
                       tsdb_raw_fn fn, void *ctx)
 {
-    uint32_t qflags = opts ? opts->flags : 0;
-    if (qflags & ~TSDB_QOPT_APPROXIMATE)
+    if (!qopts_ok(opts))
         return TSDB_ERR_INVALID;
     eroute er EROUTE = {0};
     uint32_t local;
@@ -4677,8 +4824,7 @@ int tsdb_query_raw_ex(tsdb *t, tsdb_sid series, int64_t start, int64_t end, cons
     qs_begin(t, &qr);
     qr.sid = series; /* a candidate for the hot-reads list */
     f32_out o = {fn, ctx, 0};
-    uint32_t prev_fl = cur_qopt_flags;
-    cur_qopt_flags = qflags;
+    qopt_scope qo = qopt_enter(opts ? opts->flags : 0, opts ? &opts->filter : NULL);
     int rc = sid_malformed(series) ? TSDB_ERR_INVALID : 0;
     if (rc == 0 && route_q(t, series, &er, &local, &rc)) {
         if (eng_series_type(er.e, local) != TSDB_FLOAT32)
@@ -4687,7 +4833,7 @@ int tsdb_query_raw_ex(tsdb *t, tsdb_sid series, int64_t start, int64_t end, cons
             rc = eng_query_raw_ex(er.e, local, start, end, opts && opts->order == TSDB_DESC, opts ? opts->limit : 0,
                                   f32_cb, &o);
     }
-    cur_qopt_flags = prev_fl;
+    qopt_leave(qo);
     qs_end(&qr, TSDB_FLOAT32, o.rows);
     return rc;
 }
@@ -4781,8 +4927,7 @@ static int vals_cb(void *arg, const int64_t *ts, const void *v, size_t n)
 int tsdb_query_values(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const tsdb_query_opts *opts,
                       tsdb_values_fn fn, void *ctx)
 {
-    uint32_t qflags = opts ? opts->flags : 0;
-    if (qflags & ~TSDB_QOPT_APPROXIMATE)
+    if (!qopts_ok(opts))
         return TSDB_ERR_INVALID;
     eroute er EROUTE = {0};
     uint32_t local;
@@ -4790,13 +4935,12 @@ int tsdb_query_values(tsdb *t, tsdb_sid series, int64_t start, int64_t end, cons
     qs_begin(t, &qr);
     qr.sid = series; /* a candidate for the hot-reads list */
     vals_out o = {fn, ctx, -1, NULL, NULL, 0, 0};
-    uint32_t prev_fl = cur_qopt_flags;
-    cur_qopt_flags = qflags;
+    qopt_scope qo = qopt_enter(opts ? opts->flags : 0, opts ? &opts->filter : NULL);
     int rc = sid_malformed(series) ? TSDB_ERR_INVALID : 0;
     if (rc == 0 && route_q(t, series, &er, &local, &rc) && (o.type = eng_series_type(er.e, local)) >= 0)
         rc = eng_query_raw_ex(er.e, local, start, end, opts && opts->order == TSDB_DESC, opts ? opts->limit : 0, vals_cb,
                               &o);
-    cur_qopt_flags = prev_fl;
+    qopt_leave(qo);
     qs_end(&qr, o.type, o.rows);
     free(o.valid);
     free(o.bytes);
@@ -5196,8 +5340,7 @@ static int lttb_limit_cb(void *arg, const int64_t *ts, const void *v, size_t n)
 int tsdb_query_lttb_ex(tsdb *t, tsdb_sid series, int64_t start, int64_t end, size_t threshold,
                        const tsdb_query_opts *opts, tsdb_values_fn fn, void *ctx)
 {
-    uint32_t qflags = opts ? opts->flags : 0;
-    if (threshold < 3 || (qflags & ~TSDB_QOPT_APPROXIMATE))
+    if (threshold < 3 || !qopts_ok(opts))
         return TSDB_ERR_INVALID;
     eroute er EROUTE = {0};
     uint32_t local;
@@ -5207,8 +5350,7 @@ int tsdb_query_lttb_ex(tsdb *t, tsdb_sid series, int64_t start, int64_t end, siz
     vals_out o = {fn, ctx, -1, NULL, NULL, 0, 0};
     lttb_limit l = {.o = &o, .limit = opts ? opts->limit : 0};
     bool desc = opts && opts->order == TSDB_DESC;
-    uint32_t prev_fl = cur_qopt_flags;
-    cur_qopt_flags = qflags;
+    qopt_scope qo = qopt_enter(opts ? opts->flags : 0, opts ? &opts->filter : NULL);
     int rc = sid_malformed(series) ? TSDB_ERR_INVALID : 0;
     if (rc == 0 && route_q(t, series, &er, &local, &rc) && (o.type = eng_series_type(er.e, local)) >= 0) {
         rc = eng_query_lttb(er.e, local, start, end, threshold, desc, l.limit, l.limit ? lttb_limit_cb : vals_cb,
@@ -5216,7 +5358,7 @@ int tsdb_query_lttb_ex(tsdb *t, tsdb_sid series, int64_t start, int64_t end, siz
         if (rc == TSDB_ERR_STOPPED && l.limit && l.sent >= l.limit && !l.stopped)
             rc = 0; /* stopped at the limit */
     }
-    cur_qopt_flags = prev_fl;
+    qopt_leave(qo);
     qs_end(&qr, o.type, o.rows);
     free(o.valid);
     free(o.bytes);
@@ -5234,8 +5376,7 @@ int tsdb_query_lttb(tsdb *t, tsdb_sid series, int64_t start, int64_t end, size_t
 static int query_group(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const bucketer *bk,
                        const tsdb_query_opts *opts, tsdb_bucket **out, size_t *nout)
 {
-    uint32_t qflags = opts ? opts->flags : 0;
-    if (qflags & ~TSDB_QOPT_APPROXIMATE) {
+    if (!qopts_ok(opts)) {
         *out = NULL;
         *nout = 0;
         return TSDB_ERR_INVALID;
@@ -5245,15 +5386,14 @@ static int query_group(tsdb *t, tsdb_sid series, int64_t start, int64_t end, con
     qrun qr;
     qs_begin(t, &qr);
     qr.sid = series; /* a candidate for the hot-reads list */
-    uint32_t prev_fl = cur_qopt_flags;
-    cur_qopt_flags = qflags;
+    qopt_scope qo = qopt_enter(opts ? opts->flags : 0, opts ? &opts->filter : NULL);
     int rc = sid_malformed(series) ? TSDB_ERR_INVALID : 0, type = -1;
     if (rc == 0 && route_q(t, series, &er, &local, &rc)) {
         type = eng_series_type(er.e, local);
         rc = eng_query_group(er.e, local, start, end, bk, opts && opts->order == TSDB_DESC, opts ? opts->limit : 0,
                              out, nout);
     }
-    cur_qopt_flags = prev_fl;
+    qopt_leave(qo);
     qs_end(&qr, type, *nout);
     return rc;
 }
@@ -5308,14 +5448,13 @@ static int query_twa(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const
     qrun qr;
     qs_begin(t, &qr);
     qr.sid = series; /* a candidate for the hot-reads list */
-    uint32_t prev_fl = cur_qopt_flags;
-    cur_qopt_flags = opts->flags;
+    qopt_scope qo = qopt_enter(opts->flags, NULL);
     int rc = sid_malformed(series) ? TSDB_ERR_INVALID : 0, type = -1;
     if (rc == 0 && route_q(t, series, &er, &local, &rc)) {
         type = eng_series_type(er.e, local);
         rc = eng_query_twa(er.e, local, start, end, bk, opts, out, nout);
     }
-    cur_qopt_flags = prev_fl;
+    qopt_leave(qo);
     qs_end(&qr, type, *nout);
     return rc;
 }
@@ -5363,8 +5502,7 @@ int tsdb_query_bounds(tsdb *t, tsdb_sid series, int64_t start, int64_t end, cons
 static int query_spread(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const bucketer *bk,
                         const tsdb_query_opts *opts, tsdb_spread_bucket **out, size_t *nout)
 {
-    uint32_t qflags = opts ? opts->flags : 0;
-    if (qflags & ~TSDB_QOPT_APPROXIMATE) {
+    if (!qopts_ok(opts)) {
         *out = NULL;
         *nout = 0;
         return TSDB_ERR_INVALID;
@@ -5374,15 +5512,14 @@ static int query_spread(tsdb *t, tsdb_sid series, int64_t start, int64_t end, co
     qrun qr;
     qs_begin(t, &qr);
     qr.sid = series; /* a candidate for the hot-reads list */
-    uint32_t prev_fl = cur_qopt_flags;
-    cur_qopt_flags = qflags;
+    qopt_scope qo = qopt_enter(opts ? opts->flags : 0, opts ? &opts->filter : NULL);
     int rc = sid_malformed(series) ? TSDB_ERR_INVALID : 0, type = -1;
     if (rc == 0 && route_q(t, series, &er, &local, &rc)) {
         type = eng_series_type(er.e, local);
         rc = eng_query_spread(er.e, local, start, end, bk, opts && opts->order == TSDB_DESC, opts ? opts->limit : 0,
                               out, nout);
     }
-    cur_qopt_flags = prev_fl;
+    qopt_leave(qo);
     qs_end(&qr, type, *nout);
     return rc;
 }
@@ -5417,6 +5554,110 @@ int tsdb_query_spread_bounds(tsdb *t, tsdb_sid series, int64_t start, int64_t en
     return rc;
 }
 
+/* The first and last values: one router for the interval, group and bounds forms, like query_spread. */
+static int query_first_last(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const bucketer *bk,
+                            const tsdb_query_opts *opts, tsdb_first_last_bucket **out, size_t *nout)
+{
+    if (!qopts_ok(opts)) {
+        *out = NULL;
+        *nout = 0;
+        return TSDB_ERR_INVALID;
+    }
+    eroute er EROUTE = {0};
+    uint32_t local;
+    qrun qr;
+    qs_begin(t, &qr);
+    qr.sid = series; /* a candidate for the hot-reads list */
+    qopt_scope qo = qopt_enter(opts ? opts->flags : 0, opts ? &opts->filter : NULL);
+    int rc = sid_malformed(series) ? TSDB_ERR_INVALID : 0, type = -1;
+    if (rc == 0 && route_q(t, series, &er, &local, &rc)) {
+        type = eng_series_type(er.e, local);
+        rc = eng_query_first_last(er.e, local, start, end, bk, opts && opts->order == TSDB_DESC,
+                                  opts ? opts->limit : 0, out, nout);
+    }
+    qopt_leave(qo);
+    qs_end(&qr, type, *nout);
+    return rc;
+}
+
+int tsdb_query_first_last(tsdb *t, tsdb_sid series, int64_t start, int64_t end, int64_t interval_ms,
+                          const tsdb_query_opts *opts, tsdb_first_last_bucket **out, size_t *nout)
+{
+    *out = NULL;
+    *nout = 0;
+    if (interval_ms < 0)
+        return TSDB_ERR_INVALID;
+    bucketer bk = {.kind = interval_ms ? BK_FIXED : BK_ONE, .start = start, .interval = interval_ms};
+    return query_first_last(t, series, start, end, &bk, opts, out, nout);
+}
+
+int tsdb_query_first_last_group(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const tsdb_group *group,
+                                const tsdb_query_opts *opts, tsdb_first_last_bucket **out, size_t *nout)
+{
+    *out = NULL;
+    *nout = 0;
+    bucketer bk;
+    int rc = bucketer_init(&bk, start, group);
+    return rc ? rc : query_first_last(t, series, start, end, &bk, opts, out, nout);
+}
+
+int tsdb_query_first_last_bounds(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const int64_t *bounds,
+                                 size_t n, const tsdb_query_opts *opts, tsdb_first_last_bucket **out, size_t *nout)
+{
+    void *o;
+    int rc = query_bounds_of(t, TSDB_MULTI_FIRST_LAST, series, start, end, bounds, n, false, opts, NULL, &o, nout);
+    *out = o;
+    return rc;
+}
+
+/* The engine names the type of the values it is about to send (PREVIOUS and NEAREST the series', the curves float64). */
+int tsdb_query_resample(tsdb *t, tsdb_sid series, int64_t start, int64_t end, int64_t step_ms,
+                        const tsdb_resample_opts *opts, tsdb_values_fn fn, void *ctx)
+{
+    tsdb_resample_opts def = {0};
+    if (!opts)
+        opts = &def;
+    if (step_ms < 0 || opts->max_gap_ms < 0 || (int)opts->method < TSDB_RESAMPLE_PREVIOUS ||
+        (int)opts->method > TSDB_RESAMPLE_AKIMA || (opts->flags & ~TSDB_QOPT_APPROXIMATE))
+        return TSDB_ERR_INVALID;
+    eroute er EROUTE = {0};
+    uint32_t local;
+    qrun qr;
+    qs_begin(t, &qr);
+    qr.sid = series; /* a candidate for the hot-reads list */
+    vals_out o = {fn, ctx, -1, NULL, NULL, 0, 0};
+    qopt_scope qo = qopt_enter(opts->flags, NULL);
+    int rc = sid_malformed(series) ? TSDB_ERR_INVALID : 0;
+    if (rc == 0 && route_q(t, series, &er, &local, &rc) && (o.type = eng_series_type(er.e, local)) >= 0) {
+        if (opts->method >= TSDB_RESAMPLE_LINEAR)
+            rc = o.type == TSDB_BOOL || o.type == TSDB_STATE ? TSDB_ERR_INVALID : (o.type = TSDB_FLOAT64, 0);
+        if (rc == 0)
+            rc = eng_query_resample(er.e, local, start, end, step_ms, opts, vals_cb, &o);
+    }
+    qopt_leave(qo);
+    qs_end(&qr, o.type, o.rows);
+    free(o.valid);
+    free(o.bytes);
+    return rc;
+}
+
+int query_filter_ok(tsdb *t, tsdb_sid series, const tsdb_query_opts *o)
+{
+    if (!o || o->filter.kind == TSDB_FILTER_NONE || vf_test_mutant == VF_MUT_EMPTY) /* planted: no rows, no check */
+        return 0;
+    if (!qopts_ok(o))
+        return TSDB_ERR_INVALID;
+    eroute er EROUTE = {0};
+    uint32_t local;
+    int rc = 0;
+    if (!route_q(t, series, &er, &local, &rc))
+        return rc;
+    int type = eng_series_type(er.e, local);
+    vfilter f;
+    const vfilter *use;
+    return type < 0 ? 0 : vf_resolve(&o->filter, type, &f, &use);
+}
+
 int query_bounds_of(tsdb *t, int kind, tsdb_sid series, int64_t start, int64_t end, const int64_t *bounds, size_t n,
                     bool checked, const tsdb_query_opts *opts, const tsdb_twa_opts *twa, void **out, size_t *nout)
 {
@@ -5435,6 +5676,10 @@ int query_bounds_of(tsdb *t, int kind, tsdb_sid series, int64_t start, int64_t e
     } else if (kind == TSDB_MULTI_SPREAD) {
         tsdb_spread_bucket *o = NULL;
         rc = query_spread(t, series, start, end, &bk, opts, &o, nout);
+        *out = o;
+    } else if (kind == TSDB_MULTI_FIRST_LAST) {
+        tsdb_first_last_bucket *o = NULL;
+        rc = query_first_last(t, series, start, end, &bk, opts, &o, nout);
         *out = o;
     } else {
         tsdb_bucket *o = NULL;

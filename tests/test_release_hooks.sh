@@ -35,7 +35,7 @@ fi
 
 # A binary that carries one hook alone must be refused too: the list of names has to have it (the retry budget of `tsdb import
 # --server` was missing).
-for hook in TSDB_TEST_NET_RETRY_BUDGET_MS TSDBD_TEST_DROP_INSERTS; do
+for hook in TSDB_TEST_NET_RETRY_BUDGET_MS TSDBD_TEST_DROP_INSERTS TSDBD_TEST_LEAK_KB_S; do
     printf 'x\0%s\0x' "$hook" >"$tmp/one-hook"
     if tools/check-release-hooks.sh "$tmp/one-hook" >/dev/null 2>&1; then
         echo "test_release_hooks: FAIL: check-release-hooks.sh does not know $hook" >&2

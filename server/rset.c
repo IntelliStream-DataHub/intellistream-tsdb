@@ -46,7 +46,8 @@ struct rset {
     uint64_t drop_term;            /* DROP_MEMBER: the newest Raft term heard (arg >> 8); an older one is ignored */
     int drop_nomove;               /* 1 while a non-move DROP_MEMBER (R13 fast-disk OUT) holds repl_leave */
     uint64_t drop_nomove_until_ms; /* monotonic ms lease for drop_nomove (refreshed every 1 s; auto-expires in 5 s) */
-    uint64_t drop_said;            /* the last command said: (node << 40) ^ (min_isr << 32) ^ epoch */
+    uint64_t drop_said;            /* last command key: (node << 40) ^ (min_isr << 32) ^ epoch; deduped with drop_said_ok */
+    int drop_said_ok;              /* whether drop_said was accepted (1) or refused (0) */
 };
 
 static uint64_t ms_now(void)
@@ -137,6 +138,22 @@ again:
         s->defer_said = n->set_version;
         return 1;
     }
+    if (repl_is_leader(rv->core) && n->epoch > repl_epoch(rv->core) && G.mutant != RM_SETNODEPOSE) {
+        /* This leader was replaced and heard of neither the fence nor the record of it: this one, which holds a set
+         * change as well, is the first (it was cut off meanwhile). A member that is gone may be in the ISR it still
+         * believes in, and a leader refuses that change (src/repl.h). So it steps down first, as at the fence it missed
+         * (Specular's D-15, test_cluster setcutoff). */
+        say("volume %" PRIu32 ": replica set version %" PRIu64 " comes with epoch %" PRIu64 ": this leader of epoch %"
+            PRIu64 " steps down first", rv->number, n->set_version, n->epoch, repl_epoch(rv->core));
+        struct repl_msg m = {.type = REPL_M_REFUSE, .from = REPL_META, .to = rv->self, .epoch = n->epoch, .leader = -1};
+        rset_stamp(rv, &m);
+        repl_recv(rv->core, &m);
+        drain(rv);
+        if (rv->failed || !rv->core || !s->pending)
+            return 1;
+        if (s->next_gen != gen)
+            goto again;
+    }
     int old_of[REPL_MAX_NODES];
     for (uint32_t i = 0; i < n->nrep; i++) {
         old_of[i] = -1;
@@ -178,8 +195,9 @@ again:
     if (rc == REPL_E_PENDING)
         return 1; /* the next tick */
     if (rc != REPL_OK) {
-        /* a leader whose record's ISR holds a removed member: the group never removes an ISR member, so this leader
-         * was deposed (src/repl.h). The volume stops (LOCAL_FAULT) and is opened again at the next start. */
+        /* a leader whose record's ISR holds a removed member, in a record of its own epoch: the group never removes an
+         * ISR member (src/repl.h), so its records contradict each other. The volume stops (LOCAL_FAULT) and is opened
+         * again at the next start. */
         say("volume %" PRIu32 ": the core refuses replica set version %" PRIu64 " (%d)", rv->number, n->set_version, rc);
         s->pending = 0;
         vol_fail(rv, "a replica set change the core refused");
@@ -267,6 +285,20 @@ void rset_stamp(struct rvol *rv, struct repl_msg *m) { m->set_version = repl_get
 
 int rset_pending(const struct rvol *rv) { return rv->set && rv->set->pending ? 1 : 0; }
 
+const struct cluster_vol_rec *rset_newest(const struct rvol *rv)
+{
+    return rset_pending(rv) && G.mutant != RM_SNAPSETFROZEN ? &rv->set->next : &rv->rec;
+}
+
+int rset_in_isr(const struct rvol *rv)
+{
+    const struct cluster_vol_rec *r = rset_newest(rv);
+    for (uint32_t k = 0; k < r->nisr; k++)
+        if (r->isr[k] == G.self)
+            return 1;
+    return 0;
+}
+
 uint64_t rset_dropped(const struct rvol *rv) { return rv->set ? rv->set->dropped : 0; }
 
 /* DROP_MEMBER (D11; cmove.c): {epoch, node, arg = Raft term << 8 | min_isr}; node 0 cancels (repl_leave(-1)). Only the
@@ -298,6 +330,7 @@ void rset_cmd(struct rvol *rv, const struct cluster_volcmd *c, uint32_t from)
         s->drop_nomove = 0;
         s->drop_nomove_until_ms = 0;
         s->drop_said = 0;
+        s->drop_said_ok = 0;
         return;
     }
     int idx = -1;
@@ -316,11 +349,13 @@ void rset_cmd(struct rvol *rv, const struct cluster_volcmd *c, uint32_t from)
         s->drop_nomove = nomove ? 1 : 0;
         s->drop_nomove_until_ms = nomove ? (ms_now() + 5000) : 0;
     }
+    int ok = !no && rc == REPL_OK;
     uint64_t key = (uint64_t)c->node << 40 ^ (uint64_t)min_isr << 32 ^ c->epoch;
-    if (s->drop_said == key)
+    if (s->drop_said == key && s->drop_said_ok == ok)
         return;
     s->drop_said = key;
-    if (no || rc != REPL_OK)
+    s->drop_said_ok = ok;
+    if (!ok)
         say("volume %" PRIu32 ": DROP_MEMBER of node %" PRIu32 " at epoch %" PRIu64 " from node %" PRIu32 " refused: %s",
             rv->number, c->node, c->epoch, from, no ? no : "the core refuses it");
     else

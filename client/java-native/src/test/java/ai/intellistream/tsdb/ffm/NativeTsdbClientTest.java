@@ -17,6 +17,8 @@ import ai.intellistream.tsdb.TsdbClient;
 import ai.intellistream.tsdb.TsdbException;
 import ai.intellistream.tsdb.Unit;
 import ai.intellistream.tsdb.ValuePoints;
+import ai.intellistream.tsdb.QueryOptions;
+import ai.intellistream.tsdb.ValueFilter;
 import ai.intellistream.tsdb.ValueType;
 
 import java.io.IOException;
@@ -190,6 +192,14 @@ class NativeTsdbClientTest {
                     java.queryAgg(f32Id, T0, T0 + n * 1_000L, 60_000L, Order.DESC, 10),
                     nat.queryAgg(f32Id, T0, T0 + n * 1_000L, 60_000L, Order.DESC, 10));
             assertTrue(nat.queryAgg(f32Id, T0 - 60_000L, T0, 10_000L).isEmpty());
+
+            // a filter on the value reaches the C client, and does not stay for the next call
+            QueryOptions some = QueryOptions.defaults().filter(ValueFilter.atMost(15));
+            List<Bucket> few = nat.queryAgg(f32Id, T0, T0 + n * 1_000L, 0, some);
+            assertEquals(java.queryAgg(f32Id, T0, T0 + n * 1_000L, 0, some), few);
+            List<Bucket> whole = nat.queryAgg(f32Id, T0, T0 + n * 1_000L, 0, Order.DESC, 5);
+            assertEquals(java.queryAgg(f32Id, T0, T0 + n * 1_000L, 0), whole);
+            assertTrue(few.get(0).count() > 0 && few.get(0).count() < whole.get(0).count());
 
             // queryGroup parity (UTC)
             Group g = Group.of(Unit.MINUTE, 5);

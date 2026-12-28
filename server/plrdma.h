@@ -19,8 +19,16 @@
  * hands each incoming SEND the next posted buffer whatever its size: one queue pair cannot have receives of two sizes
  * that a sender chooses between (that needs XRC), so the 4 KiB / 64 KiB split of §4 is not possible with one QP per
  * connection, and every receive slot is the size of the largest message. Per-connection rings then cost what an SRQ
- * per peerlink would (16 slots of 32 KiB, half a MiB per direction, 56 links in 56 MiB at the default 64 MiB pool) and
+ * per peerlink would (16 slots of 32 KiB to receive and 16 to send: 1 MiB, 64 links in the default 64 MiB pool) and
  * make the credit rule exact: the credits a side holds are slots the peer posted for this queue pair alone.
+ *
+ * Shares. The pool is told how many connections are to come (plr_pool_expect: tsdbd says it from the cluster's member
+ * list, two per other server and link kind), and divides its slots by them: a connection takes the window it asks for
+ * while the others' shares stay free, else its share (at most the configured window), else the smallest window there is.
+ * When servers join, the connections still missing may not fit beside those that took more: then every connection above
+ * the new share shrinks where it is, one slot at a time as they come free, without a word to the peer (retire_rx,
+ * shrink_tx in plrdma.c). Without this the first links to come up took all slots of a cluster of 7 servers and the
+ * last ones, the logs', were refused for good. A connection does not grow again before its next connect.
  *
  * Messages. Every SEND carries an 8-byte header and up to slot - 8 bytes of the link's byte stream: frames are split
  * over slots and joined again in order (an RC queue pair delivers in order or fails). Header: type (DATA 1, CREDIT 2),
@@ -179,8 +187,8 @@ struct plr_pool_cfg {
     uint16_t ctl_slots;   /* receive slots of a connection for CREDIT: the peer's control credits (K) */
     uint16_t send_slots;  /* send slots of a connection */
     uint8_t sl, rnr_retry, retry_cnt, timeout; /* the queue pairs' (rnr_retry 0 in tests: no receive is an error) */
-    uint16_t min_conns;   /* minimum default-sized connections the pool reserves headroom for before granting
-                           * larger per-kind windows (0: no reserve beyond fitting the requested connection) */
+    uint16_t min_conns;   /* connections of the configured window that larger per-kind windows leave room for, until
+                           * plr_pool_expect says how many come (0: a larger window is granted when it fits) */
 };
 #define PLR_POOL_CFG_DEFAULT                                                                                   \
     {.dev = NULL, .port = 0, .pool_bytes = (size_t)64 << 20, .slot = 32768u, .data_slots = 12u,                \
@@ -188,6 +196,11 @@ struct plr_pool_cfg {
      .min_conns = 0}
 
 struct plr_pool;
+/* pc's slot size, slots per connection and min_conns for a pool of `mb` MiB (cluster.peer.rdma.pool_mb): larger pools
+ * have larger slots, not more connections. The other fields stay. */
+void plr_pool_shape(uint32_t mb, struct plr_pool_cfg *pc);
+/* the smallest pool in MiB, 64 or more, whose shape holds `conns` connections at their smallest window */
+uint32_t plr_pool_mb_for(uint32_t conns);
 /* Opens the device, checks RLIMIT_MEMLOCK against pool_bytes (a line naming both, ENOMEM), maps and registers the
  * region. NULL with a line in err on failure. */
 struct plr_pool *plr_pool_open(const struct plr_ops *ops, const struct plr_pool_cfg *cfg, char *err, size_t errlen);
@@ -199,6 +212,15 @@ struct plr_pool_stats {
     uint32_t conns;
 };
 void plr_pool_stats(struct plr_pool *p, struct plr_pool_stats *st);
+/* How many connections the pool is to hold in all ("Shares" above); spare: room kept on top of them for connections
+ * that overlap (a link redialed while its old queue pair drains) and for one more server. Can change at any time:
+ * connections that are open keep what they have unless the ones still missing would not fit, and then shrink where they
+ * are. 0: unknown again. Returns `conns`, or fewer: how many fit at the smallest window. */
+struct plr_pool_plan {
+    uint32_t slots;           /* of the pool */
+    uint16_t data, ctl, send; /* what every connection can count on */
+};
+uint32_t plr_pool_expect(struct plr_pool *p, uint32_t conns, uint32_t spare, struct plr_pool_plan *plan);
 const struct plr_port *plr_pool_port(const struct plr_pool *p);
 /* tests: called with each slot the pool takes back, before it is free again */
 void plr_pool_test_on_free(struct plr_pool *p, void (*fn)(void *arg, const void *slot, size_t n), void *arg);
@@ -222,8 +244,8 @@ void plr_pool_ep(const struct plr_pool *p, uint8_t flags, struct plr_ep *out);
 void plr_pool_ep_sized(const struct plr_pool *p, uint8_t flags, uint16_t data_slots, uint16_t ctl_slots,
                        uint16_t send_slots, struct plr_ep *out);
 /* Atomically resolves and reserves slots for an in-flight CM upgrade before OFFER/ACCEPT is sent, enforcing
- * cfg.min_conns headroom across concurrent upgrades. Returns the reserved slot count (> 0), or 0 if the pool cannot
- * hold even a default-sized connection. Caller must pass &reserved to plr_conn_new_cm_sized or call
+ * the other connections' shares ("Shares" above) across concurrent upgrades. Returns the reserved slot count (> 0), or 0
+ * if the pool cannot hold even the smallest window. Caller must pass &reserved to plr_conn_new_cm_sized or call
  * plr_pool_unreserve_slots on abort/cleanup. */
 uint32_t plr_pool_reserve_slots(struct plr_pool *p, uint16_t req_data, uint16_t req_ctl, uint16_t req_send,
                                 uint16_t *out_data, uint16_t *out_ctl, uint16_t *out_send);
@@ -394,7 +416,12 @@ enum {
                          * meanwhile takes the restart for a queue pair failure */
     PLR_MUT_NOLOOK,     /* plr_conn_peer_closed decides on what the link thread last read of the anchor, no last look */
     PLR_MUT_ERRASEXIT,  /* a completion in error counts as the peer's exit, its anchor neither ended nor spoke */
-    PLR_MUT_NOHEADROOM, /* ignore cfg.min_conns headroom reserve when granting oversize per-kind windows */
+    PLR_MUT_NOHEADROOM, /* ignore the others' claims when granting oversize per-kind windows */
+    PLR_MUT_NOSHARE,    /* plr_pool_expect is not heard: every connection takes the configured window while it can */
+    PLR_MUT_NOSHRINK,   /* open connections keep their slots when more connections are to come than fit beside them */
+    PLR_MUT_SHRINKCREDIT, /* a data slot given back still returns its credit: the peer sends into nothing */
+    PLR_MUT_SHRINKLIVE, /* the send ring loses its tail while sends there are in flight */
+    PLR_MUT_OLDQUARTER, /* a shrunk connection returns credits at a quarter of its first ring: maybe never */
 };
 extern int plrdma_mutant;
 extern int plrdma_drain_ms; /* tests: PLR_DRAIN_MS */

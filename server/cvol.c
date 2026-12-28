@@ -48,21 +48,23 @@
  * driver was closed and before the volume was opened again (a set change or a reset during the transfer): a fresh
  * learner opens an empty engine and asks from it (the first path), and a volume refused at start never asks; it is
  * not driven by a test (a requester without a driver is R4's open item, docs/tasks/r4-xferinst-followups.md). The
- * install compares P with the log end the joined driver left (repld_close_end): the driver appends until it is
+ * install compares the copy with the log the joined driver left (repld_close_end): the driver appends until it is
  * stopped, and the manager's M.op can hold the install that long. Either way the volume then goes through
  * steps 1-3 again as for a new record (MV_REPREP: cvolfs_prepare, whose snapinst_leftovers finishes what a crash left,
  * a new open generation, REPLICA_OPEN waited for, repld_open with the installed REPL's log start, floor and history),
  * whether the install was done, refused or failed: nothing is served from the volume before that open is recorded.
  * The install's fn removes a copy it did not install before the hand-back (or leaves it with its SNAPDONE for
  * snap_leftovers): the prepare that follows runs snap_leftovers on v<N>.snap, which must not meet a removal by
- * another thread. While MV_INSTALL and MV_REPREP the heartbeat reports the volume OK with its old open generation (a
- * DIVERGED replica being rebuilt too, its driver gone): it is out of the ISR, so nothing counts on it, but STATUS
- * and the topology say OK for the length of the install.
+ * another thread. While MV_INSTALL and MV_REPREP the heartbeat reports the volume RECOVERING with its old open
+ * generation. A DIVERGED replica may still be in the ISR then (it asks as soon as it stops): the leader still counts
+ * on what it acknowledged, which is why a copy older than its log is never taken (repld_end_refuses).
  * tsdb_cvol_replace never opens the installed directory, so it carries no DIVERGED over (the snapshot holds no
  * DIVERGED file: a fresh copy is not the diverged one).
  * Mutants (TSDB_CVOL_MUTANT, tests only): `noopengen` opens the engine before REPLICA_OPEN commits; `anynonce` opens
- * under a record of the right generation whatever its nonce; the others are in cvolfs.h (`samerid`, `replnonce`,
- * `nononce`, `trustunsure`, `tornstale`, `nodirsync`). Test switch: TSDB_CLUSTER_TEST stale_first_watch=1
+ * under a record of the right generation whatever its nonce; `salvagestop` leaves a salvage that waits for a replica to
+ * itself when the server stops (cvol_stop; test_cluster salvage, step 11); `removeinst` forgets a removed replica while
+ * a snapshot's install has its volume (test_cluster removeinst); the others are in cvolfs.h (`samerid`,
+ * `replnonce`, `nononce`, `trustunsure`, `tornstale`, `nodirsync`). Test switch: TSDB_CLUSTER_TEST stale_first_watch=1
  * lowers this server's open generations in the first push of its metadata copy by one (a copy one REPLICA_OPEN
  * behind, as when the log catch-up after a restart applies in steps).
  */
@@ -122,7 +124,8 @@ struct mvol {
     uint64_t nonce; /* and its draw */
     int unsure;   /* REPL was unsure at this open: its fence, led and log start are not trusted (r3a gates on it) */
     uint64_t epoch;
-    int unnamed; /* the latest push does not name this server for it (cvolset_record CVS_UNNAMED said once) */
+    uint64_t push; /* of the record that epoch and rec_is_leader are from */
+    int unnamed; /* the push does not name this server for it and it was kept: that line was said, no more than that */
     uint64_t rec_rid; /* the rid the record gave this server when prepare ran (refused or not): CVS_RESET compares it */
     int installed;    /* prepared again after an installed snapshot (TSDB_REPLD_MUTANT=snapservebeforeopen opens it at once) */
     char disk_root[PATH_MAX]; /* R13 (D14): disk root directory holding v<N> */
@@ -156,10 +159,14 @@ static struct {
     pthread_cond_t cv;
     pthread_t th;
     int started, stop, dirty, active, disks_ready, storage_only;
+    pthread_t feed_th; /* feed_main: hands the records to the volumes that are open */
+    pthread_cond_t feed_cv;
+    int feed;          /* under mu: a push, or a volume that opened, since feed_main last looked */
+    uint64_t pushes;   /* on_watch calls, for cluster_vol_rec.push */
+    int feedbymgr;     /* TSDB_CVOL_MUTANT=feedbymgr: the manager's pass hands them on, as before */
     uint32_t storage_warned[CLUSTER_REPORT_VOLS];
     uint32_t nstorage_warned;
     int salvage_active;
-    pthread_cond_t salvage_cv;
     int restore_active;
     pthread_cond_t restore_cv;
     uint32_t restore_busy[CLUSTER_REPORT_VOLS];
@@ -169,6 +176,7 @@ static struct {
     uint32_t ninit;
     int init_done; /* 1 once every startup volume finished its first open (opened or refused); never cleared again */
     unsigned slow_open_ms; /* TSDB_CLUSTER_TEST slow_open_ms=N (tests only) */
+    unsigned slow_open_from; /* slow_open_from=V: only of the volumes numbered V and up */
     tsdb *t;
     char dir[4096];
     _Atomic uint32_t self; /* written by the watch (under mu), read by the manager thread without it */
@@ -179,16 +187,18 @@ static struct {
     uint32_t nvols;
     int writes;  /* TSDB_CLUSTER_WRITES=1 */
     int replica_reads; /* TSDB_REPLICA_READS=1: a replica with a lease answers reads (tests only, until REPLICA_OK) */
-    int mutant;  /* 1 noopengen, 3 anynonce, 4 refusedsilent (the others are cvolfs.h's) */
+    int mutant;  /* 1 noopengen, 3 anynonce, 4 refusedsilent, 5 salvagestop, 6 removeinst, 7 unnamedonce (the others are
+                  * cvolfs.h's) */
     bool divergeisr; /* TSDB_REPLD_MUTANT=divergeisr: the planted "DIVERGED stays healthy" skips this report too */
     int stale_first; /* TSDB_CLUSTER_TEST stale_first_watch=1, until the first push */
     unsigned unreach_ms; /* UNREACH_MS, or TSDB_CVOL_TEST unreach_ms=N (tests only: a report later than the leader's
                           * shrink request, which cluster.c's cut_move holds for, test_cluster cuthold) */
     int backup_hold_file; /* TSDB_CVOL_TEST backup_hold_file=1 (tests only: pause mid-copy while <dir>/backup_hold) */
     int sweep_hold_file;  /* TSDB_CVOL_TEST sweep_hold_file=1 (tests only: pause before startup sweep) */
+    int mgr_hold_file;    /* TSDB_CVOL_TEST mgr_hold_file=1 (tests only: mgr_test_hold) */
     struct bkcopy *bkcopy; /* P3: background volume backup copy worker (backup_max=1, backup_mb_s=100) */
 } M = {.op = PTHREAD_MUTEX_INITIALIZER, .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER,
-       .salvage_cv = PTHREAD_COND_INITIALIZER, .restore_cv = PTHREAD_COND_INITIALIZER};
+       .restore_cv = PTHREAD_COND_INITIALIZER};
 
 #define say cvolfs_say
 
@@ -508,7 +518,7 @@ static void open_engine(const struct cluster_vol_rec *r, struct mvol *m)
     snprintf(root, sizeof root, "%s", m->disk_root[0] ? m->disk_root : M.dir);
     int first_open = !m->opened_once;
 #ifdef TSDB_TEST_HOOKS
-    int do_slow = M.slow_open_ms > 0 && !m->opened_once;
+    int do_slow = M.slow_open_ms > 0 && !m->opened_once && r->number >= M.slow_open_from;
     unsigned slow_ms = M.slow_open_ms;
 #endif
     pthread_mutex_unlock(&M.mu);
@@ -545,6 +555,8 @@ static void open_engine(const struct cluster_vol_rec *r, struct mvol *m)
     m->opened_once = 1;
     if (rc == 0) {
         m->state = MV_OPEN;
+        M.feed = 1; /* pushes that came during the open: the engine has the record of the pass's start */
+        pthread_cond_signal(&M.feed_cv);
         m->installed = 0;
         m->fault_reason = CL_FAULT_NONE;
         m->refused_since_ns = 0;
@@ -669,6 +681,79 @@ static int refused_eligible_locked(const struct mvol *m, const struct cluster_vo
            r->leader != M.self && !rec_has_isr(r, M.self);
 }
 
+/* Notes the newest record this server saw of a volume (M.mu held). The manager's pass works on a copy that may be older
+ * than what feed_main has already handed on. */
+static void mv_note_rec(struct mvol *m, const struct cluster_vol_rec *r)
+{
+    if (r->push < m->push)
+        return;
+    m->push = r->push;
+    m->epoch = r->epoch;
+    m->rec_is_leader = r->leader == M.self;
+}
+
+/* Hands every new record to the drivers of the volumes that are open (repld_update). On a thread of its own: the manager
+ * opens volumes one after the other, and an open can take minutes (a long log, a slow disk). While it did both, the
+ * volumes that were open already got no record until the open was done: one that was elected never heard of it, so the
+ * group elected it again and again and the volume had no leader; one that led never heard that a dead member had left its
+ * ISR, and its writes waited (Specular's D-7). It takes no part in opening and closing: a volume in any other state, or
+ * whose replica was reset (another rid), is the manager's. */
+static void *feed_main(void *arg)
+{
+    (void)arg;
+    static struct cluster_vol_rec recs[CLUSTER_REPORT_VOLS];
+    pthread_mutex_lock(&M.mu);
+    for (;;) {
+        while (!M.feed && !M.stop)
+            pthread_cond_wait(&M.feed_cv, &M.mu);
+        if (M.stop)
+            break;
+        M.feed = 0;
+        uint32_t n = M.nrecs;
+        memcpy(recs, M.recs, n * sizeof recs[0]);
+        for (uint32_t i = 0; i < n && !M.stop; i++) {
+            const struct cluster_vol_rec *r = &recs[i];
+            struct mvol *m = mv_get(r->number);
+            if (!m || m->state != MV_OPEN || (m->rec_rid && r->rid && r->rid != m->rec_rid))
+                continue;
+            mv_note_rec(m, r);
+            pthread_mutex_unlock(&M.mu);
+            if (!cvolset_rec_stale(r->number, r->rid))
+                repld_update(r);
+            pthread_mutex_lock(&M.mu);
+        }
+    }
+    pthread_mutex_unlock(&M.mu);
+    return NULL;
+}
+
+/* TSDB_CVOL_TEST mgr_hold_file=1: the manager's thread waits here while <dir>/<at> exists, and says of every push that
+ * comes meanwhile how many volumes it names; the copy it was made from is published before it (test_cluster
+ * removeagain). No lock held. */
+static void mgr_test_hold(const char *at)
+{
+#ifdef TSDB_TEST_HOOKS
+    char path[4200];
+    snprintf(path, sizeof path, "%s/%s", M.dir, at);
+    uint64_t said = UINT64_MAX;
+    while (M.mgr_hold_file && access(path, F_OK) == 0) {
+        pthread_mutex_lock(&M.mu);
+        int stop = M.stop;
+        uint64_t push = M.pushes;
+        uint32_t n = M.nrecs;
+        pthread_mutex_unlock(&M.mu);
+        if (stop)
+            break;
+        if (push != said)
+            say("TSDB_CVOL_TEST: the volume manager waits at %s, the latest push names %" PRIu32 " volumes", at, n);
+        said = push;
+        usleep(10000);
+    }
+#else
+    (void)at;
+#endif
+}
+
 static void *mgr_main(void *arg)
 {
     (void)arg;
@@ -709,6 +794,11 @@ static void *mgr_main(void *arg)
         }
         if (M.stop)
             break;
+        if (M.mgr_hold_file) {
+            pthread_mutex_unlock(&M.mu);
+            mgr_test_hold("push_hold");
+            pthread_mutex_lock(&M.mu);
+        }
         M.dirty = 0;
         uint32_t n = M.nrecs;
         int first = !M.synced;
@@ -751,10 +841,8 @@ static void *mgr_main(void *arg)
                 pthread_mutex_unlock(&M.op);
                 continue;
             }
-            if (m) {
-                m->epoch = r->epoch;
-                m->rec_is_leader = (r->leader == M.self);
-            }
+            if (m)
+                mv_note_rec(m, r);
             uint64_t mrid = m ? m->rec_rid : 0;
             if (m)
                 m->unnamed = 0;
@@ -791,8 +879,9 @@ static void *mgr_main(void *arg)
                 pthread_mutex_unlock(&M.mu);
                 if (ask_snap)
                     repld_snap_request_refused(r, droot);
-            } else if (st == MV_OPEN && !M.writes) {
-                repld_update(r);
+            } else if (st == MV_OPEN && !M.writes) { /* its records: feed_main */
+                if (M.feedbymgr)
+                    repld_update(r);
 #ifdef TSDB_EC
                 /* R10 (r10-driver): when a replicas volume converts to EC, attach the EC tier cleanly.
                  * Followers (and a 1-replica leader) reopen right away so chunkpeer_cluster_prepare writes
@@ -872,7 +961,11 @@ static void *mgr_main(void *arg)
                     r->number, r->name, r->open_gen, gen);
             pthread_mutex_unlock(&M.op);
         }
-        /* R4 (cvolset.h): the volumes this manager knows that the push no longer names, each said once */
+        /* R4 (cvolset.h): the volumes this manager knows that the push no longer names, looked at in every round for as
+         * long as that lasts. One that is kept, because the metadata copy names this server again, can be removed next
+         * without a push that names it in between, when both changes came while this thread was busy (Specular's D-45).
+         * The round for that comes: whatever the copy shows, a push of that state or a later one follows it
+         * (vol_watch_duty) */
         uint32_t gone[CLUSTER_REPORT_VOLS], ngone = 0;
         pthread_mutex_lock(&M.mu);
         for (uint32_t k = 0; k < M.nvols && !M.stop; k++) {
@@ -881,18 +974,33 @@ static void *mgr_main(void *arg)
                 i++;
             /* a push holds at most CLUSTER_REPORT_VOLS records, the lowest numbers: one cut there names nothing past
              * its last, so a volume up there may still be named (cvolset_unnamed) */
-            if (i == n && !M.vols[k].unnamed && cvolset_unnamed(recs, n, M.vols[k].number))
-                M.vols[k].unnamed = 1, gone[ngone++] = M.vols[k].number;
+            if (i == n && cvolset_unnamed(recs, n, M.vols[k].number) && !(M.mutant == 7 && M.vols[k].unnamed))
+                gone[ngone++] = M.vols[k].number;
         }
         pthread_mutex_unlock(&M.mu);
-        for (uint32_t k = 0; k < ngone; k++)
-            if (cvolset_record(CVS_UNNAMED, gone[k], NULL) == CVS_AGAIN) { /* a committed removal (cvolset_mgr.c) */
+        if (ngone)
+            mgr_test_hold("gone_hold");
+        for (uint32_t k = 0; k < ngone; k++) {
+            pthread_mutex_lock(&M.op); /* as for a named one: no install or reopen takes the volume in between */
+            pthread_mutex_lock(&M.mu);
+            struct mvol *gm = mv_get(gone[k]);
+            int gst = gm ? gm->state : MV_NONE;
+            int held = gst == MV_INSTALL && M.mutant != 6, said = gm && gm->unnamed;
+            pthread_mutex_unlock(&M.mu);
+            /* Forgotten now, the install would still put its new v<N> in place, and nobody would ever remove it. Looked
+             * at again once the install hands the volume back (it sets M.dirty) */
+            if (!held && cvolset_record(CVS_UNNAMED, gone[k], NULL) == CVS_AGAIN) {
+                forget(gone[k], gst); /* a committed removal (cvolset_mgr.c) */
+            } else if (!held && !said) {
+                say("volume %" PRIu32 ": the latest push does not name this server, the metadata copy does not show a "
+                    "removal: kept", gone[k]);
                 pthread_mutex_lock(&M.mu);
-                struct mvol *gm = mv_get(gone[k]);
-                int gst = gm ? gm->state : MV_NONE;
+                if ((gm = mv_get(gone[k])) != NULL)
+                    gm->unnamed = 1;
                 pthread_mutex_unlock(&M.mu);
-                forget(gone[k], gst);
             }
+            pthread_mutex_unlock(&M.op);
+        }
         pthread_mutex_lock(&M.mu);
         M.synced = 1;
         if (n)
@@ -936,11 +1044,18 @@ static void on_watch(void *arg, uint32_t self, const struct cluster_vol_rec *v, 
     }
     memcpy(M.recs, v, n * sizeof *v);
     M.nrecs = n;
+    M.pushes++;
+    for (uint32_t i = 0; i < n; i++)
+        M.recs[i].push = M.pushes;
     for (uint32_t i = 0; M.stale_first && i < n; i++)
         if (M.recs[i].open_gen)
             M.recs[i].open_gen--;
     M.dirty = 1;
     pthread_cond_signal(&M.cv);
+    if (!M.feedbymgr && !M.writes) {
+        M.feed = 1;
+        pthread_cond_signal(&M.feed_cv);
+    }
     pthread_mutex_unlock(&M.mu);
 }
 
@@ -994,14 +1109,17 @@ static void on_report(void *arg, struct cluster_report *out)
         /* R12 (D7): young-part or .ec damage found by scrubd: report CL_HEALTH_DAMAGED (does not fail-stop). */
         if (out->vols[i].health == CL_HEALTH_OK && scrubd_vol_damaged(out->vols[i].volume))
             out->vols[i].health = CL_HEALTH_DAMAGED;
-        uint64_t pe = 0;
-        int l = repld_leading(out->vols[i].volume, &pe); /* the driver's writer only while its core leads: a deposed */
-        if (l >= 0)                                       /* one is no OWNER (the Raft leader's lease check) */
+        uint64_t pe = 0; /* the driver's writer only while its core leads: a deposed one is no OWNER (promo_holds_lease) */
+        int l = repld_led_report(out->vols[i].volume, &pe, out->beat_ns, out->vols[i].health == CL_HEALTH_LOCAL_FAULT);
+        if (l >= 0)
             out->vols[i].role = l == 1 ? CL_ROLE_OWNER : l == 2 ? CL_ROLE_PROMOTING : CL_ROLE_NONE;
         if (l == 2)
             out->vols[i].epoch = pe; /* the epoch it promotes to (leader_deposed in cluster.c) */
+        /* a damaged copy that is open has a log like any other, and only the start of its log says that it is open
+         * (report_open in cluster.c); who needs a healthy copy looks at its health */
         uint64_t ls = 0, le = 0;
-        if (out->vols[i].health == CL_HEALTH_OK && repld_log_bounds(out->vols[i].volume, &ls, &le) == 0) {
+        if ((out->vols[i].health == CL_HEALTH_OK || out->vols[i].health == CL_HEALTH_DAMAGED) &&
+            repld_log_bounds(out->vols[i].volume, &ls, &le) == 0) {
             out->vols[i].log_start = ls;
             out->vols[i].log_end = le;
         }
@@ -1010,46 +1128,78 @@ static void on_report(void *arg, struct cluster_report *out)
     out->nisr = repld_isr_requests(out->isr, CLUSTER_REPORT_ISR);
 }
 
-int cvol_why(uint32_t v)
+/* What this server is to volume v: *known 0 when the manager has no such volume, else *open whether it is open. Returns 1
+ * when it is open and led here: *epoch as cvol_lead says, *leased whether a read lease counts for it (cvol_why). */
+static int vol_lead(uint32_t v, int *known, int *open, uint64_t *epoch, int *leased)
+{
+    pthread_mutex_lock(&M.mu);
+    const struct mvol *m = mv_get(v);
+    int writer = m && m->writer;
+    *known = m != NULL;
+    *open = m && m->state == MV_OPEN;
+    pthread_mutex_unlock(&M.mu);
+    *epoch = 0;
+    *leased = 0;
+    if (!*open)
+        return 0;
+    if (writer) { /* no replication driver: one copy, which nobody can be promoted over */
+        *leased = cluster_lease_valid();
+        return 1;
+    }
+    uint64_t beat;
+    if (repld_led(v, epoch, &beat) != 1) { /* 1: promoted by the replication driver, and not deposed since */
+        *epoch = 0;
+        return 0;
+    }
+    *leased = cluster_lease_covers(beat);
+    return 1;
+}
+
+static int why_not(uint32_t v, int write)
 {
     if (!M.active)
         return -1;
-    int why = -1;
-    pthread_mutex_lock(&M.mu);
-    const struct mvol *m = mv_get(v);
-    int open = m && m->state == MV_OPEN, writer = m && m->writer;
-    if (m && !open)
-        why = TSDB_WHY_RECOVERING;
-    pthread_mutex_unlock(&M.mu);
-    if (open && !writer && repld_leading(v, NULL) == 1)
-        writer = 1; /* promoted by the replication driver, and not deposed since */
-    if (open) /* led here: answered only under a read lease (§7.1; reads and writes alike) */
-        why = !writer ? TSDB_WHY_FENCED : cluster_lease_valid() ? -1 : TSDB_WHY_UNREACHABLE;
-    return why;
+    int known, open, leased;
+    uint64_t e;
+    int led = vol_lead(v, &known, &open, &e, &leased);
+    if (!known)
+        return -1;
+    if (!open)
+        return TSDB_WHY_RECOVERING;
+    if (!led)
+        return TSDB_WHY_FENCED;
+    return leased || (write && cluster_lease_valid()) ? -1 : TSDB_WHY_UNREACHABLE; /* §7.1 */
 }
+
+int cvol_why(uint32_t v) { return why_not(v, 0); }
+
+int cvol_why_write(uint32_t v) { return why_not(v, 1); }
 
 int cvol_replica_reads(void) { return M.replica_reads; }
 
 int cvol_lead(uint32_t v, uint64_t *epoch)
 {
-    if (epoch)
-        *epoch = 0;
-    if (!M.active)
-        return 0;
-    pthread_mutex_lock(&M.mu);
-    const struct mvol *m = mv_get(v);
-    int open = m && m->state == MV_OPEN, writer = m && m->writer;
-    pthread_mutex_unlock(&M.mu);
+    int known, open, leased;
     uint64_t e = 0;
-    if (open && !writer && repld_leading(v, &e) == 1) {
-        writer = 1; /* promoted by the replication driver (as in cvol_why) */
-        if (epoch)
-            *epoch = e;
-    }
-    return open && writer;
+    int led = M.active && vol_lead(v, &known, &open, &e, &leased);
+    if (epoch)
+        *epoch = e;
+    return led;
 }
 
 int cvol_led(uint32_t v) { return cvol_lead(v, NULL); }
+
+int cvol_lead_leased(uint32_t v, uint64_t *epoch)
+{
+    int known, open, leased = 0;
+    uint64_t e = 0;
+    int led = M.active && vol_lead(v, &known, &open, &e, &leased);
+    if (epoch)
+        *epoch = e;
+    return led && leased;
+}
+
+int cvol_led_leased(uint32_t v) { return cvol_lead_leased(v, NULL); }
 
 int cvol_no_owner(uint32_t v)
 {
@@ -1138,6 +1288,7 @@ int cvol_start(tsdb *t, const char *dir)
     M.t = t;
     snprintf(M.dir, sizeof M.dir, "%s", dir);
     tsdb_cond_init_mono(&M.cv);
+    tsdb_cond_init_mono(&M.feed_cv);
     M.disks_ready = 0;
     repld_init(t, dir);
     while (M.incarnation == 0 && tsdb_random(&M.incarnation, sizeof M.incarnation) == 0)
@@ -1146,6 +1297,7 @@ int cvol_start(tsdb *t, const char *dir)
     M.ninit = 0;
     M.init_done = 0;
     M.slow_open_ms = 0;
+    M.slow_open_from = 0;
 #ifdef TSDB_TEST_HOOKS
     const char *w = getenv("TSDB_CLUSTER_WRITES");
     M.writes = w && !strcmp(w, "1");
@@ -1161,7 +1313,11 @@ int cvol_start(tsdb *t, const char *dir)
     M.mutant = mu && !strcmp(mu, "noopengen")       ? 1
                : mu && !strcmp(mu, "anynonce")      ? 3
                : mu && !strcmp(mu, "refusedsilent") ? 4
+               : mu && !strcmp(mu, "salvagestop")   ? 5
+               : mu && !strcmp(mu, "removeinst")    ? 6
+               : mu && !strcmp(mu, "unnamedonce")   ? 7
                                                     : 0;
+    M.feedbymgr = mu && !strcmp(mu, "feedbymgr");
     cvolfs_test_mutant = !mu                         ? CVOLFS_MUT_NONE
                          : !strcmp(mu, "samerid")     ? CVOLFS_MUT_SAMERID
                          : !strcmp(mu, "replnonce")   ? CVOLFS_MUT_REPLNONCE
@@ -1183,6 +1339,9 @@ int cvol_start(tsdb *t, const char *dir)
         const char *so = strstr(ct, "slow_open_ms=");
         if (so && sscanf(so, "slow_open_ms=%u", &M.slow_open_ms) == 1 && M.slow_open_ms)
             say("TSDB_CLUSTER_TEST: delaying each volume's first open by %u ms (tests only)", M.slow_open_ms);
+        const char *sf = strstr(ct, "slow_open_from=");
+        if (sf && sscanf(sf, "slow_open_from=%u", &M.slow_open_from) != 1)
+            M.slow_open_from = 0;
     }
     const char *cv = getenv("TSDB_CVOL_TEST");
     if (cv) {
@@ -1197,6 +1356,10 @@ int cvol_start(tsdb *t, const char *dir)
             M.sweep_hold_file = 1;
             say("TSDB_CVOL_TEST: holding startup sweep while <dir>/sweep_hold exists (tests only)");
         }
+        if (strstr(cv, "mgr_hold_file=1")) {
+            M.mgr_hold_file = 1;
+            say("TSDB_CVOL_TEST: the volume manager waits while <dir>/push_hold or gone_hold exists (tests only)");
+        }
         if (strstr(cv, "backup_slow_file=1")) {
             char sp[4200];
             snprintf(sp, sizeof sp, "%s/backup_slow", dir);
@@ -1208,7 +1371,7 @@ int cvol_start(tsdb *t, const char *dir)
         say("TSDB_CLUSTER_WRITES=1: a volume's leader takes writes before replication is wired (tests only)");
     if (M.replica_reads)
         say("TSDB_REPLICA_READS=1: a replica holding a read lease answers reads, which may be stale (tests only)");
-    if (M.mutant || cvolfs_test_mutant)
+    if (M.mutant || cvolfs_test_mutant || M.feedbymgr)
         say("MUTANT %s (tests only)", mu);
 #endif
     struct bkcopy_cfg bcfg = {.backup_mb_s = BKCOPY_DEFAULT_MB_S, .backup_max = BKCOPY_DEFAULT_MAX};
@@ -1225,6 +1388,18 @@ int cvol_start(tsdb *t, const char *dir)
         say("cannot start the volume manager thread");
         return -1;
     }
+    if (pthread_create(&M.feed_th, NULL, feed_main, NULL) != 0) {
+        pthread_mutex_lock(&M.mu);
+        M.stop = 1;
+        pthread_cond_signal(&M.cv);
+        pthread_mutex_unlock(&M.mu);
+        pthread_join(M.th, NULL);
+        bkcopy_destroy(M.bkcopy);
+        M.bkcopy = NULL;
+        cluster_set_opening(0);
+        say("cannot start the thread that hands volume records on");
+        return -1;
+    }
     M.started = 1;
     M.active = 1;
     cluster_set_volume_watch(on_watch, NULL);
@@ -1236,10 +1411,11 @@ int cvol_start(tsdb *t, const char *dir)
     return 0;
 }
 
-int cvol_install(uint32_t v, int (*fn)(void *ctx, const struct snap_ident *id, int had_engine, uint64_t log_end),
+int cvol_install(uint32_t v,
+                 int (*fn)(void *ctx, const struct snap_ident *id, int had_engine, const struct repld_end *end),
                  void *ctx)
 {
-    uint64_t log_end = REPLD_END_UNKNOWN;
+    struct repld_end end = {.pos = REPLD_END_UNKNOWN};
     struct snap_ident id = {0};
     pthread_mutex_lock(&M.op);
     pthread_mutex_lock(&M.mu);
@@ -1269,10 +1445,10 @@ int cvol_install(uint32_t v, int (*fn)(void *ctx, const struct snap_ident *id, i
     pthread_mutex_unlock(&M.mu);
     cluster_beat_soon();
     if (st == MV_OPEN)
-        repld_close_end(v, &log_end); /* the driver stopped (no REPL save, no append after this) and the engine
-                                       * closed: no read of the old copy */
+        repld_close_end(v, &end); /* the driver stopped (no REPL save, no append after this) and the engine closed:
+                                   * no read of the old copy */
     pthread_mutex_unlock(&M.op);
-    int rc = fn(ctx, &id, st == MV_OPEN, log_end); /* fn leaves nothing of the copy for after the hand-back below */
+    int rc = fn(ctx, &id, st == MV_OPEN, &end); /* fn leaves nothing of the copy for after the hand-back below */
     if (rc == 0)
         scrubd_vol_reset(v);
     pthread_mutex_lock(&M.op);
@@ -1620,9 +1796,7 @@ static void *cvol_salvage_worker(void *arg)
 finish:
     done(cb_arg, out_rc, msg);
     pthread_mutex_lock(&M.mu);
-    M.salvage_active--;
-    if (M.salvage_active == 0)
-        pthread_cond_broadcast(&M.salvage_cv);
+    M.salvage_active--; /* cvol_stop polls it */
     pthread_mutex_unlock(&M.mu);
     return NULL;
 }
@@ -1658,8 +1832,6 @@ static void cvol_salvage_run(void *arg, const struct cluster_salvage_req *req, c
         free(j);
         pthread_mutex_lock(&M.mu);
         M.salvage_active--;
-        if (M.salvage_active == 0)
-            pthread_cond_broadcast(&M.salvage_cv);
         pthread_mutex_unlock(&M.mu);
         done(cb_arg, CLUSTER_ERR_STATE, "volume salvage: cannot spawn worker thread");
         return;
@@ -2514,10 +2686,10 @@ struct cvol_restore_inst_ctx {
     char err[256];
 };
 
-static int cvol_restore_inst_fn(void *ctx, const struct snap_ident *id, int had_engine, uint64_t log_end)
+static int cvol_restore_inst_fn(void *ctx, const struct snap_ident *id, int had_engine, const struct repld_end *end)
 {
     (void)had_engine;
-    (void)log_end;
+    (void)end;
     struct cvol_restore_inst_ctx *ic = ctx;
     return restore_install_vol(ic->root, ic->cmd->volume, ic->cmd->restore_dir, ic->cmd->restore_uuid,
                                ic->cmd->epoch, id, ic->err, sizeof ic->err);
@@ -2659,12 +2831,19 @@ void cvol_stop(void)
     pthread_mutex_lock(&M.mu);
     M.stop = 1;
     pthread_cond_signal(&M.cv);
-    while (M.salvage_active > 0)
-        pthread_cond_wait(&M.salvage_cv, &M.mu);
+    pthread_cond_signal(&M.feed_cv);
+    while (M.salvage_active > 0) { /* one that waits for replicas would wait for ever: nothing brings them back now */
+        pthread_mutex_unlock(&M.mu);
+        if (M.mutant != 5)
+            repld_end_waits();
+        usleep(20000);
+        pthread_mutex_lock(&M.mu);
+    }
     while (M.restore_active > 0)
         pthread_cond_wait(&M.restore_cv, &M.mu);
     pthread_mutex_unlock(&M.mu);
     pthread_join(M.th, NULL);
+    pthread_join(M.feed_th, NULL);
     pthread_mutex_lock(&M.op); /* an install inside repld_close is waited for; later ones take nothing */
     M.inst_closed = 1;
     pthread_mutex_unlock(&M.op);

@@ -404,8 +404,10 @@ unthrottled bulk link; every run ended with 0 lost slots):**
 - With `check=none` (today's default since `rd-nocheck`), the link thread no longer spends 35 µs per MiB hashing every
   frame, so §3.6's 23-41% deficit for `32 KiB x 12` at 1-4 MiB largely disappears: `32 KiB x 12` beats TCP at 4-64 KiB
   and 1 MiB, trails by only 5% at 256 KiB, has zero credit stalls on LOG/FWD, and fits 64 connections inside the
-  default 64 MiB pool (a 5-node cluster uses ~37 connections/node = 37 MiB; an 8-node cluster with 56 connections uses
-  56 MiB). **Keep `32 KiB x 12` and `cluster.peer.rdma.pool_mb = 64` as the safe default for `auto` today.**
+  default 64 MiB pool. **Keep `32 KiB x 12` and `cluster.peer.rdma.pool_mb = 64` as the default for `auto`.**
+  (Correction, 2026-12-23: the counts that stood here, 37 connections per node with 5 nodes and 56 with 8, were too low.
+  Both ends dial, so there are up to two links per other server and kind: 64 with 5 nodes, 112 with 8. §4 "Shares" is
+  how the pool holds them.)
 - Do **not** switch uniformly to `64 KiB x 32` (4.0 MiB/conn): it costs 224 MiB for 56 connections (3.5x the default
   pool) for zero benefit on latency kinds (LOG, FWD, CHUNK).
 - When raising bulk rate caps (D11) or adding zero copy, adopt **per-kind window sizing out of the single 32 KiB slot
@@ -462,9 +464,42 @@ the pool at creation (`server/plrdma.h`: D data slots, K control slots, S send s
 its drain, and its credits are exactly the slots the peer posted for that QP. The default (32 KiB slots, 12 + 4
 receive and 16 send) is 1 MiB per connection, 64 connections in the 64 MiB pool; §3.6 measures what a larger window
 buys bulk frames. tsdbd's memlock need is the pool, plus the provider's queue and
-completion buffers per QP (56 QPs at 8 peers), plus io_uring's rings: it needs `LimitMEMLOCK=infinity` (or that sum
+completion buffers per QP (112 QPs at 7 peers), plus io_uring's rings: it needs `LimitMEMLOCK=infinity` (or that sum
 with headroom) in its systemd unit; with a lower limit it says so in one line and stays on TCP (`auto`) or refuses to
 start (`on`). Tests run with a pool of 1-2 MiB (§8).
+
+**Shares (2026-12-23): every link gets a place.** A server has two links per other server and data kind, one dialed by
+each end: FWD, FWDQ and the chunk kinds to every server, LOG, BULK and SNAP to those that share a volume with it, so up
+to `16 x (servers - 1)`. Until 0.13.0 the first links up took full windows until the pool was empty (after 56 to 64 links
+in 64 MiB, 39 in 256 MiB), and the rest were refused for as long as the first ones lived. That hit the kinds that come up
+last, LOG and BULK among them: in a 7-server cluster with `on` a 4+2 volume had no replication at all and the log filled
+with two lines per attempt, 20 attempts a second; with `auto` those links stayed on TCP and only a counter said so. Now the
+cluster thread tells the pool how many other servers there are, from every new copy of the metadata
+(`peerlink_rdma_expect`), and the pool divides its slots by the most links that can come, one more server's worth added
+as spare for connections that overlap while an old queue pair drains:
+
+- a connection gets the window its kind asks for while the shares of the links still missing stay free; else its share;
+  else the smallest window there is (2 data slots, the control slots, 2 send slots);
+- when servers join and the missing links no longer fit, the connections above the new share **shrink where they are**.
+  Nothing is said to the peer and no link goes down: a data slot whose bytes were read is not posted again and its credit
+  is not returned (`retire_rx`), and the send ring loses its tail once nothing in flight lies there (`shrink_tx`). An idle
+  link shrinks with its PINGs. A connection does not grow again before its next connect;
+- when even the smallest windows do not fit, one line names the pool size that would hold them.
+
+With the default 64 MiB pool (2,048 slots of 32 KiB) and all kinds, each link can count on:
+
+| servers | links per server, at most | data + send slots of a link, at least |
+|---:|---:|---:|
+| 3 | 32 | 12 + 16 (the full window) |
+| 5 | 64 | 9 + 12 |
+| 7 | 96 | 6 + 8 |
+| 8 | 112 | 5 + 7 |
+| 10 | 144 | 3 + 5 |
+| 17 | 256 | 2 + 2 (the most that fit) |
+
+Pools of 128 and 256 MiB have the same 2,048 slots, each two and four times as large; one of 1 GiB has 4,096 of 256 KiB.
+`test_plrdma` `share`, `shrink`, `grow`, `refused` (mutants `noshare noshrink shrinkcredit shrinklive oldquarter
+eagerredial sayall`); on hardware the `rdma-qperr` cells of the cluster gate, 5 servers with a 1 MiB pool and 7 with 4+2.
 
 **Flow control.** A SEND needs a posted receive at the peer. What happens to one that finds none depends on the
 fabric: on InfiniBand with `rnr_retry` 7 (infinite) and on rxe the NIC retries for ever, so a credit bug is a silent
@@ -612,7 +647,7 @@ per link in step 2. New keys (tsdbd_keys.h rows, docs/config.md):
 | `cluster.peer.rdma` | `--peer-rdma` | `auto` | `off`, `auto` (use where both ends can, else TCP), `on` (a data link that cannot upgrade ends; for tests and for operators who want to know) |
 | `cluster.peer.rdma.device` | `--peer-rdma-device` | the first active InfiniBand port | `mlx4_0:1`: device and port; a list for servers with more than one. Unset, only ports whose link layer is InfiniBand (`IBV_LINK_LAYER_INFINIBAND`) are taken: a RoCE or iWARP port (port 2 of the test servers' ConnectX-3 is 40GbE) is used only when named (D10) |
 | `cluster.peer.rdma.kinds` | `--peer-rdma-kinds` | `log,bulk,fwd,fwdq,snap,chunk,chunkb,chunkr` | the kinds that upgrade |
-| `cluster.peer.rdma.pool_mb` | `--peer-rdma-pool-mb` | 64 | registered memory per tsdbd and device, shared by its three peerlinks (§4) |
+| `cluster.peer.rdma.pool_mb` | `--peer-rdma-pool-mb` | 64 | registered memory per tsdbd and device, shared by its three peerlinks and divided by the links to come (§4 "Shares") |
 | `cluster.peer.rdma.sl` | `--peer-rdma-sl` | `0` | the InfiniBand service level of the QPs: one number, or `KIND=SL,...` (`log=1,bulk=2,snap=2`); effective only where the subnet manager maps SLs to VLs (§4 "Sharing the port", D13) |
 | `cluster.peer.rdma.retry_s` | `--peer-rdma-retry-s` | 600 | a link that settled on TCP after a failure (not a decline for `not_built`, `off` or `kind`) offers again after this long (§5.3) |
 | `cluster.peer.rdma.poll_us` | `--peer-rdma-poll-us` | 0 | busy poll before sleeping on completion events |
@@ -944,7 +979,7 @@ line rate either way; a pair of servers was not measured).
   provides `--setup` / `--teardown` for sudo/weekly-gate hosts with `rdma_rxe` (e.g. Ubuntu with `linux-modules-extra`;
   AlmaLinux 10 omits `rdma_rxe` and `siw`). `test_peerlink --rdma` (and its `rdma` case) and `test_cluster rdma` (in
   `CLUSTER_SCEN_3`, also runnable via `make test-rdma`) run over real verbs with `--peer-rdma on --peer-rdma-pool-mb 1`
-  (tsdbd scales slot geometry to 2 KiB slots for small 1-2 MiB pools so 32-64 connections fit inside an 8 MiB memlock
+  (tsdbd scales slot geometry to 2 KiB slots for small 1-2 MiB pools so 64-128 connections fit inside an 8 MiB memlock
   limit) and `TSDB_PLRDMA_TEST=rnr_retry=0` so any credit bug fails the QP loudly instead of hiding behind retries, then
   assert `tsdb cluster status` and `/metrics` confirm `rdma > 0`, `tcp == 0`, 0 fallbacks, 0 RNR retries and 0 QP errors.
   CI (`ubuntu-24.04`, Azure kernel) lacks `rdma_rxe` in its default kernel modules, so CI runs the fake transport and
@@ -1011,15 +1046,14 @@ line rate either way; a pair of servers was not measured).
 
 **Window-sizing resolution (closed in rd-hw, 2026-11-26; §3.7; per-kind sizing built):** with `check=none` (default since `rd-nocheck`),
 `32 KiB x 12` (1.0 MiB/conn, 384 KiB window) beats TCP at 4-64 KiB and 1 MiB, has 0 credit stalls on LOG/FWD, and fits
-64 connections inside the default `cluster.peer.rdma.pool_mb = 64` (so `auto` is safe with the current default).
+64 connections inside the default `cluster.peer.rdma.pool_mb = 64`.
 Uniform `64 KiB x 32` (4.0 MiB/conn, 224 MiB for 56 connections) is not recommended. For `64 <= pool_mb < 256`, tsdbd
 now uses per-kind window sizing from the single slot pool (`24+4+24` for `BULK`/`SNAP`/`CHUNKB`/`FWDQ`, versus pool
 defaults of `12+4+16` at 32 KiB slots for `64-127 MiB` and `16+4+16` at 64 KiB slots for `128-255 MiB` for
-`LOG`/`FWD`/`CHUNK`/`CHUNKR`; compact pools `< 64 MiB` keep uniform defaults). For `pool_mb >= 64`, the pool reserves
-headroom for `min_conns = 56` default-sized connections (an 8-node cluster) before granting larger windows — enforced
-atomically on both direct verbs and `rdma_cm` (via slot reservations held from OFFER/ACCEPT until QP creation) — so
-bulk links never starve latency links at the default 64 MiB pool; setting `pool_mb = 96` (32 KiB slots) or `192`
-(64 KiB slots) lets all 28 bulk links of an 8-node cluster take `24+4+24`. Server QPs also negotiate `IBV_SEND_INLINE`
+`LOG`/`FWD`/`CHUNK`/`CHUNKR`; compact pools `< 64 MiB` keep uniform defaults). A larger window is granted only while the
+shares of the links still to come stay free (§4 "Shares"; until the member list is known, room for `min_conns = 56`
+default-sized connections with `pool_mb >= 64`) — enforced atomically on both direct verbs and `rdma_cm` (via slot
+reservations held from OFFER/ACCEPT until QP creation). Server QPs also negotiate `IBV_SEND_INLINE`
 (`256 -> 128 -> 0`), poll up to 64 CQEs per `ibv_poll_cq` with short-circuiting and short-slot read bypass, filter
 non-CM verbs to `IBV_TRANSPORT_IB`, and prefer RoCEv2 IPv4-mapped GIDs via sysfs (note: on RoCE ports upgrading from
 pre-RoCEv2 GID-0 selection, mismatched peers fall back to TCP until both sides restart on the new version; native

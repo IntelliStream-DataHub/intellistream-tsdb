@@ -8,6 +8,8 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -117,9 +119,15 @@ uint32_t snapinst_get_progress(struct snapinst_progress *out, uint32_t cap)
     return n;
 }
 
-/* TSDB_REPLD_TEST=snapleftoversrace (test_cluster snapfence): a v<N>.snap without SNAPDONE is left 400 ms before
- * snap_leftovers runs, and one that is gone after that wait was removed by another thread meanwhile, which in
- * snap_leftovers (exists, then an open) is an I/O error: refused as it would be (review F1; mutant snapdropafter) */
+/* TSDB_REPLD_TEST=snapleftoversrace (test_cluster snapfence): a v<N>.snap without SNAPDONE is left for up to 10 s before
+ * snap_leftovers runs, and one that is gone within it was removed by another thread meanwhile, which in
+ * snap_leftovers (exists, then an open) is an I/O error: refused as it would be (review F1; mutant snapdropafter).
+ * The worker that would remove such a copy waits for this look first (snapinst_race_wait): with a fixed wait here alone
+ * the two missed each other on a loaded machine, and the planted bug went unseen. */
+#ifdef TSDB_TEST_HOOKS
+static atomic_bool race_seen; /* a leftovers run saw a copy that another thread may still remove */
+#endif
+
 static int leftovers_race(const char *root, uint32_t number)
 {
 #ifdef TSDB_TEST_HOOKS
@@ -132,8 +140,13 @@ static int leftovers_race(const char *root, uint32_t number)
     struct stat sb;
     if (lstat(snap, &sb) != 0 || lstat(done, &sb) == 0)
         return 0;
-    usleep(400000);
-    if (lstat(snap, &sb) == 0 || errno != ENOENT)
+    atomic_store(&race_seen, true);
+    int gone = 0;
+    for (int k = 0; k < 1000 && !gone; k++) {
+        usleep(10000);
+        gone = lstat(snap, &sb) != 0 && errno == ENOENT;
+    }
+    if (!gone)
         return 0;
     cvolfs_say("TEST: volume %" PRIu32 ": %s was removed by another thread during its leftovers (snapleftoversrace)",
                number, snap);
@@ -142,6 +155,17 @@ static int leftovers_race(const char *root, uint32_t number)
     (void)root;
     (void)number;
     return 0;
+#endif
+}
+
+void snapinst_race_wait(void)
+{
+#ifdef TSDB_TEST_HOOKS
+    const char *te = getenv("TSDB_REPLD_TEST");
+    if (!te || !strstr(te, "snapleftoversrace"))
+        return;
+    for (int k = 0; k < 1000 && !atomic_load(&race_seen); k++)
+        usleep(10000);
 #endif
 }
 

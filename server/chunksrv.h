@@ -405,6 +405,8 @@ enum {
     CS_MUT_NOREQCHECK = 8,   /* noreqcheck: a request's check is not compared */
     CS_MUT_NOOPMATCH = 9,    /* noopmatch: an answer goes to the call of its rid whatever its op */
     CS_MUT_NORESPCHECK = 10, /* norespcheck: an answer's check is not compared */
+    CS_MUT_NOGIVEUP = 11,    /* nogiveup: a call or a put waits on although its caller's work was given up (cur_abandon) */
+    CS_MUT_LISTNOGRACE = 12, /* listnograce: a clean-up's listing or delete waits its whole timeout for a dead link */
 };
 extern int chunksrv_mutant;
 extern _Atomic int chunksrv_test_put_delay_ms; /* tests: the first cell of every put waits this long (a slow disk) */

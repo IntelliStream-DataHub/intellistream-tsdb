@@ -13,25 +13,36 @@
 # moved) keepcap; noseal (no idle flush) idleseal; noinboxbound (an unbounded inbox) and nospill (every bulk file whole
 # in memory) backpressure; keepignorespeers (the keep bound ignores what the replicas acked) keepfloor; keepwritten (the
 # keep bound by the replicas' written ends: a replica out of the ISR with a COMMIT marker but not its file finds the link
-# gone) replicate (its knob fetchlate); stopnodepose (the stop leaves the leader in place) and lateclock (a new leader's
+# gone) replicate (its knob fetchhold); stopnodepose (the stop leaves the leader in place) and lateclock (a new leader's
 # NOW markers start only at its first SAVE as a writer) closegone; syncbyrep (a writer's SYNC answered only when the WAL
 # moved past the engine's last report) writersync (knobs syncbyhook, synclate); inboxwaitall (a full inbox's every
 # frame waits on the shared link) inboxshared; fastride (the cursor back on a resync only once sent_ms is old) rejoin;
-# nojoinhold (no commit point held for a learner close behind) rejoinsteady; inboxstarve (no inbox time after a tick
+# nojoinhold (no commit point held for a learner close behind) rejoinsteady (knob steadycommit); inboxstarve (no inbox time after a tick
 # while the next is due) rejoinslow; opennohold (a replica's core opens with its whole log durable, past a COMMIT
 # marker whose file it has not staged) reopenhold (knobs dropbulk, nofetch, syncpause, fetchlate); tickstretch (a late
 # tick dropped: the core's clock slower than the wall's under a slow catch-up step) tickwall (knob slowtick);
 # stepcurrentonly (catch-up steps only on ticks that are not late) rejoinlate (knob latetick); stallcatchup (a stop
 # of the whole process caught up in ticks and taken for the peers' silence) jointpause; demotestaleidx (a deposed
 # writer's index of record starts rebuilt over the entry its old engine pushed after demote cleared it: the cut of
-# its uncommitted tail stops the volume) deposetail (knob latebytes). Three are tsdbd's, read by
+# its uncommitted tail stops the volume) deposetail (knob latebytes); stampdeposed (a leader whose core follows a newer
+# epoch already sends its writer's bytes under that epoch until its demote) and appendanyleader (a replica takes an
+# APPEND from a member that does not lead its epoch) lateappend (knobs lateappend, oldsender); heldanyleader
+# (a write held below min_isr is answered once any record names enough members, a successor's too) forceheld;
+# heldanymember (... or an ISR in which force-leader has put a member that lacks the write) forcedown; heldnorecheck
+# (what is held is looked at again when a record comes, not when that member has got the write) forceback; heldearly
+# (... and also before the core has that record: told OK, and the next write is refused) minisr.
+# Three are tsdbd's, read by
 # it under the same name: nomoved (a write to a non-leader refused UNAVAILABLE, not MOVED) failover; deposemoved (a
 # write of unknown outcome on a deposed leader refused, not its connection closed, D12) writerdepose; leadnow (a read
 # admitted on the leader and held while it is deposed is checked against the lease only, and answered from the
 # replica engine its demotion reopened) readdepose. fencenosync (a FENCE_REPLY sent with the raised fence not in REPL)
-# fencecrash. One is the volume manager's (server/cvol.c,
+# fencecrash. Two are the volume manager's (server/cvol.c,
 # TSDB_CVOL_MUTANT, set to the same name): refusedsilent (a volume the server refused is left out of its heartbeat
-# report, not LOCAL_FAULT) refused. One is the engine's (src/replica.c, planted by tsdbd under the same name):
+# report, not LOCAL_FAULT) refused, and feedbymgr (the thread that opens volumes also hands new records to the open
+# ones: a long open keeps a leader's election from it) openfeed.
+# histdrop is the driver's (the oldest epoch of the log's history forgotten where the history outgrows REPL's slot)
+# manyepochs (knob histcap).
+# One is the engine's (src/replica.c, planted by tsdbd under the same name):
 # replicadropsfloor (a replica's flushed segments go once its floor passes them, the retention caps ignored) failoverkeep.
 # replaystartlog (a member reports its log start as its replay start, D17: the floor stays up to repl_retain_s back)
 # classfailover.
@@ -51,10 +62,19 @@
 # driver stopped: a FENCE meanwhile lost) snapfence; snapinstallstale (a copy at or below the log end installed, or
 # the volume closed for it) and snapservebeforeopen (an installed copy opened before REPLICA_OPEN) snapcatch;
 # snapkeepdiverged (DIVERGED carried into the fresh copy) snapdiverged; snapsetnodefer (a set change applied during an
-# install) addsnap; snapclosekeep (a removed replica's snapshot job left, its v1.snap with it) removesnap; after review: snapdropafter (a copy not installed removed by the worker after the volume went back:
+# install) addsnap; snapclosekeep (a removed replica's snapshot job left, its v1.snap with it) removesnap;
+# removeinst (the manager forgets a removed replica while its volume is out for an install: the new directory stays) removeinst;
+# unnamedonce (a volume that the push does not name is looked at once: kept then, it stays after a later removal) removeagain; after review: snapdropafter (a copy not installed removed by the worker after the volume went back:
 # the prepare's leftovers race it) and snapnofence (a copy below the receiver's fence installed) snapfence;
 # snapnoendafter (P not compared with the stopped driver's log end) snapcatch; snapdivlogend (a DIVERGED rebuild
-# compared with the log it replaces) snapdiverged; snapnoleftovers (no leftovers at prepare) snapkill; noenginepath
+# wants a copy above the log it replaces) snapdiverged; snapdivold (it takes one older than that log: an acknowledged
+# write lost) and snapdeadepoch (it asks a new leader with the epoch it stopped in) divergeack; snapnoheld (a leader below
+# min_isr cuts its snapshots below the commit point it holds back) and snapstopnostall (no stall timer for the transfer
+# of a stopped replica) divergeheld; snapsetfrozen (a stopped replica asks with the set it stopped with) divergeset;
+# stopfencemute and refusedfencemute (a replica that is stopped, or was refused at its open, with a fence above its leader's epoch does
+# not tell the leader, and fetches copies it may not install) divergefence and refusedfence;
+# minisrkept (the core keeps the min_isr it was opened with when a conversion changes it) minisrconv;
+# snapnoleftovers (no leftovers at prepare) snapkill; noenginepath
 # (cvol_install refuses a refused volume with no engine) snaprefused; installhbok (heartbeat reports OK instead of
 # RECOVERING during an install/reopen) snapcatch. A floor below
 # P cannot be planted: replfile_save refuses a floor lowered, and the core
@@ -85,6 +105,7 @@ table=(
     "noinboxbound|backpressure|the stalled replica held the leader's whole stream in its inbox"
     "nospill|backpressure|a replica received a part above the spill threshold into memory"
     "keepignorespeers|keepfloor|the leader keeps [0-9]+ WAL segments, not the 5 flushed ones a replica away has not acked"
+    "histdrop|manyepochs|the member away since the first of [0-9]+ epochs was not caught up from the log"
     "replicadropsfloor|failoverkeep|the replica away during the failover was told it needs a snapshot"
     "replaystartlog|classfailover|a class switch on the new leader waited more than 60 s"
     "fastride|rejoin|did not join the ISR again in 30 s"
@@ -95,7 +116,7 @@ table=(
     "stepcurrentonly|rejoinlate|did not join the ISR again in 30 s"
     "stallcatchup|jointpause|after a stop of every server the record of jp"
     "keepunanswered|failover|the killed old leader was still in the ISR of fo"
-    "promotenone|promoteslow|the record of ps moved past epoch|series pump1.flow in ps: error -11"
+    "promotenone|promoteslow|the record of ps moved past epoch|ps: not led by its preferred leader .* at epoch ([4-9]|[1-9][0-9]+),"
     "fencenosync|fencecrash|REPL holds fence [0-9]+ after it stopped at fence-saved-before-reply"
     "nomsgcheck|replflip|the last row did not reach replica"
     "nometarefuse|replmeta|the leader stopped taking writes under the hook|the last row did not reach replica|no metadata-only message was refused"
@@ -114,8 +135,15 @@ table=(
     "nomoved|failover|a write to a replica after the failover: .*not MOVED"
     "deposemoved|writerdepose|the write waiting for the commit point on the failed writer got"
     "leadnow|readdepose|held while it was deposed answered"
-    "refusedsilent|refused|the refused volume was not reported"
+    "refusedsilent|refused|the refused volume was not reported|but no Raft leader promoted for a fault \\(reason 4\\)"
+    "feedbymgr|openfeed|server 2 was made the leader of of1 and did not hear of it while it opened of2"
     "demotestaleidx|deposetail|the deposed writer back in the ISR once the links are back: the ISR of rs has 2 members"
+    "stampdeposed|lateappend|server [0-9]+, no longer the leader of la, sent a record under its successor's epoch"
+    "appendanyleader|lateappend|server [0-9]+ does not follow the leader of epoch [0-9]+: a row is not in its log"
+    "heldanyleader|forceheld|the replaced leader took its successor's ISR for its own: "
+    "heldanymember|forcedown|the leader being replaced took the forced replica for a holder of its write: "
+    "heldearly|minisr|a write once the replicas are back: "
+    "heldnorecheck|forceback|a held write is not answered 20 s after every member of the ISR could get it"
     "divergeisr|diverged|heartbeat never reported volume 1 LOCAL_FAULT"
     "snapnoverify|snapxfer|the copy with a flipped byte was not refused"
     "snapsamelink|snaplarge|a large insert of 2000000 rows during a snapshot: kinds 2 and 5 moved .* no more than one bucket"
@@ -135,20 +163,36 @@ table=(
     "snapkeepdiverged|snapdiverged|the rebuilt replica (stopped as DIVERGED again|joins the ISR)"
     "snapsetnodefer|addsnap|a set change applied on server [0-9]+ while it installed a snapshot"
     "snapclosekeep|removesnap|v1 or v1.snap 20 s after its removal"
+    "removeinst|removeinst|v1 or v1.snap 20 s after its removal"
+    "unnamedonce|removeagain|still has v1 20 s after its second removal"
     "snapdropafter|snapfence|the receiver neither installed with the raised fence nor refused the stale copy and joined|the refused copy was removed by the snapshot worker"
     "snapnoendafter|snapcatch|a replica in the ISR (installed a copy|took a copy at or below the log end its stopped driver)"
     "snapnofence|snapfence|the old leader's copy was installed on a receiver fenced at [0-9]+ above its epoch"
     "snapdivlogend|snapdiverged|the DIVERGED replica whose log reaches the leader's P (was not rebuilt|refused a copy as stale)"
+    "snapdivold|divergeack|an acknowledged write is gone: server [0-9]+ leads"
+    "snapdeadepoch|divergeack|every replica back in the ISR, A with a fresh copy"
+    "snapnoheld|divergeheld|every copy the leader offers ends before the log of the replica that diverged"
+    "snapstopnostall|divergeheld|the replica that diverged waits for a source that went silent"
+    "snapsetfrozen|divergeset|a replica that stopped before the replica set changed is not rebuilt"
+    "stopfencemute|divergefence|the replica fenced above its leader's epoch is not rebuilt"
+    "refusedfencemute|refusedfence|the replica fenced above its leader's epoch is not rebuilt"
+    "snaprefusedold|snaprefusedack|snaprefusedack: acknowledged write w is gone after leader died"
+    "minisrkept|minisrconv|a write after the conversion to two replicas, both in the ISR"
     "snapnoleftovers|snapkill|after the crash at snap-halfswap the receiver (fetched a copy again|still has)|the receiver restarted after its crash joins the ISR"
     "noenginepath|snaprefused|never installed a snapshot via no-engine path"
     "installhbok|snapcatch|STATUS did not report CL_HEALTH_RECOVERING"
-    "inboxwaitall|inboxshared|the healthy volume vd has [0-9]+ ISR members while va's inbox on n[0-9]+ is full"
+    "inboxwaitall|inboxshared|the healthy volume vd has [0-9]+ ISR members while v[a-d]'s inbox on n[0-9]+ is full"
     "downnocap|downbudget|downbudget: past repl_retain_down_gb budget, leader still keeps [0-9]+ WAL segments"
     "keepafterout|holdkeep|holdkeep: after META_OUT, leader still keeps [0-9]+ WAL segments"
     "fullafteradmit|full|full: refused row .* appeared"
     "youngleavebelow|youngscrub|left ISR below min_isr"
+    "promotekeepunstaged|promoteunstaged|promoteunstaged: volume did not become writable"
+    "idxoomignore|idxoom|idxoom: (acknowledged record 1024 was cut|server [0-9]+ did not refuse volume open|follower [0-9]+ did not fail-stop|leader [0-9]+ did not fail-stop)"
+    "idxreadignore|idxoom|idxoom: server [0-9]+ did not refuse volume open after index_log read error"
+    "promotefailedwriter|promotefail|promotefail: (healthy volume vb did not settle|failed volume va promoted)"
+    "ackstalepeer|ackstale|ackstale: late ACK of older epoch made leader unlink WAL segments"
 )
-export CRASHFS_SO=${CRASHFS_SO:-build/libcrashfs.so} TSDBD=${TSDBD:-build/tsdbd} TSDB_CLI=${TSDB_CLI:-build/tsdb} TSDB_TEST_ACK_MS=${TSDB_TEST_ACK_MS:-3}
+export CRASHFS_SO=${CRASHFS_SO:-build/libcrashfs.so} OUTAGEFS_LIB=${OUTAGEFS_LIB:-build/liboutagefs.so} TSDBD=${TSDBD:-build/tsdbd} TSDB_CLI=${TSDB_CLI:-build/tsdb} TSDB_TEST_ACK_MS=${TSDB_TEST_ACK_MS:-3}
 export TEST_CLUSTER=${TEST_CLUSTER:-$(dirname "$TSDBD")/test_cluster} # the same build as tsdbd (make tsan: build-tsan)
 row_of() { # the table's row of mutant $1 (empty when there is none)
     local e

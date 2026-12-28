@@ -186,7 +186,7 @@ static void test_disk_hang(void)
     printf("  a hung disk fills its own stage pool only\n");
 }
 
-enum { C1 = 5, C2 = 6, C3 = 7, C4 = 8, C5 = 9, C7 = 11 }; /* volumes of the tests below, each on its own disk */
+enum { C1 = 5, C2 = 6, C3 = 7, C4 = 8, C5 = 9, C7 = 11, C8 = 12 }; /* the volumes below, each on its own disk */
 
 /* A caller that waits for room gets it as soon as a job ends: it is queued long before its wait runs out (60 s; the
  * test waits for 20 s at most), and ends the wait with STAGEPOOL_QUEUED, not FULL. Mutant nosignal. */
@@ -324,6 +324,34 @@ static void test_full_cleared(void)
     printf("  a file that gets in clears the hold of a full pool\n");
 }
 
+/* A running job that stagepool_inflight looks at stays until it has looked: it may not leave the pool (the worker then
+ * runs its done and frees it) in the middle of the walk. The hook stands in that middle: it lets the job's run return,
+ * then gives the worker a second to go on, which it must not do. The second only gives a wrong pool the time to show
+ * itself; a right one passes however slow the machine is. Mutant activeunlocked. */
+static atomic_int walks;
+
+static void on_active(void)
+{
+    atomic_fetch_add(&walks, 1);
+    open_gate(C8, 1);
+    CHECK(wait_for(&ran_end[C8], 1, 30000));
+    CHECK(!wait_for(&finished[C8], 1, 1000)); /* the job left the pool while inflight looks at it */
+}
+
+static void test_inflight_holds(void)
+{
+    stagepool_test_config(1, 100, 4);
+    CHECK(put("/disk/h", C8, 16) == STAGEPOOL_QUEUED);
+    CHECK(wait_for(&ran[C8], 1, 30000)); /* running, held on its gate */
+    stagepool_test_on_active(on_active);
+    (void)stagepool_inflight(C8, "another.part"); /* what repld.c do_sync asks while the workers go on */
+    stagepool_test_on_active(NULL);
+    CHECK(atomic_load(&walks) == 1);
+    CHECK(wait_for(&finished[C8], 1, 30000));
+    stagepool_stop();
+    printf("  a running job stays while inflight looks at it\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && strcmp(argv[1], "--mutant") == 0) {
@@ -333,7 +361,8 @@ int main(int argc, char **argv)
         } MUT[] = {{"onepool", STAGEPOOL_MUT_ONEPOOL},         {"nosignal", STAGEPOOL_MUT_NOSIGNAL},
                    {"drainactive", STAGEPOOL_MUT_DRAINACTIVE}, {"nobytes", STAGEPOOL_MUT_NOBYTES},
                    {"nogive", STAGEPOOL_MUT_NOGIVE},           {"noexpire", STAGEPOOL_MUT_NOEXPIRE},
-                   {"noclear", STAGEPOOL_MUT_NOCLEAR}};
+                   {"noclear", STAGEPOOL_MUT_NOCLEAR},
+                   {"activeunlocked", STAGEPOOL_MUT_ACTIVEUNLOCKED}};
         int found = 0;
         for (size_t i = 0; i < sizeof MUT / sizeof *MUT; i++)
             if (strcmp(argv[2], MUT[i].name) == 0) {
@@ -352,6 +381,7 @@ int main(int argc, char **argv)
     test_bytes();
     test_full_hold();
     test_full_cleared();
+    test_inflight_holds();
     printf(failures ? "FAILED: %d checks\n" : "all tests passed\n", failures);
     return failures != 0;
 }

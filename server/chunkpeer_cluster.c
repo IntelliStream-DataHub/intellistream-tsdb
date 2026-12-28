@@ -784,7 +784,7 @@ static int cp_objlist_collect(void *arg, uint64_t max_version, cp_objlist_build_
         return TSDB_ERR_NOMEM;
 
     /* Post-snapshot leader, lease, epoch, and active-settle re-verification (r9-fill Round-3 follow-up + D10). */
-    bool still_ok = cvol_led(volume) && cluster_lease_valid();
+    bool still_ok = cvol_led_leased(volume);
     if (still_ok) {
         uint64_t post_sv = eccold_active_sv(e);
         if (post_sv != 0 && (max_version == 0 || post_sv < max_version))
@@ -848,11 +848,11 @@ static int cp_objlist_srv(void *arg, uint32_t volume, uint64_t max_version, bool
     if (!db)
         return TSDB_ERR_UNAVAILABLE;
 
-    /* Serve OBJLIST only from the volume's lease-holding leader (cvol_led && cluster_lease_valid) whose copy has
+    /* Serve OBJLIST only from the volume's lease-holding leader (cvol_led_leased) whose copy has
      * already adopted >= max_version (D10 barrier) and has no in-flight settle at stripe_version < max_version.
      * Repeat the leader + lease + version check after db_snapshot so a deposition racing with db_snapshot can never
      * serve an incomplete list. */
-    if (!cvol_led(volume) || !cluster_lease_valid()) {
+    if (!cvol_led_leased(volume)) {
         chunkpeer_objlist_cache_invalidate_vol(volume);
         return TSDB_ERR_UNAVAILABLE;
     }
@@ -997,7 +997,7 @@ static int cp_gcpending_srv(void *arg, uint32_t volume, uint8_t (**oids_out)[16]
     tsdb *db = atomic_load_explicit(&G_db, memory_order_acquire);
     if (!db)
         return TSDB_ERR_UNAVAILABLE;
-    if (!cvol_led(volume) || !cluster_lease_valid())
+    if (!cvol_led_leased(volume))
         return TSDB_ERR_UNAVAILABLE;
     const struct cluster_copy *c = cluster_copy_get();
     if (!c)
@@ -1043,7 +1043,7 @@ static int cp_damaged_srv(void *arg, uint32_t peer, uint32_t volume, const uint8
     tsdb *db = atomic_load_explicit(&G_db, memory_order_acquire);
     if (!db)
         return TSDB_ERR_UNAVAILABLE;
-    if (!cvol_led(volume) || !cluster_lease_valid())
+    if (!cvol_led_leased(volume))
         return TSDB_ERR_UNAVAILABLE;
     const struct cluster_copy *c = cluster_copy_get();
     if (!c)
@@ -1369,7 +1369,7 @@ static int cp_repair_lookup_live(void *arg, uint32_t volume, const uint8_t oid[1
     (void)arg;
     memset(out, 0, sizeof *out);
     tsdb *db = atomic_load_explicit(&G_db, memory_order_acquire);
-    if (!db || !cvol_led(volume) || !cluster_lease_valid())
+    if (!db || !cvol_led_leased(volume))
         return TSDB_ERR_UNAVAILABLE;
     eng *e = tsdb_cvol_ref(db, volume);
     if (!e)
@@ -1426,7 +1426,7 @@ static int cp_repair_vol_view(void *arg, uint32_t volume, struct chunkrepair_vol
 {
     (void)arg;
     memset(out, 0, sizeof *out);
-    if (!cvol_led(volume) || !cluster_lease_valid())
+    if (!cvol_led_leased(volume))
         return TSDB_ERR_UNAVAILABLE;
     uint64_t le = 0;
     if (repld_leading(volume, &le) != 1 || le == 0)
@@ -1481,7 +1481,7 @@ static int cp_repair_check_and_put(void *arg, uint32_t node, const struct cs_put
      * prevented from resurrecting the chunk by the chunk server's atomic replace_only check under st->mu at open and
      * right before renameat (D9). */
     if (!skip_live_check) {
-        if (!cvol_led(m->volume) || !cluster_lease_valid())
+        if (!cvol_led_leased(m->volume))
             return TSDB_ERR_UNAVAILABLE;
         eng *e = tsdb_cvol_ref(db, m->volume);
         if (!e)
@@ -2113,7 +2113,7 @@ static void publish_live_objs(uint32_t only_vol)
     uint32_t nreps = 0;
     for (uint32_t i = 0; i < ntodo; i++) {
         uint64_t le = 0;
-        if (cvol_lead(todo[i].volume, &le) != 1 || le != todo[i].epoch || !cluster_lease_valid())
+        if (!cvol_lead_leased(todo[i].volume, &le) || le != todo[i].epoch)
             continue;
         eng *e = tsdb_cvol_ref(db, todo[i].volume);
         if (!e)
@@ -2139,7 +2139,7 @@ static void publish_live_objs(uint32_t only_vol)
         }
         /* Re-verify leadership, epoch, and stripe_version after scan. */
         uint64_t le2 = 0;
-        if (cvol_lead(todo[i].volume, &le2) != 1 || le2 != todo[i].epoch || !cluster_lease_valid()) {
+        if (!cvol_lead_leased(todo[i].volume, &le2) || le2 != todo[i].epoch) {
             tsdb_cvol_unref(&e);
             continue;
         }
@@ -2289,6 +2289,7 @@ static struct {
     pthread_cond_t cv;
     pthread_t thr;
     bool started, stop;
+    bool ended; /* conv_main is about to return: a stop waits for it on cv (conv_stop) */
     struct conv_req reqs[CONV_REQ_MAX];
     uint32_t nreqs;
 } CONV = {.mu = PTHREAD_MUTEX_INITIALIZER};
@@ -2409,7 +2410,7 @@ static bool conv_req_still_valid(const struct conv_req *req, uint8_t *k_out, uin
     if (cluster_versions_mixed())
         return false;
     uint64_t le = 0;
-    if (cvol_lead(req->volume, &le) != 1 || le != req->epoch || !cluster_lease_valid())
+    if (!cvol_lead_leased(req->volume, &le) || le != req->epoch)
         return false;
     const struct cluster_copy *c = cluster_copy_get();
     if (!c)
@@ -2584,6 +2585,8 @@ static void *conv_main(void *arg)
         while (!CONV.stop && CONV.nreqs == 0)
             pthread_cond_wait(&CONV.cv, &CONV.mu);
         if (CONV.stop) {
+            CONV.ended = true;
+            pthread_cond_broadcast(&CONV.cv);
             pthread_mutex_unlock(&CONV.mu);
             break;
         }
@@ -3136,6 +3139,7 @@ int sfill_cluster_start(struct tsdb *db, const char *state_dir)
     pthread_mutex_lock(&CONV.mu);
     tsdb_cond_init_mono(&CONV.cv);
     CONV.stop = false;
+    CONV.ended = false;
     CONV.nreqs = 0;
     pthread_mutex_unlock(&CONV.mu);
     if (pthread_create(&CONV.thr, NULL, conv_main, NULL) == 0) {
@@ -3150,25 +3154,49 @@ int sfill_cluster_start(struct tsdb *db, const char *state_dir)
     return 0;
 }
 
+/* Ends the conversion's worker. A step (eng_reencode, eng_unsettle_key) appends a marker and waits for the commit point with
+ * no deadline, and the worker looks at `stop` only between two steps. The cluster thread is gone by now, so the ISR changes no
+ * more: with the other replicas gone too (a whole cluster shut down) the commit point never comes, and a plain join hung
+ * the server. A step gets CONV_STOP_GRACE_MS to end by itself, as nearly all do; then the leaders' engines are deposed again
+ * and again, as repld_stop does a little later anyway, and the wait answers INDETERMINATE. That is safe: the marker is in the
+ * log, the next leader commits or cuts it, and the Raft leader sends the work again. */
+#define CONV_STOP_GRACE_MS 1000
+static void conv_stop(void)
+{
+    pthread_mutex_lock(&CONV.mu);
+    if (!CONV.started) {
+        pthread_mutex_unlock(&CONV.mu);
+        return;
+    }
+    CONV.stop = true;
+    pthread_cond_broadcast(&CONV.cv);
+    bool said = false;
+    while (!CONV.ended) {
+        if (tsdb_cond_timedwait_ms(&CONV.cv, &CONV.mu, said ? 20 : CONV_STOP_GRACE_MS) != ETIMEDOUT ||
+            chunkpeer_mutant == CP_MUT_CONVSTOP)
+            continue;
+        pthread_mutex_unlock(&CONV.mu);
+        if (!said)
+            fprintf(stderr, "tsdbd: a conversion's step has not ended %d ms into the stop: no longer waiting for its replicas "
+                            "(the conversion goes on once the cluster is up again)\n", CONV_STOP_GRACE_MS);
+        said = true;
+        repld_end_waits();
+        pthread_mutex_lock(&CONV.mu);
+    }
+    pthread_mutex_unlock(&CONV.mu);
+    pthread_join(CONV.thr, NULL);
+    pthread_cond_destroy(&CONV.cv);
+    pthread_mutex_lock(&CONV.mu);
+    CONV.started = false;
+    CONV.nreqs = 0;
+    pthread_mutex_unlock(&CONV.mu);
+}
+
 void sfill_cluster_stop(void)
 {
     if (!SF.started)
         return;
-    pthread_mutex_lock(&CONV.mu);
-    bool cstarted = CONV.started;
-    if (cstarted) {
-        CONV.stop = true;
-        pthread_cond_signal(&CONV.cv);
-    }
-    pthread_mutex_unlock(&CONV.mu);
-    if (cstarted) {
-        pthread_join(CONV.thr, NULL);
-        pthread_cond_destroy(&CONV.cv);
-        pthread_mutex_lock(&CONV.mu);
-        CONV.started = false;
-        CONV.nreqs = 0;
-        pthread_mutex_unlock(&CONV.mu);
-    }
+    conv_stop();
     disks_set_reconcile_kick(NULL);
     pthread_mutex_lock(&SF.mu);
     SF.stop = true;

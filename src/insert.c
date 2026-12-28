@@ -713,12 +713,11 @@ static int parts_publish_ex(eng *db, part **ps, size_t n, struct jr_staged *stag
         db_add_parts(db, ps, n); /* published (clears pub_active): whatever happens to MANIFEST, do not discard */
     } else {
         db_pub_end(db);
-        if (eng_jr(db)) {
-            /* a leader: the COMMIT marker is committed, so the replicas list these files; a leader without them would
-             * answer otherwise, and a later COMMIT's `done` would pass this one for good (an ex-leader reopened as a
-             * replica skips it). Only a reopen, which takes the log from the replicas, is safe: fail-stop. */
-            eng_fail(db, "a publish after its committed COMMIT marker", rc == TSDB_ERR_ABANDONED ? ECANCELED : EIO);
-        }
+        /* a leader: the COMMIT marker is committed, so the replicas list these files; a leader without them would
+         * answer otherwise, and a later COMMIT's `done` would pass this one for good (an ex-leader reopened as a
+         * replica skips it). Fail-stop, and the outcome is unknown to the client: the write will be there after a
+         * failover. */
+        rc = leader_marked(db, rc, "a publish after its committed COMMIT marker");
     }
     pthread_mutex_unlock(&db->publish_lock);
     if (rc == 0 && do_manifest)
@@ -752,6 +751,7 @@ struct jr_p2_job {
     bool done;
     bool retry;
     bool become_leader;
+    uint64_t owed; /* what this job's answer waits for (leader_owe), when another thread committed it */
     pthread_cond_t cv;
 };
 
@@ -775,6 +775,16 @@ void jr_p2_group_free(struct jr_p2_group *g)
         return;
     pthread_mutex_destroy(&g->mu);
     free(g);
+}
+
+size_t jr_p2_test_queued(struct jr_p2_group *g)
+{
+    size_t n = 0;
+    pthread_mutex_lock(&g->mu);
+    for (const struct jr_p2_job *j = g->head; j; j = j->next)
+        n++;
+    pthread_mutex_unlock(&g->mu);
+    return n;
 }
 
 /* Executes one Phase 2 group commit for `first` plus any queued waiters in `g` (up to P2_MAX_JOBS / P2_MAX_PARTS).
@@ -923,9 +933,13 @@ static void p2_run_batch(eng *db, struct jr_p2_group *g, struct jr_p2_job *first
     if (published)
         manifest_publish(db); /* once for the entire committed batch, outside jr_serial */
 
+    /* The marker was this thread's, the answers are the jobs' own: each waits for it on its own thread (leader_answer) */
+    const uint64_t owed = leader_owed_take(db);
+
     /* Wake all waiters and hand off leadership baton if more jobs arrived while we ran. */
     pthread_mutex_lock(&g->mu);
     for (size_t i = 0; i < nj; i++) {
+        jobs[i]->owed = eng_test_mutant == MUT_LEADER_BATCH_ANSWER && jobs[i] != first ? 0 : owed;
         if (!jobs[i]->retry)
             jobs[i]->rc = rc;
         jobs[i]->done = true;
@@ -1033,6 +1047,8 @@ int insert_rows_leader_parallel_ex(eng *db, int type, const uint32_t *series, ui
         lw_fence_free(&job.fence); /* free __thread fence table on the owning thread */
         rc = job.rc;
         retry = job.retry;
+        if (rc == 0 && !retry && job.owed)
+            leader_owe(db, job.owed);
     } else {
         /* Fallback when p2_grp is absent or insert spans > P2_MAX_PARTS partitions. */
         lw_fence f;
@@ -1136,8 +1152,11 @@ int insert_rows_ex(eng *db, int type, const uint32_t *series, uint32_t cs, const
         rc = TSDB_ERR_NOMEM;
     for (size_t i = 0; rc == 0 && i < mine.n; i++)
         partitions[i] = mine.p[i]->partition;
-    if (rc == 0)
+    if (rc == 0) {
+        feed_write_arm(wal_seq == 0); /* a direct commit, not the flush its thread may have run first (feedlog.h) */
         rc = parts_publish(db, mine.p, mine.n);
+        feed_write_arm(false);
+    }
     if (fence) /* published (newer small writes win from now on) or failed */
         lw_leave(db, fence);
     cls_thaw(db, held); /* before waiting for merges: the merge thread may be switching */

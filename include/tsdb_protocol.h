@@ -332,13 +332,60 @@
  *   SUMMARY_RULE_LIST (68)      u32 vol -> u32 count, count x {u64 id, u32 vol, u32 sel_kind, u32 flags, u32 pat_len,
  *                               i64 summarize_after_ms, i64 interval_ms, u8 pat[pat_len]}.
  *                               Requires TSDB_RIGHT_READ on `all`.
+ *
+ * Version 18: value filters, first and last per bucket, resampling (tsdb_value_filter, tsdb_first_last_bucket and
+ *   tsdb_query_resample in tsdb.h have the rules). TSDB_PROTOCOL_MIN stays 16: a client sends the forms below only to a
+ *   server whose HELLO says 18 or more; an older server, or a connection that said less than 18, gets TSDB_ERR_INVALID.
+ *   A filter record (TSDB_FILTER_WIRE_REC = 17 bytes): u8 kind (1: f64 min, f64 max; 2: i64 min, i64 max), both ends
+ *     inclusive. Kind 0 is not sent: a request without a filter has no record.
+ *   QUERY_RAW, QUERY_VALUES     the record after the optional u8 order, u64 limit (so 50 bytes in all).
+ *   QUERY_LTTB                  the record after the optional u8 order, u64 limit (58 bytes in all).
+ *   QUERY_BUCKETS & QUERY_BOUNDS two more bits of the optional `fields` byte: TSDB_QFIELDS_FIRST_LAST (4), each bucket of
+ *                               the reply carries i64 first_ts, i64 last_ts, f64 first, f64 last, i64 ifirst, i64 ilast
+ *                               after its 64 bytes (TSDB_FIRST_LAST_ROW bytes per bucket; not together with TSDB_SPREAD);
+ *                               TSDB_QFIELDS_FILTER (8), a filter record follows the fields byte.
+ *   QUERY_RESAMPLE (69)         u64 series, i64 start, i64 end, i64 step_ms, u8 method (tsdb_resample_method), u8 order,
+ *                               u8 flags (TSDB_RESAMPLE_F_APPROX), u8 0, i64 max_gap_ms, u64 limit
+ *                               -> chunks as QUERY_VALUES: a row for every time of the grid, nulls included. Their type is
+ *                               the series' for PREVIOUS and NEAREST and float64 for the other methods.
+ *                               Requires TSDB_RIGHT_READ on the series.
+ *   QUERY_MULTI                 takes the forms above in its template, and op QUERY_RESAMPLE (TSDB_MULTI_PER_INTERVAL:
+ *                               the steps; TSDB_MULTI_WIRE_APPROX as for QUERY_TWA).
+ *   FEED_SUBSCRIBE (40)         the change feed (tsdb_feed_open in tsdb.h has the rules): u32 flags (TSDB_FEED_FROM_OLDEST),
+ *                               u32 nvolumes (0: every volume), u32 nids, u32 nselectors, u32 ncursors, u32 0, then
+ *                               ncursors x {u64 feed_id, u64 event, u32 check, u32 volume}, nids x u64 series,
+ *                               nvolumes x u32 volume, nselectors x {u8 kind (TSDB_FEED_SEL_*), u8 0, u16 len, bytes}
+ *                               -> frames until the stream ends. A frame with status 0 is one event; the first other
+ *                               status is the last frame: TSDB_ERR_STOPPED after CANCEL, TSDB_ERR_AUTH when the user was
+ *                               dropped, TSDB_ERR_UNAVAILABLE when the server stops, TSDB_ERR_NOMEM when it carries
+ *                               --feed-streams streams already, or the last volume's END status.
+ *                               An event: TSDB_FEED_WIRE_EVENT = 56 bytes: u8 kind, u8 origin, u8 value_type, u8 series_flags
+ *                               (of its series, as SERIES_FLAGS has them; 0 without one), u32 volume,
+ *                               u32 check, i32 status (END), u64 feed_id, u64 event, u64 group_last, i64 commit_ms,
+ *                               u64 series; then by kind:
+ *                                 ROWS       a chunk as QUERY_VALUES sends: u8 1, u8 type, u8 flags (TSDB_VALID), u8 0, u32 n,
+ *                                            n x i64 ts, n values of the type's width, the bitmap when TSDB_VALID
+ *                                 DELETE     i64 start, i64 end
+ *                                 RETENTION  i64 limit_ms (series 0: the volume's default)
+ *                                 DROP       i64 end
+ *                                 END        nothing
+ *                                 SERIES (6) the series' name (to the end of the frame), its type in value_type. Sent before
+ *                                            an event of a series the stream has not named, and again whenever the server likes
+ *                                 POS (8)    nothing: every event of `volume` up to `event` that the selection takes was
+ *                                            sent. First of all, then once a second while it moves and every 5 s when all is quiet
+ *                               One request on a connection: what is sent behind it waits until the stream ends.
+ *                               TSDB_RIGHT_READ on every id asked for (else the request is TSDB_ERR_DENIED), and events of
+ *                               series the user may not read are left out. Rights are looked at again as they change.
+ *   FEED_INFO (41)              (nothing) -> u32 n, u32 0, n x TSDB_FEED_INFO_REC = 72 bytes: u32 volume, u32 on, u64 feed_id,
+ *                               u64 floor_event, u64 last_event, u32 retention_s, u32 min_free_pct, u64 max_bytes,
+ *                               u64 retained_segments, u64 retained_bytes, u64 0. Any user who logged in.
  */
 #ifndef TSDB_PROTOCOL_H
 #define TSDB_PROTOCOL_H
 
 #include <stdint.h>
 
-#define TSDB_PROTOCOL_VERSION 17
+#define TSDB_PROTOCOL_VERSION 18
 #define TSDB_PROTOCOL_MIN 16 /* v0.12.0 breaking protocol (SERIES_CREATE flags, TSDB_COUNTER, TSDB_IDEMP); v17 adds lossy */
 #define TSDB_DEFAULT_PORT 7070
 #define TSDB_MAX_FRAME (256u << 20)
@@ -387,6 +434,8 @@
     X(REVOKE, 37, revoke)                                  \
     X(USER_LIST, 38, user_list)                            \
     X(QUERY_LATEST, 39, query_latest)                      \
+    X(FEED_SUBSCRIBE, 40, feed_subscribe)                  \
+    X(FEED_INFO, 41, feed_info)                            \
     X(STATS_SERIES, 46, stats_series)                      \
     X(STATS_TENANTS, 47, stats_tenants)                    \
     X(TOPOLOGY, 48, topology)                              \
@@ -409,7 +458,8 @@
     X(SERIES_SUMMARY_GET, 65, series_summary_get)          \
     X(SUMMARY_RULE_ADD, 66, summary_rule_add)              \
     X(SUMMARY_RULE_DROP, 67, summary_rule_drop)            \
-    X(SUMMARY_RULE_LIST, 68, summary_rule_list)
+    X(SUMMARY_RULE_LIST, 68, summary_rule_list)            \
+    X(QUERY_RESAMPLE, 69, query_resample)
 
 #define TSDB_OP_ENUM_(name, num, metric) TSDB_OP_##name = num,
 enum { TSDB_OP_REPLY = 0, TSDB_OPS(TSDB_OP_ENUM_) };
@@ -469,7 +519,22 @@ enum { TSDB_ROLE_NONE = 0, TSDB_ROLE_OWNER = 1, TSDB_ROLE_STANDBY = 2, TSDB_ROLE
 #define TSDB_BUCKET_ROW 64 /* bytes per bucket in a QUERY_BUCKETS reply */
 #define TSDB_SPREAD 1       /* QUERY_BUCKETS/QUERY_BOUNDS fields: the spread follows each bucket (version 8) */
 #define TSDB_QFIELDS_APPROX 2u /* QUERY_BUCKETS/QUERY_BOUNDS fields: TSDB_QOPT_APPROXIMATE (version 17) */
+#define TSDB_QFIELDS_FIRST_LAST 4u /* first and last follow each bucket (version 18; not with TSDB_SPREAD) */
+#define TSDB_QFIELDS_FILTER 8u /* a filter record follows the fields byte (version 18) */
 #define TSDB_SPREAD_ROW 104 /* bytes per bucket in a reply with TSDB_SPREAD */
+#define TSDB_FIRST_LAST_ROW 112 /* bytes per bucket in a reply with TSDB_QFIELDS_FIRST_LAST */
+#define TSDB_FILTER_WIRE_REC 17 /* u8 kind, then min and max as f64 or i64 (version 18) */
+#define TSDB_FEED_WIRE_HEADER 24 /* bytes of a FEED_SUBSCRIBE request before its lists */
+#define TSDB_FEED_WIRE_CURSOR 24
+#define TSDB_FEED_WIRE_EVENT 56  /* bytes of an event before what its kind adds */
+#define TSDB_FEED_INFO_REC 72
+#define TSDB_FEED_WIRE_SERIES 6  /* event kinds of the wire beside tsdb_feed_event's */
+#define TSDB_FEED_WIRE_POS 8
+#define TSDB_FEED_MAX_IDS (1u << 20)
+#define TSDB_FEED_MAX_SELECTORS 1024
+#define TSDB_FEED_MAX_PATTERN 1024
+#define TSDB_RESAMPLE_LEN 52 /* bytes of a QUERY_RESAMPLE request */
+#define TSDB_RESAMPLE_F_APPROX 1u /* QUERY_RESAMPLE p[34]: TSDB_QOPT_APPROXIMATE */
 
 #define TSDB_TWA_HEADER 60 /* bytes of a QUERY_TWA request before the bounds */
 #define TSDB_TWA_F_APPROX 1u /* QUERY_TWA p[27]: TSDB_QOPT_APPROXIMATE (version 17) */

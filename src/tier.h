@@ -102,6 +102,7 @@ typedef struct tier {
      * TSDB_TEST_TIER grace override flag */
     bool from_tiers;
     bool read_only;
+    bool fsync; /* the database's option: what the tier worker reads of TIERS is settled first (ondisk.h), or not */
     uint8_t db_id[16];
     tiers_view tview;
     int tiers_to_be[TIERS_STORES_MAX]; /* TIERS store index -> backend slot index (-1 when REMOVED at open) */

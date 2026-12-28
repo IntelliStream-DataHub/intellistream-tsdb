@@ -75,6 +75,7 @@
 #include <ftw.h>
 #include <inttypes.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -115,6 +116,31 @@ static int is_coord[N];      /* server i runs --role coordinator: no --dir, no v
 static uint32_t ids[N];     /* member id of server i (0 until it is a member) */
 static int log_mark[N];     /* lines of server i's log (appended across restarts) before its current start */
 static int log_count(int i, const char *needle);
+
+/* The last LOG_TAIL lines of every server's log, for the report of a failure: the runs of the gate have a scratch
+ * directory that goes with the run, and the logs with it (a leader that moved in `forward`, 2026-12-24, left nothing
+ * that said why). */
+static void print_log_tails(void)
+{
+    enum { LOG_TAIL = 40, LOG_LINE = 400 };
+    static char ring[LOG_TAIL][LOG_LINE];
+    for (int i = 0; i < N; i++) {
+        char path[PATH_MAX + 96];
+        snprintf(path, sizeof path, "%s/n%d.log", base, i);
+        FILE *fp = fopen(path, "r");
+        if (!fp)
+            continue;
+        unsigned n = 0;
+        while (fgets(ring[n % LOG_TAIL], LOG_LINE, fp))
+            n++;
+        fclose(fp);
+        fprintf(stderr, "  -- server %d's log, the last %u of %u lines:\n", i, n < LOG_TAIL ? n : LOG_TAIL, n);
+        for (unsigned k = n < LOG_TAIL ? 0 : n - LOG_TAIL; k < n; k++) {
+            const char *ln = ring[k % LOG_TAIL];
+            fprintf(stderr, "  n%d| %.*s\n", i, (int)strcspn(ln, "\n"), ln);
+        }
+    }
+}
 
 static void die(const char *fmt, ...)
 {
@@ -157,6 +183,7 @@ static void die(const char *fmt, ...)
                 if (system(cmd) != 0)
                     fprintf(stderr, "  (no status)\n");
             }
+        print_log_tails();
     }
     for (int i = 0; i < N; i++)
         if (pids[i] > 0)
@@ -382,6 +409,14 @@ static pid_t spawn_server(int i, char *pf, size_t pfn)
             setenv("TSDB_CLUSTER_TEST", envs[i], 1);
         else
             unsetenv("TSDB_CLUSTER_TEST");
+        /* TC_SLOW_OPEN_MS=1500 in the environment: every server but the first opens each volume that much late (where
+         * the scenario does not say so itself), so the lead of a fresh volume moves while it is set up (await_led) */
+        const char *slow = getenv("TC_SLOW_OPEN_MS");
+        if (slow && i && !(envs[i] && strstr(envs[i], "slow_open_ms"))) {
+            char late[PATH_MAX + 200];
+            snprintf(late, sizeof late, "%s%sslow_open_ms=%s", envs[i] ? envs[i] : "", envs[i] ? "," : "", slow);
+            setenv("TSDB_CLUSTER_TEST", late, 1);
+        }
         char penvbuf[PATH_MAX * 2 + 256];
         snprintf(penvbuf, sizeof penvbuf, "%s", penv[i] ? penv[i] : "");
         for (char *t = strtok(penvbuf, " "); t; t = strtok(NULL, " ")) {
@@ -600,6 +635,26 @@ static void stop(int i, int sig)
     pids[i] = 0;
 }
 
+/* Kills servers a and b at one moment: both are signalled before either is waited for. For a volume's leader and the
+ * other member of its ISR, when the test wants nobody left to lead. Two stop() calls wait for the end of the first
+ * before they signal the second, and the end of a killed process may take long (a sanitizer build on a loaded machine:
+ * 10 s, ecgc 2026-12-25). The second was then promoted meanwhile, as it should, took the cut-off replica back into the
+ * ISR, and the force-leader the test was about was refused. */
+static void kill_two(int a, int b)
+{
+    const int two[2] = {a, b};
+    for (int k = 0; k < 2; k++)
+        signal_child(pids[two[k]], SIGKILL); /* a paused process dies of it as well */
+    for (int k = 0; k < 2; k++) {
+        const int i = two[k];
+        int status;
+        if (waitpid(pids[i], &status, 0) != pids[i])
+            die("waitpid %d: %s", (int)pids[i], strerror(errno));
+        pids[i] = 0;
+        stopped[i] = 0;
+    }
+}
+
 /* waits up to ms for server i to exit on its own: its exit status (128 + signal), or -1 when it did not */
 static int await_exit(int i, int ms)
 {
@@ -636,7 +691,10 @@ static int log_has(int i, const char *needle)
 
 static uint32_t isr_of(int via, const char *name, uint64_t *version);
 static void await_isr(int via, const char *name, uint32_t n, int ms, const char *what);
+static void await_led(int via, const char *name, uint32_t n, int ms, struct meta_volume *v);
+static void touch_file(const char *path);
 static uint64_t tr_count(int i, int which);
+static void tr_base_take(void);
 
 /* stops every live server in parallel (SIGTERM, status 0) and starts a new scenario in its own directory */
 static void stop_all(void)
@@ -811,6 +869,15 @@ static int p_leader_self(const struct view *v, void *a)
     (void)a;
     return v->st.mode == CLUSTER_MODE_CORE && v->st.role == RAFT_LEADER && v->st.leader == v->st.self &&
            v->m.initialised;
+}
+
+static int p_leader_peer_ready(const struct view *v, void *a)
+{
+    const char *want_peer = a;
+    if (!want_peer || v->st.stale || !p_leader_self(v, NULL))
+        return 0;
+    const struct meta_member *mb = meta_member(&v->m, v->st.self);
+    return mb && mb->state == META_UP && strcmp(mb->peer, want_peer) == 0;
 }
 
 static int p_voters(const struct view *v, void *a)
@@ -1725,6 +1792,19 @@ static int crashpt_child(void)
     crash_point(CP_SERVING);
     return 5; /* the point did not fire */
 }
+/* Two processes armed with one "@!" file, passing the point at the same time (the parent lets them go together): one ends
+ * there, the other finds the file gone and returns. */
+static int crashpt_once_child(const char *spec, const char *go)
+{
+    setenv("TSDB_CRASH_AT", spec, 1);
+    crash_point(CP_CLUSTER_STARTED); /* another point: it arms, and must not take the file */
+    struct stat st;
+    for (uint64_t t0 = now_ms(); stat(go, &st) != 0;)
+        if (now_ms() - t0 > 20000)
+            return 4;
+    crash_point(CP_SERVING);
+    return 5;
+}
 static int crashpt_long_child(void)
 {
     char big[600];
@@ -1760,6 +1840,44 @@ static void scen_exitthreads(void)
             "report at exit)",
             st, CRASH_EXIT_STATUS);
     printf("  a crash point ends with %d beside a finished thread nobody joined\n", CRASH_EXIT_STATUS);
+
+    int twice = 0;
+    for (int round = 0; round < 20; round++) {
+        char file[PATH_MAX + 64], go[PATH_MAX + 64], spec[PATH_MAX + 96];
+        snprintf(file, sizeof file, "%s/crash_once", base);
+        snprintf(go, sizeof go, "%s/crash_go", base);
+        snprintf(spec, sizeof spec, "serving:1@!%s", file);
+        unlink(go);
+        touch_file(file);
+        pid_t p[2];
+        for (int k = 0; k < 2; k++) {
+            if ((p[k] = fork()) < 0)
+                die("fork: %s", strerror(errno));
+            if (p[k] == 0) {
+                execl(self, self, "crashpt-once-child", spec, go, (char *)NULL);
+                _exit(127);
+            }
+        }
+        usleep(20000);
+        touch_file(go);
+        int ended = 0, went_on = 0;
+        for (int k = 0; k < 2; k++) {
+            int s = -1;
+            if (waitpid(p[k], &s, 0) != p[k])
+                die("waitpid: %s", strerror(errno));
+            ended += WIFEXITED(s) && WEXITSTATUS(s) == CRASH_EXIT_STATUS;
+            went_on += WIFEXITED(s) && WEXITSTATUS(s) == 5;
+        }
+        if (ended + went_on != 2 || ended == 0)
+            die("two processes armed with one \"@!\" file: %d ended at the point and %d went on", ended, went_on);
+        twice += ended == 2;
+        if (access(file, F_OK) == 0)
+            die("the crash left its \"@!\" file behind");
+        unlink(go);
+    }
+    if (twice)
+        die("in %d of 20 rounds both processes armed with one \"@!\" file ended at the point", twice);
+    printf("  a crash point armed with \"@!FILE\" in two processes ends one of them, 20 times of 20\n");
 
     /* SEC-03: a long TSDB_CRASH_AT value must clamp say() output to its stack buffer (no stack over-read) */
     int pfd[2];
@@ -2535,6 +2653,102 @@ static void power_loss(int snaps)
 }
 static void scen_power(void) { power_loss(0); }
 
+static int p_nmembers(const struct view *v, void *a) { return v->m.nmembers >= *(uint32_t *)a; }
+
+/* A server killed between making a segment of its metadata log and the sync of the directory leaves a name that only the
+ * memory has. The next start goes on in that segment; when the power fails then, everything acknowledged in it must be there.
+ * Three lives of the one voter under crashfs, which carries what is unsynced from the first to the second (CRASHFS_STATE).
+ * TSDB_ONDISK_MUTANT=skip:raft plants a start that does not sync the directory. */
+static void scen_killpower(void)
+{
+    scenario("killpower");
+    const char *so = getenv("CRASHFS_SO") ? getenv("CRASHFS_SO") : "./build/libcrashfs.so";
+#ifndef __linux__
+    printf("  skipped: no %s\n", so);
+    return;
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+    printf("  skipped: crashfs cannot be preloaded into an AddressSanitizer build\n");
+    return;
+#endif
+    if (access(so, F_OK) != 0)
+        die("no %s (make build/libcrashfs.so): the scenario cannot run, and must not pass as skipped", so);
+    static char pe[PATH_MAX * 3 + 256];
+    char dir0[PATH_MAX + 160], st[PATH_MAX + 176], shim[PATH_MAX * 3 + 160];
+    snprintf(dir0, sizeof dir0, "%s/n0", base);
+    snprintf(st, sizeof st, "%s/n0/state", base);
+    if (mkdir(dir0, 0755) != 0 || mkdir(st, 0755) != 0)
+        die("mkdir %s: %s", st, strerror(errno));
+    snprintf(shim, sizeof shim, "LD_PRELOAD=%s CRASHFS_ROOT=%s CRASHFS_REWRITE=old CRASHFS_STATE=%s/n0.crashfs", so, st, base);
+    snprintf(pe, sizeof pe, "%s CRASHFS_MODE=kill CRASHFS_EIO_ONLY=raft CRASHFS_EIO_ON=fsync", shim);
+    penv[0] = pe;
+    envs[0] = "seg_bytes=200"; /* a segment is full after an entry or two */
+    for (int i = 1; i < 5; i++)
+        envs[i] = "free_min=9999999999999999"; /* watchers: server 0 stays the one voter */
+    for (int i = 0; i < 5; i++)
+        start(i);
+    init_fast(0);
+    node_add(0, 1);
+    signal_child(pids[0], SIGUSR2); /* it dies before the next sync of the log's directory that has a name to sync */
+    char addr[META_ADDR_MAX], err[1024];
+    uint8_t req[META_ADDR_MAX + 2], *rep = NULL;
+    size_t replen = 0;
+    int rc, status;
+    peer_of(0, addr, sizeof addr);
+    for (int i = 2; i < 4; i++) { /* the first may still fit in the segment; nobody is told that either is a member */
+        size_t rl = node_add_req(i, req);
+        cluster_admin(addr, secret, secret_len, CLUSTER_OP_NODE_ADD, req, rl, 2000, &rc, &rep, &replen, err, sizeof err);
+        free(rep);
+        rep = NULL;
+    }
+    if ((status = await_exit(0, 15000)) != 98)
+        die("server 0 ended with status %d, expected 98 (killed before the sync of the log's directory)", status);
+    snprintf(pe, sizeof pe, "%s", shim);
+    envs[0] = NULL; /* its segments grow from now on: none is made, so nothing else syncs the directory */
+    start(0);
+    await_view(0, p_leader_self, NULL, "server 0 leading after it was killed");
+    uint32_t members = 2;
+    await_view(0, p_nmembers, &members, "server 1, which was told that it is a member, in server 0's copy after the kill");
+    for (int i = 2; i < 4; i++) {
+        uint64_t t0 = now_ms();
+        do { /* "try again" until the new leader has applied an entry of its term */
+            rc = admin(0, CLUSTER_OP_NODE_ADD, req, node_add_req(i, req), 1, &rep, &replen);
+            free(rep);
+            rep = NULL;
+        } while ((rc == CLUSTER_ERR_STATE || rc == CLUSTER_ERR_NOTLEADER) && now_ms() - t0 < 30000 && usleep(50000) == 0);
+        printf("  server %d after the kill: %s\n", i, rc == 0 ? "joined" : cluster_strerror(rc));
+    }
+    members = 4;
+    await_view(0, p_nmembers, &members, "both servers as members"); /* one whose entry the kill left needs no new one */
+    struct view v;
+    view(0, &v);
+    uint64_t applied = v.m.applied;
+    view_free(&v);
+    signal_child(pids[0], SIGUSR2); /* now the power: at the next operation, which a proposal makes */
+    peer_of(0, addr, sizeof addr); /* another port than in its first life */
+    size_t rl = node_add_req(4, req);
+    cluster_admin(addr, secret, secret_len, CLUSTER_OP_NODE_ADD, req, rl, 2000, &rc, &rep, &replen, err, sizeof err);
+    free(rep);
+    if ((status = await_exit(0, 15000)) != 99)
+        die("server 0 ended with status %d after the power loss, expected 99 (crashfs)", status);
+    penv[0] = NULL;
+    start(0);
+    await_view(0, p_leader_self, NULL, "server 0 leading after the power loss");
+    uint64_t t0 = now_ms();
+    for (;; usleep(100000)) {
+        view(0, &v);
+        if ((v.m.nmembers >= members && v.m.applied >= applied) || now_ms() - t0 > 10000)
+            break;
+        view_free(&v);
+    }
+    if (v.m.nmembers < members || v.m.applied < applied)
+        die("after the power loss server 0 holds %u members and applied %" PRIu64 ", it had acknowledged %u and %" PRIu64,
+            (unsigned)v.m.nmembers, v.m.applied, (unsigned)members, applied);
+    printf("  killed before the log's directory was synced, started, and the power lost: all %u acknowledged members are there\n",
+           (unsigned)members);
+    view_free(&v);
+}
+
 /* A voter's vote survives a power loss (ha-s1 review 8; the single-voter power scenario sees only the term). Three
  * voters, crashfs under n2. The leader is killed, n1 and n2 elect one in a higher term T (n2 votes for the winner or
  * for itself, saving the hard state first), then n2 loses power at its next tracked operation (a proposal's append).
@@ -3124,6 +3338,23 @@ static int log_count_from(int i, const char *needle, int skip)
     if (f)
         fclose(f);
     return hits;
+}
+
+/* the number right after `key` in the last line of server i's log that holds `needle` and `key`; 0: there is none */
+static int log_last_num(int i, const char *needle, const char *key, uint64_t *out)
+{
+    char path[PATH_MAX + 80], line[4096];
+    snprintf(path, sizeof path, "%s/n%d.log", base, i);
+    FILE *f = fopen(path, "r");
+    int found = 0;
+    while (f && fgets(line, sizeof line, f)) {
+        const char *k = strstr(line, needle) ? strstr(line, key) : NULL;
+        if (k)
+            *out = strtoull(k + strlen(key), NULL, 10), found = 1;
+    }
+    if (f)
+        fclose(f);
+    return found;
 }
 
 static void await_log_count(int i, const char *needle, int want, int ms)
@@ -4350,7 +4581,12 @@ static void scen_userstale(void)
 
     /* A member whose users_push failed (failpush_file) must report its enforced users index (uw_at), not C.sm.applied,
      * in heartbeats: a create through leader server 0 must wait until server 2's failpush clears and its watch takes
-     * the new user (catches TSDB_CLUSTER_MUTANT=reportsmapplied). */
+     * the new user (catches TSDB_CLUSTER_MUTANT=reportsmapplied). Servers 0 and 1 have just been resumed: a user made
+     * and dropped first, answered only once a leader leads and every member has the change, so that no election is part of
+     * the create that is timed below (it took the 1.5 s of the hold by itself, and the mutant passed every other run). */
+    if ((rc = tsdbc_user_create(r0, "after_pause", "pw", 0, 0)) != 0 ||
+        (rc = tsdbc_user_drop(r0, "after_pause")) != 0)
+        die("a user made and dropped after the pause of servers 0 and 1: %s", ers(rc));
     put_file("failpush", "", fp, sizeof fp);
     {
         pthread_t ul_thr;
@@ -5899,8 +6135,7 @@ static void scen_replicate(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -6011,11 +6246,15 @@ static void scen_replicate(void)
         die("pthread_create");
     struct timespec pause = {1, 500000000};
     nanosleep(&pause, NULL);
-    /* the part shipped to R once it is back is lost: R must fetch it, and asks only 5 s after it found the file missing
-     * (fetchlate), when its log has long passed the marker and the leader has sealed and flushed the marker's segment:
-     * the leader keeps that segment, and the link the file is served from, by R's durable end, which stops below the
-     * marker (keepwritten: by R's written end it went, and R never got the file) */
-    penv[R] = "TSDB_REPLD_TEST=dropbulk,fetchlate";
+    /* the part shipped to R once it is back is lost: R must fetch it, and may ask only (fetchhold) once its log has
+     * passed the marker and the leader has sealed and flushed the marker's segment: the leader keeps that segment, and
+     * the link the file is served from, by R's durable end, which stops below the marker (keepwritten: by R's written end
+     * it went, and R never got the file) */
+    char hold_fetch[PATH_MAX + 80];
+    server_dir(R, hold_fetch, sizeof hold_fetch);
+    strcat(hold_fetch, "/fetchhold");
+    touch_file(hold_fetch);
+    penv[R] = "TSDB_REPLD_TEST=dropbulk,fetchhold";
     start(R);
     penv[R] = NULL;
     uint64_t t0 = now_ms();
@@ -6033,6 +6272,20 @@ static void scen_replicate(void)
         die("a large write with a replica down: %s", ers(wb.rc));
     n[0] += 300;
     n[2] += 100000;
+    await_log(R, "withholds the FETCH of", 60000, "the replica found the large write's file missing");
+    /* Two flushes of the leader: a delete flushes the memtable that holds a row it covers. The first seals and flushes the
+     * marker's segment, whichever it is in; the second starts after the first has told the leader's log what may go. It
+     * was left to the flush every 5 s before R's request at 5 s: on a fast machine, where the writes are over before R is
+     * back, that flush came as often after the request as before it, and keepwritten passed */
+    for (int k = 0; k < 2; k++) {
+        int64_t ts = 900000000 + 1000LL * k;
+        float val = 1;
+        if ((rc = tsdbc_insert_series(c, id[0], &ts, &val, 1)) != 0 ||
+            (rc = tsdbc_delete_range(c, id[0], ts, ts + 1)) != 0)
+            die("a row written and deleted to flush the leader: %s", ers(rc));
+    }
+    usleep(2000000); /* R's acknowledgements of all that, and the driver's next look at what its log may let go */
+    unlink(hold_fetch);
     /* the writes no longer wait for R: once R is silent for isr_lag_ms it leaves the ISR and they go on. R catches up
      * as a learner and grows back; only then has it surely seen the COMMIT marker and fetched the part. 60 s: under
      * TSan the restart, the catch-up and the fetch (5 s late on purpose) took the whole of 30 s (r3d-isr g3 tsan).
@@ -6069,15 +6322,104 @@ static uint32_t isr_of(int via, const char *name, uint64_t *version)
     return v.nisr;
 }
 
+/* the server that is `node` of via's cluster, by its address there: a scenario with several clusters (restoreec) has a
+ * node 1 in each of them, and server_of names the first */
+static int server_near(int via, uint32_t node)
+{
+    struct view w;
+    view(via, &w);
+    const struct meta_member *m = meta_member(&w.m, node);
+    int s = -1;
+    for (int i = 0; i < N && m && s < 0; i++) {
+        char at[META_ADDR_MAX];
+        if (pids[i] <= 0 || ids[i] != node)
+            continue;
+        peer_of(i, at, sizeof at);
+        if (!strcmp(at, m->peer))
+            s = i;
+    }
+    view_free(&w);
+    return s < 0 ? server_of(node) : s;
+}
+
+/* 1: v is the record that a new volume is added with, all its replicas in the ISR, and nobody has led it yet */
+static int isr_unproven(int via, const struct meta_volume *v)
+{
+    char lead[96];
+    int L = v->epoch == 1 && v->isr_version == 1 && v->leader ? server_near(via, v->leader) : -1;
+    snprintf(lead, sizeof lead, "volume %" PRIu32 ": leads epoch 1 ", v->number);
+    return L >= 0 && !log_has(L, lead);
+}
+
+/* The ISR of `name` has n members. That of a new volume has them all from the start, which says nothing about who is
+ * there: it counts once the volume's first leader leads, which takes an answer of every one of them (await_led). Both
+ * are asked of one read of the record: of two, the first could see the ISR a volume is added with and the second the
+ * change that drops a late member from it (placeclass with followers that opened late). */
 static void await_isr(int via, const char *name, uint32_t n, int ms, const char *what)
 {
     uint64_t t0 = now_ms();
-    while (isr_of(via, name, NULL) != n) {
+    for (;; usleep(50000)) {
+        struct meta_volume v;
+        if (!vol_rec(via, name, &v))
+            die("no record of %s", name);
+        int unproven = isr_unproven(via, &v);
+        if (v.nisr == n && !unproven)
+            return;
         if (now_ms() - t0 > (uint64_t)ms)
-            die("%s: the ISR of %s has %" PRIu32 " members, not %" PRIu32 ", after %d ms", what, name,
-                isr_of(via, name, NULL), n, ms);
-        struct timespec w = {0, 50000000};
-        nanosleep(&w, NULL);
+            die("%s: the ISR of %s has %" PRIu32 " members, not %" PRIu32 "%s, after %d ms", what, name, v.nisr, n,
+                unproven ? " (and nobody has led it yet)" : "", ms);
+    }
+}
+
+/* The setup of a volume is over: `name` is led by its preferred leader (rep[0]), every one of its n replicas (0: as many
+ * as the record has) is in the ISR, and *v is that record. For a test that names the leader once and then expects every
+ * call to succeed there or to be refused by the others: the record of a new volume names a leader at once, and all n
+ * members with it, long before anyone leads. A follower that opens its volume more than isr_lag_ms (1 s) after the
+ * leader has not answered the leader's first record in time; the leader then asks to drop it, and the Raft leader takes
+ * a leader that hears nobody for one that is cut off and moves the lead (cut_move). That is as designed and costs a
+ * client nothing, but a test that had read the record before it went to a server that no longer led: `forward` failed so
+ * on a slow disk, with MOVED (2026-12-24). The leader says "leads epoch E" once its first record is committed, which
+ * takes an answer of every ISR member, so with all n in the ISR all n are open and heard.
+ * A lead that moved so is handed back: the scenarios stop, cut or ask "server 0" and "a server that does not lead" as if
+ * the preferred leader led, and with another one they stopped the very server they went on asking. It is said in the
+ * output, so that a scenario that uses this after a failover of its own would show (it must not: the hand-back would
+ * undo what it is about). */
+static void await_led(int via, const char *name, uint32_t n, int ms, struct meta_volume *v)
+{
+    memset(v, 0, sizeof *v);
+    uint64_t asked = 0; /* the epoch that was asked to hand the lead back */
+    int trc = 0;
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        char lead[96];
+        int L = -1;
+        struct meta_volume w;
+        if (vol_rec(via, name, v)) {
+            const uint32_t all = n ? n : v->nrep;
+            snprintf(lead, sizeof lead, "volume %" PRIu32 ": leads epoch %" PRIu64 " ", v->number, v->epoch);
+            if (v->leader && v->nisr == all && (L = server_near(via, v->leader)) >= 0 && log_has(L, lead) &&
+                vol_rec(via, name, &w) && w.epoch == v->epoch && w.nisr == all) {
+                if (v->leader == v->rep[0].node) {
+                    if (v->epoch != 1 || v->isr_version != 1) /* not as added: something happened while it opened */
+                        tr_base_take();
+                    return;
+                }
+                if (asked != v->epoch) {
+                    printf("  (%s opened late somewhere and is led by node %" PRIu32 ": handed back to node %" PRIu32 ")\n",
+                           name, v->leader, v->rep[0].node);
+                    uint8_t body[8], *reply = NULL;
+                    size_t rl = 0, bl = cluster_volume_force_encode(v->number, v->rep[0].node, body);
+                    trc = admin(via, CLUSTER_OP_VOLUME_TRANSFER, body, bl, 1, &reply, &rl);
+                    free(reply);
+                    if (trc == 0) /* else asked again: a balance may be under way, or the group's leader changing */
+                        asked = v->epoch;
+                }
+            }
+        }
+        if (now_ms() - t0 > (uint64_t)ms)
+            die("%s: not led by its preferred leader with %" PRIu32 " members in the ISR after %d ms: the record names "
+                "node %" PRIu32 " at epoch %" PRIu64 ", which %s, and %" PRIu32 " members (the last transfer: %s)", name,
+                n ? n : v->nrep, ms, v->leader, v->epoch, L >= 0 && log_has(L, lead) ? "leads" : "does not lead",
+                v->nisr, trc ? cluster_strerror(trc) : "none or done");
     }
 }
 
@@ -6139,8 +6481,7 @@ static void scen_isr(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -6671,7 +7012,8 @@ static void scen_route(void)
         for (uint32_t k = 0; k < v[n].nrep; k++)
             await_open_gen(0, names[n], server_of(v[n].rep[k].node), 1, 0);
     }
-    await_isr(0, "east", 3, 20000, "east with every replica up");
+    for (int n = 0; n < 4; n++)
+        await_led(0, names[n], reps[n], 20000, &v[n]);
     int L = server_of(v[0].leader), R = (L + 1) % 3, LL = server_of(v[1].leader);
     {
         tsdbc *r0 = login_on(0, "root", "root-pw");
@@ -6850,8 +7192,8 @@ static int fw_vals(void *ctx, const int64_t *ts, const tsdb_values *v, size_t n)
 {
     struct fw_acc *a = ctx;
     a->h = fw_fnv(a->h, ts, n * sizeof *ts);
-    if (v->type == TSDB_FLOAT32)
-        a->h = fw_fnv(a->h, v->values, n * sizeof(float));
+    if (v->type == TSDB_FLOAT32 || v->type == TSDB_FLOAT64)
+        a->h = fw_fnv(a->h, v->values, n * (v->type == TSDB_FLOAT32 ? sizeof(float) : sizeof(double)));
     a->n += n;
     return 0;
 }
@@ -6905,11 +7247,34 @@ static void fw_answers(tsdbc *c, const tsdb_sid *ids, size_t n, char *out, size_
                               "[%zu] raw %zu/%016" PRIx64 " buckets %zu/%016" PRIx64 " lttb %zu/%016" PRIx64
                               " twa %zu/%016" PRIx64 "; ",
                               k, raw.n, raw.h, nb, hb, lt.n, lt.h, nt, ht);
+        /* protocol 18: the value filter, first and last, resampling */
+        struct fw_acc fv = {14695981039346656037ull, 0}, rs = fv;
+        const tsdb_query_opts fo = {.filter = {.kind = TSDB_FILTER_FLOAT, .min = 1.5, .max = 20}};
+        if ((rc = tsdbc_query_values(c, ids[k], 0, INT64_MAX / 2, &fo, fw_vals, &fv)) != 0)
+            die("filtered values %s: %s", where, ers(rc));
+        tsdb_first_last_bucket *fl = NULL;
+        size_t nfl = 0;
+        if ((rc = tsdbc_query_first_last(c, ids[k], 0, INT64_MAX / 2, 60000, &fo, &fl, &nfl)) != 0)
+            die("first and last %s: %s", where, ers(rc));
+        uint64_t hfl = fw_fnv(14695981039346656037ull, fl, nfl * sizeof *fl);
+        free(fl);
+        const tsdb_resample_opts ro = {.method = TSDB_RESAMPLE_AKIMA};
+        if ((rc = tsdbc_query_resample(c, ids[k], 0, 4000000, 700, &ro, fw_vals, &rs)) != 0)
+            die("resampled values %s: %s", where, ers(rc));
+        if (raw.n > 1000 && (fv.n == 0 || fv.n >= raw.n || nfl == 0 || rs.n == 0))
+            die("%s: %zu of %zu rows pass the filter, %zu buckets, %zu resampled", where, fv.n, raw.n, nfl, rs.n);
+        o += (size_t)snprintf(out + o, o < cap ? cap - o : 0,
+                              "filtered %zu/%016" PRIx64 " first-last %zu/%016" PRIx64 " resampled %zu/%016" PRIx64 "; ",
+                              fv.n, fv.h, nfl, hfl, rs.n, rs.h);
     }
     struct fw_acc m = {14695981039346656037ull, 0};
     tsdb_multi_query q = {.kind = TSDB_MULTI_VALUES, .start = 0, .end = INT64_MAX / 2, .opts = {TSDB_ASC, 0}};
     if ((rc = tsdbc_query_multi(c, &q, ids, n, NULL, fw_multi, &m)) != 0)
         die("QUERY_MULTI %s: %s", where, ers(rc));
+    q = (tsdb_multi_query){.kind = TSDB_MULTI_RESAMPLE, .start = 0, .end = 4000000, .interval_ms = 700,
+                           .resample = {.method = TSDB_RESAMPLE_LINEAR}};
+    if ((rc = tsdbc_query_multi(c, &q, ids, n, NULL, fw_multi, &m)) != 0)
+        die("QUERY_MULTI resampled %s: %s", where, ers(rc));
     tsdb_latest_result lr[8];
     tsdb_series_stat st[8];
     if (n > 8)
@@ -7070,7 +7435,7 @@ static void scen_forward(void)
         die("no record of east");
     for (uint32_t k = 0; k < v.nrep; k++)
         await_open_gen(0, "east", server_of(v.rep[k].node), 1, 0);
-    await_isr(0, "east", 3, 20000, "east with every replica up");
+    await_led(0, "east", 3, 20000, &v);
     int L = server_of(v.leader), R = (L + 1) % 3;
     {
         tsdbc *r0 = login_on(0, "root", "root-pw");
@@ -7126,7 +7491,7 @@ static void scen_forward(void)
         die("STATUS of the replica counts %" PRIu64 " frames forwarded to node %u, not at least 10 more than %" PRIu64,
             f1, (unsigned)v.leader, f0);
     printf("  through a replica: writes by id, packed, many-series and by path land on the leader; raw, buckets, LTTB, "
-           "TWA, QUERY_MULTI, QUERY_LATEST and STATS_SERIES answer the leader's answers (%" PRIu64 " frames)\n",
+           "TWA, filtered, first and last, resampled, QUERY_MULTI, QUERY_LATEST and STATS_SERIES answer the leader's answers (%" PRIu64 " frames)\n",
            f1 - f0);
 
     /* b. a user's forwarded write is judged at the owner by her rights */
@@ -7435,9 +7800,7 @@ static void scen_forward(void)
 
     /* d. a forward written to an owner that dies before it answers: the client's connection is closed (the outcome is
      * unknown), never UNAVAILABLE (which says nothing was applied) */
-    await_isr(0, "east", 3, 20000, "east with every replica up again");
-    if (!vol_rec(0, "east", &v))
-        die("no record of east");
+    await_led(0, "east", 3, 20000, &v);
     L = server_of(v.leader), R = (L + 1) % 3;
     w = (struct fw_write){.c = login_retry(R, "root", "root-pw", 0), .id = id, .ts = 96000000};
     pause_server(L, 1);
@@ -7518,7 +7881,7 @@ static void fwdseries_run(int strict)
         die("no record of east with two replicas");
     for (uint32_t k = 0; k < v.nrep; k++)
         await_open_gen(0, "east", server_of(v.rep[k].node), 1, 0);
-    await_isr(0, "east", 2, 20000, "east with both replicas up");
+    await_led(0, "east", 2, 20000, &v);
     int L = server_of(v.leader), R = server_of(v.rep[0].node == v.leader ? v.rep[1].node : v.rep[0].node),
         O = 3 - L - R; /* the member without a copy */
     {
@@ -7620,9 +7983,10 @@ static void fwdseries_run(int strict)
 static void scen_fwdseries(void) { fwdseries_run(0); }
 static void scen_fwdseries_strict(void) { fwdseries_run(1); }
 
-/* ccstress: the copy's get/put/swap in-process (cluster_copy_stress, no server): 32 readers loop get/put while 5,000
- * snapshots are swapped in. The writer must get through (one counter for every reader starved it for good: mutant
- * cconeslot), and no reader may see its snapshot change or freed (ccnowait; ASan names the use after free). */
+/* ccstress: the copy's get/put/swap in-process (cluster_copy_stress, no server). First 100 swaps while one reader stands
+ * still inside cluster_copy_get: they must not wait for it (one counter for every reader does: mutant cconeslot), and
+ * the snapshot it loaded must stay (ccnowait). Then 32 readers loop get/put while 5,000 snapshots are swapped in: the
+ * writer must get through, and no reader may see its snapshot change or freed (ASan names the use after free). */
 static void scen_ccstress(void)
 {
     scenario("ccstress");
@@ -7691,7 +8055,8 @@ static void scen_minisr(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "plant", &v) || v.min_isr != 3)
+    await_led(0, "plant", 3, 30000, &v);
+    if (v.min_isr != 3)
         die("plant has no record or min_isr %" PRIu32 ", not 3", v.min_isr);
     int L = server_of(v.leader);
     tsdbc *c = client(L);
@@ -7713,6 +8078,7 @@ static void scen_minisr(void)
     await_isr(0, "plant", 3, 5000, "every replica up");
     int R1 = (L + 1) % 3;
     /* a write admitted with the ISR at 3, its commit point reached only once the shrink to 2 committed: held */
+    const int below = log_count(L, "below min_isr 3: writes are refused"); /* followers that opened late: said then */
     hold_isr(1);
     stop(R1, SIGKILL);
     struct rep_writer w = {cports[L], id, 2500, 1, 0, 0, 0, 0};
@@ -7723,12 +8089,9 @@ static void scen_minisr(void)
     nanosleep(&s2, NULL);
     hold_isr(0);
     await_isr(0, "plant", 2, 10000, "a replica killed");
-    uint64_t tw = now_ms();
-    while (!log_has(L, "below min_isr 3: writes are refused")) {
+    for (uint64_t tw = now_ms(); log_count(L, "below min_isr 3: writes are refused") <= below; usleep(20000))
         if (now_ms() - tw > 5000)
-            die("the leader never said that its ISR is below min_isr");
-        nanosleep(&(struct timespec){0, 20000000}, NULL);
-    }
+            die("the leader never said that its ISR is below min_isr"); /* repld_mutants.sh looks for this (nominisr) */
     nanosleep(&s2, NULL);
     if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
         die("a write committed only after the ISR shrank below min_isr was answered (rc %d)", w.rc);
@@ -7747,8 +8110,10 @@ static void scen_minisr(void)
         if (u[0].reason != TSDB_WHY_UNREACHABLE)
             die("a write below min_isr was refused with reason %u, not UNREACHABLE", u[0].reason);
     }
-    if (rows_of(c, id) != 2)
-        die("the leader reads %d rows after the refused writes, not 2", rows_of(c, id));
+    /* three: the write that waits for its answer is committed (every member of the ISR has it), so it is read here as it
+     * is on the replicas; none of the refused ones is */
+    if (rows_of(c, id) != 3)
+        die("the leader reads %d rows after the refused writes, not 3", rows_of(c, id));
     { /* tsdbc_state always sends create = 1: for a name that has its code it is a read, served (fwd-series review) */
         uint32_t again = 0;
         if ((rc = tsdbc_state(c, stid, "running", &again)) != 0 || again != code)
@@ -7816,8 +8181,7 @@ static int closegone_setup(const char *name, const char *env, tsdb_sid *id)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -8108,8 +8472,7 @@ static void scen_inboxshared(void)
         for (int i = 0; i < 3; i++)
             await_open_gen(0, names[k], i, 1, 0);
         struct meta_volume v;
-        if (!vol_rec(0, names[k], &v))
-            die("no record of %s", names[k]);
+        await_led(0, names[k], 3, 30000, &v);
         lead[k] = server_of(v.leader);
         for (int j = 0; j < k && B < 0; j++)
             if (lead[j] == lead[k])
@@ -8210,8 +8573,7 @@ static void scen_backpressure(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -8297,8 +8659,7 @@ static void scen_stallstop(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -8351,12 +8712,17 @@ static void scen_stallstop(void)
  * it, while the writes never pause, joins the ISR again while they go on. The leader's fast path kept the peer's cursor at the live end, moving
  * sent_ms with every record, so the restarted replica refused every APPEND for the gap and the driver never moved the
  * cursor back to what it held (mutant fastride): in that run a replica's log stayed where it died for 30 minutes.
+ * "Never pause" is up to the disk: one write that takes 50 ms lets the old rule act, and on a server where some do the
+ * mutant's replica was back after 6 to 9 s. TSDB_REPLD_TEST=steadysend has the leader see its last send as new from then on
+ * (the file <dir>/steadysend).
  *
  * rejoinsteady: the same with two writers (a write always in flight) and the restarted replica's ACKs reporting what
  * it had 100 ms before (TSDB_REPLD_TEST=slowack: a far replica, always a few writes behind the leader's end). A
  * learner joined only once its log reached the commit point, which under such writes it never does: the run of the
  * merge had n1 out of the ISR for 30 minutes while it received everything. The leader now holds the commit point
- * for a learner close behind until it has it (repl.c isr_check; mutant nojoinhold: the old rule).
+ * for a learner close behind until it has it (repl.c isr_check; mutant nojoinhold: the old rule). TSDB_REPLD_TEST=
+ * steadycommit keeps a pause of the disk from letting the learner join all the same: until the leader holds the
+ * commit point for it, its ACKs stop one position short of that point (from the file <dir>/steadycommit on).
  *
  * rejoinslow: the leader's catch-up reads take 10 ms each (TSDB_REPLD_TEST=slowread: longer than a tick). The driver
  * ran a due tick (with its catch-up) before the inbox, so with each tick longer than one the next was always due and
@@ -8373,7 +8739,10 @@ static void rejoin_run(const char *name, int how)
 {
     scenario(name);
     for (int i = 0; i < 3; i++) {
-        penv[i] = how == REJ_SLOW ? "TSDB_REPLD_TEST=slowread" : how == REJ_LATE ? "TSDB_REPLD_TEST=latetick" : NULL;
+        penv[i] = how == REJ_SLOW   ? "TSDB_REPLD_TEST=slowread"
+                  : how == REJ_LATE ? "TSDB_REPLD_TEST=latetick"
+                  : how == REJ_GAP  ? "TSDB_REPLD_TEST=steadysend"
+                                    : "TSDB_REPLD_TEST=steadycommit";
         start(i);
     }
     init_cluster(0, 600);
@@ -8388,11 +8757,13 @@ static void rejoin_run(const char *name, int how)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
+    /* a follower that opened late was dropped then, which is not what this is about */
+    const char *one = "asks for an ISR of 1 members";
+    const int ones = log_count(L, one);
     tsdbc *c = client(L);
     int nf = how == REJ_STEADY ? 2 : 1;
     tsdb_sid id[2];
@@ -8420,7 +8791,7 @@ static void rejoin_run(const char *name, int how)
         struct timespec ms = {0, 50000000};
         nanosleep(&ms, NULL);
     }
-    if (how == REJ_SLOW && (n < 2 || log_has(L, "asks for an ISR of 1 members")))
+    if (how == REJ_SLOW && (n < 2 || log_count(L, one) > ones))
         die("the leader dropped the healthy replica from the ISR while another was away (its ACKs waited behind the "
             "catch-up)");
     nanosleep(&s1, NULL);
@@ -8434,6 +8805,12 @@ static void rejoin_run(const char *name, int how)
         r0 += __atomic_load_n(&f[k].rounds, __ATOMIC_RELAXED);
     if (how == REJ_STEADY)
         penv[R] = "TSDB_REPLD_TEST=slowack";
+    if (how == REJ_GAP || how == REJ_STEADY) {
+        char sf[PATH_MAX + 80];
+        server_dir(L, sf, sizeof sf);
+        strcat(sf, how == REJ_GAP ? "/steadysend" : "/steadycommit");
+        touch_file(sf);
+    }
     start(R);
     t0 = now_ms();
     int rounds = 0;
@@ -8444,7 +8821,7 @@ static void rejoin_run(const char *name, int how)
                 die("a write while the replica was away: %s", ers(f[k].rc));
             rounds += __atomic_load_n(&f[k].rounds, __ATOMIC_RELAXED);
         }
-        if (how == REJ_SLOW && (n < 2 || log_has(L, "asks for an ISR of 1 members")))
+        if (how == REJ_SLOW && (n < 2 || log_count(L, one) > ones))
             die("the leader dropped the healthy replica from the ISR while another caught up (its ACKs waited behind "
                 "the catch-up)");
         if (now_ms() - t0 > 30000)
@@ -8464,7 +8841,7 @@ static void rejoin_run(const char *name, int how)
         if (f[k].rc != 0)
             die("a write while the replica was away: %s", ers(f[k].rc));
     }
-    if (how == REJ_SLOW && log_has(L, "asks for an ISR of 1 members"))
+    if (how == REJ_SLOW && log_count(L, one) > ones)
         die("the leader dropped the healthy replica from the ISR while another caught up (its ACKs waited behind the "
             "catch-up)");
     if (joined < 5)
@@ -8512,8 +8889,7 @@ static void scen_tickwall(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -8581,8 +8957,7 @@ static void scen_keepcap(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -8801,8 +9176,7 @@ static void snap_setup(int nvol, size_t big, struct snapset *s)
         for (int i = 0; i < 3; i++)
             await_open_gen(0, snap_vols[k], i, 1, 0);
         struct meta_volume v;
-        if (!vol_rec(0, snap_vols[k], &v))
-            die("no record of %s", snap_vols[k]);
+        await_led(0, snap_vols[k], 3, 30000, &v);
         s->lead[k] = server_of(v.leader);
         if (s->lead[k] < 0 || s->lead[k] > 2)
             die("the leader of %s is node %u", snap_vols[k], v.leader);
@@ -8930,6 +9304,32 @@ static uint64_t snap_verify_held(int i, uint32_t num, size_t *nfiles)
     return bytes;
 }
 
+/* server i keeps the n-th snapshot of volume num that it received (TSDB_REPLD_TEST=snaphold): it may receive those of its
+ * other volumes in between, so the wait names the volume, and "received" is logged before the copy has its name */
+static void await_held(int i, uint32_t num, int n, int ms, const char *what)
+{
+    char needle[96];
+    snprintf(needle, sizeof needle, "volume %" PRIu32 ": the snapshot is kept in ", num);
+    uint64_t t0 = now_ms();
+    while (log_count(i, needle) < n) {
+        if (now_ms() - t0 > (uint64_t)ms)
+            die("server %d, volume %" PRIu32 ", snapshot %d, not kept within %d ms: %s", i, num, n, ms, what);
+        usleep(50000);
+    }
+}
+
+/* how long the last snapshot of volume num that server i received took, in seconds, as its log says */
+static double snap_secs(int i, uint32_t num)
+{
+    char line[4096], needle[96];
+    snprintf(needle, sizeof needle, "volume %" PRIu32 ": snapshot received from node", num);
+    log_line(i, needle, line, sizeof line);
+    const char *in = strstr(line, " bytes in ");
+    if (!in)
+        die("server %d's log does not say how long the snapshot of volume %" PRIu32 " took", i, num);
+    return strtod(in + 10, NULL);
+}
+
 /* the leader's snap_* directories gone (released) within ms */
 static void await_released(int L, uint32_t num, int ms)
 {
@@ -9006,17 +9406,18 @@ static void scen_snapnospace(void)
     scenario("snapnospace");
     struct snapset s;
     snap_setup(1, 0, &s);
-    penv[s.R] = "TSDB_REPLD_TEST=snaphold,snapfree=4096";
+    penv[s.R] = "TSDB_REPLD_TEST=snaphold,snapfree=1048576";
     start(s.R);
-    /* snapfree=4096 lies between the copy's size (a few KB) and that size plus the margin (1 GiB at least): refused for
-     * the margin, which D5 keeps for the live volumes (a copy larger than the free space is refused a fortiori) */
+    /* snapfree, 1 MiB, lies between the copy's size (a few KB: once 4151 bytes, above the 4096 that stood here) and that size
+     * plus the margin (1 GiB at least): refused for the margin, which D5 keeps for the live volumes (a copy larger than
+     * the free space is refused a fortiori) */
     await_log(s.R, "is refused: the file system", 20000,
               "a snapshot whose size plus the margin exceeds the free space was not refused");
     char rl[4096];
     log_line(s.R, "is refused: the file system", rl, sizeof rl);
     const char *of = strstr(rl, "a snapshot of ");
     uint64_t refused = of ? strtoull(of + 14, NULL, 10) : 0;
-    if (!refused || refused >= 4096)
+    if (!refused || refused >= 1048576)
         die("the refused snapshot has %" PRIu64 " bytes: not the case of a copy below the free space (%s)", refused, rl);
     char needle[128];
     snprintf(needle, sizeof needle, "snapshot made for node %" PRIu32 ":", ids[s.R]);
@@ -9089,7 +9490,8 @@ static void scen_snapbusy(void)
     if (log_has(s.L, needle))
         die("a leader running rebuild_max sources made a snapshot");
     unlink(fakel);
-    await_log_count(s.R, "snapshot received from node", 2, 90000);
+    await_held(s.R, 1, 1, 90000, "the first volume's snapshot never arrived");
+    await_held(s.R, 2, 1, 90000, "the second volume's snapshot never arrived");
     if (!log_has(s.R, "needs a snapshot and waits"))
         die("two snapshots ran at once on the receiver with rebuild_max 1");
     size_t nf;
@@ -9131,6 +9533,7 @@ static void scen_snapsrckill(void)
         die("the receiver dropped the killed source's transfer for another reason than the new leader's notice");
     snprintf(needle, sizeof needle, "snapshot received from node %" PRIu32 ":", ids[s.O]);
     await_log(s.R, needle, 90000, "the new leader's snapshot never arrived");
+    await_held(s.R, 1, 1, 10000, "the new leader's snapshot arrived, but was not kept");
     size_t nf;
     uint64_t bytes = snap_verify_held(s.R, 1, &nf);
     stop_all();
@@ -9358,6 +9761,8 @@ static void hold_opens(int on)
 }
 
 static int vol_health_in_status(int leader_srv, uint32_t node_id, uint32_t vol);
+static int find_first_part(const char *vdir, char *out_name, size_t cap);
+static void flip_part_payload_byte(const char *vdir, const char *pname);
 
 /* snapcatch: R away for ten flushed segments past repl_retain_s under writes, back: it is sent a snapshot, installs
  * it (closing its open engine), opens again, catches up and joins the ISR; every replica then holds the same rows,
@@ -9516,8 +9921,7 @@ static void scen_snaprefused(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume mv;
-    if (!vol_rec(0, "plant", &mv))
-        die("snaprefused: no record of plant");
+    await_led(0, "plant", 3, 30000, &mv);
     int L = server_of(mv.leader);
     int R = (L + 1) % 3;
     tsdbc *c = client(L);
@@ -9700,6 +10104,247 @@ static void scen_snapdiverged(void)
            " holds the same %" PRIu64 " rows\n", n[0]);
 }
 
+/* divergeack (Specular D-4): a replica that has acknowledged a write turns DIVERGED while the leader still counts on
+ * that acknowledgement. It asks for a snapshot at once and must not take one that is older than its log: the leader's
+ * lies below the write as long as that is not committed. The replica opened again below what it had acknowledged, under
+ * the same instance id; the leader answered the write on the strength of the old acknowledgement, and a failover to
+ * that replica lost the row (mutant snapdivold).
+ * Three replicas and two witnesses; B's syncs are held, so the write stays unanswered with A's acknowledgement in; A
+ * diverges; B's syncs go on, the write is answered; the leader and B die. B is back and leads the next epoch: A, whose
+ * driver stopped in the old one, must ask the new leader with the new one, or it is refused for good (snapdeadepoch) */
+static int wal_holds_ts(int i, int64_t want);
+static void scen_divergeack(void)
+{
+    scenario("divergeack");
+    for (int i = 3; i < 5; i++) { /* a majority of the metadata group without L and B */
+        is_witness[i] = 1;
+        xargs[i] = "--peer-port 0";
+        char wdir[PATH_MAX + 160];
+        snprintf(wdir, sizeof wdir, "%s/n%d", base, i);
+        if (mkdir(wdir, 0755) != 0)
+            die("mkdir %s: %s", wdir, strerror(errno));
+    }
+    init_isr_lag_ms = 12000; /* room for a snapshot and the kills while the leader still has A in the ISR */
+    for (int i = 0; i < 5; i++) {
+        penv[i] = i < 3 ? "TSDB_REPLD_TEST=synchold,plantdiverge,noclock" : NULL;
+        start(i);
+    }
+    init_cluster(0, 600);
+    init_isr_lag_ms = 0;
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    unsigned want = 5;
+    await_view(0, p_voters, &want, "five voters (two witnesses)");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "da", 3, &num)) != 0 || num != 1)
+        die("volume add da: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "da", i, 1, 0);
+    struct meta_volume v;
+    await_led(0, "da", 3, 30000, &v);
+    int L = server_of(v.leader);
+    if (L < 0 || L > 2)
+        die("the leader of da is node %u", v.leader);
+    int A = (L + 1) % 3, B = (L + 2) % 3;
+    await_isr(L, "da", 3, 30000, "every replica in the ISR before the writes");
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "da", 30000);
+    int64_t t = 1000;
+    float val = 1;
+    uint64_t rows = 0;
+    for (int k = 0; k < 50; k++, rows++, t++)
+        if ((rc = tsdbc_insert_series(c, id, &t, &val, 1)) != 0)
+            die("a write with every replica up: %s", ers(rc));
+    if ((rc = tsdbc_flush(c)) != 0)
+        die("flush: %s", ers(rc));
+    tsdbc_close(c);
+
+    /* B's syncs held: the write is in every log, durable on L and A, and not committed */
+    char hold[PATH_MAX + 64];
+    server_dir(B, hold, sizeof hold);
+    snprintf(hold + strlen(hold), sizeof hold - strlen(hold), "/synchold");
+    FILE *fp = fopen(hold, "w");
+    if (!fp)
+        die("create %s", hold);
+    fclose(fp);
+    struct rep_writer w = {cports[L], id, 5000000, 1, 0, 0, 0, 0};
+    pthread_t th;
+    if (pthread_create(&th, NULL, rep_write_thread, &w) != 0)
+        die("pthread_create");
+    uint64_t t0 = now_ms();
+    while (!wal_holds_ts(A, 5000000) || !wal_holds_ts(B, 5000000)) {
+        if (now_ms() - t0 > 10000)
+            die("the write did not reach both replicas in 10 s");
+        usleep(5000);
+    }
+    usleep(200000); /* A's sync and its acknowledgement: a millisecond or two */
+    if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
+        die("the write was answered with B's sync held: %s", ers(w.rc));
+    if (isr_of(L, "da", NULL) != 3)
+        die("the ISR shrank before A diverged");
+
+    touch_plant(A, num);
+    await_log(A, "stopped: the volume is DIVERGED", 20000, "the planted DIVERGED did not stop A");
+    /* the first request is usually lost on a link still connecting, and repeated after 2 s */
+    int early = 0;
+    for (t0 = now_ms(); !(early = log_has(A, "snapshot installed: P")) &&
+                        !log_has(A, "is older than this stopped replica's log and is not taken");
+         usleep(20000))
+        if (now_ms() - t0 > 10000)
+            die("the DIVERGED replica was offered no snapshot in 10 s");
+    if (early)
+        usleep(500000); /* it opens again */
+    if (unlink(hold) != 0)
+        die("unlink %s", hold);
+    await_writer(&w, th, 5000, "the held write once B's syncs go on");
+    rows++;
+    uint32_t nisr = isr_of(L, "da", NULL);
+    kill_two(L, B);
+    if (nisr != 3)
+        die("the ISR had %" PRIu32 " members at the kill: the leader dropped A first, the test shows nothing", nisr);
+
+    /* A may be the leader now, if it still holds what it acknowledged; else nobody is until B is back */
+    int W = -1;
+    for (t0 = now_ms(); W < 0 && now_ms() - t0 < 12000; usleep(50000))
+        if (vol_rec(3, "da", &v) && v.leader == ids[A] && log_has(A, "leads epoch "))
+            W = A;
+    if (W < 0) {
+        start(B);
+        for (t0 = now_ms(); W < 0; usleep(50000)) {
+            if (vol_rec(3, "da", &v) && v.leader && v.leader != ids[L] && server_of(v.leader) == B &&
+                log_has(B, "leads epoch "))
+                W = B;
+            if (now_ms() - t0 > 30000)
+                die("B back with the acknowledged row was not promoted in 30 s (leader %u)", v.leader);
+        }
+    }
+    c = client(W);
+    tsdbc_set_retry(c, 20000);
+    int got = rows_of(c, id);
+    if ((uint64_t)got != rows)
+        die("an acknowledged write is gone: server %d leads and reads %d rows, not %" PRIu64 " (%s)", W, got, rows,
+            early ? "the DIVERGED replica had installed a snapshot while it was in the ISR" : "no early snapshot");
+    tsdbc_close(c);
+    start(L);
+    if (W == A)
+        start(B);
+    isr_settled(W, "da", 3, 60000, "every replica back in the ISR, A with a fresh copy");
+    c = client(W);
+    if ((rc = tsdbc_insert_series(c, id, &t, &val, 1)) != 0)
+        die("a write after A's rebuild: %s", ers(rc));
+    rows++;
+    tsdbc_close(c);
+    isr_settled(W, "da", 3, 60000, "the write is on every replica");
+    stop_all();
+    uint64_t wantr[REP_NAMES] = {rows, 0, 0, 0};
+    rep_same(wantr, "divergeack: after a clean stop");
+    printf("  a replica that diverged right after it acknowledged a write kept its old copy while it was in the ISR; "
+           "every server holds the same %" PRIu64 " rows\n", rows);
+}
+
+/* divergeheld (review of D-4): the replica that diverged after its acknowledgement is needed for min_isr. The leader's
+ * commit point passes the write once the silent replica has left the ISR, but it is held back from the writer, as the
+ * ISR is too small now. The leader's snapshots must go up to it all the same: the replica takes none that ends before
+ * its own log (divergeack), so it never came back, the ISR never grew, and the volume took no write any more (mutant
+ * snapnoheld). The first source goes silent after GO, still the leader: a replica that has stopped has no ticks, and
+ * must leave that source all the same (mutant snapstopnostall). */
+static void scen_divergeheld(void)
+{
+    scenario("divergeheld");
+    init_min_isr = 3;
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=synchold,plantdiverge,noclock,snapsrcstall,snapstallms=3000";
+        start(i);
+    }
+    init_cluster(0, 600);
+    init_min_isr = 0;
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "dh", 3, &num)) != 0 || num != 1)
+        die("volume add dh: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "dh", i, 1, 0);
+    struct meta_volume v = {0};
+    await_led(0, "dh", 3, 30000, &v);
+    if (v.min_isr != 3)
+        die("dh has no record or min_isr %" PRIu32 ", not 3", v.min_isr);
+    int L = server_of(v.leader);
+    if (L < 0 || L > 2)
+        die("the leader of dh is node %u", v.leader);
+    int A = (L + 1) % 3, B = (L + 2) % 3;
+    await_isr(L, "dh", 3, 30000, "every replica in the ISR before the writes");
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "dh", 30000);
+    int64_t t = 1000;
+    float val = 1;
+    uint64_t rows = 0;
+    for (int k = 0; k < 20; k++, rows++, t++)
+        if ((rc = tsdbc_insert_series(c, id, &t, &val, 1)) != 0)
+            die("a write with every replica up: %s", ers(rc));
+    tsdbc_close(c);
+
+    /* B's syncs held: A acknowledges the write, nobody commits it, and A diverges */
+    const int below = log_count(L, "below min_isr 3: writes are refused"); /* followers that opened late: said then */
+    char hold[PATH_MAX + 64];
+    server_dir(B, hold, sizeof hold);
+    strcat(hold, "/synchold");
+    touch_file(hold);
+    struct rep_writer w = {cports[L], id, 5000000, 1, 0, 0, 0, 0};
+    pthread_t th;
+    if (pthread_create(&th, NULL, rep_write_thread, &w) != 0)
+        die("pthread_create");
+    for (uint64_t t0 = now_ms(); !wal_holds_ts(A, 5000000) || !wal_holds_ts(B, 5000000); usleep(5000))
+        if (now_ms() - t0 > 10000)
+            die("the write did not reach both replicas in 10 s");
+    usleep(200000); /* A's sync and its acknowledgement: a millisecond or two */
+    touch_plant(A, num);
+    await_log(A, "stopped: the volume is DIVERGED", 20000, "the planted DIVERGED did not stop A");
+    await_log_count(L, "below min_isr 3: writes are refused", below + 1, 30000); /* the silent B is left in the ISR */
+    for (uint64_t t0 = now_ms();; usleep(20000)) { /* B alone back would make the ISR whole while A is counted still */
+        int in = 0;
+        if (vol_rec(L, "dh", &v))
+            for (uint32_t k = 0; k < v.nisr; k++)
+                in |= v.isr[k] == ids[A];
+        if (!in)
+            break;
+        if (now_ms() - t0 > 30000)
+            die("the replica that diverged is still in the ISR after 30 s");
+    }
+    if (unlink(hold) != 0)
+        die("unlink %s", hold);
+    for (uint64_t t0 = now_ms(); !log_has(A, "snapshot installed: P"); usleep(50000)) {
+        if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
+            die("the write was answered below min_isr: %s", ers(w.rc));
+        if (now_ms() - t0 <= 40000)
+            continue;
+        if (log_has(L, "ignores GO (snapsrcstall)"))
+            die("the replica that diverged waits for a source that went silent, 40 s now");
+        die("every copy the leader offers ends before the log of the replica that diverged: not rebuilt in 40 s");
+    }
+    if (!log_has(L, "ignores GO (snapsrcstall)"))
+        die("no source went silent: the run shows nothing of the stall timer");
+    await_writer(&w, th, 30000, "the write held below min_isr, once the rebuilt replica is back");
+    rows++;
+    isr_settled(L, "dh", 3, 60000, "every replica back in the ISR");
+    c = client(L);
+    tsdbc_set_retry(c, 20000);
+    if ((rc = tsdbc_insert_series(c, id, &t, &val, 1)) != 0)
+        die("a write after the rebuild: %s", ers(rc));
+    rows++;
+    tsdbc_close(c);
+    isr_settled(L, "dh", 3, 60000, "the write is on every replica");
+    stop_all();
+    uint64_t wantr[REP_NAMES] = {rows, 0, 0, 0};
+    rep_same(wantr, "divergeheld: after a clean stop");
+    printf("  a replica that diverged was rebuilt with a write that its leader held back below min_isr, past a source that"
+           " went silent; the write was answered then\n");
+}
+
 /* snapkill: the receiver killed at snap-received (files in, nothing installed) and at snap-swapped (after the swap's
  * root fsync): restarted, it finishes the swap or asks again, joins the ISR and holds the leader's rows */
 static void scen_snapkill(void)
@@ -9853,8 +10498,7 @@ static void scen_keepfloor(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -9958,8 +10602,7 @@ static void scen_reopenhold(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -10176,8 +10819,7 @@ static void scen_idleseal(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -10265,8 +10907,7 @@ static void scen_shipstall(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -10337,8 +10978,7 @@ static void scen_replindet(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -10447,8 +11087,7 @@ static void scen_failover(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "fo", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "fo", &v))
-        die("no record of fo");
+    await_led(0, "fo", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of fo is node %u", v.leader);
@@ -10548,6 +11187,7 @@ static void scen_failover(void)
 }
 
 static int member_state_of(int via, uint32_t id, uint8_t *reason, uint64_t *hold_until);
+static void await_member_state(int via, uint32_t nid, int state, int ms);
 
 /* failoverhb: a volume leader's heartbeats to the Raft leader are cut while its peer/data links stay up (drop_hb_file).
  * Its lease expires so it can serve nothing, yet it still receives and answers F_FENCE with its durable end.
@@ -10581,8 +11221,7 @@ static void scen_failoverhb(void)
         for (int i = 0; i < 3; i++)
             await_open_gen(0, vnames[j], i, 1, 0);
         await_isr(0, vnames[j], 3, 30000, "every replica in the ISR before the heartbeat cut");
-        if (!vol_rec(0, vnames[j], &v))
-            die("no record of %s", vnames[j]);
+        await_led(0, vnames[j], 3, 30000, &v);
         if (server_of(v.rep[0].node) != 0 && v.leader == v.rep[0].node) {
             vname = vnames[j];
             break;
@@ -10983,8 +11622,7 @@ static void scen_failoverkeep(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "fk", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "fk", &v))
-        die("no record of fk");
+    await_led(0, "fk", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of fk is node %u", v.leader);
@@ -11067,6 +11705,122 @@ static void scen_failoverkeep(void)
            "every server holds the same %" PRIu64 " rows\n", nb, rows);
 }
 
+/* manyepochs (Specular D-31, D-3's neighbour): the leader's log holds more epochs than REPL has room for (247 in
+ * production; three here, TSDB_REPLD_TEST=histcap=3) while a member that has only the first of them is away. The
+ * leadership goes round the two others, one of which is killed and restarted in the middle, so that its history is made
+ * again from REPL and its segments, and leads at the end. The member back asks where the epoch it knows ends, and
+ * catches up from the log: no snapshot, no failure. (The mutant histdrop, how it was: the oldest epoch forgotten.)
+ * After that the leader's log goes again, down to its newest segments. */
+static int tr_transfer(uint32_t num, uint32_t to, char *why, size_t n);
+static int tr_lead(uint32_t num, uint32_t to, char *why, size_t n);
+static void scen_manyepochs(void)
+{
+    enum { EPOCHS = 10 };
+    scenario("manyepochs");
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=histcap=3";
+        start(i);
+    }
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "me", 3, &num)) != 0 || num != 1)
+        die("volume add me: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "me", i, 1, 0);
+    struct meta_volume v;
+    await_led(0, "me", 3, 30000, &v);
+    int L = server_of(v.leader);
+    if (L < 0 || L > 2)
+        die("the leader of me is node %u", v.leader);
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "me", 30000);
+    await_isr(L, "me", 3, 30000, "every replica up");
+    int64_t t = 1000;
+    float val = 1;
+    uint64_t rows = 0;
+    if ((rc = tsdbc_insert_series(c, id, &t, &val, 1)) != 0)
+        die("a write with every replica up: %s", ers(rc));
+    rows++;
+    int R = -1, B = -1; /* away: a replica that does not lead, and not server 0, whose record the test reads */
+    for (int i = 2; i >= 0; i--)
+        if (i != L && (R < 0 || B < 0))
+            *(R < 0 ? &R : &B) = i;
+    stop(R, SIGKILL);
+    await_isr(L, "me", 2, 10000, "a replica killed");
+    for (int k = 0; k < EPOCHS; k++) {
+        for (int j = 0; j < 2; j++) { /* a segment that is flushed, and a row behind it */
+            t++;
+            for (uint64_t t0 = now_ms(); (rc = tsdbc_insert_series(c, id, &t, &val, 1)) != 0; usleep(20000))
+                if (rc != TSDB_ERR_UNAVAILABLE || now_ms() - t0 > 30000)
+                    die("a write in epoch %d: %s", k, ers(rc));
+            rows++;
+            if (j == 0 && (rc = tsdbc_flush(c)) != 0)
+                die("flush: %s", ers(rc));
+        }
+        if (k == EPOCHS / 2) { /* the history from REPL's three epochs and the segments' */
+            stop(B, SIGKILL);
+            start(B);
+        }
+        await_isr(L, "me", 2, 30000, "both members before a transfer");
+        char why[256];
+        uint64_t t0 = now_ms();
+        while ((rc = tr_transfer(num, ids[B], why, sizeof why)) != 0) {
+            if (now_ms() - t0 > 30000)
+                die("transfer %d of me to server %d: %s (%s)", k, B, cluster_strerror(rc), why);
+            usleep(100000);
+        }
+        tsdbc_close(c);
+        int x = L;
+        L = B, B = x;
+        c = client(L);
+        tsdbc_set_retry(c, 30000);
+    }
+    /* The Raft leader answers a transfer once it is committed; server 0 may hear of that commit a heartbeat later. */
+    for (uint64_t t0 = now_ms(); !vol_rec(0, "me", &v) || v.leader != ids[L] || v.epoch < EPOCHS + 1; usleep(20000))
+        if (now_ms() - t0 > 20000)
+            die("server %d leads me at epoch %" PRIu64 " after %d transfers (the record's leader: node %u)", L, v.epoch,
+                EPOCHS, v.leader);
+    start(R);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        int in = 0;
+        if (vol_rec(0, "me", &v))
+            for (uint32_t k = 0; k < v.nisr; k++)
+                in |= v.isr[k] == ids[R];
+        int snap = log_has(R, "it needs a snapshot"), hole = log_has(R, "its epoch history does not reach");
+        if (snap || hole || (!in && now_ms() - t0 > 30000))
+            die("the member away since the first of %" PRIu64 " epochs was not caught up from the log (%s)", v.epoch,
+                snap ? "told that it needs a snapshot" : hole ? "it stopped" : "not in the ISR after 30 s");
+        if (in)
+            break;
+    }
+    t++;
+    if ((rc = tsdbc_insert_series(c, id, &t, &val, 1)) != 0)
+        die("a write to the last leader: %s", ers(rc));
+    rows++;
+    /* nobody needs the old log any more: the segments go, those of the last epoch too, although the history has been
+     * longer than REPL's room (it held the log at the start of the last epoch for good: replfile.c hist_first) */
+    for (int k = 0; k < 6; k++) {
+        t++;
+        if ((rc = tsdbc_insert_series(c, id, &t, &val, 1)) != 0 || (rc = tsdbc_flush(c)) != 0)
+            die("a write and a flush in the last epoch: %s", ers(rc));
+        rows++;
+    }
+    for (uint64_t t0 = now_ms(); wal_count(L, num) > 3; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("the leader still keeps %d log segments 20 s after every member had them", wal_count(L, num));
+    tsdbc_close(c);
+    stop_all();
+    uint64_t wantr[REP_NAMES] = {rows, 0, 0, 0};
+    rep_same(wantr, "after a clean stop");
+    printf("  a member away for %d epochs, of which REPL has room for three, caught up from the log, which then went; "
+           "every server holds the same %" PRIu64 " rows\n", EPOCHS, rows);
+}
+
 static long long file_len(const char *path)
 {
     struct stat st;
@@ -11095,8 +11849,7 @@ static void scen_classfailover(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "cf", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "cf", &v))
-        die("no record of cf");
+    await_led(0, "cf", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of cf is node %u", v.leader);
@@ -11237,8 +11990,7 @@ static void scen_replfail(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -11413,8 +12165,7 @@ static void scen_ackdurable(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -11555,8 +12306,7 @@ static void writerfail_run(const char *name, int strict)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -11760,8 +12510,7 @@ static void scen_diverged(void)
         await_open_gen(0, "lead", i, 1, 0);
     }
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -11948,6 +12697,116 @@ static void scen_diverged(void)
 static void scen_writerfail(void) { writerfail_run("writerfail", 1); }
 static void scen_writerfailq(void) { writerfail_run("writerfailq", 0); }
 
+/* writerfailcommit (CR-9 secondary, D12): when the leader's own WAL fdatasync fails on a COMMIT marker (large insert
+ * or delete), its bytes were already handed to replicas before fdatasync (jr_ops.bytes). leader_commit must return
+ * TSDB_ERR_INDETERMINATE so tsdbd closes the client connection without sending an error answer (never a plain
+ * TSDB_ERR_IO on an open connection), and the next leader carries out the write/delete. */
+static void scen_writerfailcommit(void)
+{
+    scenario("writerfailcommit");
+    const char *so, *skip = crashfs_skip(&so);
+    if (skip) {
+        printf("  skipped: %s\n", skip);
+        return;
+    }
+    enum { BIG = 70000 }; /* above wal_max_batch_rows (65536): straight to parts via MK_COMMIT */
+    static int64_t ts[BIG];
+    static float v1[BIG], v2[BIG];
+    static char pe[3][PATH_MAX * 3 + 256];
+    static char mark[3][PATH_MAX + 80];
+    strict_reads = 1;
+    for (int i = 0; i < 3; i++) {
+        char dir[PATH_MAX + 80];
+        server_dir(i, dir, sizeof dir);
+        if (mkdir(dir, 0755) != 0 && errno != EEXIST)
+            die("mkdir %s: %s", dir, strerror(errno));
+        snprintf(mark[i], sizeof mark[i], "%s/eio-n%d", base, i);
+        snprintf(pe[i], sizeof pe[i],
+                 "TSDB_REPLD_TEST=noclock LD_PRELOAD=%s CRASHFS_ROOT=%s CRASHFS_MODE=eio CRASHFS_EIO_ONLY=wal_ "
+                 "CRASHFS_EIO_ON=fdatasync CRASHFS_MARK=%s",
+                 so, dir, mark[i]);
+        penv[i] = pe[i];
+        start(i);
+    }
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    int L0 = -1;
+    for (int mode = 0; mode < 2; mode++) { /* 0: large insert, 1: delete */
+        char vname[32];
+        snprintf(vname, sizeof vname, "wfc%d", mode);
+        uint32_t num;
+        int rc;
+        if ((rc = vol_add(0, vname, 3, &num)) != 0)
+            die("volume add %s: %s", vname, cluster_strerror(rc));
+        for (int i = 0; i < 3; i++)
+            await_open_gen(0, vname, i, 1, 0);
+        struct meta_volume v;
+        await_led(0, vname, 3, 30000, &v);
+        int L = server_of(v.leader);
+        if (mode == 1 && L == L0) {
+            /* crashfs injects one EIO per process (a 2nd SIGUSR2 is power loss): move wfc1 to a fresh leader */
+            int tgt = (L0 + 1) % 3;
+            char why[256];
+            for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[tgt], why, sizeof why)) != 0; usleep(100000))
+                if (now_ms() - t0 > 30000)
+                    die("transfer %s to server %d: %s (%s)", vname, tgt, cluster_strerror(rc), why);
+            for (uint64_t t0 = now_ms(); !(vol_rec(tgt, vname, &v) && v.leader == ids[tgt]); usleep(20000))
+                if (now_ms() - t0 > 30000)
+                    die("%s did not move to server %d", vname, tgt);
+            char lead[64];
+            snprintf(lead, sizeof lead, "leads epoch %" PRIu64 " ", v.epoch);
+            await_log_count(tgt, lead, 1, 30000);
+            L = tgt;
+        }
+        if (mode == 0)
+            L0 = L;
+        else if (L == L0)
+            die("wfc1 leader %d must differ from wfc0 leader %d", L, L0);
+        tsdbc *c = client(L);
+        tsdb_sid id = rep_series(c, rep_names[0], vname, 30000);
+        const int64_t OLD_T = 1000000000LL, NEW_T = 9000000000LL;
+        for (int i = 0; i < BIG; i++)
+            ts[i] = OLD_T + i, v1[i] = 1, v2[i] = 2;
+        if ((rc = tsdbc_insert_series(c, id, ts, v1, BIG)) != 0)
+            die("seed large insert: %s", ers(rc));
+        unlink(mark[L]);
+        signal_child(pids[L], SIGUSR2); /* next WAL fdatasync on L fails with EIO */
+        int64_t lo = mode ? OLD_T : NEW_T, hi = lo + BIG;
+        if (mode == 1) {
+            rc = tsdbc_delete_range(c, id, lo, hi);
+        } else {
+            for (int i = 0; i < BIG; i++)
+                ts[i] = NEW_T + i;
+            rc = tsdbc_insert_series(c, id, ts, v2, BIG);
+        }
+        tsdb_sid any;
+        int after = tsdbc_series(c, "wfc.none", 0, &any); /* connection must be closed (TSDB_ERR_IO), not open */
+        tsdbc_close(c);
+        if (access(mark[L], F_OK) != 0)
+            die("mode %d: no WAL fdatasync failed on leader %d", mode, L);
+        if (rc != TSDB_ERR_IO || after != TSDB_ERR_IO)
+            die("mode %d: COMMIT sync failure answered %d (%s), connection after %d (%s): must close without answer",
+                mode, rc, ers(rc), after, ers(after));
+        int Nw = await_promoted((L + 1) % 3, vname, ids[L], v.epoch, &v);
+        tsdbc *c2 = client(Nw);
+        tsdbc_set_retry(c2, 10000);
+        tsdb_points p = {0};
+        if ((rc = tsdbc_query_points(c2, id, lo, hi, &p)) != 0)
+            die("mode %d: read on new leader %d: %s", mode, Nw, ers(rc));
+        size_t want_n = mode ? 0 : BIG;
+        if (p.n != want_n)
+            die("mode %d: new leader %d has %zu rows, want %zu", mode, Nw, p.n, want_n);
+        tsdb_points_free(&p);
+        tsdbc_close(c2);
+    }
+    stop_all();
+    printf("  a leader's COMMIT WAL sync failure (large insert and delete) closes the connection without an answer and "
+           "the next leader carries out the operation\n");
+}
+
 /* writerdepose (M5, D13 with a healthy engine): the leader's driver fails the volume while its engine is fine
  * (crashfs: EIO on the leader's next fdatasync of its REPL file, the save of the commit floor at most once a second
  * after the floor moved), with a write waiting for a paused replica. Nothing in the engine ends that wait: only the
@@ -11990,8 +12849,7 @@ static void scen_writerdepose(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -12581,8 +13439,7 @@ static void scen_repcheck(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -12850,8 +13707,12 @@ static uint64_t repl_fence_of(int i, uint32_t number)
 static void crash_promo(int promote)
 {
     scenario(promote == 2 ? "deposecrash" : promote ? "promotecrash" : "fencecrash");
+    /* only a demotion passes it, but the setup may have one: await_led hands back a lead that moved while fc opened */
+    static char trig[PATH_MAX + 96], at[PATH_MAX + 160];
+    snprintf(trig, sizeof trig, "%s/depose_now", base);
+    snprintf(at, sizeof at, "TSDB_CRASH_AT=depose-before-reopen:1@!%s", trig);
     for (int i = 0; i < 3; i++) {
-        penv[i] = promote == 2 ? "TSDB_CRASH_AT=depose-before-reopen" : NULL; /* only a demotion passes it */
+        penv[i] = promote == 2 ? at : NULL;
         start(i);
     }
     init_cluster(0, 600);
@@ -12866,8 +13727,7 @@ static void crash_promo(int promote)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "fc", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "fc", &v))
-        die("no record of fc");
+    await_led(0, "fc", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of fc is node %u", v.leader);
@@ -12902,6 +13762,7 @@ static void crash_promo(int promote)
     if (promote == 2) {
         /* paused past its lease and node_timeout, the leader is promoted away; resumed, it is deposed and stops
          * between the close of its writer and the open as a replica; restarted, it opens as a replica and rejoins */
+        touch_file(trig);
         pause_server(L, 1);
         uint64_t t1 = now_ms();
         while (!(vol_rec(Q, "fc", &v) && v.epoch > e0 && v.leader != ids[L])) {
@@ -13021,8 +13882,7 @@ static void scen_leasestale(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "ls", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "ls", &v))
-        die("no record of ls");
+    await_led(0, "ls", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of ls is node %u", v.leader);
@@ -13122,8 +13982,7 @@ static void scen_pause(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "pz", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "pz", &v))
-        die("no record of pz");
+    await_led(0, "pz", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of pz is node %u", v.leader);
@@ -13379,8 +14238,7 @@ static void scen_fwddepose(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "fd", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "fd", &v))
-        die("no record of fd");
+    await_led(0, "fd", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of fd is node %u", v.leader);
@@ -13444,13 +14302,22 @@ static void scen_fwddepose(void)
         die("a write forwarded to the deposed leader %d: %s, not MOVED", L, ers(rc));
     unlink(hold[E]);
     tsdbc *cn = client(Nw);
-    nrows = 0;
-    if ((rc = tsdbc_query_raw(cn, id, 5000, 5001, count_rows, NULL)) != 0) {
+    t0 = now_ms();
+    for (;;) {
+        nrows = 0;
+        rc = tsdbc_query_raw(cn, id, 5000, 5001, count_rows, NULL);
+        if (rc == 0)
+            break;
         tsdbc_err_info ei;
         int lrc = tsdbc_last_error(cn, &ei);
+        uint8_t why = (lrc == TSDB_ERR_UNAVAILABLE && ei.nunavail) ? ei.unavail[0].reason : 0;
+        /* strict_reads requires Nw's post-promotion per-volume read lease (TSDB_WHY_UNREACHABLE until next beat). */
+        if (rc == TSDB_ERR_UNAVAILABLE && why == TSDB_WHY_UNREACHABLE && now_ms() - t0 < 10000) {
+            usleep(100000);
+            continue;
+        }
         die("a read on the new leader: %s (detail %d, nunavail %u, reason %u)", ers(rc), lrc,
-            lrc == TSDB_ERR_UNAVAILABLE ? ei.nunavail : 0,
-            lrc == TSDB_ERR_UNAVAILABLE && ei.nunavail ? ei.unavail[0].reason : 0);
+            lrc == TSDB_ERR_UNAVAILABLE ? ei.nunavail : 0, why);
     }
     tsdbc_close(cn);
     if (nrows != 0)
@@ -13777,7 +14644,7 @@ static void scen_fwdqcap(void)
         die("fwdqcap: no record of fqc");
     for (uint32_t k = 0; k < v.nrep; k++)
         await_open_gen(0, "fqc", server_of(v.rep[k].node), 1, 0);
-    await_isr(0, "fqc", 3, 20000, "fwdqcap: fqc ISR full");
+    await_led(0, "fqc", 3, 30000, &v);
     int L = server_of(v.leader), E = (L + 1) % 3;
     tsdbc *cl = client(L);
     tsdb_sid id = rep_series(cl, "fqc.s0", "fqc", 30000);
@@ -13865,7 +14732,7 @@ static void scen_viabench(void)
         die("no record of east");
     for (uint32_t k = 0; k < v.nrep; k++)
         await_open_gen(0, "east", server_of(v.rep[k].node), 1, 0);
-    await_isr(0, "east", 3, 20000, "east with every replica up");
+    await_led(0, "east", 3, 20000, &v);
     int L = server_of(v.leader), R = (L + 1) % 3;
     tsdbc *cr = client(R);
     uint64_t f0 = fw_frames(cr, v.leader);
@@ -13959,8 +14826,7 @@ static void scen_promoteslow(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "ps", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "ps", &v))
-        die("no record of ps");
+    await_led(0, "ps", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of ps is node %u", v.leader);
@@ -14048,8 +14914,7 @@ static void scen_openread(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "or", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "or", &v))
-        die("no record of or");
+    await_led(0, "or", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of or is node %u", v.leader);
@@ -14109,8 +14974,7 @@ static void scen_openreadlead(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "ol", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "ol", &v))
-        die("no record of ol");
+    await_led(0, "ol", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of ol is node %u", v.leader);
@@ -14195,8 +15059,7 @@ static void scen_jointpause(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "jp", i, 1, 0);
     struct meta_volume v0, v;
-    if (!vol_rec(0, "jp", &v0))
-        die("no record of jp");
+    await_led(0, "jp", 3, 30000, &v0);
     int L = server_of(v0.leader);
     if (L < 0 || L > 2)
         die("the leader of jp is node %u", v0.leader);
@@ -14342,8 +15205,7 @@ static void scen_resign(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rs", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rs", &v))
-        die("no record of rs");
+    await_led(0, "rs", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rs is node %u", v.leader);
@@ -14438,8 +15300,7 @@ static void scen_refused(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rf", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rf", &v))
-        die("no record of rf");
+    await_led(0, "rf", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rf is node %u", v.leader);
@@ -14552,67 +15413,25 @@ static void *ow_reader_thread(void *a)
     return NULL;
 }
 
-/* L leads `name` at e0 with `acked` rows of `id`, every server in its ISR: cut it one way (above), read on it through
- * the promotion and check that no read sent after the new leader's first acknowledged write is answered; then the links
- * come back and the new leader holds every row. replay: L sends again the fence answers it gave while it was promoted
- * (oneway2). */
-static void ow_cut_promote(int L, const char *name, tsdb_sid id, int acked, uint32_t num, uint64_t e0, uint32_t old,
-                           int replay)
+static void state_flag(int i, const char *name, int on);
+static void make_raft_leader(int L);
+static int raft_leader_but(int n, unsigned skip);
+static void pout_touch(int i, const char *name, const char *body);
+static void pout_unlink(int i, const char *name);
+/* Ends the reader and judges what it logged: no read sent after `tack`, the new leader's first acknowledged write, may be
+ * answered, and one answered before it has every acknowledged row. t0: what the times are counted from; *ok: when the
+ * last answered one was sent (0: none was); returns how many were sent after tack. */
+static size_t ow_judge(struct ow_reader *rd, pthread_t th, uint64_t t0, uint64_t tack, int acked, uint64_t *ok)
 {
-    struct meta_volume v;
-    int rc;
-    struct ow_reader rd = {.server = L, .id = id, .cap = 1u << 20};
-    if (!(rd.log = calloc(rd.cap, sizeof *rd.log)))
-        die("out of memory");
-    pthread_t th;
-    if (pthread_create(&th, NULL, ow_reader_thread, &rd) != 0)
-        die("pthread_create");
-    char df[PATH_MAX + 64];
-    server_dir(L, df, sizeof df);
-    strcat(df, "/state/dropfence");
-    FILE *fp = fopen(df, "w");
-    if (!fp)
-        die("create %s: %s", df, strerror(errno));
-    fclose(fp);
-    char rf[PATH_MAX + 64];
-    server_dir(L, rf, sizeof rf);
-    strcat(rf, "/state/replayreply");
-    if (replay) {
-        if (!(fp = fopen(rf, "w")))
-            die("create %s: %s", rf, strerror(errno));
-        fclose(fp);
-    }
-    uint64_t t0 = now_ms();
-    for (int i = 0; i < 3; i++)
-        if (i != L) {
-            cut_file(L, i, 1);
-            cut_file(i, L, 1);
-        }
-    int Nw = await_promoted(0, name, old, e0, &v);
-    uint64_t tp = now_ms();
-    if (Nw == L || Nw < 0 || Nw > 2)
-        die("the record of %s after the cut names node %u at epoch %" PRIu64, name, v.leader, v.epoch);
-    char lead[64];
-    snprintf(lead, sizeof lead, "leads epoch %" PRIu64 " ", v.epoch);
-    await_log_count(Nw, lead, 1, 30000);
-    tsdbc *cn = client(Nw);
-    tsdbc_set_retry(cn, 10000);
-    int64_t ts = 9000000;
-    float val = 7;
-    if ((rc = tsdbc_insert_series(cn, id, &ts, &val, 1)) != 0)
-        die("the first write to the leader at epoch %" PRIu64 " (server %d): %s", v.epoch, Nw, ers(rc));
-    uint64_t tack = now_ms();
-    tsdbc_close(cn);
-    usleep(2000000); /* reads on L go on past the ack */
-    __atomic_store_n(&rd.stop, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&rd->stop, 1, __ATOMIC_RELAXED);
     pthread_join(th, NULL);
-    size_t after = 0, answered = 0;
-    uint64_t last_ok = 0;
-    for (size_t i = 0; i < rd.n; i++) {
-        const struct ow_read *e = &rd.log[i];
+    size_t after = 0, stale = 0;
+    uint64_t first = 0, last = 0;
+    *ok = 0;
+    for (size_t i = 0; i < rd->n; i++) {
+        const struct ow_read *e = &rd->log[i];
         if (e->rc == 0) {
-            answered++;
-            last_ok = e->sent;
+            *ok = e->sent;
             int want = e->kind == 1 ? 1 : acked;
             if (e->rows != want)
                 die("a read on the old leader (kind %d) %" PRIu64 " ms after the cut answered %d rows, not %d", e->kind,
@@ -14622,24 +15441,99 @@ static void ow_cut_promote(int L, const char *name, tsdb_sid id, int acked, uint
         }
         if (e->sent > tack) {
             after++;
-            if (e->rc == 0)
-                die("a read sent to the old leader %" PRIu64 " ms after the new leader's first acknowledged write was "
-                    "answered (%" PRIu64 " ms after the cut, promotion seen at %" PRIu64 " ms): a stale read",
-                    e->sent - tack, e->sent - t0, tp - t0);
+            if (e->rc == 0) {
+                stale++;
+                first = first ? first : e->sent;
+                last = e->sent;
+            }
         }
     }
-    if (!after || !answered)
-        die("%zu reads on the old leader after the ack, %zu answered in all (%zu reads): the test saw nothing", after,
-            answered, rd.n);
-    free(rd.log);
-    unlink(df); /* L hears the record again: a write is MOVED */
-    unlink(rf);
+    if (stale)
+        die("%zu of %zu reads sent to the old leader (server %d) after the new leader's first acknowledged write were "
+            "answered, from %" PRIu64 " to %" PRIu64 " ms after it (%" PRIu64 " ms after the cut): stale reads", stale, after,
+            rd->server, first - tack, last - tack, first - t0);
+    free(rd->log);
+    return after;
+}
+
+static void ow_read_start(struct ow_reader *rd, pthread_t *th, int server, tsdb_sid id)
+{
+    *rd = (struct ow_reader){.server = server, .id = id, .cap = 1u << 20};
+    if (!(rd->log = calloc(rd->cap, sizeof *rd->log)))
+        die("out of memory");
+    if (pthread_create(th, NULL, ow_reader_thread, rd) != 0)
+        die("pthread_create");
+}
+
+/* the first write to the new leader Nw, which leads epoch e: returns when it was acknowledged */
+static uint64_t ow_first_write(int Nw, tsdb_sid id, uint32_t num, uint64_t e)
+{
+    char lead[80];
+    int rc;
+    snprintf(lead, sizeof lead, "volume %" PRIu32 ": leads epoch %" PRIu64 " ", num, e);
+    await_log_count(Nw, lead, 1, 30000);
+    tsdbc *cn = client(Nw);
+    tsdbc_set_retry(cn, 10000);
+    int64_t ts = 9000000;
+    float val = 7;
+    if ((rc = tsdbc_insert_series(cn, id, &ts, &val, 1)) != 0)
+        die("the first write to the leader at epoch %" PRIu64 " (server %d): %s", e, Nw, ers(rc));
+    uint64_t t = now_ms();
+    tsdbc_close(cn);
+    return t;
+}
+
+enum { OW_PLAIN, OW_REPLAY, OW_SLOWGRANT };
+static void ow_slow_grant(int L, const char *name, tsdb_sid id, uint32_t num, uint64_t e0, uint64_t t0);
+static void await_read(int i, tsdb_sid id, int ms, const char *what);
+
+/* L leads `name` at e0 with `acked` rows of `id`, every server in its ISR: cut it one way (above), read on it through
+ * the promotion and check that no read sent after the new leader's first acknowledged write is answered; then the links
+ * come back and the new leader holds every row. OW_REPLAY: L sends again the fence answers it gave while it was promoted
+ * (oneway2); OW_SLOWGRANT: grantlate. */
+static void ow_cut_promote(int L, const char *name, tsdb_sid id, int acked, uint32_t num, uint64_t e0, uint32_t old,
+                           int how)
+{
+    struct meta_volume v;
+    struct ow_reader rd;
+    pthread_t th;
+    /* L has a lease before the cut. A new leader refuses reads until its first heartbeat as the leader was answered (a
+     * round trip to the Raft leader; design-cluster.md 7.1), and the writes made before this do not wait for that.
+     * grantlate takes a refused read after the cut for the end of L's lease: one of that first moment had it stall the
+     * disks 5 s early, before the promotion began (one run in four). */
+    await_read(L, id, 30000, "its volume before the cut");
+    ow_read_start(&rd, &th, L, id);
+    state_flag(L, "dropfence", 1);
+    if (how == OW_REPLAY)
+        state_flag(L, "replayreply", 1);
+    uint64_t t0 = now_ms();
+    for (int i = 0; i < 3; i++)
+        if (i != L) {
+            cut_file(L, i, 1);
+            cut_file(i, L, 1);
+        }
+    if (how == OW_SLOWGRANT)
+        ow_slow_grant(L, name, id, num, e0, t0);
+    int Nw = await_promoted(0, name, old, e0, &v);
+    uint64_t tp = now_ms();
+    if (Nw == L || Nw < 0 || Nw > 2)
+        die("the record of %s after the cut names node %u at epoch %" PRIu64, name, v.leader, v.epoch);
+    uint64_t tack = ow_first_write(Nw, id, num, v.epoch), last_ok = 0;
+    usleep(2000000); /* reads on L go on past the ack */
+    size_t after = ow_judge(&rd, th, t0, tack, acked, &last_ok), all = rd.n; /* the reader has ended */
+    if (!after || !last_ok)
+        die("%zu reads on the old leader after the ack, %s answered at all (%zu reads): the test saw nothing", after,
+            last_ok ? "some" : "none", all);
+    if (how == OW_SLOWGRANT)
+        state_flag(L, "stall", 0);
+    state_flag(L, "dropfence", 0); /* L hears the record again: a write is MOVED */
+    state_flag(L, "replayreply", 0);
     tsdbc *co = client(L);
     insert_expect_moved(co, id, 9500000, 1, (uint16_t)num, v.leader, v.epoch, "a write to the old leader");
     tsdbc_close(co);
     printf("  leader %d cut from its replicas, fences dropped, heartbeats whole: server %d leads epoch %" PRIu64
            " %" PRIu64 " ms after the cut; %zu reads on %d, the last answered at %" PRIu64 " ms, none of %zu after the "
-           "new leader's first ack (%" PRIu64 " ms)\n", L, Nw, v.epoch, tp - t0, rd.n, L, last_ok - t0, after,
+           "new leader's first ack (%" PRIu64 " ms)\n", L, Nw, v.epoch, tp - t0, all, L, last_ok - t0, after,
            tack - t0);
     for (int i = 0; i < 3; i++)
         if (i != L) {
@@ -14653,6 +15547,42 @@ static void ow_cut_promote(int L, const char *name, tsdb_sid id, int acked, uint
     await_isr(Nw, name, 3, 60000, "every server in the ISR once the links are back");
 }
 
+/* A volume of 3 replicas (a new one is added until it is so) that is led by server `at`, or with at < 0 by any but the
+ * Raft leader, server 0; every server has it open and in the ISR, and it holds `rows` rows of *id. */
+static int ow_volume(const char *pre, int at, char name[16], uint32_t *num, tsdb_sid *id, int rows,
+                     struct meta_volume *v)
+{
+    int L = -1, rc;
+    for (int k = 0; k < 8 && L < 0; k++) {
+        snprintf(name, 16, "%s%d", pre, k);
+        if ((rc = vol_add(0, name, 3, num)) != 0)
+            die("volume add %s: %s", name, cluster_strerror(rc));
+        if (!vol_rec(0, name, v))
+            die("no record of %s", name);
+        int s = server_of(v->leader);
+        if (at >= 0 ? s == at : s >= 1 && s <= 2)
+            L = s;
+    }
+    if (L < 0)
+        die("eight volumes, none led by the server that the case needs (%d)", at);
+    for (int i = 0; i < 3; i++) /* every server opened it: a series made before L knows the volume is NOTFOUND */
+        await_open_gen(0, name, i, 1, 0);
+    await_led(0, name, 3, 30000, v);
+    if (server_of(v->leader) != L)
+        die("server %d leads %s, not server %d", server_of(v->leader), name, L);
+    tsdbc *c = client(L);
+    *id = rep_series(c, rep_names[0], name, 30000);
+    for (int k = 0; k < rows; k++) {
+        int64_t ts = 1000000 + 1000LL * k;
+        float val = (float)k;
+        if ((rc = tsdbc_insert_series(c, *id, &ts, &val, 1)) != 0)
+            die("write %d: %s", k, ers(rc));
+    }
+    tsdbc_close(c);
+    await_isr(0, name, 3, 30000, "every replica in the ISR before the case begins");
+    return L;
+}
+
 static void scen_oneway(void)
 {
     scenario("oneway");
@@ -14662,38 +15592,13 @@ static void scen_oneway(void)
         envs[i] = "drop_fence_file=1";
     }
     lease_cluster(3, 5000, 200000, 3000); /* L's lease runs 4 s past its last grant; R waits 6 s */
-    int L = -1, rc;
-    uint32_t num = 0;
+    enum { ROWS = 20 };
     char name[16];
+    uint32_t num = 0;
+    tsdb_sid id;
     struct meta_volume v;
-    for (int k = 0; k < 8 && L < 0; k++) {
-        snprintf(name, sizeof name, "ow%d", k);
-        if ((rc = vol_add(0, name, 3, &num)) != 0)
-            die("volume add %s: %s", name, cluster_strerror(rc));
-        if (!vol_rec(0, name, &v))
-            die("no record of %s", name);
-        int s = server_of(v.leader);
-        if (s >= 1 && s <= 2)
-            L = s;
-    }
-    if (L < 0)
-        die("eight volumes, every one led by the Raft leader");
-    for (int i = 0; i < 3; i++) /* every server opened it: a series made before L knows the volume is NOTFOUND */
-        await_open_gen(0, name, i, 1, 0);
-    uint64_t e0 = v.epoch;
-    uint32_t old = v.leader;
-    tsdbc *c = client(L);
-    tsdb_sid id = rep_series(c, rep_names[0], name, 30000);
-    int acked = 0;
-    for (; acked < 20; acked++) {
-        int64_t ts = 1000000 + 1000LL * acked;
-        float val = (float)acked;
-        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
-            die("write %d: %s", acked, ers(rc));
-    }
-    tsdbc_close(c);
-    await_isr(L, name, 3, 30000, "every replica in the ISR before the cut");
-    ow_cut_promote(L, name, id, acked, num, e0, old, 0);
+    int L = ow_volume("ow", -1, name, &num, &id, ROWS, &v);
+    ow_cut_promote(L, name, id, ROWS, num, v.epoch, v.leader, OW_PLAIN);
     stop_all();
 }
 
@@ -14719,15 +15624,14 @@ static void scen_oneway2(void)
         snprintf(name, sizeof name, "ox%d", k);
         if ((rc = vol_add(0, name, 3, &num)) != 0)
             die("volume add %s: %s", name, cluster_strerror(rc));
-        if (!vol_rec(0, name, &v))
-            die("no record of %s", name);
+        for (int i = 0; i < 3; i++)
+            await_open_gen(0, name, i, 1, 0);
+        await_led(0, name, 3, 30000, &v);
         if (server_of(v.leader) == 0)
             L0 = 0;
     }
     if (L0 < 0)
         die("eight volumes, none led by the Raft leader");
-    for (int i = 0; i < 3; i++)
-        await_open_gen(0, name, i, 1, 0);
     uint64_t e0 = v.epoch;
     tsdbc *c = client(0);
     tsdb_sid id = rep_series(c, rep_names[0], name, 30000);
@@ -14771,9 +15675,397 @@ static void scen_oneway2(void)
     await_isr(Nn, name, 3, 60000, "every server in the ISR after the first promotion");
     printf("  server %d leads epoch %" PRIu64 " after the first cut and replays its answer to fence %" PRIu64
            " through the second\n", Nn, v.epoch, e0 + 1);
-    ow_cut_promote(Nn, name, id, acked, num, v.epoch, v.leader, 1);
+    ow_cut_promote(Nn, name, id, acked, num, v.epoch, v.leader, OW_REPLAY);
     stop_all();
 }
+
+/* grantlate, between the cut and the promotion: L's lease runs out, for a member answered the fence and R gives L none
+ * from then on. From here nobody else answers one, and the metadata disks of the two other voters hang (sync_stall_file):
+ * R proposes the grant, which stays in the Raft log for 4 s, or until L has got a lease again. */
+static void ow_slow_grant(int L, const char *name, tsdb_sid id, uint32_t num, uint64_t e0, uint64_t t0)
+{
+    const int X = 3 - L;
+    char prop[80], gone[96];
+    snprintf(prop, sizeof prop, "proposes volume %" PRIu32 " leader ", num);
+    snprintf(gone, sizeof gone, "volume %" PRIu32 ": leader %" PRIu32 " at epoch %" PRIu64 " is gone", num, ids[L], e0);
+    int rows;
+    tsdbc *c = client(L); /* a read refused shows that R has held the lease back for its whole length: a member answered */
+    tsdbc_set_retry(c, 0);
+    while (lease_read(c, id, 1, &rows) == 0) { /* kind 1: the other kinds count into the reader thread's counter */
+        if (now_ms() - t0 > 20000)
+            die("server %d answers reads 20 s after the cut", L);
+        usleep(5000);
+    }
+    tsdbc_close(c);
+    if (!log_count(0, gone))
+        die("server %d refused a read %" PRIu64 " ms after the cut, and nobody had begun to replace it", L, now_ms() - t0);
+    if (log_count(0, prop))
+        die("the grant was proposed before server %d's lease ran out", L);
+    state_flag(0, "dropfence", 1);
+    state_flag(X, "dropfence", 1);
+    state_flag(X, "stall", 1);
+    state_flag(L, "stall", 1);
+    await_log_count(0, prop, 1, 20000);
+    const uint64_t tg = now_ms();
+    struct meta_volume v;
+    int again = 0;
+    c = client(L);
+    tsdbc_set_retry(c, 0);
+    while (now_ms() - tg < 4000 && !(again = lease_read(c, id, 1, &rows) == 0)) {
+        if (!vol_rec(0, name, &v) || v.epoch != e0)
+            die("the grant committed with the disks of two of three voters stalled");
+        usleep(20000);
+    }
+    tsdbc_close(c);
+    if (again)
+        printf("  server %d was given a lease again %" PRIu64 " ms after the grant of its volume to another was proposed\n",
+               L, now_ms() - tg);
+    state_flag(X, "stall", 0); /* the grant commits; L, whose disk hangs on, is the last to hear of it */
+    state_flag(0, "dropfence", 0);
+    state_flag(X, "dropfence", 0);
+}
+
+/* grantlate (Specular's D-40): oneway, and the metadata disks are slow when the Raft leader R has waited L's lease out and
+ * proposes the new leader: the grant is in the log and not committed for 4 s. R gave the promotion up when it was 5 s old
+ * whether its grant was on the way or not, and began another one; that one gives L leases again for as long as nobody has
+ * answered its fences (lost or late ones, here dropped). Then the first grant committed, the new leader took writes, and
+ * L, with a lease of 4 s and no word of any of it, went on answering reads without them.
+ * TSDB_CLUSTER_MUTANT=grantgiveup (a promotion is given up with its grant proposed) fails it. */
+static void scen_grantlate(void)
+{
+    scenario("grantlate");
+    strict_reads = 1;
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=cutlinks";
+        envs[i] = "drop_fence_file=1,sync_stall_file=1";
+    }
+    lease_cluster(3, 5000, 200000, 3000);
+    enum { ROWS = 20 };
+    char name[16];
+    uint32_t num = 0;
+    tsdb_sid id;
+    struct meta_volume v;
+    int L = ow_volume("gl", -1, name, &num, &id, ROWS, &v);
+    if (meta_leader_of(3) != 0)
+        die("server %d leads the metadata group, not server 0: the case stalls the others' disks", meta_leader_of(3));
+    ow_cut_promote(L, name, id, ROWS, num, v.epoch, v.leader, OW_SLOWGRANT);
+    stop_all();
+}
+
+/* waits until server `via`'s record of volume `name` names `leader` at epoch e */
+static void await_record(int via, const char *name, uint32_t leader, uint64_t e, int ms)
+{
+    struct meta_volume v;
+    for (uint64_t t0 = now_ms(); !vol_rec(via, name, &v) || v.epoch != e || v.leader != leader; usleep(5000))
+        if (now_ms() - t0 > (uint64_t)ms || v.epoch > e)
+            die("server %d's record of %s names node %" PRIu32 " at epoch %" PRIu64 ", not node %" PRIu32 " at %" PRIu64,
+                via, name, v.leader, v.epoch, leader, e);
+}
+
+/* waits until server i answers a latest lookup of `id` (kind 1: the reader's counter is not touched): it has a lease */
+static void await_read(int i, tsdb_sid id, int ms, const char *what)
+{
+    tsdbc *c = client(i);
+    tsdbc_set_retry(c, 0);
+    int rc = 0, rows = 0;
+    for (uint64_t t0 = now_ms(); (rc = lease_read(c, id, 1, &rows)) != 0 || rows != 1; usleep(5000))
+        if (now_ms() - t0 > (uint64_t)ms)
+            die("server %d answers no read of %s in %d ms (%s, %d rows)", i, what, ms, ers(rc), rows);
+    tsdbc_close(c);
+}
+
+/* one request on a plain socket: the reply's status */
+static int raw_request(int fd, uint8_t op, const void *payload, uint32_t len)
+{
+    uint8_t h[TSDB_FRAME_HEADER + 4], body[256];
+    const uint32_t flen = len + 5, id = 1;
+    uint32_t rlen;
+    int32_t status;
+    memcpy(h, &flen, 4);
+    memcpy(h + 4, &id, 4);
+    h[8] = op;
+    if (write(fd, h, TSDB_FRAME_HEADER) != TSDB_FRAME_HEADER || write(fd, payload, len) != (ssize_t)len)
+        die("a request (op %u) on a plain socket: %s", op, strerror(errno));
+    if (recv(fd, h, sizeof h, MSG_WAITALL) != (ssize_t)sizeof h)
+        die("no reply to a request (op %u) on a plain socket", op);
+    memcpy(&rlen, h, 4);
+    memcpy(&status, h + TSDB_FRAME_HEADER, 4);
+    if (rlen < 9 || rlen - 9 > sizeof body || recv(fd, body, rlen - 9, MSG_WAITALL) != (ssize_t)(rlen - 9))
+        die("a reply of %" PRIu32 " bytes to a request (op %u)", rlen, op);
+    return status;
+}
+
+/* DELETE_RANGE without a session (24 bytes, as a client that is not ours may send it: the C client always adds one, and
+ * that is logged, whatever the range holds): the status */
+static int delete_no_session(int i, tsdb_sid id, int64_t start, int64_t end)
+{
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), rc;
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)cports[i])};
+    struct timeval limit = {.tv_sec = 20};
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) != 0 ||
+        connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0)
+        die("a plain connection to server %d: %s", i, strerror(errno));
+    const uint32_t proto = TSDB_PROTOCOL_VERSION;
+    if ((rc = raw_request(fd, TSDB_OP_HELLO, &proto, sizeof proto)) != 0)
+        die("HELLO to server %d: %s", i, ers(rc));
+    uint8_t p[24];
+    memcpy(p, &id, 8);
+    memcpy(p + 8, &start, 8);
+    memcpy(p + 16, &end, 8);
+    rc = raw_request(fd, TSDB_OP_DELETE_RANGE, p, sizeof p);
+    close(fd);
+    return rc;
+}
+
+/* leadlate (the rule of design-cluster.md 7.1: a lease counts for a volume only when the heartbeat that earned it said
+ * that the server leads it): server L is made the leader of `ll` at epoch e and is held on the way there (promotehold:
+ * the reopen of a large volume). Meanwhile the Raft leader hears nothing of it (drop_hb_file) and L hears no fence and
+ * no record (drop_fence_file), so another replica is promoted to e + 1 and takes a write. (L's Raft core is held too: as
+ * the Raft leader, which a stalled disk of server 0 can make of it, L would replace nobody.) Then L is heard again: it says
+ * that it is still being promoted, which is true, and gets a lease, which its other volume, that it led all along, shows.
+ * Now it is let go. When L began to lead epoch e with that lease, it answered reads without the write until the lease
+ * ended. TSDB_CLUSTER_MUTANT=leaseanybeat (a lease counts whatever its heartbeat said) fails it.
+ * L is also asked to delete the row that it lacks, without a session: it finds no rows, so it logs nothing that a replica
+ * would have to acknowledge, and called the row deleted (mutant unloggedok of test_replica). */
+static void scen_leadlate(void)
+{
+    scenario("leadlate");
+    strict_reads = 1;
+    const int L = 1, X = 2;
+    for (int i = 0; i < 3; i++) {
+        penv[i] = i == L ? "TSDB_REPLD_TEST=promotehold,cutlinks" : "TSDB_REPLD_TEST=cutlinks";
+        envs[i] = "drop_fence_file=1,drop_hb_file=1,hold_raft_file=1";
+    }
+    lease_cluster(3, 2000, 100000, 1000);
+    enum { ROWS = 20 };
+    char name[16], why[256] = "", line[96], node[16], other[16], hold[PATH_MAX + 64];
+    uint32_t num = 0, onum = 0;
+    tsdb_sid id, oid = 0;
+    struct meta_volume v;
+    int rc;
+    for (int k = 0; !oid; k++) { /* the other volume, one replica on L */
+        if (k == 8)
+            die("eight volumes of one replica, none on server %d", L);
+        snprintf(other, sizeof other, "lo%d", k);
+        if ((rc = vol_add(0, other, 1, &onum)) != 0)
+            die("volume add %s: %s", other, cluster_strerror(rc));
+        if (!vol_rec(0, other, &v) || server_of(v.leader) != L)
+            continue;
+        await_led(0, other, 1, 30000, &v);
+        tsdbc *c = client(L);
+        oid = rep_series(c, rep_names[1], other, 30000);
+        int64_t ts = 1000;
+        float val = 1;
+        if ((rc = tsdbc_insert_series(c, oid, &ts, &val, 1)) != 0)
+            die("a write to %s: %s", other, ers(rc));
+        tsdbc_close(c);
+    }
+    int G = ow_volume("ll", 0, name, &num, &id, ROWS, &v);
+    if (meta_leader_of(3) != G)
+        die("server %d leads the metadata group, not server %d", meta_leader_of(3), G);
+    const uint64_t e = v.epoch + 1;
+    uint64_t t0 = now_ms();
+    server_dir(L, hold, sizeof hold - 16);
+    strcat(hold, "/promotehold");
+    touch_file(hold);
+    if ((rc = tr_transfer(num, ids[L], why, sizeof why)) != 0)
+        die("the transfer to server %d: %s (%s)", L, cluster_strerror(rc), why);
+    if (!vol_rec(G, name, &v) || v.epoch != e || v.leader != ids[L])
+        die("the record after the transfer names node %" PRIu32 " at epoch %" PRIu64, v.leader, v.epoch);
+    /* the first record of epoch e is committed: L needs no replica any more to become its writer */
+    snprintf(line, sizeof line, "volume %" PRIu32 ": the first record of epoch %" PRIu64 " is applied", num, e);
+    await_log_count(L, line, 1, 10000);
+    snprintf(line, sizeof line, "volume %" PRIu32 ": leads epoch %" PRIu64 " ", num, e);
+    if (log_count(L, line))
+        die("server %d leads epoch %" PRIu64 " already: promotehold did not hold it", L, e);
+    pout_touch(L, "holdraft", NULL);
+    if (meta_leader_of(3) == L)
+        die("server %d, which is to be replaced, leads the metadata group itself", L);
+    struct ow_reader rd;
+    pthread_t th;
+    ow_read_start(&rd, &th, L, id);
+    state_flag(L, "dropfence", 1);
+    snprintf(node, sizeof node, "%" PRIu32, ids[L]);
+    pout_touch(G, "drophb", node);
+    pout_touch(X, "drophb", node);
+    for (int i = 0; i < 3; i++)
+        if (i != L) {
+            cut_file(L, i, 1);
+            cut_file(i, L, 1);
+        }
+    int Nw = await_promoted(G, name, ids[L], e, &v);
+    if (Nw != G && Nw != X)
+        die("the record of %s names node %" PRIu32 " at epoch %" PRIu64, name, v.leader, v.epoch);
+    uint64_t tack = ow_first_write(Nw, id, num, v.epoch);
+    pout_unlink(G, "drophb");
+    pout_unlink(X, "drophb");
+    await_read(L, oid, 20000, other); /* it has a lease again */
+    if (log_count(L, line))
+        die("server %d led epoch %" PRIu64 " before it was let go: the case proves nothing", L, e);
+    if (unlink(hold) != 0)
+        die("unlink %s: %s", hold, strerror(errno));
+    await_log_count(L, line, 1, 20000);
+    uint64_t tl = now_ms();
+    rc = delete_no_session(L, id, 9000000, 9000001); /* the row that the new leader acknowledged; judged below */
+    usleep(3000000); /* past the end of any lease it had */
+    uint64_t last_ok = 0;
+    size_t after = ow_judge(&rd, th, t0, tack, ROWS, &last_ok);
+    if (rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED)
+        die("server %d, the leader of epoch %" PRIu64 " long replaced, answered the delete of its successor's row with %d "
+            "(%s); rows there: %d", L, e, rc, rc ? ers(rc) : "done", rows_in(Nw, id, 9000000, 9000001, 10000));
+    printf("  server %d began to lead epoch %" PRIu64 " %" PRIu64 " ms after server %d, the leader of epoch %" PRIu64
+           ", had acknowledged a write; it had a lease and answered none of %zu reads\n", L, e, tl - tack, Nw, v.epoch,
+           after);
+    pout_unlink(L, "holdraft");
+    state_flag(L, "dropfence", 0);
+    for (int i = 0; i < 3; i++)
+        if (i != L) {
+            cut_file(L, i, 0);
+            cut_file(i, L, 0);
+        }
+    await_isr(Nw, name, 3, 60000, "every server in the ISR once the links are back");
+    stop_all();
+}
+
+/* server `via` last heard of node `node` that its copy of volume `num` has failed at epoch e */
+static int reports_fault(int via, uint32_t node, uint32_t num, uint64_t e)
+{
+    struct view vw = {0};
+    view(via, &vw);
+    int yes = 0;
+    for (uint32_t k = 0; k < vw.st.nheard; k++)
+        for (uint32_t j = 0; vw.st.heard[k].id == node && j < vw.st.heard[k].nvols; j++)
+            yes |= vw.st.heard[k].vols[j].v.volume == num && vw.st.heard[k].vols[j].v.epoch == e &&
+                   vw.st.heard[k].vols[j].v.health == CL_HEALTH_LOCAL_FAULT;
+    view_free(&vw);
+    return yes;
+}
+
+/* faultback (Specular's D-46): the copy of the leader L fails, says so, works again and leads the same epoch before the
+ * promotion that its report began is over. L hangs until the group takes it for down; no other replica hears a fence, so
+ * L, awake again, is elected once more, at e + 1, and its step-down from e fails (faildemote): it reports a failed copy of
+ * e + 1. The promotion that follows (e + 2) gets no answer yet. L is restarted, never led e + 1 by its REPL, and leads it.
+ * Then the fences are answered. The promotion neither waited for L's lease nor held one back from it, for "a failed copy
+ * answers no reads": L answered them without the new leader's rows. TSDB_CLUSTER_MUTANT=faultlease fails it.
+ * faultraft (raft: 1; review of D-46): the third server X hears that failure and nothing of L after it (drop_hb_file: the
+ * link between the two is broken). L leads e + 1 again with a lease from the Raft leader, and then X becomes the Raft
+ * leader. For it L's copy has failed, and it promoted another at once, while L still had up to 8 s to answer reads.
+ * TSDB_CLUSTER_MUTANT=faultearly fails it. */
+static void fault_back_run(const char *scen, int raft)
+{
+    scenario(scen);
+    strict_reads = 1;
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=cutlinks,faildemote,demotehold";
+        envs[i] = raft ? "drop_fence_file=1,sync_stall_file=1,hold_isr_file=1,drop_hb_file=1,hold_raft_file=2"
+                       : "drop_fence_file=1,sync_stall_file=1,hold_isr_file=1";
+    }
+    if (raft) /* L holds a lease for 8 s, room for an election; X may act on what it heard of L for 15 s */
+        lease_cluster(3, 10000, 200000, 15000);
+    else
+        lease_cluster(3, 5000, 200000, 3000);
+    enum { ROWS = 20 };
+    char name[16], gone[96], line[96], node[16], file[PATH_MAX + 64], hold[PATH_MAX + 64];
+    uint32_t num = 0;
+    tsdb_sid id;
+    struct meta_volume v;
+    const int L = ow_volume("fb", -1, name, &num, &id, ROWS, &v), X = 3 - L;
+    if (meta_leader_of(3) != 0)
+        die("server %d leads the metadata group, not server 0", meta_leader_of(3));
+    const uint64_t e = v.epoch;
+    server_dir(L, file, sizeof file - 16);
+    strcpy(hold, file);
+    strcat(file, "/faildemote");
+    strcat(hold, "/demotehold");
+    state_flag(0, "dropfence", 1);
+    state_flag(X, "dropfence", 1);
+    touch_file(file);
+    touch_file(hold);
+    pause_server(L, 1);
+    snprintf(gone, sizeof gone, "volume %" PRIu32 ": leader %" PRIu32 " at epoch %" PRIu64 " is gone", num, ids[L], e);
+    await_log_count(0, gone, 1, 30000);
+    pause_server(L, 0);
+    await_record(L, name, ids[L], e + 1, 20000);
+    unlink(hold); /* its step-down goes on, and fails */
+    snprintf(gone, sizeof gone, "volume %" PRIu32 ": leader %" PRIu32 " at epoch %" PRIu64 " is gone (reason %d)", num,
+             ids[L], e + 1, META_GR_FENCED);
+    /* its report names the epoch it was given: "dropfence" keeps later records from its volumes too */
+    for (uint64_t t1 = now_ms(); !reports_fault(0, ids[L], num, e + 1); usleep(5000))
+        if (now_ms() - t1 > 20000)
+            die("server %d does not report its failed step-down at epoch %" PRIu64, L, e + 1);
+    if (raft) {
+        for (uint64_t t1 = now_ms(); !reports_fault(X, ids[L], num, e + 1); usleep(5000))
+            if (now_ms() - t1 > 20000)
+                die("server %d does not hear of the failed step-down at epoch %" PRIu64, X, e + 1);
+        snprintf(node, sizeof node, "%" PRIu32, ids[L]);
+        pout_touch(X, "drophb", node); /* the last that X hears of L */
+        state_flag(X, "holdisr", 1);
+    }
+    state_flag(L, "dropfence", 1); /* the fence of the promotion that follows is late */
+    state_flag(0, "holdisr", 1);   /* L, leading again, would drop the members it is cut from: that ends the promotion */
+    await_log_count(0, gone, 1, 10000);
+    const uint64_t t0 = now_ms();
+    signal_child(pids[L], SIGKILL);
+    if (await_exit(L, 5000) < 0)
+        die("server %d did not die of SIGKILL", L);
+    unlink(file);
+    start(L);
+    snprintf(line, sizeof line, "volume %" PRIu32 ": leads epoch %" PRIu64 " ", num, e + 1);
+    await_log_count(L, line, 1, 10000);
+    const uint64_t tl = now_ms();
+    if (!vol_rec(0, name, &v) || v.epoch != e + 1)
+        die("the record moved to epoch %" PRIu64 " before server %d led again", v.epoch, L);
+    struct ow_reader rd;
+    pthread_t th;
+    ow_read_start(&rd, &th, L, id);
+    await_read(L, id, 10000, name); /* it has a lease */
+    for (int i = 0; i < 3; i++)
+        if (i != L) {
+            cut_file(L, i, 1);
+            cut_file(i, L, 1);
+        }
+    uint64_t tx = 0;
+    if (raft) { /* before L's disk stalls: X may need its vote */
+        make_raft_leader(X);
+        tx = now_ms();
+    }
+    state_flag(L, "stall", 1); /* and so is the record of its successor */
+    state_flag(0, "dropfence", 0);
+    state_flag(X, "dropfence", 0);
+    if (raft) /* the same words: X promotes for the failed copy, not because it has not heard of L */
+        await_log_count(X, gone, 1, 10000);
+    int Nw = await_promoted(raft ? X : 0, name, ids[L], e + 1, &v);
+    state_flag(0, "holdisr", 0); /* the new leader has to drop L, which does not answer */
+    state_flag(X, "holdisr", 0);
+    uint64_t tp = now_ms(), tack = ow_first_write(Nw, id, num, v.epoch), last_ok = 0;
+    usleep(2000000);
+    size_t after = ow_judge(&rd, th, t0, tack, ROWS, &last_ok);
+    if (!last_ok || !after)
+        die("server %d answered %s read as the leader of epoch %" PRIu64 ", %zu were sent after its successor's first "
+            "write: the case proves nothing", L, last_ok ? "a" : "no", e + 1, after);
+    if (last_ok < tx)
+        die("server %d's last read as the leader of epoch %" PRIu64 " was %" PRIu64 " ms before server %d led the metadata "
+            "group: the case proves nothing", L, e + 1, tx - last_ok, X);
+    printf("  server %d led epoch %" PRIu64 " again %" PRIu64 " ms after the promotion that its failed copy began; server %d "
+           "leads epoch %" PRIu64 " %" PRIu64 " ms after that, once server %d's lease was over (the last read answered "
+           "at %" PRIu64 " ms, the first write at %" PRIu64 " ms)\n", L, e + 1, tl - t0, Nw, v.epoch, tp - tl, L,
+           last_ok - tl, tack - tl);
+    if (raft)
+        pout_unlink(X, "drophb");
+    state_flag(L, "stall", 0);
+    state_flag(L, "dropfence", 0);
+    for (int i = 0; i < 3; i++)
+        if (i != L) {
+            cut_file(L, i, 0);
+            cut_file(i, L, 0);
+        }
+    await_isr(Nw, name, 3, 60000, "every server in the ISR once the links are back");
+    stop_all();
+}
+
+static void scen_faultback(void) { fault_back_run("faultback", 0); }
+static void scen_faultraft(void) { fault_back_run("faultraft", 1); }
 
 /* manystuck (review F4): cutstuck with more volumes than the proposer's old fixed tables of 16. 72 volumes; the server
  * other than the Raft leader that leads the most (more than 16) is cut from its replicas while they answer no fence: every move is given up and
@@ -14808,8 +16100,7 @@ static void scen_manystuck(void)
         for (int i = 0; i < 3; i++)
             await_open_gen(0, names[k], i, 1, 0);
         struct meta_volume v;
-        if (!vol_rec(0, names[k], &v))
-            die("no record of %s", names[k]);
+        await_led(0, names[k], 3, 30000, &v);
         lead[k] = server_of(v.leader);
         eps[k] = v.epoch;
         if (lead[k] < 0 || lead[k] > 2)
@@ -14937,8 +16228,7 @@ static void cut_run(int late)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rs", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rs", &v))
-        die("no record of rs");
+    await_led(0, "rs", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rs is node %u", v.leader);
@@ -15021,12 +16311,13 @@ static void scen_cuthold(void)
     cut_run(1);
 }
 
-/* 1 if one of server i's WAL segments of volume 1 holds a row with timestamp ts (rows are raw: ts at byte 4 of each) */
-static int wal_holds_ts(int i, int64_t ts)
+/* 1 if one of server i's WAL segments of volume `vol` holds a row with timestamp ts (rows are raw: ts at byte 4 of
+ * each) */
+static int wal_vol_holds_ts(int i, uint32_t vol, int64_t ts)
 {
     char dir[PATH_MAX + 80];
     server_dir(i, dir, sizeof dir);
-    strcat(dir, "/v1");
+    snprintf(dir + strlen(dir), sizeof dir - strlen(dir), "/v%" PRIu32, vol);
     DIR *d = opendir(dir);
     if (!d)
         return 0;
@@ -15080,6 +16371,11 @@ static int wal_holds_ts(int i, int64_t ts)
     return found;
 }
 
+static int wal_holds_ts(int i, int64_t ts)
+{
+    return wal_vol_holds_ts(i, 1, ts);
+}
+
 /* replflip (rd-nocheck): the data links carry no frame check by default, so a flipped bit in a record reaches the
  * replica's driver. Every 8th APPEND with records gets one byte of its first record flipped as it is received
  * (TSDB_REPLD_TEST=flipin, on every server); the driver drops it before the core (msg_refused: the record is not the
@@ -15104,8 +16400,7 @@ static int repl_hook_run(const char *name, const char *env)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rf", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rf", &v))
-        die("no record of rf");
+    await_led(0, "rf", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rf is node %u", v.leader);
@@ -15240,8 +16535,7 @@ static void drvcheck_ack_run(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rf", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rf", &v))
-        die("no record of rf");
+    await_led(0, "rf", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rf is node %u", v.leader);
@@ -15380,8 +16674,7 @@ static void drvcheck_desc_run(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rf", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rf", &v))
-        die("no record of rf");
+    await_led(0, "rf", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rf is node %u", v.leader);
@@ -15532,8 +16825,7 @@ static void scen_deposetail(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rs", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rs", &v))
-        die("no record of rs");
+    await_led(0, "rs", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rs is node %u", v.leader);
@@ -15621,6 +16913,134 @@ static void scen_deposetail(void)
     rep_same(wantr, "after the deposed writer rejoined");
 }
 
+/* lateappend (Specular D-5): a leader L is deposed while a write of a client is on its way to L's WAL. L's core follows
+ * the record of the new epoch at once, L's driver demotes a moment later, after a save of REPL, and the write's bytes
+ * reach the driver in between (TSDB_REPLD_TEST=lateappend holds that moment open). L leads no more: it must not send
+ * them, or it sends them as an APPEND of the new epoch, which another member leads. In the second run it does (knob
+ * oldsender: a server before the fix) and E, the third member, hears that APPEND before anything else of the new epoch:
+ * the record is held back (holdrecs, as by a volume manager busy with another volume), its driver is held (tickstall)
+ * until L's message and then the record are in its inbox, in this order, and it hears nothing from the new leader S till
+ * then (cutfrom). E must refuse the message. It followed L instead, in an epoch that L does not lead, waited for L's
+ * answer for ever and left the ISR.
+ * Mutants: stampdeposed (L sends), appendanyleader (E takes it). */
+static void lateappend_run(int old)
+{
+    init_isr_lag_ms = 60000; /* E, held, stays in the ISR: it is the append that must not take it out */
+    for (int i = 0; i < 3; i++) {
+        penv[i] = old ? "TSDB_REPLD_TEST=cutlinks,tickstall,lateappend,oldsender"
+                      : "TSDB_REPLD_TEST=cutlinks,tickstall,lateappend";
+        envs[i] = "hold_recs_file=1,drop_fence_file=1";
+        start(i);
+    }
+    init_cluster(0, 600);
+    init_isr_lag_ms = 0;
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want3 = 3;
+    await_view(0, p_voters, &want3, "three voters");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "la", 3, &num)) != 0 || num != 1)
+        die("volume add la: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "la", i, 1, 0);
+    struct meta_volume v;
+    await_led(0, "la", 3, 30000, &v);
+    int L = server_of(v.leader), E = (L + 1) % 3, S = (L + 2) % 3;
+    if (L < 0 || L > 2)
+        die("the leader of la is node %u", v.leader);
+    uint64_t e0 = v.epoch;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "la", 30000);
+    int64_t ts = 1000;
+    float val = 1;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write with every replica up: %s", ers(rc));
+    tsdbc_close(c);
+    await_isr(L, "la", 3, 30000, "every replica in the ISR before the pause");
+    char hold[PATH_MAX + 96], stall[PATH_MAX + 96], late[PATH_MAX + 96], nofence[PATH_MAX + 96];
+    server_dir(E, hold, sizeof hold);
+    snprintf(stall, sizeof stall, "%s/tickstall", hold);
+    strcat(hold, "/state/holdrecs");
+    server_dir(L, late, sizeof late);
+    snprintf(nofence, sizeof nofence, "%s/state/dropfence", late);
+    strcat(late, "/lateappend");
+    touch_file(hold);
+    cut_file(E, S, 1);
+    cut_file(L, E, 1); /* L hears of its successor from the metadata group, not from a member that refuses it */
+    cut_file(L, S, 1);
+    usleep(300000); /* a round of E's cluster thread */
+    touch_file(stall);
+    touch_file(nofence); /* a FENCE would depose L in its own epoch: it was sent while L could not be reached */
+    touch_file(late);
+    struct rep_writer w = {.port = cports[L], .id = id, .t0 = 7300000123LL, .count = 1};
+    pthread_t t;
+    if (pthread_create(&t, NULL, rep_write_thread, &w) != 0)
+        die("pthread_create");
+    await_log_count(L, "are held until a newer epoch", 1, 10000);
+    pause_server(L, 1);
+    int Nw = await_promoted(S, "la", ids[L], e0, &v);
+    if (Nw != S)
+        die("server %d leads la at epoch %" PRIu64 ", not server %d", Nw, v.epoch, S);
+    pause_server(L, 0);
+    usleep(500000); /* what was sent to L meanwhile has come, and its links are made again */
+    unlink(nofence);
+    await_log_count(L, " held meanwhile we", 1, 60000);
+    char out[64];
+    snprintf(out, sizeof out, "held meanwhile went out under epoch %" PRIu64, v.epoch);
+    int sent = log_has(L, out);
+    if (!old && !log_has(L, "held meanwhile were not sent"))
+        die("server %d, no longer the leader of la, sent a record%s", L, sent ? " under its successor's epoch" : "");
+    if (old && !sent)
+        die("server %d sent no record under epoch %" PRIu64 ": this run proves nothing", L, v.epoch);
+    await_log_count(L, ": a replica again", 1, 30000);
+    usleep(300000); /* L's message is in E's inbox; then the record */
+    unlink(hold);
+    char came[96];
+    snprintf(came, sizeof came, "the record of epoch %" PRIu64 " came while the ticks are held", v.epoch);
+    await_log_count(E, came, 1, 30000);
+    unlink(stall);
+    if (old && !log_has(E, "from a member that does not lead its epoch"))
+        usleep(500000); /* E's driver goes through its inbox (the refusal itself is not asked for: the ISR is) */
+    usleep(200000);
+    cut_file(E, S, 0);
+    cut_file(L, E, 0);
+    cut_file(L, S, 0);
+    pthread_join(t, NULL);
+    if (w.rc == 0)
+        die("the write on the deposed leader was acknowledged");
+    c = client(S);
+    tsdbc_set_retry(c, 20000);
+    ts = 2000;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write to the new leader: %s", ers(rc));
+    /* E keeps up with S: the row S acknowledged is in E's log, in the same epoch */
+    for (uint64_t t0 = now_ms(); !wal_holds_ts(E, ts); usleep(20000))
+        if (now_ms() - t0 > 20000)
+            die("server %d does not follow the leader of epoch %" PRIu64 ": a row is not in its log after 20 s", E, v.epoch);
+    tsdbc_close(c);
+    struct meta_volume now;
+    if (!vol_rec(S, "la", &now) || now.epoch != v.epoch)
+        die("la is at epoch %" PRIu64 ", not %" PRIu64 ": a failover hid what was to be seen", now.epoch, v.epoch);
+    if (old && !log_has(E, "from a member that does not lead its epoch"))
+        die("server %d never refused the deposed leader's APPEND: this run proves nothing", E);
+    /* L was dropped from the ISR during promotion; let it truncate its stale record and catch up before stopping */
+    await_isr(S, "la", 3, 30000, "every replica back in the ISR before the clean stop");
+    stop_all();
+    uint64_t wantr[REP_NAMES] = {2, 0, 0, 0};
+    rep_same(wantr, "after a clean stop");
+}
+
+static void scen_lateappend(void)
+{
+    scenario("lateappend");
+    lateappend_run(0);
+    scenario("lateappend-old");
+    lateappend_run(1);
+    printf("  a leader deposed with a write in its WAL writer sends nothing under the new epoch, and a member that gets "
+           "such a record from an older server refuses it and follows the epoch's leader\n");
+}
+
 /* readdepose (int-r review F1): a read on the leader L of a replicated volume, admitted under its lease and the
  * volume led here, then held before its snapshot (TSDBD_TEST_READ_STALL), while L is deposed: cut from its replicas on
  * the data links (TSDB_REPLD_TEST=cutlinks), the group moves the volume and L, fenced, reopens its engine as a
@@ -15671,8 +17091,7 @@ static void scen_readdepose(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rd", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rd", &v))
-        die("no record of rd");
+    await_led(0, "rd", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rd is node %u", v.leader);
@@ -15782,8 +17201,7 @@ static void scen_cutstuck(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "rs", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "rs", &v))
-        die("no record of rs");
+    await_led(0, "rs", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of rs is node %u", v.leader);
@@ -15860,6 +17278,253 @@ static void scen_cutstuck(void)
     uint64_t wantr[REP_NAMES] = {0};
     wantr[0] = (uint64_t)acked + 1;
     rep_same(wantr, "after the cut and the given-up move");
+}
+
+/* silentlead (Specular D-9): the server that leads a volume is killed and is back at once, before the group takes it for
+ * down, and then does not get to the volume: its volume manager is held before its start sweep (sweep_hold), as by a slow
+ * disk or by another volume's long recovery. Its heartbeats say that it is up and name no volume at all. The Raft leader
+ * took "nothing said" for "leads", so the volume had no leader for as long as that lasted, while a server that stays
+ * away is replaced after 3 s. The group must promote another replica, which holds the row and takes a write. */
+static void scen_silentlead(void)
+{
+    scenario("silentlead");
+    strict_reads = 1;
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "sl", 3, &num)) != 0 || num != 1)
+        die("volume add sl: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "sl", i, 1, 0);
+    struct meta_volume v;
+    await_led(0, "sl", 3, 30000, &v);
+    int L = server_of(v.leader);
+    if (L < 0 || L > 2)
+        die("the leader of sl is node %u", v.leader);
+    uint64_t e0 = v.epoch;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "sl", 30000);
+    int64_t ts = 1000000;
+    float val = 1;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write: %s", ers(rc));
+    tsdbc_close(c);
+    await_isr(0, "sl", 3, 30000, "every replica in the ISR before the kill");
+
+    char hold[PATH_MAX + 64], at[PATH_MAX + 64];
+    server_dir(L, hold, sizeof hold);
+    snprintf(at, sizeof at, "%s/sweep_at", hold);
+    strcat(hold, "/sweep_hold");
+    touch_file(hold);
+    penv[L] = "TSDB_CVOL_TEST=sweep_hold_file=1";
+    stop(L, SIGKILL);
+    start(L);
+    uint64_t t0 = now_ms();
+    for (; access(at, F_OK) != 0; usleep(20000))
+        if (now_ms() - t0 > 20000)
+            die("server %d did not come to its start sweep in 20 s", L);
+    int via = (L + 1) % 3, Nw = -1;
+    for (;; usleep(50000)) {
+        if (vol_rec(via, "sl", &v) && v.epoch > e0 && v.leader != ids[L]) {
+            Nw = server_of(v.leader);
+            break;
+        }
+        if (now_ms() - t0 > 40000)
+            die("server %d is up, says nothing of the volume that it leads, and is still its leader after 40 s", L);
+    }
+    uint64_t tp = now_ms();
+    if (Nw < 0 || Nw > 2)
+        die("the new leader is node %u", v.leader);
+    c = client(Nw);
+    tsdbc_set_retry(c, 20000);
+    ts = 2000000;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write to the new leader: %s", ers(rc));
+    if (rows_of(c, id) != 2)
+        die("the new leader reads %d rows, not 2", rows_of(c, id));
+    tsdbc_close(c);
+    unlink(hold);
+    await_isr(Nw, "sl", 3, 60000, "the old leader back as a replica");
+    stop_all();
+    uint64_t wantr[REP_NAMES] = {2, 0, 0, 0};
+    rep_same(wantr, "after the silent leader was replaced");
+    printf("  server %d, up again at once and silent about its volume, was replaced as its leader after %" PRIu64 " ms\n", L,
+           tp - t0);
+}
+
+/* openlease (Specular D-34): one server, L, holds the only copy of two volumes. It is killed and is back at once,
+ * before the group takes it for down, opens the first volume, Y, and takes long over the second, X (slow_open_ms). The
+ * group takes L's silence about X for its resignation (silentlead), fences X's only member, L, whose driver of X does not
+ * exist yet and answers nothing, and begins again for as long as the open lasts. A promotion that waits for the old
+ * leader's answer keeps the read lease from it, which is one for the whole server: Y was refused all that time, and no
+ * other server could take Y either, for L is up and leads it. Y must answer every read from its open on.
+ * TSDB_CLUSTER_MUTANT=leasenocand fails it. */
+static void scen_openlease(void)
+{
+    enum { SLOW_MS = 50000, WATCH_MS = 45000 };
+    scenario("openlease");
+    strict_reads = 1;
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    int rc, R = meta_leader_of(3), L = -1;
+    uint32_t first[3] = {0}, X = 0, Y = 0, num;
+    char name[16], yname[16], xname[16];
+    for (int k = 0; k < 12 && L < 0; k++) { /* two volumes of one replica on one server that does not lead the group */
+        struct meta_volume v;
+        snprintf(name, sizeof name, "ol%d", k);
+        if ((rc = vol_add(0, name, 1, &num)) != 0)
+            die("volume add %s: %s", name, cluster_strerror(rc));
+        if (!vol_rec(0, name, &v))
+            die("no record of %s", name);
+        int s = server_of(v.leader);
+        if (s < 0 || s > 2 || s == R)
+            continue;
+        if (!first[s]) {
+            first[s] = num;
+            continue;
+        }
+        L = s, Y = first[s], X = num;
+    }
+    if (L < 0)
+        die("twelve volumes of one replica, and no server but the Raft leader (server %d) has two", R);
+    snprintf(yname, sizeof yname, "ol%" PRIu32, Y - 1);
+    snprintf(xname, sizeof xname, "ol%" PRIu32, X - 1);
+    tsdbc *c = client(L);
+    tsdb_sid idy = rep_series(c, rep_names[0], yname, 30000), idx = rep_series(c, rep_names[1], xname, 30000);
+    int64_t ts = 1000;
+    float val = 1;
+    if ((rc = tsdbc_insert_series(c, idy, &ts, &val, 1)) != 0 || (rc = tsdbc_insert_series(c, idx, &ts, &val, 1)) != 0)
+        die("a write to each volume: %s", ers(rc));
+    tsdbc_close(c);
+
+    char slow[80], taken[96], opened[64];
+    snprintf(slow, sizeof slow, "slow_open_ms=%d,slow_open_from=%" PRIu32, SLOW_MS, X);
+    snprintf(taken, sizeof taken, "volume %" PRIu32 ": leader %" PRIu32 " of epoch", X, ids[L]);
+    snprintf(opened, sizeof opened, "volume %" PRIu32 " (%s): open as the", X, xname);
+    int opens = log_count(L, opened);
+    envs[L] = slow;
+    stop(L, SIGKILL);
+    start(L);
+    uint64_t t0 = now_ms();
+    c = client(L);
+    tsdbc_set_retry(c, 0);
+    int rows = 0;
+    while ((rc = lease_read(c, idy, 0, &rows)) != 0) {
+        if (now_ms() - t0 > 20000)
+            die("server %d reads nothing of %s 20 s after its restart: %s", L, yname, ers(rc));
+        usleep(50000);
+    }
+    int downs = log_count(R, " down ("); /* the restart itself is proposed as a new incarnation */
+    uint64_t t_up = now_ms(), n = 0, refused = 0, t_ref = 0;
+    int rc_ref = 0;
+    for (; now_ms() - t0 < WATCH_MS; n++, usleep(50000))
+        if ((rc = lease_read(c, idy, 0, &rows)) != 0 || rows != 1) {
+            if (!refused++)
+                t_ref = now_ms() - t0, rc_ref = rc;
+        }
+    tsdbc_close(c);
+    if (log_count(L, opened) != opens)
+        die("server %d opened %s within the %d ms: the case proves nothing", L, xname, WATCH_MS);
+    if (log_count(R, " down (") != downs)
+        die("server %d was taken for down: the case proves nothing", L);
+    if (!log_has(R, taken))
+        die("the group never took server %d's silence about %s for its resignation: the case proves nothing", L, xname);
+    if (refused)
+        die("server %d, which has %s open and leads it, refused %" PRIu64 " of %" PRIu64 " reads while it opened %s "
+            "(the first %" PRIu64 " ms after its restart: %s)", L, yname, refused, n, xname, t_ref, ers(rc_ref));
+    c = client(L);
+    tsdbc_set_retry(c, 60000);
+    if ((rc = lease_read(c, idx, 0, &rows)) != 0 || rows != 1)
+        die("%s after its slow open: %s, %d rows", xname, ers(rc), rows);
+    tsdbc_close(c);
+    stop_all();
+    printf("  server %d answered every one of %" PRIu64 " reads of the volume it had open, from %" PRIu64 " ms after "
+           "its restart on, while the open of another held up a promotion\n", L, n, t_up - t0);
+}
+
+/* openfeed (Specular D-7): server 2 holds `of1` and is then given `of2`, whose first open takes 15 s there (slow_open_ms:
+ * a slow disk, a long log). Its volume manager opened volumes and handed new records to the open ones on one thread, so
+ * for those 15 s of1 got no news on that server: made its leader, it never heard of it, and the group elected it again
+ * and again; and a leader never heard that a dead member had left its ISR, so its writes hung. Both must work while of2
+ * is still opening: server 2 leads of1 and takes a write, and takes another after server 1 was killed.
+ * TSDB_CVOL_MUTANT=feedbymgr (one thread, as before) fails it. */
+static void scen_openfeed(void)
+{
+    enum { SLOW_MS = 15000 };
+    static const char opened[] = "volume 2 (of2): open as the";
+    scenario("openfeed");
+    strict_reads = 1;
+    envs[2] = "slow_open_ms=15000,slow_open_from=2"; /* of1 opens at once, of2 takes its time */
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t num, num2;
+    int rc;
+    if ((rc = vol_add(0, "of1", 3, &num)) != 0 || num != 1)
+        die("volume add of1: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "of1", i, 1, 0);
+    await_isr(0, "of1", 3, 30000, "every replica of of1 in the ISR");
+    struct meta_volume v;
+    await_led(0, "of1", 3, 30000, &v);
+    int L = server_of(v.leader);
+    if (L < 0 || L > 1)
+        die("the leader of of1 is node %u, wanted server 0 or 1", v.leader);
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "of1", 30000);
+    tsdbc_close(c);
+
+    if ((rc = vol_add(0, "of2", 3, &num2)) != 0 || num2 != 2)
+        die("volume add of2: %s, number %" PRIu32, cluster_strerror(rc), num2);
+    await_log(2, "volume 2 (of2): delaying first open", 10000, "server 2 starts to open of2");
+    char why[256];
+    if ((rc = tr_transfer(num, ids[2], why, sizeof why)) != 0)
+        die("transfer of of1 to server 2: %s (%s)", cluster_strerror(rc), why);
+    while (!log_has(2, "volume 1: leads epoch")) {
+        if (log_has(2, opened))
+            die("server 2 was made the leader of of1 and did not hear of it while it opened of2");
+        usleep(20000);
+    }
+    c = client(2);
+    tsdbc_set_retry(c, 20000);
+    int64_t ts = 1000000;
+    float val = 1;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write to server 2: %s", ers(rc));
+    if (log_has(2, opened))
+        die("server 2 took a write for of1 only once of2 was open");
+    stop(1, SIGKILL);
+    ts = 2000000;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write to server 2 after server 1 was killed: %s", ers(rc));
+    if (log_has(2, opened))
+        die("the write waited for the dead server 1 until of2 was open: of1's leader did not hear that it left the ISR");
+    if (rows_of(c, id) != 2)
+        die("server 2 reads %d rows, not 2", rows_of(c, id));
+    tsdbc_close(c);
+    await_log(2, opened, 2 * SLOW_MS, "of2 open on server 2");
+    start(1);
+    await_isr(0, "of1", 3, 60000, "server 1 back in the ISR of of1");
+    await_isr(0, "of2", 3, 60000, "every replica in the ISR of of2");
+    stop_all();
+    uint64_t wantr[REP_NAMES] = {2, 0, 0, 0};
+    rep_same(wantr, "after the writes beside the open");
+    printf("  while server 2 opened of2 it was made of1's leader, took a write, and one after a member died\n");
 }
 
 /* cluster_copy_caught_up of server i as its copy probe (TSDB_CLUSTER_TEST copy_probe=1, a thread of its own) wrote it
@@ -16241,9 +17906,7 @@ static void scen_margins(void)
         if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
             die("ec=4+2 m42 with six stores: %s (%s)", cluster_strerror(rc), text);
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "m42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of m42 with a leader in server 0's copy 30 s after the add");
+    await_led(0, "m42", 0, 60000, &e);
     if (e.redundancy != META_RED_EC || e.nstripe != 6 || e.nrep != 3)
         die("m42: redundancy %u nstripe %" PRIu32 " replicas %" PRIu32, e.redundancy, e.nstripe, e.nrep);
     int L = server_of(e.leader), R = -1, S = -1;
@@ -16530,7 +18193,25 @@ static int ecb_live_parts(int i, uint32_t num, char *buf, size_t cap)
     return n;
 }
 
-static int tr_transfer(uint32_t num, uint32_t to, char *why, size_t n);
+/* Leader i of the ec volume num may put and delete at epoch e. At its promotion it asks every stripe member to hold
+ * e, and one that does not answer (restarted a moment ago, its chunk link not up yet) leaves the volume without a put
+ * or delete until all of them do: the settle thread asks again every second. "leads epoch E" says nothing about that.
+ * A test that goes on to stop or damage a member must wait for this first, or the member it takes away is one the
+ * leader still waits for, and nothing is ever put (asan, 2026-12-25). The refusal is logged before "leads epoch E", so
+ * the caller, which has seen that line, reads a log that already says which of the two it is. (The first line is looked
+ * for without the volume's number: a scenario that calls this has one ec volume.) */
+static void await_puts_open(int i, uint32_t num, uint64_t e)
+{
+    char shut[96], open[96];
+    snprintf(shut, sizeof shut, "stripe members do not hold epoch %" PRIu64 " ", e);
+    snprintf(open, sizeof open, "volume %" PRIu32 ": every stripe member holds epoch %" PRIu64 ":", num, e);
+    if (!log_has(i, shut))
+        return;
+    for (uint64_t t0 = now_ms(); !log_has(i, open); usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("server %d leads volume %" PRIu32 " at epoch %" PRIu64 " and every stripe member is up, but 60 s later "
+                "it still puts nothing", i, num, e);
+}
 
 static void scen_ecbasic(void)
 {
@@ -16578,16 +18259,12 @@ static void scen_ecbasic(void)
         if (rc != CLUSTER_ERR_NOTLEADER || now_ms() - t0 > 30000)
             die("the twin t42: %s", cluster_strerror(rc));
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of e42 with a leader in server 0's copy 30 s after the add");
+    await_led(0, "e42", 0, 60000, &e);
     int L = server_of(e.leader);
     if (L < 0)
         die("e42's leader %" PRIu32 " is no server of the test", e.leader);
     struct meta_volume tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of t42 with a leader in server 0's copy 30 s after the add");
+    await_led(0, "t42", 0, 60000, &tv);
     int Lt = server_of(tv.leader);
     if (Lt < 0)
         die("t42's leader %" PRIu32 " is no server of the test", tv.leader);
@@ -16715,7 +18392,7 @@ static void scen_ecbasic(void)
         if (T < 0)
             die("e42 has no replica besides its leader %d", L);
         char why[256];
-        for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[T], why, sizeof why)) != 0; usleep(500000))
+        for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[T], why, sizeof why)) != 0; usleep(500000))
             if (now_ms() - t0 > 60000) /* a member restarted above may still be out of the ISR */
                 die("transfer of e42 to server %d: %s (%s)", T, cluster_strerror(rc), why);
         struct meta_volume ne;
@@ -16731,6 +18408,7 @@ static void scen_ecbasic(void)
         for (uint64_t t0 = now_ms(); !log_has(T, lead); usleep(50000))
             if (now_ms() - t0 > 30000)
                 die("server %d named e42's leader but has not reopened as its writer in 30 s", T);
+        await_puts_open(T, num, ne.epoch); /* the victims were restarted just before: one may not have answered yet */
         L = T;
         tsdbc_close(c);
         c = client(L);
@@ -16944,10 +18622,16 @@ static void scen_ecslow(void)
     printf("  skipped: this build has no erasure codec (x86-64 only)\n");
     return;
 #else
-    static char dpath[PATH_MAX + 64], denv[PATH_MAX + 128];
+    static char dpath[PATH_MAX + 64], hpath[PATH_MAX + 64], denv[2 * PATH_MAX + 256];
     snprintf(dpath, sizeof dpath, "%s/read_delay.cfg", base);
     unlink(dpath);
-    snprintf(denv, sizeof denv, "TSDB_CHUNKPEER_TEST=read_delay=%s", dpath);
+    /* No re-encode in this scenario (held while the file exists): these settings settle a day in several objects, and
+     * the policy combined those of a day with more than four while the phases below count chunk reads. Its own reads
+     * were counted too (a sweep of 160 windows read 485 chunks, the next one 837), so an honest run could fail. Nor any
+     * prefetch (test_seam tests it): a window that lies in two objects can look like a walk, and the granules read ahead
+     * are chunk reads that no query of this scenario asked for. */
+    put_file("hold_reencode", "", hpath, sizeof hpath);
+    snprintf(denv, sizeof denv, "TSDB_CHUNKPEER_TEST=read_delay=%s TSDB_REENCODE_HOLD=%s TSDB_EC_PREFETCH=0", dpath, hpath);
     for (int i = 0; i < 6; i++) {
         penv[i] = denv;
         start(i);
@@ -16988,12 +18672,8 @@ static void scen_ecslow(void)
         if (rc != CLUSTER_ERR_NOTLEADER || now_ms() - t0 > 30000)
             die("the twin t42: %s", cluster_strerror(rc));
     struct meta_volume e, tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of e42 with a leader 30 s after add");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of t42 with a leader 30 s after add");
+    await_led(0, "e42", 0, 60000, &e);
+    await_led(0, "t42", 0, 60000, &tv);
     int L = server_of(e.leader), Lt = server_of(tv.leader), ml = leader_of(L);
     if (L < 0 || Lt < 0)
         die("e42 leader %d or t42 leader %d invalid", L, Lt);
@@ -17113,23 +18793,77 @@ static void scen_ecslow(void)
             printf("  baseline: %" PRIu64 " chunk reads (slow target server %d node %" PRIu32 ": %" PRIu64 " reads)\n",
                    base_reads, slow_srv, slow_node, slow_best);
 
-            /* Phase 2: 5% token bucket cap (6 delayed reads < 8 -> no read-avoid; hedges on slow_node capped at
-             * 1 + slow_reads/20 and total reads bounded by accounted hedges + 5% cache variance; kills hedgeall). */
+            /* Phase 2: 5% token bucket cap (at most 6 delayed reads in 10 s < 8 -> no read-avoid; hedges on slow_node
+             * capped at 1 + slow_reads/20, and no query reads more than its granules' cells but for the hedges'; kills
+             * hedgeall). The cap is checked after every query of the sweep, not only at its end: at the end the reads
+             * of the whole sweep had earned a cap of 4 to 11, more than six delayed reads can hedge, and hedgeall
+             * passed. The delays come one at a time, each once the one before it was used. The case is proven once a
+             * hedge went out and a later delayed read was refused one, which shows as a query that waited its whole
+             * delay out; reads that cross a cell never race a hedge, so a burst of six may not get there, and the next
+             * burst waits until the slow node's timeouts are out of read-avoid's 10 s window. */
             uint64_t p2_r0 = ecslow_metric_sum(mbuf, "tsdb_chunk_reads_total", e.stripe, e.nstripe);
             uint64_t p2_sr0 = ecslow_metric_peer(mbuf, "tsdb_chunk_reads_total", slow_node);
             uint64_t p2_h0 = ecslow_metric_peer(mbuf, "tsdb_chunk_read_hedges_total", slow_node);
             uint64_t p2_allh0 = ecslow_metric_sum(mbuf, "tsdb_chunk_read_hedges_total", e.stripe, e.nstripe);
-            ecslow_write_delay(dpath, slow_node, 550, 6);
+            /* No read that nothing accounts for. A granule touches at most two cells, so a query reads at most two chunks
+             * per granule that it decodes, all of them missing the cache. A granule on two cells is one batch of two
+             * reads (try_remote_read_parallel); a batch that is not whole by the hedge time, 20 ms at the least, is given
+             * up and its cells are read again one by one: two reads more, which no hedge counts. So only a query that
+             * took that long may have read each of its granules twice. What is above that (`extra`) must be the k reads
+             * of a hedge, which may also be counted a query late. The bound is per query and takes nothing from the
+             * baseline sweeps: which granules the cache still answers differs from sweep to sweep, and where the rows
+             * settled as several objects a window needs a granule of each, some of them cached and some not (a run read
+             * 471 chunks where the windows' costs in the baseline added up to 453; 2026-12-25). */
+            uint64_t p2_extra = 0, p2_gran = 0, p2_seen = p2_r0;
+            int delays = 1, burst = 1, refused = 0;
+            uint64_t armed_at = p2_sr0; /* the slow node's reads when the current delay was written */
+            ecslow_write_delay(dpath, slow_node, 550, 1);
             for (int wi = 0; wi < ECS_WINS; wi++) {
                 int g = worder[wi];
                 int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
                 for (int s = 0; s < ECS_SERIES; s++) {
                     struct ecb_sum a;
+                    uint64_t q0 = now_ms();
                     if ((rc = ecslow_read_win(c, ide[s], ws, we, &a)) != 0 || a.n != oracle[s][g].n ||
                         a.h != oracle[s][g].h)
                         die("ecslow: phase2 s=%d g=%d: %s", s, g, ers(rc));
+                    uint64_t took = now_ms() - q0;
+                    tsdb_query_stats qs;
+                    if ((rc = tsdbc_last_query_stats(c, &qs)) != 0 || qs.granules == 0)
+                        die("ecslow: phase2 s=%d g=%d: the query's statistics: %s, %" PRIu64 " granules", s, g, ers(rc),
+                            qs.granules);
+                    metrics_get(mport[L], mbuf, sizeof mbuf);
+                    uint64_t seen = ecslow_metric_sum(mbuf, "tsdb_chunk_reads_total", e.stripe, e.nstripe);
+                    /* 19: `took` is the difference of two clock readings cut to whole ms */
+                    uint64_t may = (took >= 19 ? 4 : 2) * qs.granules;
+                    if (seen - p2_seen > may)
+                        p2_extra += seen - p2_seen - may;
+                    p2_seen = seen;
+                    p2_gran += qs.granules;
+                    uint64_t sr = ecslow_metric_peer(mbuf, "tsdb_chunk_reads_total", slow_node);
+                    uint64_t hs = ecslow_metric_peer(mbuf, "tsdb_chunk_read_hedges_total", slow_node) - p2_h0;
+                    if (hs > 1u + (sr - p2_sr0) / 20u)
+                        die("ecslow: %" PRIu64 " hedges on slow node exceeded 5%% token bucket cap %" PRIu64 " after %"
+                            PRIu64 " slow reads, %d of them delayed (hedgeall?)", hs, 1u + (sr - p2_sr0) / 20u,
+                            sr - p2_sr0, delays);
+                    if (sr == armed_at)
+                        continue; /* no read of the slow node yet: the delay still waits for one */
+                    if (hs >= 1 && took >= 500)
+                        refused++;
+                    if ((hs >= 1 && refused) || delays == 24)
+                        continue;
+                    if (++burst > 6) {
+                        usleep(10500000);
+                        burst = 1;
+                    }
+                    delays++;
+                    armed_at = sr;
+                    /* the hook counts the reads of one line of the file: a delay of another length is a new line */
+                    ecslow_write_delay(dpath, slow_node, 550 + delays, 1);
                 }
             }
+            if (!refused)
+                die("ecslow: %d delayed reads and none was refused a hedge (the case proved nothing)", delays);
             usleep(700000); /* let any late primary finish and record */
             metrics_get(mport[L], mbuf, sizeof mbuf);
             uint64_t p2_reads = ecslow_metric_sum(mbuf, "tsdb_chunk_reads_total", e.stripe, e.nstripe) - p2_r0;
@@ -17144,18 +18878,19 @@ static void scen_ecslow(void)
                    p2_reads, base_reads, (double)p2_reads / (double)base_reads, p2_hedges, max_slow_hedges,
                    p2_slow_reads, p2_other_hedges, p2_avoid);
             if (p2_avoid != 0)
-                die("ecslow: entered read-avoid after only 6 delayed reads");
+                die("ecslow: entered read-avoid after at most 6 delayed reads in 10 s");
             if (p2_hedges == 0)
                 die("ecslow: no hedge launched during delayed reads");
             if (p2_hedges > max_slow_hedges)
                 die("ecslow: %" PRIu64 " hedges on slow node exceeded 5%% token bucket cap %" PRIu64 " (%" PRIu64
                     " slow reads; hedgeall?)",
                     p2_hedges, max_slow_hedges, p2_slow_reads);
-            uint64_t max_p2_reads = base_reads + 4u * p2_all_hedges + (base_reads * 5u) / 100u;
-            if (p2_reads > max_p2_reads)
-                die("ecslow: total chunk reads %" PRIu64 " exceeded bound %" PRIu64
-                    " (baseline %" PRIu64 " + 4*%" PRIu64 " hedges + 5%%)",
-                    p2_reads, max_p2_reads, base_reads, p2_all_hedges);
+            printf("  bucket phase: %d delayed reads, %" PRIu64 " hedged, %d waited out\n", delays, p2_hedges, refused);
+            p2_extra += p2_reads + p2_r0 - p2_seen; /* counted after the last query */
+            if (p2_extra > 4u * p2_all_hedges)
+                die("ecslow: %" PRIu64 " chunk reads that no granule accounts for, %" PRIu64 " hedges of 4 explain"
+                    " no more than %" PRIu64 " (%" PRIu64 " reads for %" PRIu64 " granules; baseline %" PRIu64 ")", p2_extra,
+                    p2_all_hedges, 4u * p2_all_hedges, p2_reads, p2_gran, base_reads);
 
             /* Phase 3: Sustained delay (550 ms on every read to slow_node) -> enters read-avoid after 8 timeouts;
              * query p99 stays bounded (kills mutant noavoid). */
@@ -17486,9 +19221,7 @@ static void scen_ec16(void)
         if (rc != CLUSTER_ERR_NOTLEADER || now_ms() - t0 > 30000)
             die("the twin t164: %s", cluster_strerror(rc));
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e164", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of e164 with a leader in server 0's copy 30 s after the add");
+    await_led(0, "e164", 0, 60000, &e);
     if (e.redundancy != META_RED_EC || e.ec_k != 16 || e.ec_m != 4 || e.nstripe != 20 || e.nrep != 5)
         die("e164: redundancy %u ec=%u+%u nstripe %" PRIu32 " nrep %" PRIu32, e.redundancy, e.ec_k, e.ec_m, e.nstripe,
             e.nrep);
@@ -17496,9 +19229,7 @@ static void scen_ec16(void)
     if (L < 0)
         die("e164's leader %" PRIu32 " is no server of the test", e.leader);
     struct meta_volume tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t164", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of t164 with a leader in server 0's copy 30 s after the add");
+    await_led(0, "t164", 0, 60000, &tv);
     int Lt = server_of(tv.leader);
     if (Lt < 0)
         die("t164's leader %" PRIu32 " is no server of the test", tv.leader);
@@ -17699,9 +19430,7 @@ static void ec8_run(int ec_k, int ec_m, int nnodes, const char *subtag)
             die("twin %s: %s", tname, cluster_strerror(rc));
 
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, vname, &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of %s with a leader within 30 s", vname);
+    await_led(0, vname, 0, 60000, &e);
     if (e.redundancy != META_RED_EC || e.ec_k != (uint8_t)ec_k || e.ec_m != (uint8_t)ec_m ||
         e.nstripe != (uint32_t)(ec_k + ec_m) || e.nrep != (uint32_t)(ec_m + 1))
         die("%s: redundancy %u ec=%u+%u nstripe %" PRIu32 " nrep %" PRIu32, vname, e.redundancy, e.ec_k, e.ec_m,
@@ -17710,9 +19439,7 @@ static void ec8_run(int ec_k, int ec_m, int nnodes, const char *subtag)
     if (L < 0)
         die("%s's leader %" PRIu32 " is unknown", vname, e.leader);
     struct meta_volume tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, tname, &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("no record of twin %s with a leader within 30 s", tname);
+    await_led(0, tname, 0, 60000, &tv);
     int Lt = server_of(tv.leader);
     if (Lt < 0)
         die("twin %s's leader %" PRIu32 " is unknown", tname, tv.leader);
@@ -17835,7 +19562,7 @@ static void ec8_run(int ec_k, int ec_m, int nnodes, const char *subtag)
 
     /* Transfer leadership to T so its EC granule cache is cold before killing the (m+1)-th stripe member. */
     char why[256];
-    for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[T], why, sizeof why)) != 0; usleep(300000))
+    for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[T], why, sizeof why)) != 0; usleep(300000))
         if (now_ms() - t0 > 60000)
             die("[%s] transfer %s to server %d: %s (%s)", subtag, vname, T, cluster_strerror(rc), why);
     struct meta_volume ne;
@@ -17948,6 +19675,25 @@ static int ecgc_leader_of(uint32_t num, int via, struct meta_volume *out)
 static int ecb_ec_parts_for_pos(int srv, uint32_t num, uint32_t pos, int *total_chunks_out);
 #endif
 
+#ifdef TSDB_EC
+/* Wakes a leader that was stopped (SIGSTOP) while one of its workers waited at the file `trig`, and lets that worker go on
+ * only once the server knows that another leads: the members' fence must refuse what it then sends at its old epoch
+ * (r8f F4). A deposed writer closes its engine at once and its workers give up what they wait for (test_cluster
+ * ecdepose), so most of the time nothing would reach the fence: <dir>/demotehold, whose path goes to `hold`, keeps the
+ * engine open until the caller has seen the refusal and removes the file. */
+static void ecgc_wake_deposed(int old, const char *trig, char *hold, size_t n)
+{
+    char d[PATH_MAX + 64];
+    server_dir(old, d, sizeof d);
+    snprintf(hold, n, "%s/demotehold", d);
+    touch_file(hold);
+    int before = log_count(old, "deposed, the demote held");
+    pause_server(old, 0);
+    await_log_count(old, "deposed, the demote held", before + 1, 60000);
+    unlink(trig);
+}
+#endif
+
 static void scen_ecgc(void)
 {
     scenario("ecgc");
@@ -17956,7 +19702,7 @@ static void scen_ecgc(void)
     return;
 #else
     static char trig_cold[PATH_MAX + 64], trig_midput[PATH_MAX + 64], trig_crashdel[PATH_MAX + 64],
-        trig_pausedel[PATH_MAX + 64];
+        trig_pausedel[PATH_MAX + 64], hold_demote[PATH_MAX + 80];
     snprintf(trig_cold, sizeof trig_cold, "%s/trig_cold", base);
     snprintf(trig_midput, sizeof trig_midput, "%s/trig_midput", base);
     snprintf(trig_crashdel, sizeof trig_crashdel, "%s/trig_crashdel", base);
@@ -17964,9 +19710,9 @@ static void scen_ecgc(void)
 
     static char penv_all[4 * PATH_MAX + 512];
     snprintf(penv_all, sizeof penv_all,
-             "TSDB_REPLD_TEST=cutlinks,keepall "
+             "TSDB_REPLD_TEST=cutlinks,keepall,demotehold "
              "TSDB_ECGC_TEST=orphan_grace_ms=1000,poll_ms=200,lifetime_s=1,crash_before_del=%s,pause_beforedel=%s "
-             "TSDB_CHUNKPEER_TEST=pause_midput=%s TSDB_CRASH_AT=cold-after-marker:1@%s",
+             "TSDB_CHUNKPEER_TEST=pause_midput=%s TSDB_CRASH_AT=cold-after-marker:1@!%s",
              trig_crashdel, trig_pausedel, trig_midput, trig_cold);
 
     for (int i = 0; i < 6; i++) {
@@ -18191,16 +19937,16 @@ static void scen_ecgc(void)
     tsdbc_close(c);
     c = NULL;
     pause_server(L, 1); /* SIGSTOP old leader mid-settle! */
-    unlink(trig_midput);
     oldL = L;
     L = ecgc_leader_of(num, nonrep, &e);
     if (L == oldL)
         die("leader did not move while oldL (%d) was SIGSTOPped", oldL);
     int fn0 = log_count(oldL, "fenced: below the member's epoch");
-    pause_server(oldL, 0); /* SIGCONT old leader: its copy catches up to new epoch, yet its put uses old lead epoch! */
+    ecgc_wake_deposed(oldL, trig_midput, hold_demote, sizeof hold_demote); /* its put goes on with its old lead epoch */
     for (uint64_t t0 = now_ms(); log_count(oldL, "fenced: below the member's epoch") <= fn0; usleep(200000))
         if (now_ms() - t0 > 60000)
             die("SIGCONTed old leader %d did not get FENCED on its resumed put (r8f F4)", oldL);
+    unlink(hold_demote);
     await_isr(L, "e42", 3, 60000, "all 3 replicas in ISR after SIGCONT");
     /* New leader settles day0+4 (all young .part files) and sweeps oldL's pos-0 orphan chunk via MK_GC -> total
      * chunks == live geometry sum. Waiting for live == 0 ensures no trailing .part of day0+4 settles during case 3b. */
@@ -18273,16 +20019,16 @@ static void scen_ecgc(void)
         if (now_ms() - t0 > 90000)
             die("leader %d did not hit pause_beforedel in 90 s", L);
     pause_server(L, 1); /* SIGSTOP old leader right before CHUNK_DEL! */
-    unlink(trig_pausedel);
     oldL = L;
     L = ecgc_leader_of(num, nonrep, &e);
     if (L == oldL)
         die("leader did not move while oldL (%d) was SIGSTOPped before CHUNK_DEL", oldL);
     int fd0 = log_count(oldL, "stopping GC on this deposed leader");
-    pause_server(oldL, 0); /* SIGCONT old leader: resumed CHUNK_DEL uses old lead_epoch -> FENCED! */
+    ecgc_wake_deposed(oldL, trig_pausedel, hold_demote, sizeof hold_demote); /* CHUNK_DEL at its old lead epoch: FENCED */
     for (uint64_t t0 = now_ms(); log_count(oldL, "stopping GC on this deposed leader") <= fd0; usleep(200000))
         if (now_ms() - t0 > 60000)
             die("SIGCONTed old leader %d did not get FENCED on resumed CHUNK_DEL (r8f F4)", oldL);
+    unlink(hold_demote);
     await_isr(L, "e42", 3, 60000, "all 3 replicas in ISR after SIGCONT (del)");
     for (uint64_t t0 = now_ms();; usleep(200000)) {
         int nec = ecb_ec_parts(L, num);
@@ -18332,8 +20078,7 @@ static void scen_ecgc(void)
         die("expected orphan chunk before force-leader (before %d, now %d)", ch_before_fl, ch_with_orph);
     uint64_t e0 = e.epoch;
     uint32_t old_id = e.leader;
-    stop(L, SIGKILL);
-    stop(B, SIGKILL);
+    kill_two(L, B);
     unlink(trig_midput);
     for (uint64_t t0 = now_ms();; usleep(50000)) {
         view(nonrep, &v);
@@ -18480,9 +20225,7 @@ static void scen_unsettle(void)
 
     struct meta_volume e, tv;
     int L = ecgc_leader_of(num, 0, &e);
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("unsettle: no leader for twin t42 in 30 s");
+    await_led(0, "t42", 0, 60000, &tv);
     int Lt = server_of(tv.leader);
     int reps[3], nreps = 0;
     for (uint32_t k = 0; k < e.nrep && nreps < 3; k++)
@@ -18678,7 +20421,7 @@ static void scen_unsettle(void)
     await_isr(L, "e42", 3, 60000, "ISR=3 after restarting R1 with unsettle-after-marker");
     {
         char why[256];
-        for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[R1], why, sizeof why)) != 0; usleep(200000))
+        for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[R1], why, sizeof why)) != 0; usleep(200000))
             if (now_ms() - t0 > 30000)
                 die("unsettle phase 2: transfer e42 to R1 (%d): %s (%s)", R1, cluster_strerror(rc), why);
         for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -18847,7 +20590,7 @@ static void scen_unsettle(void)
         int tgt = check_order[step];
         if (step > 0) {
             char why[256];
-            for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
+            for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
                 if (now_ms() - t0 > 30000)
                     die("unsettle: transfer e42 to replica %d failed: %s (%s)", tgt, cluster_strerror(rc), why);
             for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -19081,9 +20824,7 @@ static void scen_reencode(void)
 
     struct meta_volume e, tv;
     int L = ecgc_leader_of(num, 0, &e);
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("reencode: no leader for twin t42 in 30 s");
+    await_led(0, "t42", 0, 60000, &tv);
     int Lt = server_of(tv.leader);
     int reps[3], nreps = 0;
     for (uint32_t k = 0; k < e.nrep && nreps < 3; k++)
@@ -19263,7 +21004,7 @@ static void scen_reencode(void)
         int tgt = check_order[step];
         if (step > 0) {
             char why[256];
-            for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
+            for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
                 if (now_ms() - t0 > 30000)
                     die("reencode phase 1: transfer to %d: %s (%s)", tgt, cluster_strerror(rc), why);
             for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -19336,7 +21077,7 @@ static void scen_reencode(void)
     await_isr(L, "e42", 3, 60000, "ISR=3 after restarting F_lead with cold-after-marker");
     {
         char why[256];
-        for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[F_lead], why, sizeof why)) != 0; usleep(200000))
+        for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[F_lead], why, sizeof why)) != 0; usleep(200000))
             if (now_ms() - t0 > 30000)
                 die("reencode phase 2: transfer to %d: %s (%s)", F_lead, cluster_strerror(rc), why);
         for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -19511,7 +21252,7 @@ static void scen_reencode(void)
         int tgt = final_order[step];
         if (step > 0) {
             char why[256];
-            for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
+            for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
                 if (now_ms() - t0 > 30000)
                     die("reencode phase 2: transfer to %d: %s (%s)", tgt, cluster_strerror(rc), why);
             for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -19799,7 +21540,8 @@ static int redund_start_transient(int rc, const char *why)
 static void redund_arm_crash(int n, const char *vol_name, const char *cp_name, const char *trig_path,
                              char penv_buf[7][4 * PATH_MAX + 512], char xa[7][PATH_MAX + 256])
 {
-    /* Restart each voter one by one with TSDB_CRASH_AT=<cp_name>:1@<trig_path>, preserving Raft quorum and volume ISR. */
+    /* Restart each voter one by one with TSDB_CRASH_AT=<cp_name>:1@!<trig_path>, preserving Raft quorum and volume ISR.
+     * "@!": the first to end there takes the file away, so the next Raft leader does not end there as well. */
     struct view v0;
     int via = redund_find_up_srv(n);
     view(via, &v0);
@@ -19817,7 +21559,7 @@ static void redund_arm_crash(int n, const char *vol_name, const char *cp_name, c
         if (cp_name)
             snprintf(penv_buf[s], 4 * PATH_MAX + 512,
                      "TSDB_ECGC_TEST=poll_ms=200,lifetime_s=2 TSDB_CLUSTER_TEST=versions_mixed_file=1 "
-                     "TSDB_CRASH_AT=%s:1@%s",
+                     "TSDB_CRASH_AT=%s:1@!%s",
                      cp_name, trig_path);
         else
             snprintf(penv_buf[s], 4 * PATH_MAX + 512,
@@ -19857,7 +21599,7 @@ static void redund_arm_crash(int n, const char *vol_name, const char *cp_name, c
     }
 }
 
-/* Wait for any of the n servers to exit with status 99 on `cp_name`, unlink trigger, and restart it without crashpt. */
+/* Wait for any of the n servers to exit with status 99 on `cp_name` (it took the trigger away) and restart it without. */
 static int redund_await_crash(int n, const char *cp_name, const char *trig_path, char penv_buf[7][4 * PATH_MAX + 512],
                               char xa[7][PATH_MAX + 256])
 {
@@ -20120,17 +21862,22 @@ static void scen_reencodesum(void)
     tsdbc_close(c);
     c = NULL;
 
-    char ec_before[128] = "";
+    /* Each replica numbers its files itself, so the names are compared per replica: the new leader's could differ from
+     * the one the old leader had before anything was re-encoded, and the wait below ended at once. */
+    char ec_before[3][128] = {"", "", ""}, ec_after[3][128] = {"", "", ""};
     for (uint64_t t0 = now_ms();; usleep(200000)) {
         char live[512];
         int ok = ecb_ec_parts(L, num) == 1 && ecb_chunks(num) > 0;
         for (int k = 0; k < 3; k++)
             if (ecb_ec_parts(reps[k], num) != 1 || ecb_live_parts(reps[k], num, live, sizeof live) != 0)
                 ok = 0;
-        if (ok) {
-            res_ec_name(L, num, ec_before, sizeof ec_before);
-            break;
+        for (int k = 0; k < 3; k++) {
+            res_ec_name(reps[k], num, ec_before[k], sizeof ec_before[k]);
+            if (!ec_before[k][0])
+                ok = 0;
         }
+        if (ok)
+            break;
         if (now_ms() - t0 > 90000)
             die("reencodesum: initial settle did not complete (ec=%d/%d/%d)", ecb_ec_parts(reps[0], num),
                 ecb_ec_parts(reps[1], num), ecb_ec_parts(reps[2], num));
@@ -20197,19 +21944,23 @@ static void scen_reencodesum(void)
     L = ecgc_leader_of(num, alive, &e);
     await_isr(L, "e42", 3, 60000, "ISR=3 after summary policy restart");
 
-    /* Wait until Trigger 3 re-encodes the .ec part on the leader and all 3 replicas retire the old .ec cleanly. */
-    char ec_after[128] = "";
+    /* Wait until Trigger 3 has re-encoded the .ec part on the leader and on both others (the new file has another level
+     * or another block number, so its name is new on each), and all 3 replicas have let go of the old .ec. */
     for (uint64_t t0 = now_ms();; usleep(200000)) {
-        res_ec_name(L, num, ec_after, sizeof ec_after);
-        int ok = ec_after[0] != '\0' && strcmp(ec_after, ec_before) != 0;
-        for (int k = 0; k < 3; k++)
-            if (ecb_ec_parts(reps[k], num) != 1 || ecb_retired_ec(reps[k], num) != 0)
+        int ok = 1;
+        for (int k = 0; k < 3; k++) {
+            res_ec_name(reps[k], num, ec_after[k], sizeof ec_after[k]);
+            if (!ec_after[k][0] || strcmp(ec_after[k], ec_before[k]) == 0 || ecb_ec_parts(reps[k], num) != 1 ||
+                ecb_retired_ec(reps[k], num) != 0)
                 ok = 0;
+        }
         if (ok)
             break;
         if (now_ms() - t0 > 90000)
-            die("reencodesum: Trigger 3 re-encode did not complete (before=%s after=%s ec=%d/%d/%d ret=%d/%d/%d)",
-                ec_before, ec_after, ecb_ec_parts(reps[0], num), ecb_ec_parts(reps[1], num), ecb_ec_parts(reps[2], num),
+            die("reencodesum: Trigger 3 re-encode did not complete (before=%s/%s/%s after=%s/%s/%s ec=%d/%d/%d "
+                "ret=%d/%d/%d)",
+                ec_before[0], ec_before[1], ec_before[2], ec_after[0], ec_after[1], ec_after[2],
+                ecb_ec_parts(reps[0], num), ecb_ec_parts(reps[1], num), ecb_ec_parts(reps[2], num),
                 ecb_retired_ec(reps[0], num), ecb_retired_ec(reps[1], num), ecb_retired_ec(reps[2], num));
     }
     for (int k = 0; k < 3; k++)
@@ -20224,7 +21975,7 @@ static void scen_reencodesum(void)
         L = ecgc_leader_of(num, 0, &e);
         if (tgt != L) {
             char why[256];
-            for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
+            for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
                 if (now_ms() - t0 > 30000)
                     die("reencodesum: transfer to %d: %s (%s)", tgt, cluster_strerror(rc), why);
             for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -20238,8 +21989,13 @@ static void scen_reencodesum(void)
         c = client(tgt);
         tsdb_bucket *b = NULL;
         size_t nb = 0;
-        if ((rc = tsdbc_query_agg(c, id, day0, day0 + 180000LL, 60000LL, &b, &nb)) != 0 || nb != 3)
-            die("reencodesum: query on %d failed: %s (nb=%zu)", tgt, ers(rc), nb);
+        /* named the leader, it may still be opening its writer: UNAVAILABLE until then */
+        for (uint64_t t0 = now_ms(); (rc = tsdbc_query_agg(c, id, day0, day0 + 180000LL, 60000LL, &b, &nb)) != 0;
+             usleep(100000))
+            if (rc != TSDB_ERR_UNAVAILABLE || now_ms() - t0 > 30000)
+                die("reencodesum: query on %d failed: %s", tgt, ers(rc));
+        if (nb != 3)
+            die("reencodesum: query on %d answered %zu buckets, not 3", tgt, nb);
         if (!have_ref) {
             memcpy(ref_b, b, sizeof ref_b);
             have_ref = true;
@@ -20286,8 +22042,83 @@ static void scen_reencodesum(void)
         if (found != 1)
             die("reencodesum: replica %d did not hold 1 .ec part with 3 GT_SUMMARY granules (found=%d)", reps[k], found);
     }
-    printf("  reencodesum: %s -> %s, 3 GT_SUMMARY granules verified on all 3 ISR replicas\n", ec_before, ec_after);
+    printf("  reencodesum: %s/%s/%s -> %s/%s/%s, 3 GT_SUMMARY granules verified on all 3 ISR replicas\n", ec_before[0],
+           ec_before[1], ec_before[2], ec_after[0], ec_after[1], ec_after[2]);
 #endif
+}
+
+/* minisrconv (Specular's D-29): a volume of three replicas that takes writes only with all three in the ISR (min_isr 3)
+ * is converted to two replicas, and its min_isr with it, to 2. The replication core of its leader kept the 3 it was
+ * built with: once the third replica was gone, it refused every write, for as long as that server led the volume.
+ * TSDB_REPLD_MUTANT=minisrkept fails it. */
+static void scen_minisrconv(void)
+{
+    scenario("minisrconv");
+    init_min_isr = 3;
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    init_min_isr = 0;
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "plant", 3, &num)) != 0)
+        die("volume add plant: %s", cluster_strerror(rc));
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "plant", i, 1, 0);
+    await_isr(0, "plant", 3, 20000, "every replica up");
+    struct meta_volume v = {0};
+    await_led(0, "plant", 3, 30000, &v);
+    if (v.min_isr != 3)
+        die("plant has no record or min_isr %" PRIu32 ", not 3", v.min_isr);
+    const uint32_t leader = v.leader;
+    const uint64_t epoch = v.epoch;
+    tsdbc *c = client(server_of(leader));
+    tsdb_sid id = rep_series(c, rep_names[0], "plant", 30000);
+    int64_t ts = 1000;
+    float val = 1;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write with three replicas: %s", ers(rc));
+
+    struct meta_redundancy_target tgt = {.redundancy = META_RED_REPLICAS, .replicas = 2};
+    char why[256];
+    for (uint64_t t0 = now_ms(); (rc = vol_redundancy(0, num, &tgt, 0, why, sizeof why)) != 0; usleep(100000))
+        if (!redund_start_transient(rc, why) || now_ms() - t0 > 30000)
+            die("the conversion to two replicas: %s (%s)", cluster_strerror(rc), why);
+    for (uint64_t t0 = now_ms(); !vol_rec(0, "plant", &v) || v.nrep != 2 || v.conv.phase != META_CONV_NONE; usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("the conversion did not end: phase %u, %" PRIu32 " replicas, min_isr %" PRIu32, v.conv.phase, v.nrep,
+                v.min_isr);
+    if (v.nisr != 2 || v.min_isr != 2)
+        die("after the conversion: ISR of %" PRIu32 ", min_isr %" PRIu32 ", not 2 and 2", v.nisr, v.min_isr);
+    if (v.leader != leader || v.epoch != epoch)
+        die("the leader changed in the conversion: a core built since then proves nothing");
+    tsdbc_set_retry(c, 5000);
+    for (int i = 0; i < 20; i++) { /* THE CHECK */
+        ts = 2000 + 1000 * i;
+        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+            die("a write after the conversion to two replicas, both in the ISR: %s", ers(rc));
+    }
+    tsdbc_close(c);
+    /* the other copy was opened with min_isr 3 as well, and its core is the one that leads after a transfer */
+    uint32_t other = v.rep[0].node == leader ? v.rep[1].node : v.rep[0].node;
+    for (uint64_t t0 = now_ms(); (rc = tr_lead(num, other, why, sizeof why)) != 0; usleep(200000))
+        if (now_ms() - t0 > 30000)
+            die("the transfer to the other replica: %s (%s)", cluster_strerror(rc), why);
+    for (uint64_t t0 = now_ms(); !vol_rec(0, "plant", &v) || v.leader != other; usleep(50000))
+        if (now_ms() - t0 > 30000)
+            die("server %" PRIu32 " does not lead after the transfer", other);
+    c = client(server_of(other));
+    tsdbc_set_retry(c, 5000); /* the promotion may still be opening the writer */
+    ts = 100000;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write to the other replica, which leads now: %s", ers(rc));
+    tsdbc_close(c);
+    stop_all();
+    printf("  a volume of three replicas with min_isr 3 was converted to two: either takes writes as the leader\n");
 }
 
 /* redund (R10 r10-driver, §6.4, E2, E38, D26-D29): 7-node cluster with 4 concurrent writers.
@@ -20325,7 +22156,7 @@ static void scen_redund(void)
                  sd);
         snprintf(penv_buf[i], sizeof penv_buf[i],
                  "TSDB_ECGC_TEST=poll_ms=200,lifetime_s=2 TSDB_CLUSTER_TEST=versions_mixed_file=1 "
-                 "TSDB_CRASH_AT=conv-record:1@%s",
+                 "TSDB_CRASH_AT=conv-record:1@!%s",
                  rec_trig);
         penv[i] = penv_buf[i];
         xargs[i] = xa[i];
@@ -20754,7 +22585,7 @@ static void scen_redund(void)
         int tgt = order[step];
         if (step > 0) {
             char why[256];
-            for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
+            for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
                 if (now_ms() - t0 > 30000)
                     die("redund: final transfer to %d: %s (%s)", tgt, cluster_strerror(rc), why);
             for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -20983,12 +22814,8 @@ static void scen_ecdegraded(void)
             die("twin t42: %s", cluster_strerror(rc));
 
     struct meta_volume e, tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("e42 has no leader 30 s after add");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("t42 has no leader 30 s after add");
+    await_led(0, "e42", 0, 60000, &e);
+    await_led(0, "t42", 0, 60000, &tv);
     int L = server_of(e.leader), Lt = server_of(tv.leader);
     if (L < 0 || Lt < 0)
         die("bad leader index L=%d Lt=%d", L, Lt);
@@ -21009,7 +22836,7 @@ static void scen_ecdegraded(void)
         }
         if (tgt >= 0) {
             char why[256];
-            for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
+            for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[tgt], why, sizeof why)) != 0; usleep(200000))
                 if (now_ms() - t0 > 30000)
                     die("transfer e42 to voter %d: %s (%s)", tgt, cluster_strerror(rc), why);
             for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || server_of(e.leader) != tgt; usleep(50000))
@@ -21023,6 +22850,7 @@ static void scen_ecdegraded(void)
     for (uint64_t t0 = now_ms(); !log_has(L, lead_line); usleep(50000))
         if (now_ms() - t0 > 30000)
             die("leader %d did not log %s", L, lead_line);
+    await_puts_open(L, num, e.epoch); /* or the member stopped below is one the leader still waits for */
     await_isr(L, "e42", 3, 30000, "e42 full ISR before degraded settle");
 
     /* Write day 0 to oracle twin t42 and compute oracle hashes while all 7 nodes are UP. */
@@ -21333,9 +23161,7 @@ static void scen_ecadd(void)
             if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
                 die("ec=1+1 add: %s (%s)", cluster_strerror(rc), text);
         struct meta_volume v11;
-        for (uint64_t t0 = now_ms(); !vol_rec(0, "e11", &v11) || !v11.leader; usleep(50000))
-            if (now_ms() - t0 > 30000)
-                die("no record of e11 30 s after add");
+        await_led(0, "e11", 0, 60000, &v11);
         if (v11.nrep != 2 || v11.min_isr != 1)
             die("e11: expected 2 replicas min_isr 1, got nrep=%" PRIu32 " min_isr=%" PRIu32, v11.nrep, v11.min_isr);
         int l11 = server_of(v11.leader);
@@ -21445,8 +23271,7 @@ static void scen_ecadd(void)
         die("no record of e42");
     uint64_t e0 = f.epoch;
     uint32_t old = f.leader;
-    stop(Lv, SIGKILL);
-    stop(B, SIGKILL);
+    kill_two(Lv, B);
     for (uint64_t t0 = now_ms();; usleep(50000)) { /* the admin op follows NOTLEADER once: not to a killed server */
         view(via, &v);
         int ok = v.st.leader && v.st.leader != ids[Lv] && v.st.leader != ids[B];
@@ -21536,8 +23361,7 @@ static void scen_noowner(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "nw", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "nw", &v))
-        die("no record of nw");
+    await_led(0, "nw", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of nw is node %u", v.leader);
@@ -21581,8 +23405,7 @@ static void scen_noowner(void)
         if (!vol_rec(Cs, "nw", &v) || v.epoch != e0 || v.leader != old)
             die("a refused force-leader moved nw (epoch %" PRIu64 ", leader %u)", v.epoch, v.leader);
     }
-    stop(L, SIGKILL);
-    stop(B, SIGKILL);
+    kill_two(L, B);
     uint64_t t0 = now_ms();
     c = client(Cs);
     tsdbc_set_retry(c, 0);
@@ -21704,6 +23527,325 @@ static void scen_noowner(void)
     stop_all();
 }
 
+/* forceheld (Specular D-6): with min_isr 2, a write whose replicas all left the ISR before they had it is held, not
+ * answered: the leader L is the only one that has it, and min_isr says that this is not enough. L is then cut off, no
+ * member of the ISR is up, and an operator makes the third replica, F, the leader (`volume force-leader`). F lacks the
+ * write. B comes back and joins F, so the record L finds when it is back names two members in the ISR: F and B. L must
+ * not take that for its own ISR having grown again: it answered the held write OK, and then threw it away as F's
+ * follower (mutant heldanyleader). Two witnesses keep the metadata group's majority. */
+static void scen_forceheld(void)
+{
+    scenario("forceheld");
+    init_min_isr = 2;
+    for (int i = 0; i < 3; i++)
+        penv[i] = "TSDB_REPLD_TEST=cutlinks";
+    for (int i = 3; i < 5; i++) {
+        is_witness[i] = 1;
+        xargs[i] = "--peer-port 0";
+        char wdir[PATH_MAX + 80];
+        server_dir(i, wdir, sizeof wdir);
+        if (mkdir(wdir, 0755) != 0)
+            die("mkdir %s: %s", wdir, strerror(errno));
+    }
+    for (int i = 0; i < 5; i++) {
+        envs[i] = "drop_fence_file=1";
+        start(i);
+    }
+    init_cluster(0, 600);
+    init_min_isr = 0;
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    unsigned want = 5;
+    await_view(0, p_voters, &want, "five voters, two of them witnesses");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "fh", 3, &num)) != 0 || num != 1)
+        die("volume add fh: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "fh", i, 1, 0);
+    struct meta_volume v = {0};
+    await_led(0, "fh", 3, 30000, &v);
+    if (v.min_isr != 2)
+        die("fh has no record or min_isr %" PRIu32 ", not 2", v.min_isr);
+    int L = server_of(v.leader);
+    if (L < 0 || L > 2)
+        die("the leader of fh is node %u", v.leader);
+    int F = (L + 1) % 3, B = (L + 2) % 3;
+    uint32_t old = v.leader;
+    uint64_t e0 = v.epoch;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "fh", 30000);
+    await_isr(3, "fh", 3, 30000, "every replica in the ISR");
+    int64_t ts = 1000;
+    float val = 1;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write with every replica up: %s", ers(rc));
+    tsdbc_close(c);
+
+    /* F out of the ISR, then B dead: the next write is admitted under {L, B} and held under {L} */
+    cut_file(L, F, 1);
+    cut_file(F, L, 1);
+    await_isr(3, "fh", 2, 30000, "the cut replica out of the ISR");
+    /* followers that opened late: both lines are there once from the setup */
+    const int alone = log_count(L, "below min_isr 2: writes are refused"), back0 = log_count(L, "the ISR is back at");
+    stop(B, SIGKILL);
+    struct rep_writer w = {.port = cports[L], .id = id, .t0 = 5000000, .count = 1};
+    pthread_t th;
+    if (pthread_create(&th, NULL, rep_write_thread, &w) != 0)
+        die("pthread_create");
+    await_log_count(L, "below min_isr 2: writes are refused", alone + 1, 20000); /* the leader alone in the ISR */
+    if (!wal_holds_ts(L, 5000000))
+        die("the write is not in the leader's log: it was refused, and the test shows nothing");
+    usleep(500000);
+    if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
+        die("a write that only the leader has was answered below min_isr (rc %d)", w.rc);
+
+    /* a network cut: what is sent to L meanwhile never arrives, so it hears of its successor from the record */
+    char nofence[PATH_MAX + 96];
+    server_dir(L, nofence, sizeof nofence);
+    strcat(nofence, "/state/dropfence");
+    touch_file(nofence);
+    cut_file(L, B, 1);
+    pause_server(L, 1);
+    int said = 0;
+    for (uint64_t t0 = now_ms(); !said; usleep(50000)) {
+        for (int i = 0; i < 5; i++)
+            if (i != L && i != B)
+                said += log_count(i, "NO_OWNER: no ISR member answers");
+        if (!said && now_ms() - t0 > 30000)
+            die("the leader of the group never said NO_OWNER");
+    }
+    uint8_t req[8], *reply = NULL;
+    size_t len = 0;
+    size_t rl = cluster_volume_force_encode(num, ids[F], req);
+    if ((rc = admin(F, CLUSTER_OP_VOLUME_FORCE, req, rl, 1, &reply, &len)) != 0)
+        die("force-leader of fh to server %d: %s (%.*s)", F, cluster_strerror(rc), (int)len,
+            reply ? (const char *)reply : "");
+    free(reply);
+    int Nw = await_promoted(F, "fh", old, e0, &v);
+    if (Nw != F)
+        die("after force-leader: leader server %d, not %d", Nw, F);
+    start(B);
+    for (uint64_t t0 = now_ms();; usleep(50000)) { /* {F, B}: L has not answered and is out */
+        if (vol_rec(F, "fh", &v) && v.leader == ids[F] && v.nisr == 2 && v.isr[0] != old && v.isr[1] != old)
+            break;
+        if (now_ms() - t0 > 30000)
+            die("the ISR of the forced leader is not {server %d, server %d} (%" PRIu32 " members)", F, B, v.nisr);
+    }
+    pause_server(L, 0);
+    usleep(500000); /* what was sent to L has come and is dropped; then the record (the hook holds that back too) */
+    unlink(nofence);
+    for (uint64_t t0 = now_ms(); !__atomic_load_n(&w.done, __ATOMIC_ACQUIRE); usleep(10000))
+        if (now_ms() - t0 > 30000)
+            die("the held write was not answered 30 s after its leader was back");
+    pthread_join(th, NULL);
+    cut_file(L, B, 0);
+    cut_file(L, F, 0);
+    cut_file(F, L, 0);
+    c = client(F);
+    tsdbc_set_retry(c, 20000);
+    int got = rows_of(c, id);
+    if (w.rc == 0 && got != 2)
+        die("the replaced leader took its successor's ISR for its own: a write that min_isr held was answered OK and is"
+            " gone (server %d leads and reads %d rows, not 2)", F, got);
+    /* the same without luck: whether the writer's thread sees the answer or the deposal first is a race, what the
+     * driver decided is in the log */
+    if (log_count(L, "the ISR is back at") != back0)
+        die("the replaced leader took its successor's ISR for its own: server %d says that its ISR is back at min_isr", L);
+    if (got != 1)
+        die("the forced leader reads %d rows, not 1", got);
+    ts = 2000;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write to the forced leader: %s", ers(rc));
+    tsdbc_close(c);
+    /* L's own commit point had reached the write: it cannot take it back and stops, as in noowner; or it had not saved
+     * that yet, cuts the write and is F's replica */
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (log_has(L, "stopped: a cut below the applied end"))
+            break;
+        if (vol_rec(F, "fh", &v) && v.nisr == 3)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("60 s after its return server %d has neither stopped the volume nor joined the ISR", L);
+    }
+    stop_all();
+    printf("  a write held below min_isr was not acknowledged when the record named two in-sync members under another"
+           " leader (%s)\n", ers(w.rc));
+}
+
+/* forcedown (Specular D-33): `volume force-leader` is two records. The first, still of the OLD epoch, adds the forced
+ * replica to the ISR and names the old leader; the second promotes. A leader L that the group does not hear, but that
+ * hears the group, gets the first one while it holds the answer of a write that only it has: min_isr is 2, the ISR of
+ * its own epoch names two members again, and L must not take that for "two members have the write": the forced one, F,
+ * lacks it, and the promotion that follows throws it away (mutant heldanymember). The fences do not reach L
+ * (drop_fence_file): one that does deposes it before the operator comes.
+ * forceback: F is not promoted at once (it does not hear the fence either) and gets the write from L, which it still
+ * follows. Then two members have it, and L must answer OK, although no new record tells it to look again (mutant
+ * heldnorecheck); F leads with the write afterwards.
+ * Two witnesses keep the majority of the metadata group; the Raft leader R, which is made deaf to L (drop_hb_file), is
+ * never L nor killed. */
+static void pout_touch(int i, const char *name, const char *body);
+static void pout_unlink(int i, const char *name);
+static void force_down_run(int back)
+{
+    scenario(back ? "forceback" : "forcedown");
+    strict_reads = 1; /* F is read once it leads, never as a replica that has not applied its log yet */
+    init_min_isr = 2;
+    for (int i = 0; i < 3; i++)
+        penv[i] = "TSDB_REPLD_TEST=cutlinks";
+    for (int i = 3; i < 5; i++) {
+        is_witness[i] = 1;
+        xargs[i] = "--peer-port 0";
+        char wdir[PATH_MAX + 80];
+        server_dir(i, wdir, sizeof wdir);
+        if (mkdir(wdir, 0755) != 0)
+            die("mkdir %s: %s", wdir, strerror(errno));
+    }
+    for (int i = 0; i < 5; i++) {
+        envs[i] = "drop_hb_file=1,drop_fence_file=1";
+        start(i);
+    }
+    init_cluster(0, 600);
+    init_min_isr = 0;
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    unsigned want = 5;
+    await_view(0, p_voters, &want, "five voters, two of them witnesses");
+    uint32_t num = 0;
+    int rc, R = meta_leader_of(5), L = -1;
+    char name[16];
+    struct meta_volume v = {0};
+    for (int k = 0; k < 8 && L < 0; k++) {
+        snprintf(name, sizeof name, "fd%d", k);
+        if ((rc = vol_add(0, name, 3, &num)) != 0)
+            die("volume add %s: %s", name, cluster_strerror(rc));
+        if (!vol_rec(0, name, &v) || v.min_isr != 2)
+            die("%s has no record or min_isr %" PRIu32 ", not 2", name, v.min_isr);
+        if (server_of(v.leader) != R)
+            L = server_of(v.leader);
+    }
+    if (R < 0 || L < 0 || L > 2)
+        die("the Raft leader is server %d and the leader of %s server %d: no use for this case", R, name, L);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, name, i, 1, 0);
+    int F = R < 3 ? R : (L + 1) % 3, B = 3 - L - F;
+    uint32_t old = v.leader;
+    uint64_t e0 = v.epoch;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], name, 30000);
+    await_isr(3, name, 3, 30000, "every replica in the ISR");
+    int64_t ts = 1000;
+    float val = 1;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write with every replica up: %s", ers(rc));
+    tsdbc_close(c);
+
+    /* F out of the ISR, then B dead: the next write is admitted under {L, B} and held under {L} */
+    cut_file(L, F, 1);
+    cut_file(F, L, 1);
+    await_isr(3, name, 2, 30000, "the cut replica out of the ISR");
+    /* followers that opened late: both lines are there once from the setup */
+    const int alone = log_count(L, "below min_isr 2: writes are refused"), back0 = log_count(L, "the ISR is back at");
+    stop(B, SIGKILL);
+    struct rep_writer w = {.port = cports[L], .id = id, .t0 = 5000000, .count = 1};
+    pthread_t th;
+    if (pthread_create(&th, NULL, rep_write_thread, &w) != 0)
+        die("pthread_create");
+    await_log_count(L, "below min_isr 2: writes are refused", alone + 1, 20000); /* the leader alone in the ISR */
+    if (!wal_vol_holds_ts(L, num, 5000000))
+        die("the write is not in the leader's log: it was refused, and the test shows nothing");
+    usleep(500000);
+    if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
+        die("a write that only the leader has was answered below min_isr (rc %d)", w.rc);
+
+    /* the group no longer hears L, and its fences do not reach L, which goes on and hears of the records */
+    char node[16], said[96];
+    snprintf(node, sizeof node, "%" PRIu32, old);
+    snprintf(said, sizeof said, "NO_OWNER: no ISR member answers");
+    int before = log_count(R, said);
+    pout_touch(L, "dropfence", NULL);
+    if (back)
+        pout_touch(F, "dropfence", NULL);
+    pout_touch(R, "drophb", node);
+    await_log_count(R, said, before + 1, 60000);
+    if (meta_leader_of(5) != R)
+        die("server %d is not the Raft leader any more: the case proves nothing", R);
+    uint8_t req[8], *reply = NULL;
+    size_t len = 0;
+    size_t rl = cluster_volume_force_encode(num, ids[F], req);
+    if ((rc = admin(F, CLUSTER_OP_VOLUME_FORCE, req, rl, 1, &reply, &len)) != 0)
+        die("force-leader of %s to server %d: %s (%.*s)", name, F, cluster_strerror(rc), (int)len,
+            reply ? (const char *)reply : "");
+    free(reply);
+    if (back) {
+        for (uint64_t t0 = now_ms();; usleep(20000)) {
+            if (vol_rec(L, name, &v) && v.nisr == 2)
+                break;
+            if (now_ms() - t0 > 20000)
+                die("server %d never heard that server %d joined the ISR (%" PRIu32 " members)", L, F, v.nisr);
+        }
+        if (v.epoch != e0 || v.leader != old)
+            die("the forced replica was promoted at once: the case proves nothing");
+        usleep(500000);
+        if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
+            die("the leader being replaced took the forced replica for a holder of its write: it was answered (%s) "
+                "before server %d had it", ers(w.rc), F);
+        cut_file(L, F, 0);
+        cut_file(F, L, 0);
+        for (uint64_t t0 = now_ms(); !__atomic_load_n(&w.done, __ATOMIC_ACQUIRE); usleep(10000))
+            if (now_ms() - t0 > 20000)
+                die("a held write is not answered 20 s after every member of the ISR could get it (server %d %s it)", F,
+                    wal_vol_holds_ts(F, num, 5000000) ? "has" : "lacks");
+        if (w.rc != 0)
+            die("a held write that every member of the ISR has got: %s, not OK", ers(w.rc));
+        if (!vol_rec(L, name, &v) || v.epoch != e0)
+            die("the promotion went ahead before the answer: the case proves nothing");
+        pout_unlink(F, "dropfence");
+    }
+    int Nw = await_promoted(F, name, old, e0, &v);
+    if (Nw != F)
+        die("after force-leader: leader server %d, not %d", Nw, F);
+    if (!back)
+        usleep(500000); /* L has had the first record for longer than its volume thread needs; now comes the second */
+    pout_unlink(L, "dropfence");
+    for (uint64_t t0 = now_ms(); !__atomic_load_n(&w.done, __ATOMIC_ACQUIRE); usleep(10000))
+        if (now_ms() - t0 > 30000)
+            die("the held write was not answered 30 s after its leader was replaced");
+    pthread_join(th, NULL);
+    pout_unlink(R, "drophb");
+    cut_file(L, F, 0);
+    cut_file(F, L, 0);
+    c = client(F);
+    tsdbc_set_retry(c, 20000);
+    int got = rows_of(c, id);
+    if (back && got != 2)
+        die("a write was answered OK once the forced replica had it, and server %d leads and reads %d rows, not 2", F,
+            got);
+    if (w.rc == 0 && got != 2)
+        die("the leader being replaced took the forced replica for a holder of its write: it answered OK, and the write "
+            "is gone (server %d leads and reads %d rows, not 2)", F, got);
+    /* the same without luck (forceheld): what the driver decided is in the log */
+    if (!back && log_count(L, "the ISR is back at") != back0)
+        die("the leader being replaced took the forced replica for a holder of its write: server %d says that its ISR "
+            "is back at min_isr", L);
+    if (!back && got != 1)
+        die("the forced leader reads %d rows, not 1", got);
+    tsdbc_close(c);
+    stop_all();
+    printf("  a write held below min_isr when force-leader added a replica that lacks it: %s\n",
+           back ? "answered OK once that replica had it, and kept" : ers(w.rc));
+}
+
+static void scen_forcedown(void)
+{
+    force_down_run(0);
+}
+
+static void scen_forceback(void)
+{
+    force_down_run(1);
+}
+
 static void hold_apply_file(int i, int on)
 {
     char path[PATH_MAX + 96];
@@ -21754,8 +23896,7 @@ static void scen_forcestale(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "nw", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "nw", &v))
-        die("no record of nw");
+    await_led(0, "nw", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of nw is node %u", v.leader);
@@ -21789,8 +23930,7 @@ static void scen_forcestale(void)
     for (int k = 0; k < 3; k++)
         if (isr_of(surv[k], "nw", NULL) != 3)
             die("server %d applied the ISR shrink while holding what it is handed to apply", surv[k]);
-    stop(L, SIGKILL);
-    stop(B, SIGKILL);
+    kill_two(L, B);
     int Nl = -1;
     for (uint64_t t0 = now_ms(); Nl < 0; usleep(50000)) {
         for (int k = 0; k < 3 && Nl < 0; k++) {
@@ -22074,10 +24214,8 @@ static int set_setup(int nserv, struct meta_volume *v, int keepall)
         die("no record of plant");
     for (uint32_t k = 0; k < v->nrep; k++)
         await_open_gen(0, "plant", server_of(v->rep[k].node), 1, 0);
-    int L = server_of(v->leader);
-    if (L < 0)
-        die("the leader of plant is node %u", v->leader);
-    return L;
+    await_led(0, "plant", 3, 30000, v);
+    return server_of(v->leader);
 }
 
 /* addreplica: a 4th replica on a young volume under writes fills (from the log, or by a snapshot once the leader dropped
@@ -22134,6 +24272,725 @@ static void scen_addreplica(void)
            " rows the others hold\n", X, rows);
 }
 
+
+/* divergeset (review of D-4): the replica set changes while a replica is stopped (DIVERGED) and waits for its copy. Its
+ * thread applies no set change any more, and it went on asking with the version of the set it had stopped with: the
+ * leader refused every request as stale, and the replica was not rebuilt until its server was restarted (mutant
+ * snapsetfrozen). The first source goes silent after GO, so the stopped replica is there without a copy while a fourth
+ * member is added. */
+static void scen_divergeset(void)
+{
+    scenario("divergeset");
+    for (int i = 0; i < 4; i++)
+        penv[i] = "TSDB_REPLD_TEST=plantdiverge,snapsrcstall,snapstallms=4000";
+    struct meta_volume v;
+    int L = set_setup(4, &v, 0), X = -1, A = -1;
+    for (int i = 0; i < 4; i++) {
+        if (rep_index(&v, i) < 0)
+            X = i;
+        else if (i != L)
+            A = i;
+    }
+    if (X < 0 || A < 0)
+        die("plant has a replica on every server, or on its leader only");
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "plant", 30000);
+    int64_t t = 1000;
+    uint64_t rows = set_write(c, id, &t, 5, 1);
+    await_isr(0, "plant", 3, 10000, "every replica up");
+
+    touch_plant(A, 1);
+    await_log(A, "stopped: the volume is DIVERGED", 20000, "the planted DIVERGED did not stop the replica");
+    await_log(L, "ignores GO (snapsrcstall)", 20000, "the stopped replica's first request");
+    char res[512], op[64], line[128];
+    uint64_t sv0 = v.set_version;
+    snprintf(op, sizeof op, "add 1 %" PRIu32, ids[X]);
+    set_op(4, op, res, sizeof res);
+    if (!strstr(res, "proposed"))
+        die("add: %s", res);
+    await_member(0, "plant", X, 1, 4, 10000, &v);
+    if (log_has(A, "snapshot installed: P"))
+        die("the stopped replica had its copy before the set changed: the run shows nothing");
+    snprintf(line, sizeof line, "replica set version %" PRIu64 " -> %" PRIu64, sv0, v.set_version);
+    await_log_count(L, line, 1, 30000);
+    for (uint64_t t0 = now_ms(); !log_has(A, "snapshot installed: P"); usleep(50000))
+        if (now_ms() - t0 > 40000)
+            die("a replica that stopped before the replica set changed is not rebuilt: 40 s after the leader took the new"
+                " set");
+    await_isr(0, "plant", 4, 60000, "the rebuilt replica and the added one in the ISR");
+    rows += set_write(c, id, &t, 2, 0); /* committed by four */
+    if ((uint64_t)rows_of(c, id) != rows)
+        die("the leader reads %d rows, not %" PRIu64, rows_of(c, id), rows);
+    tsdbc_close(c);
+    stop_all();
+    uint64_t want[REP_NAMES] = {rows, 0, 0, 0};
+    int s[4] = {0, 1, 2, 3};
+    rep_same_on(s, 4, want, "divergeset: after a clean stop");
+    printf("  a replica that had stopped as DIVERGED was rebuilt although the replica set changed meanwhile: four members"
+           " with the same %" PRIu64 " rows\n", rows);
+}
+
+/* divergefence and refusedfence (Specular's D-39): a promotion to epoch e + 1 is begun and given up. One replica has
+ * saved the fence e + 1; its leader, still at epoch e, never heard of it. Then that replica stops (DIVERGED, planted),
+ * or its volume is refused at the next start (a damaged FNO). It needs a copy, and none that the leader of epoch e
+ * makes may be installed below the fence. Running, it would refuse the leader's next message with the higher epoch, and
+ * the leader would step down; as it was, it took one whole copy after the other and threw each away. It must tell the
+ * leader all the same, and be back with the next epoch's copy. Mutants stopfencemute and refusedfencemute. */
+static void fence_ahead(int refused)
+{
+    const char *me = refused ? "refusedfence" : "divergefence";
+    scenario(me);
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=plantdiverge";
+        start(i);
+    }
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "plant", 3, &num)) != 0 || num != 1)
+        die("volume add plant: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "plant", i, 1, 0);
+    struct meta_volume v = {0};
+    await_led(0, "plant", 3, 30000, &v);
+    int L = server_of(v.leader);
+    if (L < 0 || L > 2)
+        die("the leader of plant is node %u", v.leader);
+    int A = (L + 1) % 3;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "plant", 30000);
+    int64_t t = 1000;
+    uint64_t rows = set_write(c, id, &t, 5, 1);
+    await_isr(L, "plant", 3, 30000, "every replica up");
+    if (!vol_rec(0, "plant", &v))
+        die("no record of plant");
+    uint64_t e0 = v.epoch;
+
+    char d[PATH_MAX + 80], f[PATH_MAX + 120];
+    server_dir(A, d, sizeof d);
+    if (refused) {
+        stop(A, SIGTERM);
+        await_isr(L, "plant", 2, 30000, "the replica that was stopped");
+        /* the fence as a FENCE would have saved it, and nobody told: the record's epoch is e0 still */
+        snprintf(f, sizeof f, "%s/v1", d);
+        int dfd = open(f, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        struct replfile *rf = NULL;
+        struct replfile_state st = {0};
+        bool torn = false;
+        if (dfd < 0 || (rc = replfile_load(dfd, &rf, &st, &torn)) != 0)
+            die("%s/REPL: %s", f, dfd < 0 ? strerror(errno) : ers(rc));
+        st.fence = e0 + 1;
+        if ((rc = replfile_save(rf, &st)) != 0)
+            die("%s/REPL: %s", f, ers(rc));
+        replfile_state_free(&st);
+        replfile_close(rf);
+        close(dfd);
+        snprintf(f, sizeof f, "%s/v1/FNO", d);
+        int fd = open(f, O_RDWR | O_CLOEXEC);
+        if (fd < 0 || pwrite(fd, "CORRUPT!", 8, 0) != 8 || pwrite(fd, "CORRUPT!", 8, 4096) != 8 || fsync(fd) != 0)
+            die("%s: %s", f, strerror(errno));
+        close(fd);
+        start(A);
+    } else {
+        snprintf(f, sizeof f, "%s/plantfence", d);
+        touch_file(f);
+        touch_plant(A, num);
+        await_log(A, "stopped: the volume is DIVERGED", 20000, "the planted DIVERGED did not stop the replica");
+        if (!log_has(A, "planted a fence at epoch"))
+            die("no fence was planted: the run shows nothing");
+    }
+    if (repl_fence_of(A, num) != e0 + 1)
+        die("the replica is fenced at %" PRIu64 ", not at %" PRIu64, repl_fence_of(A, num), e0 + 1);
+
+    for (uint64_t t0 = now_ms(); !log_has(A, "snapshot installed: P"); usleep(50000))
+        if (now_ms() - t0 > 30000) /* THE CHECK */
+            die("%s: 30 s after it needed a copy, the replica fenced above its leader's epoch is not rebuilt (copies"
+                " thrown away: %d)", me,
+                log_count(A, "is stale and not installed") + log_count(A, "is not installed: this replica"));
+    if (log_has(A, "is stale and not installed") || log_has(A, "is not installed: this replica"))
+        die("%s: a whole copy was fetched below the fence and thrown away", me);
+    if (!vol_rec(0, "plant", &v) || v.epoch <= e0)
+        die("%s: the replica has a copy and the volume is still in epoch %" PRIu64, me, v.epoch);
+    await_isr(server_of(v.leader), "plant", 3, 60000, "the rebuilt replica in the ISR");
+    tsdbc_close(c);
+    c = client(server_of(v.leader));
+    tsdbc_set_retry(c, 20000);
+    rows += set_write(c, id, &t, 2, 0);
+    tsdbc_close(c);
+    await_isr(server_of(v.leader), "plant", 3, 60000, "the last writes on every replica");
+    stop_all();
+    uint64_t wantr[REP_NAMES] = {rows, 0, 0, 0};
+    rep_same(wantr, "after a clean stop");
+    printf("  a replica %s with a fence above its leader's epoch: the leader stepped down (epoch %" PRIu64 " -> %"
+           PRIu64 ") and the replica was rebuilt\n",
+           refused ? "refused at its open" : "that had stopped as DIVERGED", e0, v.epoch);
+}
+static void scen_divergefence(void) { fence_ahead(0); }
+static void scen_refusedfence(void) { fence_ahead(1); }
+
+static int node_in_isr(int srv, const char *vname, uint32_t node_id, uint32_t *nisr_out);
+
+/* snaprefusedack (CR-4): a replica refused at its open (CORRUPT part, no driver, keeping its rid) must not install a
+ * snapshot older than its on-disk acknowledged log while the leader still holds a higher match under that rid.
+ * Three data servers L, R, B + two witnesses, min_isr 2, isr_lag_ms 12000:
+ *  1. B is paused; w is written to L and synced/acked by R (not yet answered while B is in ISR); B stays silent past
+ *     node_timeout so automatic damage heal is blocked by min_isr.
+ *  2. One byte of R's part index rots; R's scrub reports DAMAGED and R leaves ISR while L retains peer[R].match >= w.
+ *  3. R is killed and restarted: open fails (CORRUPT, MV_REFUSED, no driver). With snaprefusedold planted, R installs
+ *     a snapshot cut at P < w under the same rid, rejoins ISR on L's stale match, L answers w OK without w on R, and
+ *     killing L loses w. Fixed: R scans on-disk REPL + WAL and refuses snapshots with P < X until B leaves ISR and
+ *     L's commit advances past X; R then installs a copy holding w, rejoins ISR, and keeps w after L dies. */
+struct cr4_load {
+    struct rep_writer w[80];
+    pthread_t th[80];
+    struct rep_writer proto;
+    int64_t tbase;
+    int n, stop;
+};
+
+static void *cr4_load_thread(void *a)
+{
+    struct cr4_load *ld = a;
+    while (!__atomic_load_n(&ld->stop, __ATOMIC_ACQUIRE) && ld->n < 80) {
+        ld->w[ld->n] = ld->proto;
+        ld->w[ld->n].t0 = ld->tbase + 1000000LL * (ld->n + 1);
+        if (pthread_create(&ld->th[ld->n], NULL, rep_write_thread, &ld->w[ld->n]) != 0)
+            die("pthread_create");
+        ld->n++;
+        usleep(250000);
+    }
+    return NULL;
+}
+
+static void scen_snaprefusedack(void)
+{
+    enum { ROWS = 70000 };
+    const int64_t W_TS = 900000000LL;
+    scenario("snaprefusedack");
+    for (int i = 3; i < 5; i++) {
+        is_witness[i] = 1;
+        xargs[i] = "--peer-port 0";
+        char wdir[PATH_MAX + 160];
+        snprintf(wdir, sizeof wdir, "%s/n%d", base, i);
+        if (mkdir(wdir, 0755) != 0)
+            die("mkdir %s: %s", wdir, strerror(errno));
+    }
+    init_isr_lag_ms = 12000;
+    init_min_isr = 2;
+    for (int i = 0; i < 5; i++) {
+        penv[i] = i < 3 ? "TSDB_SCRUB_TEST=interval_ms=50" : NULL;
+        if (i < 3)
+            xargs[i] = "--flush-interval-ms 30000";
+        start(i);
+    }
+    init_cluster(0, 600);
+    init_isr_lag_ms = 0;
+    init_min_isr = 0;
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    unsigned want = 5;
+    await_view(0, p_voters, &want, "five voters");
+    uint32_t num = 0;
+    int rc;
+    if ((rc = vol_add(0, "cr4", 3, &num)) != 0 || num != 1)
+        die("snaprefusedack: volume add cr4: %s (num %" PRIu32 ")", cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "cr4", i, 1, 0);
+    struct meta_volume v = {0};
+    await_led(0, "cr4", 3, 30000, &v);
+    int L = server_of(v.leader), R = (L + 1) % 3, B = (L + 2) % 3;
+    if (B == 0)
+        B = R, R = 0;
+    uint64_t epoch0 = v.epoch;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "cr4", 30000);
+    int64_t *ts = malloc(ROWS * sizeof *ts);
+    float *val = malloc(ROWS * sizeof *val);
+    if (!ts || !val)
+        die("oom");
+    for (int k = 0; k < ROWS; k++)
+        ts[k] = 100000 + k * 10LL, val[k] = (float)(k % 97);
+    if ((rc = tsdbc_insert_series(c, id, ts, val, ROWS)) != 0)
+        die("snaprefusedack: initial rows: %s", ers(rc));
+    free(ts);
+    free(val);
+    char vd[PATH_MAX + 128], pn[128] = "";
+    snprintf(vd, sizeof vd, "%s/n%d/v1", base, R);
+    for (uint64_t t = now_ms(); !find_first_part(vd, pn, sizeof pn); usleep(20000))
+        if (now_ms() - t > 15000)
+            die("snaprefusedack: no part on R");
+    await_isr(L, "cr4", 3, 20000, "snaprefusedack: three in ISR");
+    if ((rc = tsdbc_flush(c)) != 0)
+        die("snaprefusedack: flush: %s", ers(rc));
+    tsdbc_close(c);
+
+    pause_server(B, 1);
+    /* Keep L non-idle so idle_seal_ms (1 s) does not trigger a flush holding flush_lock across snap_make */
+    struct cr4_load *ld = calloc(1, sizeof *ld);
+    if (!ld)
+        die("oom");
+    ld->proto = (struct rep_writer){cports[L], id, W_TS, 1, 0, 0, 0, 0};
+    ld->tbase = W_TS;
+    pthread_t lth;
+    if (pthread_create(&lth, NULL, cr4_load_thread, ld) != 0)
+        die("pthread_create");
+    usleep(1000000);
+    struct rep_writer w = {cports[L], id, W_TS, 1, 0, 0, 0, 0};
+    pthread_t th;
+    if (pthread_create(&th, NULL, rep_write_thread, &w) != 0)
+        die("pthread_create");
+    for (uint64_t t = now_ms(); !wal_holds_ts(R, W_TS); usleep(5000))
+        if (now_ms() - t > 5000)
+            die("snaprefusedack: w did not reach R");
+    usleep(600000); /* R's sync and ACK reach L while B is silent past node_timeout (1.5 s) */
+    if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
+        die("snaprefusedack: w was answered with B paused: %s", ers(w.rc));
+
+    /* Flip one byte in R's part index so running scrub reports DAMAGED and restart fails open with CORRUPT */
+    char ppath[PATH_MAX + 300];
+    if (!find_first_part(vd, pn, sizeof pn))
+        die("snaprefusedack: no part on R to rot");
+    snprintf(ppath, sizeof ppath, "%s/%s", vd, pn);
+    int fd = open(ppath, O_RDWR | O_CLOEXEC);
+    struct stat st;
+    uint64_t ftr[2];
+    uint8_t byte = 0;
+    if (fd < 0 || fstat(fd, &st) != 0 || pread(fd, ftr, sizeof ftr, st.st_size - 64) != sizeof ftr)
+        die("snaprefusedack: read footer %s: %s", ppath, strerror(errno));
+    off_t at = (off_t)(ftr[0] + ftr[1] / 2);
+    if (pread(fd, &byte, 1, at) != 1 || (byte ^= 0x5a, pwrite(fd, &byte, 1, at) != 1) || fsync(fd) != 0)
+        die("snaprefusedack: rot %s: %s", ppath, strerror(errno));
+    close(fd);
+    for (uint64_t t = now_ms(); node_in_isr(L, "cr4", ids[R], NULL) != 0; usleep(10000))
+        if (now_ms() - t > 8000)
+            die("snaprefusedack: damaged R did not leave ISR");
+
+    stop(R, SIGKILL);
+    start(R);
+    await_writer(&w, th, 30000, "snaprefusedack: w");
+    /* Immediately kill L: R must be promoted and hold w */
+    stop(L, SIGKILL);
+    __atomic_store_n(&ld->stop, 1, __ATOMIC_RELEASE);
+    pthread_join(lth, NULL);
+    for (int k = 0; k < ld->n; k++)
+        pthread_join(ld->th[k], NULL);
+    int led = 0;
+    for (uint64_t t = now_ms(); !led && now_ms() - t < 25000; usleep(50000))
+        led = vol_rec(3, "cr4", &v) && v.leader == ids[R] && v.epoch > epoch0 && log_has(R, "leads epoch ");
+    if (!led)
+        die("snaprefusedack: R was not promoted after L died (leader %" PRIu32 ", epoch %" PRIu64 ")", v.leader,
+            v.epoch);
+    int got = rows_in(R, id, W_TS, W_TS + 1, 30000);
+    if (got != 1)
+        die("snaprefusedack: acknowledged write w is gone after leader died (got %d rows on promoted R)", got);
+    for (int k = 0; k < ld->n; k++)
+        if (ld->w[k].rc == 0 && rows_in(R, id, ld->w[k].t0, ld->w[k].t0 + 1, 30000) != 1)
+            die("snaprefusedack: acknowledged load write %d is gone after leader died", k);
+    free(ld);
+    pause_server(B, 0);
+    start(L);
+    await_isr(3, "cr4", 3, 30000, "snaprefusedack: all three back in ISR");
+    if (rows_in(R, id, W_TS, W_TS + 1, 30000) != 1)
+        die("snaprefusedack: w missing after recovery");
+
+    /* Part 2: unknown on-disk end (corrupt WAL, intact sure REPL) on refused copy R must NOT hammer leader with
+     * repeated snapshot requests in the same epoch, and must wake up & rebuild once leadership moves to a newer epoch. */
+    if (!vol_rec(3, "cr4", &v))
+        die("snaprefusedack(part2): no record");
+    int curL = server_of(v.leader);
+    int targetR = (curL + 1) % 3;
+    int nextL = (curL + 2) % 3;
+    uint64_t ep_before = v.epoch;
+    stop(targetR, SIGKILL);
+    snprintf(vd, sizeof vd, "%s/n%d/v1", base, targetR);
+    char wname[128] = "";
+    off_t wsize = 0;
+    {
+        DIR *dp = opendir(vd);
+        if (!dp)
+            die("snaprefusedack(part2): opendir %s: %s", vd, strerror(errno));
+        struct dirent *de;
+        while ((de = readdir(dp))) {
+            if (strncmp(de->d_name, "wal_", 4) == 0 && strstr(de->d_name, ".log")) {
+                char wp[PATH_MAX + 300];
+                struct stat wst;
+                snprintf(wp, sizeof wp, "%s/%s", vd, de->d_name);
+                if (stat(wp, &wst) == 0 && wst.st_size > wsize) {
+                    wsize = wst.st_size;
+                    snprintf(wname, sizeof wname, "%s", de->d_name);
+                }
+            }
+        }
+        closedir(dp);
+    }
+    if (!wname[0])
+        die("snaprefusedack(part2): no wal segment in %s", vd);
+    snprintf(ppath, sizeof ppath, "%s/%s", vd, wname);
+    fd = open(ppath, O_RDWR | O_CLOEXEC);
+    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < 32)
+        die("snaprefusedack(part2): open/stat %s: %s", ppath, strerror(errno));
+    byte = 0;
+    if (pread(fd, &byte, 1, 16) != 1 || (byte ^= 0xff, pwrite(fd, &byte, 1, 16) != 1) || fsync(fd) != 0)
+        die("snaprefusedack(part2): corrupt %s: %s", ppath, strerror(errno));
+    close(fd);
+    int makes0 = log_count(curL, "snapshot made for node ");
+    start(targetR);
+    await_log_count(targetR, "waiting for a newer leader epoch or 'tsdb cluster replica reset'", 1, 20000);
+    usleep(3000000);
+    if (log_count(curL, "snapshot made for node ") != makes0)
+        die("snaprefusedack(part2): refused copy with unknown WAL end hammered leader with snapshot requests");
+    char why[256] = "";
+    if ((rc = tr_transfer(num, ids[nextL], why, sizeof why)) != 0)
+        die("snaprefusedack(part2): transfer to %d: %s (%s)", nextL, cluster_strerror(rc), why);
+    for (uint64_t t = now_ms(); !vol_rec(3, "cr4", &v) || v.epoch <= ep_before || v.leader != ids[nextL]; usleep(20000))
+        if (now_ms() - t > 15000)
+            die("snaprefusedack(part2): transfer did not advance epoch");
+    await_isr(3, "cr4", 3, 30000, "snaprefusedack(part2): targetR rebuilt on newer epoch and rejoined ISR");
+    if (rows_in(nextL, id, W_TS, W_TS + 1, 30000) != 1)
+        die("snaprefusedack(part2): w missing after part2 recovery");
+    stop_all();
+    printf("  refused-at-open replica refused stale snapshot below its acknowledged log, blocked unknown-end spam, and rebuilt on newer epoch\n");
+}
+
+/* deadshrink (CR-D-32): the Raft leader must not commit an ISR shrink to {leader} after the volume leader dies.
+ * Five voters (0..2 hold volume d32 with min_isr 2, 3..4 witnesses, server 3 Raft leader):
+ *  1. Hold path: both followers F and R pause past isr_lag_ms until L asks for {L}, then resume; L is killed 1500 ms
+ *     into cut_move's 2 s hold (before followers can report L unreachable). Fixed: cut_move holds until a post-hold
+ *     heartbeat from L confirms it is alive, so L's death triggers failover to F/R and writes succeed.
+ *  2. Immediate path: R is killed (other_alive < 2 so cut_move does not hold), F pauses until L asks for {L}, then
+ *     resumes; L is killed 50 ms after its ask. Fixed: leader_shrink_live requires an active connection + confirming
+ *     heartbeat before shrinking to 1 copy with a live follower, so F is promoted instead of NO_OWNER.
+ * Mutant TSDB_CLUSTER_MUTANT=deadshrink commits {L} after L dies -> NO_OWNER. */
+static void scen_deadshrink(void)
+{
+    enum { RL = 3 };
+    scenario("deadshrink");
+    init_min_isr = 2;
+    for (int i = 3; i < 5; i++) {
+        is_witness[i] = 1;
+        xargs[i] = "--peer-port 0";
+        char wdir[PATH_MAX + 80];
+        server_dir(i, wdir, sizeof wdir);
+        if (mkdir(wdir, 0755) != 0)
+            die("mkdir %s: %s", wdir, strerror(errno));
+    }
+    for (int i = 0; i < 5; i++)
+        start(i);
+    init_cluster(RL, 600);
+    init_min_isr = 0;
+    for (int i = 0; i < 5; i++)
+        if (i != RL)
+            node_add(RL, i);
+    unsigned want = 5;
+    await_view(RL, p_voters, &want, "five voters");
+    uint32_t num = 0;
+    int rc;
+    if ((rc = vol_add(RL, "d32", 3, &num)) != 0 || num != 1)
+        die("deadshrink: volume add d32: %s (num %" PRIu32 ")", cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(RL, "d32", i, 1, 0);
+    struct meta_volume v = {0};
+    await_led(RL, "d32", 3, 30000, &v);
+    int L = server_of(v.leader), F = (L + 1) % 3, R = (L + 2) % 3;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "d32", 30000);
+    int64_t ts = 1000000;
+    for (int k = 0; k < 20; k++, ts += 1000) {
+        float val = (float)k;
+        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+            die("deadshrink: initial write %d: %s", k, ers(rc));
+    }
+    tsdbc_close(c);
+    await_isr(RL, "d32", 3, 20000, "deadshrink: ISR=3 before hold round");
+
+    /* Part 1: Hold path — L dies 1500 ms after asking for {L} while F and R are up */
+    if (!vol_rec(RL, "d32", &v))
+        die("deadshrink: no record");
+    uint64_t e0 = v.epoch;
+    char ask[96];
+    snprintf(ask, sizeof ask, "volume %" PRIu32 ": asks for an ISR of 1 members", num);
+    int a0 = log_count(L, ask);
+    pause_server(F, 1);
+    pause_server(R, 1);
+    for (uint64_t t0 = now_ms(); log_count(L, ask) == a0; usleep(2000))
+        if (now_ms() - t0 > 15000)
+            die("deadshrink(hold): L never asked for ISR of 1");
+    pause_server(F, 0);
+    pause_server(R, 0);
+    usleep(1500000);
+    stop(L, SIGKILL);
+    int Nw = -1;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 20000; usleep(50000)) {
+        if (vol_rec(RL, "d32", &v) && v.epoch > e0 && v.leader != ids[L]) {
+            Nw = server_of(v.leader);
+            break;
+        }
+    }
+    if (Nw < 0)
+        die("deadshrink(hold): volume stuck without leader after dead leader shrink (epoch %" PRIu64 ", nisr %" PRIu32 ")",
+            v.epoch, v.nisr);
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 30000; usleep(50000))
+        if (vol_rec(RL, "d32", &v) && v.nisr >= 2 && !node_in_isr(RL, "d32", ids[L], NULL))
+            break;
+    if (v.nisr < 2 || node_in_isr(RL, "d32", ids[L], NULL))
+        die("deadshrink(hold): live ISR {F,R} did not form after failover (nisr %" PRIu32 ")", v.nisr);
+    c = client(Nw);
+    tsdbc_set_retry(c, 10000);
+    float val = 100.0f;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("deadshrink(hold): write after failover: %s", ers(rc));
+    ts += 1000;
+    tsdbc_close(c);
+
+    /* Part 2: Immediate path — R down (other_alive < 2), F pauses until L asks for {L}, L dies 50 ms later */
+    start(L);
+    await_isr(RL, "d32", 3, 30000, "deadshrink: ISR=3 before imm round");
+    if (!vol_rec(RL, "d32", &v))
+        die("deadshrink: no record before imm");
+    L = server_of(v.leader);
+    F = (L + 1) % 3;
+    R = (L + 2) % 3;
+    uint64_t e1 = v.epoch;
+    stop(R, SIGKILL);
+    await_isr(RL, "d32", 2, 20000, "deadshrink(imm): R out of ISR");
+    a0 = log_count(L, ask);
+    pause_server(F, 1);
+    for (uint64_t t0 = now_ms(); log_count(L, ask) == a0; usleep(2000))
+        if (now_ms() - t0 > 15000)
+            die("deadshrink(imm): L never asked for ISR of 1");
+    pause_server(F, 0);
+    usleep(50000);
+    stop(L, SIGKILL);
+    int promoted = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 20000; usleep(50000)) {
+        if (vol_rec(RL, "d32", &v) && v.epoch > e1 && v.leader == ids[F]) {
+            promoted = 1;
+            break;
+        }
+    }
+    if (!promoted)
+        die("deadshrink(imm): F was not promoted after L died 50 ms after ask (epoch %" PRIu64 ", leader %" PRIu32
+            ", nisr %" PRIu32 ")", v.epoch, v.leader, v.nisr);
+    start(R);
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 30000; usleep(50000))
+        if (vol_rec(RL, "d32", &v) && v.nisr >= 2 && !node_in_isr(RL, "d32", ids[L], NULL))
+            break;
+    if (v.nisr < 2 || node_in_isr(RL, "d32", ids[L], NULL))
+        die("deadshrink(imm): live ISR {F,R} did not form after failover (nisr %" PRIu32 ")", v.nisr);
+    c = client(F);
+    tsdbc_set_retry(c, 10000);
+    val = 200.0f;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("deadshrink(imm): write after failover: %s", ers(rc));
+    ts += 1000;
+    tsdbc_close(c);
+
+    /* Part 3: Mid-hold follower loss — cut_move enters its 2 s hold (other_alive == 2), R dies mid-hold so
+     * other_alive drops to 1 before CUT_HOLD_NS elapses, while L is paused (TCP stays CS_READY) and killed.
+     * Fixed: cut_move clears cut_confirmed on early exit, so leader_shrink_live still requires a confirming beat
+     * instead of shrinking to {L} -> F is promoted instead of NO_OWNER. */
+    start(L);
+    await_isr(RL, "d32", 3, 30000, "deadshrink: ISR=3 before mid-hold round");
+    if (!vol_rec(RL, "d32", &v))
+        die("deadshrink: no record before mid-hold");
+    L = server_of(v.leader);
+    F = (L + 1) % 3;
+    R = (L + 2) % 3;
+    uint64_t e2 = v.epoch;
+    a0 = log_count(L, ask);
+    pause_server(F, 1);
+    pause_server(R, 1);
+    for (uint64_t t0 = now_ms(); log_count(L, ask) == a0; usleep(2000))
+        if (now_ms() - t0 > 15000)
+            die("deadshrink(midhold): L never asked for ISR of 1");
+    /* If L shrank 3 -> 2 before asking for 1, pick the follower still in ISR as F and the dropped one as R so R's
+     * death drops other_alive to 1 mid-hold while F remains in v->isr and eligible for promotion when L dies. */
+    if (vol_rec(RL, "d32", &v) && v.nisr == 2 && !node_in_isr(RL, "d32", ids[F], NULL)) {
+        int tmp = F;
+        F = R;
+        R = tmp;
+    }
+    pause_server(F, 0);
+    pause_server(R, 0);
+    usleep(350000); /* > heartbeat_ms (200 ms): R and F send fresh beats, RL enters cut_move's 2 s hold */
+    stop(R, SIGKILL);
+    usleep(1050000); /* strictly < node_timeout_ms (1500 ms): R is still heard_fresh when L pauses */
+    pause_server(L, 1); /* TCP stays CS_READY; R times out 250-450 ms later while L's beat is still < fresh_ns (600 ms) */
+    usleep(700000);
+    stop(L, SIGKILL);
+    promoted = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 20000; usleep(50000)) {
+        if (vol_rec(RL, "d32", &v) && v.epoch > e2 && v.leader == ids[F]) {
+            promoted = 1;
+            break;
+        }
+    }
+    if (!promoted)
+        die("deadshrink(midhold): F was not promoted after mid-hold follower loss + dead leader (epoch %" PRIu64
+            ", leader %" PRIu32 ", nisr %" PRIu32 ")", v.epoch, v.leader, v.nisr);
+    start(R);
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 30000; usleep(50000))
+        if (vol_rec(RL, "d32", &v) && v.nisr >= 2 && !node_in_isr(RL, "d32", ids[L], NULL))
+            break;
+    if (v.nisr < 2 || node_in_isr(RL, "d32", ids[L], NULL))
+        die("deadshrink(midhold): live ISR {F,R} did not form after failover (nisr %" PRIu32 ")", v.nisr);
+    c = client(F);
+    tsdbc_set_retry(c, 10000);
+    val = 300.0f;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("deadshrink(midhold): write after failover: %s", ers(rc));
+    tsdbc_close(c);
+    stop_all();
+    printf("  dead leader ISR shrinks refused in cut_move hold (+1500 ms), immediate (+50 ms), and mid-hold follower-loss paths\n");
+}
+
+/* forcedepoch (CR-5): force-leader must compare the forced replica's (last_epoch, durable) against the last shrink's
+ * (isr_commit_epoch, isr_commit), never position alone.
+ * A leads epoch 1, writes TAIL=60 uncommitted rows (B & C down), dies. B is promoted to epoch 2, acknowledges
+ * ACKED=10 rows with C, C dies (shrink records isr_commit in epoch 2), B dies -> NO_OWNER. A returns with a longer
+ * log end (epoch 1) than B's epoch-2 commit point, and force-leader promotes A: the group must log that writes
+ * acknowledged before that shrink are lost (mutant TSDB_CLUSTER_MUTANT=forceepoch claims it holds them all). */
+static void scen_forcedepoch(void)
+{
+    enum { BEFORE = 5, TAIL = 60, ACKED = 10 };
+    scenario("forcedepoch");
+    for (int i = 3; i < 5; i++) {
+        is_witness[i] = 1;
+        xargs[i] = "--peer-port 0";
+        char wdir[PATH_MAX + 80];
+        server_dir(i, wdir, sizeof wdir);
+        if (mkdir(wdir, 0755) != 0)
+            die("mkdir %s: %s", wdir, strerror(errno));
+    }
+    for (int i = 0; i < 5; i++)
+        start(i);
+    init_cluster(0, 600);
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    unsigned want = 5;
+    await_view(0, p_voters, &want, "five voters");
+    uint32_t num = 0;
+    int rc;
+    if ((rc = vol_add(0, "fe", 3, &num)) != 0 || num != 1)
+        die("forcedepoch: volume add fe: %s (num %" PRIu32 ")", cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "fe", i, 1, 0);
+    struct meta_volume v = {0};
+    await_led(0, "fe", 3, 30000, &v);
+    const int A = server_of(v.leader);
+    uint64_t e0 = v.epoch;
+    tsdbc *c = client(A);
+    tsdb_sid id = rep_series(c, rep_names[0], "fe", 30000);
+    await_isr(3, "fe", 3, 30000, "forcedepoch: ISR=3");
+    for (int j = 0; j < BEFORE; j++) {
+        int64_t ts = 1000000 + 1000LL * j;
+        float val = (float)j;
+        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+            die("forcedepoch: write %d: %s", j, ers(rc));
+    }
+    tsdbc_close(c);
+
+    for (int i = 0; i < 3; i++)
+        if (i != A)
+            stop(i, SIGKILL);
+    static struct rep_writer w[TAIL];
+    static pthread_t th[TAIL];
+    for (int j = 0; j < TAIL; j++) {
+        w[j] = (struct rep_writer){.port = cports[A], .id = id, .t0 = 5000000 + 1000LL * j, .count = 1};
+        if (pthread_create(&th[j], NULL, rep_write_thread, &w[j]) != 0)
+            die("pthread_create");
+    }
+    for (int j = 0; j < TAIL; j++)
+        for (uint64_t t0 = now_ms(); !wal_holds_ts(A, w[j].t0); usleep(1000))
+            if (now_ms() - t0 > 5000)
+                die("forcedepoch: tail write %d did not reach A's WAL", j);
+    stop(A, SIGKILL);
+    for (int j = 0; j < TAIL; j++) {
+        pthread_join(th[j], NULL);
+        if (w[j].rc == 0)
+            die("forcedepoch: tail write %d was unexpectedly answered", j);
+    }
+
+    for (int i = 0; i < 3; i++)
+        if (i != A)
+            start(i);
+    const int B = await_promoted(3, "fe", ids[A], e0, &v), C = 3 - A - B;
+    await_isr(3, "fe", 2, 30000, "forcedepoch: A out of ISR");
+    c = client(B);
+    tsdbc_set_retry(c, 20000);
+    for (int j = 0; j < ACKED; j++) {
+        int64_t ts = 8000000 + 1000LL * j;
+        float val = (float)(100 + j);
+        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+            die("forcedepoch: epoch-2 write %d: %s", j, ers(rc));
+    }
+    tsdbc_close(c);
+    for (uint64_t t0 = now_ms(); rows_in(C, id, 8000000, 8000000 + 1000LL * ACKED, 30000) != ACKED; usleep(50000))
+        if (now_ms() - t0 > 30000)
+            die("forcedepoch: C does not read epoch-2 writes");
+    stop(C, SIGKILL);
+    await_isr(3, "fe", 1, 30000, "forcedepoch: C out of ISR");
+    if (!vol_rec(3, "fe", &v) || !v.isr_commit || v.isr_commit_epoch != v.epoch)
+        die("forcedepoch: bad shrink commit record (commit %" PRIu64 ", commit_epoch %" PRIu64 ", epoch %" PRIu64 ")",
+            v.isr_commit, v.isr_commit_epoch, v.epoch);
+    uint64_t e1 = v.epoch;
+    stop(B, SIGKILL);
+    start(A);
+    start(C);
+    int said = 0;
+    for (uint64_t t0 = now_ms(); !said; usleep(50000)) {
+        for (int i = 0; i < 5; i++)
+            if (i != B)
+                said += log_count(i, "NO_OWNER: no ISR member answers");
+        if (!said && now_ms() - t0 > 30000)
+            die("forcedepoch: group never said NO_OWNER");
+    }
+
+    char p[META_ADDR_MAX], args[PATH_MAX * 2 + 512], out[8192];
+    peer_of(A, p, sizeof p);
+    snprintf(args, sizeof args, "cluster volume force-leader %s %" PRIu32 " %" PRIu32 " --secret-file %s", p, num,
+             ids[A], secret_path);
+    for (uint64_t t0 = now_ms(); (rc = cli_run(args, NULL, out, sizeof out)) != 0; usleep(200000))
+        if (now_ms() - t0 > 20000)
+            die("forcedepoch: force-leader failed: %s", out);
+    if (await_promoted(A, "fe", ids[B], e1, &v) != A)
+        die("forcedepoch: A does not lead after force-leader");
+    char line[4096] = "";
+    for (uint64_t t0 = now_ms(); !*line; usleep(50000)) {
+        for (int i = 0; i < 5 && !*line; i++) {
+            char path[PATH_MAX + 80], l[4096];
+            snprintf(path, sizeof path, "%s/n%d.log", base, i);
+            FILE *f = fopen(path, "r");
+            while (f && fgets(l, sizeof l, f))
+                if (strstr(l, "forced leader"))
+                    snprintf(line, sizeof line, "%s", l);
+            if (f)
+                fclose(f);
+        }
+        if (now_ms() - t0 > 20000)
+            die("forcedepoch: no log line about forced leader");
+    }
+    if (strstr(line, "it holds every write acknowledged before that shrink"))
+        die("forcedepoch: group falsely claimed forced leader A holds every pre-shrink write: %s", line);
+    if (!strstr(line, "writes acknowledged before that shrink are lost"))
+        die("forcedepoch: unexpected forced leader log line: %s", line);
+    c = client(A);
+    tsdbc_set_retry(c, 20000);
+    int64_t nts = 9500000;
+    float nval = 7.0f;
+    if ((rc = tsdbc_insert_series(c, id, &nts, &nval, 1)) != 0)
+        die("forcedepoch: write to forced leader A: %s", ers(rc));
+    tsdbc_close(c);
+    int got = rows_in(A, id, 8000000, 8000000 + 1000LL * ACKED, 30000);
+    if (got != 0)
+        die("forcedepoch: A unexpectedly holds %d of %d epoch-2 rows", got, ACKED);
+    stop_all();
+    printf("  force-leader compared (epoch, pos) and reported pre-shrink epoch-2 writes lost on older-epoch tail\n");
+}
 
 /* the lowest (lo) or highest WAL segment number in server i's v1 (UINT64_MAX / 0 when it has none). Position 1 (the
  * open marker of a young volume) need not be in segment 1: the open as the leader and the reopen as the writer each
@@ -22624,16 +25481,145 @@ static void scen_removereplica(void)
            " rows\n", R, rows);
 }
 
-/* removesnap: a replica removed while it waits for a snapshot (its source stalls: TSDB_REPLD_TEST=snapsrcstall, the
- * receiver's stall timer is 30 s) leaves no v1.snap: the close of its driver ends the volume's snapshot jobs
- * (rsnap_closed), whose worker removes the directory. Before, nothing ticked the job of a closed driver, and no open of
- * v1 followed for snap_leftovers: jepsen-cluster churn found an empty v1.snap on a member a cancelled move had joined.
- * Mutant snapclosekeep. */
-static void scen_removesnap(void)
+/* n entries in the metadata log, from CHURNERS clients of server 0 (a user's change is answered on a 100 ms tick, and
+ * once every member has it: one client takes half a minute for 300). Each grants its own user a right and revokes it. */
+#define CHURNERS 8
+struct churner {
+    int k, rounds, rc;
+};
+static void *churn_run(void *arg)
 {
-    scenario("removesnap");
+    struct churner *h = arg;
+    char name[16];
+    snprintf(name, sizeof name, "churn%d", h->k);
+    tsdbc *c = NULL;
+    h->rc = tsdbc_connect_auth("127.0.0.1", cports[0], "root", "root-pw", &c);
+    for (int i = 0; i < h->rounds && h->rc == 0; i++)
+        if ((h->rc = tsdbc_grant(c, name, TSDB_SEL_PREFIX, "c.", TSDB_RIGHT_READ)) == 0)
+            h->rc = tsdbc_revoke(c, name, TSDB_SEL_PREFIX, "c.", TSDB_RIGHT_READ);
+    tsdbc_close(c);
+    return NULL;
+}
+static void churn_users(int n)
+{
+    struct churner h[CHURNERS];
+    pthread_t th[CHURNERS];
+    for (int k = 0; k < CHURNERS; k++) {
+        h[k] = (struct churner){.k = k, .rounds = (n + 2 * CHURNERS - 1) / (2 * CHURNERS)};
+        if (pthread_create(&th[k], NULL, churn_run, &h[k]) != 0)
+            die("pthread_create");
+    }
+    for (int k = 0; k < CHURNERS; k++) {
+        pthread_join(th[k], NULL);
+        if (h[k].rc != 0)
+            die("churn%d: %s", k, ers(h[k].rc));
+    }
+}
+
+/* voterreplay (Specular's MC-8): a server that holds a replica is made a voter while it runs. Its state machine is
+ * built again from the start of the Raft log (core_boot; no snapshot yet) and passes through every state the group
+ * left behind, the ones from before the replica was placed there among them: the first append is 256 entries, and the
+ * replica is added after that. The published copy and the volume manager used to be handed those states, and the
+ * manager took "the copy does not name this server" for a removal: it renamed and deleted v1, the copy of a volume
+ * the group went on counting in its ISR. Nothing older than what the process handed out before may go out (hand_out,
+ * server/cluster.c). The settings, changed twice after the 256th entry, tell on the copy alone: a server that publishes
+ * an older one logs their change back. push_every_apply=1 on server 1 offers the manager every state the replay stops
+ * at, where the 100 ms duty would hit the window by chance. Mutants (TSDB_CLUSTER_MUTANT): copyrebuild (the copy is
+ * published while it is behind), volrebuild (the push goes out), bothrebuild (both: the old behaviour). */
+static void scen_voterreplay(void)
+{
+    scenario("voterreplay");
+    envs[0] = "setop_file=1";
+    envs[1] = "push_every_apply=1";
+    users_cluster(NULL, 0);
+    tsdbc *r0 = login_on(0, "root", "root-pw");
+    int rc;
+    for (int k = 0; k < CHURNERS; k++) {
+        char name[16];
+        snprintf(name, sizeof name, "churn%d", k);
+        if ((rc = tsdbc_user_create(r0, name, "churn-pw", 0, 0)) != 0)
+            die("create %s: %s", name, ers(rc));
+    }
+    uint32_t num = 0; /* on server 0, the only member yet */
+    if ((rc = vol_add(0, "plant", 1, &num)) != 0 || num != 1)
+        die("volume add: %s, number %" PRIu32, cluster_strerror(rc), num);
+    churn_users(160);
+    /* server 1 watches (its copy comes from the stream), and this run's incarnation of it goes into the log below the
+     * 256th entry: the replay passes it there. The replica, above that entry, comes after it. */
+    node_add(0, 1);
+    await_view(1, p_users_caught_up, NULL, "users caught up");
+    struct view v;
+    view(0, &v);
+    if (v.m.applied >= 256)
+        die("server 1 joined at entry %" PRIu64 ", not below the first append's 256", v.m.applied);
+    view_free(&v);
+    churn_users(112);
+    view(0, &v);
+    if (v.m.applied <= 256)
+        die("the log ends at entry %" PRIu64 ", within the first append's 256", v.m.applied);
+    view_free(&v);
+    tsdb_sid id = rep_series(r0, rep_names[0], "plant", 30000);
+    int64_t t = 1000;
+    uint64_t rows = set_write(r0, id, &t, 3, 1);
+    char res[512], op[64], args[PATH_MAX + 256], out[8192], p0[META_ADDR_MAX];
+    snprintf(op, sizeof op, "add 1 %" PRIu32, ids[1]);
+    set_op(1, op, res, sizeof res);
+    if (!strstr(res, "proposed"))
+        die("add: %s", res);
+    await_isr(0, "plant", 2, 60000, "the replica on server 1 filled and joined");
+    peer_of(0, p0, sizeof p0);
+    for (int mb = 110; mb <= 120; mb += 10) { /* settings versions 2 and 3 */
+        snprintf(args, sizeof args, "cluster settings set %s rebuild_mb_s=%d --secret-file %s", p0, mb, secret_path);
+        if (cli_run(args, NULL, out, sizeof out) != 0)
+            die("settings set rebuild_mb_s=%d: %s", mb, out);
+    }
+    await_log(1, "settings updated (version 3)", 10000, "the settings reached server 1's copy");
+    int nset = log_count(1, "settings updated (version");
+    view(0, &v);
+    uint64_t before = v.m.applied; /* all of it is in server 1's log once it is a voter */
+    view_free(&v);
+    node_add(0, 2); /* servers 1 and 2 become voters: server 1's core replays from entry 1 */
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    for (uint64_t t0 = now_ms();; usleep(20000)) { /* a rebuilt state is shown as stale until it is back */
+        view(1, &v);
+        int back = !v.st.stale && v.m.applied > before;
+        view_free(&v);
+        if (back)
+            break;
+        if (now_ms() - t0 > 20000)
+            die("server 1 made a voter: its state is not back at entry %" PRIu64 " after 20 s", before);
+    }
+    /* both replicas acknowledge these: whatever the manager was told meanwhile has been carried out or refused */
+    rows += set_write(r0, id, &t, 3, 1);
+    if (log_has(1, "this server's replica was removed from the replica set"))
+        die("server 1 made a voter: it removed its replica of plant, which the group names, while its state replayed");
+    if (log_has(1, "the latest push does not name this server"))
+        die("server 1 made a voter: its volume manager was given the records of an older state");
+    if (log_count(1, "settings updated (version") != nset)
+        die("server 1 made a voter: the copy it publishes went back while its state replayed (%d changes of the"
+            " settings logged, %d before)", log_count(1, "settings updated (version"), nset);
+    if (!log_has(1, "its metadata state is rebuilt from the Raft log"))
+        die("server 1 made a voter: its replay never stopped at an older state, so nothing was tested");
+    await_isr(0, "plant", 2, 20000, "after the promotion");
+    if ((uint64_t)rows_of(r0, id) != rows)
+        die("the leader reads %d rows, not %" PRIu64, rows_of(r0, id), rows);
+    tsdbc_close(r0);
+    stop_all();
+    uint64_t wantr[REP_NAMES] = {rows, 0, 0, 0};
+    int s[2] = {0, 1};
+    rep_same_on(s, 2, wantr, "after a clean stop");
+    printf("  server 1 made a voter, its state replayed from entry 1: it kept its replica (%" PRIu64
+           " rows), its records and its settings\n", rows);
+}
+
+/* A replica R that needs a snapshot when it comes back is removed from the set while it waits for one (its source stalls),
+ * or, with `installing`, in the middle of the install (which holds the volume: MV_INSTALL). Nothing of volume 1 may stay on
+ * R's disk: neither v1.snap nor v1. */
+static void remove_in_snapshot(int installing)
+{
     for (int i = 0; i < 3; i++)
-        penv[i] = "TSDB_REPLD_TEST=snapsrcstall";
+        penv[i] = installing ? "TSDB_REPLD_TEST=snapinstdelay=5000" : "TSDB_REPLD_TEST=snapsrcstall";
     struct meta_volume v;
     init_retain_s = 2;
     int L = set_setup(3, &v, 0), R = (L + 1) % 3, O = (L + 2) % 3;
@@ -22653,25 +25639,30 @@ static void scen_removesnap(void)
     rows += set_write(c, id, &t, 1, 0);
     start(R);
     await_log(R, "asks the leader for one", 30000, "the replica back never asked for a snapshot");
-    await_log(L, "(snapsrcstall)", 20000, "the leader's first source never stalled");
+    if (installing)
+        await_log(R, "(snapinstdelay)", 30000, "the replica back never got to its install");
+    else
+        await_log(L, "(snapsrcstall)", 20000, "the leader's first source never stalled");
     if (!dir_has(R, "v1.snap"))
-        die("server %d has no v1.snap while its source stalls: the test proves nothing", R);
+        die("server %d has no v1.snap while %s: the test proves nothing", R, installing ? "it installs" : "its source stalls");
     char res[512], op[64];
     snprintf(op, sizeof op, "remove 1 %" PRIu32, ids[R]);
     set_op(3, op, res, sizeof res);
     if (!strstr(res, "proposed"))
         die("remove: %s", res);
     await_member(0, "plant", R, 0, 2, 10000, &v);
+    if (installing && log_has(R, "snapshot installed"))
+        die("server %d had installed its snapshot before the removal: the test proves nothing", R);
     await_log_count(R, "this server's replica was removed from the replica set", 1, 20000);
     await_log_count(L, "pruned data links to peer", 1, 10000);
     await_log_count(R, "pruned data links to peer", 1, 10000);
-    if (log_has(R, "snapshot installed"))
+    if (!installing && log_has(R, "snapshot installed"))
         die("server %d installed its snapshot before the removal: the test proves nothing", R);
     uint64_t t0 = now_ms();
     while (dir_has(R, "v1"))
         if (now_ms() - t0 > 20000)
-            die("server %d still has v1 or v1.snap 20 s after its removal (abandoned: %d)", R,
-                log_has(R, "the replica is closed here"));
+            die("server %d still has v1 or v1.snap 20 s after its removal (abandoned: %d, installed: %d)", R,
+                log_has(R, "the replica is closed here"), log_has(R, "snapshot installed"));
         else
             usleep(50000);
     double gone_s = (double)(now_ms() - t0) / 1000;
@@ -22683,8 +25674,110 @@ static void scen_removesnap(void)
     uint64_t want[REP_NAMES] = {rows, 0, 0, 0};
     int s[2] = {L, O};
     rep_same_on(s, 2, want, "after a clean stop");
-    printf("  server %d removed while its snapshot's source stalled: its job abandoned and v1.snap removed in %.1f s\n",
-           R, gone_s);
+    printf("  server %d removed while %s: nothing of the volume left on its disk after %.1f s\n", R,
+           installing ? "it installed a snapshot" : "its snapshot's source stalled", gone_s);
+}
+
+/* removesnap: a replica removed while it waits for a snapshot (its source stalls: TSDB_REPLD_TEST=snapsrcstall, the
+ * receiver's stall timer is 30 s) leaves no v1.snap: the close of its driver ends the volume's snapshot jobs
+ * (rsnap_closed), whose worker removes the directory. Before, nothing ticked the job of a closed driver, and no open of
+ * v1 followed for snap_leftovers: jepsen-cluster churn found an empty v1.snap on a member a cancelled move had joined.
+ * Mutant snapclosekeep. */
+static void scen_removesnap(void)
+{
+    scenario("removesnap");
+    remove_in_snapshot(0);
+}
+
+/* removeinst: the same removal while the install holds the volume (TSDB_REPLD_TEST=snapinstdelay). The manager forgot the
+ * volume at once, and the install then swapped its new v1 into place for nobody: it stayed on the disk until the server's
+ * next start. Now the manager leaves the volume alone until the install hands it back, and removes it then. Mutant
+ * removeinst (TSDB_CVOL_MUTANT). */
+static void scen_removeinst(void)
+{
+    scenario("removeinst");
+    remove_in_snapshot(1);
+}
+
+/* removeagain (Specular D-45): a replica is removed, added again and removed again while the volume manager of its server
+ * is busy. The manager's round has the push without the volume, but the metadata copy names it again by the time the
+ * round comes to it: no removal, so the volume is kept. The push that names it was replaced by the one without it before
+ * the manager took it. The volume bore the mark of one that was looked at, which only a push that names it takes off, so
+ * v1 stayed open and on the disk until the server's next start. The manager is held twice (TSDB_CVOL_TEST=
+ * mgr_hold_file=1): between its push and the look at the copy (gone_hold), and before it takes the next push (push_hold).
+ * TSDB_CVOL_MUTANT=unnamedonce fails it. */
+static void scen_removeagain(void)
+{
+    scenario("removeagain");
+    struct meta_volume v;
+    for (int i = 0; i < 3; i++)
+        penv[i] = "TSDB_CVOL_TEST=mgr_hold_file=1";
+    int L = set_setup(3, &v, 0), R = (L + 1) % 3, O = (L + 2) % 3;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "plant", 30000);
+    int64_t t = 1000;
+    uint64_t rows = set_write(c, id, &t, 3, 1);
+    await_isr(0, "plant", 3, 10000, "every replica up");
+    char res[512], op[64], gone[PATH_MAX + 96], push[PATH_MAX + 96];
+    server_dir(R, gone, sizeof gone);
+    snprintf(push, sizeof push, "%s/push_hold", gone);
+    strcat(gone, "/gone_hold");
+    touch_file(gone);
+    pause_server(R, 1); /* a REMOVE needs its member out of the ISR first */
+    await_isr(0, "plant", 2, 20000, "a replica paused");
+    snprintf(op, sizeof op, "remove 1 %" PRIu32, ids[R]);
+    set_op(3, op, res, sizeof res);
+    if (!strstr(res, "proposed"))
+        die("the first remove: %s", res);
+    await_member(0, "plant", R, 0, 2, 10000, &v);
+    pause_server(R, 0);
+    await_log_count(R, "waits at gone_hold, the latest push names 0 volumes", 1, 20000);
+    snprintf(op, sizeof op, "add 1 %" PRIu32, ids[R]);
+    set_op(3, op, res, sizeof res);
+    if (!strstr(res, "proposed"))
+        die("add again: %s", res);
+    await_log_count(R, "waits at gone_hold, the latest push names 1 volumes", 1, 20000); /* and the copy before it */
+    touch_file(push);
+    if (unlink(gone) != 0)
+        die("%s: %s", gone, strerror(errno));
+    await_log_count(R, "the latest push does not name this server, the metadata copy does not show a removal: kept", 1,
+                    20000);
+    await_log_count(R, "waits at push_hold, the latest push names 1 volumes", 1, 20000);
+    snprintf(op, sizeof op, "remove 1 %" PRIu32, ids[R]);
+    set_op(3, op, res, sizeof res);
+    if (!strstr(res, "proposed"))
+        die("the second remove: %s", res);
+    await_log_count(R, "waits at push_hold, the latest push names 0 volumes", 1, 20000);
+    if (!dir_has(R, "v1") || log_has(R, "this server's replica was removed from the replica set"))
+        die("server %d has set v1 aside before its second removal: the case proved nothing", R);
+    if (unlink(push) != 0)
+        die("%s: %s", push, strerror(errno));
+    uint64_t t0 = now_ms();
+    while (dir_has(R, "v1"))
+        if (now_ms() - t0 > 20000)
+            die("server %d still has v1 20 s after its second removal", R);
+        else
+            usleep(20000);
+    double gone_s = (double)(now_ms() - t0) / 1000;
+    int kept = log_count(R, "the metadata copy does not show a removal: kept");
+    if (kept != 1)
+        die("server %d said %d times that it keeps the volume", R, kept);
+    rows += set_write(c, id, &t, 2, 0);
+    snprintf(op, sizeof op, "add 1 %" PRIu32, ids[R]);
+    set_op(3, op, res, sizeof res);
+    if (!strstr(res, "proposed"))
+        die("the last add: %s", res);
+    await_isr(0, "plant", 3, 60000, "a fresh replica filled and joined");
+    rows += set_write(c, id, &t, 1, 0);
+    if ((uint64_t)rows_of(c, id) != rows)
+        die("the leader reads %d rows, not %" PRIu64, rows_of(c, id), rows);
+    tsdbc_close(c);
+    stop_all();
+    uint64_t want[REP_NAMES] = {rows, 0, 0, 0};
+    int s[3] = {L, R, O};
+    rep_same_on(s, 3, want, "after a clean stop");
+    printf("  server %d removed, added and removed while its volume manager was busy: v1 gone %.1f s after that went on; added "
+           "again it fills and joins, %" PRIu64 " rows on all three\n", R, gone_s, rows);
 }
 
 /* removeindex: REMOVE of a member at a lower index than another (the members after it shift down, the leader's own
@@ -22958,6 +26051,82 @@ static void scen_setstale(void)
     rep_same_on(s, 4, want, "after a clean stop");
     printf("  server %d held on version 1: its messages dropped, out of the ISR; let go, it joined; %" PRIu64
            " rows on all four\n", S, rows);
+}
+
+static void pout_touch(int i, const char *name, const char *body);
+static void pout_unlink(int i, const char *name);
+
+/* setcutoff (Specular D-15): a leader is cut off for a while, another is elected, and then a member of the ISR it knows is
+ * replaced: here the third one is reset, a move or a repair does the same. The first record that the old leader hears
+ * holds the new epoch and the new set together. Its core refuses to lose a member of its ISR as long as it leads, and the
+ * driver took that for damage: the volume was LOCAL_FAULT on that server until a restart. It steps down first now, and
+ * comes back into the ISR by itself. The old leader L is paused, its data links are cut, and drop_fence_file keeps
+ * both the fence and the new records from its driver until its copy of the metadata has them all. Mutant setnodepose. */
+static void scen_setcutoff(void)
+{
+    scenario("setcutoff");
+    struct meta_volume v, nv;
+    set_cenv = "setop_file=1,drop_fence_file=1";
+    for (int i = 0; i < 3; i++)
+        penv[i] = "TSDB_REPLD_TEST=cutlinks";
+    int L = set_setup(3, &v, 0);
+    set_cenv = NULL;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "plant", 30000);
+    int64_t t = 1000;
+    uint64_t rows = set_write(c, id, &t, 3, 0);
+    tsdbc_close(c);
+    await_isr(0, "plant", 3, 10000, "every replica up");
+    pout_touch(L, "dropfence", NULL);
+    for (int i = 0; i < 3; i++)
+        if (i != L)
+            cut_file(L, i, 1), cut_file(i, L, 1);
+    pause_server(L, 1);
+    int W = await_promoted((L + 1) % 3, "plant", ids[L], v.epoch, &nv), C = 3 - L - W;
+    char lead[64], p0[META_ADDR_MAX], args[PATH_MAX * 2 + 512], out[8192];
+    snprintf(lead, sizeof lead, "leads epoch %" PRIu64 " ", nv.epoch);
+    await_log_count(W, lead, 1, 30000);
+    cut_file(W, C, 1), cut_file(C, W, 1);
+    c = client(W);
+    tsdbc_set_retry(c, 20000);
+    rows += set_write(c, id, &t, 2, 0);
+    await_isr(W, "plant", 1, 30000, "the new leader alone in its ISR");
+    peer_of(W, p0, sizeof p0);
+    uint64_t oldrid = rep_of(&nv, C)->rid;
+    snprintf(args, sizeof args, "cluster replica reset %s 1 %" PRIu32 " --secret-file %s", p0, ids[C], secret_path);
+    int rc = cli_run(args, NULL, out, sizeof out);
+    if (rc != 0 || !strstr(out, "proposed"))
+        die("the reset of server %d: exit %d: %s", C, rc, out);
+    for (uint64_t t0 = now_ms(); !vol_rec(W, "plant", &nv) || !rep_of(&nv, C) || rep_of(&nv, C)->rid == oldrid; usleep(50000))
+        if (now_ms() - t0 > 10000)
+            die("the reset of server %d did not apply", C);
+    pause_server(L, 0);
+    struct meta_volume lv;
+    for (uint64_t t0 = now_ms(); !vol_rec(L, "plant", &lv) || lv.set_version != nv.set_version; usleep(50000))
+        if (now_ms() - t0 > 30000)
+            die("server %d's copy did not catch up with the reset", L);
+    pout_unlink(L, "dropfence"); /* until here its driver was told the record of epoch 1 (cluster.c, drop_fence) */
+    /* L hears of it all in one record: either it steps down for it, or its core refuses it */
+    for (uint64_t t0 = now_ms(); !log_count(L, "steps down first") && !log_count(L, "the core refuses"); usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("server %d did not hear of the new epoch and the new set in one record (the case proves nothing)", L);
+    for (int i = 0; i < 3; i++)
+        for (int k = 0; k < 3; k++)
+            if (i != k)
+                cut_file(i, k, 0);
+    rows += set_write(c, id, &t, 2, 0);
+    if (log_count(L, "the core refuses"))
+        die("server %d, replaced as the leader while it was cut off, stopped the volume at a replica set change", L);
+    await_isr(W, "plant", 3, 60000, "the old leader and the reset replica back in the ISR");
+    if ((uint64_t)rows_of(c, id) != rows)
+        die("the leader reads %d rows, not %" PRIu64, rows_of(c, id), rows);
+    tsdbc_close(c);
+    stop_all();
+    uint64_t want[REP_NAMES] = {rows, 0, 0, 0};
+    int s[3] = {0, 1, 2};
+    rep_same_on(s, 3, want, "after a clean stop");
+    printf("  the leader of epoch %" PRIu64 " was cut off, replaced, and a replica reset: it stepped down at the one record "
+           "of both and joined again; %" PRIu64 " rows on all three\n", v.epoch, rows);
 }
 
 /* resetlost: a stopped replica's v1 removed is refused at its start with a line naming `tsdb cluster replica reset`;
@@ -23458,8 +26627,7 @@ static void scen_failgasp(void)
             die("vol_add fgvol before part 2: %s", cluster_strerror(rc));
         for (int i = 0; i < 3; i++)
             await_open_gen(0, "fgvol", i, 1, 0);
-        if (!vol_rec(0, "fgvol", &fgmv))
-            die("no record of fgvol before part 2");
+        await_led(0, "fgvol", 3, 30000, &fgmv);
     }
     await_isr(0, "fgvol", 3, 30000, "all 3 replicas in ISR of fgvol before part 2");
     if (fgmv.leader != ids[2]) {
@@ -23592,8 +26760,7 @@ static void scen_faultreason(void)
         await_open_gen(0, "fr2", i, 1, 0);
     }
     struct meta_volume mv;
-    if (!vol_rec(0, "fr1", &mv))
-        die("no record of fr1");
+    await_led(0, "fr1", 3, 30000, &mv);
     int L = server_of(mv.leader);
     if (L < 0 || L > 2)
         die("leader of fr1 is %u", mv.leader);
@@ -23858,13 +27025,50 @@ static int tr_transfer(uint32_t num, uint32_t to, char *why, size_t n)
     return rc;
 }
 
+/* The same, asked again and again until the volume is led by `to` (loops that also ride out an election or a member not
+ * in the ISR yet). An ask whose answer was lost, or that said "cancelled" although the promotion went through, is asked
+ * again and then finds `to` the leader: that is what the caller wants, not a refusal (ec8 failed that way once on a busy
+ * machine). Only for a caller that picked `to` among the volume's other replicas: a transfer that never was cannot pass. */
+static int tr_lead(uint32_t num, uint32_t to, char *why, size_t n)
+{
+    int rc = tr_transfer(num, to, why, n);
+    return rc != 0 && strstr(why, "the node leads it already") ? 0 : rc;
+}
+
+/* The record of volume `name` right after tr_transfer said it is done, as the Raft leader has it: that one answered, so its
+ * record must say so at once. Another member (server 0 after an election) may hear of the commit a heartbeat later. */
+static int tr_rec(const char *name, struct meta_volume *out)
+{
+    int r;
+    for (uint64_t t0 = now_ms(); (r = leader_of(0)) < 0; usleep(20000))
+        if (now_ms() - t0 > 10000)
+            return 0;
+    return vol_rec(r, name, out);
+}
+
+/* What await_led had to undo of a volume's opening (the lead moved and was handed back, a late member's log cut) is in
+ * these counters too: they count from there, for as long as that process runs. */
+static uint64_t tr_base[N][CL_TR_N];
+static pid_t tr_base_pid[N];
+static void tr_base_take(void)
+{
+    for (int i = 0; i < N; i++) {
+        tr_base_pid[i] = 0;
+        if (pids[i] <= 0 || stopped[i] || !ids[i])
+            continue;
+        for (int w = 0; w < CL_TR_N; w++)
+            tr_base[i][w] = tr_count(i, w);
+        tr_base_pid[i] = pids[i];
+    }
+}
+
 static uint64_t tr_count(int i, int which)
 {
     struct view v;
     view(i, &v);
     uint64_t c = v.st.ntr > (uint32_t)which ? v.st.tr[which] : 0;
     view_free(&v);
-    return c;
+    return c - (tr_base_pid[i] && tr_base_pid[i] == pids[i] ? tr_base[i][which] : 0);
 }
 
 /* After stop_all: on every member each acknowledged row of the writers is there and each refused one (UNAVAILABLE or
@@ -23946,8 +27150,7 @@ static void tr_setup(struct tr_run *x)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "tv", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "tv", &v))
-        die("no record of tv");
+    await_led(0, "tv", 3, 30000, &v);
     tsdbc *c = client(server_of(v.leader));
     memset(x->w, 0, sizeof x->w);
     for (int k = 0; k < REP_NAMES; k++) {
@@ -24071,6 +27274,59 @@ static void state_flag(int i, const char *name, int on)
         die("unlink %s: %s", f, strerror(errno));
 }
 
+struct tr_probe_arg {
+    int server;
+    tsdb_sid id;
+    int64_t ts;
+    int conn_rc;
+    int ins_rc;
+};
+static void *tr_probe_thread(void *a)
+{
+    struct tr_probe_arg *p = a;
+    tsdbc *c = NULL;
+    int crc = tsdbc_connect("127.0.0.1", __atomic_load_n(&cports[p->server], __ATOMIC_RELAXED), &c);
+    __atomic_store_n(&p->conn_rc, crc, __ATOMIC_RELEASE);
+    if (crc != 0)
+        return NULL;
+    tsdbc_set_retry(c, 0);
+    tsdbc_set_timeout(c, 15000);
+    float val = 1.0f;
+    int irc = tsdbc_insert_series(c, p->id, &p->ts, &val, 1);
+    __atomic_store_n(&p->ins_rc, irc, __ATOMIC_RELEASE);
+    tsdbc_close(c);
+    return NULL;
+}
+/* Highest WAL segment number and its file size in server i's volume `num` (detects a newly appended WAL record). */
+static void tr_wal_tip(int i, uint32_t num, uint64_t *seq_out, uint64_t *sz_out)
+{
+    char dir[PATH_MAX + 96];
+    server_dir(i, dir, sizeof dir);
+    snprintf(dir + strlen(dir), sizeof dir - strlen(dir), "/v%" PRIu32, num);
+    uint64_t best_seq = 0, best_sz = 0;
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            uint64_t seq = 0;
+            int n = 0;
+            if (sscanf(e->d_name, "wal_%" SCNx64 ".log%n", &seq, &n) == 1 && e->d_name[n] == '\0' && seq >= best_seq) {
+                char p[PATH_MAX + 360];
+                snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+                struct stat st;
+                if (stat(p, &st) == 0 && (seq > best_seq || (uint64_t)st.st_size > best_sz)) {
+                    best_seq = seq;
+                    best_sz = (uint64_t)st.st_size;
+                }
+            }
+        }
+        closedir(d);
+    }
+    *seq_out = best_seq;
+    *sz_out = best_sz;
+}
+
+enum { TR_DRAIN_TAIL_MAX = 4 * REP_NAMES }; /* log numbers a drain may still see written (tr_slow) */
 /* transferslow: the target stopped (SIGSTOP) for 3 s across a transfer: the drain times out (transfer_wait_ms 1000),
  * the leader admits again, the transfer is refused, the leader and epoch are unchanged, writes go on */
 static void tr_slow(int lag)
@@ -24084,16 +27340,38 @@ static void tr_slow(int lag)
     if (!vol_rec(0, "tv", &v))
         die("no record of tv");
     int L = server_of(v.leader), T = tr_other(L, 0);
+    tsdbc *pc = client(L);
+    tsdb_sid probe_id = rep_series(pc, "tr_pause_probe", "tv", 30000);
+    tsdbc_close(pc);
     int ready0 = log_count(L, ": READY at"), drains0 = log_count(L, ": drains (written");
     pause_server(T, 1);
+    /* Ensure L appends at least one WAL record strictly AFTER T is frozen: otherwise T's ACK for the last pre-pause
+     * write may already sit in the socket buffer, letting L drain and send READY before any new write lands (ASan). */
+    uint64_t wseq0 = 0, wsz0 = 0;
+    tr_wal_tip(L, x.num, &wseq0, &wsz0);
+    struct tr_probe_arg pa = {.server = L, .id = probe_id, .ts = 1000000};
+    pthread_t pth;
+    if (pthread_create(&pth, NULL, tr_probe_thread, &pa) != 0)
+        die("pthread_create(tr_probe)");
+    for (uint64_t wt = now_ms();; usleep(2000)) {
+        uint64_t wseq = 0, wsz = 0;
+        tr_wal_tip(L, x.num, &wseq, &wsz);
+        if ((wseq > wseq0 && wsz > 0) || (wseq == wseq0 && wsz > wsz0))
+            break;
+        if (now_ms() - wt > 10000)
+            die("%s: leader %d did not append probe WAL record after pausing %d (conn_rc=%d ins_rc=%d)",
+                lag ? "transferlag" : "transferslow", L, T, __atomic_load_n(&pa.conn_rc, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&pa.ins_rc, __ATOMIC_ACQUIRE));
+    }
     uint64_t t0 = now_ms();
     char why[256];
     int rc = tr_transfer(x.num, ids[T], why, sizeof why);
     uint64_t took = now_ms() - t0;
     if (lag) { /* the stopped target left the ISR during the drain: the commit point moved on without it */
         struct meta_volume s;
-        if (!vol_rec(0, "tv", &s) || s.nisr != 2)
-            die("transferlag: the stopped target is still in tv's ISR after the drain of %" PRIu64 " ms", took);
+        if (!tr_rec("tv", &s) || s.nisr != 2)
+            die("transferlag: the stopped target is still in tv's ISR after the drain of %" PRIu64 " ms (%s)", took,
+                why);
     }
     if (log_count(L, ": READY at") != ready0)
         die("server %d sent READY for a transfer to stopped server %d", L, T);
@@ -24101,6 +27379,17 @@ static void tr_slow(int lag)
      * transferredrain holds the writes a second time) */
     if (log_count(L, ": drains (written") != drains0 + 1)
         die("server %d drained %d times for one transfer", L, log_count(L, ": drains (written") - drains0);
+    /* A draining leader takes no new record. What its log still grows by was admitted before the drain and not written
+     * yet: at most one row of each writer, and a marker or two. With `lag` the commit point moves on for seconds while the
+     * leader drains, so writers that are let in (mutant transferadmit) write on: thousands of rows. */
+    uint64_t w0 = 0, w1 = 0;
+    if (!log_last_num(L, ": drains (written", "drains (written ", &w0) ||
+        !log_last_num(L, ": the drain timed out", ", written ", &w1))
+        die("server %d: no log line with the written end at the drain's begin (%" PRIu64 ") or end (%" PRIu64 ")", L, w0,
+            w1);
+    if (w1 < w0 || w1 - w0 > TR_DRAIN_TAIL_MAX)
+        die("server %d let writes in while it drained: its log went from %" PRIu64 " to %" PRIu64 " in the drain", L, w0,
+            w1);
     if (rc == 0)
         die("a transfer to stopped server %d answered OK", T);
     if (!vol_rec(0, "tv", &a) || a.leader != v.leader || a.epoch != v.epoch)
@@ -24121,6 +27410,7 @@ static void tr_slow(int lag)
     while (now_ms() - t0 < 3000)
         usleep(10000);
     pause_server(T, 0);
+    pthread_join(pth, NULL);
     if (tr_count(L, CL_TR_DRAIN_TIMEDOUT) != 1)
         die("server %d counts %" PRIu64 " drains timed out, not 1", L, tr_count(L, CL_TR_DRAIN_TIMEDOUT));
     await_isr(0, "tv", 3, 60000, "the stopped target back in the ISR");
@@ -24132,7 +27422,9 @@ static void tr_slow(int lag)
 static void scen_transferslow(void) { tr_slow(0); }
 /* transferlag: transferslow with transfer_wait_ms 6000, so that the stopped target leaves the ISR (isr_lag_ms 1000)
  * while the leader drains and the commit point moves on without it: the drain must still wait for the target's own
- * durable end and time out, no READY. Mutant transfernotarget (the commit point alone) sends READY. */
+ * durable end and time out, no READY. Mutants: transfernotarget (the commit point alone) sends READY; transferadmit
+ * (writes admitted during the drain) shows in the leader's log end, which `transfer` alone met only by chance: its
+ * drains last milliseconds. */
 static void scen_transferlag(void) { tr_slow(1); }
 
 /* transfermarkers: a transfer with each kind of marker in flight. TSDB_REPLD_TEST=admithold holds the admit of the
@@ -24206,8 +27498,7 @@ static void scen_transfermarkers(void)
         await_open_gen(0, "tv", i, 1, 0);
     await_isr(0, "tv", 3, 30000, "every replica in the ISR");
     struct meta_volume v;
-    if (!vol_rec(0, "tv", &v))
-        die("no record of tv");
+    await_led(0, "tv", 3, 30000, &v);
     tsdbc *c = client(server_of(v.leader));
     tsdb_sid big = rep_series(c, "tm.big", "tv", 30000), slow = 0, nowid = rep_series(c, "tm.now", "tv", 30000);
     tsdbc_close(c);
@@ -24233,6 +27524,9 @@ static void scen_transfermarkers(void)
         if (pthread_create(&th, NULL, tm_op_thread, &o) != 0)
             die("pthread_create");
         await_log_count(L, held, before + 1, 60000);
+        /* the target may have left the ISR for a moment under the call's load (a large write on a slow build): the
+         * transfer is then rightly refused. The hold waits up to 20 s for a transfer, and members rejoin meanwhile. */
+        await_isr(0, "tv", 3, 15000, "the ISR whole while the marker is held");
         uint64_t t0 = now_ms();
         char why[256];
         if ((rc = tr_transfer(num, ids[T], why, sizeof why)) != 0)
@@ -24243,7 +27537,7 @@ static void scen_transfermarkers(void)
         if (kinds[k].kind == TMK_CLASS)
             slow = o.slow;
         struct meta_volume a;
-        if (!vol_rec(0, "tv", &a) || a.leader != ids[T])
+        if (!tr_rec("tv", &a) || a.leader != ids[T])
             die("transfermarkers: node %u leads tv after the transfer to node %u with a %s marker held", a.leader,
                 ids[T], kinds[k].name);
         if (o.rc != 0)
@@ -24330,7 +27624,7 @@ static void scen_transferhold(void)
     if (ta.rc != 0)
         die("transferhold: the transfer to node %u: %s (%s)", ids[T], ta.rc == 1 ? "lost" : cluster_strerror(ta.rc),
             ta.why);
-    if (!vol_rec(0, "tv", &a) || a.leader != ids[T])
+    if (!tr_rec("tv", &a) || a.leader != ids[T])
         die("transferhold: node %u leads tv after the transfer to node %u", a.leader, ids[T]);
     tr_await_acks(&x, now_ms(), "after the transfer past transfer_wait_ms");
     uint64_t blind = tr_count(L, CL_TR_BLIND), cuts = 0;
@@ -24372,8 +27666,8 @@ static void scen_transferhold(void)
     tr_finish(&x, "transferhold", 0);
 }
 
-/* transfergrant (F2 of the review): the Raft leader proposes the transfer's grant 3000 ms after it decided it
- * (TSDB_CLUSTER_TEST hold_grant_ms, a Raft quorum slow to commit), past PROMO_MOVE_NS (2 s) from the promotion's start.
+/* transfergrant (F2 of the review): the Raft leader proposes the transfer's grant 7000 ms after it decided it
+ * (TSDB_CLUSTER_TEST hold_grant_ms, a Raft quorum slow to commit), past PROMO_MOVE_NS (2 s) and PROMO_GIVEUP_NS (5 s).
  * A promotion whose grant is proposed waits for its commit, as a failover's does: the transfer is answered ok, the
  * target leads, nothing fell back or was cancelled, no record admitted blind, no cut. Mutant dropproposed (the
  * promotion dropped at PROMO_MOVE_NS though its grant is proposed) answers "cancelled" and counts a fallback while the
@@ -24382,7 +27676,7 @@ static void scen_transfergrant(void)
 {
     scenario("transfergrant");
     for (int i = 0; i < 3; i++)
-        envs[i] = "hold_grant_ms=3000";
+        envs[i] = "hold_grant_ms=7000"; /* past PROMO_GIVEUP_NS (5 s) too: a proposed grant has no time limit */
     struct tr_run x;
     tr_setup(&x);
     struct meta_volume v, a = {0};
@@ -24395,9 +27689,9 @@ static void scen_transfergrant(void)
     uint64_t took = now_ms() - t0;
     if (rc != 0)
         die("transfergrant: the transfer to node %u: %s (%s)", ids[T], cluster_strerror(rc), why);
-    if (!vol_rec(0, "tv", &a) || a.leader != ids[T])
+    if (!tr_rec("tv", &a) || a.leader != ids[T])
         die("transfergrant: node %u leads tv after the transfer to node %u", a.leader, ids[T]);
-    if (took < 2900)
+    if (took < 6900)
         die("transfergrant: the transfer took %" PRIu64 " ms: the grant was not held (%s)", took, why);
     tr_await_acks(&x, now_ms(), "after the transfer with its grant held");
     uint64_t fb = 0, cancelled = 0, timedout = 0, cuts = 0;
@@ -24408,7 +27702,7 @@ static void scen_transfergrant(void)
         cuts += tr_count(i, CL_TR_CUTS);
     }
     uint64_t blind = tr_count(L, CL_TR_BLIND);
-    printf("  a transfer whose grant was held 3000 ms: %" PRIu64 " ms (%s); fell back %" PRIu64 ", cancelled %" PRIu64
+    printf("  a transfer whose grant was held 7000 ms: %" PRIu64 " ms (%s); fell back %" PRIu64 ", cancelled %" PRIu64
            ", timed out %" PRIu64 ", blind %" PRIu64 ", cuts %" PRIu64 "\n", took, why, fb, cancelled, timedout, blind,
            cuts);
     if (fb || cancelled || timedout || blind || cuts)
@@ -24597,9 +27891,13 @@ static void scen_transferstale(void)
 static void tr_kill(int ready)
 {
     scenario(ready ? "transferkill-ready" : "transferkill");
+    /* armed once the setup is over: await_led hands back a lead that moved while tv opened, with a transfer */
+    static char trig[PATH_MAX + 96], at[PATH_MAX + 160];
+    snprintf(trig, sizeof trig, "%s/ready_now", base);
+    snprintf(at, sizeof at, "TSDB_CRASH_AT=transfer-ready:1@!%s", trig);
     if (ready)
         for (int i = 0; i < 3; i++)
-            penv[i] = "TSDB_CRASH_AT=transfer-ready";
+            penv[i] = at;
     init_transfer_wait_ms = ready ? 0 : 5000;
     struct tr_run x;
     tr_setup(&x);
@@ -24608,7 +27906,10 @@ static void tr_kill(int ready)
     if (!vol_rec(0, "tv", &v))
         die("no record of tv");
     int L = server_of(v.leader), T = tr_other(L, L == 0 ? 2 : 0), via = tr_other(L, T);
-    if (!ready)
+    const int drains = log_count(L, ": drains (written");
+    if (ready)
+        touch_file(trig);
+    else
         pause_server(T, 1);
     struct tr_async ta = {x.num, ids[T], 0, ""};
     pthread_t th;
@@ -24618,7 +27919,7 @@ static void tr_kill(int ready)
         if (await_exit(L, 30000) < 0)
             die("server %d did not stop at transfer-ready", L);
     } else {
-        await_log_count(L, ": drains (written", 1, 30000);
+        await_log_count(L, ": drains (written", drains + 1, 30000);
         signal_child(pids[L], SIGKILL);
         if (await_exit(L, 5000) < 0)
             die("server %d did not die of SIGKILL", L);
@@ -25296,7 +28597,7 @@ static void scen_balancehb(void)
  * member, forwarded). D14: every transfer answers once its target leads, the ISR stays whole (the old leader is never
  * dropped as unanswered), no write's outcome is unknown, every acknowledged row is on every member at the end and no
  * member cut its log. The write pause of each transfer (the longest write that overlapped it) is reported. Mutants
- * (TSDB_CLUSTER_MUTANT transferanycand transferfewreplies, TSDB_REPLD_MUTANT transfernodrain transferadmit) fail it. */
+ * (TSDB_CLUSTER_MUTANT transferanycand transferfewreplies, TSDB_REPLD_MUTANT transfernodrain) fail it. */
 static void scen_transfer(void)
 {
     scenario("transfer");
@@ -25315,8 +28616,7 @@ static void scen_transfer(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "tv", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "tv", &v))
-        die("no record of tv");
+    await_led(0, "tv", 3, 30000, &v);
     int L = server_of(v.leader);
     tsdbc *c = client(L);
     struct tr_writer w[REP_NAMES];
@@ -25389,7 +28689,7 @@ static void scen_transfer(void)
         if (rc != 0)
             die("transfer %d of tv from node %u to node %u: %s (%s)", t, v.leader, to, cluster_strerror(rc), why);
         struct meta_volume a = {0};
-        if (!vol_rec(0, "tv", &a) || a.leader != to || a.epoch <= v.epoch)
+        if (!tr_rec("tv", &a) || a.leader != to || a.epoch <= v.epoch)
             die("transfer %d answered OK, but node %u leads tv at epoch %" PRIu64 " (wanted node %u past %" PRIu64 ")",
                 t, a.leader, a.epoch, to, v.epoch);
         if (a.nisr != v.nrep)
@@ -25573,17 +28873,19 @@ static int mv_leave_asked(uint32_t a, uint64_t epoch, uint64_t isrv)
 struct mv_watch {
     uint32_t a, b;
     uint64_t from;
+    uint32_t lost; /* set by the scenario: other members that are lost for good, which the shrink need not wait for */
     int b_member, joined, a_left, ended, b_gone, judged, lag_left;
+    int b_left; /* b was in the ISR and a later record has it out of it, a member or not */
     uint32_t min, lines;
     struct mvt last;
 };
 
 static void move_watch(int w, struct mv_watch *x)
 {
-    uint32_t a = x->a, b = x->b;
+    uint32_t a = x->a, b = x->b, lost = x->lost;
     uint64_t from = x->from;
     memset(x, 0, sizeof *x);
-    x->a = a, x->b = b, x->from = from;
+    x->a = a, x->b = b, x->from = from, x->lost = lost;
     char p[PATH_MAX + 96];
     server_dir(w, p, sizeof p);
     strcat(p, "/state/voltrace");
@@ -25605,6 +28907,8 @@ static void move_watch(int w, struct mv_watch *x)
             x->min = t.nisr;
         else if (b_in && x->b_member && !x->joined)
             x->joined = 1;
+        if (x->joined && !b_in)
+            x->b_left = 1;
         if (prev_a && !a_in && x->b_member && !mv_leave_asked(a, prev.epoch, prev.isrv))
             x->lag_left++;
         else if (prev_a && !a_in && x->b_member) {
@@ -25612,7 +28916,7 @@ static void move_watch(int w, struct mv_watch *x)
             if (!x->joined)
                 die("move: node %" PRIu32 " left the ISR of plant at entry %" PRIu64 " before node %" PRIu32
                     " joined it (ISR of %" PRIu32 ")", a, t.index, b, t.nisr);
-            if (t.nisr < x->min)
+            if (t.nisr + x->lost < x->min)
                 die("move: node %" PRIu32 " left the ISR of plant at entry %" PRIu64 " with %" PRIu32 " members left, "
                     "fewer than the %" PRIu32 " before node %" PRIu32 " joined", a, t.index, t.nisr, x->min, b);
             x->a_left = 1;
@@ -25665,7 +28969,13 @@ static void move_op(int via, int from, int to, int cancel, const char *want)
     uint8_t body[16], *reply = NULL;
     size_t rl = 0, bl = cluster_volume_move_encode(1, ids[from], ids[to],
                                                    CLUSTER_MOVE_LOG | (cancel ? CLUSTER_MOVE_CANCEL : 0), body);
-    int rc = admin(via, CLUSTER_OP_VOLUME_MOVE, body, bl, 1, &reply, &rl);
+    int rc;
+    for (uint64_t t0 = now_ms();; usleep(100000)) { /* an election is not the end of the test: ask once there is a leader */
+        rc = admin(via, CLUSTER_OP_VOLUME_MOVE, body, bl, 1, &reply, &rl);
+        if (rc != CLUSTER_ERR_NOTLEADER || now_ms() - t0 > 20000)
+            break;
+        free(reply);
+    }
     char why[512];
     snprintf(why, sizeof why, "%.*s", (int)(rl < 400 ? rl : 400), reply ? (const char *)reply : "");
     free(reply);
@@ -25816,6 +29126,27 @@ static void move_servers(const struct meta_volume *v, int L, struct mv_servers *
     }
 }
 
+/* B (s->X) will be paused: it must not take the Raft leader, and the move's duty, with it. The Raft leader moves off B by
+ * a pause of B until another server leads. */
+static void move_raft_off_x(struct mv_servers *s, const char *what)
+{
+    int B = s->X;
+    if (s->R != B)
+        return;
+    pause_server(B, 1);
+    uint64_t t0 = now_ms();
+    while ((s->R = leader_of(s->L)) == B || s->R < 0)
+        if (now_ms() - t0 > 30000)
+            die("%s: no Raft leader but server %d 30 s after it was paused", what, B);
+        else
+            usleep(100000);
+    pause_server(B, 0);
+    if (s->O[0] == s->R) {
+        int k = s->O[0];
+        s->O[0] = s->O[1], s->O[1] = k;
+    }
+}
+
 /* STATUS of server i, the Raft leader that runs a move: `running` 1: a line "move volume 1 node a -> node b: " names the
  * move; 0: no move runs and the counters say `done` moves done and none cancelled (condition wait: the duty counts a
  * move at the round that sees the REMOVE applied, which may follow the watch's record) */
@@ -25846,7 +29177,9 @@ static void move_status(int i, uint32_t a, uint32_t b, int running, uint64_t don
 
 /* move: under 4 writers a replica A (not the leader) moves to X through `tsdb cluster volume move`; every committed
  * record keeps the ISR without A at least as large as before X joined (move_watch); at the end A's directory is gone,
- * X is in the ISR and the three members hold the same rows, every acknowledged one. Mutants moveshrinkfirst (A shrunk
+ * X is in the ISR and the three members hold the same rows, every acknowledged one. X is stopped for the first seconds of
+ * the move: it otherwise joined within the second between two steps of the move, and then moveshrinkfirst had nothing to
+ * shrink too early (it passed 1 run of 7). Mutants moveshrinkfirst (A shrunk
  * out before X joined), moveremovebeforeshrink (REMOVE of an ISR member: refused by meta, the move never ends) */
 static void scen_move(void)
 {
@@ -25857,8 +29190,9 @@ static void scen_move(void)
     set_cenv = NULL;
     struct mv_servers s;
     move_servers(&v, L, &s);
+    move_raft_off_x(&s, "move");
     int A = s.O[1], B = s.X, W = s.O[0];
-    await_isr(0, "plant", 3, 10000, "every replica up");
+    await_isr(0, "plant", 3, 20000, "every replica up");
     struct mv_run r;
     move_writers(&r, L, L, 0);
     move_refused(s.R, A, B, 0, 0, "--log is required");
@@ -25870,9 +29204,12 @@ static void scen_move(void)
     peer_of(s.R, p, sizeof p);
     snprintf(args, sizeof args, "cluster volume move %s 1 --log --from %" PRIu32 " --to %" PRIu32 " --secret-file %s",
              p, ids[A], ids[B], secret_path);
+    pause_server(B, 1); /* X cannot join before the move has taken its steps for some seconds */
     if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "proposed"))
         die("tsdb %s: %s", args, out);
     printf("  %s", out);
+    usleep(4000000);
+    pause_server(B, 0);
     struct mv_watch x = {.a = ids[A], .b = ids[B]};
     await_move(W, &x, 0, 90000, "move");
     move_status(s.R, ids[A], ids[B], 0, 1, "move");
@@ -26136,22 +29473,8 @@ static void scen_movecancel(void)
     set_cenv = NULL;
     struct mv_servers s;
     move_servers(&v, L, &s);
-    int B = s.X;
-    if (s.R == B) { /* X lags out by a pause below: it must not take the Raft leader (and the move's duty) with it */
-        pause_server(B, 1);
-        uint64_t t0 = now_ms();
-        while ((s.R = leader_of(L)) == B || s.R < 0)
-            if (now_ms() - t0 > 30000)
-                die("movecancel: no Raft leader but server %d 30 s after it was paused", B);
-            else
-                usleep(100000);
-        pause_server(B, 0);
-        if (s.O[0] == s.R) {
-            int k = s.O[0];
-            s.O[0] = s.O[1], s.O[1] = k;
-        }
-    }
-    int A = s.O[0], C = s.O[1];
+    move_raft_off_x(&s, "movecancel"); /* X lags out by a pause below */
+    int A = s.O[0], B = s.X, C = s.O[1];
     await_isr(0, "plant", 3, 10000, "every replica up");
     struct mv_run r;
     move_writers(&r, L, L, 1);
@@ -26285,8 +29608,7 @@ static void scen_rdma(void)
         await_open_gen(0, "plant", i, 1, 0);
     await_isr(0, "plant", 3, WAIT_MS, "plant with 3 replicas in ISR");
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader), R = (L + 1) % 3;
     if (L < 0 || L > 2)
         die("leader of plant is node %" PRIu32, v.leader);
@@ -26559,6 +29881,663 @@ static void pout_boot5(void)
     await_view(0, p_voters, &five, "five voters up");
 }
 
+/* ownlease (Specular D-11): oneway with the Raft leader as the old leader. The Raft leader gives leases to the others and
+ * to itself. To another old leader that has not answered its fence it gives none, so the promotion goes ahead once the
+ * last one has run out; it went on renewing its own, so a promotion away from itself waited for ever when its own
+ * driver did not answer (a stuck volume thread; here the fence is dropped, as in oneway). Server 0 leads the group and
+ * the volume, its data links are cut and it drops its own fence: a replica must be promoted once its last lease is
+ * over, and no read on server 0 answered after the new leader's first write. TSDB_CLUSTER_MUTANT=ownfence fails it. */
+static void scen_ownlease(void)
+{
+    scenario("ownlease");
+    strict_reads = 1;
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=cutlinks";
+        envs[i] = "drop_fence_file=1";
+    }
+    lease_cluster(3, 5000, 200000, 3000);
+    int rc, L = -1;
+    uint32_t num = 0;
+    char name[16];
+    struct meta_volume v;
+    for (int k = 0; k < 8 && L < 0; k++) {
+        snprintf(name, sizeof name, "ol%d", k);
+        if ((rc = vol_add(0, name, 3, &num)) != 0)
+            die("volume add %s: %s", name, cluster_strerror(rc));
+        if (!vol_rec(0, name, &v))
+            die("no record of %s", name);
+        if (server_of(v.leader) == 0)
+            L = 0;
+    }
+    if (L < 0)
+        die("eight volumes, none led by the Raft leader");
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, name, i, 1, 0);
+    uint64_t e0 = v.epoch;
+    uint32_t old = v.leader;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], name, 30000);
+    int acked = 0;
+    for (; acked < 20; acked++) {
+        int64_t ts = 1000000 + 1000LL * acked;
+        float val = (float)acked;
+        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+            die("write %d: %s", acked, ers(rc));
+    }
+    tsdbc_close(c);
+    await_isr(L, name, 3, 30000, "every replica in the ISR before the cut");
+    if (meta_leader_of(3) != L)
+        die("server %d leads the metadata group, not server %d: the case needs it to lead both", meta_leader_of(3), L);
+    ow_cut_promote(L, name, id, acked, num, e0, old, OW_PLAIN);
+    stop_all();
+}
+
+/* The Raft leader among n servers, those of `skip` (a bit each) left out: -1 if none says so */
+static int raft_leader_but(int n, unsigned skip)
+{
+    for (int i = 0; i < n; i++) {
+        if (stopped[i] || (skip & 1u << i))
+            continue;
+        struct view v;
+        view(i, &v);
+        int lead = v.st.mode == CLUSTER_MODE_CORE && v.st.role == RAFT_LEADER;
+        view_free(&v);
+        if (lead)
+            return i;
+    }
+    return -1;
+}
+
+/* The commit index that server i's Raft core reports */
+static uint64_t raft_commit_of(int i)
+{
+    struct view v;
+    view(i, &v);
+    uint64_t c = v.st.commit;
+    view_free(&v);
+    return c;
+}
+
+/* Server L becomes the Raft leader of 3 servers (hold_raft_file=2): the others' Raft cores are held one after the other.
+ * The first held lacks the entry with which the next one began to lead and L has it, so with that one held too only L
+ * can win. That L has it is waited for: held before it sent that entry, a leader leaves L with the shortest log of the
+ * three, and the two others win in turn for ever (14 terms in 60 s under TSan on a slow disk). A commit index at L above
+ * the one of the server that is held shows it: a leader commits nothing before its own first entry. */
+static void make_raft_leader(int L)
+{
+    unsigned held = 0;
+    uint64_t t0 = now_ms();
+    for (int prev = -1, lm; (lm = raft_leader_but(3, held)) != L; usleep(20000)) {
+        if (now_ms() - t0 > 60000)
+            die("server %d never became the Raft leader with the others' cores held", L);
+        if (lm < 0 || (prev >= 0 && raft_commit_of(L) <= raft_commit_of(prev)))
+            continue;
+        pout_touch(lm, "holdraft", NULL);
+        held = 1u << lm;
+        if (prev >= 0)
+            pout_unlink(prev, "holdraft");
+        prev = lm;
+    }
+    for (int i = 0; i < 3; i++)
+        if (held & 1u << i)
+            pout_unlink(i, "holdraft");
+}
+
+/* staleraft (Specular D-12): leasestale, and the stale writer then becomes the Raft leader, which gives leases: to
+ * itself without the look at its own report that keeps one from any other stale writer, so it went on answering reads
+ * without the rows the new leader had acknowledged. TSDB_CLUSTER_MUTANT=ownstale fails it. */
+static void stale_raft_run(const char *name, int unapplied)
+{
+    scenario(name);
+    strict_reads = 1;
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=stallinbox";
+        envs[i] = unapplied ? "hold_raft_file=2,hold_apply_file=1" : "hold_raft_file=2";
+        start(i);
+    }
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "sr", 3, &num)) != 0 || num != 1)
+        die("volume add sr: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "sr", i, 1, 0);
+    struct meta_volume v;
+    await_led(0, "sr", 3, 30000, &v);
+    int L = server_of(v.leader);
+    if (L < 0 || L > 2)
+        die("the leader of sr is node %u", v.leader);
+    uint64_t e0 = v.epoch;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "sr", 30000);
+    for (int k = 0; k < 10; k++) {
+        int64_t ts = 1000 + k;
+        float val = 1;
+        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+            die("write %d with every replica up: %s", k, ers(rc));
+    }
+    tsdbc_close(c);
+    await_isr(0, "sr", 3, 30000, "every replica in the ISR before the stall");
+    char stall[PATH_MAX + 80];
+    server_dir(L, stall, sizeof stall);
+    strcat(stall, "/stallinbox");
+    FILE *sf = fopen(stall, "w");
+    if (!sf)
+        die("create %s", stall);
+    fclose(sf);
+    struct wf_writer w = {client(L), id, 2000, 0, 0, 0};
+    pthread_t th;
+    if (pthread_create(&th, NULL, wf_write_thread, &w) != 0)
+        die("pthread_create");
+    nanosleep(&(struct timespec){0, 500000000}, NULL); /* the replicas' ACKs reach L's inbox: its thread stalls */
+    if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
+        die("a write to a leader with a stalled volume thread was answered: %s", ers(w.rc));
+    pause_server(L, 1);
+    if (unapplied)
+        pout_touch(L, "holdapply", NULL);
+    int Nw = await_promoted((L + 1) % 3, "sr", ids[L], e0, &v);
+    char lead[64];
+    snprintf(lead, sizeof lead, "leads epoch %" PRIu64 " ", v.epoch);
+    await_log_count(Nw, lead, 1, 30000);
+    tsdbc *cn = client(Nw);
+    tsdbc_set_retry(cn, 10000);
+    int64_t ts = 3000;
+    float val = 3;
+    if ((rc = tsdbc_insert_series(cn, id, &ts, &val, 1)) != 0)
+        die("a write to the new leader: %s", ers(rc));
+    tsdbc_close(cn);
+    pause_server(L, 0);
+    uint64_t t0 = now_ms();
+    const uint64_t commit = raft_commit_of(Nw); /* the promotion's entry is at or below it */
+    for (struct meta_volume lv; unapplied ? raft_commit_of(L) < commit : !vol_rec(L, "sr", &lv) || lv.epoch < v.epoch;
+         usleep(20000))
+        if (now_ms() - t0 > 30000)
+            die("server %d does not hear of epoch %" PRIu64 " once it runs again", L, v.epoch);
+    make_raft_leader(L);
+    /* L gives the leases now, and says of itself that it is the writer at e0, for 4 s: no read there may be answered */
+    tsdbc *cr = client(L);
+    tsdbc_set_retry(cr, 0);
+    int answered = 0, refused = 0, rows = 0, last = 0;
+    for (t0 = now_ms(); now_ms() - t0 < 4000; usleep(100000)) {
+        int r = lease_read(cr, id, 0, &rows);
+        if (r == 0) {
+            answered++;
+            last = rows;
+        } else if (r == TSDB_ERR_UNAVAILABLE) {
+            refused++;
+        }
+    }
+    tsdbc_close(cr);
+    if (raft_leader_but(3, 0) != L)
+        die("server %d lost the Raft leadership during the reads: the case proved nothing", L);
+    if (unapplied) {
+        struct meta_volume lv;
+        if (!vol_rec(L, "sr", &lv) || lv.epoch != e0)
+            die("server %d applied the promotion while it holds what it is handed to apply", L);
+        pout_unlink(L, "holdapply");
+    }
+    unlink(stall);
+    if (answered)
+        die("server %d, deposed at epoch %" PRIu64 " while stalled and the Raft leader since, answered %d reads (the last "
+            "with %d rows; the new leader has 11): it gave itself a read lease", L, e0, answered, last);
+    if (!refused)
+        die("no read on the stale writer was refused UNAVAILABLE in 4 s (the case proved nothing)");
+    pthread_join(th, NULL);
+    tsdbc_close(w.c);
+    await_isr(L, "sr", 3, 60000, "the stale writer back in the ISR once its stall ended");
+    stop_all();
+    printf("  a stale writer of epoch %" PRIu64 " that became the Raft leader gave itself no read lease (%d reads refused); it "
+           "rejoins once the stall ends\n", e0, refused);
+}
+
+static void scen_staleraft(void) { stale_raft_run("staleraft", 0); }
+
+/* leaseterm: staleraft, and the new Raft leader L has the promotion in its log, committed, but has not applied it
+ * (hold_apply_file): by its record it still leads the volume itself. The Raft core's lease is good once an entry of L's
+ * own term is committed, so L gave itself a read lease by a record from before that term. No lease may be given before
+ * the Raft leader has applied an entry of its own term. TSDB_CLUSTER_MUTANT=leaseunapplied fails it. */
+static void scen_leaseterm(void) { stale_raft_run("leaseterm", 1); }
+
+/* oldfault (Specular's D-14): the Raft leader R hears that the copy of `of` on its leader L has failed. Then the third
+ * server T leads the group, and R hears no more of L (drop_hb_file: a broken link). L is restarted, its copy is made
+ * again, and it leads the volume once more. When R is the Raft leader again, the last it has heard of L is that its copy
+ * has failed: it replaced a leader that was well, and at once. It did not even wait for the end of L's read lease, for a
+ * server that says itself that its copy has failed answers no reads. But L had been given its lease by T, and went on
+ * answering reads without the rows the new leader acknowledged. TSDB_CLUSTER_MUTANT=oldfault fails it. */
+static void scen_oldfault(void)
+{
+    scenario("oldfault");
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=plantdiverge";
+        envs[i] = "hold_raft_file=2,drop_hb_file=1";
+        start(i);
+    }
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    int rc, R = raft_leader_but(3, 0), L = -1;
+    uint32_t num = 0;
+    char name[16], why[256] = "";
+    struct meta_volume v;
+    for (int k = 0; k < 8 && L < 0; k++) {
+        snprintf(name, sizeof name, "of%d", k);
+        if ((rc = vol_add(0, name, 3, &num)) != 0)
+            die("volume add %s: %s", name, cluster_strerror(rc));
+        if (!vol_rec(0, name, &v))
+            die("no record of %s", name);
+        if (server_of(v.leader) != R)
+            L = server_of(v.leader);
+    }
+    if (R < 0 || L < 0)
+        die("eight volumes, all led by the Raft leader (server %d)", R);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, name, i, 1, 0);
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], name, 30000);
+    int64_t t = 1000;
+    set_write(c, id, &t, 5, 1);
+    tsdbc_close(c);
+    await_isr(R, name, 3, 30000, "every replica in the ISR");
+
+    /* L's copy fails: R hears of it and replaces the leader. Then the third server leads the group, R only follows it */
+    int T = 3 - R - L;
+    uint64_t e0 = v.epoch;
+    touch_plant(L, num);
+    await_promoted(R, name, ids[L], e0, &v);
+    uint64_t ef = v.epoch; /* the epoch without L */
+    make_raft_leader(T);
+    /* T has the entry of ef in its log, but applies it only once it has committed one of its own term. Before that its
+     * record still names L at e0 with three members in the ISR, and the waits below took that for the end of it all */
+    for (uint64_t t0 = now_ms(); !vol_rec(T, name, &v) || v.epoch < ef; usleep(20000))
+        if (now_ms() - t0 > 30000)
+            die("server %d, the Raft leader, does not apply epoch %" PRIu64, T, ef);
+    char lid[16];
+    snprintf(lid, sizeof lid, "%" PRIu32, ids[L]);
+    pout_touch(R, "drophb", lid);
+    stop(L, SIGTERM); /* a failed leader's copy is made again at the restart */
+    start(L);
+    await_isr(T, name, 3, 60000, "the failed copy made again");
+    for (uint64_t t0 = now_ms();; usleep(200000)) { /* L leads again */
+        if (vol_rec(T, name, &v) && v.leader == ids[L] && v.epoch > ef)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("volume %s did not go back to server %d: %s", name, L, why);
+        (void)tr_transfer(num, ids[L], why, sizeof why);
+    }
+    uint64_t e1 = v.epoch;
+    for (uint64_t t0 = now_ms(); !vol_rec(R, name, &v) || v.epoch < e1; usleep(20000))
+        if (now_ms() - t0 > 30000)
+            die("server %d does not hear of epoch %" PRIu64, R, e1);
+
+    make_raft_leader(R);
+    int dropped = 1; /* the link is well again after 0.8 s: R need not take L for dead (node_timeout_ms, 1.5 s) */
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 5000; usleep(50000)) { /* THE CHECK */
+        if (dropped && now_ms() - t0 >= 800) {
+            pout_unlink(R, "drophb");
+            dropped = 0;
+        }
+        if (vol_rec(R, name, &v) && (v.epoch != e1 || v.leader != ids[L]))
+            die("the new Raft leader (server %d) replaced server %d, which leads epoch %" PRIu64 " and is well, with "
+                "server %d at epoch %" PRIu64 ": it went by a report from its earlier leadership", R, L, e1,
+                server_of(v.leader), v.epoch);
+    }
+    if (raft_leader_but(3, 0) != R)
+        die("server %d lost the Raft leadership at once: the case proved nothing", R);
+    stop_all();
+    printf("  server %d, the Raft leader again, left the volume with server %d, whose failure it had heard before (epoch %"
+           PRIu64 ")\n", R, L, e1);
+}
+
+/* downlease (Specular D-13): a server that is recorded DOWN may hold a read lease. The Raft leader proposes DOWN once the
+ * last lease has run out; a heartbeat that comes in before that is applied gets another one. The promotion then took
+ * DOWN for the end of the lease, and the old leader answered reads without the rows the new one had acknowledged. Here
+ * the Raft leader R proposes L, the leader of `dl`, DOWN (its heartbeats dropped: drop_hb_file) and does not apply it
+ * (hold_apply_file) while it hears L again for a moment. L's volume thread is stalled, so no fence deposes it. The lease
+ * is 10 s and the node timeout 2 s, which leaves R time to find L silent again before it applies DOWN.
+ * TSDB_CLUSTER_MUTANT=downpass fails it. */
+static void scen_downlease(void)
+{
+    scenario("downlease");
+    strict_reads = 1;
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=stallinbox";
+        envs[i] = "drop_hb_file=1,hold_apply_file=1";
+    }
+    lease_cluster(3, 10000, 1000, 2000);
+    int rc, R = meta_leader_of(3), L = -1;
+    uint32_t num = 0;
+    char name[16];
+    struct meta_volume v;
+    for (int k = 0; k < 8 && L < 0; k++) {
+        snprintf(name, sizeof name, "dl%d", k);
+        if ((rc = vol_add(0, name, 3, &num)) != 0)
+            die("volume add %s: %s", name, cluster_strerror(rc));
+        if (!vol_rec(0, name, &v))
+            die("no record of %s", name);
+        if (server_of(v.leader) != R)
+            L = server_of(v.leader);
+    }
+    if (R < 0 || L < 0)
+        die("eight volumes, all led by the Raft leader (server %d)", R);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, name, i, 1, 0);
+    uint64_t e0 = v.epoch;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], name, 30000);
+    for (int k = 0; k < 10; k++) {
+        int64_t ts = 1000 + k;
+        float val = 1;
+        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+            die("write %d with every replica up: %s", k, ers(rc));
+    }
+    tsdbc_close(c);
+    await_isr(0, name, 3, 30000, "every replica in the ISR before the stall");
+    char stall[PATH_MAX + 80], line[80], node[16];
+    server_dir(L, stall, sizeof stall);
+    strcat(stall, "/stallinbox");
+    FILE *sf = fopen(stall, "w");
+    if (!sf)
+        die("create %s", stall);
+    fclose(sf);
+    struct wf_writer w = {client(L), id, 2000, 0, 0, 0};
+    pthread_t th;
+    if (pthread_create(&th, NULL, wf_write_thread, &w) != 0)
+        die("pthread_create");
+    nanosleep(&(struct timespec){0, 500000000}, NULL); /* the replicas' ACKs reach L's inbox: its thread stalls */
+    if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE))
+        die("a write to a leader with a stalled volume thread was answered: %s", ers(w.rc));
+
+    /* R hears nothing of L and proposes it DOWN, once L's lease has run out, and keeps that unapplied */
+    snprintf(line, sizeof line, "proposes node %" PRIu32 " down (", ids[L]);
+    int before = log_count(R, line);
+    pout_touch(R, "holdapply", NULL);
+    snprintf(node, sizeof node, "%" PRIu32, ids[L]);
+    pout_touch(R, "drophb", node);
+    await_log_count(R, line, before + 1, 60000);
+    tsdbc *cr = client(L);
+    tsdbc_set_retry(cr, 0);
+    int rows = 0;
+    if ((rc = lease_read(cr, id, 0, &rows)) != TSDB_ERR_UNAVAILABLE)
+        die("a read on server %d, proposed DOWN: %s (its lease should be over)", L, ers(rc));
+    /* L is heard again for as long as it takes to get a lease, then no more */
+    pout_unlink(R, "drophb");
+    uint64_t t0 = now_ms();
+    while ((rc = lease_read(cr, id, 0, &rows)) != 0) {
+        if (now_ms() - t0 > 10000)
+            die("server %d, heard again, gets no lease: %s", L, ers(rc));
+        usleep(20000);
+    }
+    pout_touch(R, "drophb", node);
+    uint64_t t_lease = now_ms();
+    usleep(2600000); /* past the node timeout: R does not hear L when it applies DOWN, and does not take it back */
+    if ((rc = lease_read(cr, id, 0, &rows)) != 0)
+        die("server %d lost its lease of 10 s within 3 s: %s (the case proves nothing)", L, ers(rc));
+    pout_unlink(R, "holdapply");
+    int Nw = await_promoted(R, name, ids[L], e0, &v);
+    tsdbc *cn = client(Nw);
+    tsdbc_set_retry(cn, 20000);
+    int64_t ts = 3000;
+    float val = 3;
+    if ((rc = tsdbc_insert_series(cn, id, &ts, &val, 1)) != 0)
+        die("a write to the new leader: %s", ers(rc));
+    tsdbc_close(cn);
+    uint64_t t_ack = now_ms();
+    int answered = 0, last = 0;
+    do {
+        if (lease_read(cr, id, 0, &rows) == 0)
+            answered++, last = rows;
+        usleep(50000);
+    } while (now_ms() - t_lease < 12000 || now_ms() - t_ack < 1000);
+    tsdbc_close(cr);
+    unlink(stall);
+    if (answered)
+        die("server %d answered %d reads of epoch %" PRIu64 " (the last with %d rows; the new leader has 11) after server %d, "
+            "leader of epoch %" PRIu64 ", acknowledged a write: DOWN was taken for the end of its lease", L, answered, e0,
+            last, Nw, v.epoch);
+    pout_unlink(R, "drophb");
+    pthread_join(th, NULL);
+    tsdbc_close(w.c);
+    await_isr(R, name, 3, 60000, "the old leader back in the ISR once it is heard and its stall ended");
+    stop_all();
+    printf("  a leader given a lease after it was proposed DOWN: the next one waited for the end of it (its first write was "
+           "acknowledged %" PRIu64 " ms after that lease was given)\n", t_ack - t_lease);
+}
+
+/* openspin (Specular D-10): the one server that may lead a volume restarts and is slow to open its other volumes. The group
+ * keeps it DOWN until they are open, and any leader that is DOWN was fenced and replaced again, by the same server for
+ * want of another: an epoch every 200 ms, each with a Raft entry and an fsync of the volume's REPL, until it was UP.
+ * Volume `os` has two replicas; one is stopped, so that the ISR is server L alone, then L is killed, taken for DOWN and
+ * started again, "opening" for as long as the test says so (hb_opening_file). It is elected once and stays the leader,
+ * and serves once it is UP. TSDB_CLUSTER_MUTANT=openspin fails it. */
+static void scen_openspin(void)
+{
+    scenario("openspin");
+    strict_reads = 1;
+    for (int i = 0; i < 5; i++)
+        envs[i] = "hb_opening_file=1";
+    pout_boot5();
+    uint32_t num = 0;
+    int rc, L = -1, Y = -1;
+    char name[16];
+    struct meta_volume v;
+    for (int k = 0; k < 12 && L < 0; k++) { /* neither replica on server 0, the group's leader, which stays up */
+        snprintf(name, sizeof name, "os%d", k);
+        if ((rc = vol_add(0, name, 2, &num)) != 0)
+            die("volume add %s: %s", name, cluster_strerror(rc));
+        if (!vol_rec(0, name, &v))
+            die("no record of %s", name);
+        int a = server_of(v.rep[0].node), b = server_of(v.rep[1].node);
+        if (v.nrep == 2 && a > 0 && b > 0) {
+            L = server_of(v.leader);
+            Y = L == a ? b : a;
+        }
+    }
+    if (L < 0)
+        die("twelve volumes, each with a replica on server 0");
+    await_open_gen(0, name, L, 1, 0);
+    await_open_gen(0, name, Y, 1, 0);
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], name, 30000);
+    int64_t ts = 1000000;
+    float val = 1;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write with both replicas up: %s", ers(rc));
+    tsdbc_close(c);
+    stop(Y, SIGKILL);
+    await_isr(0, name, 1, 30000, "the dead replica out of the ISR");
+    if (!vol_rec(0, name, &v))
+        die("no record of %s", name);
+    uint64_t e0 = v.epoch;
+    pout_touch(L, "hbopening", NULL);
+    stop(L, SIGKILL);
+    await_member_state(0, ids[L], META_DOWN, 30000);
+    start(L);
+    for (uint64_t t0 = now_ms(); !vol_rec(0, name, &v) || v.epoch == e0; usleep(20000))
+        if (now_ms() - t0 > 30000)
+            die("server %d, back and the only one in the ISR, is not elected in 30 s", L);
+    uint64_t e1 = v.epoch;
+    if (v.leader != ids[L])
+        die("epoch %" PRIu64 " of %s is led by node %u, not by server %d", e1, name, v.leader, L);
+    usleep(3000000);
+    if (member_state_of(0, ids[L], NULL, NULL) != META_DOWN)
+        die("server %d is not DOWN any more while it says it is opening: the case proved nothing", L);
+    if (!vol_rec(0, name, &v))
+        die("no record of %s", name);
+    if (v.epoch > e1 + 1) /* one more: it can be elected before its own RESIGN of the old epoch is heard */
+        die("server %d was elected %" PRIu64 " times in 3 s while it opened its volumes (epoch %" PRIu64 " to %" PRIu64 ")", L,
+            v.epoch - e1, e1, v.epoch);
+    uint64_t e2 = v.epoch;
+    pout_unlink(L, "hbopening");
+    await_member_state(0, ids[L], META_UP, 30000);
+    start(Y);
+    c = client(L);
+    tsdbc_set_retry(c, 20000);
+    ts = 2000000;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write once server %d is UP: %s", L, ers(rc));
+    if (rows_of(c, id) != 2)
+        die("server %d reads %d rows, not 2", L, rows_of(c, id));
+    tsdbc_close(c);
+    await_isr(0, name, 2, 60000, "the other replica back in the ISR");
+    if (!vol_rec(0, name, &v) || v.epoch > e2 + 1)
+        die("%s went on from epoch %" PRIu64 " to %" PRIu64 " once server %d was UP", name, e2, v.epoch, L);
+    stop_all();
+    printf("  elected at epoch %" PRIu64 " (%" PRIu64 " before the restart) and still at %" PRIu64 " after 3 s of opening; serves once UP\n",
+           e1, e0, e2);
+}
+
+/* openspin2 (Specular D-35): openspin with two replicas in the ISR. Both servers restart. Y is back at once, so it
+ * stays UP, and takes long over its open of the volume (slow_open_ms); its heartbeats name the volume all the same, as
+ * one that waits for its open. L, the leader, was away for longer: it is DOWN until its other volumes are open
+ * (hb_opening_file), and has this one open. L is the only one that answers a fence, so it is elected; but the group
+ * took the volume's name in Y's report for a sign that Y has it open and could lead in L's place, fenced L again,
+ * elected L again, and so on until Y's open was over. L must be elected once, and Y once it has the volume open, for
+ * clients are never sent to a server that is DOWN. TSDB_CLUSTER_MUTANT=namedopen fails it.
+ * `damaged`: openspin3, below. */
+static void openspin_two(int damaged)
+{
+    enum { SLOW_MS = 20000, BIG = 70000 };
+    strict_reads = 1;
+    for (int i = 0; i < 5; i++) {
+        envs[i] = "hb_opening_file=1";
+        if (damaged)
+            penv[i] = "TSDB_SCRUB_TEST=interval_ms=400";
+    }
+    init_min_isr = damaged ? 2 : 0; /* so that the damaged copy stays in the ISR, and is not made afresh */
+    pout_boot5();
+    init_min_isr = 0;
+    uint32_t num = 0;
+    int rc, L = -1, Y = -1;
+    char name[16];
+    struct meta_volume v;
+    for (int k = 0; k < 12 && L < 0; k++) { /* neither replica on server 0, the group's leader, which stays up */
+        snprintf(name, sizeof name, "%s%d", damaged ? "od" : "ow", k);
+        if ((rc = vol_add(0, name, 2, &num)) != 0)
+            die("volume add %s: %s", name, cluster_strerror(rc));
+        if (!vol_rec(0, name, &v))
+            die("no record of %s", name);
+        int a = server_of(v.rep[0].node), b = server_of(v.rep[1].node);
+        if (v.nrep == 2 && a > 0 && b > 0) {
+            L = server_of(v.leader);
+            Y = L == a ? b : a;
+        }
+    }
+    if (L < 0)
+        die("twelve volumes, each with a replica on server 0");
+    await_open_gen(0, name, L, 1, 0);
+    await_open_gen(0, name, Y, 1, 0);
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], name, 30000);
+    int64_t ts = 1000000;
+    float val = 1;
+    if (damaged) { /* another series, written to a part at once: its rows are never read */
+        tsdb_sid big = rep_series(c, rep_names[1], name, 30000);
+        int64_t *bt = malloc(BIG * sizeof *bt);
+        float *bv = malloc(BIG * sizeof *bv);
+        if (!bt || !bv)
+            die("malloc");
+        for (int k = 0; k < BIG; k++)
+            bt[k] = 100000 + (int64_t)k * 10, bv[k] = (float)(k % 100) * 0.5f;
+        if ((rc = tsdbc_insert_series(c, big, bt, bv, BIG)) != 0)
+            die("a large write with both replicas up: %s", ers(rc));
+        free(bt);
+        free(bv);
+    }
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write with both replicas up: %s", ers(rc));
+    tsdbc_close(c);
+    if (damaged) {
+        char vdir[PATH_MAX + 128], part[128];
+        server_dir(Y, vdir, sizeof vdir);
+        snprintf(vdir + strlen(vdir), 32, "/v%" PRIu32, num);
+        for (uint64_t t0 = now_ms(); !find_first_part(vdir, part, sizeof part); usleep(50000))
+            if (now_ms() - t0 > 30000)
+                die("server %d has no part of %s after 30 s", Y, name);
+        flip_part_payload_byte(vdir, part);
+        for (uint64_t t0 = now_ms(); vol_health_in_status(0, ids[Y], num) != CL_HEALTH_DAMAGED; usleep(50000))
+            if (now_ms() - t0 > 30000)
+                die("the damaged copy of %s on server %d is not reported in 30 s", name, Y);
+    }
+    await_isr(0, name, 2, 30000, "both replicas in the ISR before the kills");
+    if (!vol_rec(0, name, &v))
+        die("no record of %s", name);
+    uint64_t e0 = v.epoch;
+    char slow[96], opened[64];
+    snprintf(slow, sizeof slow, "hb_opening_file=1,slow_open_ms=%d,slow_open_from=%" PRIu32, SLOW_MS, num);
+    snprintf(opened, sizeof opened, "volume %" PRIu32 " (%s): open as the", num, name);
+    int opens = log_count(Y, opened);
+    pout_touch(L, "hbopening", NULL);
+    envs[Y] = slow;
+    kill_two(L, Y); /* the leader first: it would drop Y from the ISR */
+    start(Y);
+    await_member_state(0, ids[L], META_DOWN, 30000);
+    start(L);
+    for (uint64_t t0 = now_ms(); !vol_rec(0, name, &v) || v.epoch == e0; usleep(20000))
+        if (now_ms() - t0 > 15000)
+            die("server %d, back and the only one that has %s open, is not elected in 15 s", L, name);
+    uint64_t e1 = v.epoch;
+    if (v.leader != ids[L])
+        die("epoch %" PRIu64 " of %s is led by node %u, not by server %d", e1, name, v.leader, L);
+    usleep(6000000);
+    if (!vol_rec(0, name, &v))
+        die("no record of %s", name);
+    uint64_t e2 = v.epoch;
+    if (member_state_of(0, ids[L], NULL, NULL) != META_DOWN)
+        die("server %d is not DOWN any more while it says it is opening: the case proved nothing", L);
+    if (member_state_of(0, ids[Y], NULL, NULL) != META_UP)
+        die("server %d, back at once, is not UP: the case proved nothing", Y);
+    if (log_count(Y, opened) != opens)
+        die("server %d has opened %s already: the case proved nothing", Y, name);
+    if (damaged && vol_health_in_status(0, ids[Y], num) != CL_HEALTH_DAMAGED)
+        die("server %d does not report its copy of %s damaged after its restart: the case proved nothing", Y, name);
+    if (e2 > e1 + 1) /* one more: it can be elected before its own RESIGN of the old epoch is heard */
+        die("server %d was elected %" PRIu64 " times in 6 s while server %d, UP, was still opening the volume (epoch "
+            "%" PRIu64 " to %" PRIu64 ")", L, e2 - e1, Y, e1, e2);
+    for (uint64_t t0 = now_ms(); !vol_rec(0, name, &v) || v.leader != ids[Y]; usleep(50000))
+        if (now_ms() - t0 > SLOW_MS + 30000)
+            die("server %d has %s open and is UP, and server %d, still DOWN, leads it (epoch %" PRIu64 ")", Y, name, L,
+                v.epoch);
+    c = client(Y);
+    tsdbc_set_retry(c, 20000);
+    ts = 2000000;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("a write once server %d leads: %s", Y, ers(rc));
+    if (rows_of(c, id) != 2)
+        die("server %d reads %d rows, not 2", Y, rows_of(c, id));
+    tsdbc_close(c);
+    uint64_t e3 = v.epoch;
+    pout_unlink(L, "hbopening");
+    await_member_state(0, ids[L], META_UP, 30000);
+    await_isr(0, name, 2, 60000, "both replicas in the ISR again");
+    stop_all();
+    printf("  the DOWN leader was elected at epoch %" PRIu64 " (%" PRIu64 " before the restarts), still led at %" PRIu64
+           " after 6 s, and gave way at %" PRIu64 " to the server that is UP once that had the volume open\n", e1, e0,
+           e2, e3);
+}
+
+static void scen_openspin2(void)
+{
+    scenario("openspin2");
+    openspin_two(0);
+}
+
+/* openspin3 (Specular D-44): openspin2 with Y's copy of the volume found damaged before the restarts. The scrub writes
+ * that down, so Y reports DAMAGED again from its first heartbeat, long before it has the volume open; the group took
+ * DAMAGED for the finding of a scrub that reads an open volume, and elected the DOWN leader again and again. Once
+ * open, a damaged copy still counts as one that is: Y takes over from the DOWN leader then.
+ * TSDB_CLUSTER_MUTANT=damagedopen fails it. */
+static void scen_openspin3(void)
+{
+    scenario("openspin3");
+    openspin_two(1);
+}
+
 /* outtimer: 5 nodes, rebuild_after_s=6, guard 25%. Stopping 1 node marks it DOWN, keeps it DOWN before 6 s, and
  * transitions it to OUT at ~6 s; also exercises crash point `out-proposed` on the Raft leader after OUT commits. */
 static void scen_outtimer(void)
@@ -26787,11 +30766,8 @@ static void scen_outfailstop(void)
     int rc = vol_add(0, "fsvol", 3, &vnum);
     if (rc != 0 || vnum != 1)
         die("outfailstop: volume add fsvol failed: %s", cluster_strerror(rc));
-    await_isr(0, "fsvol", 3, 20000, "fsvol 3-replica ISR before failstop");
-
     struct meta_volume v;
-    if (!vol_rec(0, "fsvol", &v))
-        die("outfailstop: missing fsvol record");
+    await_led(0, "fsvol", 3, 20000, &v);
     /* Ensure the fail-stopping volume leader is NOT the Raft leader (server 0) so Raft quorum stays smooth. */
     int target = -1;
     for (uint32_t k = 0; k < v.nrep; k++) {
@@ -26950,8 +30926,7 @@ static void scen_pace(void)
         die("volume add pvol4: %s", cluster_strerror(rc));
 
     struct meta_volume mv4;
-    if (!vol_rec(0, "pvol4", &mv4))
-        die("missing pvol4 record");
+    await_led(0, "pvol4", 4, 30000, &mv4);
     int L4 = server_of(mv4.leader), R4a = -1, R4b = -1;
     for (uint32_t k = 0; k < mv4.nrep; k++) {
         int srv = server_of(mv4.rep[k].node);
@@ -26994,13 +30969,10 @@ static void scen_pace(void)
     penv[R4a] = "TSDB_REPLD_TEST=snaphold";
     start(R4a);
     mports[R4a] = th_mport;
-    await_log(R4a, "(snaphold)", 90000, "Phase 1 (margin 2) snapshot never arrived");
+    await_held(R4a, v4, 1, 90000, "Phase 1 (margin 2) snapshot never arrived");
     size_t nf = 0;
     uint64_t bytes4 = snap_verify_held(R4a, v4, &nf);
-    char line[4096];
-    log_line(R4a, "snapshot received from node", line, sizeof line);
-    const char *in = strstr(line, " bytes in ");
-    double secs_m2 = in ? strtod(in + 10, NULL) : 0.0;
+    double secs_m2 = snap_secs(R4a, v4);
     double least_m2 = (double)bytes4 / (double)(2ull << 20);
     if (secs_m2 < least_m2 * 0.8)
         die("margin-2 snapshot (%" PRIu64 " bytes) finished in %.2f s at 2 MiB/s (want >= %.2f s)", bytes4, secs_m2,
@@ -27017,11 +30989,9 @@ static void scen_pace(void)
     await_isr(L4, "pvol4", 2, 15000, "pvol4 R4a+R4b stopped (margin 1)");
     start(R4a);
     mports[R4a] = th_mport;
-    await_log_count(R4a, "(snaphold)", 2, 90000);
+    await_held(R4a, v4, 2, 90000, "Phase 2 (margin 1) snapshot never arrived");
     uint64_t bytes4_p2 = snap_verify_held(R4a, v4, &nf);
-    log_line(R4a, "snapshot received from node", line, sizeof line);
-    in = strstr(line, " bytes in ");
-    double secs_m1 = in ? strtod(in + 10, NULL) : 0.0;
+    double secs_m1 = snap_secs(R4a, v4);
     uint64_t m1_send = pace_metric_u64(mports[L4], "\ntsdb_pace_bytes_total{dir=\"send\",class=\"margin1\"} ");
     uint64_t m1_recv = pace_metric_u64(mports[R4a], "\ntsdb_pace_bytes_total{dir=\"recv\",class=\"margin1\"} ");
     if (m1_send < bytes4_p2 || m1_recv < bytes4_p2)
@@ -27040,8 +31010,7 @@ static void scen_pace(void)
     if (rc != 0)
         die("volume add pvol3: %s", cluster_strerror(rc));
     struct meta_volume mv3;
-    if (!vol_rec(L4, "pvol3", &mv3))
-        die("missing pvol3 record");
+    await_led(L4, "pvol3", 3, 30000, &mv3);
     int L3 = server_of(mv3.leader), R3a = -1, R3b = -1;
     for (uint32_t k = 0; k < mv3.nrep; k++) {
         int srv = server_of(mv3.rep[k].node);
@@ -27073,11 +31042,10 @@ static void scen_pace(void)
     penv[R3a] = "TSDB_REPLD_TEST=snaphold";
     start(R3a);
     mports[R3a] = th_mport;
-    await_log(R3a, "(snaphold)", 60000, "Phase 3 (margin 0) snapshot never arrived");
+    /* R3a may be a member of pvol4 as well (its leader, even), and is then sent a snapshot of that volume too */
+    await_held(R3a, v3, 1, 60000, "Phase 3 (margin 0) snapshot never arrived");
     uint64_t bytes3 = snap_verify_held(R3a, v3, &nf);
-    log_line(R3a, "snapshot received from node", line, sizeof line);
-    in = strstr(line, " bytes in ");
-    double secs_m0 = in ? strtod(in + 10, NULL) : 0.0;
+    double secs_m0 = snap_secs(R3a, v3);
     uint64_t m0_send = pace_metric_u64(mports[L3], "\ntsdb_pace_bytes_total{dir=\"send\",class=\"margin0\"} ");
     uint64_t m0_recv = pace_metric_u64(mports[R3a], "\ntsdb_pace_bytes_total{dir=\"recv\",class=\"margin0\"} ");
     if (m0_send < bytes3 || m0_recv < bytes3)
@@ -27164,8 +31132,7 @@ static void scen_downkeep(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     if (L < 0 || L > 2)
         die("the leader of plant is node %u", v.leader);
@@ -27380,8 +31347,7 @@ static void scen_holdkeep(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "plant", i, 1, 0);
     struct meta_volume v;
-    if (!vol_rec(0, "plant", &v))
-        die("no record of plant");
+    await_led(0, "plant", 3, 30000, &v);
     int L = server_of(v.leader);
     int R = (L + 1) % 3, O = (L + 2) % 3;
     tsdbc *c = client(L);
@@ -28954,8 +32920,7 @@ static void scen_full(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "fl", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "fl", &v))
-        die("full: no record of fl");
+    await_led(0, "fl", 3, 30000, &v);
     int L = server_of(v.leader);
     int R = (L + 1) % 3;
     tsdbc *c = client(L);
@@ -29239,8 +33204,7 @@ static void scen_shipdown(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "sdn", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "sdn", &v))
-        die("shipdown: no record of sdn");
+    await_led(0, "sdn", 3, 30000, &v);
     int L = server_of(v.leader);
     int R = (L + 1) % 3;
     tsdbc *c = client(L);
@@ -29317,8 +33281,7 @@ static void scen_fullnonisr(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "fni", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "fni", &v))
-        die("fullnonisr: no record of fni");
+    await_led(0, "fni", 3, 30000, &v);
     int L = server_of(v.leader);
     int R = (L + 1) % 3;
     tsdbc *c = client(L);
@@ -29575,8 +33538,7 @@ static void scen_youngfault(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "yf", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "yf", &v))
-        die("youngfault: no record of yf");
+    await_led(0, "yf", 3, 30000, &v);
     int L = server_of(v.leader);
     int R1 = (L + 1) % 3;
     tsdbc *c = client(L);
@@ -29686,7 +33648,8 @@ static void scen_youngscrub(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "ys", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "ys", &v) || v.min_isr != 2)
+    await_led(0, "ys", 3, 30000, &v);
+    if (v.min_isr != 2)
         die("youngscrub: no record of ys or min_isr=%" PRIu32 " != 2", v.min_isr);
     int L = server_of(v.leader);
     int R1 = (L + 1) % 3;
@@ -29980,7 +33943,8 @@ static void scen_youngscrub(void)
         die("youngscrub(min_isr=3): vol_add ys3: %s num=%" PRIu32, cluster_strerror(rc), vnum);
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "ys3", i, 1, 0);
-    if (!vol_rec(0, "ys3", &v) || v.min_isr != 3)
+    await_led(0, "ys3", 3, 30000, &v);
+    if (v.min_isr != 3)
         die("youngscrub(min_isr=3): bad record min_isr=%" PRIu32, v.min_isr);
     L = server_of(v.leader);
     R1 = (L + 1) % 3;
@@ -30059,7 +34023,8 @@ static void scen_youngscrub(void)
         die("youngscrub(two-damaged): vol_add ys1: %s num=%" PRIu32, cluster_strerror(rc), vnum);
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "ys1", i, 1, 0);
-    if (!vol_rec(0, "ys1", &v) || v.min_isr != 1)
+    await_led(0, "ys1", 3, 30000, &v);
+    if (v.min_isr != 1)
         die("youngscrub(two-damaged): bad record min_isr=%" PRIu32, v.min_isr);
     L = server_of(v.leader);
     R1 = (L + 1) % 3;
@@ -30307,8 +34272,7 @@ static void scen_hooks(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "hk", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "hk", &v))
-        die("hooks: no record of hk");
+    await_led(0, "hk", 3, 30000, &v);
     int L = server_of(v.leader);
     int R = (L + 1) % 3;
     server_dir(R, hold, sizeof hold);
@@ -30502,7 +34466,8 @@ static void scen_scrubheal(void)
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "sh1", i, 1, 0);
     struct meta_volume v = {0};
-    if (!vol_rec(0, "sh1", &v) || v.min_isr != 2)
+    await_led(0, "sh1", 3, 30000, &v);
+    if (v.min_isr != 2)
         die("scrubheal: bad record for sh1");
     int L = server_of(v.leader);
     int R1 = (L + 1) % 3;
@@ -30705,7 +34670,8 @@ static void scen_scrubheal(void)
         die("scrubheal(belowmin): vol_add: %s", cluster_strerror(rc));
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "shbm", i, 1, 0);
-    if (!vol_rec(0, "shbm", &v) || v.min_isr != 2)
+    await_led(0, "shbm", 3, 30000, &v);
+    if (v.min_isr != 2)
         die("scrubheal(belowmin): bad record");
     L = server_of(v.leader);
     R1 = (L + 1) % 3;
@@ -30807,7 +34773,8 @@ static void scen_scrubheal(void)
         die("scrubheal(two): vol_add: %s", cluster_strerror(rc));
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "sh2", i, 1, 0);
-    if (!vol_rec(0, "sh2", &v) || v.min_isr != 1)
+    await_led(0, "sh2", 3, 30000, &v);
+    if (v.min_isr != 1)
         die("scrubheal(two): bad record");
     L = server_of(v.leader);
     R1 = (L + 1) % 3;
@@ -30891,7 +34858,8 @@ static void scen_scrubheal(void)
         die("scrubheal(cooldown): vol_add: %s", cluster_strerror(rc));
     for (int i = 0; i < 3; i++)
         await_open_gen(0, "shcd", i, 1, 0);
-    if (!vol_rec(0, "shcd", &v) || v.min_isr != 2)
+    await_led(0, "shcd", 3, 30000, &v);
+    if (v.min_isr != 2)
         die("scrubheal(cooldown): bad record");
     L = server_of(v.leader);
     R1 = (L + 1) % 3;
@@ -31123,12 +35091,8 @@ static void scen_ecrebuild(void)
             die("ecrebuild: twin t42: %s", cluster_strerror(rc));
 
     struct meta_volume e, tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecrebuild: e42 has no leader");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecrebuild: t42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
+    await_led(0, "t42", 0, 60000, &tv);
     int L = server_of(e.leader), Lt = server_of(tv.leader);
     if (L < 0 || Lt < 0)
         die("ecrebuild: bad leaders L=%d Lt=%d", L, Lt);
@@ -31629,15 +35593,9 @@ static void scen_ecwhole(void)
             die("ecwhole: twin t42: %s", cluster_strerror(rc));
 
     struct meta_volume e, eb, tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecwhole: e42 has no leader");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42b", &eb) || !eb.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecwhole: e42b has no leader");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecwhole: t42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
+    await_led(0, "e42b", 0, 60000, &eb);
+    await_led(0, "t42", 0, 60000, &tv);
     int L = server_of(e.leader), Lb = server_of(eb.leader), Lt = server_of(tv.leader);
     if (L < 0 || Lb < 0 || Lt < 0)
         die("ecwhole: bad leaders L=%d Lb=%d Lt=%d", L, Lb, Lt);
@@ -31807,12 +35765,12 @@ static void scen_ecwhole(void)
         pbuf[i][0] = 0;
         if (i == S && voter_srv[i])
             snprintf(pbuf[i], sizeof pbuf[i],
-                     "TSDB_SFILL_TEST=obj_delay_ms=25,pause_after=5:%s TSDB_CRASH_AT=whole-proposed:1@%s",
+                     "TSDB_SFILL_TEST=obj_delay_ms=25,pause_after=5:%s TSDB_CRASH_AT=whole-proposed:1@!%s",
                      pause_file, whole_arm);
         else if (i == S)
             snprintf(pbuf[i], sizeof pbuf[i], "TSDB_SFILL_TEST=obj_delay_ms=25,pause_after=5:%s", pause_file);
         else if (voter_srv[i] && i != V)
-            snprintf(pbuf[i], sizeof pbuf[i], "TSDB_CRASH_AT=whole-proposed:1@%s", whole_arm);
+            snprintf(pbuf[i], sizeof pbuf[i], "TSDB_CRASH_AT=whole-proposed:1@!%s", whole_arm);
         if (pbuf[i][0]) {
             penv[i] = pbuf[i];
             restart_xargs(i, xa[i]);
@@ -33383,9 +37341,7 @@ static void scen_ecback(void)
             die("ecback: vol_add_ec 4+2: %s (%s)", cluster_strerror(rc), text);
 
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecback: e42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
     int L = server_of(e.leader);
     if (L < 0)
         die("ecback: bad leader %d", L);
@@ -33582,9 +37538,7 @@ static void scen_ecopendown(void)
         if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
             die("ecopendown: vol_add_ec 4+2: %s (%s)", cluster_strerror(rc), text);
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecopendown: e42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
     int L = server_of(e.leader);
     if (L < 0)
         die("ecopendown: bad leader");
@@ -33643,6 +37597,111 @@ static void scen_ecopendown(void)
 #endif
 }
 
+/* ecdepose: a deposed leader of an ec volume is a replica again at once, whatever its clean-up waits for. The clean-up
+ * worker (src/ecgcmk.c) lists the volume's chunks on every stripe member, and a deposed leader closes its engine, that
+ * worker's round included, before it opens the volume again as a replica. With a stripe member dead the round sat in one
+ * unanswered question for up to 30 s (chunkpeer.c timeout_of), and so long the volume had one replica less: with
+ * another one away its writes stopped. Two things end the wait, each enough here: a dead link fails a listing after a
+ * short grace (chunksrv.c op_fails_fast), and the stop of the engine raises the abandon flag of the round
+ * (ecgcmk_stop), which also reaches a member that hangs. Here a stripe member that holds no log replica is killed,
+ * a clean-up round starts every 200 ms, and the leadership is transferred: the old leader's own log line says how long
+ * its reopen took. The planted bugs `listnograce` (TSDB_CHUNKSRV_MUTANT) and `gcnogiveup` (TSDB_ECGC_MUTANT) together are
+ * the code as it was. */
+#define ECDP_MAX_MS 10000 /* a reopen takes milliseconds; one unanswered question ECOD_REQ_TIMEOUT_MS */
+static void scen_ecdepose(void)
+{
+    scenario("ecdepose");
+#ifndef TSDB_EC
+    printf("  skipped: this build has no erasure codec (x86-64 only)\n");
+    return;
+#else
+    epoll_after_two = 1;
+    init_rebuild_after_s = 600; /* H stays DOWN, never OUT: its positions stay in the stripe, and are asked */
+    for (int i = 0; i < 7; i++) {
+        penv[i] = "TSDB_ECGC_TEST=poll_ms=200";
+        start(i);
+    }
+    init_cluster(0, 600);
+    for (int i = 1; i < 7; i++)
+        node_add(0, i);
+    unsigned want_v = 5;
+    await_view(0, p_voters, &want_v, "five voters of seven members");
+    static char xa[7][PATH_MAX + 256];
+    for (int i = 0; i < 7; i++) {
+        char ddir[PATH_MAX + 80];
+        snprintf(ddir, sizeof ddir, "%s/ecs%d", base, i);
+        disk_make(ddir, "hdd");
+        snprintf(xa[i], sizeof xa[i], "--disk %s:hdd", ddir);
+        restart_xargs(i, xa[i]);
+    }
+    unsigned seven = 7;
+    await_view(6, p_n_placeable, &seven, "seven members UP with chunk stores");
+
+    uint32_t num = 0;
+    char text[256];
+    int rc;
+    for (uint64_t t0 = now_ms(); (rc = vol_add_ec(0, "e42", 0, 4, 2, &num, text, sizeof text)) != 0; usleep(100000))
+        if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+            die("ecdepose: vol_add_ec 4+2: %s (%s)", cluster_strerror(rc), text);
+    struct meta_volume e;
+    await_led(0, "e42", 0, 60000, &e);
+    int L = server_of(e.leader);
+    if (L < 0)
+        die("ecdepose: bad leader");
+    await_isr(L, "e42", 3, 30000, "ecdepose: e42 full ISR");
+    char needle[64];
+    snprintf(needle, sizeof needle, "volume %" PRIu32 ": leads epoch", num);
+    await_log(L, needle, 30000, "ecdepose: e42's leader writes");
+    vol_rec(L, "e42", &e);
+    if (server_of(e.leader) != L)
+        die("ecdepose: e42 changed its leader before the test began");
+
+    /* H: a stripe member with no log replica, not the Raft leader and not server 0 (tr_transfer asks through it);
+     * T: the log replica that takes over */
+    int ml = leader_of(L), H = -1, T = -1;
+    for (uint32_t p = 0; p < e.nstripe && H < 0; p++) {
+        int s = server_of(e.stripe[p]);
+        if (s > 0 && s != L && s != ml && !ecb_is_rep(&e, s))
+            H = s;
+    }
+    for (uint32_t k = 0; k < e.nrep && T < 0; k++) {
+        int s = server_of(e.rep[k].node);
+        if (s >= 0 && s != L)
+            T = s;
+    }
+    if (H < 0 || T < 0)
+        die("ecdepose: no stripe-only member (%d) or other replica (%d) to pick", H, T);
+
+    stop(H, SIGKILL);
+    struct state_want down_w = {ids[H], META_DOWN, 0};
+    await_view(L, p_member_state, &down_w, "ecdepose: H DOWN once killed");
+    usleep(1000000); /* five polls: a round of the leader's clean-up has asked H by now */
+
+    snprintf(needle, sizeof needle, "volume %" PRIu32 ": deposed at epoch", num);
+    int before = log_count(L, needle);
+    char why[256];
+    for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[T], why, sizeof why)) != 0; usleep(200000))
+        if (now_ms() - t0 > 30000)
+            die("ecdepose: transfer of e42 from server %d to %d: %s (%s)", L, T, cluster_strerror(rc), why);
+    await_log_count(L, needle, before + 1, 2 * ECOD_REQ_TIMEOUT_MS); /* logged once the reopen is through */
+
+    uint64_t took = 0; /* what the reopen took, from L's own line */
+    if (!log_last_num(L, needle, "reopened in ", &took))
+        die("ecdepose: server %d's line on its deposal does not say what the reopen took", L);
+    if (took > ECDP_MAX_MS)
+        die("ecdepose: server %d, deposed with stripe member %d dead, was a replica again only after %" PRIu64
+            " ms (its clean-up waited for the dead member)", L, H, took);
+    await_isr(T, "e42", 3, 30000, "ecdepose: the old leader back in the ISR");
+    stop_all();
+    for (int i = 0; i < 7; i++)
+        penv[i] = NULL;
+    epoll_after_two = 0;
+    printf("  ecdepose: 4+2, stripe member srv %d killed, e42 transferred from srv %d to %d: the old leader a replica "
+           "again in %" PRIu64 " ms (one unanswered question: %d ms)\n",
+           H, L, T, took, ECOD_REQ_TIMEOUT_MS);
+#endif
+}
+
 /* ecbackempty (r9-reconcile): 4+2 on 7 nodes. Settle >= 2 days, stop stripe holder H, wipe & re-initialize H's
  * store directory (empty with a new store id), restart H before rebuild_after_s: H logs the store id change with
  * path and both ids, refills every chunk, and reads with two OTHER stripe holders stopped return exact oracle data. */
@@ -33698,12 +37757,8 @@ static void scen_ecbackempty(void)
             die("ecbackempty: twin t42: %s", cluster_strerror(rc));
 
     struct meta_volume e, tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecbackempty: e42 has no leader");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecbackempty: t42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
+    await_led(0, "t42", 0, 60000, &tv);
     int L = server_of(e.leader), Lt = server_of(tv.leader);
     if (L < 0 || Lt < 0)
         die("ecbackempty: bad leaders L=%d Lt=%d", L, Lt);
@@ -33907,9 +37962,7 @@ static void scen_ecbackgc(void)
             die("ecbackgc: vol_add_ec 4+2: %s (%s)", cluster_strerror(rc), text);
 
     struct meta_volume e;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecbackgc: e42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
     int L = server_of(e.leader);
     if (L < 0)
         die("ecbackgc: bad leader %d", L);
@@ -34100,9 +38153,7 @@ static void scen_scrub(void)
             die("scrub: ec=4+2 add: %s (%s)", cluster_strerror(rc), text);
 
     struct meta_volume e = {0};
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "sc42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("scrub: no record of sc42 with a leader 30 s after add");
+    await_led(0, "sc42", 0, 60000, &e);
     int L = server_of(e.leader);
     if (L < 0)
         die("scrub: sc42 leader %" PRIu32 " is no server of the test", e.leader);
@@ -34278,6 +38329,68 @@ static int64_t await_metric_i64(int port, char *buf, size_t n, const char *key, 
         if (now_ms() - t0 > (uint64_t)ms)
             die("%s: no %s in %d ms", what, key + (key[0] == '\n'), ms);
     }
+}
+
+/* STATUS as node 0 gives it: the disks section of node 1 holds `want`. */
+static void await_disk1(const char *want, const char *why)
+{
+    int saw = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 30000 && !saw; usleep(150000)) {
+        struct view v;
+        view(0, &v);
+        for (uint32_t k = 0; k < v.st.nheard; k++)
+            if (v.st.heard[k].id == ids[1] && v.st.heard[k].sections && strstr(v.st.heard[k].sections, want))
+                saw = 1;
+        view_free(&v);
+    }
+    if (!saw)
+        die("disks: %s: STATUS never said \"%s\"", why, want);
+}
+
+/* Step 7b: a disk whose directory cannot be synced when the server starts is that disk's fault alone (E57). */
+static void disks_unsyncable(const char *fast, const char *hdd, const uint8_t hdd_id[16])
+{
+    const char *so = getenv("CRASHFS_SO") ? getenv("CRASHFS_SO") : "./build/libcrashfs.so";
+#ifndef __linux__
+    printf("  a disk that cannot sync its directory: skipped, no %s\n", so);
+    return;
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+    printf("  a disk that cannot sync its directory: skipped, crashfs cannot be preloaded into an AddressSanitizer build\n");
+    return;
+#endif
+    if (access(so, F_OK) != 0)
+        die("no %s (make build/libcrashfs.so): the step cannot run, and must not pass as skipped", so);
+    static char pe[PATH_MAX * 3 + 256];
+    static const char fmt[] = "LD_PRELOAD=%s CRASHFS_ROOT=%s CRASHFS_MODE=eio CRASHFS_PROB=1 CRASHFS_WARMUP=0 CRASHFS_EIO_ONLY=%s "
+                              "CRASHFS_EIO_ON=fsync";
+    char hex[33], down[160], up[160];
+    chunk_oid_hex(hdd_id, hex);
+    snprintf(down, sizeof down, "id=%s class=hdd uses=chunk state=down", hex);
+    snprintf(up, sizeof up, "id=%s class=hdd uses=chunk state=up", hex);
+    /* the HDD, which the server has used: its store is DOWN, and the server is there for its other disk and for its vote */
+    stop(1, SIGTERM);
+    snprintf(pe, sizeof pe, fmt, so, hdd, strrchr(hdd, '/') + 1);
+    penv[1] = pe;
+    if (start_try(1) <= 0)
+        die("disks: a server whose HDD cannot sync its directory did not start (0x%x)", th_status);
+    if (!log_has(1, "crashfs: EIO on fsync of ") || !log_has(1, "cannot be synced, reporting DOWN") ||
+        !log_has(1, "chunk store (missing): DOWN_MISSING"))
+        die("disks: the HDD that cannot sync its directory was not logged as DOWN");
+    await_disk1(down, "the HDD cannot sync its directory");
+    stop(1, SIGTERM);
+    /* the fast disk, which holds the engine's root: nothing here runs without it */
+    snprintf(pe, sizeof pe, fmt, so, fast, strrchr(fast, '/') + 1);
+    int rc = start_try(1);
+    char need[PATH_MAX + 64];
+    snprintf(need, sizeof need, "disk %s: its directory cannot be synced", fast);
+    if (rc != TH_EXITED || !WIFEXITED(th_status) || WEXITSTATUS(th_status) != 1 || !log_has(1, need))
+        die("disks: the engine's disk cannot sync its directory, and the start was not refused naming it (%d, 0x%x)", rc, th_status);
+    penv[1] = NULL;
+    start(1);
+    await_disk1(up, "the HDD syncs again");
+    printf("  a disk that cannot sync its directory at the start: the HDD's store DOWN and the server up, UP after the next "
+           "start; the engine's disk refused\n");
 }
 
 static void scen_disks(void)
@@ -34481,6 +38594,7 @@ static void scen_disks(void)
     printf("  detection mismatch logged and counted (tsdb_disk_class_mismatch=2), not refused\n");
 
     /* 8. DISK removed while down -> known store reported missing (DOWN), never made new (catches missingasnew). */
+    disks_unsyncable(d1a, d1b, dm1b.store_id);
     view(0, &v);
     const struct meta_member *m1_pre = meta_member(&v.m, ids[1]);
     struct state_want up1 = {ids[1], META_UP, m1_pre ? m1_pre->incarnation + 1 : 1};
@@ -35421,12 +39535,8 @@ static void scen_diskeio(void)
         die("diskeio: vol_add twin: %s", cluster_strerror(rc));
 
     struct meta_volume mv, mt;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "de21", &mv) || !mv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("diskeio: no leader for de21");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "detwin", &mt) || !mt.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("diskeio: no leader for detwin");
+    await_led(0, "de21", 0, 60000, &mv);
+    await_led(0, "detwin", 0, 60000, &mt);
     int L = server_of(mv.leader);
     int Lt = server_of(mt.leader);
     await_isr(L, "de21", (int)mv.nrep, 30000, "diskeio: de21 ISR full");
@@ -35916,12 +40026,8 @@ static void scen_diskout(void)
         die("diskout: vol_add twin: %s", cluster_strerror(rc));
 
     struct meta_volume mv, mt;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "do42", &mv) || !mv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("diskout: no leader for do42");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "dotwin", &mt) || !mt.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("diskout: no leader for dotwin");
+    await_led(0, "do42", 0, 60000, &mv);
+    await_led(0, "dotwin", 0, 60000, &mt);
     int L = server_of(mv.leader);
     int Lt = server_of(mt.leader);
     await_isr(0, "do42", (int)mv.nrep, 30000, "diskout: do42 ISR full");
@@ -36537,12 +40643,8 @@ static void scen_hddadd(void)
         die("hddadd: vol_add twin: %s", cluster_strerror(rc));
 
     struct meta_volume mv, mt;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "ha21", &mv) || !mv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("hddadd: no leader for ha21");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "hatwin", &mt) || !mt.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("hddadd: no leader for hatwin");
+    await_led(0, "ha21", 0, 60000, &mv);
+    await_led(0, "hatwin", 0, 60000, &mt);
     int L = server_of(mv.leader);
     int Lt = server_of(mt.leader);
     await_isr(L, "ha21", (int)mv.nrep, 30000, "hddadd: ha21 ISR full");
@@ -36850,12 +40952,8 @@ static void scen_hddadd(void)
         die("hddadd: expected tsdb_disk_drain_no_space == 0 after recovery (got %" PRId64 ")", ns1_after);
 
     /* Final full read verification against twin across all partitions (pre + post). */
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "ha21", &mv) || !mv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("hddadd: no leader for ha21 at end");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "hatwin", &mt) || !mt.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("hddadd: no leader for hatwin at end");
+    await_led(0, "ha21", 0, 60000, &mv);
+    await_led(0, "hatwin", 0, 60000, &mt);
     ce = client(server_of(mv.leader));
     ct = client(server_of(mt.leader));
     for (int s = 0; s < ECB_SERIES; s++) {
@@ -37164,9 +41262,7 @@ static void scen_scrubrepair(void)
             die("scrubrepair: ec=4+2 add: %s (%s)", cluster_strerror(rc), text);
 
     struct meta_volume mv = {0};
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "sr42", &mv) || !mv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("scrubrepair: no record of sr42 with a leader");
+    await_led(0, "sr42", 0, 60000, &mv);
     int L = server_of(mv.leader);
     int nonrep = -1;
     for (int i = 0; i < 7; i++)
@@ -37917,12 +42013,8 @@ static void scen_ecbackduring(void)
             die("ecbackduring: twin t42: %s", cluster_strerror(rc));
 
     struct meta_volume e, tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecbackduring: e42 has no leader");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecbackduring: t42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
+    await_led(0, "t42", 0, 60000, &tv);
     int L = server_of(e.leader), Lt = server_of(tv.leader);
     if (L < 0 || Lt < 0)
         die("ecbackduring: bad leaders L=%d Lt=%d", L, Lt);
@@ -38022,12 +42114,12 @@ static void scen_ecbackduring(void)
         pbuf[i][0] = 0;
         if (i == S && voter_srv[i])
             snprintf(pbuf[i], sizeof pbuf[i],
-                     "TSDB_SFILL_TEST=obj_delay_ms=25,pause_after=3:%s TSDB_CRASH_AT=return-set:1@%s",
+                     "TSDB_SFILL_TEST=obj_delay_ms=25,pause_after=3:%s TSDB_CRASH_AT=return-set:1@!%s",
                      pause_s, ret_arm);
         else if (i == S)
             snprintf(pbuf[i], sizeof pbuf[i], "TSDB_SFILL_TEST=obj_delay_ms=25,pause_after=3:%s", pause_s);
         else if (voter_srv[i] && i != V)
-            snprintf(pbuf[i], sizeof pbuf[i], "TSDB_CRASH_AT=return-set:1@%s", ret_arm);
+            snprintf(pbuf[i], sizeof pbuf[i], "TSDB_CRASH_AT=return-set:1@!%s", ret_arm);
         if (pbuf[i][0]) {
             penv[i] = pbuf[i];
             restart_xargs(i, xa[i]);
@@ -38284,12 +42376,8 @@ static void scen_ecbackafterwhole(void)
             die("ecbackafterwhole: twin t42: %s", cluster_strerror(rc));
 
     struct meta_volume e, tv;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "e42", &e) || !e.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecbackafterwhole: e42 has no leader");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "t42", &tv) || !tv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("ecbackafterwhole: t42 has no leader");
+    await_led(0, "e42", 0, 60000, &e);
+    await_led(0, "t42", 0, 60000, &tv);
     int L = server_of(e.leader), Lt = server_of(tv.leader);
     if (L < 0 || Lt < 0)
         die("ecbackafterwhole: bad leaders L=%d Lt=%d", L, Lt);
@@ -38456,9 +42544,7 @@ static void scen_logbackduring(void)
     if ((rc = vol_add(0, "plant", 3, &num)) != 0 || num != 1)
         die("logbackduring: vol_add plant: %s (num=%" PRIu32 ")", cluster_strerror(rc), num);
     struct meta_volume v;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "plant", &v) || !v.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("logbackduring: plant has no leader");
+    await_led(0, "plant", 0, 60000, &v);
     for (uint32_t k = 0; k < v.nrep; k++)
         await_open_gen(0, "plant", server_of(v.rep[k].node), 1, 0);
     await_isr(0, "plant", 3, 15000, "plant 3/3 ISR before stop");
@@ -38574,6 +42660,1855 @@ static void scen_logbackduring(void)
     printf("  logbackduring: replicas=3 on 4 -> A (srv %d) returned while learner B (srv %d) unjoined; "
            "move cancelled automatically, B removed, A rejoined ISR with 0 snapshots and %" PRIu64 " rows\n",
            A, B, rows);
+}
+
+/* gonetarget's waits: plant has three copies in the ISR, none of them on `gone1` or `gone2`, and nothing moves */
+static void gone_await_whole(int via, struct meta_volume *v, int gone1, int gone2, const char *why)
+{
+    for (uint64_t t0 = now_ms();; usleep(100000)) {
+        int filling = 0;
+        if (vol_rec(via, "plant", v)) {
+            for (uint32_t k = 0; k < v->nrep; k++)
+                filling += v->rep[k].learner || v->rep[k].replaces;
+            if (v->nrep == 3 && v->nisr == 3 && !filling && rep_index(v, gone1) < 0 && (gone2 < 0 || rep_index(v, gone2) < 0))
+                return;
+        }
+        if (now_ms() - t0 > 60000)
+            die("gonetarget: plant is a copy short 60 s after %s (%" PRIu32 " replicas, %" PRIu32 " in the ISR, %d "
+                "filling)", why, v->nrep, v->nisr, filling);
+    }
+}
+
+static void gone_await_out(int via, int srv, const char *what)
+{
+    for (uint64_t t0 = now_ms();; usleep(100000)) {
+        struct view vw;
+        view(via, &vw);
+        const struct meta_member *mb = meta_member(&vw.m, ids[srv]);
+        int st = mb ? (int)mb->state : -1;
+        view_free(&vw);
+        if (st == META_OUT)
+            return;
+        if (now_ms() - t0 > 40000)
+            die("gonetarget: server %d, %s, died 40 s ago (rebuild_after_s 6) and is not OUT (state %d): every volume with "
+                "a copy on it stays a copy short", srv, what, st);
+    }
+}
+
+/* gonetarget (Specular's D-16 and D-17): servers that die for good while they fill a copy. replicas=3 on 5 servers.
+ *   1. A replica's server A dies and goes OUT, and the volume moves to a spare B, whose syncs are held so that its copy
+ *      can not join; B dies too. B must go OUT like any other server, the move to it must be cancelled, and the last
+ *      spare C must get the copy. The target of a move was never OUT, so every volume with a copy on B stayed one copy
+ *      short for ever (mutants of TSDB_PLACE_MUTANT: targetkept; deadtarget, B is OUT and the move goes on).
+ *   2. A and B are back, with nothing. C's copy falls out of the ISR and is reset, and C dies while the reset copy
+ *      fills. Another server must get the copy: a learner counted as a running move wherever it was (deadlearner). */
+static void scen_gonetarget(void)
+{
+    scenario("gonetarget");
+    init_rebuild_after_s = 6;
+    init_out_guard_pct = 60; /* B is one of four that are not OUT: no mass failure */
+    for (int i = 0; i < 5; i++)
+        penv[i] = "TSDB_REPLD_TEST=synchold";
+    struct meta_volume v = {0};
+    for (int i = 0; i < 5; i++)
+        start(i);
+    init_cluster(0, 600);
+    init_rebuild_after_s = init_out_guard_pct = 0;
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    unsigned want = 5; /* two of them die: the metadata group must keep its quorum */
+    await_view(0, p_voters, &want, "five voters");
+    uint32_t num = 0;
+    int rc;
+    if ((rc = vol_add(0, "plant", 3, &num)) != 0 || num != 1)
+        die("gonetarget: volume add plant: %s, number %" PRIu32, cluster_strerror(rc), num);
+    if (!vol_rec(0, "plant", &v))
+        die("gonetarget: no record of plant");
+    for (uint32_t k = 0; k < v.nrep; k++)
+        await_open_gen(0, "plant", server_of(v.rep[k].node), 1, 0);
+    await_isr(0, "plant", 3, 15000, "plant 3/3 in the ISR");
+    if (!vol_rec(0, "plant", &v) || server_of(v.leader) < 0)
+        die("gonetarget: plant has no leader");
+    int L = server_of(v.leader), A = -1, B = -1, C = -1, spare[2], ns = 0;
+    char hold[5][PATH_MAX + 128];
+    for (int i = 0; i < 5; i++) {
+        server_dir(i, hold[i], PATH_MAX + 80);
+        strcat(hold[i], "/synchold");
+        if (rep_index(&v, i) < 0 && ns < 2)
+            spare[ns++] = i;
+        else if (i != L)
+            A = i;
+    }
+    if (ns != 2 || A < 0)
+        die("gonetarget: %d spare servers, A %d", ns, A);
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "plant", 30000);
+    int64_t t = 1000;
+    uint64_t rows = set_write(c, id, &t, 3, 0);
+
+    /* 1. A dies; the move's new copy can not join, on either spare */
+    touch_file(hold[spare[0]]);
+    touch_file(hold[spare[1]]);
+    stop(A, SIGKILL);
+    for (uint64_t t0 = now_ms(); B < 0; usleep(50000)) {
+        for (int i = 0; i < 2 && vol_rec(L, "plant", &v); i++) {
+            const struct meta_replica *r = rep_of(&v, spare[i]);
+            if (r && r->learner && r->replaces == ids[A])
+                B = spare[i], C = spare[1 - i];
+        }
+        if (now_ms() - t0 > 40000)
+            die("gonetarget: no move of plant away from server %d, dead for 40 s", A);
+    }
+    rows += set_write(c, id, &t, 1, 0);
+    stop(B, SIGKILL);
+    if (vol_rec(L, "plant", &v) && meta_volume_in_isr(&v, ids[B]))
+        die("gonetarget: server %d joined the ISR with its syncs held", B);
+    if (unlink(hold[C]) != 0 || unlink(hold[B]) != 0)
+        die("gonetarget: unlink synchold: %s", strerror(errno));
+    gone_await_out(L, B, "which plant was moving to"); /* THE CHECK (targetkept) */
+    gone_await_whole(L, &v, A, B, "the server it was moving to went OUT"); /* THE CHECK (deadtarget) */
+    if (rep_index(&v, C) < 0)
+        die("gonetarget: three copies, and none on server %d", C);
+    printf("  gonetarget: server %d died while it filled a copy for dead server %d: OUT, the move cancelled, the copy on "
+           "server %d (ok)\n", B, A, C);
+
+    /* 2. the reset copy of C: never full again */
+    start(A);
+    start(B);
+    struct state_want up_a = {ids[A], META_UP, 1}, up_b = {ids[B], META_UP, 1};
+    await_view(L, p_member_state, &up_a, "server A back UP");
+    await_view(L, p_member_state, &up_b, "server B back UP");
+    touch_file(hold[C]);
+    rows += set_write(c, id, &t, 1, 0);
+    await_isr(L, "plant", 2, 20000, "server C out of the ISR");
+    if (!vol_rec(L, "plant", &v) || !rep_of(&v, C))
+        die("gonetarget: server %d has no copy of plant", C);
+    uint64_t oldrid = rep_of(&v, C)->rid;
+    char pl[META_ADDR_MAX], args[PATH_MAX * 2 + 512], out[8192];
+    peer_of(L, pl, sizeof pl);
+    snprintf(args, sizeof args, "cluster replica reset %s 1 %" PRIu32 " --secret-file %s", pl, ids[C], secret_path);
+    if ((rc = cli_run(args, NULL, out, sizeof out)) != 0)
+        die("gonetarget: the reset of server %d: exit %d: %s", C, rc, out);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        const struct meta_replica *r = vol_rec(L, "plant", &v) ? rep_of(&v, C) : NULL;
+        if (r && r->rid != oldrid && r->learner && !r->replaces)
+            break;
+        if (now_ms() - t0 > 10000)
+            die("gonetarget: the reset of server %d did not apply", C);
+    }
+    stop(C, SIGKILL);
+    unlink(hold[C]);
+    gone_await_out(L, C, "whose copy was reset");
+    gone_await_whole(L, &v, C, -1, "the server of its reset copy went OUT"); /* THE CHECK (deadlearner) */
+
+    rows += set_write(c, id, &t, 1, 0);
+    tsdbc_close(c);
+    for (uint32_t k = 0; k < v.nrep; k++) {
+        int s = server_of(v.rep[k].node);
+        tsdbc *cr = client(s);
+        int got = -1;
+        for (uint64_t t0 = now_ms(); (got = rows_of(cr, id)) != (int)rows && now_ms() - t0 < 15000;)
+            usleep(50000);
+        if (got != (int)rows)
+            die("gonetarget: server %d has %d rows, not %" PRIu64, s, got, rows);
+        tsdbc_close(cr);
+    }
+    for (int i = 0; i < 5; i++)
+        penv[i] = NULL;
+    stop_all();
+    printf("  gonetarget: server %d died while its reset copy filled: OUT, and the copy on another server; %" PRIu64
+           " rows on all three (ok)\n", C, rows);
+}
+
+/* The Raft leader R of a 4-server plant becomes a member of it that does not lead it: O[1]; O[0] is the other one. It
+ * can then be killed without the volume's leader, the server that moves away (O[0]) or the one that moves in (X) going
+ * with it. An X that is the Raft leader is paused until another one is, and a volume leader that is gives the volume
+ * away. */
+static void move_raft_aside(struct meta_volume *v, int *L, struct mv_servers *s)
+{
+    if (s->R == s->X) {
+        pause_server(s->X, 1);
+        uint64_t t0 = now_ms();
+        while ((s->R = leader_of(*L)) == s->X || s->R < 0)
+            if (now_ms() - t0 > 30000)
+                die("no Raft leader but server %d 30 s after it was paused", s->X);
+            else
+                usleep(100000);
+        pause_server(s->X, 0);
+    }
+    if (s->R == *L) {
+        char why[256];
+        int to = s->O[0], rc = tr_transfer(1, ids[to], why, sizeof why);
+        if (rc != 0)
+            die("the transfer of plant to server %d: %s (%s)", to, cluster_strerror(rc), why);
+        uint64_t t0 = now_ms();
+        while (!vol_rec(to, "plant", v) || server_of(v->leader) != to || v->nisr != 3)
+            if (now_ms() - t0 > 30000)
+                die("plant is not led by server %d with an ISR of 3 after its transfer", to);
+            else
+                usleep(100000);
+        *L = to;
+        move_servers(v, to, s);
+    }
+    s->R = leader_of(*L);
+    if (s->O[0] == s->R) {
+        int k = s->O[0];
+        s->O[0] = s->O[1], s->O[1] = k;
+    }
+    if (s->O[1] != s->R)
+        die("server %d, the Raft leader, is not a member of plant besides its leader", s->R);
+}
+
+/* moveforget (Specular's D-36): a move is cancelled after X joined, so the volume leader is told that X leaves, and X
+ * leaves the ISR. The Raft leader is SIGKILLed before X's REMOVE (held: TSDB_CMOVE_TEST hold_remove), and with it goes
+ * the cancel. The next one finds the move in the record and resumes it forwards, waiting for X to join; but the volume
+ * leader never asks a leaving member into the ISR. The move never ended, and no other repair of the volume could start.
+ * Now the Raft leader says that nobody leaves, X joins again and the move ends. Mutant movekeepleave. */
+static void scen_moveforget(void)
+{
+    scenario("moveforget");
+    static char extra[PATH_MAX + 64];
+    char hold[PATH_MAX + 32];
+    snprintf(hold, sizeof hold, "%s/holdremove", base);
+    snprintf(extra, sizeof extra, ",hold_remove=%s", hold);
+    move_extra = extra;
+    move_env(1);
+    struct meta_volume v;
+    int L = set_setup(4, &v, 0);
+    set_cenv = NULL;
+    struct mv_servers s;
+    move_servers(&v, L, &s);
+    move_raft_aside(&v, &L, &s);
+    int A = s.O[0], B = s.X;
+    await_isr(L, "plant", 3, 20000, "every replica up");
+    struct mv_run r;
+    move_writers(&r, L, L, 1);
+    move_hold_set(1);
+    touch_file(hold);
+    move_op(s.R, A, B, 0, "proposed");
+    struct mv_watch x = {.a = ids[A], .b = ids[B]};
+    await_joined(L, &x, 60000);
+    move_op(s.R, A, B, 1, "cancelling");
+    move_hold_set(0);
+    uint64_t t0 = now_ms();
+    for (move_watch(L, &x); mvt_has(x.last.isr, x.last.nisr, ids[B]); move_watch(L, &x))
+        if (now_ms() - t0 > 20000)
+            die("moveforget: server %d still in the ISR 20 s after the cancel", B);
+        else
+            usleep(20000);
+    move_hold_set(1); /* the resumed move's shrink: not before everyone is back */
+    stop(s.R, SIGKILL);
+    int nr;
+    for (t0 = now_ms(); (nr = leader_of(L)) < 0 || nr == s.R; usleep(100000))
+        if (now_ms() - t0 > 30000)
+            die("no new Raft leader 30 s after the kill of server %d", s.R);
+    move_watch(L, &x);
+    if (x.b_gone || !mvt_has(x.last.rep, x.last.nrep, ids[B]))
+        die("moveforget: server %d was removed before the Raft leader died: nothing to resume", B);
+    unlink(hold);
+    start(s.R);
+    await_isr(L, "plant", 4, 60000, "the new server back in the ISR: a new Raft leader resumed the move, and the "
+              "volume's leader must not take it for leaving any more"); /* THE CHECK */
+    move_hold_set(0);
+    await_move(L, &x, 0, 60000, "moveforget");
+    move_dir_gone(A);
+    move_writers_stop(&r);
+    stop_all();
+    move_watch(L, &x);
+    move_rows(&x.last, &r, "after the resumed move");
+    printf("  the Raft leader (server %d) died with the cancel of a move from %d to %d: server %d resumed the move and "
+           "it ended\n", s.R, A, B, nr);
+}
+
+/* movecanceldead (Specular's D-38): a move from A to X is cancelled after X joined, so X is to leave the ISR, which
+ * must keep the size it had before (3). A dies for good before that. The ISR without X never has 3 members again, and
+ * the cancel waited for it for ever, with A's place not filled. Once A is OUT the cancel gives way and the move ends: X
+ * takes A's place. movecancelfault: A's server stays UP and its copy has failed (its directory is gone). X, one of the
+ * three copies in the ISR, must never leave it: a shrink that does not wait for a lost copy (shrink_min) would drop X
+ * for the lost copy of A. Mutant movekeepcancel. */
+static void cancel_lost(int fault)
+{
+    const char *me = fault ? "movecancelfault" : "movecanceldead";
+    scenario(me);
+    init_rebuild_after_s = 6;
+    init_failstop_out_s = 2;
+    init_out_guard_pct = 60; /* one of four servers dies: no mass failure */
+    move_env(1);
+    struct meta_volume v;
+    int L = set_setup(4, &v, 0);
+    set_cenv = NULL;
+    init_rebuild_after_s = init_failstop_out_s = init_out_guard_pct = 0;
+    struct mv_servers s;
+    move_servers(&v, L, &s);
+    int A = s.O[0], B = s.X; /* A is not the Raft leader: the cancel must live */
+    await_isr(L, "plant", 3, 20000, "every replica up");
+    struct mv_run r;
+    move_writers(&r, L, L, 1);
+    move_hold_set(1);
+    move_op(s.R, A, B, 0, "proposed");
+    struct mv_watch x = {.a = ids[A], .b = ids[B]};
+    await_joined(L, &x, 60000);
+    move_op(s.R, A, B, 1, "cancelling");
+    if (fault) {
+        char vdir[PATH_MAX + 128], gone[PATH_MAX + 136];
+        server_dir(A, vdir, PATH_MAX + 80);
+        strcat(vdir, "/v1");
+        snprintf(gone, sizeof gone, "%s.gone", vdir);
+        stop(A, SIGTERM);
+        if (rename(vdir, gone) != 0)
+            die("%s: rename %s: %s", me, vdir, strerror(errno));
+        start(A);
+    } else {
+        stop(A, SIGKILL);
+    }
+    await_isr(L, "plant", 3, 20000, "the lost copy out of the ISR");
+    move_hold_set(0);
+    uint64_t t0 = now_ms();
+    for (;; usleep(100000)) { /* THE CHECK */
+        move_watch(L, &x);
+        if (x.b_left)
+            die("%s: server %d, one of three copies in the ISR, was dropped for the lost copy of server %d", me, B, A);
+        if (x.ended)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after server %d lost its copy the cancelled move from it to server %d still waits (ISR of "
+                "%" PRIu32 ", %" PRIu32 " members)", me, A, B, x.last.nisr, x.last.nrep);
+    }
+    await_isr(L, "plant", 3, 20000, "three copies in the ISR");
+    move_writers_stop(&r);
+    stop_all();
+    move_watch(L, &x);
+    move_rows(&x.last, &r, "after the move that outlived its cancel");
+    printf("  server %d lost its copy while the move of it to server %d was being cancelled: the move ended with %" PRIu32
+           " copies\n", A, B, x.last.nisr);
+}
+
+static void scen_movecanceldead(void) { cancel_lost(0); }
+static void scen_movecancelfault(void) { cancel_lost(1); }
+
+/* one of `movefault` and `movedamaged`: 4 servers, X's syncs held while <dir of X>/synchold exists, so that its copy
+ * fills but never joins; more: the environment of X alone (NULL: as the others) */
+static int move_target_setup(struct meta_volume *v, struct mv_servers *s, char hold[PATH_MAX + 128], const char *more)
+{
+    static char pe[PATH_MAX * 2 + 128];
+    move_env(0);
+    set_cenv = "setop_file=1,vol_trace=1,heal_cooldown_ms=500";
+    snprintf(pe, sizeof pe, "%s TSDB_REPLD_TEST=synchold TSDB_SCRUB_TEST=interval_ms=50", move_penv);
+    for (int i = 0; i < 4; i++)
+        penv[i] = pe;
+    int L = set_setup(4, v, 0);
+    move_servers(v, L, s);
+    server_dir(s->X, hold, PATH_MAX + 80);
+    strcat(hold, "/synchold");
+    if (more) {
+        envs[s->X] = more;
+        stop(s->X, SIGTERM);
+        start(s->X);
+        struct state_want up = {ids[s->X], META_UP, 1};
+        await_view(L, p_member_state, &up, "the spare server back UP");
+        s->R = leader_of(L);
+    }
+    set_cenv = NULL;
+    touch_file(hold);
+    await_isr(L, "plant", 3, 20000, "every replica up");
+    return L;
+}
+
+/* movefault (Specular's D-37): the copy that a move fills on X fails (LOCAL_FAULT, planted in X's heartbeat) before it
+ * joins; X itself stays UP. A failed copy is replaced by a move, but not while the volume has one, and that one waited
+ * for X's copy to join. It must be cancelled after failstop_out_s, with the old copy still in place. Mutant faulttarget
+ * (TSDB_PLACE_MUTANT). */
+static void scen_movefault(void)
+{
+    scenario("movefault");
+    init_failstop_out_s = 2;
+    struct meta_volume v;
+    struct mv_servers s;
+    char hold[PATH_MAX + 128];
+    int L = move_target_setup(&v, &s, hold, "setop_file=1,vol_trace=1,vol=1/2/1/1/fault");
+    init_failstop_out_s = 0;
+    int A = s.O[0], B = s.X;
+    struct mv_run r;
+    move_writers(&r, L, L, 1);
+    move_op(s.R, A, B, 0, "proposed");
+    struct mv_watch x = {.a = ids[A], .b = ids[B]};
+    await_move(L, &x, 1, 30000, "movefault: a move whose new copy has failed"); /* THE CHECK */
+    if (x.joined || member_state_of(L, ids[B], NULL, NULL) != META_UP)
+        die("movefault: server %d %s", B, x.joined ? "joined the ISR with its syncs held" : "is not UP");
+    await_log(leader_of(L), "cancelled automatically (the new node's copy has failed)", 5000, "movefault: the reason");
+    move_dir_gone(B);
+    await_isr(L, "plant", 3, 20000, "the old copy in the ISR");
+    unlink(hold);
+    move_writers_stop(&r);
+    stop_all();
+    move_watch(L, &x);
+    move_rows(&x.last, &r, "after the move that failed");
+    printf("  the copy on server %d failed while it filled: the move from server %d was cancelled\n", B, A);
+}
+
+/* resetfault (Specular's D-42): the copy of a server S is reset, and its new directory can not be made (a real failure:
+ * a file lies in the way of v1.tmp). S itself stays UP. The reset copy is a learner that moves in for nobody, and such a
+ * learner counted as a copy that is being filled for as long as its server lived: the volume stayed a copy short for
+ * ever. After failstop_out_s the spare server must get the copy, as for any other copy that has failed. Mutant
+ * faultlearner (TSDB_PLACE_MUTANT). */
+static void scen_resetfault(void)
+{
+    scenario("resetfault");
+    init_failstop_out_s = 2;
+    struct meta_volume v;
+    struct mv_servers s;
+    char hold[PATH_MAX + 128], f[PATH_MAX + 128];
+    int L = move_target_setup(&v, &s, hold, NULL);
+    init_failstop_out_s = 0;
+    int S = s.O[0], X = s.X;
+    if (unlink(hold) != 0)
+        die("resetfault: %s: %s", hold, strerror(errno));
+    struct mv_run r;
+    move_writers(&r, L, L, 1);
+    server_dir(S, hold, PATH_MAX + 80);
+    strcat(hold, "/synchold");
+    touch_file(hold);
+    await_isr(L, "plant", 2, 20000, "server S out of the ISR");
+    if (!vol_rec(L, "plant", &v) || !rep_of(&v, S))
+        die("resetfault: server %d has no copy of plant", S);
+    uint64_t oldrid = rep_of(&v, S)->rid, t0;
+    server_dir(S, f, PATH_MAX + 80);
+    strcat(f, "/v1.tmp");
+    touch_file(f);
+    unlink(hold);
+    char pl[META_ADDR_MAX], args[PATH_MAX * 2 + 512], out[8192];
+    peer_of(leader_of(L), pl, sizeof pl);
+    snprintf(args, sizeof args, "cluster replica reset %s 1 %" PRIu32 " --secret-file %s", pl, ids[S], secret_path);
+    int rc = cli_run(args, NULL, out, sizeof out);
+    if (rc != 0)
+        die("resetfault: the reset of server %d: exit %d: %s", S, rc, out);
+    await_log(S, "cannot read the leftover", 20000, "resetfault: the new copy's directory");
+    for (t0 = now_ms();; usleep(50000)) { /* THE CHECK */
+        if (vol_rec(L, "plant", &v) && v.nrep == 3 && v.nisr == 3 && rep_index(&v, S) < 0 && rep_index(&v, X) >= 0)
+            break;
+        const struct meta_replica *rs = rep_of(&v, S);
+        if (rs && rs->rid != oldrid && !rs->learner)
+            die("resetfault: the copy on server %d was to fail, and it is full", S);
+        if (now_ms() - t0 > 40000)
+            die("resetfault: plant is a copy short 40 s after the reset copy on server %d failed (failstop_out_s 2), with "
+                "server %d free (%" PRIu32 " replicas, %" PRIu32 " in the ISR)", S, X, v.nrep, v.nisr);
+    }
+    uint64_t took = now_ms() - t0;
+    if (member_state_of(L, ids[S], NULL, NULL) != META_UP)
+        die("resetfault: server %d is not UP", S);
+    unlink(f);
+    move_writers_stop(&r);
+    stop_all();
+    struct mvt t = {.nrep = v.nrep};
+    for (uint32_t k = 0; k < v.nrep; k++)
+        t.rep[k] = v.rep[k].node;
+    move_rows(&t, &r, "after the reset copy that failed");
+    printf("  the reset copy on server %d failed: server %d has the copy after %" PRIu64 " ms\n", S, X, took);
+}
+
+/* the Raft leader's table of failed copies: how many in a row on server x, 0 for none, and the leader's term: a new
+ * leader starts with an empty table (cmove.c) */
+static int bad_fails(int x, uint64_t *term)
+{
+    int l = leader_of(0), k = 0;
+    char w[96];
+    if (l < 0)
+        return 0;
+    snprintf(w, sizeof w, "copy of volume 1 failed on node %" PRIu32 " (", ids[x]);
+    struct view vw;
+    view(l, &vw);
+    const char *p = strstr(vw.st.moves, w);
+    *term = vw.st.term;
+    if (p)
+        k = atoi(p + strlen(w));
+    view_free(&vw);
+    return k;
+}
+
+/* badserver (Specular's D-41): 5 servers, and on X no copy of plant can ever be made (a file lies in the way of its
+ * v1.tmp), while X itself stays UP and is the first choice for every new copy.
+ *   1. Server D is drained. The move to X fails and is cancelled after failstop_out_s; the copy must go to the other
+ *      spare server Y then. X was chosen again and again, and Y never.
+ *   2. Another server is drained, with X the only place left. X must be tried again, after a pause that doubles, and
+ *      STATUS must say so. Once X can make the directory it gets the copy.
+ * An election in between is no failure: the new Raft leader counts from the start.
+ * Mutant badagain (TSDB_PLACE_MUTANT). */
+static int bad_moves_to(int x) /* the automatic moves to server x that began, over every server's log */
+{
+    int n = 0;
+    char w[64];
+    for (int i = 0; i < 5; i++)
+        for (int f = 0; f < 5; f++) {
+            snprintf(w, sizeof w, "automatic move from node %" PRIu32 " to node %" PRIu32 " ", ids[f], ids[x]);
+            n += log_count(i, w);
+        }
+    return n;
+}
+
+static void bad_drain(int via, int d)
+{
+    char pl[META_ADDR_MAX], args[PATH_MAX * 2 + 512], out[8192];
+    peer_of(via, pl, sizeof pl);
+    snprintf(args, sizeof args, "cluster node drain %s %" PRIu32 " --secret-file %s", pl, ids[d], secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "draining"))
+        die("badserver: node drain of server %d: %s", d, out);
+}
+
+static void scen_badserver(void)
+{
+    scenario("badserver");
+    const int X = 3, Y = 4;
+    init_failstop_out_s = 2;
+    init_rebuild_after_s = 60;
+    for (int i = 0; i < 5; i++)
+        start(i);
+    init_cluster(0, 600);
+    init_failstop_out_s = init_rebuild_after_s = 0;
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t num = 0;
+    struct meta_volume v = {0};
+    if (vol_add(0, "plant", 3, &num) != 0 || num != 1)
+        die("badserver: volume add plant");
+    await_isr(0, "plant", 3, 20000, "plant 3/3 in the ISR");
+    char f[PATH_MAX + 128];
+    server_dir(X, f, PATH_MAX + 80);
+    strcat(f, "/v1.tmp");
+    touch_file(f);
+    node_add(0, X);
+    node_add(0, Y);
+    want = 5;
+    await_view(0, p_voters, &want, "five voters");
+    if (!vol_rec(0, "plant", &v) || server_of(v.leader) < 0)
+        die("badserver: plant has no leader");
+    int L = server_of(v.leader), D1 = L == 1 ? 2 : 1;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "plant", 30000);
+    int64_t t = 1000;
+    uint64_t rows = set_write(c, id, &t, 3, 0);
+    tsdbc_close(c);
+
+    /* 1. another server than X, once its copy has failed */
+    uint64_t term0 = 0, term = 0;
+    (void)bad_fails(X, &term0);
+    bad_drain(0, D1);
+    for (uint64_t t0 = now_ms();; usleep(100000)) { /* THE CHECK */
+        if (vol_rec(0, "plant", &v) && v.nrep == 3 && v.nisr == 3 && rep_index(&v, D1) < 0 && rep_index(&v, Y) >= 0)
+            break;
+        if (now_ms() - t0 > 40000)
+            die("badserver: 40 s after the drain of server %d plant has no copy on server %d, and %d moves to server %d "
+                "began, where every copy fails", D1, Y, bad_moves_to(X), X);
+    }
+    int n = bad_moves_to(X);
+    (void)bad_fails(X, &term);
+    if (n < 1 || (uint64_t)n > 1 + term - term0) /* one by each Raft leader at most */
+        die("badserver: %d moves to server %d, where the first copy failed, with server %d free", n, X, Y);
+    printf("  badserver: the copy failed on server %d, and server %d got the next one (ok)\n", X, Y);
+
+    /* 2. X alone is left: tried again, less and less often */
+    L = server_of(v.leader);
+    int D2 = L == Y || L == 0 ? 3 - D1 : Y; /* neither the Raft leader's first server nor plant's leader */
+    bad_drain(0, D2);
+    /* the pause is 2 s after the first failure in a row, then 4 s, then 8 s, counted from the moment when the move is
+     * cancelled: its last step, seen here, comes after that. gap[K]: from the end of the K-th try to the next one */
+    uint64_t gone = 0, gap[4] = {0};
+    int on = 0, k = 0;
+    for (uint64_t t0 = now_ms(); !gap[2] || !gap[3]; usleep(20000)) { /* THE CHECK */
+        if (now_ms() - t0 > 120000)
+            die("badserver: server %d, the only one that can take the copy, was not tried after its second and its third "
+                "failure in 120 s (%" PRIu64 " ms, %" PRIu64 " ms)", X, gap[2], gap[3]);
+        if (!vol_rec(0, "plant", &v))
+            continue;
+        int is = rep_index(&v, X) >= 0;
+        if (!is && on) {
+            gone = now_ms();
+            k = bad_fails(X, &term); /* 0: an election, or STATUS does not say it, and then no gap is ever known */
+        } else if (is && !on && gone) {
+            uint64_t took = now_ms() - gone, t1 = 0;
+            (void)bad_fails(X, &t1);
+            if (t1 == term && (k == 2 || k == 3))
+                gap[k] = took;
+        }
+        on = is;
+    }
+    if (gap[2] < 3000 || gap[3] < 6500 || gap[2] > 20000 || gap[3] > 30000)
+        die("badserver: server %d was tried again after %" PRIu64 " ms and %" PRIu64 " ms, not 4 s and 8 s", X, gap[2],
+            gap[3]);
+    unlink(f);
+    for (uint64_t t0 = now_ms();; usleep(100000)) {
+        if (vol_rec(0, "plant", &v) && v.nrep == 3 && v.nisr == 3 && rep_index(&v, D2) < 0 && rep_index(&v, X) >= 0)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("badserver: server %d can hold plant again since 60 s, and has no copy", X);
+    }
+    for (uint32_t k = 0; k < v.nrep; k++) {
+        int s = server_of(v.rep[k].node), got = -1;
+        tsdbc *cr = client(s);
+        for (uint64_t t0 = now_ms(); (got = rows_of(cr, id)) != (int)rows && now_ms() - t0 < 15000;)
+            usleep(50000);
+        if (got != (int)rows)
+            die("badserver: server %d has %d rows, not %" PRIu64, s, got, rows);
+        tsdbc_close(cr);
+    }
+    printf("  badserver: server %d, the only one left, was tried again after %.1f s and %.1f s, and has the copy now\n", X,
+           gap[2] / 1000.0, gap[3] / 1000.0);
+}
+
+/* movedamaged (Specular's D-37): the copy that a move fills on X is damaged on disk (one byte of a part, found by X's
+ * scrub) before it joins. A damaged copy is kept out of the ISR, and the healing that gives such a copy a new start
+ * left it alone because it was part of a move, which waited for it to join. It must be reset, with the move going on
+ * with the new copy. Mutant healskipmove. */
+static void scen_movedamaged(void)
+{
+    scenario("movedamaged");
+    enum { BIG = 70000 }; /* rows of one insert that goes straight to a part */
+    struct meta_volume v;
+    struct mv_servers s;
+    char hold[PATH_MAX + 128], vdir[PATH_MAX + 128], part[128] = "";
+    int L = move_target_setup(&v, &s, hold, NULL), A = s.O[0], B = s.X, rc;
+    int64_t *ts = malloc(BIG * sizeof *ts);
+    float *vals = malloc(BIG * sizeof *vals);
+    if (!ts || !vals)
+        die("malloc");
+    for (int k = 0; k < BIG; k++)
+        ts[k] = 100000 + (int64_t)k * 10, vals[k] = (float)((k * 7) % 1000) * 0.25f;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, "mv.big", "plant", 30000);
+    if ((rc = tsdbc_insert_series(c, id, ts, vals, BIG)) != 0)
+        die("movedamaged: the large insert: %s", ers(rc));
+    tsdbc_close(c);
+    free(ts);
+    free(vals);
+    struct mv_run r;
+    move_writers(&r, L, L, 1);
+    /* X fills by a snapshot, so that it holds the part before anything it must sync */
+    uint64_t t0 = now_ms(), s1 = segment_bound(L, 0);
+    while (segment_bound(L, 1) <= s1)
+        if (now_ms() - t0 > 60000)
+            die("movedamaged: the leader still keeps a WAL segment at or below %" PRIu64 " after 60 s", s1);
+        else
+            usleep(100000);
+    move_op(s.R, A, B, 0, "proposed");
+    await_log(B, "snapshot installed: P", 60000, "movedamaged: no snapshot on the new server");
+    server_dir(B, vdir, PATH_MAX + 80);
+    strcat(vdir, "/v1");
+    for (t0 = now_ms(); !find_first_part(vdir, part, sizeof part); usleep(20000))
+        if (now_ms() - t0 > 15000)
+            die("movedamaged: server %d has no part", B);
+    if (!vol_rec(L, "plant", &v) || !rep_of(&v, B) || rep_of(&v, B)->replaces != ids[A] ||
+        meta_volume_in_isr(&v, ids[B]))
+        die("movedamaged: server %d does not fill a copy for server %d now", B, A);
+    uint64_t rid = rep_of(&v, B)->rid;
+    flip_part_payload_byte(vdir, part);
+    for (t0 = now_ms();; usleep(50000)) { /* THE CHECK */
+        const struct meta_replica *rb = vol_rec(L, "plant", &v) ? rep_of(&v, B) : NULL;
+        if (rb && rb->rid != rid) {
+            if (rb->replaces != ids[A])
+                die("movedamaged: the reset copy on server %d moves in for nobody", B);
+            break;
+        }
+        if (now_ms() - t0 > 60000)
+            die("movedamaged: 60 s after its damage the copy that the move fills on server %d is still the same: it "
+                "does not join, and the move never ends", B);
+    }
+    unlink(hold);
+    struct mv_watch x = {.a = ids[A], .b = ids[B]};
+    await_move(L, &x, 0, 90000, "movedamaged");
+    await_log(leader_of(L), "'s copy was reset (replica ", 5000, "movedamaged: the move did not go on with the new copy");
+    move_dir_gone(A);
+    move_writers_stop(&r);
+    stop_all();
+    move_watch(L, &x);
+    move_rows(&x.last, &r, "after the move whose copy was reset");
+    const char *big[1] = {"mv.big"};
+    uint64_t rows[2] = {0}, h[2] = {0};
+    for (int k = 0; k < 2; k++) {
+        server_dir(k ? B : L, vdir, PATH_MAX + 80);
+        strcat(vdir, "/v1");
+        if ((rc = cvol_digest(vdir, big, 1, &rows[k], &h[k])) != 0)
+            die("movedamaged: open %s read-only: %s", vdir, ers(rc));
+    }
+    if (rows[0] != BIG || rows[1] != BIG || h[0] != h[1])
+        die("movedamaged: server %d holds %" PRIu64 " rows of the large insert, the leader %" PRIu64 "%s", B, rows[1],
+            rows[0], h[0] != h[1] ? ", with other values" : "");
+    printf("  the copy on server %d was damaged while it filled: reset, and the move from server %d ended\n", B, A);
+}
+
+/* movethirddead, movethirdfault, movethirddamaged (Specular's D-18): a move from A to X waits, once X has joined the
+ * ISR, until the ISR without A is as large as it was before (3 members). The third copy, on C, is lost before that:
+ *   movethirddead     C's server dies for good
+ *   movethirdfault    C's copy is gone from its disk and refused (LOCAL_FAULT), while its server is UP
+ *   movethirddamaged  C's copy is damaged on disk (one byte of a part, found by C's scrub)
+ * The first two copies are placed again by a move, and a volume has one move at a time; the third is made anew by the
+ * healing, which left a volume with a move alone. So the move waited for C, and C for the move, for ever.
+ * A move does not wait for a copy that is lost for good (mutant movekeeplost), and a damaged one is healed once X is in
+ * the ISR (mutant healwaitsmove). At the end the volume has three copies in the ISR again. */
+enum { THIRD_DEAD, THIRD_FAULT, THIRD_DAMAGED };
+
+static void move_third(int how)
+{
+    enum { BIG = 70000 }; /* rows of one insert that goes straight to a part */
+    static const char *const names[] = {"movethirddead", "movethirdfault", "movethirddamaged"};
+    const char *me = names[how];
+    static char pe[PATH_MAX * 2 + 160];
+    scenario(me);
+    init_rebuild_after_s = 6;
+    init_failstop_out_s = 2;
+    init_out_guard_pct = 60; /* one of four servers dies: no mass failure */
+    move_env(1);
+    set_cenv = "setop_file=1,vol_trace=1,heal_cooldown_ms=500";
+    snprintf(pe, sizeof pe, "%s TSDB_SCRUB_TEST=interval_ms=50", move_penv);
+    for (int i = 0; i < 4; i++)
+        penv[i] = pe;
+    struct meta_volume v;
+    int L = set_setup(4, &v, 0), rc;
+    set_cenv = NULL;
+    init_rebuild_after_s = init_failstop_out_s = init_out_guard_pct = 0;
+    struct mv_servers s;
+    move_servers(&v, L, &s);
+    int C = s.O[0], A = s.O[1], B = s.X; /* C is not the Raft leader */
+    await_isr(L, "plant", 3, 20000, "every replica up");
+    int64_t *ts = malloc(BIG * sizeof *ts);
+    float *vals = malloc(BIG * sizeof *vals);
+    if (!ts || !vals)
+        die("malloc");
+    for (int k = 0; k < BIG; k++)
+        ts[k] = 100000 + (int64_t)k * 10, vals[k] = (float)((k * 7) % 1000) * 0.25f;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, "mv.big", "plant", 30000);
+    if ((rc = tsdbc_insert_series(c, id, ts, vals, BIG)) != 0)
+        die("%s: the large insert: %s", me, ers(rc));
+    tsdbc_close(c);
+    free(ts);
+    free(vals);
+    struct mv_run r;
+    move_writers(&r, L, L, 1);
+    move_hold_set(1);
+    move_op(s.R, A, B, 0, "proposed");
+    struct mv_watch x = {.a = ids[A], .b = ids[B], .lost = how != THIRD_DAMAGED};
+    await_joined(L, &x, 60000);
+
+    char vdir[PATH_MAX + 128], gone[PATH_MAX + 136], part[128] = "";
+    server_dir(C, vdir, PATH_MAX + 80);
+    strcat(vdir, "/v1");
+    if (how == THIRD_DEAD)
+        stop(C, SIGKILL);
+    else if (how == THIRD_FAULT) { /* its directory is gone, as with a changed disk: the server refuses to make it */
+        stop(C, SIGTERM);
+        snprintf(gone, sizeof gone, "%s.gone", vdir);
+        if (rename(vdir, gone) != 0)
+            die("%s: rename %s: %s", me, vdir, strerror(errno));
+        start(C);
+    } else if (!find_first_part(vdir, part, sizeof part))
+        die("%s: server %d has no part", me, C);
+    else { /* a stall takes the damaged copy out of the ISR, and its damage keeps it out */
+        flip_part_payload_byte(vdir, part);
+        await_log(C, "young scrub found damage in", 20000, "the scrub did not find the damage");
+        pause_server(C, 1);
+    }
+    /* C is out of the ISR, and nothing but the shrink's hold keeps A in it */
+    for (uint64_t t0 = now_ms(); !vol_rec(L, "plant", &v) || meta_volume_in_isr(&v, ids[C]); usleep(50000))
+        if (now_ms() - t0 > 30000)
+            die("%s: the lost copy on server %d is still in the ISR", me, C);
+    if (!meta_volume_in_isr(&v, ids[A]) || !meta_volume_in_isr(&v, ids[B]))
+        die("%s: the ISR lost another member than server %d", me, C);
+    if (how == THIRD_DAMAGED)
+        pause_server(C, 0);
+    move_hold_set(0);
+    await_move(L, &x, 0, 60000, me); /* THE CHECK */
+    /* and the lost copy is made again: at its own server, or at the one that A's copy left */
+    for (uint64_t t0 = now_ms();; usleep(100000)) {
+        if (vol_rec(L, "plant", &v) && v.nrep == 3 && v.nisr == 3 &&
+            (how == THIRD_DAMAGED ? meta_volume_in_isr(&v, ids[C]) : meta_volume_in_isr(&v, ids[A])))
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after the move the volume has %" PRIu32 " copies in the ISR of %" PRIu32, me, v.nisr, v.nrep);
+    }
+    move_writers_stop(&r);
+    stop_all();
+    struct mvt last = {.nrep = v.nrep};
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last.rep[k] = v.rep[k].node;
+    move_rows(&last, &r, "after the move that lost its third copy");
+    printf("  the copy on server %d was lost while the move from server %d to %d waited: the move ended, and the volume "
+           "has three copies again\n", C, A, B);
+}
+
+static void scen_movethirddead(void) { move_third(THIRD_DEAD); }
+static void scen_movethirdfault(void) { move_third(THIRD_FAULT); }
+static void scen_movethirddamaged(void) { move_third(THIRD_DAMAGED); }
+
+/* movelastgood, movelastmin (Specular's D-43): a move away from the only good copy of a volume. The steps asked how many
+ * members stay in the ISR, never whether one of them is good: with the new copy found damaged after it joined, the old
+ * one was removed and deleted all the same, and the rows of the damaged granules were lost. The rows are those of one
+ * large insert, which goes straight to a part; the damage is one byte of that part on the new server. */
+enum { LAST_BIG = 70000 };
+static float last_val(int k) { return (float)((k * 7) % 1000) * 0.25f; }
+
+static tsdb_sid last_put(int L, const char *me)
+{
+    int64_t *ts = malloc(LAST_BIG * sizeof *ts);
+    float *vals = malloc(LAST_BIG * sizeof *vals);
+    if (!ts || !vals)
+        die("malloc");
+    for (int k = 0; k < LAST_BIG; k++)
+        ts[k] = 100000 + (int64_t)k * 10, vals[k] = last_val(k);
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, "mv.big", "plant", 30000);
+    int rc = tsdbc_insert_series(c, id, ts, vals, LAST_BIG);
+    if (rc != 0)
+        die("%s: the large insert: %s", me, ers(rc));
+    tsdbc_close(c);
+    free(ts);
+    free(vals);
+    return id;
+}
+
+static int last_n, last_bad;
+static int last_row(void *arg, const int64_t *ts, const float *v, size_t n)
+{
+    (void)arg;
+    for (size_t k = 0; k < n; k++, last_n++)
+        last_bad += ts[k] != 100000 + (int64_t)last_n * 10 || v[k] != last_val(last_n);
+    return 0;
+}
+
+/* every row of the large insert is there on server i, with its value */
+static void last_check(int i, tsdb_sid id, const char *me)
+{
+    tsdbc *c = client(i);
+    int rc = -1;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(100000)) { /* a server that opens it now refuses */
+        last_n = last_bad = 0;
+        if ((rc = tsdbc_query_raw(c, id, 0, INT64_MAX / 2, last_row, NULL)) != TSDB_ERR_UNAVAILABLE &&
+            rc != TSDB_ERR_NOTFOUND)
+            break;
+    }
+    if (rc != 0 || last_n != LAST_BIG || last_bad)
+        die("%s: ROWS LOST: server %d answers %s with %d rows of the %d of the large insert, %d of them wrong", me, i,
+            ers(rc), last_n, (int)LAST_BIG, last_bad);
+    tsdbc_close(c);
+}
+
+/* one byte of a part of plant on server i goes bad, and its scrub finds it */
+static void last_damage(int i, const char *me)
+{
+    char vdir[PATH_MAX + 128], part[128] = "";
+    server_dir(i, vdir, PATH_MAX + 80);
+    strcat(vdir, "/v1");
+    for (uint64_t t0 = now_ms(); !find_first_part(vdir, part, sizeof part); usleep(20000))
+        if (now_ms() - t0 > 15000)
+            die("%s: server %d has no part", me, i);
+    flip_part_payload_byte(vdir, part);
+    await_log(i, "young scrub found damage in", 20000, "the scrub did not find the damage");
+}
+
+static uint64_t last_epoch(int w, struct mvt *out) /* the last record of plant in server w's voltrace */
+{
+    struct mv_watch x = {.a = 0, .b = 0};
+    move_watch(w, &x);
+    *out = x.last;
+    return x.last.epoch;
+}
+
+/* the Raft leader's STATUS has `want` in its lines of moves, and `also` after it (asked through server via: the office
+ * may have changed hands since the scenario began) */
+static int last_says(int via, const char *want, const char *also)
+{
+    int r = leader_of(via);
+    if (r < 0)
+        return 0;
+    struct view w;
+    view(r, &w);
+    const char *p = strstr(w.st.moves, want);
+    int said = p && strstr(p, also);
+    view_free(&w);
+    return said;
+}
+
+/* movelastgood: plant has one copy. It moves from A to B, B leads and is the whole ISR, and before the REMOVE of A
+ * (held: TSDB_CMOVE_TEST hold_remove) B's copy is damaged. A must come back into the ISR and lead again, B's copy is
+ * reset and filled from A, and then the move ends, with every row. Mutant movelastgood. */
+static void scen_movelastgood(void)
+{
+    const char *me = "movelastgood";
+    static char extra[PATH_MAX + 64], pe[PATH_MAX * 2 + 160];
+    char hold[PATH_MAX + 32], line[200];
+    scenario(me);
+    snprintf(hold, sizeof hold, "%s/holdremove", base);
+    snprintf(extra, sizeof extra, ",hold_remove=%s", hold);
+    move_extra = extra;
+    move_env(0);
+    snprintf(pe, sizeof pe, "%s TSDB_SCRUB_TEST=interval_ms=50", move_penv);
+    for (int i = 0; i < 3; i++) {
+        envs[i] = "vol_trace=1,heal_cooldown_ms=500";
+        penv[i] = pe;
+        start(i);
+    }
+    set_cenv = NULL;
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned three = 3;
+    await_view(0, p_voters_any, &three, "three voters");
+    uint32_t num;
+    int rc = vol_add(0, "plant", 1, &num);
+    if (rc != 0 || num != 1)
+        die("volume add plant: %s, number %" PRIu32, cluster_strerror(rc), num);
+    struct meta_volume v;
+    await_led(0, "plant", 1, 30000, &v);
+    int A = server_of(v.leader), B = (A + 1) % 3, R = leader_of(0);
+    tsdb_sid id = last_put(A, me);
+    touch_file(hold);
+    move_op(R, A, B, 0, "proposed");
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(R, "plant", &v) && v.nisr == 1 && v.isr[0] == ids[B] && v.leader == ids[B] && v.nrep == 2)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: server %d is not the whole ISR of plant 60 s after the move to it began", me, B);
+    }
+    uint64_t rid = rep_of(&v, B)->rid;
+    last_damage(B, me);
+    snprintf(line, sizeof line, "leader node %" PRIu32 " is DAMAGED with no non-DAMAGED ISR member", ids[B]);
+    await_log(R, line, 20000, "the Raft leader did not hear of the damage");
+    unlink(hold);
+    for (uint64_t t0 = now_ms();; usleep(50000)) { /* THE CHECK */
+        if (vol_rec(R, "plant", &v)) {
+            const struct meta_replica *rb = rep_of(&v, B);
+            int same = rb && rb->rid == rid;
+            if (!rep_of(&v, A) && same)
+                die("%s: server %d, the only one with a good copy, was removed for the damaged copy on server %d", me, A,
+                    B);
+            if (rb && !same && v.nrep == 1 && v.nisr == 1)
+                break;
+        }
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after the damage the move has not ended (%" PRIu32 " members, ISR of %" PRIu32 ")", me, v.nrep,
+                v.nisr);
+    }
+    snprintf(line, sizeof line, "node %" PRIu32 "'s copy stays, without it the ISR has 0 good copies of 1 (node %" PRIu32
+             " is damaged)", ids[A], ids[B]);
+    await_log_count(R, line, 1, 1000);
+    move_dir_gone(A);
+    last_check(B, id, me);
+    stop_all();
+    printf("  the new copy on server %d was damaged when the old one had left the ISR: server %d led again, the new copy "
+           "was reset, and the move ended with every row\n", B, A);
+}
+
+/* movelastmin: plant has two copies and min_isr 2. While the one on A moves to B, the server of the other, C, dies for
+ * good, and then B's copy is damaged. The ISR is A and B: B's copy cannot leave it, nor be reset, with one good copy
+ * left. A must stay in the ISR and lead, STATUS says why the move waits, and the operator's cancel must end it, after
+ * which the lost copy gets its new home. (The damaged copy on B, with A and B in the ISR, kept A's lead moving between
+ * the two, and then A was dropped.) */
+static void scen_movelastmin(void)
+{
+    const char *me = "movelastmin";
+    static char pe[PATH_MAX * 2 + 160];
+    char want[160];
+    scenario(me);
+    init_rebuild_after_s = 6;
+    init_failstop_out_s = 2;
+    init_out_guard_pct = 60; /* one of four servers dies: no mass failure */
+    init_min_isr = 2;
+    move_env(1);
+    snprintf(pe, sizeof pe, "%s TSDB_SCRUB_TEST=interval_ms=50", move_penv);
+    for (int i = 0; i < 4; i++) {
+        envs[i] = "vol_trace=1,heal_cooldown_ms=500";
+        penv[i] = pe;
+        start(i);
+    }
+    set_cenv = NULL;
+    init_cluster(0, 600);
+    init_rebuild_after_s = init_failstop_out_s = init_out_guard_pct = init_min_isr = 0;
+    for (int i = 1; i < 4; i++)
+        node_add(0, i);
+    unsigned three = 3;
+    await_view(0, p_voters_any, &three, "three voters");
+    uint32_t num;
+    int rc = vol_add(0, "plant", 2, &num);
+    if (rc != 0 || num != 1)
+        die("volume add plant: %s, number %" PRIu32, cluster_strerror(rc), num);
+    struct meta_volume v;
+    await_led(0, "plant", 2, 30000, &v);
+    if (v.min_isr != 2)
+        die("%s: plant has min_isr %" PRIu32 ", not 2", me, v.min_isr);
+    /* A: the Raft leader when it has a copy, so that C can die without it, and the old move's Raft leader lives on */
+    int R = leader_of(0), A = server_of(v.leader), C = -1, B = -1;
+    if (rep_index(&v, R) >= 0)
+        A = R;
+    for (int i = 0; i < 4; i++)
+        if (i != A && rep_index(&v, i) >= 0)
+            C = i;
+        else if (i != A && i != R)
+            B = i;
+    tsdb_sid id = last_put(server_of(v.leader), me);
+    await_isr(R, "plant", 2, 20000, "both copies in the ISR");
+    move_hold_set(1);
+    move_op(R, A, B, 0, "proposed");
+    struct mv_watch x = {.a = ids[A], .b = ids[B], .lost = 1};
+    await_joined(A, &x, 60000);
+    stop(C, SIGKILL);
+    struct state_want out = {ids[C], META_OUT, 0};
+    await_view(A, p_member_state, &out, "the dead server OUT");
+    await_isr(A, "plant", 2, 20000, "the dead server's copy out of the ISR");
+    last_damage(B, me);
+    for (uint64_t t0 = now_ms(); vol_health_in_status(R, ids[B], 1) != CL_HEALTH_DAMAGED; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: the Raft leader does not hear that the copy on server %d is damaged", me, B);
+    move_hold_set(0);
+    snprintf(want, sizeof want, ", waits: node %" PRIu32 "'s copy stays, without it the ISR has 0 good copies of 1 (",
+             ids[A]);
+    uint64_t t0 = now_ms(), led = 0;
+    int said = 0;
+    struct mvt last;
+    for (; now_ms() - t0 < 12000; usleep(50000)) { /* THE CHECK: 12 rounds of the move's steps */
+        last_epoch(A, &last);
+        if (!mvt_has(last.isr, last.nisr, ids[A]) || !mvt_has(last.rep, last.nrep, ids[A]))
+            die("%s: server %d, the only one with a good copy, was taken out of the %s with the copy on server %d damaged",
+                me, A, mvt_has(last.rep, last.nrep, ids[A]) ? "ISR" : "volume", B);
+        if (last.leader == ids[A])
+            led = led ? led : last.epoch;
+        else if (led)
+            die("%s: the lead went from the good copy on server %d to the damaged one on server %d (epoch %" PRIu64 ")",
+                me, A, server_of(last.leader), last.epoch);
+        said |= last_says(A, want, "");
+    }
+    if (!led || !said)
+        die("%s: %s", me, led ? "STATUS does not say why the move waits" : "the good copy does not lead");
+    if (log_count(R, "'s copy stays, without it the ISR has 0 good copies of 1") != 1)
+        die("%s: the reason is in the Raft leader's log %d times, not once", me,
+            log_count(R, "'s copy stays, without it the ISR has 0 good copies of 1"));
+    move_op(R, A, B, 1, "cancelling");
+    await_move(A, &x, 1, 30000, "movelastmin: the operator's cancel");
+    for (t0 = now_ms();; usleep(100000)) { /* the dead server's copy gets its new home */
+        if (vol_rec(R, "plant", &v) && v.nrep == 2 && v.nisr == 2 && rep_index(&v, A) >= 0 && rep_index(&v, C) < 0)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after the cancel plant has %" PRIu32 " members and an ISR of %" PRIu32, me, v.nrep, v.nisr);
+    }
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+    stop_all();
+    printf("  the only good copy of plant, on server %d, stayed while the copy it was moving to on server %d was damaged; "
+           "cancelled, and the lost copy of server %d was made again\n", A, B, C);
+}
+
+/* movelastdrain, movecanceldrain, movelastout, movedrainmin, movedrainthird, moveoutmin: the same wait when the move
+ * comes from the operator taking server A out of the cluster (`node drain`, `node out`), as most moves do. The copy on
+ * such a server counted as good for the move, which waited for it, and not for the transfer and the healing, which take
+ * an UP server alone: the lead did not go back to it, the damaged copy was not reset, and drain and move never ended. */
+static void last_node_op(int via, const char *op, int node, const char *want)
+{
+    char p0[META_ADDR_MAX], args[PATH_MAX + 256], out[16384];
+    peer_of(via, p0, sizeof p0);
+    snprintf(args, sizeof args, "cluster node %s %s %" PRIu32 " --secret-file %s", op, p0, ids[node], secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, want))
+        die("node %s of server %d failed:\n%s", op, node, out);
+}
+
+static char last_hold[PATH_MAX + 32]; /* the move's last step, its REMOVE, waits while this file exists */
+
+/* n servers and plant with `copies` copies; the scrub looks every 50 ms. The init_* settings are the caller's. */
+static void last_up(int n, uint32_t copies, const char *env, struct meta_volume *v)
+{
+    static char extra[PATH_MAX + 64], pe[PATH_MAX * 3 + 256];
+    snprintf(last_hold, sizeof last_hold, "%s/holdremove", base);
+    snprintf(extra, sizeof extra, ",hold_remove=%s", last_hold);
+    move_extra = extra;
+    move_env(1);
+    snprintf(pe, sizeof pe, "%s TSDB_SCRUB_TEST=interval_ms=50", move_penv);
+    for (int i = 0; i < n; i++) {
+        envs[i] = env;
+        penv[i] = pe;
+        start(i);
+    }
+    set_cenv = NULL;
+    init_cluster(0, 600);
+    init_rebuild_after_s = init_failstop_out_s = init_out_guard_pct = init_min_isr = 0;
+    for (int i = 1; i < n; i++)
+        node_add(0, i);
+    unsigned three = 3;
+    await_view(0, p_voters_any, &three, "three voters");
+    uint32_t num;
+    int rc = vol_add(0, "plant", copies, &num);
+    if (rc != 0 || num != 1)
+        die("volume add plant: %s, number %" PRIu32, cluster_strerror(rc), num);
+    await_led(0, "plant", copies, 30000, v);
+}
+
+/* plant is as it should be after the move away from A: `copies` copies, all in the ISR, none on A, the one on server
+ * `reset` (when >= 0) not the copy `rid` that was damaged, and every row on each; server i is asked */
+static void last_moved(int i, int A, uint32_t copies, int reset, uint64_t rid, tsdb_sid id, const char *me)
+{
+    struct meta_volume v;
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(i, "plant", &v)) {
+            const struct meta_replica *r = reset >= 0 ? rep_of(&v, reset) : NULL;
+            int same = r && r->rid == rid;
+            if (copies == 1 && !rep_of(&v, A) && same)
+                die("%s: server %d, the only one with a good copy, was removed for the damaged copy on server %d", me, A,
+                    reset);
+            if (!rep_of(&v, A) && !same && v.nrep == copies && v.nisr == copies)
+                break;
+        }
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after the damage the move away from server %d has not ended (%" PRIu32 " members, ISR of %"
+                PRIu32 ", led by server %d)", me, A, v.nrep, v.nisr, server_of(v.leader));
+    }
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+}
+
+/* plant has one copy, on A; `op` moves it to B, which leads and is the whole ISR (the REMOVE of A is held); then B's
+ * copy is damaged. Returns the Raft leader. */
+static int last_to_b(const char *op, const char *want, int A, int R, int *B, uint64_t *rid, const char *me)
+{
+    struct meta_volume v;
+    touch_file(last_hold);
+    last_node_op(R, op, A, want);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(R, "plant", &v) && v.nisr == 1 && v.nrep == 2 && v.isr[0] != ids[A] && v.leader == v.isr[0])
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: no other server is the whole ISR of plant 60 s after node %s of server %d", me, op, A);
+    }
+    *B = server_of(v.leader);
+    *rid = rep_of(&v, *B)->rid;
+    last_damage(*B, me);
+    R = leader_of(*B);
+    for (uint64_t t0 = now_ms(); vol_health_in_status(R, ids[*B], 1) != CL_HEALTH_DAMAGED; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: the Raft leader does not hear that the copy on server %d is damaged", me, *B);
+    return R;
+}
+
+/* A, which left the ISR as the move's old member, is in it again: a cancel is taken from here on */
+static void last_back(int R, int A, const char *me)
+{
+    struct meta_volume v;
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || !meta_volume_in_isr(&v, ids[A]); usleep(20000))
+        if (now_ms() - t0 > 20000)
+            die("%s: server %d, which has the only good copy, is not let back into the ISR", me, A);
+}
+
+/* movelastdrain: movelastgood with the move made by `node drain`. A, being drained, must lead once more, B's copy is
+ * reset and filled from it, and the drain ends. Mutant transferuponly. */
+static void scen_movelastdrain(void)
+{
+    const char *me = "movelastdrain";
+    struct meta_volume v;
+    int B;
+    uint64_t rid;
+    scenario(me);
+    last_up(3, 1, "vol_trace=1,heal_cooldown_ms=500", &v);
+    int A = server_of(v.leader);
+    tsdb_sid id = last_put(A, me);
+    last_to_b("drain", "draining", A, leader_of(0), &B, &rid, me);
+    unlink(last_hold);
+    last_moved(B, A, 1, B, rid, id, me); /* THE CHECK */
+    struct state_want out = {ids[A], META_OUT, 0};
+    await_view(B, p_member_state, &out, "the drained server OUT");
+    move_dir_gone(A);
+    stop_all();
+    printf("  drained, server %d led the volume again when the new copy on server %d was damaged, and the drain ended with "
+           "every row\n", A, B);
+}
+
+/* movecanceldrain: the operator cancels that move, with the healing off (TSDB_CLUSTER_TEST heal_off): the lead must go
+ * back to A and B's copy be removed. A is still being drained, so a new move takes the volume off it. */
+static void scen_movecanceldrain(void)
+{
+    const char *me = "movecanceldrain";
+    struct meta_volume v;
+    char line[200];
+    int B;
+    uint64_t rid;
+    scenario(me);
+    last_up(3, 1, "vol_trace=1,heal_off=1", &v);
+    int A = server_of(v.leader);
+    tsdb_sid id = last_put(A, me);
+    int R = last_to_b("drain", "draining", A, leader_of(0), &B, &rid, me);
+    unlink(last_hold);
+    last_back(R, A, me);
+    move_op(R, A, B, 1, "cancelling");
+    snprintf(line, sizeof line, "move from node %" PRIu32 " to node %" PRIu32 " cancelled: the old set is back", ids[A],
+             ids[B]);
+    await_log(R, line, 30000, "movecanceldrain: the cancel has not ended"); /* THE CHECK */
+    last_moved(B, A, 1, B, rid, id, me);
+    struct state_want out = {ids[A], META_OUT, 0};
+    await_view(B, p_member_state, &out, "the drained server OUT");
+    stop_all();
+    printf("  the move from server %d, being drained, to the damaged copy on server %d was cancelled, and the drain then "
+           "ended with every row\n", A, B);
+}
+
+/* movelastout: movelastgood with `node out` of A, whose server runs on. No client is sent to a server that is OUT, so it
+ * does not lead again; its copy stays, STATUS says what the operator can do, and a cancel, which would leave the volume
+ * on it, is dropped. A is then stopped, which does not make its copy a lost one yet, and started again: it is a member
+ * again and the volume heals from its copy. Mutant moveoutlost. */
+static void scen_movelastout(void)
+{
+    const char *me = "movelastout";
+    struct meta_volume v;
+    char line[240], want[240];
+    int B;
+    uint64_t rid;
+    scenario(me);
+    init_rebuild_after_s = 40; /* how long the copy of a server that is OUT and stopped counts */
+    last_up(3, 1, "vol_trace=1,heal_cooldown_ms=500", &v);
+    int A = server_of(v.leader), other = (A + 1) % 3, R = leader_of(other);
+    tsdb_sid id = last_put(A, me);
+    if (R == A) { /* its stop is not to take the Raft leader along, whose table of moves knows when it saw A's copy */
+        pause_server(A, 1);
+        for (uint64_t t0 = now_ms(); (R = leader_of(other)) == A || R < 0; usleep(100000))
+            if (now_ms() - t0 > 30000)
+                die("no Raft leader but server %d 30 s after it was paused", A);
+        pause_server(A, 0);
+        await_led(other, "plant", 1, 30000, &v);
+        struct state_want up = {ids[A], META_UP, 0};
+        await_view(other, p_member_state, &up, "the paused server UP again");
+    }
+    R = last_to_b("out", "marked out", A, R, &B, &rid, me);
+    unlink(last_hold);
+    snprintf(want, sizeof want, "node %" PRIu32 " is out of the cluster: start its server again", ids[A]);
+    for (uint64_t t0 = now_ms(); !last_says(B, want, ""); usleep(50000)) {
+        if (now_ms() - t0 > 20000)
+            die("%s: STATUS does not say that server %d has the last good copy and must be started again", me, A);
+    }
+    last_back(R, A, me);
+    move_op(R, A, B, 1, "cancelling");
+    snprintf(line, sizeof line, "the cancel of the move from node %" PRIu32 " to node %" PRIu32 " is dropped: the old "
+             "copy's server is out of the cluster", ids[A], ids[B]);
+    await_log(R, line, 20000, "movelastout: the cancel hangs");
+    stop(A, SIGTERM);
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 6000; usleep(50000)) { /* THE CHECK: long past the node timeout */
+        if (!vol_rec(R, "plant", &v) || rep_of(&v, A))
+            continue;
+        die("%s: the copy on server %d, the only good one, was removed %" PRIu64 " ms after its server stopped", me, A,
+            now_ms() - t0);
+    }
+    start(A);
+    for (uint64_t t0 = now_ms();; usleep(50000)) { /* one copy again, and not the damaged one */
+        const struct meta_replica *rb = NULL;
+        if (vol_rec(R, "plant", &v) && v.nrep == 1 && v.nisr == 1 && (!(rb = rep_of(&v, B)) || rb->rid != rid))
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after server %d is back plant has %" PRIu32 " members and an ISR of %" PRIu32, me, A, v.nrep,
+                v.nisr);
+    }
+    last_check(server_of(v.rep[0].node), id, me);
+    stop_all();
+    printf("  the last good copy, on server %d that is OUT, stayed while the one on server %d was damaged; started again, "
+           "it healed the volume with every row\n", A, B);
+}
+
+/* plant has two copies and min_isr 2, A's moves to B because of `op`, and after B joined, the copy of B (or of C, the
+ * other member) is damaged. A and the good one of the two are the ISR that the reset asks for: the move must end by
+ * itself, with two good copies and every row. */
+static void last_two(const char *me, const char *op, const char *want, int third)
+{
+    struct meta_volume v;
+    scenario(me);
+    init_min_isr = 2;
+    last_up(4, 2, "vol_trace=1,heal_cooldown_ms=500", &v);
+    int R = leader_of(0), A = server_of(v.leader), B = -1, C = -1;
+    if (A == R) /* `node out` of the Raft leader would hand that office on in the middle of it */
+        A = server_of(v.rep[server_of(v.rep[0].node) == R].node);
+    for (int i = 0; i < 4; i++)
+        if (i != A && rep_index(&v, i) >= 0)
+            C = i;
+    tsdb_sid id = last_put(server_of(v.leader), me);
+    await_isr(R, "plant", 2, 20000, "both copies in the ISR");
+    move_hold_set(1);
+    last_node_op(R, op, A, want);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(R, "plant", &v) && v.nrep == 3 && v.nisr == 3)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: no third copy in the ISR of plant 60 s after node %s of server %d", me, op, A);
+    }
+    for (int i = 0; i < 4; i++)
+        if (i != A && i != C && rep_index(&v, i) >= 0)
+            B = i;
+    int D = third ? C : B;
+    uint64_t rid = rep_of(&v, D)->rid;
+    last_damage(D, me);
+    move_hold_set(0);
+    last_moved(R, A, 2, D, rid, id, me); /* THE CHECK */
+    move_dir_gone(A);
+    stop_all();
+    printf("  node %s of server %d with the %s copy, on server %d, damaged: reset, and the move ended with two good "
+           "copies\n", op, A, third ? "third" : "new", D);
+}
+
+/* movedrainmin: mutant healuponly */
+static void scen_movedrainmin(void) { last_two("movedrainmin", "drain", "draining", 0); }
+static void scen_movedrainthird(void) { last_two("movedrainthird", "drain", "draining", 1); }
+static void scen_moveoutmin(void) { last_two("moveoutmin", "out", "marked out", 0); }
+
+/* movecancelmin: plant has two copies and min_isr 2; A's moves to B, B joined with a good copy, and the server of the
+ * other member C dies for good. The operator cancels. Without B the ISR would be A alone, and every write refused until
+ * C's copy has a new home: B stays, writes go on, STATUS says why the cancel waits. C comes back: the cancel ends.
+ * Mutant movecancelsmall. movecancelforce: C never comes back, and STATUS names the operator's way out, `--cancel
+ * --force`: B leaves all the same, and C's copy gets its new home. */
+static void cancel_min(const char *me, int force)
+{
+    struct meta_volume v;
+    char want[200];
+    scenario(me);
+    init_min_isr = 2;
+    init_rebuild_after_s = 6;
+    init_failstop_out_s = 2;
+    init_out_guard_pct = 60; /* one of four servers dies: no mass failure */
+    last_up(4, 2, "vol_trace=1", &v);
+    int R = leader_of(0), A = server_of(v.leader), B = -1, C = -1;
+    if (rep_index(&v, R) >= 0) /* C can die without the Raft leader, which knows of the cancel */
+        A = R;
+    for (int i = 0; i < 4; i++)
+        if (i != A && rep_index(&v, i) >= 0)
+            C = i;
+        else if (i != A && i != R)
+            B = i;
+    tsdb_sid id = last_put(server_of(v.leader), me);
+    await_isr(R, "plant", 2, 20000, "both copies in the ISR");
+    move_hold_set(1);
+    move_op(R, A, B, 0, "proposed");
+    struct mv_watch x = {.a = ids[A], .b = ids[B]};
+    await_joined(A, &x, 60000);
+    stop(C, SIGKILL);
+    struct state_want out = {ids[C], META_OUT, 0};
+    await_view(A, p_member_state, &out, "the dead server OUT");
+    await_isr(A, "plant", 2, 20000, "the dead server's copy out of the ISR");
+    move_op(R, A, B, 1, "cancelling");
+    move_hold_set(0);
+    snprintf(want, sizeof want, ", waits: node %" PRIu32 "'s copy stays, without it the ISR has 1 member and it must "
+             "keep 2", ids[B]);
+    int said = 0;
+    struct mvt last;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 6000; usleep(50000)) { /* THE CHECK: 6 rounds of the move's steps */
+        last_epoch(A, &last);
+        if (last.nisr < 2)
+            die("%s: the cancel left an ISR of %" PRIu32 ", below min_isr 2: no write is taken", me, last.nisr);
+        said |= last_says(A, want, "volume move --cancel --force");
+        int r = leader_of(A);
+        if (r >= 0 && r != R) /* an election: the new Raft leader does not know of the cancel */
+            move_op(R = r, A, B, 1, "cancelling");
+    }
+    if (!said)
+        die("%s: STATUS does not say why the cancel waits", me);
+    int L = server_of(last.leader);
+    tsdbc *c = client(L);
+    int64_t t = 1000;
+    set_write(c, rep_series(c, rep_names[0], "plant", 30000), &t, 3, 1);
+    tsdbc_close(c);
+    if (force) {
+        char p0[META_ADDR_MAX], args[PATH_MAX + 256], text[16384];
+        peer_of(R, p0, sizeof p0);
+        snprintf(args, sizeof args, "cluster volume move %s 1 --log --from %" PRIu32 " --to %" PRIu32 " --cancel --force "
+                 "--secret-file %s", p0, ids[A], ids[B], secret_path);
+        if (cli_run(args, NULL, text, sizeof text) != 0 || !strstr(text, "cancelling"))
+            die("%s: volume move --cancel --force failed:\n%s", me, text);
+    } else {
+        start(C);
+    }
+    await_move(A, &x, 1, 60000, force ? "the forced cancel" : "the cancel once the third server is back");
+    for (uint64_t t0 = now_ms();; usleep(50000)) { /* two copies again: A's, and C's own or its new home's */
+        if (vol_rec(R, "plant", &v) && v.nrep == 2 && v.nisr == 2 && rep_index(&v, A) >= 0 &&
+            (rep_index(&v, C) >= 0) == !force)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after the cancel plant has %" PRIu32 " members and an ISR of %" PRIu32, me, v.nrep, v.nisr);
+    }
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+    stop_all();
+    printf("  the cancel waited, with writes, while server %d was dead, and removed server %d's copy when %s\n", C, B,
+           force ? "it was forced" : "it was back");
+}
+
+static void scen_movecancelmin(void) { cancel_min("movecancelmin", 0); }
+static void scen_movecancelforce(void) { cancel_min("movecancelforce", 1); }
+
+/* First epoch > after in server w's voltrace where `node` led plant, or 0 if never. */
+static uint64_t trace_led_after(int w, uint64_t after, uint32_t node)
+{
+    char p[PATH_MAX + 96];
+    server_dir(w, p, sizeof p);
+    strcat(p, "/state/voltrace");
+    FILE *f = fopen(p, "r");
+    if (!f)
+        return 0;
+    char ln[1100];
+    struct mvt t;
+    uint64_t ep = 0;
+    while (fgets(ln, sizeof ln, f)) {
+        if (mvt_parse(ln, &t) && t.epoch > after && t.leader == node) {
+            ep = t.epoch;
+            break;
+        }
+    }
+    fclose(f);
+    return ep;
+}
+
+/* moveresumeleave / moveresume1 (Specular's D-47, first way): a move from L to X joined and transferred to X, then was
+ * cancelled (X transferred back to L), and L received DROP_MEMBER(X) with the ISR shrink held (holdisr) when the Raft
+ * leader died. The next Raft leader resumes the move forwards while X is still in the ISR (m->joined = 1), then L's
+ * in-flight shrink takes X out of the ISR while L still keeps X leaving. With 3 copies (moveresumeleave) the move
+ * transfers leadership to a third good ISR member (mutant movetargetfixed); with 1 copy (moveresume1) no third ISR
+ * member exists, so the move's transfer wait sends DROP_MEMBER(0) to clear the stale leave (mutant movetransferkeepleave). */
+static void move_resume_leave(const char *me, uint32_t copies)
+{
+    scenario(me);
+    int nserv = copies == 1 ? 3 : 5;
+    move_env(1);
+    for (int i = 0; i < nserv; i++) {
+        envs[i] = "vol_trace=1,hold_isr_file=1,lose_ready_file=1";
+        penv[i] = move_penv;
+        start(i);
+    }
+    set_cenv = NULL;
+    init_cluster(0, 600);
+    for (int i = 1; i < nserv; i++)
+        node_add(0, i);
+    unsigned want_v = (unsigned)nserv;
+    await_view(0, p_voters, &want_v, nserv == 5 ? "five voters" : "three voters");
+    uint32_t num;
+    int rc = vol_add(0, "plant", copies, &num);
+    if (rc != 0 || num != 1)
+        die("%s: volume add plant: %s, number %" PRIu32, me, cluster_strerror(rc), num);
+    struct meta_volume v;
+    await_led(0, "plant", copies, 30000, &v);
+    int R = leader_of(0);
+    if (rep_index(&v, R) >= 0) { /* move R's copy aside so killing R leaves all copies and spare X alive */
+        int spare = -1;
+        for (int i = 0; i < nserv; i++)
+            if (i != R && rep_index(&v, i) < 0) {
+                spare = i;
+                break;
+            }
+        if (spare < 0)
+            die("%s: no spare server to move Raft leader %d's copy to", me, R);
+        move_op(R, R, spare, 0, "proposed");
+        for (uint64_t t0 = now_ms();; usleep(50000)) {
+            if (vol_rec(R, "plant", &v) && !rep_of(&v, R) && v.nrep == copies && v.nisr == copies)
+                break;
+            if (now_ms() - t0 > 60000)
+                die("%s: setup move off Raft leader %d did not finish", me, R);
+        }
+    }
+    int L = server_of(v.rep[0].node), X = -1;
+    for (int i = 0; i < nserv; i++)
+        if (i != R && rep_index(&v, i) < 0) {
+            X = i;
+            break;
+        }
+    if (X < 0)
+        die("%s: no spare server besides Raft leader %d", me, R);
+    if (v.leader != ids[L]) {
+        char why[256] = "";
+        if (tr_transfer(1, ids[L], why, sizeof why) != 0)
+            die("%s: setup transfer to rep[0] server %d failed: %s", me, L, why);
+        for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[L]; usleep(50000))
+            if (now_ms() - t0 > 20000)
+                die("%s: server %d did not take lead", me, L);
+    }
+    tsdb_sid id = last_put(L, me);
+    move_hold_set(1);
+    move_op(R, L, X, 0, "proposed");
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[X] || v.nisr != copies + 1; usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("%s: server %d did not join and lead (nisr %" PRIu32 ", leader %d)", me, X, v.nisr, server_of(v.leader));
+    move_op(R, L, X, 1, "cancelling");
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[L] || v.nisr != copies + 1; usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("%s: cancel did not return lead to server %d", me, L);
+    state_flag(R, "holdisr", 1);
+    int pre_leave = log_count(L, "leaves: the ISR without it once it keeps");
+    move_hold_set(0);
+    await_log_count(L, "leaves: the ISR without it once it keeps", pre_leave + 1, 20000);
+    int pre_joined[5] = {0};
+    for (int i = 0; i < nserv; i++)
+        if (i != R) {
+            pre_joined[i] = log_count(i, "joined the ISR");
+            state_flag(i, "holdisr", 1);
+            state_flag(i, "loseready", 1);
+        }
+    stop(R, SIGKILL);
+    int W;
+    for (uint64_t t0 = now_ms(); (W = leader_of(L)) < 0 || W == R; usleep(50000))
+        if (now_ms() - t0 > 30000)
+            die("%s: no new Raft leader 30 s after kill of server %d", me, R);
+    /* Wait until W's cmove_duty sees X in the ISR (m->joined = 1) before letting L's stale shrink commit. */
+    await_log_count(W, "joined the ISR", pre_joined[W] + 1, 20000);
+    for (int i = 0; i < nserv; i++)
+        if (i != R)
+            state_flag(i, "holdisr", 0);
+    for (uint64_t t0 = now_ms(); !vol_rec(W, "plant", &v) || meta_volume_in_isr(&v, ids[X]); usleep(50000))
+        if (now_ms() - t0 > 30000)
+            die("%s: server %d did not leave the ISR on the stale cancel order", me, X);
+    /* Keep loseready until any transfer started before X left the ISR has timed out without fencing L. */
+    await_log(W, "timed out: no READY", 10000, "the pre-shrink transfer did not time out while loseready was set");
+    for (int i = 0; i < nserv; i++)
+        if (i != R)
+            state_flag(i, "loseready", 0);
+    for (uint64_t t0 = now_ms();; usleep(50000)) { /* THE CHECK */
+        if (vol_rec(W, "plant", &v) && !rep_of(&v, L) && rep_of(&v, X) && v.nrep == copies && v.nisr == copies)
+            break;
+        if (now_ms() - t0 > 30000)
+            die("%s: 30 s after server %d left the ISR the resumed move has not ended (%" PRIu32 " members, ISR of %"
+                PRIu32 ", led by server %d)", me, X, v.nrep, v.nisr, server_of(v.leader));
+    }
+    move_dir_gone(L);
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+    stop_all();
+    printf("  resumed %" PRIu32 "-copy move from %d to %d finished after stale cancel order dropped %d from ISR (new Raft "
+           "leader %d)\n", copies, L, X, X, W);
+}
+
+static void scen_moveresumeleave(void) { move_resume_leave("moveresumeleave", 3); }
+static void scen_moveresume1(void) { move_resume_leave("moveresume1", 1); }
+
+/* movecancelleave (Specular's D-47, second way): L moves to X, X leads and receives DROP_MEMBER(L) while holdisr holds
+ * the ISR shrink. Operator cancels: (1) cmove_admin immediately sends DROP_MEMBER(0) so X clears r->leave even before
+ * holdisr lifts; (2) when L leaves ISR on the already-queued ISR_REQ (and is paused so it stays out), a second --cancel
+ * is still accepted (not refused with "too late: the old member has left the ISR"); (3) once L resumes and loseready
+ * lifts, the cancel finishes cleanly with every row intact. */
+static void scen_movecancelleave(void)
+{
+    const char *me = "movecancelleave";
+    scenario(me);
+    move_env(1);
+    for (int i = 0; i < 4; i++) {
+        envs[i] = "vol_trace=1,hold_isr_file=1,lose_ready_file=1";
+        penv[i] = move_penv;
+        start(i);
+    }
+    set_cenv = NULL;
+    init_cluster(0, 600);
+    for (int i = 1; i < 4; i++)
+        node_add(0, i);
+    unsigned three = 3;
+    await_view(0, p_voters_any, &three, "three voters");
+    uint32_t num;
+    int rc = vol_add(0, "plant", 3, &num);
+    if (rc != 0 || num != 1)
+        die("%s: volume add plant: %s, number %" PRIu32, me, cluster_strerror(rc), num);
+    struct meta_volume v;
+    await_led(0, "plant", 3, 30000, &v);
+    int L = server_of(v.rep[0].node), X = -1;
+    for (int i = 0; i < 4; i++)
+        if (rep_index(&v, i) < 0)
+            X = i;
+    if (X < 0)
+        die("%s: no spare server", me);
+    int R = leader_of(0);
+    if (R == L) { /* L will be paused briefly so it stays out of ISR during the second cancel */
+        pause_server(L, 1);
+        for (uint64_t t0 = now_ms(); (R = leader_of(X)) == L || R < 0; usleep(50000))
+            if (now_ms() - t0 > 30000)
+                die("%s: no Raft leader other than server %d", me, L);
+        pause_server(L, 0);
+        struct state_want up = {ids[L], META_UP, 0};
+        await_view(R, p_member_state, &up, "server L UP again");
+        await_isr(R, "plant", 3, 20000, "all three copies back in ISR");
+        await_led(R, "plant", 3, 30000, &v);
+    }
+    if (v.leader != ids[L]) {
+        char why[256] = "";
+        if (tr_transfer(1, ids[L], why, sizeof why) != 0)
+            die("%s: setup transfer to rep[0] server %d failed: %s", me, L, why);
+        for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[L]; usleep(50000))
+            if (now_ms() - t0 > 20000)
+                die("%s: server %d did not take lead", me, L);
+    }
+    tsdb_sid id = last_put(L, me);
+    move_hold_set(1);
+    move_op(R, L, X, 0, "proposed");
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[X] || v.nisr != 4; usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("%s: server %d did not join and lead", me, X);
+    state_flag(R, "holdisr", 1);
+    move_hold_set(0);
+    await_log_count(X, "leaves: the ISR without it once it keeps", 1, 20000);
+    state_flag(R, "loseready", 1);
+    move_op(R, L, X, 1, "cancelling");
+    /* Check 1: cancel immediately sent DROP_MEMBER(0) to X while holdisr still held the shrink */
+    await_log(X, "no longer leaves", 10000, "movecancelleave: the cancel did not take back the volume leader's order to leave");
+    /* Check 2: L leaves ISR on X's queued shrink; while L is out of ISR (paused), a second --cancel must be accepted */
+    pause_server(L, 1);
+    state_flag(R, "holdisr", 0);
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || meta_volume_in_isr(&v, ids[L]); usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: server %d did not leave the ISR on the queued shrink", me, L);
+    move_op(R, L, X, 1, "cancelling");
+    pause_server(L, 0);
+    state_flag(R, "loseready", 0);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(R, "plant", &v) && !rep_of(&v, X) && rep_of(&v, L) && v.nrep == 3 && v.nisr == 3)
+            break;
+        if (now_ms() - t0 > 30000)
+            die("%s: 30 s after the cancel the move has not ended (%" PRIu32 " members, ISR of %" PRIu32 ", led by server %d)",
+                me, v.nrep, v.nisr, server_of(v.leader));
+    }
+    move_dir_gone(X);
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+    stop_all();
+    printf("  cancel cleared leader %d's leave order immediately, accepted a repeat cancel while %d was out of ISR, and "
+           "finished cleanly\n", X, L);
+}
+
+/* moveleadflap (Specular's D-48, first way): L (rep[0]) moves to X; X joins and leads, third copy C is down so L stays
+ * in ISR, and X is found damaged. Healing must transfer leadership directly X -> D (avoiding leaving member L; mutant
+ * healpickout) and never bounce back to damaged X. Once C returns, L is removed and damaged X is reset and rebuilt. */
+static void scen_moveleadflap(void)
+{
+    const char *me = "moveleadflap";
+    struct meta_volume v;
+    scenario(me);
+    last_up(4, 3, "vol_trace=1,heal_cooldown_ms=500", &v);
+    int R = leader_of(0), L = server_of(v.rep[0].node), X = -1, C = -1, D = -1;
+    for (int i = 0; i < 4; i++)
+        if (rep_index(&v, i) < 0)
+            X = i;
+        else if (i != L) {
+            if (C < 0 && i != R)
+                C = i;
+            else
+                D = i;
+        }
+    if (X < 0 || C < 0 || D < 0)
+        die("%s: could not assign L/C/D/X", me);
+    if (v.leader != ids[L]) {
+        char why[256] = "";
+        if (tr_transfer(1, ids[L], why, sizeof why) != 0)
+            die("%s: setup transfer to rep[0] server %d failed: %s", me, L, why);
+    }
+    tsdb_sid id = last_put(L, me);
+    move_hold_set(1);
+    move_op(R, L, X, 0, "proposed");
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[X] || v.nisr != 4; usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("%s: server %d did not join and lead", me, X);
+    stop(C, SIGKILL);
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || meta_volume_in_isr(&v, ids[C]); usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: dead server %d did not leave the ISR", me, C);
+    uint64_t rid_x = rep_of(&v, X)->rid, e0 = v.epoch;
+    last_damage(X, me);
+    for (uint64_t t0 = now_ms(); vol_health_in_status(R, ids[X], 1) != CL_HEALTH_DAMAGED; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: Raft leader does not hear that server %d is damaged", me, X);
+    move_hold_set(0);
+    /* THE CHECK: leadership goes directly X -> D (never through leaving member L and never back to damaged X) */
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[D]; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: damaged leader %d did not hand over to healthy non-leaving server %d (leader %d)", me, X, D,
+                server_of(v.leader));
+    usleep(4000000);
+    uint64_t ep = trace_led_after(D, e0, ids[L]);
+    if (ep)
+        die("%s: the healing handed the lead to the leaving member on server %d (epoch %" PRIu64 ")", me, L, ep);
+    ep = trace_led_after(D, e0, ids[X]);
+    if (ep)
+        die("%s: the lead went back to the damaged copy on server %d (epoch %" PRIu64 ")", me, X, ep);
+    start(C);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(R, "plant", &v)) {
+            const struct meta_replica *rx = rep_of(&v, X);
+            if (!rep_of(&v, L) && rx && rx->rid != rid_x && v.nrep == 3 && v.nisr == 3)
+                break;
+        }
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after server %d returned the move and heal have not finished (%" PRIu32 " members, ISR of %"
+                PRIu32 ")", me, C, v.nrep, v.nisr);
+    }
+    move_dir_gone(L);
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+    stop_all();
+    printf("  damaged leader %d handed directly to %d (skipping leaving %d), no flapping, then healed and finished\n", X, D,
+           L);
+}
+
+/* moveprefflap (Specular's D-48, second way): A (rep[1]) moves to X while preferred leader L (rep[0]) is damaged and
+ * third copy C is down. Part (a): damaged L leads -> healing transfers directly L -> X (avoiding leaving A; mutant
+ * healpickout). Part (b): leaving A leads while L is damaged -> move transfers A -> X (avoiding damaged rep[0] L;
+ * mutant movetransferdamaged). Once C returns, A is removed and damaged L is reset and rebuilt. */
+static void scen_moveprefflap(void)
+{
+    const char *me = "moveprefflap";
+    struct meta_volume v;
+    scenario(me);
+    last_up(4, 3, "vol_trace=1,heal_cooldown_ms=500", &v);
+    int R = leader_of(0), L = server_of(v.rep[0].node), X = -1, A = -1, C = -1;
+    for (int i = 0; i < 4; i++)
+        if (rep_index(&v, i) < 0)
+            X = i;
+        else if (i != L) {
+            if (C < 0 && i != R)
+                C = i;
+            else
+                A = i;
+        }
+    if (X < 0 || A < 0 || C < 0)
+        die("%s: could not assign L/A/C/X", me);
+    if (v.leader != ids[L]) {
+        char why[256] = "";
+        if (tr_transfer(1, ids[L], why, sizeof why) != 0)
+            die("%s: setup transfer to rep[0] server %d failed: %s", me, L, why);
+    }
+    tsdb_sid id = last_put(L, me);
+    move_hold_set(1);
+    move_op(R, A, X, 0, "proposed");
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.nisr != 4; usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("%s: server %d did not join the ISR", me, X);
+    stop(C, SIGKILL);
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || meta_volume_in_isr(&v, ids[C]); usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: dead server %d did not leave the ISR", me, C);
+    uint64_t rid_l = rep_of(&v, L)->rid, e0 = v.epoch;
+    if (v.leader != ids[L])
+        die("%s: server %d no longer leads before damage", me, L);
+    last_damage(L, me);
+    for (uint64_t t0 = now_ms(); vol_health_in_status(R, ids[L], 1) != CL_HEALTH_DAMAGED; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: Raft leader does not hear that server %d is damaged", me, L);
+    move_hold_set(0);
+    /* Part (a): damaged preferred leader L hands directly to X, never through leaving member A */
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.leader != ids[X]; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: damaged preferred leader %d did not hand over to server %d (leader %d)", me, L, X,
+                server_of(v.leader));
+    usleep(4000000);
+    uint64_t ep = trace_led_after(X, e0, ids[A]);
+    if (ep)
+        die("%s: the healing handed the lead to the leaving member on server %d (epoch %" PRIu64 ")", me, A, ep);
+    ep = trace_led_after(X, e0, ids[L]);
+    if (ep)
+        die("%s: the lead went back to the damaged preferred leader on server %d (epoch %" PRIu64 ")", me, L, ep);
+    /* Part (b): leaving member A leads while preferred leader L is damaged -> move hands A -> X, never A -> L */
+    if (!vol_rec(R, "plant", &v))
+        die("%s: no record of plant before part (b)", me);
+    uint64_t e_pre = v.epoch;
+    char why[256] = "";
+    if (tr_transfer(1, ids[A], why, sizeof why) != 0)
+        die("%s: part (b) transfer to leaving server %d failed: %s", me, A, why);
+    uint64_t e1 = 0;
+    for (uint64_t t0 = now_ms(); !(e1 = trace_led_after(X, e_pre, ids[A])); usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: voltrace did not record server %d leading after transfer", me, A);
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.epoch <= e1 || v.leader != ids[X]; usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: leaving server %d did not hand over to server %d (epoch %" PRIu64 ", leader %d)", me, A, X, v.epoch,
+                server_of(v.leader));
+    usleep(4000000);
+    ep = trace_led_after(X, e1, ids[L]);
+    if (ep)
+        die("%s: the move handed the lead to the damaged preferred leader on server %d (epoch %" PRIu64 ")", me, L, ep);
+    start(C);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(R, "plant", &v)) {
+            const struct meta_replica *rl = rep_of(&v, L);
+            if (!rep_of(&v, A) && rl && rl->rid != rid_l && v.nrep == 3 && v.nisr == 3)
+                break;
+        }
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after server %d returned the move and heal have not finished (%" PRIu32 " members, ISR of %"
+                PRIu32 ")", me, C, v.nrep, v.nisr);
+    }
+    move_dir_gone(A);
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+    stop_all();
+    printf("  damaged preferred leader %d handed directly to %d (skipping leaving %d), and move off %d skipped damaged %d\n",
+           L, X, A, A, L);
+}
+
+/* moveresetleave: a move A -> X started by this Raft leader (m->mine = 1) sends DROP_MEMBER(A) to leader C while third
+ * copy D is down (so A stays in ISR, held by leave_min = 3). X then stops, leaves ISR, and is reset (REPLICA_RESET).
+ * Because A's rid did not change, repl_reconfig keeps r->leave = A on C. Clearing m->mine on reset lets ST_CATCHUP send
+ * DROP_MEMBER(0) so C clears r->leave = A while X refills (mutant moveresetkeepleave). */
+static void scen_moveresetleave(void)
+{
+    const char *me = "moveresetleave";
+    scenario(me);
+    move_env(1);
+    for (int i = 0; i < 5; i++) {
+        envs[i] = "vol_trace=1";
+        penv[i] = move_penv;
+        start(i);
+    }
+    set_cenv = NULL;
+    init_cluster(0, 600);
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    unsigned five = 5;
+    await_view(0, p_voters, &five, "five voters");
+    uint32_t num;
+    int rc = vol_add(0, "plant", 3, &num);
+    if (rc != 0 || num != 1)
+        die("%s: volume add plant: %s, number %" PRIu32, me, cluster_strerror(rc), num);
+    struct meta_volume v;
+    await_led(0, "plant", 3, 30000, &v);
+    int R = leader_of(0), C = server_of(v.leader), A = -1, D = -1, X = -1;
+    for (int i = 0; i < 5; i++) {
+        if (rep_index(&v, i) < 0) {
+            if (X < 0 && i != R)
+                X = i;
+        } else if (i != C) {
+            if (D < 0 && i != R)
+                D = i;
+            else
+                A = i;
+        }
+    }
+    if (A < 0 || D < 0 || X < 0)
+        die("%s: could not assign C/A/D/X", me);
+    tsdb_sid id = last_put(C, me);
+    move_hold_set(1);
+    move_op(R, A, X, 0, "proposed");
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || v.nisr != 4; usleep(50000))
+        if (now_ms() - t0 > 60000)
+            die("%s: server %d did not join the ISR", me, X);
+    stop(D, SIGKILL);
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || meta_volume_in_isr(&v, ids[D]); usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: dead server %d did not leave the ISR", me, D);
+    move_hold_set(0);
+    await_log_count(C, "leaves: the ISR without it once it keeps", 1, 20000);
+    stop(X, SIGKILL);
+    for (uint64_t t0 = now_ms(); !vol_rec(R, "plant", &v) || meta_volume_in_isr(&v, ids[X]); usleep(50000))
+        if (now_ms() - t0 > 20000)
+            die("%s: dead server %d did not leave the ISR", me, X);
+    char paddr[META_ADDR_MAX + 1], args[PATH_MAX + 256], out[16384];
+    peer_of(R, paddr, sizeof paddr);
+    snprintf(args, sizeof args, "cluster replica reset %s 1 %" PRIu32 " --secret-file %s", paddr, ids[X], secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0)
+        die("%s: replica reset of server %d failed:\n%s", me, X, out);
+    /* THE CHECK: resetting X returns this Raft leader's own move to ST_CATCHUP, which must clear C's r->leave = A */
+    await_log(C, "no longer leaves", 10000,
+              "moveresetleave: resetting the new copy did not clear the volume leader's leave order");
+    start(X);
+    start(D);
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(R, "plant", &v) && !rep_of(&v, A) && rep_of(&v, X) && v.nrep == 3 && v.nisr == 3)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("%s: 60 s after servers %d and %d returned the move has not ended (%" PRIu32 " members, ISR of %" PRIu32
+                ")", me, X, D, v.nrep, v.nisr);
+    }
+    move_dir_gone(A);
+    for (uint32_t k = 0; k < v.nrep; k++)
+        last_check(server_of(v.rep[k].node), id, me);
+    stop_all();
+    printf("  resetting %d cleared leader %d's stale leave order for %d during catch-up, and the move finished\n", X, C, A);
 }
 
 /* R14 (r14-settings, D25): live cluster settings via `tsdb cluster settings show|set`, settings_version CAS,
@@ -38709,8 +44644,7 @@ static void scen_settings(void)
     await_isr(0, "svol", 3, 20000, "svol 3/3 ISR");
 
     struct meta_volume mv;
-    if (!vol_rec(0, "svol", &mv))
-        die("settings: missing svol record");
+    await_led(0, "svol", 3, 30000, &mv);
     int L = server_of(mv.leader);
     int R = (L + 1) % 3;
     int P = (L + 2) % 3; /* third live server to target CLI against (may be follower) */
@@ -39220,6 +45154,41 @@ static void scen_diskfill(void)
     await_view(0, p_member_disks, &w0, "diskfill: node 0 disks");
     await_view(0, p_member_disks, &w1, "diskfill: node 1 disks");
     await_view(0, p_member_disks, &w2, "diskfill: node 2 disks");
+
+    /* 0. A volume's log segments: the newest is young data, the older ones are `retained` (kept for the replicas).
+     * Their numbers are hexadecimal; read as decimal, the ones with a letter counted as young. Planted in a set-aside
+     * directory, before the first volume, so that nothing else on the disk is retained. */
+    {
+        char pd[PATH_MAX + 32], pf[PATH_MAX + 96], mb[131072], key[160];
+        static const struct {
+            unsigned seq;
+            int size;
+        } seg[] = {{0x9, 100}, {0xa, 2000}, {0xf, 30000}, {0x10, 400000}};
+        snprintf(pd, sizeof pd, "%s/v9.stale-1", d0b);
+        if (mkdir(pd, 0755) != 0)
+            die("diskfill: mkdir %s: %s", pd, strerror(errno));
+        for (size_t i = 0; i < sizeof seg / sizeof seg[0]; i++) {
+            snprintf(pf, sizeof pf, "%s/wal_%016x.log", pd, seg[i].seq);
+            int fd = open(pf, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+            if (fd < 0 || ftruncate(fd, seg[i].size) != 0 || close(fd) != 0)
+                die("diskfill: %s: %s", pf, strerror(errno));
+        }
+        snprintf(key, sizeof key, "\ntsdb_disk_bytes{store=\"%s\",class=\"nvme\",use=\"retained\"} ", hex_b);
+        int64_t kept = -1;
+        for (uint64_t t0 = now_ms(); kept != 32100; usleep(100000)) {
+            metrics_get(mport0, mb, sizeof mb);
+            metrics_find_i64(mb, key, &kept);
+            if (now_ms() - t0 > 10000)
+                die("diskfill: segments 9, a, f and 10 of 100, 2000, 30000 and 400000 bytes: %" PRId64
+                    " bytes counted as retained, not 32100", kept);
+        }
+        for (size_t i = 0; i < sizeof seg / sizeof seg[0]; i++) {
+            snprintf(pf, sizeof pf, "%s/wal_%016x.log", pd, seg[i].seq);
+            unlink(pf);
+        }
+        if (rmdir(pd) != 0)
+            die("diskfill: rmdir %s: %s", pd, strerror(errno));
+    }
 
     /* Create V1 (EC 2+1 under TSDB_EC, else replicas=3) ensuring node 0 holds a replica of V1, then V2 (replicas=3)
      * so node 0 holds V1 on one NVMe disk (full_dir) and V2 on its second NVMe disk (free_dir). */
@@ -40040,15 +46009,9 @@ static void scen_posbalance(void)
                 die("posbalance-ec: twin pbt0: %s", cluster_strerror(rc));
 
         struct meta_volume ev0, ev1, tv0;
-        for (uint64_t t0 = now_ms(); !vol_rec(0, "pbe0", &ev0) || !ev0.leader; usleep(50000))
-            if (now_ms() - t0 > 30000)
-                die("posbalance-ec: pbe0 has no leader");
-        for (uint64_t t0 = now_ms(); !vol_rec(0, "pbe1", &ev1) || !ev1.leader; usleep(50000))
-            if (now_ms() - t0 > 30000)
-                die("posbalance-ec: pbe1 has no leader");
-        for (uint64_t t0 = now_ms(); !vol_rec(0, "pbt0", &tv0) || !tv0.leader; usleep(50000))
-            if (now_ms() - t0 > 30000)
-                die("posbalance-ec: pbt0 has no leader");
+        await_led(0, "pbe0", 0, 60000, &ev0);
+        await_led(0, "pbe1", 0, 60000, &ev1);
+        await_led(0, "pbt0", 0, 60000, &tv0);
         int L0 = server_of(ev0.leader), L1 = server_of(ev1.leader), Lt = server_of(tv0.leader);
         for (uint64_t t0 = now_ms(); !vol_rec(L0, "pbe0", &ev0); usleep(50000))
             if (now_ms() - t0 > 30000)
@@ -40208,7 +46171,10 @@ static void scen_posbalance(void)
         for (uint64_t t0 = now_ms(); (rc = vol_add(0, cvnames[i], 3, &vn)) != 0; usleep(100000))
             if (rc != CLUSTER_ERR_NOTLEADER || now_ms() - t0 > 30000)
                 die("posbalance-cap: vol_add %s: %s", cvnames[i], cluster_strerror(rc));
-        await_isr(0, cvnames[i], 3, 30000, "posbalance-cap full ISR");
+    }
+    for (int i = 0; i < CAP_VOLS; i++) { /* a copy that is out of its ISR pauses the balancer */
+        struct meta_volume cv;
+        await_led(0, cvnames[i], 3, 30000, &cv);
     }
 
     start(3);
@@ -40593,12 +46559,8 @@ static void scen_adopt(void)
         die("adopt: vol_add twin: %s", cluster_strerror(rc));
 
     struct meta_volume mv, mt;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "ad42", &mv) || !mv.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("adopt: no leader for ad42");
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "adtwin", &mt) || !mt.leader; usleep(50000))
-        if (now_ms() - t0 > 30000)
-            die("adopt: no leader for adtwin");
+    await_led(0, "ad42", 0, 60000, &mv);
+    await_led(0, "adtwin", 0, 60000, &mt);
     await_isr(0, "ad42", (int)mv.nrep, 30000, "adopt: ad42 ISR full");
     await_isr(0, "adtwin", (int)mt.nrep, 30000, "adopt: adtwin ISR full");
 
@@ -41103,6 +47065,9 @@ static void scen_adopt(void)
  *       watchers {3, 4}. Write rows, kill & destroy both watchers (Raft keeps 3/3 quorum), run `volume salvage`:
  *       prints whole log group destroyed and the unaccounted positions above the last settled object. */
 #ifdef TSDB_EC
+/* The server that leads `vname` now: the one the record names, once it has said so in its log since its last start. (A
+ * log goes on across restarts, and a server that led epoch E before one can not lead it again: it resigns. Its old line
+ * made the caller send a salvage to a server that was not the leader yet.) */
 static int salvage_leader_of(const char *vname, uint32_t num, int via, struct meta_volume *out)
 {
     for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -41111,7 +47076,7 @@ static int salvage_leader_of(const char *vname, uint32_t num, int via, struct me
             if (s >= 0 && pids[s] > 0 && !stopped[s]) {
                 char lead[96];
                 snprintf(lead, sizeof lead, "volume %" PRIu32 ": leads epoch %" PRIu64 " ", num, out->epoch);
-                if (log_has(s, lead))
+                if (log_count_from(s, lead, log_mark[s]))
                     return s;
             }
         }
@@ -41220,11 +47185,13 @@ static void scen_salvage(void)
         }
         xargs[i] = xa[i];
         snprintf(penv_buf[i], sizeof penv_buf[i],
-                 "TSDB_SETTLE_HOLD=%s TSDB_ECGC_TEST=poll_ms=200,lifetime_s=0", hold_path);
+                 "TSDB_SETTLE_HOLD=%s TSDB_ECGC_TEST=poll_ms=200,lifetime_s=0 TSDB_REPLD_TEST=synchold", hold_path);
         penv[i] = penv_buf[i];
         start(i);
     }
+    init_isr_lag_ms = 60000; /* step 11: the silent replica stays in the ISR until the leader has stopped */
     init_cluster(0, 600);
+    init_isr_lag_ms = 0;
     for (int i = 1; i < 4; i++)
         node_add(0, i);
     unsigned three = 3;
@@ -41315,6 +47282,41 @@ static void scen_salvage(void)
     int settled_ec = salvage_ec_parts(sv_nvme[L], num);
     printf("  phase 1: settled %d full-width 2+1 .ec parts (%d chunks on 3 stores)\n", settled_ec,
            salvage_chunks(sv_hdd, 4, num));
+
+    /* sv21b, of the same servers, with one old day: for step 11 */
+    uint32_t numb = 0;
+    for (uint64_t t0 = now_ms(); (rc = vol_add_ec(0, "sv21b", 0, 2, 1, &numb, etxt, sizeof etxt)) != 0; usleep(100000))
+        if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+            die("salvage: ec=2+1 add sv21b: %s (%s)", cluster_strerror(rc), etxt);
+    struct meta_volume evb;
+    int Lb = salvage_leader_of("sv21b", numb, 0, &evb);
+    await_isr(0, "sv21b", 2, 30000, "sv21b ISR=2");
+    if (evb.nrep != 2)
+        die("salvage: sv21b has %u log replicas, wanted 2", evb.nrep);
+    tsdbc_close(c);
+    c = client(Lb);
+    tsdbc_set_retry(c, 30000);
+    tsdb_sid s_b = ecb_series(c, "sv.b", "sv21b");
+    for (size_t j = 0; j < NROWS; j++)
+        tsbuf[j] = day0 + (int64_t)j * 1000LL; /* the values: day 1's */
+    for (size_t off = 0; off < NROWS; off += 2000) {
+        if (off == NROWS / 2)
+            usleep(400000); /* two flushes, as above */
+        size_t cnt = NROWS - off < 2000 ? NROWS - off : 2000;
+        if ((rc = tsdbc_insert_series(c, s_b, tsbuf + off, vbuf + off, cnt)) != 0)
+            die("salvage: insert into sv21b: %s", ers(rc));
+    }
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        int ec0 = salvage_ec_parts(sv_nvme[R0], numb), ec1 = salvage_ec_parts(sv_nvme[R1], numb);
+        if (ec0 >= 1 && ec1 >= 1 && salvage_live_parts(sv_nvme[R0], numb) == 0 &&
+            salvage_live_parts(sv_nvme[R1], numb) == 0 && salvage_chunks(sv_hdd, 4, numb) == ec0 * 3)
+            break;
+        if (now_ms() - t0 > 120000)
+            die("salvage: sv21b did not settle in 120 s (ec=%d/%d)", ec0, ec1);
+    }
+    tsdbc_close(c);
+    c = client(L);
+    tsdbc_set_retry(c, 30000);
 
     /* Hold further settles, then write young data into a fresh partition (stays as unsettled .part / WAL). */
     touch_file(hold_path);
@@ -41590,6 +47592,48 @@ static void scen_salvage(void)
     free(vbuf);
     printf("  after salvage + GC + restart: lost keys gone on all members, young + new writes intact (ok)\n");
 
+    /* 11. A stop of the leader while a salvage waits for a silent replica (its syncs are held; isr_lag_ms keeps it in the
+     * ISR for a minute): the marker is in the log and can not reach its commit point. The stop waits for the salvage, and
+     * nothing would end that wait once the cluster thread is gone: the server hung on SIGTERM for as long as the replica
+     * was silent (repld_end_waits; mutant TSDB_CVOL_MUTANT=salvagestop). The operator is told that the outcome is
+     * unknown, never "dropped". (A salvage that is committed but not answered, below min_isr: test_eccold salvage; here
+     * min_isr is 1.) */
+    await_isr(R0, "sv21b", 2, 60000, "sv21b ISR=2 before its salvage");
+    Lb = salvage_leader_of("sv21b", numb, R0, &evb);
+    int Fb = Lb == R0 ? R1 : R0;
+    if (salvage_ec_parts(sv_nvme[Lb], numb) < 1)
+        die("salvage: sv21b lost its settled part before its salvage");
+    char synchold[PATH_MAX + 160], pb[META_ADDR_MAX], marked[64];
+    snprintf(synchold, sizeof synchold, "%s/synchold", sv_nvme[Fb]);
+    touch_file(synchold);
+    peer_of(Lb, pb, sizeof pb);
+    snprintf(args, sizeof args, "cluster volume salvage %s sv21b --secret-file %s", pb, secret_path);
+    FILE *cf = cli_start(args);
+    snprintf(marked, sizeof marked, "/v%" PRIu32 ": salvage: the drop of ", numb); /* sv21's salvage has such a line too */
+    await_log(Lb, marked, 30000, "sv21b's salvage in the log");
+    struct pollfd cp = {.fd = fileno(cf), .events = POLLIN};
+    if (poll(&cp, 1, 500) != 0) {
+        size_t k = fread(out, 1, sizeof out - 1, cf);
+        out[k] = '\0';
+        die("salvage: the operator was answered before the replica had the drop: %s", out);
+    }
+    if (salvage_ec_parts(sv_nvme[Lb], numb) < 1)
+        die("salvage: sv21b's part was dropped before the replica had the marker");
+    signal_child(pids[Lb], SIGTERM);
+    int wst = 0;
+    pid_t wp = 0;
+    for (uint64_t t0 = now_ms(); (wp = waitpid(pids[Lb], &wst, WNOHANG)) == 0; usleep(20000))
+        if (now_ms() - t0 > 30000) /* THE CHECK: below isr_lag_ms */
+            die("salvage: server %d does not stop: its salvage still waits for the silent replica", Lb);
+    if (wp != pids[Lb] || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0)
+        die("salvage: server %d did not stop cleanly on SIGTERM (status 0x%x)", Lb, wst);
+    pids[Lb] = 0;
+    if (cli_finish(cf, out, sizeof out) == 0 || strstr(out, "dropped"))
+        die("salvage: the operator was told that sv21b's salvage succeeded: %s", out);
+    if (unlink(synchold) != 0)
+        die("unlink %s", synchold);
+    printf("  a salvage that waits for a silent replica: the leader stops, the operator is not told \"dropped\" (ok)\n");
+
     /* Phase 2: whole log group destroyed (5 nodes: 3 voters 0..2 hdd-only, 2 watchers 3..4 nvme+hdd; log group of 2+1
      * lands on {3, 4}; destroy both -> Raft keeps 3/3 quorum -> volume salvage reports unaccounted log positions). */
     scenario("salvage_p2");
@@ -41732,7 +47776,7 @@ static void scen_salvage(void)
         xargs[i] = xa3[i];
         snprintf(penv3[i], sizeof penv3[i],
                  "TSDB_SETTLE_HOLD=%s TSDB_ECGC_TEST=poll_ms=200,lifetime_s=0 "
-                 "TSDB_CRASH_AT=salvage-after-marker:1@%s",
+                 "TSDB_CRASH_AT=salvage-after-marker:1@!%s",
                  hold3, ctrig);
         penv[i] = penv3[i];
         start(i);
@@ -44141,7 +50185,11 @@ static void scen_preparequorum(void)
     epoll_after_two = 1;
     for (int i = 0; i < 3; i++)
         start(i);
+    /* 5 s, for the last case: the old leader's heartbeat must still be fresh when its successor is elected (1 to 2 s) */
+    enum { NODE_TIMEOUT_MS = 5000 };
+    init_node_timeout_ms = NODE_TIMEOUT_MS;
     init_cluster(0, 600);
+    init_node_timeout_ms = 0;
     {
         /* One voter: stopping it stops the group, and no voter is down: the refusal says so, never "voter 0". */
         char o1[1024] = {0}, e1[1024] = {0}, pa1[64], id1[32];
@@ -44218,18 +50266,20 @@ static void scen_preparequorum(void)
      * prepared one would leave one of three: from the kill on no reply may say READY (not even for a moment: polled
      * without sleeping) until the old leader is back. The window is the old leader's last heartbeat staying fresh for
      * node_timeout, and only a leader other than the prepared server shows it (the prepared one, elected, hands the
-     * leadership on first): rounds go on, each killing the current leader, until one had another voter win. */
+     * leadership on first): rounds go on, each killing the current leader, until one had another voter win with half
+     * of that time or more left (the first answer to UPGRADE_STATUS, which only a leader gives, says when). */
     int qualified = 0;
     uint64_t k0;
     for (int round = 0; round < 10 && !qualified; round++) {
         int old = rl, cand_led = 0, nread = 0;
         stop(old, SIGKILL);
-        uint64_t next_view = 0;
+        uint64_t next_view = 0, led_ms = UINT64_MAX;
         k0 = now_ms();
-        while (now_ms() - k0 < 6000) {
+        while (now_ms() - k0 < NODE_TIMEOUT_MS + 1000) {
             struct cluster_upgrade_status q;
             if (prep_fetch_upgrade_status(3, &q) == 0) {
-                nread++;
+                if (nread++ == 0)
+                    led_ms = now_ms() - k0;
                 if (q.prepared_node == ids[cand] && q.prepared_ready)
                     die("preparequorum: READY %" PRIu64 " ms after the Raft leader died (2 of 3 voters up)",
                         now_ms() - k0);
@@ -44247,9 +50297,9 @@ static void scen_preparequorum(void)
         }
         if (nread == 0)
             die("preparequorum: no UPGRADE_STATUS answer after the Raft leader died");
-        qualified = !cand_led;
-        printf("  READY is not said with the old Raft leader dead (%d replies, %s)\n", nread,
-               cand_led ? "the prepared server led meanwhile" : "another voter led");
+        qualified = !cand_led && led_ms <= NODE_TIMEOUT_MS / 2;
+        printf("  READY is not said with the old Raft leader dead (%d replies, the first after %" PRIu64 " ms, %s)\n", nread,
+               led_ms, cand_led ? "the prepared server led meanwhile" : "another voter led");
         start(old);
         rl = prep_find_raft_leader(3, 20000);
         await_member_state(rl, ids[old], META_UP, 20000);
@@ -44257,7 +50307,8 @@ static void scen_preparequorum(void)
         rl = prep_find_raft_leader(3, 20000);
     }
     if (!qualified)
-        die("preparequorum: in 10 rounds the prepared server won every election: the failover case did not run");
+        die("preparequorum: in 10 rounds the prepared server won every election, or it took over %d ms: the failover case "
+            "did not run", NODE_TIMEOUT_MS / 2);
     snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[rl]);
     const char *av_c[] = {cli_bin, "cluster", "node", "prepare", pa, cid, "--cancel", "--secret-file", secret_path,
                           NULL};
@@ -44316,8 +50367,7 @@ static void scen_statever(void)
     await_isr(0, "sv", 3, 30000, "sv ISR=3");
 
     struct meta_volume mv;
-    if (!vol_rec(0, "sv", &mv))
-        die("statever: no record of sv");
+    await_led(0, "sv", 3, 30000, &mv);
     int L = server_of(mv.leader);
     if (L < 0 || L > 2)
         die("statever: unexpected leader %u", mv.leader);
@@ -44513,9 +50563,7 @@ static void scen_clock(void)
             die("clock: vol_add_ec cecv (2+1): %s (%s)", cluster_strerror(rc), etxt);
     }
     struct meta_volume mvec;
-    for (uint64_t t0 = now_ms(); !vol_rec(0, "cecv", &mvec) || !mvec.leader; usleep(100000))
-        if (now_ms() - t0 > 20000)
-            die("clock: missing cecv record");
+    await_led(0, "cecv", 0, 60000, &mvec);
     int vec_nonholder = -1;
     for (int i = 0; i < 3; i++) {
         int holds = 0;
@@ -44987,7 +51035,12 @@ static void scen_backup(void)
         if (mports[i] <= 0)
             die("backup: server %d reported no metrics port", i);
     }
+    /* The scenario decides who leads: it kills leaders and hands volumes over, and asks the record for the leader before it
+     * writes there. With one server left leading both volumes (case 2) the balancer hands one back once every member is
+     * up again, which may be just between the question and the write (MOVED in case 4, 2026-12-25). */
+    init_balance_off = 1;
     init_cluster(0, 600);
+    init_balance_off = 0;
     init_node_timeout_ms = 0;
     init_heartbeat_ms = 0;
     init_isr_lag_ms = 0;
@@ -46441,7 +52494,10 @@ static void scen_backup2(void)
         xargs[i] = "--flush-interval-ms 200";
         start(i);
     }
+    /* the scenario decides who leads (its transfers and kills): see scen_backup */
+    init_balance_off = 1;
     init_cluster(0, 600);
+    init_balance_off = 0;
     init_node_timeout_ms = 0;
     init_heartbeat_ms = 0;
     init_isr_lag_ms = 0;
@@ -47533,6 +53589,9 @@ static void scen_restore(void)
         meta_init(&mc);
         if (meta_snapshot_decode(&mc, orig_copy, n_copy) != META_OK || !mc.initialised)
             die("Cluster C meta_snapshot_decode(copy) failed (init=%d)", mc.initialised);
+        if (mc.nmembers < 1 || mc.members[0].id != 1)
+            die("Cluster C unexpected member 0 (n=%" PRIu32 ")", mc.nmembers);
+        mc.members[0].incarnation++; /* match restarted server's incarnation so cprepare_duty does not auto-clear */
         mc.prepared_node = 1;
         mc.prepared_until_ms = 9999999999999ULL;
         memcpy(mc.prepared_triple, mc.triple, sizeof mc.prepared_triple);
@@ -47547,8 +53606,8 @@ static void scen_restore(void)
         free(pbuf);
 
         start(6);
-        await_view(6, p_leader_self, NULL, "Cluster C leader (NODE_PREPARE)");
         peer_of(6, c_peer, sizeof c_peer);
+        await_view(6, p_leader_peer_ready, c_peer, "Cluster C leader (NODE_PREPARE)");
         struct view vc;
         view(6, &vc);
         if (vc.m.prepared_node != 1)
@@ -47578,8 +53637,8 @@ static void scen_restore(void)
         snapv_write(c_snap, orig_snap, n_snap);
         snapv_write(c_copy, orig_copy, n_copy);
         start(6);
-        await_view(6, p_leader_self, NULL, "Cluster C leader (clean)");
         peer_of(6, c_peer, sizeof c_peer);
+        await_view(6, p_leader_peer_ready, c_peer, "Cluster C leader (clean)");
     }
 
     /* (c) Restore Cluster A's replicas=3 backup onto 1-node Cluster C using --redundancy replicas=1 override! */
@@ -48037,11 +54096,13 @@ static void scen_restoreec(void)
          usleep(100000))
         if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
             die("Cluster A add ecvol (4+2): %s (%s)", cluster_strerror(rc), text);
-    await_isr(0, "ecvol", 3, 30000, "Cluster A ecvol ISR 3");
-
+    /* from a leader that leads: through a server that has lost the leadership the writes below are forwarded, and the
+     * oracle's reads answered by its own copy (TSDB_REPLICA_READS=1), which may not have the last of them yet */
+    struct meta_volume va0;
+    await_led(0, "ecvol", 3, 30000, &va0);
     int la = find_vol_leader_idx(0, "ecvol", 0, 7, &vnum_ec);
-    if (la < 0)
-        die("Cluster A ecvol leader not found");
+    if (la < 0 || la != server_of(va0.leader))
+        die("Cluster A ecvol leader not found (server %d, the record names node %" PRIu32 ")", la, va0.leader);
 
     tsdbc *ca = client(la);
     tsdbc_set_retry(ca, 30000);
@@ -48089,12 +54150,15 @@ static void scen_restoreec(void)
             (rc = tsdbc_insert_series_values(ca, sid_cnt, ts_c, &v_cnt, 100)) != 0 ||
             (rc = tsdbc_flush(ca)) != 0)
             die("Cluster A batch %d insert/flush: %s", b, tsdbc_strerror(rc));
+        /* A range delete inside day0, of rows of the first batch, that settles as well: between the batches, so that
+         * the second one's part lies above its tombstones and the two merge. After the last batch it could come behind
+         * the settle of the day: a part of nothing but tombstones above an object is no merge's input and is never
+         * settled (parts without granules are not; a re-encode takes it), so it stayed young for the whole wait. */
+        if (b == 0 && ((rc = tsdbc_delete_range(ca, sid_temp, day0 + 20000LL, day0 + 50000LL)) != 0 ||
+                       (rc = tsdbc_flush(ca)) != 0))
+            die("Cluster A delete_range/flush: %s", tsdbc_strerror(rc));
         usleep(500000);
     }
-    /* Apply a range delete inside settled day0 and flush it so it settles cleanly too. */
-    if ((rc = tsdbc_delete_range(ca, sid_temp, day0 + 20000LL, day0 + 50000LL)) != 0 ||
-        (rc = tsdbc_flush(ca)) != 0)
-        die("Cluster A delete_range/flush: %s", tsdbc_strerror(rc));
 
     /* Wait for day0 & day1 to settle into >= 2 .ec parts with ZERO young .part files left. */
     for (uint64_t t0 = now_ms(); ecb_ec_parts(la, vnum_ec) < 2; usleep(200000))
@@ -49239,6 +55303,129 @@ static void scen_backupconv(void)
         die("backupconv: backup %" PRIu64 " after the conversion: verify %s, %" PRIu64 " objects", id2, tsdb_strerror(rc),
             rep.objects_checked);
     printf("  3. conversion done, backup of the converted volume complete, no objects\n");
+    stop_all();
+#endif
+}
+
+/* ---- convstop: a whole cluster stops while a step of a volume's conversion waits for its replicas ----
+ *
+ * An erasure-coded volume of two settled days is converted to 2 replicas. The other log replica's syncs are held (synchold)
+ * and isr_lag_ms keeps it in the ISR for a minute, so the marker of the first step (UNSETTLE) is in the leader's log and does
+ * not reach the commit point. Then the two other servers fall silent and the leader is told to stop, as when a whole
+ * cluster is shut down (they are paused, not killed: a server of this harness gets a new peer port at every start, and three
+ * of those would never find each other). The leader's stop joins the conversion's worker. With the others alive a new leader's
+ * first message ends the worker's wait after some seconds; with nobody left nothing did, and the server hung on SIGTERM until
+ * another one came back (conv_stop; mutant TSDB_CHUNKPEER_MUTANT=convstop). With all of them back the conversion ends and
+ * the rows are the ones that were written. */
+static void scen_convstop(void)
+{
+    scenario("convstop");
+#if !defined(TSDB_EC) || !defined(TSDB_TEST_HOOKS)
+    printf("  skipped: needs the erasure codec and TSDB_TEST_HOOKS\n");
+    return;
+#else
+    fwd_on = 1;
+    char args[PATH_MAX * 2 + 256], out[8192], hold[PATH_MAX + 32], text[256];
+    static char env[2 * PATH_MAX], xa[3][PATH_MAX + 256], hdd[3][PATH_MAX + 64];
+    const int64_t day0 = 1704067200000LL;
+    snprintf(hold, sizeof hold, "%s/conv_hold", base);
+    snprintf(env, sizeof env, "TSDB_REENCODE_HOLD=%s TSDB_ECGC_TEST=poll_ms=200,lifetime_s=0 TSDB_REPLD_TEST=synchold", hold);
+    for (int i = 0; i < 3; i++) {
+        snprintf(hdd[i], sizeof hdd[i], "%s/cs_hdd_%d", base, i);
+        disk_make(hdd[i], "hdd");
+        snprintf(xa[i], sizeof xa[i],
+                 "%s--disk %s:hdd --ec-settle-grace-s 0 --ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
+                 i >= 2 ? "--io epoll " : "", hdd[i]);
+        xargs[i] = xa[i];
+        penv[i] = env;
+    }
+    int idxs[3] = {0, 1, 2};
+    start_many(idxs, 3);
+    init_isr_lag_ms = 60000; /* the silent replica stays in the ISR until the leader has stopped */
+    init_fast(0);
+    init_isr_lag_ms = 0;
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned three = 3;
+    await_view(0, p_voters, &three, "three voters");
+    await_view(0, p_n_placeable, &three, "three placeable members");
+    uint32_t num = 0;
+    int rc;
+    for (uint64_t t0 = now_ms(); (rc = vol_add_ec(0, "csvol", 0, 2, 1, &num, text, sizeof text)) != 0; usleep(100000))
+        if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+            die("convstop: add csvol (2+1): %s (%s)", cluster_strerror(rc), text);
+    await_isr(0, "csvol", 2, 30000, "csvol ISR 2");
+    int L = find_vol_leader_idx(0, "csvol", 0, 3, NULL);
+    if (L < 0)
+        die("convstop: no leader of csvol");
+    bkc_write(L, "csvol", "cs.one", day0, 5.0f);
+    char young[1024];
+    for (uint64_t t0 = now_ms(); ecb_ec_parts(L, num) < 2 || ecb_live_parts(L, num, young, sizeof young) != 0; usleep(200000))
+        if (now_ms() - t0 > 90000)
+            die("convstop: the two days did not settle (%d .ec parts, young:%s)", ecb_ec_parts(L, num), young);
+    struct restore_qacc q;
+    bkc_read(L, "cs.one", &q);
+
+    /* 1. the conversion up to its data step, held there */
+    touch_file(hold);
+    char p0[META_ADDR_MAX];
+    peer_of(0, p0, sizeof p0);
+    snprintf(args, sizeof args, "cluster volume redundancy %s csvol replicas=2 --secret-file %s", p0, secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0)
+        die("convstop: volume redundancy replicas=2:\n%s", out);
+    struct meta_volume mv;
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        if (vol_rec(0, "csvol", &mv) && mv.conv.phase == META_CONV_REENCODE)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("convstop: the conversion did not reach REENCODE (phase %u)", mv.conv.phase);
+    }
+    await_isr(0, "csvol", 2, 30000, "csvol ISR 2 before the stop");
+    if (!vol_rec(0, "csvol", &mv) || (L = server_of(mv.leader)) < 0 || mv.nrep != 2)
+        die("convstop: csvol has no leader, or not 2 replicas");
+    const int F = server_of(mv.rep[0].node == mv.leader ? mv.rep[1].node : mv.rep[0].node);
+
+    /* 2. the other replica goes silent, the step begins and waits for it; every server goes, the leader last */
+    char synchold[PATH_MAX + 64];
+    server_dir(F, synchold, sizeof synchold);
+    snprintf(synchold + strlen(synchold), sizeof synchold - strlen(synchold), "/synchold");
+    touch_file(synchold);
+    if (unlink(hold) != 0)
+        die("unlink %s", hold);
+    sleep(5); /* the Raft leader sends the work again every second or two; the server's line below proves that it had begun */
+    if (ecb_ec_parts(L, num) < 2)
+        die("convstop: a step was applied before the replica had its marker");
+    for (int i = 0; i < 3; i++)
+        if (i != L)
+            pause_server(i, 1);
+    signal_child(pids[L], SIGTERM);
+    const uint64_t t0 = now_ms();
+    rc = await_exit(L, 30000); /* THE CHECK: below isr_lag_ms */
+    if (rc < 0)
+        die("convstop: server %d does not stop: its conversion still waits for the replicas", L);
+    if (rc != 0)
+        die("convstop: server %d did not stop cleanly on SIGTERM (status %d)", L, rc);
+    printf("  1. stopped in %" PRIu64 " ms while the conversion waited for silent replicas\n", now_ms() - t0);
+    if (!log_has(L, "a conversion's step has not ended"))
+        die("convstop: no step of the conversion was waiting when server %d stopped: this run shows nothing", L);
+
+    /* 3. all of them back: the marker commits or is cut, the conversion ends and no row is lost */
+    if (unlink(synchold) != 0)
+        die("unlink %s", synchold);
+    for (int i = 0; i < 3; i++)
+        if (i != L)
+            pause_server(i, 0);
+    const int via = L == 0 ? 1 : 0;
+    start(L);
+    for (uint64_t t1 = now_ms();; usleep(200000)) {
+        if (vol_rec(via, "csvol", &mv) && mv.conv.phase == META_CONV_NONE && mv.redundancy == META_RED_REPLICAS &&
+            mv.nstripe == 0 && mv.leader != 0)
+            break;
+        if (now_ms() - t1 > 120000)
+            die("convstop: the conversion did not end after the restart (phase %u, nstripe %u)", mv.conv.phase, mv.nstripe);
+    }
+    bkc_same(server_of(mv.leader), "cs.one", &q, "convstop, converted");
+    printf("  2. started again: the conversion ended, the rows are the same\n");
     stop_all();
 #endif
 }
@@ -52020,6 +58207,974 @@ static void scen_coordinator(void)
     printf("  under voters=5, 3 coordinators + 2 non-voting compute,storage nodes converged cleanly to 3/3 coordinator quorum\n");
 }
 
+/* ------------------------------------------------------------------ CR-3, CR-D-28, CR-D-25, CR-D-27 regressions */
+
+/* CR-3: a member promoted with an unstaged COMMIT marker in its log (both surviving followers dropped its bulk file
+ * and withheld FETCH, and the old leader was killed before dropping them from the ISR) must cut the undurable tail
+ * before writing EPOCH, promote to M_WRITER, and serve writes within seconds (including after a restart of the
+ * promoted member while the old leader stays dead). TSDB_REPLD_MUTANT=promotekeepunstaged fails it. */
+static void scen_promoteunstaged(void)
+{
+    scenario("promoteunstaged");
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "plant", 3, &num)) != 0 || num != 1)
+        die("volume add plant: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "plant", i, 1, 0);
+    struct meta_volume v;
+    await_led(0, "plant", 3, 30000, &v);
+    int L = server_of(v.leader);
+    if (L < 0 || L > 2)
+        die("the leader of plant is node %u", v.leader);
+    uint64_t e0 = v.epoch;
+    tsdbc *c = client(L);
+    tsdb_sid id0 = rep_series(c, rep_names[0], "plant", 30000), id2 = rep_series(c, rep_names[2], "plant", 30000);
+    for (int j = 0; j < 50; j++) {
+        int64_t ts = 1000 + 1000LL * j;
+        float val = (float)j;
+        if ((rc = tsdbc_insert_series(c, id0, &ts, &val, 1)) != 0)
+            die("small insert %d: %s", j, ers(rc));
+    }
+    tsdbc_close(c);
+    await_isr(L, "plant", 3, 15000, "all three in ISR before dropbulk restart");
+    /* Restart both followers with dropbulk,nofetch so both drop the large write's part file and hold durable_end
+     * below the COMMIT marker without fetching it. */
+    for (int i = 0; i < 3; i++) {
+        if (i == L)
+            continue;
+        stop(i, SIGTERM);
+        penv[i] = "TSDB_REPLD_TEST=dropbulk,nofetch";
+        start(i);
+        penv[i] = NULL;
+        await_open_gen(L, "plant", i, 2, 0);
+    }
+    await_isr(L, "plant", 3, 20000, "both followers back in ISR with dropbulk,nofetch");
+    struct rep_writer wb = {cports[L], id2, 2000000000, 0, 0, 0, 100000, 0};
+    rep_timeout_ms = 15000;
+    pthread_t th;
+    if (pthread_create(&th, NULL, rep_write_thread, &wb) != 0)
+        die("pthread_create");
+    for (uint64_t t0 = now_ms();; usleep(10000)) {
+        int have = 0;
+        for (int i = 0; i < 3; i++)
+            have += i != L && log_has(i, "withholds the FETCH of ");
+        if (have == 2)
+            break;
+        if (now_ms() - t0 > 20000)
+            die("followers did not receive the unstaged COMMIT marker in 20 s");
+    }
+    if (__atomic_load_n(&wb.done, __ATOMIC_ACQUIRE) && wb.rc == 0)
+        die("large write was acknowledged despite both followers lacking its part file");
+    stop(L, SIGKILL);
+    pthread_join(th, NULL);
+    int via = (L + 1) % 3;
+    int A = await_promoted(via, "plant", ids[L], e0, &v);
+    if (A < 0 || A == L)
+        die("promoteunstaged: no surviving follower was promoted (got %d)", A);
+    /* The promoted member must cut the unstaged COMMIT marker and become writable within 15 s. */
+    int64_t nts = 500000000;
+    float nv = 7.0f;
+    int wrote = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(100000)) {
+        for (int i = 0; i < 3 && !wrote; i++) {
+            if (pids[i] <= 0)
+                continue;
+            tsdbc *wc = NULL;
+            if (tsdbc_connect("127.0.0.1", cports[i], &wc) != 0)
+                continue;
+            tsdbc_set_retry(wc, 0);
+            tsdbc_set_timeout(wc, 2000);
+            tsdb_sid wid;
+            if (tsdbc_series_at(wc, rep_names[0], "plant", &wid) == 0 &&
+                tsdbc_insert_series(wc, wid, &nts, &nv, 1) == 0)
+                wrote = 1;
+            tsdbc_close(wc);
+        }
+        if (wrote)
+            break;
+    }
+    if (!wrote)
+        die("promoteunstaged: volume did not become writable within 15 s after failover with an unstaged COMMIT marker");
+    /* Restart the promoted member while L stays away; volume must remain writable and keep all 51 acknowledged rows. */
+    stop(A, SIGKILL);
+    start(A);
+    int other = 3 - L - A;
+    int64_t nts2 = 500001000;
+    wrote = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 20000; usleep(100000)) {
+        int cur = -1;
+        if (vol_rec(other, "plant", &v))
+            cur = server_of(v.leader);
+        if (cur < 0 || pids[cur] <= 0)
+            continue;
+        tsdbc *wc = NULL;
+        if (tsdbc_connect("127.0.0.1", cports[cur], &wc) != 0)
+            continue;
+        tsdbc_set_retry(wc, 0);
+        tsdbc_set_timeout(wc, 2000);
+        tsdb_sid wid;
+        if (tsdbc_series_at(wc, rep_names[0], "plant", &wid) == 0 &&
+            tsdbc_insert_series(wc, wid, &nts2, &nv, 1) == 0)
+            wrote = 1;
+        tsdbc_close(wc);
+        if (wrote)
+            break;
+    }
+    if (!wrote)
+        die("promoteunstaged: volume did not stay writable after restarting promoted server %d", A);
+    vol_rec(other, "plant", &v);
+    int cur = server_of(v.leader);
+    int got = rows_in(cur, id0, 0, 600000000, 10000);
+    if (got != 52)
+        die("promoteunstaged: expected 52 rows on server %d, got %d", cur, got);
+    /* Bring old leader L back: all 3 must rejoin ISR cleanly. */
+    start(L);
+    await_isr(cur, "plant", 3, 25000, "all three in ISR after old leader returns");
+    printf("  promoteunstaged: promoted follower cut unstaged COMMIT marker, served writes, survived restart, and L rejoined ISR\n");
+    stop_all();
+}
+
+static int idxoom_cmp64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static uint64_t idxoom_count_recs(int i, uint32_t vol)
+{
+    char dir[PATH_MAX + 80];
+    server_dir(i, dir, sizeof dir);
+    snprintf(dir + strlen(dir), sizeof dir - strlen(dir), "/v%" PRIu32, vol);
+    uint64_t seqs[64], ord = 0;
+    int ns = 0;
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        uint64_t s;
+        int c = 0;
+        if (wal_file_name(e->d_name) && sscanf(e->d_name, "wal_%" SCNx64 ".log%n", &s, &c) == 1 && !e->d_name[c] && ns < 64)
+            seqs[ns++] = s;
+    }
+    if (d)
+        closedir(d);
+    qsort(seqs, (size_t)ns, sizeof *seqs, idxoom_cmp64);
+    for (int k = 0; k < ns; k++) {
+        char f[PATH_MAX + 200];
+        snprintf(f, sizeof f, "%s/wal_%016" PRIx64 ".log", dir, seqs[k]);
+        FILE *fp = fopen(f, "rb");
+        if (!fp)
+            continue;
+        struct stat st;
+        if (fstat(fileno(fp), &st) != 0 || st.st_size <= 0) {
+            fclose(fp);
+            continue;
+        }
+        uint8_t *b = malloc((size_t)st.st_size);
+        if (!b) {
+            fclose(fp);
+            die("malloc");
+        }
+        size_t n = fread(b, 1, (size_t)st.st_size, fp), off = 0;
+        fclose(fp);
+        wal_rec wr;
+        for (size_t stp; off < n && (stp = wal_record(b + off, n - off, seqs[k], off, &wr)); off += stp)
+            ord++;
+        free(b);
+    }
+    return ord;
+}
+
+/* CR-D-28: a failed realloc in idx_push() at entry 1025 (at open in index_log, on a running follower in
+ * exec_write_batch, or on a running leader in op_bytes) and a replica_read error in index_log must fail-stop/refuse
+ * the volume instead of leaving a hole in rv->idx that merges adjacent records across cut().
+ * TSDB_REPLD_MUTANT=idxoomignore and TSDB_REPLD_MUTANT=idxreadignore fail it. */
+static void scen_idxoom(void)
+{
+    scenario("idxoom");
+    epoll_after_two = 1;
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=cutlinks,noclock,idxoom,idxreadfail";
+        start(i);
+    }
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want3 = 3;
+    await_view(0, p_voters, &want3, "three voters");
+    struct meta_volume v;
+    char name[16];
+    uint32_t num = 0;
+    int rc;
+    for (int k = 0;; k++) {
+        if (k == 8)
+            die("no 2-replica volume without server 0");
+        snprintf(name, sizeof name, "vol%d", k);
+        if ((rc = vol_add(0, name, 2, &num)) != 0)
+            die("volume add %s: %s", name, cluster_strerror(rc));
+        if (!vol_rec(0, name, &v))
+            die("no record of %s", name);
+        if (!rep_of(&v, 0))
+            break;
+    }
+    await_led(0, name, 2, 30000, &v);
+    int L = server_of(v.leader), F = 3 - L;
+    uint64_t e0 = v.epoch;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], name, 30000);
+    int acked = 0;
+    while (acked < 1000) {
+        int64_t ts = 1000000 + 1000LL * acked;
+        float val = (float)acked;
+        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+            die("write %d: %s", acked, ers(rc));
+        acked++;
+    }
+    uint64_t tot = idxoom_count_recs(L, num);
+    if (tot < 1000 || tot > 1020)
+        die("unexpected WAL record count %" PRIu64 " after 1000 rows", tot);
+    while (tot < 1024) {
+        int64_t ts = 1000000 + 1000LL * acked;
+        float val = (float)acked;
+        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+            die("write %d: %s", acked, ers(rc));
+        acked++;
+        tot = idxoom_count_recs(L, num);
+    }
+    const int64_t last_ts = 1000000 + 1000LL * (acked - 1);
+    const int64_t t1 = 7300000123LL, t2 = 7400000321LL;
+    /* Two uncommitted tail records (1025 and 1026) on L only, then kill L so F leads e1 without the tail. */
+    cut_file(F, L, 1);
+    struct rep_writer w[2] = {{.port = cports[L], .id = id, .t0 = t1, .count = 1},
+                              {.port = cports[L], .id = id, .t0 = t2, .count = 1}};
+    pthread_t t[2];
+    for (int k = 0; k < 2; k++) {
+        if (pthread_create(&t[k], NULL, rep_write_thread, &w[k]) != 0)
+            die("pthread_create");
+        for (uint64_t t0 = now_ms(); !wal_vol_holds_ts(L, num, k ? t2 : t1); usleep(500))
+            if (now_ms() - t0 > 10000)
+                die("tail write %d did not appear in server %d's log", k, L);
+    }
+    stop(L, SIGKILL);
+    tsdbc_close(c);
+    for (int k = 0; k < 2; k++) {
+        pthread_join(t[k], NULL);
+        if (w[k].rc == 0)
+            die("uncommitted tail write %d was acknowledged", k);
+    }
+    cut_file(F, L, 0);
+    if (await_promoted(0, name, ids[L], e0, &v) != F)
+        die("server %d did not take over %s", F, name);
+    /* Arm idxoom on L so record 1025's idx_push realloc fails during index_log at open. */
+    char flag[PATH_MAX + 96];
+    server_dir(L, flag, sizeof flag);
+    strcat(flag, "/idxoom");
+    touch_file(flag);
+    start(L);
+    await_log(L, "failing idx_push realloc at 1024 entries (idxoom)", 15000, "idxoom hook fired on L");
+    /* Wait for L either to refuse the open ("the log index of") or (under idxoomignore) to cut its tail. */
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 5000; usleep(20000)) {
+        if (log_has(L, "the log index of") || !wal_vol_holds_ts(L, num, t1))
+            break;
+    }
+    if (!wal_vol_holds_ts(L, num, last_ts))
+        die("idxoom: acknowledged record 1024 was cut from server %d's log after idx_push OOM", L);
+    if (!log_has(L, "the log index of"))
+        die("idxoom: server %d did not refuse volume open after idx_push OOM", L);
+    /* Part 2: index_log replica_read error at open must also refuse volume open instead of swallowing the error. */
+    stop(L, SIGTERM);
+    unlink(flag);
+    char rflag[PATH_MAX + 96], rneed[96];
+    server_dir(L, rflag, sizeof rflag);
+    snprintf(rflag + strlen(rflag), sizeof rflag - strlen(rflag), "/idxreadfail.%" PRIu32, num);
+    snprintf(rneed, sizeof rneed, "volume %" PRIu32 ": the log index of", num);
+    touch_file(rflag);
+    int nidx_before = log_count(L, rneed);
+    start(L);
+    await_log(L, "failing index_log replica_read", 15000, "idxreadfail hook fired on L");
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 5000; usleep(20000)) {
+        if (log_count(L, rneed) > nidx_before || !wal_vol_holds_ts(L, num, t1))
+            break;
+    }
+    if (log_count(L, rneed) <= nidx_before)
+        die("idxoom: server %d did not refuse volume open after index_log read error", L);
+    if (!wal_vol_holds_ts(L, num, last_ts))
+        die("idxoom: acknowledged record 1024 was cut from server %d's log after index_log read error", L);
+    /* Clean restart without faults: L must open, cut only the uncommitted tail, keep record 1024, and rejoin ISR. */
+    stop(L, SIGTERM);
+    unlink(rflag);
+    start(L);
+    await_isr(0, name, 2, 20000, "L rejoined ISR after clean restart");
+    int got = rows_in(L, id, 0, 8000000000LL, 10000);
+    if (got != acked)
+        die("idxoom: server %d has %d rows after rejoin, expected %d", L, got, acked);
+
+    /* Part 3: running follower exec_write_batch idx_push OOM at entry 1025 must fail-stop the follower volume. */
+    uint32_t num_f = 0;
+    if ((rc = vol_add(0, "rtfol", 2, &num_f)) != 0)
+        die("volume add rtfol: %s", cluster_strerror(rc));
+    await_led(0, "rtfol", 2, 30000, &v);
+    int Lf = server_of(v.leader), Ff = -1;
+    for (uint32_t k = 0; k < v.nrep; k++)
+        if (server_of(v.rep[k].node) != Lf)
+            Ff = server_of(v.rep[k].node);
+    if (Ff < 0)
+        die("idxoom: no follower for rtfol");
+    tsdbc *cf = client(Lf);
+    tsdb_sid idf = rep_series(cf, rep_names[0], "rtfol", 30000);
+    int ack_f = 0;
+    while (ack_f < 1000) {
+        int64_t ts = 2000000 + 1000LL * ack_f;
+        float val = (float)ack_f;
+        if ((rc = tsdbc_insert_series(cf, idf, &ts, &val, 1)) != 0)
+            die("rtfol write %d: %s", ack_f, ers(rc));
+        ack_f++;
+    }
+    uint64_t tot_f = idxoom_count_recs(Ff, num_f);
+    while (tot_f < 1024) {
+        int64_t ts = 2000000 + 1000LL * ack_f;
+        float val = (float)ack_f;
+        if ((rc = tsdbc_insert_series(cf, idf, &ts, &val, 1)) != 0)
+            die("rtfol write %d: %s", ack_f, ers(rc));
+        ack_f++;
+        tot_f = idxoom_count_recs(Ff, num_f);
+    }
+    char fflag[PATH_MAX + 96], fstop[96];
+    server_dir(Ff, fflag, sizeof fflag);
+    strcat(fflag, "/idxoom");
+    snprintf(fstop, sizeof fstop, "volume %" PRIu32 ": stopped: a write of the log failed: out of memory", num_f);
+    touch_file(fflag);
+    for (int extra = 0; extra < 4; extra++) {
+        int64_t ts = 2000000 + 1000LL * ack_f;
+        float val = (float)ack_f;
+        if ((rc = tsdbc_insert_series(cf, idf, &ts, &val, 1)) != 0)
+            die("rtfol post-oom write %d: %s", extra, ers(rc));
+        ack_f++;
+    }
+    tsdbc_close(cf);
+    await_log(Ff, "failing idx_push realloc at 1024 entries (idxoom)", 10000, "idxoom hook fired on follower Ff");
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 5000 && !log_has(Ff, fstop); usleep(20000))
+        ;
+    if (!log_has(Ff, fstop))
+        die("idxoom: follower %d did not fail-stop on exec_write_batch idx_push OOM", Ff);
+    int got_f = rows_in(Lf, idf, 0, 8000000000LL, 10000);
+    if (got_f != ack_f)
+        die("idxoom: rtfol leader %d has %d rows, expected %d", Lf, got_f, ack_f);
+
+    /* Part 4: running leader op_bytes idx_push OOM at entry 1025 must fail-stop and depose the leader,
+     * failing over cleanly to the healthy follower with all acknowledged rows intact. */
+    uint32_t num_l = 0;
+    if ((rc = vol_add(0, "rtlead", 2, &num_l)) != 0)
+        die("volume add rtlead: %s", cluster_strerror(rc));
+    await_led(0, "rtlead", 2, 30000, &v);
+    int Ll = server_of(v.leader), Fl = -1;
+    uint64_t el0 = v.epoch;
+    for (uint32_t k = 0; k < v.nrep; k++)
+        if (server_of(v.rep[k].node) != Ll)
+            Fl = server_of(v.rep[k].node);
+    if (Fl < 0)
+        die("idxoom: no follower for rtlead");
+    tsdbc *cl = client(Ll);
+    tsdb_sid idl = rep_series(cl, rep_names[0], "rtlead", 30000);
+    int ack_l = 0;
+    while (ack_l < 1000) {
+        int64_t ts = 3000000 + 1000LL * ack_l;
+        float val = (float)ack_l;
+        if ((rc = tsdbc_insert_series(cl, idl, &ts, &val, 1)) != 0)
+            die("rtlead write %d: %s", ack_l, ers(rc));
+        ack_l++;
+    }
+    uint64_t tot_l = idxoom_count_recs(Ll, num_l);
+    while (tot_l < 1024) {
+        int64_t ts = 3000000 + 1000LL * ack_l;
+        float val = (float)ack_l;
+        if ((rc = tsdbc_insert_series(cl, idl, &ts, &val, 1)) != 0)
+            die("rtlead write %d: %s", ack_l, ers(rc));
+        ack_l++;
+        tot_l = idxoom_count_recs(Ll, num_l);
+    }
+    char lflag[PATH_MAX + 96], lstop[96];
+    server_dir(Ll, lflag, sizeof lflag);
+    strcat(lflag, "/idxoom");
+    snprintf(lstop, sizeof lstop, "volume %" PRIu32 ": stopped: out of memory growing the WAL record index", num_l);
+    touch_file(lflag);
+    /* Write one more row on Ll: op_bytes hits idx_push OOM at 1024 and fail-stops/deposes Ll. */
+    int64_t extra_ts = 3000000 + 1000LL * ack_l;
+    float extra_v = (float)ack_l;
+    tsdbc_set_retry(cl, 0);
+    tsdbc_set_timeout(cl, 5000);
+    (void)tsdbc_insert_series(cl, idl, &extra_ts, &extra_v, 1);
+    tsdbc_close(cl);
+    await_log(Ll, "failing idx_push realloc at 1024 entries (idxoom)", 10000, "idxoom hook fired on leader Ll");
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 5000 && !log_has(Ll, lstop); usleep(20000))
+        ;
+    if (!log_has(Ll, lstop))
+        die("idxoom: leader %d did not fail-stop on op_bytes idx_push OOM", Ll);
+    if (await_promoted(0, "rtlead", ids[Ll], el0, &v) != Fl)
+        die("idxoom: rtlead did not fail over to follower %d after leader op_bytes OOM", Fl);
+    char flead[64];
+    snprintf(flead, sizeof flead, "volume %" PRIu32 ": leads epoch %" PRIu64 " ", num_l, v.epoch);
+    await_log(Fl, flead, 20000, "rtlead new leader promoted to M_WRITER");
+    int got_l = rows_in(Fl, idl, 0, 8000000000LL, 10000);
+    if (got_l < ack_l)
+        die("idxoom: rtlead new leader %d has %d rows, expected at least %d acknowledged", Fl, got_l, ack_l);
+    printf("  idxoom: open idx_push OOM, open index_log read error, follower exec_write_batch OOM, and leader op_bytes OOM all fail-stopped cleanly (%d/%d/%d rows intact)\n",
+           got, got_f, got_l);
+    stop_all();
+}
+
+#ifdef TSDB_EC
+static int pf_ec_count(const char *disk, uint32_t vol, int parts)
+{
+    char p[PATH_MAX + 32];
+    snprintf(p, sizeof p, "%s/v%" PRIu32, disk, vol);
+    DIR *d = opendir(p);
+    int n = 0;
+    for (struct dirent *e; d && (e = readdir(d));) {
+        size_t l = strlen(e->d_name);
+        n += parts ? (l > 5 && e->d_name[0] == 'p' && !strcmp(e->d_name + l - 5, ".part")) : ec_file_name(e->d_name);
+    }
+    if (d)
+        closedir(d);
+    return n;
+}
+
+static void pf_put_days(tsdbc *c, const tsdb_sid *id, int64_t start, int step, int first, int n)
+{
+    static int64_t ts[ECB_ROWS];
+    static float val[ECB_ROWS];
+    for (int b = 0; b < 2; b++) {
+        for (int d = first; d < first + n; d++)
+            for (int s = 0; s < 2; s++) {
+                ecb_rows_of(s, b, start + (int64_t)d * step * 86400000LL, ts, val);
+                int rc;
+                for (uint64_t t0 = now_ms(); (rc = tsdbc_insert_series(c, id[s], ts, val, 8000)) != 0; usleep(50000))
+                    if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED) || now_ms() - t0 > 30000)
+                        die("promotefail: insert day %d: %s", d, ers(rc));
+            }
+        usleep(500000);
+    }
+}
+#endif
+
+/* CR-D-25: a volume whose log disk fails (fast disk probe DOWN) while its promotion's tsdb_cvol_replace() engine swap
+ * is in flight must depose and quiesce the newly installed writer instead of setting M_WRITER and leaving an undeposed
+ * writer that starves the shared settle pool for healthy volumes on other disks. TSDB_REPLD_MUTANT=promotefailedwriter
+ * fails it. */
+static void scen_promotefail(void)
+{
+    scenario("promotefail");
+#ifndef TSDB_EC
+    printf("  promotefail: skipped (built without TSDB_EC)\n");
+    return;
+#else
+    const char *so, *skip = outagefs_skip(&so);
+    if (skip) {
+        printf("  promotefail: skipped (%s)\n", skip);
+        return;
+    }
+    static char d0a[PATH_MAX], d0b[PATH_MAX], h[3][PATH_MAX], nv[3][PATH_MAX];
+    static char xa[3][PATH_MAX * 3 + 512], pe[3][PATH_MAX * 3 + 256];
+    char ctl[104], ctlx[3][104], cmd[PATH_MAX + 32], out[256], text[256];
+    snprintf(d0a, sizeof d0a, "%s/d0a", base);
+    snprintf(d0b, sizeof d0b, "%s/d0b", base);
+    disk_make(d0a, "nvme");
+    disk_make(d0b, "nvme");
+    const char *ec = "--ec-settle-grace-s 0 --ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200";
+    for (int i = 0; i < 3; i++) {
+        snprintf(h[i], sizeof h[i], "%s/h%d", base, i);
+        snprintf(nv[i], sizeof nv[i], "%s/nv%d", base, i);
+        disk_make(h[i], "hdd");
+        if (i)
+            disk_make(nv[i], "nvme");
+        no_auto_disk[i] = omit_dir[i] = 1;
+        if (i)
+            snprintf(xa[i], sizeof xa[i], "--disk %s:nvme --disk %s:hdd %s", nv[i], h[i], ec);
+        else /* d0b first so server 0's G.dir is on the healthy disk, never hung when d0a stalls */
+            snprintf(xa[i], sizeof xa[i], "--disk %s:nvme --disk %s:nvme --disk %s:hdd %s", d0b, d0a, h[i], ec);
+        xargs[i] = xa[i];
+        snprintf(ctlx[i], sizeof ctlx[i], "%s/x%d.ctl", base, i);
+        snprintf(pe[i], sizeof pe[i], "LD_PRELOAD=%s OUTAGEFS_ROOTS=%s OUTAGEFS_CTL=%s TSDB_SETTLE_HOLD=1", so, nv[i],
+                 ctlx[i]);
+        penv[i] = pe[i];
+    }
+    if ((size_t)snprintf(ctl, sizeof ctl, "%s/o.ctl", base) >= sizeof ctl - 1)
+        die("promotefail: control socket path too long");
+    snprintf(pe[0], sizeof pe[0], "LD_PRELOAD=%s OUTAGEFS_ROOTS=%s OUTAGEFS_CTL=%s TSDB_REPLD_TEST=promoteswaphold", so,
+             d0a, ctl);
+    penv[0] = pe[0];
+    init_disk_stall_s = 2;
+    init_isr_lag_ms = 4000; /* keep isr_lag_ms > disk_stall_s so a stalled leader's disk probe fires first, while still dropping a dead follower on vb well within the settle budget */
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    init_disk_stall_s = 0;
+    init_isr_lag_ms = 0;
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned three = 3;
+    await_view(0, p_voters, &three, "three voters");
+    struct disks_want w0 = {ids[0], 3, META_ROLE_BOTH, META_CAP_BOTH}, w1 = {ids[1], 2, META_ROLE_BOTH, META_CAP_BOTH},
+                      w2 = {ids[2], 2, META_ROLE_BOTH, META_CAP_BOTH};
+    await_view(0, p_member_disks, &w0, "server 0 disks");
+    await_view(0, p_member_disks, &w1, "server 1 disks");
+    await_view(0, p_member_disks, &w2, "server 2 disks");
+    for (uint64_t t0 = now_ms(); outagefs_cmd(ctl, "state", out, sizeof out) != 0; usleep(50000))
+        if (now_ms() - t0 > 10000)
+            die("promotefail: no outagefs control socket");
+    enum { NV = 6 };
+    uint32_t num[NV], va = 0, vb = 0;
+    char nm[NV][8], na[8] = "", nb[8] = "";
+    int rc, X = -1;
+    for (int k = 0; k < NV; k++) {
+        snprintf(nm[k], sizeof nm[k], "e%d", k);
+        for (uint64_t t0 = now_ms(); (rc = vol_add_ec(0, nm[k], 0, 2, 1, &num[k], text, sizeof text)) != 0; usleep(100000))
+            if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+                die("promotefail: vol_add_ec: %s (%s)", cluster_strerror(rc), text);
+    }
+    struct meta_volume mv;
+    for (int k = 0; k < NV; k++) {
+        await_led(0, nm[k], 0, 60000, &mv);
+        await_isr(0, nm[k], (int)mv.nrep, 40000, "new EC volume ISR");
+        char p[PATH_MAX + 32], q[PATH_MAX + 32];
+        snprintf(p, sizeof p, "%s/v%" PRIu32, d0a, num[k]);
+        snprintf(q, sizeof q, "%s/v%" PRIu32, d0b, num[k]);
+        if (!va && access(p, F_OK) == 0) {
+            va = num[k];
+            snprintf(na, sizeof na, "%s", nm[k]);
+            for (uint32_t r = 0; r < mv.nrep; r++)
+                if (mv.rep[r].node != ids[0])
+                    X = server_of(mv.rep[r].node);
+        } else if (!vb && access(q, F_OK) == 0) {
+            vb = num[k];
+            snprintf(nb, sizeof nb, "%s", nm[k]);
+        }
+    }
+    if (!va || !vb || X < 1)
+        die("promotefail: no volume pair on server 0's two disks (va %u, vb %u)", va, vb);
+    r13_transfer_leader(0, va, na, X);
+    r13_transfer_leader(0, vb, nb, 0);
+    tsdbc *ca = client(X), *cb = client(0);
+    tsdb_sid ia[2], ib[2];
+    for (int s = 0; s < 2; s++) {
+        char n[16];
+        snprintf(n, sizeof n, "a.s%d", s);
+        ia[s] = ecb_series(ca, n, na);
+        snprintf(n, sizeof n, "b.s%d", s);
+        ib[s] = ecb_series(cb, n, nb);
+    }
+    /* Baseline: vb settles one partition cleanly. */
+    uint64_t t = now_ms();
+    pf_put_days(cb, ib, 1577836800000LL, 30, 0, 1);
+    while (pf_ec_count(d0b, vb, 0) < 1) {
+        if (now_ms() - t > 40000)
+            die("promotefail: vb baseline partition did not settle");
+        usleep(100000);
+    }
+    /* Backlog on va: 8 due partitions (> 4 settle workers), unsettled on X because of TSDB_SETTLE_HOLD=1. */
+    pf_put_days(ca, ia, 1325376000000LL, 364, 0, 8);
+    tsdbc_close(ca);
+    await_isr(0, na, 2, 20000, "va ISR before failover");
+    /* Hold va inside promote_fn (slot empty) when server 0 promotes it. */
+    char hold[PATH_MAX + 32];
+    snprintf(hold, sizeof hold, "%s/promoteswaphold", d0b);
+    touch_file(hold);
+    char leads[64], stopped_l[64], swaphold_l[96];
+    snprintf(leads, sizeof leads, "volume %" PRIu32 ": leads epoch", va);
+    snprintf(stopped_l, sizeof stopped_l, "volume %" PRIu32 ": stopped: fast disk probe DOWN", va);
+    snprintf(swaphold_l, sizeof swaphold_l, "volume %" PRIu32 ": promote_fn held inside engine swap", va);
+    int nlead = log_count(0, leads);
+    vol_rec(0, na, &mv);
+    uint64_t e0 = mv.epoch;
+    snprintf(cmd, sizeof cmd, "hang %s", nv[X]);
+    if (outagefs_cmd(ctlx[X], cmd, out, sizeof out) != 0)
+        die("promotefail: %s: %s", cmd, out);
+    for (uint64_t t0 = now_ms(); !vol_rec(0, na, &mv) || mv.leader != ids[0] || mv.epoch <= e0 || mv.nisr != 1;
+         usleep(20000))
+        if (now_ms() - t0 > 30000)
+            die("promotefail: va did not fail over to server 0 alone");
+    await_log(0, swaphold_l, 20000, "promotefail: server 0 entered promote_fn");
+    /* Stall d0a while va's slot is empty inside tsdb_cvol_replace(), until disk probe reports DOWN. */
+    snprintf(cmd, sizeof cmd, "hang %s", d0a);
+    if (outagefs_cmd(ctl, cmd, out, sizeof out) != 0)
+        die("promotefail: %s: %s", cmd, out);
+    await_log(0, stopped_l, 20000, "promotefail: server 0 reported va stopped on fast disk probe DOWN");
+    /* Let promote_fn finish installing the writer engine, then keep d0a slow (> 1 s probe) so it stays DOWN. */
+    snprintf(cmd, sizeof cmd, "heal %s", d0a);
+    outagefs_cmd(ctl, cmd, out, sizeof out);
+    unlink(hold);
+    usleep(1000000);
+    snprintf(cmd, sizeof cmd, "slow %s 400", d0a);
+    if (outagefs_cmd(ctl, cmd, out, sizeof out) != 0)
+        die("promotefail: %s: %s", cmd, out);
+    /* Wait briefly so any undeposed leftover writer can grab settle workers, then write a new partition to vb. */
+    usleep(3000000);
+    int before = pf_ec_count(d0b, vb, 0);
+    t = now_ms();
+    pf_put_days(cb, ib, 1577836800000LL, 30, 1, 1);
+    int settled = 0;
+    while (!settled && now_ms() - t < 15000) {
+        if (pf_ec_count(d0b, vb, 0) > before)
+            settled = 1;
+        else
+            usleep(100000);
+    }
+    tsdbc_close(cb);
+    snprintf(cmd, sizeof cmd, "heal %s", d0a);
+    outagefs_cmd(ctl, cmd, out, sizeof out);
+    snprintf(cmd, sizeof cmd, "heal %s", nv[X]);
+    outagefs_cmd(ctlx[X], cmd, out, sizeof out);
+    if (!settled)
+        die("promotefail: healthy volume vb did not settle within 15 s (settle pool starved by undeposed failed writer)");
+    if (log_count(0, leads) != nlead)
+        die("promotefail: failed volume va promoted to M_WRITER after fast disk probe DOWN");
+    printf("  promotefail: failed promotion deposed writer; healthy volume vb settled cleanly\n");
+    stop_all();
+#endif
+}
+
+/* CR-D-27 TCP proxy: sits behind L's --peer-advertise, passes every connection at full speed except B's PL_KIND_LOG
+ * stream to L, which is delayed by ackstale_delay_ms while keeping FIFO order. */
+struct ackstale_buf {
+    struct ackstale_buf *next;
+    uint64_t due;
+    ssize_t n;
+    char b[];
+};
+struct ackstale_conn {
+    struct ackstale_conn *next;
+    int a, b;
+    pthread_mutex_t mu;
+    struct ackstale_buf *h, *t;
+    _Atomic int delay_me;
+    pthread_t th[3];
+    int nth;
+};
+static _Atomic int ackstale_delay_ms, ackstale_stop, ackstale_to;
+static _Atomic uint32_t ackstale_b_id;
+static _Atomic uint64_t ackstale_late_bytes;
+
+static void *ackstale_back(void *p)
+{
+    struct ackstale_conn *c = p;
+    char b[65536];
+    ssize_t n;
+    while (!atomic_load(&ackstale_stop) && (n = read(c->b, b, sizeof b)) > 0)
+        if (send(c->a, b, (size_t)n, MSG_NOSIGNAL) != n)
+            break;
+    shutdown(c->a, SHUT_RDWR);
+    return NULL;
+}
+
+static void *ackstale_out(void *p)
+{
+    struct ackstale_conn *c = p;
+    for (;;) {
+        if (atomic_load(&ackstale_stop))
+            break;
+        pthread_mutex_lock(&c->mu);
+        struct ackstale_buf *q = c->h;
+        if (q && q->due <= now_ms()) {
+            if (!(c->h = q->next))
+                c->t = NULL;
+        } else {
+            q = NULL;
+        }
+        pthread_mutex_unlock(&c->mu);
+        if (!q) {
+            usleep(1000);
+            continue;
+        }
+        if (q->n <= 0 || send(c->b, q->b, (size_t)q->n, MSG_NOSIGNAL) != q->n) {
+            free(q);
+            break;
+        }
+        if (atomic_load(&c->delay_me) && atomic_load(&ackstale_delay_ms))
+            atomic_fetch_add(&ackstale_late_bytes, (uint64_t)q->n);
+        free(q);
+    }
+    shutdown(c->b, SHUT_RDWR);
+    shutdown(c->a, SHUT_RDWR);
+    return NULL;
+}
+
+static void *ackstale_in(void *p)
+{
+    struct ackstale_conn *c = p;
+    int first = 1;
+    for (;;) {
+        struct ackstale_buf *q = malloc(sizeof *q + 65536);
+        if (!q)
+            break;
+        q->next = NULL;
+        q->n = read(c->a, q->b, 65536);
+        if (first && q->n > 5 + 76 && (uint8_t)q->b[4] == 1) {
+            first = 0;
+            uint32_t id = (uint32_t)(uint8_t)q->b[10] | ((uint32_t)(uint8_t)q->b[11] << 8) |
+                          ((uint32_t)(uint8_t)q->b[12] << 16) | ((uint32_t)(uint8_t)q->b[13] << 24);
+            size_t al = (size_t)(uint8_t)q->b[5 + 73] | ((size_t)(uint8_t)q->b[5 + 74] << 8);
+            int kind = (5 + 75 + al < (size_t)q->n) ? (uint8_t)q->b[5 + 75 + al] : -1;
+            uint32_t bid = atomic_load(&ackstale_b_id);
+            if (bid && id == bid && kind == PL_KIND_LOG)
+                atomic_store(&c->delay_me, 1);
+        }
+        int dms = atomic_load(&c->delay_me) ? atomic_load(&ackstale_delay_ms) : 0;
+        q->due = now_ms() + (uint64_t)dms;
+        ssize_t n = q->n;
+        pthread_mutex_lock(&c->mu);
+        if (c->t && q->due < c->t->due)
+            q->due = c->t->due;
+        if (c->t)
+            c->t->next = q;
+        else
+            c->h = q;
+        c->t = q;
+        pthread_mutex_unlock(&c->mu);
+        if (n <= 0 || atomic_load(&ackstale_stop))
+            return NULL;
+    }
+    return NULL;
+}
+
+static void *ackstale_accept(void *p)
+{
+    int ls = (int)(intptr_t)p, one = 1;
+    struct ackstale_conn *conns = NULL;
+    while (!atomic_load(&ackstale_stop)) {
+        struct pollfd pfd = {.fd = ls, .events = POLLIN};
+        if (poll(&pfd, 1, 50) <= 0)
+            continue;
+        int a = accept(ls, NULL, NULL);
+        if (a < 0)
+            continue;
+        int to = atomic_load(&ackstale_to);
+        struct sockaddr_in s = {.sin_family = AF_INET, .sin_port = htons((uint16_t)to)};
+        s.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int b = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (!to || connect(b, (struct sockaddr *)&s, sizeof s) != 0) {
+            close(a);
+            close(b);
+            continue;
+        }
+        setsockopt(a, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        setsockopt(b, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        struct ackstale_conn *c = calloc(1, sizeof *c);
+        if (!c)
+            die("ackstale: calloc");
+        c->a = a;
+        c->b = b;
+        pthread_mutex_init(&c->mu, NULL);
+        void *(*f[3])(void *) = {ackstale_in, ackstale_out, ackstale_back};
+        for (int i = 0; i < 3; i++) {
+            if (pthread_create(&c->th[i], NULL, f[i], c) != 0)
+                die("ackstale: pthread_create");
+            c->nth++;
+        }
+        c->next = conns;
+        conns = c;
+    }
+    for (struct ackstale_conn *c = conns; c; c = c->next) {
+        shutdown(c->a, SHUT_RDWR);
+        shutdown(c->b, SHUT_RDWR);
+    }
+    while (conns) {
+        struct ackstale_conn *c = conns;
+        conns = c->next;
+        for (int i = 0; i < c->nth; i++)
+            pthread_join(c->th[i], NULL);
+        for (struct ackstale_buf *q = c->h, *nx; q; q = nx) {
+            nx = q->next;
+            free(q);
+        }
+        close(c->a);
+        close(c->b);
+        pthread_mutex_destroy(&c->mu);
+        free(c);
+    }
+    return NULL;
+}
+
+static void ackstale_write(int at, tsdb_sid id, int64_t t0, int n, int flush)
+{
+    int64_t *ts = malloc((size_t)n * sizeof *ts);
+    float *val = malloc((size_t)n * sizeof *val);
+    if (!ts || !val)
+        die("malloc");
+    for (int j = 0; j < n; j++)
+        ts[j] = t0 + j, val[j] = (float)(j % 613);
+    tsdbc *c = client(at);
+    tsdbc_set_retry(c, 10000);
+    int rc = tsdbc_insert_series(c, id, ts, val, n);
+    if (rc == 0 && flush)
+        rc = tsdbc_flush(c);
+    if (rc != 0)
+        die("ackstale: write of %d rows on server %d: %s", n, at, ers(rc));
+    tsdbc_close(c);
+    free(ts);
+    free(val);
+}
+
+/* CR-D-27: a late ACK of an older epoch arriving on a stalled connection while the receiver follows (or leads a new
+ * epoch) must not overwrite rv->peer[].acked and make the leader unlink WAL segments the absent replica still needs.
+ * TSDB_REPLD_MUTANT=ackstalepeer fails it. */
+static void scen_ackstale(void)
+{
+    enum { C = 0, L = 1, B = 2, TAIL = 5000, DELAY_MS = 4500 };
+    scenario("ackstale");
+    atomic_store(&ackstale_delay_ms, 0);
+    atomic_store(&ackstale_stop, 0);
+    atomic_store(&ackstale_to, 0);
+    atomic_store(&ackstale_b_id, 0);
+    atomic_store(&ackstale_late_bytes, 0);
+    struct sockaddr_in sa = {.sin_family = AF_INET};
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t sl = sizeof sa;
+    int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (ls < 0 || bind(ls, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(ls, 64) != 0 ||
+        getsockname(ls, (struct sockaddr *)&sa, &sl) != 0)
+        die("ackstale: proxy socket: %s", strerror(errno));
+    int pport = ntohs(sa.sin_port);
+    pthread_t ath;
+    if (pthread_create(&ath, NULL, ackstale_accept, (void *)(intptr_t)ls) != 0)
+        die("ackstale: pthread_create");
+    static char adv[64];
+    snprintf(adv, sizeof adv, "--peer-advertise 127.0.0.1:%d", pport);
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=cutlinks";
+        if (i == L)
+            xargs[i] = adv;
+        start(i);
+        if (i == L) {
+            atomic_store(&ackstale_to, pports[L]);
+            pports[L] = pport;
+        }
+    }
+    for (int i = 3; i < 5; i++) {
+        char wdir[PATH_MAX + 80];
+        is_witness[i] = 1;
+        xargs[i] = "--peer-port 0";
+        server_dir(i, wdir, sizeof wdir);
+        if (mkdir(wdir, 0755) != 0 && errno != EEXIST)
+            die("mkdir %s: %s", wdir, strerror(errno));
+        start(i);
+    }
+    init_balance_off = 1;
+    init_min_isr = 2;
+    init_isr_lag_ms = 3000;
+    init_cluster(0, 600);
+    init_balance_off = 0;
+    init_min_isr = 0;
+    init_isr_lag_ms = 0;
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    atomic_store(&ackstale_b_id, ids[B]);
+    unsigned want5 = 5;
+    await_view(0, p_voters, &want5, "five voters");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "ack", 3, &num)) != 0 || num != 1)
+        die("ackstale: volume add: %s", cluster_strerror(rc));
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "ack", i, 1, 0);
+    struct meta_volume v;
+    await_led(0, "ack", 3, 30000, &v);
+    char why[256];
+    if (server_of(v.leader) != L && (rc = tr_lead(num, ids[L], why, sizeof why)) != 0)
+        die("ackstale: transfer to L: %s %s", cluster_strerror(rc), why);
+    /* Restart B once ids[B] is known so B's dialed PL_KIND_LOG connection to L is tagged by the proxy. */
+    stop(B, SIGTERM);
+    start(B);
+    tsdbc *c = client(L);
+    tsdbc_set_retry(c, 10000);
+    tsdb_sid id = rep_series(c, rep_names[0], "ack", 30000);
+    tsdbc_close(c);
+    ackstale_write(L, id, 1000, 100, 1);
+    for (uint64_t t1 = now_ms(); !wal_holds_ts(B, 1099); usleep(20000))
+        if (now_ms() - t1 > 15000)
+            die("ackstale: B did not catch up through proxy");
+    await_isr(0, "ack", 3, 15000, "all three in ISR");
+    if (!vol_rec(0, "ack", &v) || server_of(v.leader) != L)
+        die("ackstale: L does not lead");
+    uint64_t e0 = v.epoch;
+    /* Delay B->L LOG frames by 4.5 s, write tail to B (cut from C), kill B after it ACKs, pause L so C leads e1. */
+    atomic_store(&ackstale_delay_ms, DELAY_MS);
+    cut_file(C, L, 1);
+    uint64_t t0 = now_ms();
+    struct rep_writer w = {.port = cports[L], .id = id, .t0 = 7300000000LL, .big = TAIL};
+    pthread_t wt;
+    if (pthread_create(&wt, NULL, rep_write_thread, &w) != 0)
+        die("ackstale: pthread_create");
+    for (; !wal_holds_ts(B, w.t0); usleep(2000))
+        if (now_ms() - t0 > 5000)
+            die("ackstale: tail did not reach B");
+    usleep(150000);
+    stop(B, SIGKILL);
+    pause_server(L, 1);
+    while (!(vol_rec(0, "ack", &v) && v.epoch > e0)) {
+        usleep(10000);
+        if (now_ms() - t0 > 10000)
+            die("ackstale: C did not take over within 10 s");
+    }
+    if (server_of(v.leader) != C)
+        die("ackstale: server %d leads epoch %" PRIu64 ", not C", server_of(v.leader), v.epoch);
+    cut_file(C, L, 0);
+    pause_server(L, 0);
+    /* Grow L's log past B's e0 tail end so msg_refused does not reject the late ACK for exceeding log end. */
+    ackstale_write(C, id, 20000, 10, 1);
+    ackstale_write(C, id, 100000, 3 * TAIL, 1);
+    pthread_join(wt, NULL);
+    if (w.rc == 0)
+        die("ackstale: uncommitted tail was acknowledged");
+    while (now_ms() - t0 < (uint64_t)DELAY_MS + 1000)
+        usleep(20000);
+    if (atomic_load(&ackstale_late_bytes) == 0)
+        die("ackstale: proxy delivered 0 delayed bytes from B to L");
+    /* Transfer lead back to L and advance its saved floor while B is still away. */
+    for (uint64_t t1 = now_ms(); (rc = tr_lead(num, ids[L], why, sizeof why)) != 0; usleep(200000))
+        if (now_ms() - t1 > 15000)
+            die("ackstale: transfer back to L failed: %s %s", cluster_strerror(rc), why);
+    for (int k = 0; k < 4; k++) {
+        ackstale_write(L, id, 900000 + 1000 * k, 10, 1);
+        usleep(700000);
+    }
+    atomic_store(&ackstale_delay_ms, 0);
+    /* Kill C so L is below min_isr=2, restart B, and confirm B catches up from WAL with 0 snapshots. */
+    int said = log_count(L, "writes are refused until it grows");
+    stop(C, SIGKILL);
+    for (uint64_t t2 = now_ms(); !(vol_rec(L, "ack", &v) && v.nisr == 1 && server_of(v.leader) == L); usleep(20000))
+        if (now_ms() - t2 > 15000)
+            die("ackstale: ISR did not shrink to L");
+    await_log_count(L, "writes are refused until it grows", said + 1, 10000);
+    start(B);
+    c = client(L);
+    tsdbc_set_retry(c, 0);
+    tsdbc_set_timeout(c, 10000);
+    int64_t tw = 9000000000000LL;
+    float vw = 1.0f;
+    for (uint64_t t1 = now_ms(); (rc = tsdbc_insert_series(c, id, &tw, &vw, 1)) == TSDB_ERR_UNAVAILABLE; usleep(20000))
+        if (now_ms() - t1 > 25000)
+            die("ackstale: writes did not resume 25 s after B restarted");
+    if (rc != 0)
+        die("ackstale: write after B restart: %s", ers(rc));
+    tsdbc_close(c);
+    if (log_has(B, "snapshot installed") || log_has(B, "it needs a snapshot"))
+        die("ackstale: late ACK of older epoch made leader unlink WAL segments B still needed (snapshot required)");
+    int nl = rows_in(L, id, 0, 8000000000000LL, 10000);
+    if (nl != 100 + 10 + 3 * TAIL + 40)
+        die("ackstale: expected %d rows on L, got %d", 100 + 10 + 3 * TAIL + 40, nl);
+    stop_all();
+    atomic_store(&ackstale_stop, 1);
+    pthread_join(ath, NULL);
+    close(ls);
+    printf("  ackstale: late ACK of older epoch ignored; B caught up from WAL without a snapshot (%d rows intact)\n", nl);
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -52031,6 +59186,8 @@ int main(int argc, char **argv)
 #ifdef __linux__
     if (argc == 2 && !strcmp(argv[1], "crashpt-child"))
         return crashpt_child();
+    if (argc == 4 && !strcmp(argv[1], "crashpt-once-child"))
+        return crashpt_once_child(argv[2], argv[3]);
     if (argc == 2 && !strcmp(argv[1], "crashpt-long-child"))
         return crashpt_long_child();
 #endif
@@ -52060,13 +59217,14 @@ int main(int argc, char **argv)
                {"slowinstall", scen_slowinstall},
                {"ids", scen_ids},           {"watch", scen_watch},     {"stall", scen_stall},
                {"witness", scen_witness},   {"users", scen_users}, {"login", scen_login}, {"userimport", scen_userimport},
-               {"userstale", scen_userstale}, {"userpromote", scen_userpromote}, {"userreplay", scen_userreplay},
+               {"userstale", scen_userstale}, {"userpromote", scen_userpromote}, {"userreplay", scen_userreplay}, {"voterreplay", scen_voterreplay},
                {"userlease", scen_userlease},   {"flags", scen_flags},     {"hbsections", scen_hbsections},
-               {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power}, {"powersnap", scen_powersnap},   {"life", scen_life},
+               {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power},
+               {"killpower", scen_killpower}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
-               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
-               {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
+               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"manyepochs", scen_manyepochs}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"staleraft", scen_staleraft}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"lateappend", scen_lateappend}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"grantlate", scen_grantlate}, {"leaseterm", scen_leaseterm}, {"leadlate", scen_leadlate}, {"faultback", scen_faultback}, {"faultraft", scen_faultraft}, {"ownlease", scen_ownlease}, {"oldfault", scen_oldfault}, {"downlease", scen_downlease}, {"cutstuck", scen_cutstuck}, {"silentlead", scen_silentlead}, {"openlease", scen_openlease}, {"openfeed", scen_openfeed}, {"openspin", scen_openspin}, {"openspin2", scen_openspin2}, {"openspin3", scen_openspin3}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forcedepoch", scen_forcedepoch}, {"forceheld", scen_forceheld}, {"forcedown", scen_forcedown}, {"forceback", scen_forceback}, {"forcestale", scen_forcestale}, {"deadshrink", scen_deadshrink}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"promoteunstaged", scen_promoteunstaged}, {"idxoom", scen_idxoom}, {"promotefail", scen_promotefail}, {"ackstale", scen_ackstale}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecdepose", scen_ecdepose}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"reencodesum", scen_reencodesum}, {"minisrconv", scen_minisrconv}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"setcutoff", scen_setcutoff}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"divergeack", scen_divergeack}, {"divergeheld", scen_divergeheld}, {"divergeset", scen_divergeset}, {"divergefence", scen_divergefence}, {"refusedfence", scen_refusedfence}, {"snaprefusedack", scen_snaprefusedack}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"removeinst", scen_removeinst}, {"removeagain", scen_removeagain}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveforget", scen_moveforget}, {"movecanceldead", scen_movecanceldead}, {"movecancelfault", scen_movecancelfault}, {"movefault", scen_movefault}, {"resetfault", scen_resetfault}, {"badserver", scen_badserver}, {"movedamaged", scen_movedamaged}, {"movethirddead", scen_movethirddead}, {"movethirdfault", scen_movethirdfault}, {"movethirddamaged", scen_movethirddamaged}, {"movelastgood", scen_movelastgood}, {"movelastmin", scen_movelastmin}, {"movelastdrain", scen_movelastdrain}, {"movecanceldrain", scen_movecanceldrain}, {"movelastout", scen_movelastout}, {"movedrainmin", scen_movedrainmin}, {"movedrainthird", scen_movedrainthird}, {"moveoutmin", scen_moveoutmin}, {"movecancelmin", scen_movecancelmin}, {"movecancelforce", scen_movecancelforce}, {"moveresumeleave", scen_moveresumeleave}, {"moveresume1", scen_moveresume1}, {"movecancelleave", scen_movecancelleave}, {"moveresetleave", scen_moveresetleave}, {"moveleadflap", scen_moveleadflap}, {"moveprefflap", scen_moveprefflap}, {"moveold", scen_moveold},
+               {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"writerfailcommit", scen_writerfailcommit}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
                {"leasedown", scen_leasedown}, {"leasequorum", scen_leasequorum}, {"hardslot", scen_hardslot},
                {"repcheck", scen_repcheck}, {"rdma", scen_rdma}, {"openfast", scen_openfast},
                {"outtimer", scen_outtimer}, {"outback", scen_outback}, {"outguard", scen_outguard},
@@ -52083,10 +59241,10 @@ int main(int argc, char **argv)
                {"ecback", scen_ecback}, {"ecbackempty", scen_ecbackempty}, {"ecbackgc", scen_ecbackgc}, {"scrub", scen_scrub},
                {"scrubrepair", scen_scrubrepair}, {"disks", scen_disks}, {"twodisks", scen_twodisks}, {"placeclass", scen_placeclass},
                {"diskstall", scen_diskstall}, {"diskeio", scen_diskeio}, {"diskout", scen_diskout},
-               {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
+               {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring}, {"gonetarget", scen_gonetarget},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
                {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade},
-               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"salvagebackup", scen_salvagebackup}, {"storagegw", scen_storagegw}, {"clusterui", scen_clusterui}, {"iostat", scen_iostat}, {"coordinator", scen_coordinator}};
+               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"convstop", scen_convstop}, {"salvagebackup", scen_salvagebackup}, {"storagegw", scen_storagegw}, {"clusterui", scen_clusterui}, {"iostat", scen_iostat}, {"coordinator", scen_coordinator}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

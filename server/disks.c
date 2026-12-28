@@ -31,6 +31,7 @@
 #include "../src/compat.h"
 #include "../src/cvol.h"
 #include "../src/internal.h"
+#include "../src/ondisk.h"
 #include "../src/replfile.h"
 
 #define HBS_DISKS_VER      4u
@@ -460,6 +461,20 @@ static const struct known_disk *known_find_path(const char *path)
     return NULL;
 }
 
+/* A disk that this server has used before and cannot use now: its store as it was, DOWN. */
+static void known_is_down(struct disk_entry *d, const struct known_disk *kd)
+{
+    d->present = 0;
+    d->state = META_STORE_DOWN;
+    memcpy(d->meta.store_id, kd->store_id, 16);
+    d->meta.disk_class = kd->disk_class;
+    d->meta.sync_p50_us = kd->sync_us;
+    d->effective_class = kd->disk_class;
+    d->uses = kd->uses;
+    d->size_bytes = kd->size_bytes > 0 ? kd->size_bytes : 1;
+    d->sync_us = kd->sync_us;
+}
+
 static void known_save_snapshot(const char *state_dir, const struct known_disk *rows, int nrows, int primary_in_state,
                                 int have_primary, const uint8_t primary_id[16])
 {
@@ -584,6 +599,8 @@ int disks_mutant_parse(const char *name)
         return DISKS_MUT_CLASSSILENT;
     if (strcmp(name, "missingasnew") == 0)
         return DISKS_MUT_MISSINGASNEW;
+    if (strcmp(name, "syncrefuses") == 0)
+        return DISKS_MUT_SYNCREFUSES;
     if (strcmp(name, "stallexit") == 0)
         return DISKS_MUT_STALLEXIT;
     if (strcmp(name, "stallnoresign") == 0)
@@ -608,6 +625,8 @@ int disks_mutant_parse(const char *name)
         return DISKS_MUT_ADOPT_LOGDIR;
     if (strcmp(name, "adoptnorebind") == 0)
         return DISKS_MUT_ADOPT_NOREBIND;
+    if (strcmp(name, "waldecimal") == 0)
+        return DISKS_MUT_WALDECIMAL;
     return -1;
 }
 
@@ -1877,9 +1896,10 @@ static int sv_check_disks_file(const char *state_dir, char *err, size_t errlen)
     while (l > 0 && buf[l - 1] == '\r')
         buf[--l] = '\0';
     static const char pfx[] = "tsdb disks ";
-    if (strncmp(buf, pfx, sizeof pfx - 1) != 0)
+    size_t pfx_len = sizeof pfx - 1;
+    if (strncmp(buf, pfx, pfx_len) != 0)
         return 0;
-    const char *vp = buf + sizeof pfx - 1;
+    const char *vp = buf + pfx_len;
     if (*vp < '0' || *vp > '9')
         return 0;
     char *end = NULL;
@@ -2201,16 +2221,7 @@ int disks_prepare(const struct disks_cfg *cfg, char *err, size_t errlen)
                 goto loaded_ok;
             }
 #endif
-            /* Known store whose path lacks DISK or is gone: reported DOWN, never made new (E58). */
-            d->present = 0;
-            d->state = META_STORE_DOWN;
-            memcpy(d->meta.store_id, kd->store_id, 16);
-            d->meta.disk_class = kd->disk_class;
-            d->meta.sync_p50_us = kd->sync_us;
-            d->effective_class = kd->disk_class;
-            d->uses = kd->uses;
-            d->size_bytes = kd->size_bytes > 0 ? kd->size_bytes : 1;
-            d->sync_us = kd->sync_us;
+            known_is_down(d, kd); /* never made new (E58) */
             char hex[33];
             chunk_oid_hex(kd->store_id, hex);
             if (raw_unreadable)
@@ -2237,7 +2248,32 @@ int disks_prepare(const struct disks_cfg *cfg, char *err, size_t errlen)
                 pthread_mutex_unlock(&g_mu);
                 return -1;
             }
+            /* DISK, chunks/ and the v<N> of this disk: names that a process which died may never have synced. A disk that cannot
+             * do it is that disk's fault alone (E57): a known one is DOWN, as one that is gone, and the start goes on for the
+             * others and for the vote. Not the disk of the engine's root, which nothing here runs without, nor one that this
+             * server has never used: whoever added it is told. */
+            struct stat lst;
+            bool synced = fstat(lfd, &lst) != 0 || !S_ISDIR(lst.st_mode) || ondisk_dir(lfd, "disk") == 0;
             close(lfd);
+            if (!synced) {
+                const struct known_disk *kd = known_find_path(d->path);
+                bool refuse = d->is_dir || (G.have_primary_id && memcmp(dm.store_id, G.primary_id, 16) == 0) || !kd ||
+                              memcmp(dm.store_id, kd->store_id, 16) != 0;
+#ifdef TSDB_TEST_HOOKS
+                refuse |= G.mutant == DISKS_MUT_SYNCREFUSES;
+#endif
+                if (refuse) {
+                    snprintf(err, errlen, "disk %s: its directory cannot be synced", d->path);
+                    pthread_mutex_unlock(&g_mu);
+                    return -1;
+                }
+                known_is_down(d, kd);
+                char hex[33];
+                chunk_oid_hex(kd->store_id, hex);
+                fprintf(stderr, "tsdbd: disks: %s: the directory of known store %s cannot be synced, reporting DOWN\n", d->path, hex);
+                G.ndisks++;
+                continue;
+            }
         }
         if (dm.bound) {
             if (peek_have_node) {
@@ -4449,13 +4485,20 @@ static int has_suffix(const char *s, const char *suf)
     return sl >= fl && strcmp(s + sl - fl, suf) == 0;
 }
 
+/* The number of a WAL segment, wal_<16 hex digits>.log (wal_name). It was read as decimal: a name with a digit from a to
+ * f was then no segment at all, and what the volume keeps of its log for the replicas counted as young data. */
 static int parse_wal_seq(const char *name, uint64_t *seq_out)
 {
-    if (strncmp(name, "wal_", 4) != 0 || !has_suffix(name, ".log"))
+    if (!wal_file_name(name))
         return 0;
     char *end = NULL;
+    int base = 16;
+#ifdef TSDB_TEST_HOOKS
+    if (disks_mutant() == DISKS_MUT_WALDECIMAL)
+        base = 10;
+#endif
     errno = 0;
-    unsigned long long v = strtoull(name + 4, &end, 10);
+    unsigned long long v = strtoull(name + 4, &end, base);
     if (errno != 0 || !end || strcmp(end, ".log") != 0)
         return 0;
     *seq_out = (uint64_t)v;

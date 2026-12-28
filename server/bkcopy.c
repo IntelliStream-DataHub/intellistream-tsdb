@@ -324,6 +324,7 @@ struct bkcopy {
     uint64_t bytes_copied;
     uint64_t bytes_skipped;
     uint64_t pace_wait_ns;
+    uint64_t pace_waits;
 };
 
 static uint64_t mono_ns(void)
@@ -354,6 +355,17 @@ void bkcopy_test_slow_file(const char *path)
 }
 #endif
 
+/* The active job was cancelled, or the worker is being stopped (under mu). */
+static bool told_to_stop(const struct bkcopy *bc, size_t bytes)
+{
+#ifdef TSDB_TEST_HOOKS
+    if (bytes && bks_mutant == BKS_MUT_STOPLATE)
+        return false; /* planted bug: heard only between two files */
+#endif
+    (void)bytes;
+    return bc->stop || bc->active_cancelled;
+}
+
 static int bkcopy_pace_cb(void *ctx, size_t bytes)
 {
     struct bkcopy *bc = ctx;
@@ -368,7 +380,7 @@ static int bkcopy_pace_cb(void *ctx, size_t bytes)
 #endif
 
     pthread_mutex_lock(&bc->mu);
-    if (bc->stop || bc->active_cancelled) {
+    if (told_to_stop(bc, bytes)) {
         pthread_mutex_unlock(&bc->mu);
         return TSDB_ERR_ABANDONED;
     }
@@ -381,7 +393,7 @@ static int bkcopy_pace_cb(void *ctx, size_t bytes)
 
     size_t rem = bytes;
     while (rem > 0) {
-        if (bc->stop || bc->active_cancelled) {
+        if (told_to_stop(bc, bytes)) {
             pthread_mutex_unlock(&bc->mu);
             return TSDB_ERR_ABANDONED;
         }
@@ -409,6 +421,7 @@ static int bkcopy_pace_cb(void *ctx, size_t bytes)
         struct timespec dl;
         tsdb_cond_deadline_ns(&dl, wait_ns);
         uint64_t t0 = mono_ns();
+        bc->pace_waits++;
         (void)pthread_cond_timedwait(&bc->cv, &bc->mu, &dl);
         uint64_t t1 = mono_ns();
         if (t1 > t0)
@@ -731,6 +744,7 @@ void bkcopy_stats(struct bkcopy *bc, struct bkcopy_stats *out)
     out->bytes_copied = bc->bytes_copied;
     out->bytes_skipped = bc->bytes_skipped;
     out->pace_wait_ns = bc->pace_wait_ns;
+    out->pace_waits = bc->pace_waits;
     out->active = bc->active_id != 0 ? 1u : 0u;
     out->queued = bc->queued;
     out->backup_mb_s = bc->backup_mb_s;

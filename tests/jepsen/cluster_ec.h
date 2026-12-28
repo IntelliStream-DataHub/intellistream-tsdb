@@ -1385,13 +1385,22 @@ static int r12_stripe_nodes(int *out_nodes, int max_n)
     return best_n;
 }
 
+/* How long a rot nemesis waits for a settled object to damage: half the run, 25 s at least. The first cold object
+ * exists only once the filler has passed into the next partition and the finished one was settled; how soon that is
+ * depends on the machine and the seed, so it is a condition to wait for, not a number to tune (a fixed 25 s ended an
+ * honest run with "had no effect", rotcold seed 602). */
+static int64_t r12_settled_wait_ms(void)
+{
+    return (int64_t)seconds * 500 > 25000 ? (int64_t)seconds * 500 : 25000;
+}
+
 /* rotparity (R12): flips 1 byte in the last cell of a parity chunk (pos >= k') of a settled object at rest. */
 static void nem_rotparity(void)
 {
     char path[PATH_MAX + 192] = "";
     int node = -1;
     chunk_hdr h;
-    for (int tries = 0; tries < 50 && node < 0; tries++) {
+    for (int64_t t0 = now_ms(); node < 0 && now_ms() - t0 < r12_settled_wait_ms();) {
         int off = rnd_range(0, nn - 1);
         for (int s = 0; s < nn; s++) {
             int i = (off + s) % nn;
@@ -1422,7 +1431,7 @@ static void nem_rotcold(void)
     char path[PATH_MAX + 192] = "";
     int node = -1;
     chunk_hdr h;
-    for (int tries = 0; tries < 50 && node < 0; tries++) {
+    for (int64_t t0 = now_ms(); node < 0 && now_ms() - t0 < r12_settled_wait_ms();) {
         char oids[64][33];
         int no = r12_list_ec_oids(oids, 64, 1);
         if (no > 0) {
@@ -1825,11 +1834,11 @@ static void nem_rotthenm(void)
      * have settled yet. */
     char oids[64][33];
     int no = 0;
-    for (int tries = 0; tries < 50 && no == 0; tries++) {
+    for (int64_t t0 = now_ms(); no == 0 && now_ms() - t0 < r12_settled_wait_ms();) {
         no = r12_list_ec_oids(oids, 64, 1);
         if (no == 0 && r12_big_ready)
             break;
-        if (no == 0 && tries >= 10)
+        if (no == 0 && now_ms() - t0 >= 5000)
             no = r12_list_ec_oids(oids, 64, 0);
         if (no == 0)
             hold_ms(500);

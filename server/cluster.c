@@ -60,6 +60,10 @@
  * (1 + drift) is the earliest time a promotion away from X is safe; a new Raft leader declares nobody down before it
  * (and before max(node_timeout, lease) of its own leadership). While its lease has run out, a server answers every
  * request on a cluster volume it leads UNAVAILABLE (WHY UNREACHABLE, retry_after 200 ms) and repld admits no write.
+ * What a lease is worth follows from what the Raft leader looked at when it gave it, the report in the same heartbeat
+ * against its applied record and its promotions. So it gives none before it has applied an entry of its own term
+ * (lease_to_give), a promotion with a proposed grant stays until that is applied (promote_duty), and the lease counts only
+ * for the volumes that this heartbeat or an earlier one said this server leads (cluster_lease_covers, cvol_why).
  * The leases of the data links (repld's heartbeats, L1) are about those links only: they never extend this lease.
  * Promotion (design-cluster.md 6.2): FENCE {u32 vol, u64 fence} goes from the Raft leader to each ISR member of a
  * volume whose leader is down, reported it LOCAL_FAULT or resigned; the member's driver saves the fence in REPL
@@ -119,6 +123,7 @@
 #include "pace.h"
 #include "peerlink.h"
 #include "place.h"
+#include "repl.h"
 #include "raft/raft.h"
 #include "raft/raft_log.h"
 #include "raft/raft_wire.h"
@@ -127,6 +132,7 @@
 #include "tsdb_crypto.h"
 #include "tsdb_protocol.h"
 #include "../src/compat_triple.h"
+#include "../src/ondisk.h"
 
 _Static_assert(CLUSTER_BUILD_MAX == TSDB_COMPAT_BUILD_MAX, "CLUSTER_BUILD_MAX and TSDB_COMPAT_BUILD_MAX must match");
 
@@ -222,7 +228,7 @@ enum {
 
 /* the sections of a heartbeat (after its address fields) */
 enum { HBS_NODE = 1, HBS_VOLUMES = 2, HBS_DOMAINS = 3, HBS_LEASE = 4, HBS_UNREACH = 5, HBS_ISR = 6, HBS_STORES = 7,
-       HBS_FILL = 8, HBS_LIVE_OBJS = 9 };
+       HBS_FILL = 8, HBS_LIVE_OBJS = 9, HBS_ISR_EPOCH = 16 };
 #define FREE_MIN_DEFAULT (1ull << 30) /* a state directory below this is not voter_ok (M11) */
 
 /* ------------------------------------------------------------------ bytes */
@@ -1472,7 +1478,10 @@ static struct {
     uint64_t uw_rgen;        /* the restore generation of the copy at uw_at */
     uint64_t uw_seen;        /* C.sm.applied at the last users_push (the loop pushes when it moved) */
     int uw_said;
+    uint64_t out_at, out_rgen; /* the newest state handed out (hand_out): its applied index and restore generation */
+    int out_any, out_held;     /* something was handed out; the state is being held now (said once per rebuild) */
 
+    uint64_t hb_ns; /* when the last heartbeat was sent (cluster_beat_now) */
     uint64_t next_hb, next_manage, next_duty, watch_conn, watch_next_try;
     int balance_armed, balance_override, balance_was_rebuilding, balance_cap_logged;
     uint64_t balance_sig, balance_override_term;
@@ -1567,7 +1576,9 @@ static struct {
     char stallfile[1100];
     char holdopensfile[1100];
     int hold_raft;       /* TSDB_CLUSTER_TEST hold_raft_file=1: the Raft core is neither ticked nor given a message while
-                          * <state-dir>/holdraft exists (heartbeats go on: test_cluster users widens a catch-up with it) */
+                          * <state-dir>/holdraft exists (heartbeats go on: test_cluster users widens a catch-up with it);
+                          * 2: nor does it take an entry (a held leader sends one it took, so the others go on hearing
+                          * a leader and hold no election) */
     char holdraftfile[1100];
     int hold_term;       /* TSDB_CLUSTER_TEST hold_term_file=1: drop entry-bearing AppendEntries from a new leader before
                           * its first commit of the term while <state-dir>/holdterm exists (test_cluster userlease) */
@@ -1582,6 +1593,10 @@ static struct {
     int hold_copy;       /* TSDB_CLUSTER_TEST hold_copy_file=1: no new metadata copy is published while <state-dir>/holdcopy
                           * exists (test_cluster fwddepose: an entry node's copy names a leader deposed since) */
     char holdcopyfile[1100];
+    int hold_recs;       /* TSDB_CLUSTER_TEST hold_recs_file=1: no volume record is pushed to the volume manager while
+                          * <state-dir>/holdrecs exists (test_cluster lateappend: a message of a new epoch reaches a
+                          * driver before the record of that epoch) */
+    char holdrecsfile[1100];
     char faildirsyncfile[1100]; /* fail_snap_dirsync=2 */
     int stall_loop;      /* TSDB_CLUSTER_TEST stall_loop_file=1: the cluster thread's loop stalls while <state-dir>/stallloop
                           * exists (test_cluster copycaught: cluster_copy_caught_up read on another thread) */
@@ -1600,7 +1615,8 @@ static struct {
                           * user named probe-drop through cluster_user_propose from another thread (test_cluster users) */
     int push_every_apply; /* TSDB_CLUSTER_TEST push_every_apply=1: the users watch is given the copy at every loop pass
                            * that applied something, as while a read barrier waits (test_cluster userreplay: a held
-                           * older list would otherwise go out only if a heartbeat fell inside the replay) */
+                           * older list would otherwise go out only if a heartbeat fell inside the replay), and the
+                           * volume manager its records (voterreplay, for the same reason) */
     int ul_tick_stale;   /* TSDB_CLUSTER_TEST ul_tick_stale=1: the 100 ms duty does not move cluster_user_propose's address
                           * once it names a leader; only a role change does (test_cluster userlease: a new leader that
                           * sent its own users' change to the deposed one would do so every time, not in a 100 ms window) */
@@ -1688,9 +1704,12 @@ static void fail_stop(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
+    flockfile(stderr);
     fputs("tsdbd: cluster: ", stderr);
     vfprintf(stderr, fmt, ap);
     fputs(": stopping (fail-stop)\n", stderr);
+    fflush(stderr);
+    funlockfile(stderr);
     va_end(ap);
     fail_stop_gasp();
     _exit(1);
@@ -1713,9 +1732,11 @@ static void say(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
+    flockfile(stderr);
     fputs("tsdbd: cluster: ", stderr);
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
+    funlockfile(stderr);
     va_end(ap);
 }
 
@@ -1739,6 +1760,17 @@ static int fsync_dir(const char *d)
     if (fd < 0)
         return -1;
     int rc = fsync(fd);
+    close(fd);
+    return rc;
+}
+
+/* The names in directory d are on the disk before this start relies on them (ondisk.h; `what` for its planted bug). */
+static int settle_dir(const char *d, const char *what)
+{
+    int fd = open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    int rc = ondisk_dir(fd, what);
     close(fd);
     return rc;
 }
@@ -1894,7 +1926,28 @@ enum cl_mutant {
                                * as the new leader's time to hear them (leader_settled) */
     CLM_UNHEARDOLD = 48,      /* promo_step keeps p->old in g.reply[] on META_GR_UNHEARD (failoverhb) */
     CLM_PROMOOUTPICK = 49,    /* promo_step treats META_OUT as routable/live alongside UP/DRAINING (failoverhb) */
-    CLM_REPORTSMAPPLIED = 50  /* users_enforced_applied reports C.sm.applied even when users_push failed (userstale) */
+    CLM_REPORTSMAPPLIED = 50, /* users_enforced_applied reports C.sm.applied even when users_push failed (userstale) */
+    CLM_COPYREBUILD = 51,     /* the copy is published while C.sm is rebuilt below it (hand_out; voterreplay) */
+    CLM_VOLREBUILD = 52,      /* the volume manager is given the records of such a state (voterreplay) */
+    CLM_BOTHREBUILD = 53,     /* both: a running member made a voter deletes a replica the group names (voterreplay) */
+    CLM_SILENTLEAD = 54,      /* a leader that is up and does not name its volume is never taken as resigned */
+    CLM_OWNFENCE = 55,        /* the Raft leader renews its own lease while a promotion waits for its answer (ownlease) */
+    CLM_OWNSTALE = 56,        /* ... and while it reports itself the writer of a volume another leads (staleraft) */
+    CLM_OPENSPIN = 57,        /* a leader elected while it is DOWN is replaced at every round, by itself (openspin) */
+    CLM_DOWNPASS = 58,        /* promo_step takes DOWN for the end of the old leader's lease (downlease) */
+    CLM_LEASENOCAND = 59,     /* no lease for the old leader of a promotion that has nobody to promote (openlease) */
+    CLM_NAMEDOPEN = 60,       /* a volume named in a member's report counts as open there (openspin2) */
+    CLM_OLDFAULT = 61,        /* a leader is replaced for a failure of its copy that it reported long ago (oldfault) */
+    CLM_GRANTGIVEUP = 62,     /* a promotion is given up at PROMO_GIVEUP_NS with its grant in the Raft log (grantlate) */
+    CLM_LEASEUNAPPLIED = 63,  /* leases before the Raft leader has applied an entry of its own term (leaseterm) */
+    CLM_LEASEANYBEAT = 64,    /* a lease counts for a volume whatever the heartbeat that earned it said (leadlate) */
+    CLM_FAULTLEASE = 65,      /* a promotion for a failed copy never waits for the old leader's lease, nor holds one back,
+                               * although that one leads the volume again (faultback) */
+    CLM_FAULTEARLY = 66,      /* nor does one that a new Raft leader begins, although an earlier one may have given the old
+                               * leader a lease after its copy worked again (faultraft) */
+    CLM_DAMAGEDOPEN = 70,     /* like CLM_NAMEDOPEN for a volume reported DAMAGED, which the start loads before any open (openspin3) */
+    CLM_DEADSHRINK = 71,      /* propose_isr / cut_move act on a dead or unconfirmed leader's ISR shrink (CR-D-32) */
+    CLM_FORCEEPOCH = 72       /* promo_step compares forced leader's end with v->isr_commit by position only (CR-5) */
 };
 
 static int cl_mutant(void);
@@ -2077,13 +2130,15 @@ static void test_knobs(void)
         else if (sscanf(p, "hold_opens_file=%llu", &v) == 1)
             C.hold_opens = v != 0;
         else if (sscanf(p, "hold_raft_file=%llu", &v) == 1)
-            C.hold_raft = v != 0;
+            C.hold_raft = (int)v;
         else if (sscanf(p, "hold_term_file=%llu", &v) == 1)
             C.hold_term = v != 0;
         else if (sscanf(p, "hold_apply_file=%llu", &v) == 1)
             C.hold_apply = v != 0;
         else if (sscanf(p, "hold_copy_file=%llu", &v) == 1)
             C.hold_copy = v != 0;
+        else if (sscanf(p, "hold_recs_file=%llu", &v) == 1)
+            C.hold_recs = v != 0;
         else if (sscanf(p, "copy_lag_ms=%llu", &v) == 1)
             C.copy_lag_ns = v * MS;
         else if (sscanf(p, "stall_loop_file=%llu", &v) == 1)
@@ -2334,6 +2389,21 @@ static struct conn *conn_to(uint32_t id)
     return dial_conn(peer, id);
 }
 
+/* 1 if there is currently an authenticated (CS_READY), live connection to `id` (or id == C.id); never dials. */
+static int peer_conn_ready(uint32_t id)
+{
+    if (!id)
+        return 0;
+    if (id == C.id)
+        return 1;
+    for (size_t i = 0; i < C.nconns; i++) {
+        const struct conn *c = C.conns[i];
+        if (!c->dead && c->state == CS_READY && c->id == id)
+            return 1;
+    }
+    return 0;
+}
+
 static int cl_compat_log_allow(uint32_t id, const char *peer)
 {
     const char *p = (peer && peer[0]) ? peer : "";
@@ -2506,6 +2576,20 @@ static int cl_mutant(void)
             : !strcmp(e, "probelate")     ? CLM_PROBELATE
             : !strcmp(e, "probeinit")     ? CLM_PROBEINIT
             : !strcmp(e, "deposedstuck")  ? CLM_DEPOSEDSTUCK
+            : !strcmp(e, "silentlead")    ? CLM_SILENTLEAD
+            : !strcmp(e, "ownfence")      ? CLM_OWNFENCE
+            : !strcmp(e, "ownstale")      ? CLM_OWNSTALE
+            : !strcmp(e, "openspin")      ? CLM_OPENSPIN
+            : !strcmp(e, "downpass")      ? CLM_DOWNPASS
+            : !strcmp(e, "leasenocand")   ? CLM_LEASENOCAND
+            : !strcmp(e, "namedopen")     ? CLM_NAMEDOPEN
+            : !strcmp(e, "damagedopen")   ? CLM_DAMAGEDOPEN
+            : !strcmp(e, "oldfault")      ? CLM_OLDFAULT
+            : !strcmp(e, "grantgiveup")   ? CLM_GRANTGIVEUP
+            : !strcmp(e, "leaseunapplied") ? CLM_LEASEUNAPPLIED
+            : !strcmp(e, "leaseanybeat")  ? CLM_LEASEANYBEAT
+            : !strcmp(e, "faultlease")    ? CLM_FAULTLEASE
+            : !strcmp(e, "faultearly")    ? CLM_FAULTEARLY
             : !strcmp(e, "fencelease")    ? CLM_FENCELEASE
             : !strcmp(e, "oldpass")       ? CLM_OLDPASS
             : !strcmp(e, "movegiveup")    ? CLM_MOVEGIVEUP
@@ -2532,6 +2616,11 @@ static int cl_mutant(void)
             : !strcmp(e, "unheardold")      ? CLM_UNHEARDOLD
             : !strcmp(e, "promooutpick")    ? CLM_PROMOOUTPICK
             : !strcmp(e, "reportsmapplied") ? CLM_REPORTSMAPPLIED
+            : !strcmp(e, "copyrebuild")     ? CLM_COPYREBUILD
+            : !strcmp(e, "volrebuild")      ? CLM_VOLREBUILD
+            : !strcmp(e, "bothrebuild")     ? CLM_BOTHREBUILD
+            : !strcmp(e, "deadshrink")      ? CLM_DEADSHRINK
+            : !strcmp(e, "forceepoch")      ? CLM_FORCEEPOCH
                                             : CLM_NONE;
         atomic_store_explicit(&m, v, memory_order_relaxed);
     }
@@ -2566,7 +2655,10 @@ static uint64_t mono_ns(void) { return iso_now_ns(); }
 
 static _Atomic uint64_t g_stamp_ns; /* the serving loop's last stamp (0: never) */
 static _Atomic uint64_t g_lease_ns; /* this server's read lease runs until this (mono_ns; 0: none) */
+static _Atomic uint64_t g_lease_beat_ns; /* when the newest heartbeat that was given a lease was built (mono_ns) */
 static atomic_int g_beat_soon;      /* cluster_beat_soon: send the next heartbeat at the next duty round */
+static atomic_int g_beat_now;       /* cluster_beat_now: send it at once (BEAT_NOW_NS after the last one) */
+#define BEAT_NOW_NS (20 * MS)       /* a server that begins to lead hundreds of volumes sends 50 heartbeats a second */
 
 void cluster_beat_soon(void) { atomic_store_explicit(&g_beat_soon, 1, memory_order_relaxed); }
 
@@ -2577,6 +2669,16 @@ void cluster_loop_stamp(void) { atomic_store_explicit(&g_stamp_ns, mono_ns(), me
 static _Atomic uint64_t g_lease_gen; /* + 1 whenever a lease begins after the last one had ended (lease_extend) */
 
 int cluster_lease_valid(void) { return mono_ns() < atomic_load_explicit(&g_lease_ns, memory_order_acquire); }
+
+int cluster_lease_covers(uint64_t beat_ns)
+{
+    if (!cluster_lease_valid())
+        return 0;
+    if (cl_mutant() == CLM_LEASEANYBEAT)
+        return 1;
+    /* loaded after the lease's end: whoever sees the lease of a heartbeat sees that heartbeat (lease_given) */
+    return beat_ns && atomic_load_explicit(&g_lease_beat_ns, memory_order_acquire) >= beat_ns;
+}
 
 uint64_t cluster_lease_gen(void) { return atomic_load_explicit(&g_lease_gen, memory_order_acquire); }
 
@@ -2615,6 +2717,15 @@ static void lease_extend(uint64_t until)
     }
 }
 
+/* A heartbeat that this server built at beat_ns was given a lease until `until`. */
+static void lease_given(uint64_t beat_ns, uint64_t until)
+{
+    uint64_t b = atomic_load_explicit(&g_lease_beat_ns, memory_order_relaxed);
+    if (beat_ns > b) /* the cluster thread is the only writer */
+        atomic_store_explicit(&g_lease_beat_ns, beat_ns, memory_order_release);
+    lease_extend(until);
+}
+
 /* E(1-d)/(1+d), exactly as raft_new computes the core's lease */
 static uint64_t core_lease_ns(uint64_t e, uint64_t d) { return e - e * 2 * d / (1000000 + d); }
 
@@ -2641,6 +2752,22 @@ static uint64_t core_lease_until(uint64_t now)
         until = until > cut ? until - cut : 0;
     }
     return now < until ? until : 0;
+}
+
+static int promo_holds_lease(uint32_t node);
+
+/* How long a lease that this Raft leader gives `node` now is covered by its own (0: none is given), the same for the
+ * others (on_hb) and for this server (heartbeat). Whether a promotion or a record speaks against it is read from the
+ * applied state, so this server must have applied an entry of its own term first: until then a promotion that an earlier
+ * Raft leader had committed may still be ahead of it in the log (test_cluster leaseterm), and so may one that this
+ * server proposed in an earlier term of its own (promote_duty forgets its promotions with the term). */
+static uint64_t lease_to_give(uint32_t node, uint64_t now)
+{
+    if (promo_holds_lease(node))
+        return 0;
+    if (C.r && C.sm.applied_term != raft_get_term(C.r) && cl_mutant() != CLM_LEASEUNAPPLIED && cl_mutant() != CLM_NOQUORUM)
+        return 0;
+    return core_lease_until(now);
 }
 
 /* Does the serving loop run? (without the gate: always) */
@@ -2914,12 +3041,47 @@ void cluster_del_settings_watch(cluster_settings_watch_fn fn, void *arg)
     pthread_mutex_unlock(&g_sw_mu);
 }
 
+/* Whether C.sm may leave the cluster thread: become the published copy, or go to the volume manager. Not while it is
+ * older than a state this process handed out before.
+ *
+ * The group's metadata only moves forward, but this server's state machine does not. A member made a voter while it
+ * runs starts its Raft core (core_boot; reseed_self inside it), and the state is built again from the snapshot, or from
+ * nothing, by replaying the log in batches: C.sm stands at states the group left behind long ago, for a loop pass or
+ * for seconds. Handing those out took back what the rest of the process had acted on. The worst: a state from before
+ * a replica was placed here does not name this server for the volume, neither in the push nor in the copy that the
+ * manager checks the push against (removed_here, cvolset_mgr.c), so the manager took it for a removal and deleted v<N>,
+ * a copy the group went on counting (Specular's MC-8; test_cluster voterreplay). Settings, backup pins, epochs and
+ * leaders went back as well.
+ *
+ * Holding delays nothing: such a state has no entry that was not handed out already. The rule is users_push's (A32)
+ * and state_after's: a restore, with its higher generation, is the one way the group itself goes back, and it passes.
+ * A process that starts has handed out nothing, so a restarted voter's replay is not held; its volumes wait for its own
+ * incarnation (vol_watch_duty). `mutant` names the planted bug that lets this caller pass. */
+static int hand_out(int mutant)
+{
+    if (C.out_any &&
+        (C.sm.restore_gen < C.out_rgen || (C.sm.restore_gen == C.out_rgen && C.sm.applied < C.out_at))) {
+        if (!C.out_held)
+            say("its metadata state is rebuilt from the Raft log and stands at index %" PRIu64 ": this server goes on"
+                " with the copy it has, index %" PRIu64 ", until the log is back there", C.sm.applied, C.out_at);
+        C.out_held = 1;
+        return cl_mutant() == mutant || cl_mutant() == CLM_BOTHREBUILD;
+    }
+    C.out_any = 1;
+    C.out_at = C.sm.applied;
+    C.out_rgen = C.sm.restore_gen;
+    C.out_held = 0;
+    return 1;
+}
+
+/* Gives the settings watches the settings of the published copy (g_set_last, copy_publish), never C.sm's own: a state
+ * that is being rebuilt has older ones. */
 static void settings_watch_duty(void)
 {
-    if (!C.sm.initialised || !C.sm.settings_version)
+    if (!g_set_seen || !g_set_ver)
         return;
-    uint64_t ver = C.sm.settings_version;
-    struct meta_settings snap = C.sm.set;
+    uint64_t ver = g_set_ver;
+    struct meta_settings snap = g_set_last;
     struct {
         cluster_settings_watch_fn fn;
         void *arg;
@@ -2953,19 +3115,18 @@ static void copy_publish(void)
 {
     if (cc_retired.v)
         cc_reclaim();
-    if (!C.sm.initialised || (C.hold_copy && access(C.holdcopyfile, F_OK) == 0))
+    if (!C.sm.initialised || (C.hold_copy && access(C.holdcopyfile, F_OK) == 0) || !hand_out(CLM_COPYREBUILD))
         return;
-    if (!g_set_seen) {
-        g_set_seen = 1;
-        g_set_ver = C.sm.settings_version;
-        g_set_last = C.sm.set;
-    } else if (C.sm.settings_version != g_set_ver) {
+    if (g_set_seen && C.sm.settings_version != g_set_ver) {
         char diff[512];
         meta_settings_diff_fmt(&g_set_last, &C.sm.set, diff, sizeof diff);
         say("settings updated (version %" PRIu64 "): %s", C.sm.settings_version, diff[0] ? diff : "(unchanged)");
-        g_set_ver = C.sm.settings_version;
-        g_set_last = C.sm.set;
     }
+    /* Always the settings of the state just handed out, the same version or not: settings_watch_duty gives these to a
+     * watch, and after a disaster restore an equal version may stand for other settings. */
+    g_set_seen = 1;
+    g_set_ver = C.sm.settings_version;
+    g_set_last = C.sm.set;
     if (C.sm.set.young_high_pct >= 10 && C.sm.set.young_high_pct <= 99 &&
         atomic_load_explicit(&g_young_high_pct, memory_order_relaxed) != C.sm.set.young_high_pct) {
         atomic_store_explicit(&g_young_high_pct, C.sm.set.young_high_pct, memory_order_release);
@@ -2978,6 +3139,12 @@ static void copy_publish(void)
         cur->pub.self == self)
         return;
     uint32_t nv = C.sm.nvolumes, nm = C.sm.nmembers;
+    /* the data links' threads dial from the copy published below: the RDMA pools must know by then how many links
+     * there will be (an OUT member may come back, a DESTROYED one never does) */
+    uint32_t others = 0;
+    for (uint32_t i = 0; i < nm; i++)
+        others += C.sm.members[i].id != self && C.sm.members[i].state < META_DESTROYED;
+    peerlink_rdma_expect(others);
     size_t bytes = sizeof(struct cc_snap) + (size_t)nv * sizeof(struct cluster_copy_vol) +
                    (size_t)nm * sizeof(struct cluster_copy_member);
     struct cc_snap *s = calloc(1, bytes);
@@ -3433,11 +3600,14 @@ static void *cc_hold_main(void *arg)
     return NULL;
 }
 
-/* Tests (test_cluster ccstress): the get/put/swap protocol under continuous readers, in-process with no cluster
- * running. `readers` threads loop get/put and check what they hold; this thread publishes `publishes` synthetic
- * snapshots through cc_swap. Readers stop at the deadline, so a starved swap returns then; it fails when the writer
- * did not get through (mutant cconeslot) or a reader saw a snapshot change or freed under it (ccnowait; ASan also
- * reports the use after free). */
+/* Tests (test_cluster ccstress): the get/put/swap protocol, in-process with no cluster running, in two parts.
+ * First ccst_parked: one reader stands still inside cluster_copy_get while snapshots are swapped, which is what a
+ * reader preempted there looks like. No swap may wait for it (mutant cconeslot) and the snapshot it loaded must not go
+ * (ccnowait); both are certain to show. Then continuous readers: `readers` threads loop get/put and check what they
+ * hold; this thread publishes `publishes` synthetic snapshots through cc_swap. Readers stop at the deadline; it fails
+ * when the writer did not get through or a reader saw a snapshot change or freed under it (ASan also reports the use
+ * after free). The load alone does not catch cconeslot for sure: on a server with many cores it found the readers'
+ * counter at 0 often enough to get through in 26 of its 30 s (2026-12-25). */
 struct ccst {
     atomic_int bad;
     atomic_ulong gets;
@@ -3473,10 +3643,82 @@ static void *ccst_reader(void *arg)
     return NULL;
 }
 
+/* a synthetic snapshot whose content says n everywhere */
+static struct cc_snap *ccst_snap(unsigned long n)
+{
+    size_t bytes = sizeof(struct cc_snap) + CCST_VOLS * sizeof(struct cluster_copy_vol);
+    struct cc_snap *s = calloc(1, bytes);
+    if (!s)
+        oom();
+    struct cluster_copy_vol *vols = (struct cluster_copy_vol *)(void *)(s + 1);
+    for (uint32_t i = 0; i < CCST_VOLS; i++)
+        vols[i] = (struct cluster_copy_vol){.number = i + 1, .epoch = n};
+    s->pub = (struct cluster_copy){.applied = n, .nvolumes = CCST_VOLS, .volumes = vols};
+    s->bytes = bytes;
+    atomic_init(&s->refs, 1);
+    atomic_init(&s->magic, CC_MAGIC);
+    return s;
+}
+
+#define CCST_PARKED_SWAPS 100
+static void *ccst_swapper(void *arg)
+{
+    for (unsigned long n = 2; n < 2 + CCST_PARKED_SWAPS; n++)
+        cc_swap(ccst_snap(n));
+    atomic_store((atomic_int *)arg, 1);
+    return NULL;
+}
+
+/* This thread takes the steps of cluster_copy_get by hand and stops between the load and its reference, the worst place
+ * to be preempted, while another thread swaps CCST_PARKED_SWAPS snapshots in. NULL, or what went wrong. */
+static const char *ccst_parked(unsigned ms)
+{
+    cc_swap(ccst_snap(1));
+    unsigned long p = atomic_load(&cc_phase.v); /* nobody else moves it yet: no second look is needed */
+    atomic_fetch_add(&cc_getting[p & 1].v, 1);
+    struct cc_snap *mine = atomic_load(&cc_cur.v);
+    atomic_int through;
+    atomic_init(&through, 0);
+    pthread_t th;
+    if (pthread_create(&th, NULL, ccst_swapper, &through) != 0) {
+        atomic_fetch_sub(&cc_getting[p & 1].v, 1);
+        return "no thread for the parked reader's swaps";
+    }
+    const uint64_t end = ccst_now() + (uint64_t)ms * 1000000ull;
+    while (!atomic_load(&through) && ccst_now() < end)
+        usleep(1000);
+    if (!atomic_load(&through)) {
+        atomic_fetch_sub(&cc_getting[p & 1].v, 1); /* the swaps end now */
+        pthread_join(th, NULL);
+        return "a swap waited for a reader that stood still inside cluster_copy_get";
+    }
+    pthread_join(th, NULL);
+    /* looked for by its address: a snapshot dropped too early must not be read here */
+    const struct cc_snap *x = cc_retired.v;
+    while (x && x != mine)
+        x = x->next;
+    if (x) /* the reader goes on: its reference, then out */
+        atomic_fetch_add(&mine->refs, 1);
+    atomic_fetch_sub(&cc_getting[p & 1].v, 1);
+    if (!x)
+        return "a snapshot was dropped while a reader was about to take its reference";
+    cc_clear(); /* every published reference goes; the reader's own keeps the snapshot */
+    int ok = atomic_load(&mine->magic) == CC_MAGIC && mine->pub.applied == 1 && mine->pub.volumes[0].epoch == 1;
+    cc_unref(mine);
+    cc_nretired_max = 0; /* the load below counts its own */
+    return ok ? NULL : "the snapshot a reader held changed under it";
+}
+
 int cluster_copy_stress(unsigned readers, unsigned long publishes, unsigned ms, char *why, size_t wn)
 {
     if (atomic_load(&cc_cur.v)) {
         snprintf(why, wn, "a copy is published: the cluster runs in this process");
+        return -1;
+    }
+    const char *parked = ccst_parked(ms);
+    if (parked) {
+        cc_clear();
+        snprintf(why, wn, "%s", parked);
         return -1;
     }
     uint64_t t0 = ccst_now();
@@ -3493,17 +3735,7 @@ int cluster_copy_stress(unsigned readers, unsigned long publishes, unsigned ms, 
     unsigned long done = 0;
     uint64_t worst = 0;
     while (done < publishes && ccst_now() < atomic_load(&t.deadline_ns)) {
-        size_t bytes = sizeof(struct cc_snap) + CCST_VOLS * sizeof(struct cluster_copy_vol);
-        struct cc_snap *s = calloc(1, bytes);
-        if (!s)
-            oom();
-        struct cluster_copy_vol *vols = (struct cluster_copy_vol *)(void *)(s + 1);
-        for (uint32_t i = 0; i < CCST_VOLS; i++)
-            vols[i] = (struct cluster_copy_vol){.number = i + 1, .epoch = done + 1};
-        s->pub = (struct cluster_copy){.applied = done + 1, .nvolumes = CCST_VOLS, .volumes = vols};
-        s->bytes = bytes;
-        atomic_init(&s->refs, 1);
-        atomic_init(&s->magic, CC_MAGIC);
+        struct cc_snap *s = ccst_snap(done + 1);
         uint64_t w0 = ccst_now();
         cc_swap(s);
         uint64_t w = ccst_now() - w0;
@@ -4413,6 +4645,7 @@ static void heard_sections(struct heard *h, struct rd *r, uint64_t now)
                 q->epoch = get64(&s);
                 q->isr_version = get64(&s);
                 q->commit = get64(&s);
+                q->commit_epoch = 0;
                 q->nisr = get32(&s);
                 if (q->nisr > META_REPLICAS_MAX)
                     s.bad = 1;
@@ -4427,6 +4660,21 @@ static void heard_sections(struct heard *h, struct rd *r, uint64_t now)
                 return;
             }
             h->nisr = n;
+        } else if (type == HBS_ISR_EPOCH) {
+            uint32_t n = get32(&s);
+            if (s.bad || n > CLUSTER_REPORT_ISR || (size_t)n * 8 > len) {
+                r->bad = 1;
+                return;
+            }
+            for (uint32_t i = 0; i < n && !s.bad; i++) {
+                uint64_t ce = get64(&s);
+                if (i < h->nisr)
+                    h->isr[i].commit_epoch = ce;
+            }
+            if (s.bad) {
+                r->bad = 1;
+                return;
+            }
         } else if (type == HBS_NODE) {
             uint8_t flags = get8(&s), dropped = get8(&s), rb = get8(&s);
             uint64_t fr = get64(&s);
@@ -5059,9 +5307,9 @@ static void apply_entry(struct meta_state *m, int own, uint64_t index, uint64_t 
             if (arc == META_ERR_LEVEL)
                 fail_stop_level(meta_need_level(m));
             if (meta_entry_older(data, len))
-                fail_stop("entry %" PRIu64 " (term %" PRIu64 ") was written by a build of metadata snapshot version 9 "
+                fail_stop("entry %" PRIu64 " (term %" PRIu64 ") was written by a build of metadata snapshot version %d "
                           "or older and this build reads version %d — " STATEVER_WINDOW_MSG, index, term,
-                          META_SNAP_VERSION);
+                          META_SNAP_VERSION - 1, META_SNAP_VERSION);
             fail_stop("entry %" PRIu64 " (term %" PRIu64 ") does not decode: this build cannot apply it", index,
                       term);
         }
@@ -5980,6 +6228,12 @@ static int core_boot(char *err, size_t errn)
     free(C.snap);
     C.snap = NULL;
     C.snaplen = C.snap_index = 0;
+    /* A name in the state directory (the snapshot, NODE) that a process which died may not have synced: what is done on it from
+     * here on, the log cut below a snapshot, must not outlive it. The same for the log's segments, below. */
+    if (settle_dir(C.metadir, "state") != 0) {
+        snprintf(err, errn, "cannot sync the directory %s", C.metadir);
+        return -1;
+    }
     if (exists(C.snapfile)) {
         if (load_image(C.snapfile, &C.sm, &C.snap, &C.snaplen, err, errn) != 0)
             return -1;
@@ -5998,6 +6252,10 @@ static int core_boot(char *err, size_t errn)
         return -1;
     raft_hard_state hs = {0};
     iso_err e = raft_log_hard_load(C.logdir, &hs, err, errn);
+    if ((e == ISO_OK || e == ISO_ERR_NOTFOUND) && settle_dir(C.logdir, "raft") != 0) {
+        snprintf(err, errn, "cannot sync the directory %s", C.logdir);
+        e = ISO_ERR_IO;
+    }
     if (e != ISO_OK && e != ISO_ERR_NOTFOUND) {
         raft_log_close(C.log);
         C.log = NULL;
@@ -6136,14 +6394,19 @@ static void core_stop(struct meta_state *next)
     ring_reset();
 }
 
+static int raft_held(void) { return C.hold_raft && access(C.holdraftfile, F_OK) == 0; }
+
 /* Proposes `e` (and frees it); whoever waits for it (an admin reply on `conn`, a member's state) is registered
  * before the core runs: a single voter commits and applies inside the pump. */
-static iso_err propose_ex(struct meta_entry *e, uint64_t conn, uint32_t reqid, uint32_t member, int is_out)
+static iso_err propose_ex(struct meta_entry *e, uint64_t conn, uint32_t reqid, uint32_t member, int is_out,
+                          raft_index *at) /* where the entry is in the log, set before anything applies it; may be NULL */
 {
     meta_entry_finish(e);
     raft_index idx = 0;
-    iso_err rc = raft_propose(C.r, e->buf, e->len, &idx);
+    iso_err rc = C.hold_raft == 2 && raft_held() ? ISO_ERR_BUSY : raft_propose(C.r, e->buf, e->len, &idx);
     meta_entry_free(e);
+    if (rc == ISO_OK && at)
+        *at = idx;
     if (rc == ISO_OK)
         pend_add(conn, reqid, member, idx, raft_get_term(C.r), is_out);
     else if (conn)
@@ -6154,12 +6417,10 @@ static iso_err propose_ex(struct meta_entry *e, uint64_t conn, uint32_t reqid, u
 
 static iso_err propose(struct meta_entry *e, uint64_t conn, uint32_t reqid, uint32_t member)
 {
-    return propose_ex(e, conn, reqid, member, 0);
+    return propose_ex(e, conn, reqid, member, 0, NULL);
 }
 
 /* ------------------------------------------------------------------ frames from peers */
-
-static int raft_held(void) { return C.hold_raft && access(C.holdraftfile, F_OK) == 0; }
 
 static void on_raft(struct conn *c, struct rd *r)
 {
@@ -6247,7 +6508,7 @@ static void on_hb(struct conn *c, struct rd *r)
     /* the lease (§7.1): only the Raft leader grants, and only while its own lease from the core holds (check-quorum:
      * no other Raft leader can exist before it ends), so an answer is never given after a new Raft leader began its
      * wait of one lease. A server sending a fail-stop last-gasp beat (D5) is exiting and gets no lease. */
-    uint64_t until = !h->failstop && h->send_ns && !promo_holds_lease(node) ? core_lease_until(now) : 0;
+    uint64_t until = !h->failstop && h->send_ns ? lease_to_give(node, now) : 0;
     int granted = until != 0;
     if (granted && until != UINT64_MAX && now >= until) /* only the mutants can: test_cluster lease looks for it */
         say("BUG: grants node %" PRIu32 " a lease %" PRIu64 " ms past the end of its own (term %" PRIu64 ")", node,
@@ -6315,7 +6576,7 @@ static void on_hb_ack(struct conn *c, struct rd *r)
     int from_leader = granted && leader && leader == c->id;
     if (!failstopping && (from_leader || (cl_mutant() == CLM_LEASEANYVOTER && c->id)) && echo && echo <= now &&
         drift < 1000000)
-        lease_extend(cluster_lease_end(echo, lease_ms, drift));
+        lease_given(echo, cluster_lease_end(echo, lease_ms, drift));
     if (term > C.hint_term || leader)
         C.hint_leader = leader;
     /* the users' barrier: the commit index of the Raft leader itself, in a term no older than any heard of, and only
@@ -6721,6 +6982,8 @@ static void put_status(struct buf *b)
 static const char *leader_peer(void)
 {
     uint32_t l = C.r ? raft_get_leader(C.r) : C.hint_leader;
+    if (l && l == C.id && C.padv[0])
+        return C.padv;
     const struct meta_member *m = l ? meta_member(peer_state(), l) : NULL;
     return m ? m->peer : "";
 }
@@ -8214,13 +8477,15 @@ static void on_probe_reply(struct conn *c, struct rd *r)
 struct vstate {
     uint32_t vol;
     uint32_t promo;                     /* 1 + the index of its promotion in g_promo: a hint promo_find checks */
-    uint8_t cut_held, dep_seen, cut_failed, forced, resigned;
+    uint8_t cut_held, cut_confirmed, shrink_held, dep_seen, cut_failed, forced, resigned;
     uint64_t cut_epoch, cut_version, cut_ns; /* cut_move: when a shrink of this basis was first held */
-    uint32_t dep_leader;                /* leader_deposed: since when this leader of this epoch does not lead */
-    uint64_t dep_epoch, dep_ns;
+    uint64_t shrink_epoch, shrink_version, shrink_hb_ns; /* propose_isr: first leader beat carrying a shrink < 2 */
+    uint32_t dep_leader;                /* leader_deposed: since when this leader of this epoch does not lead, or */
+    uint64_t dep_epoch, dep_ns;         /* names no such volume */
     uint64_t fail_epoch, fail_version;  /* a move given up for this basis: the shrink goes ahead */
     uint32_t forced_node;               /* force-leader, so that the promotion's log line can compare */
     uint64_t forced_epoch;
+    uint64_t down_epoch;                /* promo_step: the last epoch given to a member that was DOWN (0: none) */
     uint32_t resign_from;               /* a RESIGN of the record's leader heard since the last duty round */
     uint64_t resign_epoch;
 };
@@ -8326,10 +8591,12 @@ static void admin_volume_force(struct conn *c, uint32_t reqid, struct rd *r)
     struct vstate *vs = vs_find(number);
     if (vs)
         vs->forced = 1, vs->forced_node = node, vs->forced_epoch = v->epoch;
+    uint64_t want_epoch = v->isr_commit ? (v->isr_commit_epoch ? v->isr_commit_epoch : v->epoch) : 0;
     int tl = snprintf(text, sizeof text, "volume %" PRIu32 ": node %" PRIu32 " joins the ISR of epoch %" PRIu64
-                      " and is promoted (unclean). The last shrink's commit point is %" PRIu64 "; writes "
-                      "acknowledged past node %" PRIu32 "'s log end are lost (the promotion's log line compares the two)%s",
-                      number, node, v->epoch, v->isr_commit, node,
+                      " and is promoted (unclean). The last shrink's commit point is %" PRIu64 " (epoch %" PRIu64
+                      "); writes acknowledged past node %" PRIu32 "'s log end are lost (the promotion's log line "
+                      "compares epoch and position)%s",
+                      number, node, v->epoch, v->isr_commit, want_epoch, node,
                       v->redundancy == META_RED_EC ? ". Orphan collection is suspended until `tsdb cluster volume gc "
                                                      "resume`" : "");
     say("%s", text);
@@ -8465,6 +8732,18 @@ static void async_reply_post(uint64_t conn, uint32_t reqid, int32_t rc, const ch
     g_async_tail = item;
     ssize_t w = write(C.stop_pipe[1], "a", 1);
     (void)w;
+    pthread_mutex_unlock(&g_async_mu);
+}
+
+void cluster_beat_now(void)
+{
+    if (atomic_exchange(&g_beat_now, 1))
+        return; /* asked for already: the loop has been woken for it */
+    pthread_mutex_lock(&g_async_mu); /* the pipe is open for as long as g_async_running says so */
+    if (g_async_running) {
+        ssize_t w = write(C.stop_pipe[1], "b", 1);
+        (void)w;
+    }
     pthread_mutex_unlock(&g_async_mu);
 }
 
@@ -9246,6 +9525,7 @@ static void put_sections(struct buf *b, uint64_t now)
     sec_end(b, at);
     static struct cluster_report rep;
     memset(&rep, 0, sizeof rep);
+    rep.beat_ns = now;
     if (g_reporter)
         g_reporter(g_reporter_arg, &rep);
     for (unsigned i = 0; i < C.nk_vols && rep.nvols < CLUSTER_REPORT_VOLS; i++)
@@ -9321,6 +9601,13 @@ static void put_sections(struct buf *b, uint64_t now)
         }
     }
     sec_end(b, at);
+    if (rep.nisr > 0) {
+        at = sec_begin(b, HBS_ISR_EPOCH);
+        put32(b, rep.nisr);
+        for (uint32_t i = 0; i < rep.nisr; i++)
+            put64(b, rep.isr[i].commit_epoch);
+        sec_end(b, at);
+    }
     at = sec_begin(b, HBS_STORES);
     put32(b, atomic_load_explicit(&g_chunk_stores, memory_order_relaxed));
     sec_end(b, at);
@@ -9387,15 +9674,11 @@ static void heartbeat(uint64_t now)
         cfg = *raft_get_config(C.r);
     else if (!config_of(&C.sm, &cfg))
         return;
+    C.hb_ns = now;
     if (!loop_alive(now))
         return; /* the serving loop hangs: this server is not heard, not even by itself, and its lease runs out */
     uint64_t rep_applied = users_enforced_applied();
     heard_set(C.id, now, C.incarnation, rep_applied, C.adv, C.padv);
-    if (core_lease_until(now)) { /* the Raft leader's own lease */
-        const struct meta_settings *s = settings();
-        heard_get(C.id)->answered_ns = now;
-        lease_extend(cluster_lease_end(now, s->lease_ms, s->drift_ppm));
-    }
     frame_begin(&C.fb, F_HB);
     put32(&C.fb, C.id);
     put64(&C.fb, C.incarnation);
@@ -9439,6 +9722,15 @@ static void heartbeat(uint64_t now)
         getstr(&me, skip, sizeof skip);
         getstr(&me, skip, sizeof skip);
         heard_sections(heard_get(C.id), &me, now);
+    }
+    /* the Raft leader's own lease, on the terms of everyone else's (on_hb) and so only after its own report above: none
+     * while it says it is the writer of a volume that another leads (it would answer reads without the new leader's
+     * rows), none while a promotion away from it waits for its answer (a stuck driver never gives one, and the
+     * promotion goes ahead only once its last lease has run out). Specular's D-12 and D-11. */
+    if (lease_to_give(C.id, now)) {
+        const struct meta_settings *s = settings();
+        heard_get(C.id)->answered_ns = now;
+        lease_given(now, cluster_lease_end(now, s->lease_ms, s->drift_ppm));
     }
 #ifdef TSDB_TEST_HOOKS
     if (C.live_objs_test == 2) {
@@ -10145,12 +10437,18 @@ static void vol_watch_duty(void)
 {
     if (!g_vwatch || !C.sm.initialised || C.sm.applied == g_vwatch_applied)
         return;
+    if (C.hold_recs && access(C.holdrecsfile, F_OK) == 0)
+        return;
     /* Only a copy that holds this run's own incarnation (the leader's MEMBER_STATE up for it, committed after this
      * process started) is known to hold every REPLICA_OPEN committed before the restart: the volume manager judges a
      * directory's generation against it (an older copy of v<N> must not pass on a copy that has not seen the open it
      * predates), so nothing is pushed before. Without a quorum nothing is: the volumes stay RECOVERING. */
     const struct meta_member *me = meta_member(&C.sm, C.id);
     if (!me || me->incarnation != C.incarnation)
+        return;
+    /* Nor a state older than one handed out before: a member made a voter while it runs replays the log past its own
+     * incarnation too (it was up long before), and only this holds what follows. */
+    if (!hand_out(CLM_VOLREBUILD))
         return;
     g_vwatch_applied = C.sm.applied;
     static struct cluster_vol_rec recs[CLUSTER_REPORT_VOLS], prev[CLUSTER_REPORT_VOLS];
@@ -10891,10 +11189,11 @@ static void propose_isr_one(const struct cluster_isr_req *q, uint64_t epoch, uin
 {
     struct meta_entry e;
     meta_entry_init(&e);
-    meta_op_isr_change(&e, q->volume, epoch, version, q->node, q->rid, q->nisr, q->commit);
+    meta_op_isr_change_epoch(&e, q->volume, epoch, version, q->node, q->rid, q->nisr, q->commit, q->commit_epoch);
     if (propose(&e, 0, 0, 0) == ISO_OK)
         say("proposes volume %" PRIu32 " ISR of %" PRIu32 " members (epoch %" PRIu64 ", ISR version %" PRIu64
-            ", commit point %" PRIu64 ")", q->volume, q->nisr, epoch, version, q->commit);
+            ", commit point %" PRIu64 " of epoch %" PRIu64 ")", q->volume, q->nisr, epoch, version, q->commit,
+            q->commit_epoch);
 }
 
 static int isr_same_members(const struct cluster_isr_req *a, const struct cluster_isr_req *b)
@@ -10908,6 +11207,57 @@ static int isr_same_members(const struct cluster_isr_req *a, const struct cluste
 }
 
 static int cut_move(const struct meta_volume *v, const struct cluster_isr_req *q, uint64_t now);
+static int heard_fresh(uint32_t id, uint64_t now);
+
+/* 1 if a remote volume leader asking to shrink the ISR is actively alive right now (CR-D-32):
+ *   - connected (CS_READY, not closed/dead), not fail-stopping, and heard within a tight heartbeat window (not
+ *     node_timeout_ms, which is seconds longer than a crash/hold race);
+ *   - when shrinking to a lone leader (< 2) while a dropped ISR member is still heard_fresh and cut_move did not
+ *     already hold and confirm the leader past CUT_HOLD_NS, require one confirming heartbeat after first seeing the
+ *     request on this (epoch, isr_version) so a leader that dies right after sending its shrink heartbeat (including
+ *     without a TCP FIN) does not leave the volume leaderless (NO_OWNER) with healthy followers holding every write. */
+static int leader_shrink_live(const struct meta_volume *v, const struct cluster_isr_req *q, const struct heard *h,
+                              uint64_t now)
+{
+    if (v->leader == C.id || q->nisr >= v->nisr || cl_mutant() == CLM_DEADSHRINK || cl_mutant() == CLM_NOCUTHOLD)
+        return 1;
+    if (!h || h->failstop || !peer_conn_ready(v->leader))
+        return 0;
+    const struct meta_settings *s = settings();
+    uint64_t hb_ns = s->heartbeat_ms ? (uint64_t)s->heartbeat_ms * MS : 200 * MS;
+    uint64_t fresh_ns = 3 * hb_ns;
+    uint64_t to_ns = (uint64_t)s->node_timeout_ms * MS;
+    if (to_ns && fresh_ns > to_ns)
+        fresh_ns = to_ns;
+    uint64_t last = heard_at(h, now);
+    if (!last || since(now, last) >= fresh_ns)
+        return 0;
+    if (q->nisr < 2) {
+        int drop_alive = 0;
+        for (uint32_t i = 0; i < v->nisr && !drop_alive; i++) {
+            uint32_t m = v->isr[i], kept = 0;
+            for (uint32_t k = 0; k < q->nisr && k < META_REPLICAS_MAX; k++)
+                kept |= q->node[k] == m;
+            if (m != v->leader && !kept && heard_fresh(m, now))
+                drop_alive = 1;
+        }
+        if (drop_alive) {
+            struct vstate *vs = vs_find(v->number);
+            if (vs && !(vs->cut_confirmed && vs->cut_epoch == v->epoch && vs->cut_version == v->isr_version)) {
+                if (!vs->shrink_held || vs->shrink_epoch != v->epoch || vs->shrink_version != v->isr_version) {
+                    vs->shrink_held = 1;
+                    vs->shrink_epoch = v->epoch;
+                    vs->shrink_version = v->isr_version;
+                    vs->shrink_hb_ns = h->ns;
+                    return 0;
+                }
+                if (h->ns <= vs->shrink_hb_ns)
+                    return 0;
+            }
+        }
+    }
+    return 1;
+}
 
 static void propose_isr(uint64_t now)
 {
@@ -10922,6 +11272,7 @@ static void propose_isr(uint64_t now)
         if (v->kind != META_VOL_REPLICATED)
             continue;
         const struct cluster_isr_req *qs = NULL;
+        const struct heard *lh = NULL;
         uint32_t nq = 0;
         if (v->leader == C.id) {
             if (!have_own) {
@@ -10933,10 +11284,10 @@ static void propose_isr(uint64_t now)
             qs = own.isr;
             nq = own.nisr > CLUSTER_REPORT_ISR ? 0 : own.nisr;
         } else {
-            struct heard *h = heard_get(v->leader);
-            if (h) {
-                qs = h->isr;
-                nq = h->nisr;
+            lh = heard_get(v->leader);
+            if (lh) {
+                qs = lh->isr;
+                nq = lh->nisr;
             }
         }
         for (uint32_t j = 0; j < nq; j++) {
@@ -10948,6 +11299,8 @@ static void propose_isr(uint64_t now)
                 continue; /* the leader has not seen the record move yet; its next heartbeat drops it */
             if (cut_move(v, q, now))
                 continue; /* the leader is the one cut off: it steps aside rather than shrink the others out */
+            if (!leader_shrink_live(v, q, lh, now))
+                continue; /* CR-D-32: do not commit a shrink from a dead, disconnected, or unconfirmed leader */
             struct isr_sent *s = NULL;
             for (uint32_t k = 0; k < nisr_sent && !s; k++)
                 if (isr_sent[k].q.volume == q->volume && isr_sent[k].q.epoch == q->epoch &&
@@ -10989,8 +11342,9 @@ static void propose_isr(uint64_t now)
 /* ------------------------------------------------------------------ promotion (design-cluster.md 6.2, r3e-failover)
  *
  * The Raft leader keeps, in memory, one promotion per replicated volume whose leader is gone: the record leader DOWN
- * (UNHEARD: member_states marks timeout-DOWN only after promote_safe_ns so its lease has run out; a META_DOWN_FAILSTOP
- * member is marked DOWN immediately on its last-gasp beat and waits for promote_safe_ns in promo_step), its heartbeat
+ * (UNHEARD: member_states proposes timeout-DOWN only after promote_safe_ns, but a heartbeat that comes in before that is
+ * applied gets a new lease, from this Raft leader or from the one before it, so promo_step waits for promote_safe_ns
+ * whatever the state says; test_cluster downlease, failgasp), its heartbeat
  * reporting the volume LOCAL_FAULT (FENCED, D13: the driver stopped it and the volume answers UNAVAILABLE, never a
  * read), or its RESIGN of the record's epoch (RESIGNED: a restarted leader never resumes, `led` in REPL). It sends
  * FENCE(v, e+1) to every ISR member (resent every PROMO_RESEND_NS until it answers; this server's own through the
@@ -10998,8 +11352,9 @@ static void propose_isr(uint64_t now)
  * proposes VOLUME_LEADER on the basis (epoch, ISR version) once every member it hears has answered, or after
  * PROMO_WAIT_NS with one answer at least. A live old leader (RESIGNED) is not passed by until it answered (its core is
  * deposed by the fence) or its lease ran out (promote_safe_ns): until then on_hb grants it no lease. The promotion
- * goes once the record moves past its basis, or after PROMO_GIVEUP_NS (a new one starts on the record then). No answer
- * at all: NO_OWNER, said once (`tsdb cluster volume force-leader`).
+ * goes once the record moves past its basis, or after PROMO_GIVEUP_NS with no grant proposed (a new one starts on the
+ * record then). One whose grant is proposed goes only when that is applied, or with the Raft term: it may commit however
+ * late. No answer at all: NO_OWNER, said once (`tsdb cluster volume force-leader`).
  *
  * A move (PLANNED, design-cluster.md 6.1): the leader asks for an ISR below 2 while a member it would drop is heard
  * here and its heartbeat says it cannot reach the leader on the data links (a cut, not a slow disk). The Raft leader
@@ -11031,7 +11386,8 @@ struct promo {
     uint32_t nfenced, fenced[META_REPLICAS_MAX];
     uint8_t replied[META_REPLICAS_MAX];
     struct meta_fence_reply reply[META_REPLICAS_MAX];
-    uint64_t t0, sent_ns, proposed_ns;
+    uint64_t t0, sent_ns, proposed_ns; /* proposed_ns: when its grant was proposed, 0: not yet */
+    raft_index index; /* the grant's place in the Raft log; 0: none, or the test hook hold_grant_ms has the grant */
     int said;
 };
 
@@ -11270,22 +11626,63 @@ static void on_fence(struct conn *c, struct rd *r)
         g_fence_fn(g_fence_arg, vol, fence, c->id);
 }
 
-/* on_hb: no lease for `node` while a promotion away from it waits for its answer, nor while it reports itself the
- * writer (OWNER) of a replicated volume whose record names another leader (stale reads, r3e-leases F5): its driver
- * reports OWNER only while its core leads (repld_leading), so a deposed writer that has not yet heard of its fence, or a
- * Raft leader elected after the promotion with no promotion state of its own, still gives it no lease */
+static int promo_candidate(const struct promo *p);
+
+/* 1: the old leader of a promotion for a failed copy (META_GR_FENCED) says now that it leads the volume. It was elected
+ * and failed before it led, which its REPL knows, so a restart, or a disk that came back, lets it lead the same epoch
+ * (Specular's D-46, test_cluster faultback). A failed copy answers no reads, so the promotion waits for no lease of its;
+ * this one answers them, under the leases it has been given since it said so. (Its report names every volume it holds.) */
+static int promo_leads_again(const struct promo *p)
+{
+    const struct heard *h = heard_get(p->old);
+    if (!h || cl_mutant() == CLM_FAULTLEASE)
+        return 0;
+    for (uint32_t i = 0; i < h->nvols; i++)
+        if (h->vols[i].v.volume == p->vol)
+            return h->vols[i].v.role == CL_ROLE_OWNER && h->vols[i].v.health != CL_HEALTH_LOCAL_FAULT;
+    return 0;
+}
+
+/* 1: the promotion need not wait for the end of the old leader's read lease, for its copy has failed and answers no
+ * reads. That is so while no lease covers the volume there: one does from the first heartbeat on that said the server
+ * leads it again and was given a lease (cluster_lease_covers). This Raft leader knows the heartbeats that it answered
+ * itself (promo_leads_again). Of those that an earlier one answered it may know nothing, whatever it last heard and
+ * whenever: the link to it may be broken, or slower than the one to its predecessor (test_cluster faultraft). So the
+ * leases of its predecessors have to be over first, one lease into its leadership, as for a server it takes for down. */
+static int promo_fault_passes(const struct promo *p, uint64_t now)
+{
+    const struct meta_settings *s = settings();
+    return p->reason == META_GR_FENCED && !promo_leads_again(p) &&
+           (now >= cluster_lease_safe(C.leader_since, s->lease_ms, s->drift_ppm) || cl_mutant() == CLM_FAULTEARLY);
+}
+
+/* on_hb, and heartbeat for this server: no lease for `node` while a promotion away from it waits for its answer, nor
+ * while it reports itself the writer (OWNER) of a replicated volume whose record names another leader (stale reads,
+ * r3e-leases F5): its driver reports OWNER only while its core leads (repld_leading), so a deposed writer that has not
+ * yet heard of its fence, or a Raft leader elected after the promotion with no promotion state of its own, still gives
+ * it no lease.
+ * The lease is one for the whole server, so the first case holds it back only once another member answered the fence:
+ * then the promotion waits for the end of that lease and takes the volume away. With nobody to promote it would go on
+ * for as long as `node` does not answer, which one that has not opened the volume yet cannot, and all that time `node`
+ * would serve none of the volumes that it does have open, nor could another server take them, for it is up and leads
+ * them (Specular's D-34, test_cluster openlease). The promotion never relies on this: it looks at the last lease that
+ * was given (promote_safe_ns), and one more before the first answer only makes it wait that much longer. */
 static int promo_holds_lease(uint32_t node)
 {
     const struct heard *h = heard_get(node);
     for (uint32_t i = 0; h && i < h->nvols; i++) {
         const struct cluster_vol_report *r = &h->vols[i].v;
         const struct meta_volume *v = r->role == CL_ROLE_OWNER ? meta_volume(&C.sm, r->volume) : NULL;
-        if (v && v->kind == META_VOL_REPLICATED && v->leader != node && cl_mutant() != CLM_LEASESTALE)
+        if (v && v->kind == META_VOL_REPLICATED && v->leader != node && cl_mutant() != CLM_LEASESTALE &&
+            !(node == C.id && cl_mutant() == CLM_OWNSTALE))
             return 1;
     }
     for (size_t i = 0; i < g_npromo && cl_mutant() != CLM_FENCELEASE; i++) {
         const struct promo *p = &g_promo[i];
-        if (p->old != node || p->reason == META_GR_FENCED)
+        if (p->old != node || (p->reason == META_GR_FENCED && !promo_leads_again(p)) ||
+            (node == C.id && cl_mutant() == CLM_OWNFENCE))
+            continue;
+        if (!promo_candidate(p) && cl_mutant() != CLM_LEASENOCAND)
             continue;
         for (uint32_t k = 0; k < p->nfenced; k++)
             if (p->fenced[k] == node && !p->replied[k])
@@ -11347,15 +11744,45 @@ static struct {
     uint64_t due_ns; /* 0: none held */
 } g_held;
 
-static void grant_propose(const struct meta_grant *g, uint64_t took_ns)
+/* its place in the Raft log, or 0: the core did not take it (it is handing its leadership over, a full log), so there is
+ * nothing in the log that could still commit */
+static raft_index grant_propose(const struct meta_grant *g, uint64_t took_ns)
 {
     struct meta_entry e;
+    raft_index at = 0;
     meta_entry_init(&e);
     meta_op_volume_leader(&e, g);
-    if (propose(&e, 0, 0, 0) == ISO_OK)
+    if (propose_ex(&e, 0, 0, 0, 0, &at) == ISO_OK)
         say("proposes volume %" PRIu32 " leader %" PRIu32 " at epoch %" PRIu64 " (%" PRIu32 " of %" PRIu32
             " fenced members answered, %" PRIu64 " ms)", g->number, g->leader, g->new_epoch, g->nreplies, g->nfenced,
             (uint64_t)(took_ns / MS));
+    return at;
+}
+
+/* FENCE to every ISR member that has not answered. Once the grant is proposed only the old leader's answer matters: it
+ * gets no lease, for any of its volumes, until it has answered or the grant is applied. */
+static void promo_fence(struct promo *p, uint64_t now)
+{
+    if (p->sent_ns && since(now, p->sent_ns) < PROMO_RESEND_NS)
+        return;
+    p->sent_ns = now;
+    for (uint32_t i = 0; i < p->nfenced; i++) {
+        if (p->replied[i] || (p->proposed_ns && p->fenced[i] != p->old))
+            continue;
+        if (p->fenced[i] == C.id) {
+            if (g_fence_fn && !(C.drop_fence && access(C.dropfencefile, F_OK) == 0)) /* the test hook, as on_fence */
+                g_fence_fn(g_fence_arg, p->vol, p->epoch + 1, C.id);
+            continue;
+        }
+        struct conn *c = conn_to(p->fenced[i]);
+        if (!c)
+            continue;
+        frame_begin(&C.fb, F_FENCE);
+        put32(&C.fb, p->vol);
+        put64(&C.fb, p->epoch + 1);
+        frame_end(&C.fb);
+        conn_send(c, 0);
+    }
 }
 
 /* Routable candidate check shared by both promo_step loops: matches cluster_copy_vol_owner and no_owner. */
@@ -11367,29 +11794,10 @@ static int promo_routable(const struct meta_member *rm, int allow_out)
 /* 1: proposed (or nothing to do any more) */
 static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now)
 {
+    promo_fence(p, now);
     if (p->proposed_ns)
         return 0;
-    if (!p->sent_ns || since(now, p->sent_ns) >= PROMO_RESEND_NS) {
-        p->sent_ns = now;
-        for (uint32_t i = 0; i < p->nfenced; i++) {
-            if (p->replied[i])
-                continue;
-            if (p->fenced[i] == C.id) {
-                if (g_fence_fn && !(C.drop_fence && access(C.dropfencefile, F_OK) == 0)) /* the test hook, as on_fence */
-                    g_fence_fn(g_fence_arg, p->vol, p->epoch + 1, C.id);
-                continue;
-            }
-            struct conn *c = conn_to(p->fenced[i]);
-            if (!c)
-                continue;
-            frame_begin(&C.fb, F_FENCE);
-            put32(&C.fb, p->vol);
-            put64(&C.fb, p->epoch + 1);
-            frame_end(&C.fb);
-            conn_send(c, 0);
-        }
-    }
-    uint32_t nrep = 0, waiting = 0, old_ok = p->reason == META_GR_FENCED;
+    uint32_t nrep = 0, waiting = 0, old_ok = promo_fault_passes(p, now);
     for (uint32_t i = 0; i < p->nfenced; i++) {
         if (p->replied[i])
             nrep++;
@@ -11399,10 +11807,13 @@ static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now
             old_ok = 1;
     }
     const struct meta_member *om = meta_member(&C.sm, p->old);
-    int fs_down = om && om->state == META_DOWN && om->down_reason == META_DOWN_FAILSTOP &&
-                  cl_mutant() != CLM_FAILSTOPPROMO;
-    if (!old_ok && (!om || om->state == META_DESTROYED || (om->state == META_DOWN && !fs_down) ||
-                    now >= promote_safe_ns(p->old) || cl_mutant() == CLM_OLDPASS))
+    /* DOWN is no proof that its lease is over: it may have been heard, and given one, after DOWN was proposed (Specular's
+     * D-13), and a fail-stop's last beat says DOWN at once */
+    int down_pass = om && om->state == META_DOWN &&
+                    (cl_mutant() == CLM_DOWNPASS ||
+                     (cl_mutant() == CLM_FAILSTOPPROMO && om->down_reason == META_DOWN_FAILSTOP));
+    if (!old_ok && (!om || om->state == META_DESTROYED || down_pass || now >= promote_safe_ns(p->old) ||
+                    cl_mutant() == CLM_OLDPASS))
         old_ok = 1;
     if (!nrep) {
         if (!p->said && since(now, p->t0) >= PROMO_WAIT_NS && p->reason != META_GR_PLANNED) {
@@ -11490,9 +11901,12 @@ static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now
         p->said = 1;
         return 0;
     }
+    uint64_t best_epoch = 0;
     for (uint32_t i = 0; i < g.nreplies; i++)
-        if (g.reply[i].node == g.leader)
+        if (g.reply[i].node == g.leader) {
             best = g.reply[i].durable;
+            best_epoch = g.reply[i].last_epoch;
+        }
     /* the first position the new leader writes (its EPOCH marker) is past its durable end; recorded, not a condition */
     uint64_t last = v->nhist ? v->hist[v->nhist - 1].start : 0;
     g.start = best + 1 > last + 1 ? best + 1 : last + 1;
@@ -11502,14 +11916,24 @@ static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now
         g_held.due_ns = now + C.hold_grant_ms * MS;
         say("test: holds the grant of volume %" PRIu32 " to node %" PRIu32 " for %llu ms", p->vol, g.leader,
             C.hold_grant_ms);
-    } else
-        grant_propose(&g, since(now, p->t0));
-    const struct vstate *fs = vs_find(p->vol);
-    if (fs && fs->forced && fs->forced_node == g.leader && fs->forced_epoch == p->epoch)
-        say("volume %" PRIu32 ": forced leader %" PRIu32 " ends at %" PRIu64 ", the last shrink's commit point is "
-            "%" PRIu64 ": %s", p->vol, g.leader, best, v->isr_commit,
-            best >= v->isr_commit ? "it holds every write acknowledged before that shrink"
-                                  : "writes acknowledged before that shrink are lost");
+    } else if (!(p->index = grant_propose(&g, since(now, p->t0)))) {
+        p->proposed_ns = 0; /* no proposal: tried again at the next round */
+        return 0;
+    }
+    struct vstate *fs = vs_find(p->vol);
+    const struct meta_member *gm = meta_member(&C.sm, g.leader);
+    if (fs)
+        fs->down_epoch = gm && gm->state == META_DOWN ? g.new_epoch : 0; /* down_elected */
+    if (fs && fs->forced && fs->forced_node == g.leader && fs->forced_epoch == p->epoch) {
+        uint64_t want_epoch = v->isr_commit ? (v->isr_commit_epoch ? v->isr_commit_epoch : v->epoch) : 0;
+        int holds = cl_mutant() == CLM_FORCEEPOCH ? best >= v->isr_commit
+                                                  : repl_log_as_new(best_epoch, best, want_epoch, v->isr_commit);
+        say("volume %" PRIu32 ": forced leader %" PRIu32 " ends at %" PRIu64 " (epoch %" PRIu64
+            "), the last shrink's commit point is %" PRIu64 " (epoch %" PRIu64 "): %s",
+            p->vol, g.leader, best, best_epoch, v->isr_commit, want_epoch,
+            holds ? "it holds every write acknowledged before that shrink"
+                  : "writes acknowledged before that shrink are lost");
+    }
     return 1;
 }
 
@@ -11523,11 +11947,19 @@ static int promo_candidate(const struct promo *p)
     return 0;
 }
 
-static int vol_reports_fault(uint32_t node, const struct meta_volume *v)
+/* 1: v's leader says now that its copy of v has failed. The promotion that follows need not wait for the end of its read
+ * lease (promo_fault_passes: a failed copy answers no reads), so the report must be about the leadership that is taken from
+ * it. The last heartbeat of a server stays here for as long as this one runs, also from an earlier time as the Raft
+ * leader: since then the copy may have been made again and have been elected once more, with a lease that another Raft
+ * leader gave it. Such a report is of an older epoch than the record's, or of a server that is not heard any more, which
+ * is a case for the end of its lease (META_GR_UNHEARD). Specular's D-14, test_cluster oldfault, mutant oldfault. */
+static int vol_reports_fault(const struct meta_volume *v, uint64_t now)
 {
-    const struct heard *h = heard_get(node);
+    const int any = cl_mutant() == CLM_OLDFAULT;
+    const struct heard *h = any || heard_fresh(v->leader, now) ? heard_get(v->leader) : NULL;
     for (uint32_t j = 0; h && j < h->nvols; j++)
-        if (h->vols[j].v.volume == v->number && h->vols[j].v.health == CL_HEALTH_LOCAL_FAULT)
+        if (h->vols[j].v.volume == v->number && h->vols[j].v.health == CL_HEALTH_LOCAL_FAULT &&
+            (any || h->vols[j].v.epoch >= v->epoch))
             return 1;
     return 0;
 }
@@ -11554,10 +11986,13 @@ static int cut_move(const struct meta_volume *v, const struct cluster_isr_req *q
     for (uint32_t i = 0; i < v->nrep; i++)
         if (v->rep[i].node != v->leader && !v->rep[i].learner && heard_fresh(v->rep[i].node, now))
             other_alive++;
-    if (other_alive < 2)
+    if (other_alive < 2) {
+        vs->cut_confirmed = 0;
         return 0;
+    }
     if (!vs->cut_held || vs->cut_epoch != v->epoch || vs->cut_version != v->isr_version)
-        vs->cut_held = 1, vs->cut_epoch = v->epoch, vs->cut_version = v->isr_version, vs->cut_ns = now;
+        vs->cut_held = 1, vs->cut_confirmed = 0, vs->cut_epoch = v->epoch, vs->cut_version = v->isr_version,
+        vs->cut_ns = now;
     uint64_t held_ns = vs->cut_ns;
     static struct cluster_report own;
     int cut = 0, alive = 0;
@@ -11588,10 +12023,27 @@ static int cut_move(const struct meta_volume *v, const struct cluster_isr_req *q
         for (uint32_t k = 0; k < nu; k++)
             cut |= u[k].node == v->leader;
     }
-    if (!alive)
+    if (!alive) {
+        vs->cut_confirmed = 0;
         return 0;
-    if (!cut) /* a member heard here but not (yet) saying it lost the leader: its report is at most a second late */
-        return since(now, held_ns) < CUT_HOLD_NS && cl_mutant() != CLM_NOCUTHOLD;
+    }
+    if (!cut) { /* a member heard here but not (yet) saying it lost the leader: its report is at most a second late */
+        if (cl_mutant() == CLM_NOCUTHOLD)
+            return 0;
+        if (since(now, held_ns) < CUT_HOLD_NS)
+            return 1;
+        /* CR-D-32: never let the hold expire into a shrink to {leader} if the leader died during the hold (its
+         * followers report it unreachable ~1 s + hb later). Require a fresh heartbeat received at or after the hold
+         * ended and an active connection; while absent, keep holding so the followers' cut report or node_timeout
+         * promotes a healthy follower instead of stranding the volume in NO_OWNER. */
+        if (v->leader != C.id && cl_mutant() != CLM_DEADSHRINK) {
+            const struct heard *lh = heard_get(v->leader);
+            if (!lh || lh->failstop || !peer_conn_ready(v->leader) || lh->ns < held_ns + CUT_HOLD_NS)
+                return 1;
+        }
+        vs->cut_confirmed = 1;
+        return 0;
+    }
     promo_start(v, META_GR_PLANNED, now);
     return promo_find(v->number) != NULL;
 }
@@ -11603,12 +12055,18 @@ static int cut_move(const struct meta_volume *v, const struct cluster_isr_req *q
  * Once that has lasted DEPOSED_HOLD_NS with no promotion under way it counts as a resignation: the group fences
  * again and may pick the old leader itself at a new epoch. A restarted leader's own RESIGN takes far less. A leader that
  * reports PROMOTING to the record's epoch is not deposed however long its promotion takes (shipping the log, the EPOCH
- * marker's commit, a reopen of seconds on a large volume or a loaded host: review F3, test_cluster promoteslow). *own is
- * this server's report, gathered at most once per call (the driver's state, cut_move's way). */
+ * marker's commit, a reopen of seconds on a large volume or a loaded host: review F3, test_cluster promoteslow).
+ * A leader that is heard and does not name the volume at all does not lead it either: it was killed and is back before
+ * the group took it for down, and its manager has not come to the volume yet (a slow disk, another volume's long
+ * recovery), so nobody resigns. That counts after ABSENT_HOLD_NS, longer, because it is also what a server says of a
+ * volume it has only just been given (test_cluster silentlead). A report that is full may only have had no room for it.
+ * Returns for how many ms it has not led once that is long enough, else 0. *own is this server's report, gathered at
+ * most once per call (the driver's state, cut_move's way). */
 #define DEPOSED_HOLD_NS (3000 * MS)
-static int leader_deposed(const struct meta_volume *v, uint64_t now, struct cluster_report *own, int *have_own)
+#define ABSENT_HOLD_NS (10000 * MS)
+static uint64_t leader_deposed(const struct meta_volume *v, uint64_t now, struct cluster_report *own, int *have_own)
 {
-    int role = -1;
+    int role = -1, absent = 0;
     uint64_t pepoch = 0;
     if (v->leader == C.id) {
         if (!*have_own) {
@@ -11620,25 +12078,65 @@ static int leader_deposed(const struct meta_volume *v, uint64_t now, struct clus
         for (uint32_t i = 0; i < own->nvols && i < CLUSTER_REPORT_VOLS; i++)
             if (own->vols[i].volume == v->number)
                 role = own->vols[i].role, pepoch = own->vols[i].epoch;
+        absent = role < 0 && g_reporter && own->nvols < CLUSTER_REPORT_VOLS;
     } else if (heard_fresh(v->leader, now)) {
         const struct heard *h = heard_get(v->leader);
         for (uint32_t i = 0; h && i < h->nvols; i++)
             if (h->vols[i].v.volume == v->number)
                 role = h->vols[i].v.role, pepoch = h->vols[i].v.epoch;
+        absent = role < 0 && h && h->nvols < CLUSTER_REPORT_VOLS;
     }
+    if (cl_mutant() == CLM_SILENTLEAD)
+        absent = 0;
     struct vstate *vs = vs_find(v->number);
     if (!vs)
         return 0;
     if (role == CL_ROLE_PROMOTING && pepoch != v->epoch)
         role = CL_ROLE_NONE; /* promoting to an older epoch: the record moved past it */
-    if (role != CL_ROLE_NONE || cl_mutant() == CLM_DEPOSEDSTUCK) {
+    if ((role != CL_ROLE_NONE && !absent) || cl_mutant() == CLM_DEPOSEDSTUCK) {
         vs->dep_seen = 0;
         return 0;
     }
-    if (vs->dep_seen && vs->dep_leader == v->leader && vs->dep_epoch == v->epoch)
-        return since(now, vs->dep_ns) >= DEPOSED_HOLD_NS;
+    if (vs->dep_seen && vs->dep_leader == v->leader && vs->dep_epoch == v->epoch) {
+        const uint64_t for_ns = since(now, vs->dep_ns);
+        return for_ns >= (absent ? ABSENT_HOLD_NS : DEPOSED_HOLD_NS) ? for_ns / MS : 0;
+    }
     vs->dep_seen = 1, vs->dep_leader = v->leader, vs->dep_epoch = v->epoch, vs->dep_ns = now;
     return 0;
+}
+
+/* 1: the member's report shows that it has the volume open and could lead it. A report names a volume from the moment
+ * its directory was looked at, long before a slow open is over, with nothing wrong with it (cvol.c on_report, MV_WAIT);
+ * the start of its log is there only while a driver runs it (repld_log_bounds), and a DAMAGED one's as well. DAMAGED
+ * itself says nothing: the scrub reads an open volume, but what it found before a restart is loaded at the start
+ * (scrubd_preload_locked) and reported from the first heartbeat on (Specular's D-44, test_cluster openspin3). */
+static int report_open(const struct cluster_vol_report *r)
+{
+    return r->health != CL_HEALTH_LOCAL_FAULT &&
+           (r->log_start || cl_mutant() == CLM_NAMEDOPEN ||
+            (cl_mutant() == CLM_DAMAGEDOPEN && r->health == CL_HEALTH_DAMAGED));
+}
+
+/* 1: this Raft leader itself gave epoch v->epoch to v's leader although it was DOWN, and it is heard: a server that came
+ * back and stays DOWN until its other volumes are open. It was the best there was, so electing it again would only
+ * burn epochs, one every duty round, each with a Raft entry and an fsync of its REPL (Specular's D-10, test_cluster
+ * openspin); it is judged like a leader that is up (leader_deposed). 0 once another ISR member that is up has the
+ * volume open: clients are sent to that one, and to a DOWN leader never. One that is still opening it answers no fence,
+ * so the DOWN one would be elected again until that open is over (Specular's D-35, test_cluster openspin2). */
+static int down_elected(const struct meta_volume *v, uint64_t now)
+{
+    const struct vstate *vs = vs_find(v->number);
+    if (!vs || vs->down_epoch != v->epoch || !heard_fresh(v->leader, now) || cl_mutant() == CLM_OPENSPIN)
+        return 0;
+    for (uint32_t i = 0; i < v->nisr; i++) {
+        const struct heard *h = v->isr[i] == v->leader ? NULL : heard_get(v->isr[i]);
+        if (!h || !heard_fresh(v->isr[i], now) || !promo_routable(meta_member(&C.sm, v->isr[i]), 0))
+            continue;
+        for (uint32_t k = 0; k < h->nvols; k++)
+            if (h->vols[k].v.volume == v->number && report_open(&h->vols[k].v))
+                return 0;
+    }
+    return 1;
 }
 
 static void promote_duty(uint64_t now)
@@ -11654,11 +12152,25 @@ static void promote_duty(uint64_t now)
             g_vs[i].resigned = 0;
         return;
     }
+    /* Promotions from an earlier term of this server (leader_duties calls this only while it leads): whether a grant of
+     * theirs is in the log of this term is not known, and no lease is given before that is applied (lease_to_give). */
+    static uint64_t promo_term;
+    if (promo_term != raft_get_term(C.r)) {
+        promo_term = raft_get_term(C.r);
+        g_npromo = 0;
+        g_held.due_ns = 0;
+    }
     if (C.sm.restore_active)
         return; /* never promote an empty follower over rep[0] while restore-data is installing */
     if (g_held.due_ns && now >= g_held.due_ns) {
         g_held.due_ns = 0;
-        grant_propose(&g_held.g, 0);
+        const raft_index at = grant_propose(&g_held.g, 0);
+        struct promo *p = promo_find(g_held.g.number);
+        if (p && p->proposed_ns && !p->index && p->epoch == g_held.g.epoch) {
+            p->index = at;
+            if (!at)
+                p->proposed_ns = 0;
+        }
     }
     size_t k = 0;
     for (size_t i = 0; i < g_npromo; i++) { /* the record moved past the basis, or the proposal is lost */
@@ -11666,8 +12178,20 @@ static void promote_duty(uint64_t now)
         const struct meta_volume *v = meta_volume(&C.sm, p->vol);
         int moved = !v || v->epoch != p->epoch || v->isr_version != p->version;
         int cand = cl_mutant() != CLM_MOVEGIVEUP && promo_candidate(p);
-        /* a transfer's promotion with no grant proposed: ctransfer.c cancels it. One whose grant is proposed waits for
-         * the commit (or PROMO_GIVEUP_NS, a lost proposal), as a failover's does: the grant may still commit */
+        /* A proposed grant is in the Raft log and commits sooner or later, however slow the metadata disks are, or is
+         * lost with this term. Until it is applied the promotion stays, whatever its age, and with it the lease that is
+         * held back from the old leader (promo_holds_lease): without it the old leader was given another one, the grant
+         * then committed, and it answered reads beside the new leader (Specular's D-40, test_cluster grantlate). */
+        const int granted = !moved && p->proposed_ns && cl_mutant() != CLM_GRANTGIVEUP &&
+                            !(p->target && ctr_drop_proposed());
+        if (granted && p->index && C.sm.applied >= p->index) {
+            say("volume %" PRIu32 ": the grant of epoch %" PRIu64 " was refused when it was applied; the promotion is "
+                "dropped", p->vol, p->epoch + 1);
+            if (p->target)
+                ctr_promo_dropped(p->vol, p->epoch, now);
+            continue;
+        }
+        /* a transfer's promotion with no grant proposed: ctransfer.c cancels it */
         if (!moved && p->target && (!p->proposed_ns || ctr_drop_proposed()) && since(now, p->t0) >= PROMO_MOVE_NS) {
             say("volume %" PRIu32 ": no grant to target %" PRIu32 " committed within %llu ms; the transfer's "
                 "promotion is dropped", p->vol, p->target, (unsigned long long)(PROMO_MOVE_NS / MS));
@@ -11682,7 +12206,7 @@ static void promote_duty(uint64_t now)
                 vs->cut_failed = 1, vs->fail_epoch = p->epoch, vs->fail_version = p->version;
             continue;
         }
-        if (!moved && (since(now, p->t0) < PROMO_GIVEUP_NS ||
+        if (!moved && (granted || since(now, p->t0) < PROMO_GIVEUP_NS ||
                        (cand && !p->proposed_ns && now < promote_safe_ns(p->old) + PROMO_GIVEUP_NS))) {
             g_promo[k++] = *p;
             struct vstate *vs = vs_find(p->vol);
@@ -11700,13 +12224,14 @@ static void promote_duty(uint64_t now)
         if (!p) {
             const struct meta_member *m = meta_member(&C.sm, v->leader);
             uint8_t reason = 0;
-            if (m && m->state == META_DOWN)
+            const int back = m && m->state == META_DOWN && down_elected(v, now);
+            if (m && m->state == META_DOWN && !back)
                 reason = META_GR_UNHEARD;
             else if (m && (m->state == META_DRAINING || m->state >= META_OUT) && psettled &&
                      !heard_fresh(v->leader, now) &&
                      (cl_mutant() == CLM_NOPROMOTEWAIT || now >= promote_safe_ns(v->leader)))
                 reason = META_GR_UNHEARD;
-            else if (vol_reports_fault(v->leader, v))
+            else if (vol_reports_fault(v, now))
                 reason = META_GR_FENCED;
             struct vstate *vs = nres ? vs_find(v->number) : NULL;
             if (vs && vs->resigned) {
@@ -11714,11 +12239,12 @@ static void promote_duty(uint64_t now)
                     reason = META_GR_RESIGNED;
                 vs->resigned = 0;
             }
-            if (!reason && m && (m->state == META_UP || m->state == META_DRAINING || m->state == META_OUT) &&
-                heard_fresh(v->leader, now) && leader_deposed(v, now, &own, &have_own)) {
+            uint64_t idle_ms = 0;
+            if (!reason && m && (m->state == META_UP || m->state == META_DRAINING || m->state == META_OUT || back) &&
+                heard_fresh(v->leader, now) && (idle_ms = leader_deposed(v, now, &own, &have_own)) != 0) {
                 say("volume %" PRIu32 ": leader %" PRIu32 " of epoch %" PRIu64 " is up but has not led it for %llu ms "
-                    "(deposed by a fence no promotion followed); taken as its resignation", v->number, v->leader,
-                    v->epoch, (unsigned long long)(DEPOSED_HOLD_NS / MS));
+                    "(deposed by a fence no promotion followed, or it has not opened it); taken as its resignation",
+                    v->number, v->leader, v->epoch, (unsigned long long)idle_ms);
                 reason = META_GR_RESIGNED;
             }
             if (!reason)
@@ -11868,7 +12394,7 @@ static uint32_t apply_place_props(const struct place_out *out, uint64_t now, uin
                 p->state == META_DOWN ? (mb->state == META_DOWN && mb->down_since_ms ? mb->down_since_ms : wall_ms) : 0;
             uint64_t op_clk = wall_ms >= since_ms ? wall_ms : since_ms;
             meta_op_member_state(&e, p->node, p->state, p->version, p->reason, since_ms, op_clk);
-            if (propose_ex(&e, 0, 0, p->node, p->state == META_OUT) == ISO_OK) {
+            if (propose_ex(&e, 0, 0, p->node, p->state == META_OUT, NULL) == ISO_OK) {
                 say("proposes node %" PRIu32 " %s (incarnation %" PRIu64 ")", p->node,
                     meta_member_state_name(p->state), p->version);
                 started++;
@@ -11935,7 +12461,10 @@ static uint32_t apply_place_props(const struct place_out *out, uint64_t now, uin
             if (ctr_move_start(p->volume, p->node, now) == NULL)
                 started++;
         } else if (p->kind == PLACE_PROP_MOVE_CANCEL) {
-            const char *why = cmove_cancel_auto(p->volume, p->other_node, p->node, now);
+            const char *why = cmove_cancel_auto(p->volume, p->other_node, p->node, now,
+                                                p->is_return                   ? "returned replica can catch up"
+                                                : p->reason == META_DOWN_FAULT ? "the new node's copy has failed"
+                                                                               : "the new node is out of the cluster");
             if (!why) {
                 started++;
             } else if (why != cmove_err_already_proposed) {
@@ -12010,6 +12539,7 @@ static void admin_balance(struct conn *c, uint32_t reqid, struct rd *r)
         .nvol_logs = nvl,
         .return_cands = g_ret_cands,
         .nreturn_cands = (uint32_t)g_nret_cands,
+        .bads = cmove_bads(),
     };
     fill_place_settings(&in.set);
 
@@ -12182,6 +12712,7 @@ static uint32_t pick_alt_compute_node(const struct meta_volume *v, uint32_t excl
 {
     uint32_t best = 0;
     uint32_t best_holds = UINT32_MAX;
+    int best_bad = 0;
     for (uint32_t i = 0; i < C.sm.nmembers; i++) {
         const struct meta_member *mb = &C.sm.members[i];
         if (mb->id == exclude || mb->state != META_UP || !(mb->flags & META_MF_VOLUMES_OK))
@@ -12192,13 +12723,18 @@ static uint32_t pick_alt_compute_node(const struct meta_volume *v, uint32_t excl
             continue;
         if (!cl_member_log_ok(mb->id, now, NULL))
             continue;
+        int bad = (int)place_bad_rank(cmove_bads(), v->number, mb->id, now / MS); /* as the planner (D-41) */
+        if (bad == PLACE_BAD_PAUSED)
+            continue;
         uint32_t holds = 0;
         for (uint32_t vi = 0; vi < C.sm.nvolumes; vi++)
             if (meta_replica(&C.sm.volumes[vi], mb->id))
                 holds++;
-        if (holds < best_holds || (holds == best_holds && mb->id < best)) {
+        if (!best || bad < best_bad ||
+            (bad == best_bad && (holds < best_holds || (holds == best_holds && mb->id < best)))) {
             best = mb->id;
             best_holds = holds;
+            best_bad = bad;
         }
     }
     return best;
@@ -12481,6 +13017,7 @@ static void place_duty(uint64_t now)
         .nvol_logs = nvl,
         .return_cands = g_ret_cands,
         .nreturn_cands = (uint32_t)g_nret_cands,
+        .bads = cmove_bads(),
         .balance_apply = (uint8_t)(C.balance_override != 0),
         .balance_gate = (uint8_t)(!C.balance_armed && !C.balance_override),
     };
@@ -12783,11 +13320,15 @@ static void *cluster_main(void *arg)
         if (C.sm.applied != C.uw_seen &&
             (C.push_every_apply || atomic_load_explicit(&g_uw_want, memory_order_relaxed) > C.uw_at))
             users_push();
+        if (C.push_every_apply) /* tests: the 100 ms duty falls into this pass, wherever a replay stands */
+            vol_watch_duty();
         if (atomic_exchange_explicit(&C.gasp_req, 0, memory_order_acq_rel))
             send_failstop_beat(now);
         if (C.gasp_wait_ns && now >= C.gasp_wait_deadline)
             gasp_finish();
-        if (now >= C.next_hb || (now >= C.next_duty && atomic_exchange(&g_beat_soon, 0))) {
+        if (now >= C.next_hb || (now >= C.next_duty && atomic_exchange(&g_beat_soon, 0)) ||
+            (atomic_load(&g_beat_now) && since(now, C.hb_ns) >= BEAT_NOW_NS)) {
+            atomic_store(&g_beat_now, 0); /* before the report is taken: what comes after it asks for another one */
             uint32_t hb = settings()->heartbeat_ms;
             C.next_hb = now + (uint64_t)(hb < 10 ? 10 : hb) * MS;
             heartbeat(now);
@@ -12844,6 +13385,12 @@ static void *cluster_main(void *arg)
             uint64_t d = raft_next_deadline(C.r);
             if (d != UINT64_MAX)
                 timeout = d <= now ? 0 : (d - now) / MS + 1 < 50 ? (int)((d - now) / MS + 1) : 50;
+        }
+        if (atomic_load(&g_beat_now)) { /* set after this: its byte in the pipe ends the poll */
+            uint64_t ago = since(now, C.hb_ns);
+            int rem = ago >= BEAT_NOW_NS ? 0 : (int)((BEAT_NOW_NS - ago) / MS + 1);
+            if (rem < timeout)
+                timeout = rem;
         }
         if (C.gasp_wait_ns) {
             int rem = C.gasp_wait_deadline <= now ? 0 : (int)((C.gasp_wait_deadline - now) / MS + 1);
@@ -12995,6 +13542,7 @@ int cluster_start(const struct cluster_cfg *cfg)
     snprintf(C.holdtermfile, sizeof C.holdtermfile, "%s/holdterm", C.metadir);
     snprintf(C.holdapplyfile, sizeof C.holdapplyfile, "%s/holdapply", C.metadir);
     snprintf(C.holdcopyfile, sizeof C.holdcopyfile, "%s/holdcopy", C.metadir);
+    snprintf(C.holdrecsfile, sizeof C.holdrecsfile, "%s/holdrecs", C.metadir);
     snprintf(C.faildirsyncfile, sizeof C.faildirsyncfile, "%s/faildirsync", C.metadir);
     snprintf(C.stallloopfile, sizeof C.stallloopfile, "%s/stallloop", C.metadir);
     snprintf(C.holdusersfile, sizeof C.holdusersfile, "%s/holdusers", C.metadir);
@@ -13038,18 +13586,14 @@ int cluster_start(const struct cluster_cfg *cfg)
             return -1;
         }
     }
-    if (mkdir(C.metadir, 0700) == 0) {
-        /* the parent of the state directory is made durable: a new directory's name lives there */
-        char parent[sizeof C.metadir + 4];
-        snprintf(parent, sizeof parent, "%s/..", C.metadir);
-        if (fsync_dir(parent) != 0) {
-            fprintf(stderr, "tsdbd: cluster: cannot sync the parent of %s: %s\n", C.metadir, strerror(errno));
-            return -1;
-        }
-    } else if (errno != EEXIST) {
+    if (mkdir(C.metadir, 0700) != 0 && errno != EEXIST) {
         fprintf(stderr, "tsdbd: cluster: cannot make %s: %s\n", C.metadir, strerror(errno));
         return -1;
     }
+    /* The parent of the state directory is made durable: a new directory's name lives there, and one that is there already may
+     * have been made by a process that died before this. */
+    if (ondisk_parent(C.metadir, "parent@state") != 0)
+        return -1;
     /* The state directory and its snapshots carry every cluster user's SCRAM verifiers (salt, stored_key, server_key),
      * so they get the same owner-only mode as standalone USERS (0700 / 0600); tighten existing files on reopen. */
     {
@@ -13441,6 +13985,7 @@ uint32_t cl_self(void) { return C.id; }
 int cl_leading(void) { return C.r && raft_get_role(C.r) == RAFT_LEADER && C.sm.initialised; }
 
 uint64_t cl_term(void) { return C.r ? (uint64_t)raft_get_term(C.r) : 0; }
+int cl_term_applied(void) { return C.r && C.sm.applied_term == raft_get_term(C.r); }
 
 uint64_t cl_leader_age_ns(uint64_t now) { return cl_leading() ? since(now, C.leader_since) : 0; }
 
@@ -13637,6 +14182,28 @@ int cl_vol_health(uint32_t node, uint32_t vol, uint64_t now, uint64_t *rid_out)
         }
     }
     return -1;
+}
+
+uint64_t cl_vol_fault_s(uint32_t node, uint32_t vol, uint64_t now)
+{
+    if (node != C.id && !heard_fresh(node, now))
+        return 0;
+    const struct heard *h = heard_get(node); /* this server's own report is there as well (heard_sections) */
+    for (uint32_t j = 0; h && j < h->nvols; j++)
+        if (h->vols[j].v.volume == vol && h->vols[j].v.health == CL_HEALTH_LOCAL_FAULT && h->vols[j].fault_ns)
+            return since(now, h->vols[j].fault_ns) / (1000 * MS);
+    return 0;
+}
+
+int cl_copy_good(const struct meta_volume *v, uint32_t node, int out_too, uint64_t now)
+{
+    const struct meta_member *mb = meta_member(&C.sm, node);
+    const struct meta_replica *rp = meta_replica(v, node);
+    uint64_t rid = 0;
+    if (!mb || !rp || !meta_volume_in_isr(v, node) ||
+        (mb->state != META_UP && mb->state != META_DRAINING && !(out_too && mb->state == META_OUT)))
+        return 0;
+    return cl_vol_health(node, v->number, now, &rid) == CL_HEALTH_OK && (!rid || !rp->rid || rid == rp->rid);
 }
 
 static int cl_vol_store_id(uint32_t node, uint32_t vol, uint64_t now, uint8_t store_id_out[16])

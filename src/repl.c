@@ -8,7 +8,8 @@
  *   any lower one), `led` (the highest epoch it has led: never led again after a restart), the metadata record of
  *   its epoch when it has one (`meta`);
  * - as a follower, `fstate`: IDLE (no leader to follow), TRUNC (asking the leader where its log diverges), FOLLOW
- *   (its log is a prefix of the leader's: `verified` == written);
+ *   (its log is a prefix of the leader's: `verified` == written; one exception, a log older than every epoch the leader
+ *   knows: `verified` == applied, and only a snapshot goes on from there, see on_answer());
  * - as a leader, one `struct peer` per other replica, the ISR request in flight, the writers waiting for their
  *   reply, and a ring of its written end per tick (the lag rule).
  *
@@ -28,6 +29,13 @@ uint64_t repl_mutants, repl_mutants2; /* bugs 0-63, 64-127 */
 #define MUT(n) ((((n) < 64 ? repl_mutants : repl_mutants2) >> ((n) & 63)) & 1)
 #else
 #define MUT(n) 0
+#endif
+#ifdef TSDB_TEST_HOOKS
+static int repl_mut_promote_keep_tail;
+void repl_test_promote_keep_tail(int on) { repl_mut_promote_keep_tail = on; }
+#define MUT_PROMOTE_KEEP_TAIL (MUT(74) || repl_mut_promote_keep_tail)
+#else
+#define MUT_PROMOTE_KEEP_TAIL MUT(74)
 #endif
 
 enum { F_IDLE, F_TRUNC, F_FOLLOW };
@@ -105,6 +113,7 @@ struct repl {
 
     struct repl_action *act;
     size_t nact, cact, hact;
+    int ack_ok; /* 1 when the last repl_recv() accepted an ACK */
     int failed, fail_told;
     const char *fail_reason;
     char fail_buf[256]; /* a reason with the positions and epochs that made it (failf) */
@@ -446,6 +455,18 @@ static void on_append(struct repl *r, const struct repl_msg *m)
         ack(r, 1);
         return;
     }
+    if (r->verified < r->written && !MUT(70)) {
+        /* A tail that the leader could not judge (on_answer(), its history begins above it). No append makes it good,
+         * an empty one that fits at the applied end included (repld's probe of a full replica): that would verify, and
+         * then apply, records nobody compared. The leader is told again where this log really stands, and answers with
+         * the snapshot. It cannot hold the position after our applied end, since its history covers its log: if it
+         * sends that one all the same, its history has a hole, and going on would be a guess. */
+        if (m->nrec && m->rec[0].pos <= r->verified + 1)
+            fail(r, "the leader sends positions that its epoch history does not reach");
+        else
+            ack(r, 1);
+        return;
+    }
     /* While following, the log is a prefix of the leader's (verified by QUERY / ANSWER, then grown only from the
      * leader), and a leader never rewrites its epoch's log (one instance per epoch: `led`, rid). So another epoch at
      * a position both logs have is damage or a second instance leading one epoch (a restored directory, a gap of the
@@ -456,8 +477,14 @@ static void on_append(struct repl *r, const struct repl_msg *m)
      * in parts here, and a record of them is skipped. A new leader's driver sends a member it has not heard from yet
      * its log from the start (repld catch_up: its cursor at 0); judged by a history that starts higher, a member
      * filled by a snapshot stopped for good (jepsen-cluster churn: "the log differs ... below the verified end";
-     * MUT(59) judges them again; MUT(32) skips the record AT the start, MUT(33) the prev_pos at it). */
-    if (!MUT(30) && m->prev_pos && (MUT(33) ? m->prev_pos > r->start : m->prev_pos >= r->start || MUT(59)) &&
+     * MUT(59) judges them again; MUT(32) skips the record AT the start, MUT(33) the prev_pos at it).
+     * The other way round, epoch 0 at a position above 0 is a leader whose history begins above it (on_answer()): it
+     * has nothing to compare with. Up to our applied end both hold the same committed records, whatever their epochs. A
+     * replica back with no unapplied tail (idle when it went away) otherwise stopped at the first empty append the
+     * driver sent to its end, instead of installing the snapshot (test_repl `old_epoch`, sim_repl; MUT(71)). */
+    int untold = !m->prev_epoch && m->prev_pos <= r->applied && !MUT(71);
+    if (!MUT(30) && m->prev_pos && !untold &&
+        (MUT(33) ? m->prev_pos > r->start : m->prev_pos >= r->start || MUT(59)) &&
         epoch_at(r, m->prev_pos) != m->prev_epoch) {
         fail_differs(r, m, m->prev_pos, m->prev_epoch);
         return;
@@ -509,7 +536,16 @@ static void on_answer(struct repl *r, const struct repl_msg *m)
      * and never below what the asker got from it. */
     if (MUT(15) ? m->end != r->qseq : m->prev_epoch != last_epoch(r) || m->prev_pos != r->written)
         return;
-    uint64_t keep = min64(m->written, end_of_epoch(r, m->last_epoch));
+    /* `last_epoch` 0: the leader knows no epoch as old as our last one. Its history begins at `written` + 1, above
+     * records that a snapshot gave it as parts (on_query). From there on its log is of later epochs than ours, so what
+     * we have there is not committed and goes (if it was applied, that is damage: cut() fails). What we have below it
+     * cannot be compared any more: only the applied part is known to be the leader's. The rest is kept as it is, since
+     * a cut on a guess could drop a committed record, but it is not verified: the ACK names the applied end, the
+     * leader no longer holds the position after it, and the snapshot it then tells us to install replaces the log.
+     * (The leader used to answer "ends at 0": the replica was to cut below its applied end, failed, and did so again at
+     * every restart; Specular D-2, sim_repl seed 1, test_repl `old_epoch`; MUT(68), MUT(69).) */
+    const int known = m->last_epoch != 0;
+    uint64_t keep = known ? min64(m->written, end_of_epoch(r, m->last_epoch)) : m->written;
     if (keep < r->written && !MUT(4)) {
         if (cut(r, keep) < 0)
             return;
@@ -517,7 +553,7 @@ static void on_answer(struct repl *r, const struct repl_msg *m)
         return;
     }
     r->fstate = F_FOLLOW;
-    r->verified = r->written;
+    r->verified = known || MUT(69) ? r->written : r->applied;
     apply_follower(r);
     ack(r, 1);
 }
@@ -696,6 +732,10 @@ static void isr_check(struct repl *r)
     uint32_t isr = r->meta.isr;
     int lagged = r->now - r->lead_tick >= r->cfg.isr_lag_ticks;
     uint64_t old = lagged ? wend_at(r, r->now - r->cfg.isr_lag_ticks) : 0;
+    /* While the leader's own WAL sync is stalled (e.g. a hung disk before disk_stall_s triggers), do not evict a
+     * heartbeating follower caught up to r->durable: dropping it cannot advance commit and can leave the volume with
+     * NO_OWNER when the leader dies. Keep unclamped `old` for learner joins below. */
+    uint64_t drop_old = min64(old, r->durable);
     /* A member the promotion kept without a fence reply (most often the old leader, dead) that has not acknowledged
      * soon after the takeover goes at once, not after isr_lag: until then it holds the commit point. */
     int grace = r->cfg.unanswered_ticks && r->now - r->lead_tick >= r->cfg.unanswered_ticks && !MUT(37);
@@ -704,7 +744,7 @@ static void isr_check(struct repl *r)
             continue;
         const struct peer *p = &r->peer[i];
         if ((p->rid && p->rid != r->meta.rid[i]) ||
-            (lagged && !MUT(29) && (p->rid != r->meta.rid[i] || p->match < old)) ||
+            (lagged && !MUT(29) && (p->rid != r->meta.rid[i] || p->match < drop_old)) ||
             /* silent for isr_lag (its stream broke, or it stopped): it goes even while nothing is written, so an
              * idle volume's ISR (and min_isr) says who is there; heartbeats keep a live member heard */
             (lagged && !MUT(29) && !MUT(40) && r->now - p->last_heard >= r->cfg.isr_lag_ticks) ||
@@ -765,6 +805,13 @@ static void lead(struct repl *r, const struct repl_vmeta *v)
         r->led = v->epoch;
         save(r);
     }
+    /* Cut any undurable tail before writing EPOCH (CR-3): every position committed in an earlier epoch was durable on
+     * every ISR member, so nothing above r->durable was committed. Without this, an unstaged COMMIT or COLD marker in
+     * the tail holds r->durable below the EPOCH marker forever because no server will send the missing file. */
+    if (r->durable < r->written && !MUT_PROMOTE_KEEP_TAIL) {
+        if (cut(r, r->durable) < 0)
+            return;
+    }
     r->leading = 1;
     r->fstate = F_IDLE;
     r->resigning = 0;
@@ -788,7 +835,7 @@ static void lead(struct repl *r, const struct repl_vmeta *v)
         r->wend[i] = r->written;
     if (r->commit < r->applied)
         r->commit = r->applied;
-    /* The epoch's first record; the old epoch's tail stays before it (§6.2 step 3). */
+    /* The epoch's first record; the old epoch's durable tail stays before it (§6.2 step 3). */
     struct repl_action *a = push(r, REPL_A_WRITE);
     if (!a || hist_push(r, r->epoch, r->written + 1) < 0)
         return;
@@ -895,6 +942,7 @@ static void on_ack(struct repl *r, const struct repl_msg *m)
         if (m->durable < p->match && !MUT(65) && !(MUT(58) && !m->replay))
             return;
     }
+    r->ack_ok = 1;
     if (m->durable > p->match)
         p->match = m->durable;
     uint64_t app = min64(m->commit, m->durable);
@@ -931,7 +979,9 @@ static void on_query(struct repl *r, const struct repl_msg *m)
     }
     if (!r->leading || m->epoch != r->epoch)
         return;
-    /* KIP-279: the largest epoch of ours not above the asker's last one, and where it ends here. */
+    /* KIP-279: the largest epoch of ours not above the asker's last one, and where it ends here. 0 when every epoch we
+     * know is later: `written` is then the end of what lies below our history (0 for a whole log; a log that a snapshot
+     * filled knows its epochs only from the snapshot's segments on). */
     uint64_t e = 0;
     for (uint32_t i = 0; i < r->nhist && r->hist[i].epoch <= m->last_epoch; i++)
         e = r->hist[i].epoch;
@@ -940,7 +990,7 @@ static void on_query(struct repl *r, const struct repl_msg *m)
         return;
     s->leader = r->cfg.self;
     s->last_epoch = e;
-    s->written = e ? end_of_epoch(r, e) : 0;
+    s->written = e || !MUT(68) ? end_of_epoch(r, e) : 0;
     s->end = m->end;
     s->prev_epoch = m->last_epoch;
     s->prev_pos = m->written;
@@ -964,6 +1014,7 @@ static void on_fence(struct repl *r, const struct repl_msg *m)
 
 void repl_recv(struct repl *r, const struct repl_msg *m)
 {
+    r->ack_ok = 0;
     if (r->failed)
         return;
     /* Indexes mean members only within one set version: a message of another names others (D8). A FENCE names none. */
@@ -1468,11 +1519,26 @@ void repl_set_version(struct repl *r, uint64_t v)
     r->setv = v;
 }
 
+void repl_set_min_isr(struct repl *r, int n)
+{
+    if (r->failed)
+        return;
+    r->cfg.min_isr = n < 1 ? 1 : n;
+    if (!MUT(73))
+        advance(r); /* what waited for the higher minimum alone is answered now: nothing else may come to say so */
+}
+
+int repl_min_isr(const struct repl *r) { return r->cfg.min_isr; }
 uint64_t repl_get_set_version(const struct repl *r) { return r->setv; }
 uint64_t repl_dropped(const struct repl *r) { return r->dropped; }
 uint64_t repl_dropped_meta(const struct repl *r) { return r->dropped_meta; }
 int repl_leaving(const struct repl *r) { return r->leave; }
 int repl_isr_why(const struct repl *r) { return r->isr_why; }
+int repl_counted(const struct repl *r, int idx)
+{
+    uint32_t set = r->meta.isr | (r->isr_busy ? r->isr_req.isr : 0);
+    return (set >> idx & 1) || r->join == idx;
+}
 
 int repl_leave(struct repl *r, int idx, uint32_t min_isr)
 {
@@ -1548,12 +1614,21 @@ unsigned long repl_debug(const struct repl *r, char *buf, unsigned long cap)
     return pos;
 }
 
+int repl_log_as_new(uint64_t epoch, uint64_t end, uint64_t than_epoch, uint64_t than_end)
+{
+    if (epoch != than_epoch && !MUT(72))
+        return epoch > than_epoch;
+    return end >= than_end;
+}
+
 int repl_is_leader(const struct repl *r) { return r->leading; }
+int repl_last_ack_accepted(const struct repl *r) { return r->ack_ok; }
 uint64_t repl_epoch(const struct repl *r) { return r->epoch; }
 uint64_t repl_written(const struct repl *r) { return r->written; }
 uint64_t repl_durable_end(const struct repl *r) { return r->durable; }
 uint64_t repl_applied(const struct repl *r) { return r->applied; }
 uint64_t repl_commit(const struct repl *r) { return r->commit; }
+uint64_t repl_commit_epoch(const struct repl *r) { return r->commit ? epoch_at(r, r->commit) : 0; }
 
 uint64_t repl_peer_match(const struct repl *r, int idx)
 {
@@ -1641,7 +1716,9 @@ int repl_meta_promote_to(struct repl_vmeta *m, uint64_t basis_epoch, uint64_t ba
         isr |= 1u << node;
         if (node == target)
             tbest = i;
-        if (best < 0 || r[i].durable > r[best].durable || (r[i].durable == r[best].durable && node < r[best].node))
+        if (best < 0 || r[i].last_epoch > r[best].last_epoch ||
+            (r[i].last_epoch == r[best].last_epoch &&
+             (r[i].durable > r[best].durable || (r[i].durable == r[best].durable && node < r[best].node))))
             best = i;
     }
     /* A planned transfer: the target or nobody (its reply must show the end the old leader drained to) */

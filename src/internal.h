@@ -71,7 +71,7 @@ enum { MUT_NONE = 0, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MARKER_ROWS, MUT_
        MUT_REPLICA_NO_NOW_MARKER, MUT_REPLICA_COMMIT_CLOCK, MUT_REPLICA_EARLY_SEAL,
        MUT_REPLICA_NO_STAGE_HOLD, MUT_REPLICA_CUT_NO_HOLD, MUT_REPLICA_NO_COMMIT_FLUSH, MUT_REPLICA_NO_DONE_SKIP, MUT_REPLICA_KEEP_STAGED,
        MUT_REPLICA_NO_DROP_SKIP, MUT_REPLICA_NO_DROP_FLUSH, MUT_REPLICA_NO_STAGE_SYNC,
-       MUT_REPLICA_PROMOTE_UNAPPLIED, MUT_REPLICA_PROMOTE_KEEP_SEGS, MUT_REPLICA_EPOCH_SEG,
+       MUT_REPLICA_PROMOTE_UNAPPLIED, MUT_REPLICA_PROMOTE_KEEP_SEGS, MUT_REPLICA_EPOCH_SEG, MUT_REPLICA_EPOCH_UNSTAGED,
        MUT_REPLICA_NO_DROP_SERIAL, MUT_REPLICA_STAGE_TRUNC, MUT_REPLICA_COLD_NO_STAGE, MUT_REPLICA_COLD_KEY_ANY, MUT_REPLICA_COLD_NAME_ANY, MUT_LEADER_PPOS_STALE,
        MUT_REPLICA_NO_STAGE_ORPHANS,
        MUT_LEADER_VISIBLE_DURABLE, MUT_LEADER_FLUSH_UNCOMMITTED, MUT_LEADER_DEPOSE_FAILS, MUT_LEADER_ADMIT_AFTER,
@@ -97,10 +97,37 @@ enum { MUT_NONE = 0, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MARKER_ROWS, MUT_
        MUT_WTAIL_SORT_NO_MAX, MUT_REPLICA_OPEN_DROP_FLUSH, MUT_REPLICA_DROP_LATE_SAVE,
        MUT_CLOCK_NOLOAD, MUT_CLOCK_NOSYNC, MUT_CLOCK_LOWER, MUT_CLOCK_NOCLAMP, MUT_CLOCK_LEADONFLOOR,
        MUT_CLOCK_NOHEADROOM, MUT_CLOCK_FATAL, MUT_CLOCK_NOEXACT, MUT_CLOCK_NOFAILOVERCLAMP,
-       MUT_CLOCK_FAILOVERDRIFT };
+       MUT_CLOCK_FAILOVERDRIFT,
+       MUT_RELOG_NEWSEG, MUT_RELOG_NOSYNC, MUT_RELOG_NODIRSYNC, MUT_RELOG_NOEND, MUT_RELOG_NOFINISH, MUT_RELOG_KEEPOPEN,
+       MUT_RELOG_NOENDSYNC, MUT_RELOG_REFUSED, MUT_RELOG_NOSESS, MUT_RELOG_LATEDICTS, MUT_RELOG_KEEPFWAL,
+       MUT_RELOG_NOFIRST, MUT_RELOG_OLDSESS, MUT_RELOG_SESSFIRST, MUT_RELOG_DIRECT, MUT_RELOG_CACHED, MUT_RELOG_DROPBAD,
+       MUT_RELOG_SESSBAD, MUT_RELOG_SESSGONE, MUT_RELOG_ONCE,
+       MUT_HALT_FLUSH, MUT_HALT_NOSAVE, MUT_HALT_RESUME, MUT_SEAL_FORGET,
+       MUT_REPLICA_DOING_NO_SAVE, MUT_REPLICA_DOING_NO_CLEAR, MUT_REPLICA_DOING_NO_DIRSYNC, MUT_REPLICA_DOING_FIRST,
+       MUT_FLOOR_NOBLOCK, MUT_FLOOR_NOSEQ, MUT_FLOOR_NOLOAD, MUT_FLOOR_NOBELT, MUT_FLOOR_NONAMES, MUT_FLOOR_NOREOPEN,
+       MUT_FLOOR_NOOPEN, MUT_FLOOR_ONESLOT, MUT_FLOOR_EARLYPURGE, MUT_FLOOR_EARLYREADY, MUT_FLOOR_OFFONE,
+       MUT_FLOOR_CLOSESEQ, MUT_FLOOR_NOMARKER, MUT_FLOOR_FARSLOT, MUT_FLOOR_KEEPNEWEST,
+       MUT_FLOOR_ONECOPY, MUT_FLOOR_AFTERFAIL, MUT_FLOOR_MARKERALONE, MUT_FLOOR_BEHIND, MUT_SWAP_OLDSETTLED, MUT_SWAP_OLDNOSYNC,
+       MUT_LEADER_NAME_PID, MUT_REPLICA_CUT_SHARED, MUT_REPLICA_APPLY_SHARED, MUT_REPLICA_OPEN_SHARED,
+       MUT_REPLICA_STAGE_UNSEEN, MUT_LEADER_DROP_SHARED, MUT_LEADER_DROP_PENDING, MUT_LEADER_RELINK,
+       MUT_REPLICA_STAGE_STALE, MUT_LEADER_PEND_LATE, MUT_LEADER_POS_LEFT, MUT_LEADER_MARKED_GOES_ON,
+       MUT_LEADER_MARKED_RC, MUT_LEADER_PREPARE_LATE, MUT_SPLIT_REFUSED, MUT_MANIFEST_RC,
+       MUT_LEADER_ONE_POINT, MUT_LEADER_ANSWER_HELD, MUT_LEADER_BATCH_ANSWER, MUT_LEADER_SEEN_HELD,
+       MUT_LEADER_SALVAGE_ANSWER, MUT_LEADER_UNLOGGED_OK,
+       MUT_LEADER_KEPT_UNPUB, MUT_REPLICA_OPEN_SKIP_CM, MUT_LEADER_DROP_FLUSH_RC, MUT_LEADER_COMMIT_SYNC_RC };
 extern int eng_test_mutant;
+/* tests: the next allocation of this step (TF_*; TF_NONE: none) of an operation of engine eng_test_fail_db fails, once.
+ * The engine is named because a harness applies a leader's records to a replica on the leader's own thread. Set the
+ * engine before the step. */
+enum { TF_NONE = 0, TF_DROP_RETIRE, TF_DROP_FLUSH, TF_CLASS_RECORDS, TF_DELETE_PUBLISH, TF_RETENTION_TABLE, TF_MANIFEST };
+extern atomic_int eng_test_fail_step;
+extern const struct eng *eng_test_fail_db;
+bool eng_test_fails(const struct eng *db, int step);
 extern int (*eng_test_retire_fail)(const char *name); /* memtable.c: a test plants a failed unlink/rename */
 extern int eng_test_flusher_fail; /* db.c: tests: the next n flusher thread starts fail */
+extern int eng_test_walsync_fail; /* db.c: tests: the next n walsync thread starts fail */
+extern bool eng_test_close_nosave; /* volumes.c: tests: tsdb_close leaves an engine whose reopen failed as a kill would. A
+                                    * switch of its own, as eng_test_mutant is read by the engine's threads meanwhile. */
 #define MAX_GRANULE_ROWS 65536
 #define MAX_MERGE_PARTS 100
 #define PARTS_TO_DELAY_INSERT 300  /* per partition, like parts_to_delay_insert */
@@ -238,6 +265,7 @@ typedef struct qstats {
 extern __thread qstats *cur_qstats;
 extern __thread bool cur_qstats_probe; /* true during internal timestamp probes (A4d): never note lossy bounds */
 extern __thread uint32_t cur_qopt_flags; /* TSDB_QOPT_* for the calling thread's active query */
+extern __thread const tsdb_value_filter *cur_vfilter; /* its tsdb_query_opts.filter, NULL without one */
 static inline void qstats_max_double(atomic_uint_fast64_t *slot, double v, bool unshared)
 {
     if (!(v > 0.0))
@@ -696,6 +724,32 @@ static inline void agg_to_bucket(int type, const agg_state *a, tsdb_bucket *b)
         b->max = a->max;
     }
 }
+/* ---- the value filter (vfilter.c) ----
+ * A tsdb_value_filter in the terms of one series' type. It is applied to the rows a query would return without it:
+ * after last write wins, tombstones and retention, never before (an older value must not come back because the newer
+ * one does not match), so no granule may be skipped by its statistics where another source holds rows of its time. */
+typedef struct vfilter {
+    int type;
+    bool none;        /* no value of the type can match */
+    double lo, hi;    /* float32, float64 */
+    int64_t ilo, ihi; /* int64, counter, bool, state */
+} vfilter;
+/* false: not a filter (an unknown kind, a NaN end, min > max), whatever the series' type */
+bool vf_valid(const tsdb_value_filter *in);
+/* 0 with *use = f, or NULL when `in` filters nothing; TSDB_ERR_INVALID when the type cannot take it. */
+int vf_resolve(const tsdb_value_filter *in, int type, vfilter *f, const vfilter **use);
+/* What a granule's statistics (GW_STAT, GW_INT) say about its rows */
+enum { VF_NONE, VF_SOME, VF_ALL }; /* VF_ALL: every known value matches */
+int vf_class(const vfilter *f, const struct granule *g);
+bool vf_slot(const vfilter *f, uint64_t slot);
+/* Copies the matching rows of [0, n) to ts_out and v_out (which may be ts and v) and returns their number. */
+size_t vf_rows(const vfilter *f, const int64_t *ts, const void *v, size_t n, int64_t *ts_out, void *v_out);
+/* planted bugs of tests/test_qfeatures.c (--mutant) in the filter and the first and last values */
+extern int vf_test_mutant;
+enum { VF_MUT_REPLACED = 1, VF_MUT_ROUND, VF_MUT_NAN, VF_MUT_FLSTATS, VF_MUT_FLPRIO, VF_MUT_NOPLACE, VF_MUT_UNKNOWN,
+       VF_MUT_MODE, VF_MUT_EMPTY };
+/* The exact slot of a row whose value the granule index holds as the double d; false where it is not exact (ltab.c) */
+bool slot_of_double(int type, double d, uint64_t *slot);
 /* LTTB (query.c): the index of the point with the largest triangle area with a = (ax, ay) and the mean c of
  * the next bucket, the first of equal areas, 0 when none is a number. Points are slot bits (zero-extended) of
  * values that are points (no nulls, NaN or infinities); x is milliseconds since t0. */
@@ -1360,7 +1414,7 @@ int parts_commit(struct eng *db, part **ps, size_t n);
 void parts_discard(struct eng *db, part **ps, size_t n);
 int intents_recover(struct eng *db);
 /* tests/test_intents.c: UNLINK_FIRST unlinks a rolled-forward intent before its renames are synced (the old order) */
-enum { INTENTS_MUT_NONE = 0, INTENTS_MUT_UNLINK_FIRST };
+enum { INTENTS_MUT_NONE = 0, INTENTS_MUT_UNLINK_FIRST, INTENTS_MUT_OVERWRITE, INTENTS_MUT_NO_OPEN_SYNC };
 extern int intents_test_mutant;
 /* A drop's parts (listed, in block order) retired as one step through a drop intent (part.c, "atomic drops").
  * drop_retire prepares the intent (write, fdatasync and pre-rename directory fsync) outside latest_rw and db->lock
@@ -1382,7 +1436,7 @@ enum { DROP_MUT_NONE = 0, DROP_MUT_NO_INTENT, DROP_MUT_NO_SYNC, DROP_MUT_UNLINK_
        DROP_MUT_TTL_FAIL_STOP, DROP_MUT_TTL_UNLINK_FIRST, DROP_MUT_TWO };
 extern int drop_test_mutant;
 /* tests/test_drops.c: the intent's write fails with this errno; the engine acts as one with a DROP marker logged; the
- * open's existence check of this name fails with EIO */
+ * open's existence check of this name, or its removal as a leftover, fails with EIO */
 extern _Atomic int drop_test_intent_errno; /* atomics: the merge thread reads both while the test sets them */
 extern _Atomic bool drop_test_marker;
 extern const char *drop_test_eio_name;
@@ -1803,6 +1857,7 @@ typedef struct memtable {
     int64_t created_ms;
     uint64_t fno_lo, fno_hi; /* the smallest first and largest last number of the rows records it took; 0, 0: none */
     uint64_t fno_end;        /* a sealed memtable: the next number at its seal, the end of its segment (FNO bound) */
+    uint64_t fno_start;      /* a writer's: the next number when it became the active one, the start of its segment */
     struct ppos_mt *ppos;    /* an ec cluster volume's: base partition -> highest fno of its rows (src/ppos.h, r8d) */
 } memtable;
 
@@ -1813,13 +1868,20 @@ int mt_arena_mutant_parse(const char *name);
 void mt_arena_mutant_set(int mut);
 #endif
 
-/* Rows of one series copied out of a memtable: sorted, unique by ts; v in
- * slots of the series' type. */
+/* Rows of one series copied out of a memtable, or decoded out of a part around a deletion (snapshot_prepare): sorted
+ * by ts, those of one timestamp in the order they were written; v in slots of the series' type. */
 typedef struct mem_run {
     int64_t *ts;
     uint8_t *v;
     size_t n;
+    uint32_t at; /* the granule of its part that it begins with, which places it among the part's others; 0: a memtable's */
 } mem_run;
+
+/* Rows [lo, hi) of r, slots of w bytes: a view, with r's place */
+static inline mem_run mem_run_cut(const mem_run *r, size_t lo, size_t hi, size_t w)
+{
+    return (mem_run){r->ts + lo, r->v + lo * w, hi - lo, r->at};
+}
 
 typedef struct part_list {
     part **p;
@@ -1907,6 +1969,8 @@ bool wal_col_header_valid(const uint8_t *payload, size_t payload_len, uint32_t *
 int wal_col_decode(const uint8_t *payload, size_t payload_len, void *dctx, wal_col_rows *out);
 void wal_col_rows_free(wal_col_rows *r);
 size_t wal_record(const uint8_t *p, size_t avail, uint64_t seq, uint64_t off, wal_rec *r);
+bool wal_head_valid(const uint8_t *h, uint64_t seq, uint64_t off);
+size_t wal_rec_size(const uint8_t *h);
 void wal_reseal(uint8_t *rec, uint64_t seq, uint64_t off); /* tests: a record changed or moved, sealed again */
 /* Whether a valid record starts anywhere in p[from, len) (p at segment offset
  * base): then a bad record before it is damage, not a torn tail. */
@@ -1961,8 +2025,8 @@ struct jr_ops {
     void *ctx;
     /* sends the pending file `file` (the leader's tmp name, `size` bytes, in the volume directory) to every replica of
      * the ISR, which stages and syncs it under `mname` (replica_stage): the name the marker carries, a part name
-     * p<partition>_<pid>_<n>_0.part (the partition is in no part file); returns when they have, or (a driver with
-     * ship_wait) once the file is queued to them */
+     * p<partition>_<tag>_<n>_0.part (the partition is in no part file; the tag is commit_tag below); returns when they
+     * have, or (a driver with ship_wait) once the file is queued to them */
     int (*ship)(void *ctx, struct eng *db, const char *file, const char *mname, uint64_t size);
     /* May be NULL. Called once after the last ship of a COMMIT (`failed`: a ship or a link failed, the COMMIT is not
      * appended): a driver whose ship only queues the file waits here for the COMMIT's files under one deadline (and
@@ -1987,6 +2051,9 @@ struct jr_ops {
      * the engine held: a cluster settle asks before it puts the objects that only an admitted COLD marker names, so a
      * volume below min_isr, not leading or draining refuses it before a byte goes to the stripe (eng_leader_admits). */
     int (*admit_probe)(void *ctx, struct eng *db);
+    /* May be NULL. 0 while a read of this volume may be answered from this engine now, else TSDB_ERR_UNAVAILABLE. Asked
+     * with no lock of the engine held, for a write that changed nothing and so logged nothing (leader_unlogged). */
+    int (*read_probe)(void *ctx, struct eng *db);
     /* the bytes of records just written to segment `seq` at offset `off` (whole records, sealed: byte for byte what the
      * segment holds), positions first .. last, called by the WAL writer role after its write() and before its
      * fdatasync (5.1 step 2), so the sender ships them while the leader syncs. Must not block (copy or queue); the
@@ -2003,6 +2070,19 @@ struct jr_ops {
     void (*seg_done)(void *ctx, struct eng *db, uint64_t seq);
 };
 int jr_intent(struct eng *db, enum jr_kind kind, const void *arg);
+/* The rule for what follows a leader's marker: once it is committed every replica carries it out, whatever the leader
+ * does, so a leader that cannot do its own part may not go on as if nothing had happened, and may not tell the client
+ * that nothing did. A caller passes the result of the step after its marker through here: 0 stays 0, and so does any
+ * code of an engine that is not a leader's; a failure of a leader's fails the engine (`what` names the step; only a
+ * reopen, which takes the log from the replicas, puts the two in step again) and becomes TSDB_ERR_INDETERMINATE. What
+ * can fail for lack of memory or of a file descriptor belongs before the marker, where a failure is a plain refusal. */
+int leader_marked(struct eng *db, int rc, const char *what);
+/* The same rule for a call whose steps fail the engine by themselves and know only "I/O error" (the appends to SERIES,
+ * STATES and LOSSY, whose marker lies some calls below). `worked`: eng_check() was 0 when the call began. A leader's
+ * engine that failed during the call may have failed behind the call's committed marker, so its TSDB_ERR_IO is
+ * TSDB_ERR_INDETERMINATE; every other code, and a call on an engine that had failed before, stays what it is.
+ * It is the last step of these calls, so it is also where their answer waits (leader_answer). */
+int leader_outcome(struct eng *db, bool worked, int rc);
 /* JR_RETENTION's `arg`, under ret_lock: the record that goes to RETENTION at `off` once its marker is committed */
 struct jr_ret_arg {
     uint32_t series;
@@ -2032,9 +2112,14 @@ int jr_session(struct eng *db, const uint8_t session[16], uint64_t seq);
  * (a drop after their flush took their rows out of parts) and puts them on db->lk. */
 void jr_commit(struct eng *db, enum jr_kind kind, const void *arg);
 int jr_precommit(struct eng *db, size_t n);
+/* rs_settle_doing: the open, after it listed the parts and before anything can take a block number: a COMMIT that a crash
+ * left as `doing` in RSTATE becomes done or not done, on disk (replica.c). Nothing to do without RSTATE. */
+int rs_settle_doing(struct eng *db);
 int leader_rs_drop(struct eng *db, int64_t ts);
 int leader_rs_open(struct eng *db);
 int leader_rs_kept(struct eng *db, uint64_t seq, uint64_t fno_end);
+/* Lowest log position of an unpublished COMMIT/COLD marker of this leadership (publish_lock > lead_mu; 0: none). */
+uint64_t leader_unpub_pin(struct eng *db);
 /* After the driver saved a commit floor (eng_leader_keep_floor, lead_saved): lead_replay rises to the end of every kept
  * segment whose last position the floor covers (D17: never above what a reopen at that floor replays). */
 void leader_replay_floor(struct eng *db);
@@ -2055,12 +2140,28 @@ int rs_kept_seq(struct eng *db, uint64_t *seq);
 #define FNO_LIMIT ((uint64_t)1 << 62)
 #define FNO_BELT ((uint64_t)1 << 40)
 #define FNO_BOUND_MAX (FNO_LIMIT - 2 * FNO_BELT)
+/* The same gap for the numbers of the WAL segments, small: wal_unlink_upto walks them one by one. The two slots are not
+ * further apart (fno_open_floors sees to it), and a flush, which ends one segment, makes one store. */
+#define FNO_SEQ_BELT 1024u
+/* Their limit: above every segment of a cluster's epochs (wal_<epoch << 40 | n>, epochs below 2^22), which FNO_BOUND_MAX is
+ * not. */
+#define FNO_SEQ_MAX (FNO_LIMIT - 2 * FNO_SEQ_BELT)
+struct fno_val { /* one slot */
+    uint64_t next, gen, block, seq; /* block, seq: the floors, 0 when a release without them wrote it */
+};
+bool fno_floors_in_both(const struct eng *db); /* whether both slots of FNO hold floors */
 int fno_create(int dirfd, uint64_t next, bool sync);
 bool fno_file_intact(int dirfd);
+int fno_peek(int dirfd, uint64_t *next_out, bool *torn_out);
 void fno_slot_page(uint8_t *page, uint64_t next, uint64_t gen); /* 4096 bytes: a slot as FNO stores it */
 int fno_load(struct eng *db, uint64_t *next, uint64_t *gen, int *slot, bool *torn);
-int fno_require(struct eng *db, uint64_t v);
+int fno_require(struct eng *db, uint64_t v, uint64_t seq);
+int fno_open_floors(struct eng *db, uint64_t seq);
+int fno_close(struct eng *db, uint64_t v, uint64_t seq);
+int block_take(struct eng *db, uint64_t n, uint64_t *first); /* the only source of block numbers */
+extern bool eng_test_no_floors;
 #include "feed.h"
+#include "feedlog.h"
 void wal_row(const uint8_t *r, uint32_t *id, int64_t *ts, uint64_t *slot);
 int wal_commit(struct eng *db, uint64_t target);
 /* A leader (db->jr) and its commit point (design-cluster.md C7, 4.2, 5.1). Positions are log numbers: with the WAL on,
@@ -2087,6 +2188,37 @@ int eng_leader_attach(struct eng *db, const struct jr_ops *ops);
  * lease. A hint only (the admit itself decides); takes no engine lock. */
 int eng_leader_admits(struct eng *db);
 void eng_leader_commit(struct eng *db, uint64_t pos);
+/* Two points, the same but for a leader whose ISR is below min_isr. The commit point (lead_commit) is what the whole
+ * ISR holds: the engine's own work goes by it, as every replica's does (rows become visible, memtables are flushed,
+ * dictionary records are written, a snapshot is cut there). The answer point (lead_ack) is how far clients may be told
+ * "done". eng_leader_commit moves both; eng_leader_commit_held moves the first alone, and the eng_leader_commit that
+ * follows once the ISR is back at min_isr lets the answers go.
+ * No engine lock is held while an answer waits, and this is why there are two: the ISR may come back only through a
+ * snapshot, whose cut takes flush_lock and every dictionary's lock. While one point served for both, a flush, a drop or
+ * a new series that waited below min_isr held one of those locks, and no snapshot could be made until the leader was
+ * restarted; and one cut at the answer point ended before what a stopped (DIVERGED) replica had acknowledged, which
+ * takes no such copy. */
+void eng_leader_commit_held(struct eng *db, uint64_t pos);
+/* A call that appended records up to pos and saw them committed, and whose client is told so, notes it here (this
+ * thread, this engine); the last step of the call, with every engine lock let go of, passes its result through
+ * leader_answer: a success waits for the answer point (0, or TSDB_ERR_INDETERMINATE once the leader is deposed or the
+ * engine failed), anything else is returned at once. A call that noted nothing (a read of a name that exists, any
+ * engine that is not a leader's) is never held. leader_owed_take is for a write that another thread carried out
+ * (insert.c, p2_run_batch): that thread takes the position and the write's own thread notes it. */
+void leader_owe(struct eng *db, uint64_t pos);
+uint64_t leader_owed_take(struct eng *db);
+int leader_answer_owed(struct eng *db, int rc);
+static inline int leader_answer(struct eng *db, int rc);
+/* The answer to an idempotent write whose session record says that it was done: 0, or TSDB_ERR_UNAVAILABLE while a
+ * leader would not take it as a new write. A record that a restarted leader replayed says "committed", which below
+ * min_isr is less than an answer promises; the client asks again. */
+int leader_seen(struct eng *db);
+/* The answer to a write that found nothing to change and logged nothing: a delete of a range without rows, a setting that
+ * is there already. No replica acknowledged it. It says what the volume holds, as a read does, and holds only where a read
+ * does: a leader that was replaced and does not know it lacks what its successor acknowledged, and must not call a row
+ * deleted that it never had (test_cluster leadlate). 0, or TSDB_ERR_UNAVAILABLE. Asked after the look at the data, with no
+ * engine lock held: a leadership that ended in between has deposed this engine. */
+int leader_unlogged(struct eng *db);
 uint64_t eng_wal_durable_fno(struct eng *db);
 void eng_leader_depose(struct eng *db);
 /* The driver's replay floor (repl_replay_floor; 0: unknown): no replica may replay a position below it. A partition-class
@@ -2144,7 +2276,7 @@ int eng_leader_keep_excess(struct eng *db, uint64_t normal_bytes, uint64_t norma
  * refuses (not leading, below min_isr) is simply not written. */
 void eng_leader_clock(struct eng *db, uint64_t now_every_ms, uint64_t idle_seal_ms);
 int leader_now_marker(struct eng *db);
-/* A file a COMMIT marker of this leader names (`name`: the marker's name, p<partition>_<pid>_<n>_0.part), for a replica
+/* A file a COMMIT marker of this leader names (`name`: the marker's name, p<partition>_<tag>_<n>_0.part), for a replica
  * that missed it: the leader keeps each hard linked as stage_<xxh64 of the name>.part (the name a replica stages it
  * under) from before its marker is appended until the retained segment that holds the marker goes (eng_leader_keep),
  * whatever merges did to the part since. `pos`: the marker's position; a link is served only for the marker that
@@ -2155,6 +2287,7 @@ int eng_leader_file_open(struct eng *db, uint64_t pos, const char *name);
  * flush_lock held); every stage_ file goes (eng_leader_attach: a writer keeps no stage of its own) */
 void leader_links_drop(struct eng *db, uint64_t fno_end);
 void leader_links_sweep(struct eng *db, bool stages);
+uint64_t leader_commit_tag(void); /* replica.c: a new commit_tag: random, never 0, 63 bits */
 /* replica.c, for a snapshot (src/snapshot.c): RSTATE's bytes as the leader holds it (publish_lock held; an empty one
  * without db->lrs) and its `done`; a copy of the entries of db->lf at or below position `hi` (takes lead_mu); a link's
  * name, as a stage_ link or as the keep_ file of its marker */
@@ -2170,6 +2303,9 @@ void leader_link_name(char *buf, size_t cap, const struct lkfile *f, bool keep);
 uint64_t replica_replay_start(struct eng *db);
 /* RSTATE's `kept` as saved: no open of this replica replays a segment up to it (the WAL tail's bound, classes.c) */
 uint64_t replica_kept_seq(struct eng *db);
+/* Highest segment durably in a leader's RSTATE.kept and covered by its saved commit floor (neither writer nor replica
+ * reopen can replay it; used by sum_series_open_locked in merge.c). */
+uint64_t leader_kept_seq(struct eng *db);
 /* tests: the records a replica's applier applied since its open (the open's replay included) */
 uint64_t replica_test_napplied(struct eng *db);
 uint64_t replica_test_apply_reads(struct eng *db); /* tests: pread() calls made by replica_apply since open */
@@ -2188,6 +2324,7 @@ extern void (*wal_test_sync_hook)(struct eng *db);
 int wal_open(struct eng *db, int (*before_replay)(struct eng *));
 void wal_close(struct eng *db);
 void *flusher_main(void *arg);
+void *walsync_main(void *arg);
 
 /* What the replica engine (replica.c, docs/design-cluster.md 4-5) shares with the writer's WAL code. */
 typedef struct wal_seg {
@@ -2195,6 +2332,7 @@ typedef struct wal_seg {
     uint64_t fno_first, fno_end; /* the first number of its first valid record (0: none) and where the numbers end */
     size_t end; /* a writer's open: where the valid records end, as wal_check_segment found */
     size_t len; /* and the segment's size */
+    uint64_t drop_block; /* the highest `block` of a drop's marker in it (the change feed's; 0: none) */
     char name[256];
 } wal_seg;
 /* In-memory index of non-empty WAL segments on a writer (ascending seq, strictly ascending first > 0), updated on
@@ -2213,6 +2351,7 @@ int write_full(int fd, const void *buf, size_t len);
 uint64_t partition_wal_seq(struct eng *db, int64_t partition);
 int read_file(int dirfd, const char *name, uint8_t **out, size_t *len);
 int wal_check_segment(struct eng *db, wal_seg *s);
+int wal_tail_true(struct eng *db, const wal_seg *segs, size_t nseg); /* before the checks: the newest segment is what the disk has */
 int wal_check_order(const wal_seg *segs, size_t nseg, uint64_t parts_seq);
 int wal_open_numbers(struct eng *db, const wal_seg *segs, size_t nseg);
 int cmp_seg(const void *a, const void *b);
@@ -2241,6 +2380,9 @@ typedef struct wal_tail {
     uint64_t seq;
     memtable *m; /* contents guarded by buf_lock */
     uint64_t off; /* bytes of the segment consumed */
+    /* its first record's header and its inode, once consumed: others there are another file (wal_relog) */
+    uint8_t head[WAL_HDR];
+    ino_t ino;
     uint64_t bad_off;  /* a bad record seen here, with valid ones after it, */
     int64_t bad_since; /* since then (monotonic ms) */
     bool reported;
@@ -2262,6 +2404,9 @@ typedef struct graveyard_entry {
 int graveyard_add(struct eng *db, const char *name, int kind, int64_t deadline);
 
 int manifest_publish(struct eng *db);
+/* manifest_publish for a caller whose change is durable and in force already: no memory for the text of MANIFEST is no
+ * failure of the change (followers see it with the next publish). TSDB_ERR_IO, and the engine has failed, otherwise. */
+int manifest_publish_done(struct eng *db);
 int follow_refresh(struct eng *db);
 /* MANIFEST's counts of SERIES and STATES records, when it is valid and its writer synced them before it counted them
  * (no `fsync 0`); else TSDB_ERR_NOTFOUND */
@@ -2408,7 +2553,7 @@ struct eng {
     int64_t *cap_pks;
     size_t *cap_cnts;
     size_t cap_n;
-    atomic_uint_fast64_t next_block;
+    atomic_uint_fast64_t next_block; /* handed out by block_take alone (fno.c) */
     atomic_uint tmp_counter;
     atomic_bool stop;
 
@@ -2488,12 +2633,22 @@ struct eng {
     _Atomic uint64_t unsettle_hold_pos;  /* >0: leader MK_UNSETTLE in append..swap window (clamps floor & snap_make) */
     _Atomic bool replica_stop;           /* driver stopping: wakes replica apply retry loops before join */
     _Atomic uint64_t lead_replay; /* a leader's replay start: the end of the `kept` RSTATE holds durably (0: none) */
-    /* The ends of the kept segments (RSTATE holds them durably) whose last position is still above the commit floor
+    _Atomic uint64_t lead_kept_seq; /* highest segment seq durably in RSTATE.kept and covered by lead_saved */
+    /* The kept segments (RSTATE holds them durably) whose last position is still above the commit floor
      * the driver saved (lead_saved): the same directory reopened as a replica at that floor replays them
-     * (replica_open_log), so lead_replay passes one only once the floor does (leader_replay_floor). lrq_mu is a leaf. */
+     * (replica_open_log), so lead_replay and lead_kept_seq pass one only once the floor does (leader_replay_floor).
+     * lrq_mu is a leaf. */
     pthread_mutex_t lrq_mu;
-    uint64_t *lrq;
+    struct lrq_ent {
+        uint64_t seq, fno_end;
+    } *lrq;
     size_t nlrq, caplrq;
+    /* Flushed segments deferred from RSTATE.kept while an unpublished COMMIT/COLD or MK_LOSSY pin holds them
+     * (publish_lock); drained into RSTATE.kept once the blocking publish finishes (jr_commit / jr_cold_commit / next flush). */
+    struct lkept {
+        uint64_t seq, fno_end;
+    } *lkq;
+    size_t nlkq, caplkq;
     uint64_t wal_unlink_next; /* the first flushed segment whose unlink failed, to try again (flush_lock); 0: none */
     uint64_t wal_open_removed; /* wal_open: the segments up to this are gone (a failed unlink or rename at open stops it) */
     /* the change feed (feed.h, feedfile.c, feedclean.c). Lock order: feed_lock is a leaf, never held while an engine
@@ -2503,11 +2658,17 @@ struct eng {
      * TSan reported as a race with eng_feed_enable's store (CI units 2f, 2026-12-05) */
     union { _Atomic bool feed_on; uint64_t feed_on_word_; };
     bool feed_req;            /* META said requires=feed at the open */
+    bool feed_upgrade;        /* the open: a feed of 0.13.0, whose log lacks direct commits (feed_open_numbers) */
+    pthread_rwlock_t feed_rw; /* feedlog.h: large writes against drops, enable and disable; outermost */
+    struct feed_replay *feed_rp; /* the open only: what the replay noted (feedlog.c) */
     bool replica_req;         /* META said requires=replica: only such a directory opens as a replica or a leader */
     bool leader_open;         /* opened by eng_open_leader (a promotion): until eng_leader_attach it is a writer with no
                                * jr, and decides nothing the replicas must carry out (a class switch: classes.c) */
     bool cluster_req;         /* META said requires=cluster: a cluster volume's (R7 never settles one: D1) */
     bool fno_torn_open;       /* the open found one FNO slot bad (the numbers skipped ahead by FNO_BELT) */
+    struct fno_val fno_slots[2]; /* what the slots of FNO hold (fno_lock; the open's fno_load), zeros for a bad one */
+    bool fno_ready;           /* the open has its numbers, and FNO holds them (fno_open_floors). Before that no number is
+                               * handed out, FNO is not written by a close and no old file is removed (graveyard_purge) */
     /* R8 (docs/design-cluster-data.md 2.3, E17): an erasure-coded cluster volume. ec_req: META said requires=ec, so
      * its WAL may hold the markers GC and DIGEST (an open without the word refuses them: mk_type_admitted; tier_req,
      * set by tier_engine_attach once META says requires=tier (the first attach writes the word after META was read;
@@ -2562,13 +2723,21 @@ struct eng {
     bool has_cleaner, cleaner_stop; /* cleaner_stop: feed_lock */
     uint64_t feed_removed_segs;     /* counters (feed_lock) */
     uint64_t feed_removed_bytes;
+    uint64_t feed_link_bytes; /* link_bytes (feedclean.c): written by the cleaner under feed_lock */
+    union { atomic_bool feed_seal_want; uint64_t feed_seal_want_word_; }; /* the cleaner asks the flusher for room */
+    /* the cleaner's alone, these three */
+    int64_t feed_scan_ms;
+    uint64_t feed_scan_newest;
+    bool feed_link_any;
     bool feed_enable_pending;       /* the open: the database has the feed on and this volume does not yet */
     feed_opts feed_new_opts;        /* ...with these options (the root's) */
     atomic_int_fast64_t clock_floor; /* now never goes below this */
     /* CLOCK (retention.c): the durable floor of now across opens, FNO's two-slot scheme. Stored by the flusher
      * (ret_clock_tick) and by the close after it is joined, never by a query: no lock of its own. -1: no file. */
     int clk_fd, clk_slot;
-    int clk_ready; /* ret_clock_init ran: an open refused before it never writes CLOCK (a refused open changes no file) */
+    /* ret_clock_init ran: an open refused before it never writes CLOCK (a refused open changes no file), and a deadline
+     * is not counted from a now that is not there yet (src/eckeep.c, whose thread may run before) */
+    union { atomic_int clk_ready; uint64_t clk_ready_word_; };
     int64_t clk_saved; /* what ret_open read (INT64_MIN: no file); ret_clock_init takes it */
     int64_t clk_saved_exact; /* exact newest now from that slot (INT64_MIN if CLK_F_EXACT absent) */
     uint64_t clk_saved_flags; /* that slot's CLK_F_* (log time, a lead, a test clock's time line) */
@@ -2619,6 +2788,7 @@ struct eng {
     uint32_t wal_rec_rows;         /* its rows so far: put in its header when it closes (wal_rec_close) */
     bool wal_rec_open;             /* the last record in wal_buf is a rows record that takes more */
     _Alignas(64) pthread_cond_t flush_cv;
+    pthread_cond_t walsync_cv;
     uint64_t lw_wakeups;           /* wake-ups of small writes waiting for one (buf_lock; tests) */
     /* tsdb_set_write_wait_hook: around a small write's wait for a fence, so a server with a fixed set of threads
      * starts another (buf_lock; a wait keeps the hook it counted with for its -1) */
@@ -2629,6 +2799,10 @@ struct eng {
     bool wal_enabled;
     struct replica *rp; /* an engine opened as a replica (replica.c): the log arrives verbatim, rows apply at the commit point */
     const struct jr_ops *jr;   /* the replicated backend of a leader (jr_intent): eng_leader_attach, read with eng_jr */
+    uint64_t commit_tag;       /* with jr: a number drawn at random at the attach, in the name of every COMMIT file of this
+                                * leadership (jr_stage_prepare): a replica stages a file under its name, so the names of
+                                * two leaderships must not meet, and a pid and a counter do (a container's pid is always
+                                * the same, and the counter starts at 0 with each open). Written before `jr` is stored */
     struct rstate *lrs;        /* with jr: the leader's RSTATE (replica.c, leader_rs_open), written under publish_lock */
     size_t latest_cache_asked; /* the caller's opt.latest_cache (a replica runs with 0; replica_promote restores it) */
     struct lkseg {
@@ -2662,9 +2836,16 @@ struct eng {
     uint64_t idle_rows, idle_seq; /* the flusher's: the active memtable as it last saw it changed (rows, wal_seq) */
     int64_t idle_since;      /* and when (mono ms) */
     atomic_uint_fast64_t lead_commit; /* with jr: the commit point (eng_leader_commit), a position */
+    atomic_uint_fast64_t lead_ack;    /* with jr: the answer point (eng_leader_commit_held), at or below lead_commit */
     atomic_bool lead_deposed;         /* with jr: eng_leader_depose was called */
     pthread_mutex_t lead_mu;          /* a leaf: waits for the commit point (lead_cv), its moves, depose, eng_fail */
     pthread_cond_t lead_cv;
+    /* with jr: the links of the markers' files (src/replica.c). links_mu: held from the look whether a marker still names
+     * a stage_ link until the link is gone; above lead_mu, below every other lock. lpend: the names of the COLD that is on
+     * its way (one at a time: jr_serial), from before its links are made until its marker is noted or given up (lead_mu) */
+    pthread_mutex_t links_mu;
+    const uint64_t *lpend;
+    size_t nlpend;
     /* with jr: one large write at a time, lw_enter to lw_leave (marker order = block order), taken in turn (a ticket
      * lock: jr_serial_lock): with a plain mutex a thread writing back to back took it again before the woken waiter
      * ran, and starved the leader's settle at its gate (src/eccold.c) and the other large writers for tens of
@@ -2702,15 +2883,17 @@ struct eng {
     int fno_fd, fno_slot;
     uint64_t fno_gen;
     atomic_uint_fast64_t fno_durable;
+    atomic_uint_fast64_t fno_block, fno_seq; /* the floors FNO holds (0: none known); written under fno_lock */
+    uint64_t wal_seq_min; /* the open's: segment numbers start here at least (eng_reopen; what the old engine used) */
     pthread_mutex_t fno_lock; /* after dir_sync_lock, before fail_lock; held across the store's I/O */
     atomic_uint_fast64_t st_fno_syncs;
     atomic_uint_fast64_t wal_durable; /* the last position durable (with the WAL on: an fno; see eng_leader_commit) */
-    /* the periodic sync's clock (the flusher's own after it starts): set by the open just before it starts the
-     * flusher, so the first sync is due wal_sync_ms after the open, not at the first wake. The st_ fields are for
-     * tests/test_fno.c (test_wal_clock, test_wal_cadence): the flusher's rounds done, its periodic syncs, the
-     * deadline of the first one as its first wait computed it, and the `now` of the first two. */
+    /* the periodic sync's clock (the walsync thread's own after it starts): set by the open just before it starts the
+     * walsync thread, so the first sync is due wal_sync_ms after the open, not at the first wake. The st_ fields are
+     * for tests/test_fno.c (test_wal_clock, test_wal_cadence): rounds done, periodic syncs, the deadline of the first
+     * one as its first wait computed it, and the `now` of the first two. */
     int64_t last_wal_sync_ms;
-    atomic_uint_fast64_t st_flusher_rounds, st_periodic_syncs;
+    atomic_uint_fast64_t st_flusher_rounds, st_walsync_rounds, st_periodic_syncs;
     atomic_int_fast64_t st_sync_due0, st_sync_at[2];
     /* reusable scratch for mt_write (memtable.c), guarded by flush_lock and freed in wal_close via tsdb_free_big */
     uint32_t *fl_s;
@@ -2720,7 +2903,9 @@ struct eng {
     size_t fl_rows_cap, fl_ids_cap;
     bool flusher_stop;
     bool has_flusher;
+    bool has_walsync;
     pthread_t flusher;
+    pthread_t walsync;
 
     atomic_uint_fast64_t st_merges, st_merged_rows, st_passthrough;
     atomic_uint_fast64_t st_wal_bytes, st_wal_syncs; /* tsdb_get_volume_stats; bumped by the WAL writer role */
@@ -2803,6 +2988,9 @@ struct eng {
     struct tlist *tl;       /* the tenant list the sweeper is to count by (stats_priv.h), under tl_mu */
     pthread_mutex_t tl_mu;  /* a leaf */
     bool retiring;        /* eng_close keeps the names of the dictionaries (eng_retire) */
+    bool saved;           /* halted, and since then all it holds in memory was found or put in the volume's files */
+    bool relogging;       /* halted, and an attempt to open the volume again began to write the log again */
+    union { atomic_bool halted; uint64_t halted_word_; }; /* eng_halt ran: no thread of its own, never in service again */
     pthread_mutex_t fail_lock; /* innermost; held only to fill fail_msg */
     pthread_mutex_t dir_sync_lock; /* eng_sync_dir; inside every lock but fail_lock */
     pthread_cond_t dir_sync_cv;    /* group-commit waiters for eng_sync_dir */
@@ -2883,6 +3071,9 @@ uint64_t jr_part_pos(struct eng *db);
  * (repld.c's admithold holds the admit of one kind) */
 extern __thread uint16_t eng_admit_marker;
 static inline const struct jr_ops *eng_jr(struct eng *db) { return __atomic_load_n(&db->jr, __ATOMIC_ACQUIRE); }
+/* Every write of every engine ends here, a plain engine's one-row insert of some 70 ns too: only a leader's looks for
+ * what it noted (leader_owe). An engine that is a leader's stays one (db->jr is set once), so no note is missed. */
+static inline int leader_answer(struct eng *db, int rc) { return eng_jr(db) ? leader_answer_owed(db, rc) : rc; }
 static inline uint64_t eng_visible(struct eng *db)
 {
     uint64_t v = db->wal_enabled && db->opt.wal_sync_ms == 0 ? atomic_load(&db->wal_durable) : UINT64_MAX;
@@ -2897,7 +3088,11 @@ static inline uint64_t eng_visible(struct eng *db)
  * durable: in mem_insert before the WAL append, and under publish_lock before block numbers are given out. A step
  * already past its check completes. The pointer is thread-local, which is right only because every such step runs
  * on the request thread (scheduler helpers never publish): a path that publishes from a helper thread has to pass the
- * flag on explicitly. Embedded use never sets it, so nothing is abandoned there. */
+ * flag on explicitly. Embedded use never sets it, so nothing is abandoned there.
+ * Two workers of the engine set it as well, around what they ask of a cluster volume's stripe members: the clean-up
+ * (ecgcmk_work) and a settle's put (settle_put_as). Their flag is raised when the engine stops, and the chunk server's
+ * client (server/chunksrv.c call_over) then gives up a call it waits in: a close must not wait for a member that is
+ * dead or hangs. */
 extern __thread const volatile int *cur_abandon;
 static inline int eng_abandoned(void)
 {
@@ -2965,7 +3160,8 @@ extern void (*_Atomic merge_test_slot)(int ev, struct eng *db, const void *w, in
 enum { MERGE_MUT_NONE, MERGE_MUT_POLL, MERGE_MUT_LIFO };
 extern int merge_test_mutant;
 /* planted bugs of the round-to-nearest wrappers (fpmode.h; test_threads, test_levels --mutant) */
-enum { FP_MUT_TWA = 1, FP_MUT_PW, FP_MUT_X87, FP_MUT_IX, FP_MUT_COPY, FP_MUT_LTAB, FP_MUT_LTTB, FP_MUT_CLS, FP_MUT_GUARD, FP_MUT_OBS };
+enum { FP_MUT_TWA = 1, FP_MUT_PW, FP_MUT_X87, FP_MUT_IX, FP_MUT_COPY, FP_MUT_LTAB, FP_MUT_LTTB, FP_MUT_CLS, FP_MUT_GUARD, FP_MUT_OBS,
+       FP_MUT_RESAMPLE };
 extern int fp_test_mutant;
 size_t partition_part_count_locked(struct eng *db, int64_t partition);
 void db_parts_insert_locked(struct eng *db, part *p);
@@ -3052,6 +3248,7 @@ void lw_leave_batch(struct eng *db, lw_fence **fs, size_t n);
 void lw_fence_free(lw_fence *f);
 struct jr_p2_group *jr_p2_group_new(void);
 void jr_p2_group_free(struct jr_p2_group *g);
+size_t jr_p2_test_queued(struct jr_p2_group *g); /* tests: the large inserts that wait to be committed by another's thread */
 int part_list_push(part_list *l, part *p);
 int parts_publish(struct eng *db, part **ps, size_t n);
 
@@ -3065,7 +3262,18 @@ int eng_close(eng *db);
 int eng_retire(eng *db, pthread_mutex_t *mu, char ***kept, size_t *nkept, size_t *capkept);
 /* Recovery of a halted engine (revalidate.c, ha.md 15.5 step 3 and 4); see tsdb_volume_reopen. */
 int wal_verify_tail(eng *db, const char *dir); /* 0 intact, 1 the storage lost what was durable, <0 error */
-int wal_relog(eng *db, const char *dir, uint64_t *rows); /* the rows memory holds into a new segment */
+int wal_relog(eng *db, const char *dir, uint64_t *rows); /* each memtable's segment, written again from memory */
+#define WAL_RELOG_FILE "RELOG" /* from here on the files it lists are the log: wal_<seq>.relog, SESSIONS.relog */
+#define WAL_RELOG_TMP "RELOG.tmp"
+#define SESS_RELOG SESS_FILE ".relog"
+bool wal_relog_name(const char *name); /* wal_<seq>.relog, and .relog.tmp until it is whole and synced */
+int wal_relog_finish(int dirfd, const char *dir); /* a writer's open: a set that RELOG names takes its names */
+extern void (*eng_test_relog_rename)(int dirfd, const char *to); /* tests: just before a segment is replaced */
+/* tests: a re-log fails at this step, once: the sync after RELOG got its name, the rename of the second segment, the sync
+ * after RELOG is gone */
+enum { RELOG_FAIL_NAMED = 1, RELOG_FAIL_HALFWAY, RELOG_FAIL_DONE };
+extern int eng_test_relog_fail;
+extern void (*eng_test_rest_write)(eng *db); /* tests: just before the rest of a sealed segment is written */
 typedef struct reval_part {
     char name[96];
     int64_t partition;
@@ -3084,6 +3292,14 @@ typedef struct reval_check {
 void reval_check_open(const eng *neu, void *arg);
 void reval_logs(const eng *old, const eng *neu, uint64_t *lost_bytes);
 void eng_halt(eng *db);
+/* The close of this engine leaves the directory as it is: another engine has it (a retired one's), or an open that failed
+ * in the end may have replayed the log already (a halted one's), and what this one still has in memory would be written
+ * beside the same rows. What only the memory holds goes into the log instead, which an open takes once (volume_save,
+ * src/volumes.c). Without a WAL no open can have taken the rows, so they are flushed as ever. */
+static inline bool eng_hands_off(const eng *db)
+{
+    return db->retiring || (atomic_load(&db->halted) && db->wal_enabled && eng_test_mutant != MUT_HALT_FLUSH);
+}
 /* A new engine for the directory of `old` (halted, closed afterwards by eng_retire) that takes over its lock.
  * `check(neu, arg)`, when given, runs on the opened engine before its merge and flush threads start: the only moment
  * its parts list is read without a lock and still the one the storage held. */
@@ -3150,8 +3366,9 @@ void sess_tab_unpin(struct sess_tab *st, uint64_t fno);
 void sess_tab_commit_pin(struct sess_tab *st, uint64_t fno, const uint8_t session[16], uint64_t seq);
 uint64_t sess_tab_min_pin(struct sess_tab *st);
 void sess_tab_wait_pins_below(struct sess_tab *st, uint64_t fno_end);
-void sess_tab_merge(struct sess_tab *dst, struct sess_tab *src);
-int sess_tab_load(struct sess_tab *st, int dirfd);
+int sess_tab_merge(struct sess_tab *dst, struct sess_tab *src); /* 0, TSDB_ERR_NOMEM: nothing merged */
+int sess_tab_load(struct sess_tab *st, int dirfd); /* no file: 0 */
+int sess_tab_load_from(struct sess_tab *st, int dirfd, const char *name); /* no file: TSDB_ERR_NOTFOUND */
 int sess_tab_save(struct sess_tab *st, int dirfd, bool fsync);
 int sess_tab_save_eng(struct eng *db, bool fsync);
 int sess_tab_save_to(struct sess_tab *st, int dirfd, const char *name, bool fsync);
@@ -3243,6 +3460,25 @@ extern __thread qcuts *cur_cuts; /* the multi-series request this thread works f
 void qcuts_init(qcuts *cs);
 void qcuts_init_range(qcuts *cs, bool has_range, int64_t rstart, int64_t rend);
 void qcuts_free(qcuts *cs);
+/* The calling thread's cuts and cached route, put aside while a callback of the host runs, which may call tsdb again: a
+ * query of its own sees what was written since the cut, and leaves nothing of itself in the request's cuts (an engine of
+ * another database it opens and closes would be freed under them). */
+typedef struct host_scope {
+    qcuts *cuts;
+    route_cache *route;
+} host_scope;
+static inline host_scope host_enter(void)
+{
+    host_scope h = {cur_cuts, cur_route};
+    cur_cuts = NULL;
+    cur_route = NULL;
+    return h;
+}
+static inline void host_leave(host_scope h)
+{
+    cur_cuts = h.cuts;
+    cur_route = h.route;
+}
 uint64_t mem_prio(const snapshot *sn, size_t i);
 /* whether mem run i came from a memtable, not from part granules decoded around tombstones */
 bool mem_from_memtable(const snapshot *sn, size_t i);
@@ -3262,6 +3498,8 @@ typedef struct src {
     const part *p;   /* NULL for a memtable run */
     uint32_t gi, gj; /* granules still to load */
     uint64_t prio;   /* newer sources win on equal timestamps */
+    uint32_t at;     /* and of one part's sources (its granules, the runs decoded between them) the later one: the first
+                        granule. A series may hold many rows of one timestamp, and a granule's edge fall between them */
     bool loaded;
     size_t pos, n;   /* rows [pos, n) of ts/v are in range and unread */
     int64_t *ts;
@@ -3270,6 +3508,7 @@ typedef struct src {
     size_t w;        /* slot width */
     bool own;        /* ts/v are decode buffers owned by the cursor, */
     uint32_t cap;    /* of room for cap rows */
+    const struct vfilter *vf; /* granules without a match are not decoded: only for a source alone in its time */
 } src;
 void src_init_part(src *c, const part *p, uint32_t gi, uint32_t gj, int type);
 void src_init_mem(src *c, const mem_run *r, uint64_t prio, int type);
@@ -3349,6 +3588,15 @@ extern size_t local_twa_listed;  /* bounds local TWAs have listed so far (src/ca
 /* Buckets newest first with desc; at most limit non-empty ones (0: all), computing only about as many. */
 int eng_query_group(eng *db, uint32_t series, int64_t start, int64_t end, const bucketer *bk, bool desc,
                     size_t limit, tsdb_bucket **out, size_t *nout);
+/* the same with the first and the last value: tsdb_first_last_bucket results */
+int eng_query_first_last(eng *db, uint32_t series, int64_t start, int64_t end, const bucketer *bk, bool desc,
+                         size_t limit, tsdb_first_last_bucket **out, size_t *nout);
+/* the values of a regular grid (resample.c); the caller checked opts, and sent slots are the series' type or float64 */
+int eng_query_resample(eng *db, uint32_t series, int64_t start, int64_t end, int64_t step,
+                       const tsdb_resample_opts *opts, slot_fn fn, void *ctx);
+/* planted bugs of tests/test_qfeatures.c (--mutant) */
+extern int rs_test_mutant;
+enum { RS_MUT_GAP = 1, RS_MUT_DUP, RS_MUT_NOBEFORE, RS_MUT_CUTS };
 /* the same with the spread: tsdb_spread_bucket results */
 int eng_query_spread(eng *db, uint32_t series, int64_t start, int64_t end, const bucketer *bk, bool desc,
                      size_t limit, tsdb_spread_bucket **out, size_t *nout);
@@ -3374,6 +3622,9 @@ extern size_t bounds_checked; /* bounds that bounds_check has looked at so far (
 int bucketer_bounds(bucketer *bk, const int64_t *bounds, size_t n, bool checked);
 /* tsdb_query_bounds, tsdb_query_spread_bounds (kind TSDB_MULTI_SPREAD) and tsdb_query_twa_bounds (TSDB_MULTI_TWA,
  * opts unused, twa used) in one, with the bounds checked or not (volumes.c) */
+/* Whether o's filter suits the type of the series, for a call that ends before a query looks (it found no rows, and so
+ * has nothing to ask): 0 or TSDB_ERR_INVALID, as with rows. o may be NULL. */
+int query_filter_ok(tsdb *t, tsdb_sid series, const tsdb_query_opts *o);
 int query_bounds_of(tsdb *t, int kind, tsdb_sid series, int64_t start, int64_t end, const int64_t *bounds, size_t n,
                     bool checked, const tsdb_query_opts *opts, const tsdb_twa_opts *twa, void **out, size_t *nout);
 int64_t bucketer_key(const bucketer *bk, int64_t ts);    /* the bucket of ts */
@@ -3384,6 +3635,8 @@ int eng_query_twa(eng *db, uint32_t series, int64_t start, int64_t end, const bu
 int eng_optimize(eng *db);
 int eng_drop_before(eng *db, int64_t ts);
 int drop_retire(eng *db, int64_t ts); /* its part after the flush (also a replica's apply of a DROP) */
+/* The feed's open: a DROP marker's retire, done again (feedlog.c). seq: the marker's segment, block: its block. */
+int drop_redo(eng *db, uint64_t seq, uint64_t block, int64_t ts);
 int eng_get_stats(eng *db, tsdb_stats *st);
 int eng_get_volume_stats(eng *db, tsdb_volume_stats *vs);
 

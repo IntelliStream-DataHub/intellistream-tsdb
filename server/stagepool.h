@@ -53,6 +53,8 @@ void stagepool_stop(void);
 void stagepool_test_config(int workers, int wait_ms, size_t max_jobs);
 /* tests: the byte bound (0: unchanged; default 512 MB per pool) and how long a pool found full refuses at once (ms) */
 void stagepool_test_limits(size_t max_bytes, int hold_ms);
+/* tests: called by stagepool_inflight at each running job it looks at, before it reads the job (NULL: none) */
+void stagepool_test_on_active(void (*fn)(void));
 enum {
     STAGEPOOL_MUT_NONE = 0,
     STAGEPOOL_MUT_ONEPOOL,     /* every disk shares one pool: the bug this file removed */
@@ -62,6 +64,7 @@ enum {
     STAGEPOOL_MUT_NOGIVE,      /* a finished job's bytes are not given back */
     STAGEPOOL_MUT_NOEXPIRE,    /* a pool found full refuses for ever */
     STAGEPOOL_MUT_NOCLEAR,     /* a pool found full refuses at once even after a file got in */
+    STAGEPOOL_MUT_ACTIVEUNLOCKED, /* inflight looks at the running jobs without the mutex: one can be freed under it */
 };
 void stagepool_set_mutant(int m);
 

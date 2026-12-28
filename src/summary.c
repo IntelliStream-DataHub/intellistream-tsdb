@@ -948,7 +948,7 @@ int summary_list_build(eng *db, codec_ctx *cc, uint32_t series, int type, const 
                 size_t hi = lower_bound_i64(r->ts, r->n, sum_horizon);
                 if (hi == 0)
                     continue;
-                clipped[i] = (mem_run){r->ts, r->v, hi};
+                clipped[i] = mem_run_cut(r, 0, hi, w);
                 rc = sum_src_push_mem(&sv, &clipped[i], mem_prio(sn, i), type);
             }
         }

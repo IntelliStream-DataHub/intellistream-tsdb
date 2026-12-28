@@ -156,7 +156,15 @@ int main(int argc, char **argv)
     CHECK(tsdb_struct_size(TSDB_STRUCT_MULTI_OPTS) == sizeof(tsdb_multi_opts));
     CHECK(tsdb_struct_size(TSDB_STRUCT_LATEST) == sizeof(tsdb_latest_result));
     CHECK(tsdb_struct_size(TSDB_STRUCT_LATEST_OPTS) == sizeof(tsdb_latest_opts));
-    CHECK(tsdb_struct_size(-1) == 0 && tsdb_struct_size(TSDB_STRUCT_LATEST_OPTS + 1) == 0);
+    CHECK(tsdb_struct_size(TSDB_STRUCT_VALUE_FILTER) == sizeof(tsdb_value_filter));
+    CHECK(tsdb_struct_size(TSDB_STRUCT_FIRST_LAST_BUCKET) == sizeof(tsdb_first_last_bucket));
+    CHECK(tsdb_struct_size(TSDB_STRUCT_RESAMPLE_OPTS) == sizeof(tsdb_resample_opts));
+    CHECK(tsdb_struct_size(TSDB_STRUCT_FEED_CURSOR) == sizeof(tsdb_feed_cursor));
+    CHECK(tsdb_struct_size(TSDB_STRUCT_FEED_OPTS) == sizeof(tsdb_feed_opts));
+    CHECK(tsdb_struct_size(TSDB_STRUCT_FEED_EVENT) == sizeof(tsdb_feed_event));
+    CHECK(tsdb_struct_size(TSDB_STRUCT_FEED_OPTIONS) == sizeof(tsdb_feed_options));
+    CHECK(tsdb_struct_size(TSDB_STRUCT_FEED_INFO) == sizeof(tsdb_feed_info));
+    CHECK(tsdb_struct_size(-1) == 0 && tsdb_struct_size(TSDB_STRUCT_FEED_INFO + 1) == 0);
 
     tsdb *db;
     OK(tsdb_open(dir, NULL, &db));

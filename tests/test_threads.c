@@ -273,6 +273,12 @@ static void answers(tsdb *db, blob *out)
                     put(out, r, n * sizeof(tsdb_spread_bucket));
                     free(r);
                 }
+                rc = tsdb_query_first_last(db, s, start, end, iv[k], NULL, (tsdb_first_last_bucket **)&r, &n);
+                put(out, &rc, sizeof rc);
+                if (rc == 0) {
+                    put(out, r, n * sizeof(tsdb_first_last_bucket));
+                    free(r);
+                }
                 for (int meth = 0; meth < 2; meth++) {
                     tsdb_twa_opts o = {.method = meth ? TSDB_TWA_LINEAR : TSDB_TWA_STEP};
                     rc = tsdb_query_twa(db, s, start, end, iv[k], &o, (tsdb_twa_bucket **)&r, &n);
@@ -293,6 +299,11 @@ static void answers(tsdb *db, blob *out)
         lttb_rec[TSDB_SID_LOCAL(s)][1] = blob_recs(out);
         rc = tsdb_query_lttb(db, s, INT64_MIN, INT64_MAX, 5000, lttb_put, out);
         put(out, &rc, sizeof rc);
+        for (int m = TSDB_RESAMPLE_LINEAR; m <= TSDB_RESAMPLE_AKIMA; m++) {
+            tsdb_resample_opts ro = {.method = (tsdb_resample_method)m};
+            rc = tsdb_query_resample(db, s, start, end, 7919, &ro, lttb_put, out);
+            put(out, &rc, sizeof rc);
+        }
     }
     tsdb_sid ids[NSERIES];
     for (int i = 0; i < NSERIES; i++)
@@ -552,13 +563,14 @@ int main(int argc, char **argv)
     th_watchdog("test_threads", 1200);
     char dir[512];
     snprintf(dir, sizeof dir, "%s/test_threads_%d", argc > 1 ? argv[1] : "/tmp", (int)getpid());
-    /* --mutant twanofp|spreadnox87|lttbnohost: a planted wrapper bug (fp_test_mutant); only the reference and the mode
+    /* --mutant twanofp|spreadnox87|lttbnohost|resamplenofp: a planted wrapper bug (fp_test_mutant); only the reference and the mode
      * cases run */
     const char *mutant = argc > 3 && !strcmp(argv[2], "--mutant") ? argv[3] : NULL;
     if (mutant) {
         fp_test_mutant = !strcmp(mutant, "twanofp")       ? FP_MUT_TWA
                          : !strcmp(mutant, "spreadnox87") ? FP_MUT_X87
                          : !strcmp(mutant, "lttbnohost")  ? FP_MUT_LTTB
+                         : !strcmp(mutant, "resamplenofp") ? FP_MUT_RESAMPLE
                                                           : -1;
         if (fp_test_mutant < 0) {
             fprintf(stderr, "unknown mutant %s\n", mutant);

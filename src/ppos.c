@@ -5,6 +5,7 @@
  * and the volume's file of records, appended and synced under ppos_mu before a part's name is visible.
  */
 #include "internal.h"
+#include "ondisk.h"
 #include "ppos.h"
 #include "replfile.h"
 
@@ -470,7 +471,7 @@ static int ppos_read_file(struct eng *db, uint8_t **out, size_t *len)
     if (fd < 0)
         return errno == ENOENT ? 0 : TSDB_ERR_IO;
     struct stat st;
-    if (fstat(fd, &st) != 0) {
+    if ((!db->opt.read_only && db->opt.fsync && ondisk_file(fd, PPOS_FILE) != 0) || fstat(fd, &st) != 0) {
         close(fd);
         return TSDB_ERR_IO;
     }

@@ -337,6 +337,9 @@ static atomic_bool watch_excused;      /* the checker's own work while the serve
 static int64_t watch_dead_total_ns, watch_dead_worst_ns, watch_live_ns; /* written by the watcher only */
 static int64_t watch_free_ns;          /* the part of the listening time in which the nemesis was carrying no fault out (a plug pulled that
                                        * the server takes seconds to feel is the nemesis at work, not an opportunity it let go) */
+static _Atomic int64_t nem_held_ns;     /* outage: until then the server's own rule keeps the volume just healed DOWN (a flapping domain: 60 s of
+                                       * good probes first), and the nemesis waits for it: no time it let go. 0: nothing is held */
+static int64_t watch_held_ns;          /* the listening time that was held so: not free */
 static int64_t watch_step_worst_ns;    /* the longest stretch a server was listening with a fault step of the nemesis in progress (kill: it is over when the server
                                        * has died and a new one listens, so honest, none to speak of) */
 static int64_t watch_tail_ns;          /* the listening time since the last fault, as the run's time was up */
@@ -386,16 +389,25 @@ static bool idle_mutant_long;       /* --mutant-longnap: naps of 5 s without wat
 static int hang_problems;           /* power: a server that did not die within PULL_WAIT_S of SIGUSR2 */
 static char markpath[PATH_MAX]; /* eio: crashfs writes the path of the file it failed here */
 static char pullpath[PATH_MAX]; /* power: crashfs appends a line here for each power loss a SIGUSR2 asked for */
-static char cutpath[PATH_MAX];  /* power: crashfs appends "<pid> <start_ns> <end_ns>" per power loss */
+static char cutpath[PATH_MAX];  /* power: crashfs appends "<pid> <start_ns> <end_ns> [<e_prev_ns> <nspans> <s:e>...]" per power loss */
 static char slogpath[PATH_MAX]; /* the stderr of the server's latest start */
 static int wal_sync_ms;         /* --wal-sync-ms N: passed to tsdbd; periodic WAL sync durability window */
 static atomic_bool wal_small_only; /* hold back large writes/deletes/replaces before a cut so mt_flush does not mask periodic sync */
+
+#define CUT_WAL_SPANS_MAX 16
+typedef struct wal_span {
+    int64_t s, e;
+} wal_span;
 
 typedef struct power_cut {
     pid_t pid;
     int64_t start_ns; /* monotonic time when power_loss() began (before rollback) or SIGKILL was sent */
     int64_t cut_ns;   /* monotonic time stamped right before _exit(99) or SIGKILL (reads completing before this ran on the old server) */
     int64_t dead_ns;  /* monotonic time recorded right after waitpid confirms exit */
+    int64_t e_prev_ns; /* end of the second-to-last completed WAL fdatasync before cut (0 if <2 completed) */
+    uint32_t nspans;
+    bool has_wal_io;
+    wal_span spans[CUT_WAL_SPANS_MAX];
 } power_cut;
 static pthread_mutex_t cut_mu = PTHREAD_MUTEX_INITIALIZER;
 static power_cut *reaped_cuts;
@@ -530,6 +542,16 @@ static bool proc_stopped(pid_t pid)
     if (d)
         closedir(d);
     return stopped;
+}
+/* Which files of a database directory may fail with EIO and leave the server running (docs/design.md, class b): a part
+ * without its name yet (tmp_) and an intent whose name was never synced (txn_) fail just the call, and nothing was
+ * acknowledged on them. CLOCK (retention's "now", src/retention.c) is the third: a store that failed is logged and
+ * "now" stays where it is until one succeeds, which only makes rows expire later; a CLOCK that cannot be made (CLOCK.tmp)
+ * fails the open, so there the server ends. The WAL, MANIFEST, the dictionaries, a volume's META, FNO and the directory
+ * are relied upon by what was acknowledged: the server has to stop. */
+static bool eio_fails_call_only(const char *base)
+{
+    return !strncmp(base, "tmp_", 4) || !strncmp(base, "txn_", 4) || !strcmp(base, "CLOCK");
 }
 static int failstops, eio_problems;
 static int lives_faulty, lives_clean, lives_died_starting; /* servers started under the nemesis, by kind */
@@ -2654,8 +2676,12 @@ static void *watcher(void *arg)
                 inprog = false;
             if (prev_serving && tt > last) {
                 watch_live_ns += tt - last;
-                if (!inprog)
-                    watch_free_ns += tt - last;
+                if (!inprog) {
+                    if (tt <= atomic_load(&nem_held_ns))
+                        watch_held_ns += tt - last;
+                    else
+                        watch_free_ns += tt - last;
+                }
                 for (int j = 0; j < 3; j++) { /* the part of [last, tt] inside the j-th third */
                     int64_t a = last > nem_third_start(j) ? last : nem_third_start(j), b = tt < nem_third_start(j + 1) ? tt : nem_third_start(j + 1);
                     if (b > a)
@@ -3320,7 +3346,15 @@ static void outage_tick(uint64_t r)
         usleep(3000000);
     }
     outage_ctl("heal", v, NULL);
-    outage_await_recovery(v, now_ns(), what);
+    /* A flapping domain stays DOWN for OUTAGE_FLAP_S by the server's rule, and the nemesis waits for it: counted as free time, those
+     * 60 s of a run of 120 asked for faults that nobody could issue, and an honest run whose seed met a flapping domain early
+     * failed the floor every time (7 to 11 faults of 14; seeds 723 to 725 in a row failed a gate). Only the rule's own time is
+     * held: what a heal takes past it counts as before. */
+    int64_t healed = now_ns();
+    if (outage_flapping(v))
+        atomic_store(&nem_held_ns, healed + OUTAGE_FLAP_S * 1000000000LL);
+    outage_await_recovery(v, healed, what);
+    atomic_store(&nem_held_ns, 0);
 }
 
 /* ---- R15 local tier nemeses (docs/design-cluster-data.md §15.9, E55):
@@ -4850,6 +4884,26 @@ static void tier_single_copy_tick(uint64_t r)
     nap(1500000, false);
 }
 
+/* the nemesis's time is over: the run's, or (outage, whose clients go on until its last heal is judged, and stop only once it has
+ * returned) its own. A planted sleep that looked at `stop` alone outlasted an outage run by 210 s and failed it as stuck. */
+static bool nem_time_up(void) { return atomic_load(&stop) || atomic_load(&nem_stop); }
+
+static int wal_sync_slack_ms(bool has_wal_io)
+{
+    /* Under crashfs (has_wal_io), time spent inside WAL write/fdatasync/close calls (including contention on
+     * crashfs's global lock behind concurrent part/dir fsyncs) is subtracted via the cut's recorded WAL I/O spans
+     * and writes older than e_prev_ns are checked with zero slack, so 150 ms covers CPU scheduling jitter only.
+     * Without crashfs (kill), raw wall-clock age includes any real fdatasync stall so keep a 300 ms floor. */
+    int lo = has_wal_io ? 150 : 300;
+    int hi = has_wal_io ? 250 : 350;
+    int s = wal_sync_ms / 2;
+    if (s < lo)
+        s = lo;
+    if (s > hi)
+        s = hi;
+    return s;
+}
+
 static void *nemesis_thread(void *arg)
 {
     (void)arg;
@@ -4866,25 +4920,25 @@ static void *nemesis_thread(void *arg)
         if (late)
             late_done = true;
         if (!strcmp(mm, "once") && mut_iter++ >= 1) { /* one tick of work, then asleep until the end */
-            while (!atomic_load(&stop))
+            while (!nem_time_up())
                 usleep(5000);
             break;
         }
         if (!strncmp(mm, "burst:", 6) && now_ns() - nem_t0_ns > (int64_t)atoi(mm + 6) * 1000000000LL) { /* a burst of work, then asleep */
-            while (!atomic_load(&stop))
+            while (!nem_time_up())
                 usleep(5000);
             break;
         }
         if (!strncmp(mm, "hole:", 5)) { /* hole:FROM:TO: asleep (the server up and listening) between those seconds of the run, then at work again */
             int64_t from = (int64_t)atoi(mm + 5) * 1000000000LL, to = (int64_t)atoi(strchr(mm + 5, ':') + 1) * 1000000000LL;
             if (now_ns() - nem_t0_ns >= from && now_ns() - nem_t0_ns < to) {
-                while (!atomic_load(&stop) && now_ns() - nem_t0_ns < to)
+                while (!nem_time_up() && now_ns() - nem_t0_ns < to)
                     usleep(5000);
                 continue;
             }
         }
         if (!strncmp(mm, "stopafter:", 10) && now_ns() - nem_t0_ns > (int64_t)atoi(mm + 10) * 1000000LL) { /* stopafter:MS: at work, then asleep from MS into the run */
-            while (!atomic_load(&stop))
+            while (!nem_time_up())
                 usleep(5000);
             break;
         }
@@ -4901,14 +4955,10 @@ static void *nemesis_thread(void *arg)
         } else if (wal_sync_ms > 0 && (!strcmp(nemesis, "power") || !strcmp(nemesis, "kill")) && !mnap &&
                    !idle_mutant_long) {
             /* Hold back deletes/replaces/large-inserts for the tail of the nap so mt_flush does not sync the WAL
-             * out from under flusher_main's periodic sync timer right before the cut lands. Keep at least the
+             * out from under walsync_main's periodic sync timer right before the cut lands. Keep at least the
              * periodic loss window (wal_sync_ms + slack_ms) plus 200 ms of quiet small-only writes so a late sync
              * is always exposed past the window. */
-            int slack_ms = wal_sync_ms / 2;
-            if (slack_ms < 150)
-                slack_ms = 150;
-            if (slack_ms > 250)
-                slack_ms = 250;
+            int slack_ms = wal_sync_slack_ms(!strcmp(nemesis, "power") && crashfs != NULL);
             useconds_t min_quiet_us = (useconds_t)(wal_sync_ms + slack_ms + 200) * 1000u;
             useconds_t quiet_us = total_us / 2;
             if (quiet_us < min_quiet_us)
@@ -5124,12 +5174,12 @@ static void *nemesis_thread(void *arg)
                 const char *base = strrchr(failed, '/') ? strrchr(failed, '/') + 1 : failed;
                 /* A file the engine relies on (the WAL, MANIFEST, the dictionaries, a directory) must fail-stop the server. That takes
                  * about 220 ms on a quiet machine and seconds with 16 busy loops on 4 CPUs (an honest loaded run ended on a bound of
-                 * 1 s: a harness bound that load breaks), so the wait for it is EIO_STOP_WAIT_S. An unpublished part (tmp_) or an intent
-                 * (txn_) fails just the call and the server stays: a second is all it is given there. */
+                 * 1 s: a harness bound that load breaks), so the wait for it is EIO_STOP_WAIT_S. An unpublished part (tmp_), an intent
+                 * (txn_) or CLOCK (eio_fails_call_only) fails just the call and the server stays: a second is all it is given there. */
                 bool in_store = tier_n && !strncmp(failed, tier_root, strlen(tier_root)) &&
                                 failed[strlen(tier_root)] == '/';
                 store_eios += in_store;
-                bool survives = in_store || !strncmp(base, "tmp_", 4) || !strncmp(base, "txn_", 4); /* a store's failure stops no server */
+                bool survives = in_store || eio_fails_call_only(base); /* a store's failure stops no server */
                 int64_t fs0 = now_ns();
                 atomic_fetch_add(&nem_inprog, 1); /* the fault is still being carried out until the server has stopped */
                 int stop_wait_s = EIO_STOP_WAIT_S;
@@ -5155,14 +5205,15 @@ static void *nemesis_thread(void *arg)
                         eio_problems++;
                         fprintf(stderr, "  after EIO on %s, a file of a store, the server stopped: only the store is "
                                 "to fail\n", failed);
+                    } else if (!ours && !strcmp(base, "CLOCK")) {
+                        eio_problems++;
+                        fprintf(stderr, "  after EIO on %s the server stopped: a failed store of CLOCK is to be logged and tried "
+                                "again, never a fail-stop\n", failed);
                     }
                 } else {
-                    /* only an unpublished part (tmp_) or an intent whose name was never synced (txn_) fails
-                     * just the call; the WAL, MANIFEST, the dictionaries, a volume's META and the directory are
-                     * relied upon (class b in docs/design.md): fail-stop */
                     /* a file of a store: the store fails (no more puts and deletes, no more settles in this
                      * process, r7-tier) and reads go on: the server is not to stop */
-                    if (!in_store && strncmp(base, "tmp_", 4) && strncmp(base, "txn_", 4)) {
+                    if (!survives) {
                         eio_problems++;
                         fprintf(stderr, "  after EIO on %s the server is still running after %d s\n", failed, EIO_STOP_WAIT_S);
                     }
@@ -5265,7 +5316,8 @@ static void *nemesis_thread(void *arg)
  * plug that the server takes seconds to feel, an EIO it takes seconds to stop on, a restart are its work, not time it let go)
  * that the run must have, per nemesis: half of the least an honest run made, quiet or with 16 busy loops on 4 CPUs, on tmpfs
  * (/tmp, the default JEPSEN_DIR here) or on disk (honest, in 8 runs of each kind: kill 2.04 to 2.34, pause 1.79 to 2.0, power 1.14 to 1.75, eio 0.86 to 1.7; the
- * outage nemesis' fault is one long step, 0.33 to 0.4 per listening second, a third of that is asked). A nemesis at half the honest
+ * outage nemesis' fault is one long step, 0.33 to 0.4 per listening second, a third of that is asked; the 60 s that the server holds a
+ * flapping domain down are not free time: nem_held_ns). A nemesis at half the honest
  * rate is what the check cannot tell from an honest one under load; one at a third of it, or less, fails.
  *
  * Calibration of every bound (2026-11-13, round 8: 16 full `make jepsen` runs, all valid: JEPSEN_DIR on /tmp, tmpfs, and on /var/tmp, ext4, quiet
@@ -5386,10 +5438,10 @@ static int nemesis_check(void)
     bool judged[3];
     for (int j = 0; j < 3; j++)
         judged[j] = watch_live3_ns[j] * 2 >= nem_third_start(j + 1) - nem_third_start(j);
-    printf("nemesis %s: %d faults in %.0f s (%.1f s with a server listening, %.1f s of it with no fault being carried out; at least %d expected; by third of the run %d/%d/%d; "
+    printf("nemesis %s: %d faults in %.0f s (%.1f s with a server listening, %.1f s of it with no fault being carried out, %.1f s held by the flapping rule; at least %d expected; by third of the run %d/%d/%d; "
            "%d plugs asked for), %d deaths and %d restarts seen, servers dead %.1f s in all, longest %.0f ms, %.2f s idle in its fault steps, "
            "longest listening stretch without a fault %.2f s, %.2f s at the end, longest stop %.0f ms, longest listening stretch in a fault step %.0f ms, %d marks of the shim's own odds not counted\n",
-           nemesis, nem_faults, seconds, live, (double)watch_free_ns / 1e9, want, third[0], third[1], third[2], pulls_issued, watch_deaths, watch_restarts,
+           nemesis, nem_faults, seconds, live, (double)watch_free_ns / 1e9, (double)watch_held_ns / 1e9, want, third[0], third[1], third[2], pulls_issued, watch_deaths, watch_restarts,
            (double)watch_dead_total_ns / 1e9, (double)watch_dead_worst_ns / 1e6, (double)nem_idle_ns / 1e9,
            (double)watch_gap_worst_ns / 1e9, (double)watch_tail_ns / 1e9, (double)watch_stop_worst_ns / 1e6, (double)watch_step_worst_ns / 1e6, eio_own);
     if (nem_faults < want) {
@@ -5684,20 +5736,45 @@ static void load_cuts(power_cut **out, size_t *nout)
         pid_t pid;
         int64_t start_ns;
         int64_t cut_ns;
+        int64_t e_prev_ns;
+        uint32_t nspans;
+        bool has_wal_io;
+        wal_span spans[CUT_WAL_SPANS_MAX];
         bool used;
     } *fc = NULL;
     size_t nfc = 0, fcap = 0;
     FILE *f = fopen(cutpath, "r");
     if (f) {
-        char buf[128];
+        char buf[1024];
         while (fgets(buf, sizeof buf, f)) {
             int pid = 0;
-            long long t1 = 0, t2 = 0;
-            int k = sscanf(buf, "%d %lld %lld", &pid, &t1, &t2);
+            long long t1 = 0, t2 = 0, eprev = 0;
+            unsigned nsp = 0;
+            int off = 0;
+            int k = sscanf(buf, "%d %lld %lld%n", &pid, &t1, &t2, &off);
             if (k < 2)
                 continue;
             if (k == 2)
                 t2 = t1;
+            struct file_cut rec = {
+                .pid = (pid_t)pid, .start_ns = (int64_t)t1, .cut_ns = (int64_t)t2, .used = false};
+            if (k >= 3 && off > 0) {
+                int off2 = 0;
+                if (sscanf(buf + off, " %lld %u%n", &eprev, &nsp, &off2) == 2) {
+                    rec.has_wal_io = true;
+                    rec.e_prev_ns = (int64_t)eprev;
+                    const char *p = buf + off + off2;
+                    for (unsigned i = 0; i < nsp && rec.nspans < CUT_WAL_SPANS_MAX; i++) {
+                        long long s0 = 0, e0 = 0;
+                        int adv = 0;
+                        if (sscanf(p, " %lld:%lld%n", &s0, &e0, &adv) != 2 || adv <= 0)
+                            break;
+                        if (s0 > 0 && e0 > s0)
+                            rec.spans[rec.nspans++] = (wal_span){.s = (int64_t)s0, .e = (int64_t)e0};
+                        p += adv;
+                    }
+                }
+            }
             if (nfc == fcap) {
                 size_t ncap = fcap ? fcap * 2 : 64;
                 struct file_cut *na = realloc(fc, ncap * sizeof *na);
@@ -5710,7 +5787,7 @@ static void load_cuts(power_cut **out, size_t *nout)
                 fc = na;
                 fcap = ncap;
             }
-            fc[nfc++] = (struct file_cut){.pid = (pid_t)pid, .start_ns = (int64_t)t1, .cut_ns = (int64_t)t2, .used = false};
+            fc[nfc++] = rec;
         }
         fclose(f);
     }
@@ -5734,6 +5811,11 @@ static void load_cuts(power_cut **out, size_t *nout)
             if (!fc[j].used && fc[j].pid == a[i].pid && fc[j].cut_ns > prev_dead && fc[j].cut_ns <= a[i].dead_ns) {
                 a[i].start_ns = fc[j].start_ns;
                 a[i].cut_ns = fc[j].cut_ns;
+                a[i].e_prev_ns = fc[j].e_prev_ns;
+                a[i].nspans = fc[j].nspans;
+                a[i].has_wal_io = fc[j].has_wal_io;
+                if (fc[j].nspans)
+                    memcpy(a[i].spans, fc[j].spans, fc[j].nspans * sizeof a[i].spans[0]);
                 fc[j].used = true;
                 break;
             }
@@ -5742,6 +5824,22 @@ static void load_cuts(power_cut **out, size_t *nout)
     free(fc);
     *out = a;
     *nout = n;
+}
+
+static int64_t wal_io_overlap_ns(const power_cut *c, int64_t lo, int64_t hi)
+{
+    if (!c->has_wal_io || c->nspans == 0 || hi <= lo)
+        return 0;
+    int64_t tot = 0, prev_e = lo;
+    for (uint32_t i = 0; i < c->nspans; i++) {
+        int64_t s = c->spans[i].s > prev_e ? c->spans[i].s : prev_e;
+        int64_t e = c->spans[i].e < hi ? c->spans[i].e : hi;
+        if (e > s) {
+            tot += e - s;
+            prev_e = e;
+        }
+    }
+    return tot;
 }
 
 /* True if write starting at `w_invoke` to key `k` of series `s` may have been settled into a .ec part retired by a
@@ -6026,15 +6124,9 @@ static int check(const uint32_t *final)
     uint64_t durable_before_cut = 0, window_acked = 0;
     if (wal_sync_ms > 0) {
         load_cuts(&cuts, &ncuts);
-        /* Scheduling and fsync jitter under crashfs on shared CI runners has been observed to reach 60.3 ms before a
-         * cut with wal_sync_ms=10 (just over the previous 50 ms floor). A 150 ms floor absorbs virtualized fsync
-         * spikes while still leaving >800 ms margin to catch the 100x-late (1000 ms) selftest. */
-        slack_ms = wal_sync_ms / 2;
-        if (slack_ms < 150)
-            slack_ms = 150;
-        if (slack_ms > 250)
-            slack_ms = 250;
-        int64_t win_ns = (int64_t)(wal_sync_ms + slack_ms) * 1000000LL;
+        slack_ms = wal_sync_slack_ms(!strcmp(nemesis, "power") && crashfs != NULL);
+        int64_t io_win_ns = (int64_t)(wal_sync_ms + wal_sync_slack_ms(true)) * 1000000LL;
+        int64_t raw_win_ns = (int64_t)(wal_sync_ms + wal_sync_slack_ms(false)) * 1000000LL;
         for (uint32_t w = 1; w < nw; w++) {
             if (eff_time[w] == INT64_MAX || ncuts == 0)
                 continue;
@@ -6053,7 +6145,23 @@ static int check(const uint32_t *final)
                  * stop when rollback() begins while in-memory WAL writes may still reply until cut_ns. */
                 bool wal_buffered = (writes[w].kind == W_INSERT && writes[w].nkeys < WAL_MAX_BATCH_ROWS) ||
                                     (writes[w].kind == W_NULL && (writes[w].hi - writes[w].lo) < WAL_MAX_BATCH_ROWS);
-                if (wal_buffered && cuts[lo].start_ns - eff_time[w] <= win_ns) {
+                bool in_window = false;
+                if (wal_buffered) {
+                    int64_t age_ns = cuts[lo].start_ns - eff_time[w];
+                    if (cuts[lo].has_wal_io) {
+                        /* Durability (0 slack): once a second WAL fdatasync completed after eff_time[w], w was
+                         * included in that sync's buffer swap and made durable, so it must survive.
+                         * Cadence: subtract time spent inside WAL write/fdatasync calls (including crashfs lock
+                         * contention behind concurrent part/dir fsyncs) before comparing against wal_sync_ms+slack. */
+                        bool past_prev = cuts[lo].e_prev_ns > 0 && eff_time[w] < cuts[lo].e_prev_ns;
+                        int64_t io_ns = wal_io_overlap_ns(&cuts[lo], eff_time[w], cuts[lo].start_ns);
+                        int64_t non_io_ns = age_ns > io_ns ? age_ns - io_ns : 0;
+                        in_window = !past_prev && non_io_ns <= io_win_ns;
+                    } else {
+                        in_window = age_ns <= raw_win_ns;
+                    }
+                }
+                if (in_window) {
                     cuttable[w] = true;
                     start_at[w] = cuts[lo].start_ns;
                     cut_at[w] = cuts[lo].cut_ns;

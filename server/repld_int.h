@@ -110,8 +110,9 @@ struct rvol {
     size_t nidx, cidx;
     uint64_t idx_end, log_start;
     uint64_t trace_ms;
-    struct repl_epoch hist[REPLFILE_MAX_HIST];
-    uint32_t nhist;
+    struct repl_epoch *hist; /* the epochs of the log, from the one in force below its start: every one of them, however
+                              * many (REPL has room for REPLFILE_MAX_HIST: floor_told) */
+    uint32_t nhist, chist;
     /* the message being handled */
     struct rw_msg cur;
     struct repl_rec *recs;
@@ -144,6 +145,9 @@ struct rvol {
     uint64_t cstall_at, cstall_ms; /* the writer: the commit point and since when it has not moved with writes above it */
     int cstall_said;
     uint64_t epoch_pos;  /* M_PROMOTING: the EPOCH marker's position */
+    uint64_t led_beat_ns; /* the writer: when the first heartbeat was built that says it leads `led_beat_epoch` (0: none
+                           * yet, or the last one said that the copy failed): repld_led */
+    uint64_t led_beat_epoch;
     uint64_t fetch_ms;
     uint64_t fetch_wait_until; /* do_sync back-off while waiting for a missing COMMIT/COLD file (cleared by IN_WAKE/write) */
     char fetch_name[RW_NAME_MAX + 1];
@@ -151,7 +155,7 @@ struct rvol {
     uint64_t sync_pause_end;                /* syncpause (tests): a replica's syncs wait until then */
     uint64_t cu_next;                       /* a late tick runs a catch-up step only from then on (vol_main) */
     int sync_paused;                        /* syncpause: a SYNC waits for sync_pause_end */
-    char fetch_late_name[RW_NAME_MAX + 1];
+    char fetch_late_name[RW_NAME_MAX + 1]; /* and with fetchhold (tests): the name last said to be withheld */
     struct jr_ops ops;
     /* the ISR change the core asked the metadata group for (REPL_M_ISR_REQ), reported in this server's heartbeats
      * (repld_isr_requests) while the record still is the request's basis */
@@ -162,8 +166,11 @@ struct rvol {
     uint32_t fence_from; /* the Raft leader whose FENCE the core is answering (its reply goes there) */
     /* min_isr after the append: a write admitted while the ISR was large enough, whose commit point is reached only
      * after a shrink below min_isr, is not acknowledged (the core's REPLY waits the same way, but the writer's waiters
-     * go by APPLY): the commit point is held here and handed to the engine once the ISR is back at min_isr */
+     * go by APPLY): the engine is told of the commit point at once (eng_leader_commit_held) and may answer up to it
+     * only when the ISR is back at min_isr; until then the position is kept here */
     uint64_t held_commit;
+    uint64_t core_epoch, core_isr_version; /* the record that the core was last given (IN_META); `rec` may be newer */
+    uint64_t rec_push; /* the push of the newest record taken (struct cluster_vol_rec push) */
     uint64_t hold_pos; /* TSDB_REPLD_TEST=applyhold: the highest APPLY position held back (0: none) */
     int short_said;
     int snap_said; /* the SNAPSHOT notice was said */
@@ -256,7 +263,7 @@ enum {
     RM_SNAPDROPAFTER,    /* snapinst_run.c: a copy not installed is left for w_drop, after the volume went back (F1) */
     RM_SNAPNOENDAFTER,   /* snapinst_run.c: P is not compared with the log end the closed driver left */
     RM_SNAPNOFENCE,      /* rsnap.c, snapinst_run.c: a copy of an epoch below the receiver's fence is installed */
-    RM_SNAPDIVLOGEND,    /* rsnap.c, repld.c: a DIVERGED rebuild compares P with the log end it replaces */
+    RM_SNAPDIVLOGEND,    /* repld.c: a DIVERGED rebuild wants a P above the log end it replaces, as a running replica does */
     RM_SNAPNOLEFTOVERS,  /* snapinst.c: what an install left at a crash is not finished or undone at prepare */
     RM_NOMSGCHECK,       /* repld.c: a peer message is handed to the core unchecked (msg_refused: metadata-only types,
                           * an ACK beyond the log, records unlike their descriptors) */
@@ -272,7 +279,37 @@ enum {
     RM_KEEPAFTEROUT,     /* r9-retain: keeps extending retention even after a member is META_OUT (holdkeep) */
     RM_FULLAFTERADMIT,   /* r9-full: refuses FULL after WAL append/commit instead of before (full) */
     RM_YOUNGLB,          /* r12-young: damaged follower leaves ISR even when (nisr - 1) < min_isr (youngscrub) */
-    RM_SHIPDEAD          /* bulk_out queues part files to a non-ISR replica whose link is down (shipdown) */
+    RM_SHIPDEAD,         /* bulk_out queues part files to a non-ISR replica whose link is down (shipdown) */
+    RM_SNAPDIVOLD,       /* repld.c: a DIVERGED replica takes a copy older than what it acknowledged (divergeack) */
+    RM_SNAPDEADEPOCH,    /* rsnap.c: a DIVERGED replica asks with the epoch it stopped in, not the record's (divergeack) */
+    RM_SNAPNOHELD,       /* repld.c: a commit point held below min_isr is not told to the snapshot's cut (divergeheld) */
+    RM_SNAPSTOPNOSTALL,  /* rsnap.c: a replica that has stopped waits for ever for a source that stalls (divergeheld) */
+    RM_SNAPSETFROZEN,    /* rset.c: a replica that has stopped asks with the replica set it stopped with (divergeset) */
+    RM_STOPFENCEMUTE,    /* rsnap.c: a stopped replica fenced above its leader's epoch asks for copies (divergefence) */
+    RM_REFUSEDFENCEMUTE, /* rsnap.c: so does a replica that was refused at its open (refusedfence) */
+    RM_MINISRKEPT,       /* repld.c: the core keeps the min_isr the volume had when it was opened (minisrconv) */
+    RM_STAMPDEPOSED,     /* a leader whose core has already followed a newer epoch sends its writer's bytes under that
+                          * epoch until the demote (lateappend) */
+    RM_APPENDANYLEADER,  /* an APPEND is taken from any member that sends it, not from the record's leader only
+                          * (lateappend) */
+    RM_HELDANYLEADER,    /* a write held below min_isr is answered once ANY record names enough members, also one that
+                          * names another leader (forceheld) */
+    RM_HELDANYMEMBER,    /* a write held below min_isr is answered once the record's ISR is large enough, whether or not
+                          * its members have the write (forcedown) */
+    RM_HELDNORECHECK,    /* held answers are looked at again at a META only, not when a member's ACK comes
+                          * (forceback) */
+    RM_HELDEARLY,        /* ... and also before the core has the record that lets them go: the client is told OK and its
+                          * next write is refused; naps in between (minisr) */
+    RM_SETNODEPOSE,      /* rset.c: a replaced leader applies a set change of a later epoch without stepping down first
+                          * (setcutoff) */
+    RM_HISTDROP,         /* the oldest epoch is forgotten once there are as many as REPL stores (manyepochs) */
+    RM_PROMOTEKEEPUNSTAGED, /* CR-3: promotion keeps an undurable/unstaged COMMIT or COLD tail, staying PROMOTING */
+    RM_IDXOOMIGNORE,     /* CR-D-28: failed realloc in idx_push returns silently, merging records and cutting acked rows */
+    RM_PROMOTEFAILEDWRITER, /* CR-D-25: promotion sets M_WRITER without checking rv->failed after engine swap */
+    RM_ACKSTALEPEER,     /* CR-D-27: handle() updates rv->peer[] from rejected/stale ACKs and promotion keeps old peers */
+    RM_IDXREADIGNORE,    /* CR-D-28: index_log() swallows replica_read() I/O/OOM/corrupt errors, leaving a partial index */
+    RM_SNAPREFUSEDOLD    /* rsnap.c + snapinst_run.c: a refused-at-open copy (no driver) skips the on-disk log-end
+                          * check and installs a snapshot older than what it acknowledged under the same rid (CR-4) */
 };
 
 enum { FI_REC = 1, FI_EPOCH, FI_DESC }; /* TSDB_REPLD_TEST=flipin[=epoch|desc] (repld.c flip_received) */
@@ -321,6 +358,9 @@ struct repld_g {
     int drop_bulk; /* TSDB_REPLD_TEST=dropbulk (a fault, tests only): the first bulk file received is not staged */
     int promote_wait; /* TSDB_REPLD_TEST=promotewait (tests only): 1 s between the promotion's swap and M_WRITER */
     int promote_slow; /* TSDB_REPLD_TEST=promoteslow (tests only): 5 s before the promotion's swap, a slow reopen, and 1 s in it */
+    int promote_swap_hold; /* TSDB_REPLD_TEST=promoteswaphold (tests only): holds inside promote_fn while <dir>/promoteswaphold exists */
+    int idx_oom;      /* TSDB_REPLD_TEST=idxoom (tests only): fails idx_push realloc at cidx == 1024 when <dir>/idxoom exists */
+    int idx_read_fail; /* TSDB_REPLD_TEST=idxreadfail (tests only): fails index_log replica_read with TSDB_ERR_IO when <dir>/idxreadfail exists */
     int fail_demote;  /* TSDB_REPLD_TEST=faildemote (tests only): force one demote() to fail when <dir>/faildemote exists */
     int open_slow;    /* TSDB_REPLD_TEST=openslow (tests only): 3 s between the engine's open and the manager's MV_OPEN */
     int late_wal; /* TSDB_REPLD_TEST=latewal (tests only): repld_stop leaves its writers in place and waits 2.5 s after
@@ -330,8 +370,20 @@ struct repld_g {
     int late_bytes;   /* TSDB_REPLD_TEST=latebytes: the writer's first rows record written while <dir>/latebytes exists
                        * is held in op_bytes (written, not yet indexed or shipped) until a demote has begun (deposetail) */
     union { _Atomic int late_bytes_done; uint64_t late_bytes_done_word_; }; /* alone in its 8-byte word: tests/check_atomic_words.py */
+    int late_append;  /* TSDB_REPLD_TEST=lateappend: the writer's first rows record written while <dir>/lateappend
+                       * exists is held in op_bytes until the core follows a newer epoch, and the demote until op_bytes
+                       * is through (lateappend) */
+    int old_sender;   /* TSDB_REPLD_TEST=oldsender: such a record is sent all the same, as versions before the check did */
+    uint64_t late_append_epoch; /* the epoch the held record was written in (rv->mu) */
+    union { _Atomic int late_append_at; uint64_t late_append_at_word_; }; /* 1 held, 2 through; alone in its 8-byte
+                                                                           * word: tests/check_atomic_words.py */
     int sync_by_hook; /* TSDB_REPLD_TEST=syncbyhook: a writer's SYNC compares what op_synced reported, not the engine */
     int fetch_late;   /* TSDB_REPLD_TEST=fetchlate: a replica's first FETCH of a name waits FETCH_LATE_MS */
+    int fetch_hold;   /* TSDB_REPLD_TEST=fetchhold: a replica sends no FETCH while <dir>/fetchhold exists, and says so
+                       * once per name (test_cluster replicate) */
+    int demote_hold;  /* TSDB_REPLD_TEST=demotehold: a deposed writer goes on as one, its engine not closed, while
+                       * <dir>/demotehold exists (test_cluster ecgc: what its workers still send must be fenced) */
+    int promote_hold; /* TSDB_REPLD_TEST=promotehold: the promotion's reopen waits while <dir>/promotehold exists */
     int no_fetch;     /* TSDB_REPLD_TEST=nofetch: a replica sends no FETCH and says once per name that it withholds it */
     int snap_dial;    /* TSDB_REPLD_TEST=snapdial: the driver also dials every peer's kind 5 (PL_KIND_SNAP) and sends one
                        * frame when it comes up (test_cluster volcmd: the acceptor's row and rsnap_frame) */
@@ -364,6 +416,10 @@ struct repld_g {
                          test_cluster transferraftdrain: a drain the Raft leader's kill leaves behind) */
     int slow_ack;     /* TSDB_REPLD_TEST=slowack: a replica's ACK reports the durable end it had SLOW_ACK_MS ago (a far
                        * replica: what it reports trails the leader's end even while it keeps up) */
+    int steady_send;  /* TSDB_REPLD_TEST=steadysend: while <dir>/steadysend exists the last send to a peer is never old
+                       * enough for a resync by RESEND_MS alone, as under writes that never pause (rejoin) */
+    int steady_commit; /* TSDB_REPLD_TEST=steadycommit: while <dir>/steadycommit exists a learner's ACK never reaches the
+                       * commit point unless that is held for it, as under writes that never pause (rejoinsteady) */
     int set_drain_wait; /* TSDB_REPLD_TEST=setdrainwait: pauses a volume's first set-change drain in this process for
                          * up to 10 s, until a record of another set version comes (rset.c; test_cluster setnext) */
     int set_stale;    /* TSDB_REPLD_TEST=setstale: while <dir>/setstale exists, a set change is not applied (rset.c) */
@@ -384,6 +440,7 @@ struct repld_g {
 #define rec_set rd_rec_set
 #define drain rd_drain
 #define vol_fail rd_vol_fail
+#define log_end_of rd_log_end_of
 
 extern struct repld_g G;
 
@@ -400,12 +457,16 @@ void post(struct rvol *rv, int kind, uint32_t node, const void *p, size_t n);
 /* REPL saved with the core's fence, led and floor, the driver's log start and epoch history (rv->mu held; let go of
  * for the write) */
 int save_repl(struct rvol *rv, uint64_t fence, uint64_t led, uint64_t floor);
+void rd_tell_fence(const struct cluster_vol_rec *rec, uint64_t fence, pthread_mutex_t *held);
 /* rv->rec = *r with G.nshort kept (rv->mu held, or the volume not yet listed) */
 void rec_set(struct rvol *rv, const struct cluster_vol_rec *r);
 /* carries out the core's queued actions (rv->mu held, the volume's thread; let go of around an APPLY or a SAVE) */
 void drain(struct rvol *rv);
 /* the volume stops: reported LOCAL_FAULT, quiesced (rv->mu held) */
 void vol_fail(struct rvol *rv, const char *why);
+/* what a snapshot that is to replace the volume's log is compared with (rv->mu held; repld_end_refuses) */
+struct repld_end; /* repld.h */
+void log_end_of(const struct rvol *rv, struct repld_end *e);
 
 /* Internal helper (repld.c -> rsnap.c): ensure peerlink and peer entry exist for all replicas in `r`. */
 int repld_ensure_links(const struct cluster_vol_rec *r);

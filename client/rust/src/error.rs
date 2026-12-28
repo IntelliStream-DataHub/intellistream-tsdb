@@ -45,6 +45,10 @@ pub enum Status {
     /// `TSDB_ERR_AUTH` (-17): the login failed (unknown user or wrong password look alike), or the server
     /// requires one first.
     Auth,
+    /// The change feed no longer keeps what follows the position: copy the volume again (`TSDB_ERR_FEED_GONE`).
+    FeedGone,
+    /// The position belongs to another history of the change feed: copy the volume again (`TSDB_ERR_FEED_RESET`).
+    FeedReset,
     /// `TSDB_ERR_SUMMARIZED` (-20): below the series' summary horizon; never applied, never resend (final).
     Summarized,
     /// A code this client does not know.
@@ -70,6 +74,8 @@ impl Status {
             -13 => Status::Dropped,
             -16 => Status::Denied,
             -17 => Status::Auth,
+            -18 => Status::FeedGone,
+            -19 => Status::FeedReset,
             -20 => Status::Summarized,
             c => Status::Unknown(c),
         }
@@ -93,6 +99,8 @@ impl Status {
             Status::Dropped => -13,
             Status::Denied => -16,
             Status::Auth => -17,
+            Status::FeedGone => -18,
+            Status::FeedReset => -19,
             Status::Summarized => -20,
             Status::Unknown(c) => c,
         }
@@ -129,6 +137,8 @@ pub fn strerror(code: i32) -> &'static str {
         -13 => "below the volume's drop watermark; never applied",
         -16 => "permission denied",
         -17 => "login failed or required",
+        -18 => "the change feed no longer keeps what follows this position",
+        -19 => "the position belongs to another history of the change feed: start again",
         -20 => "below the series' summary horizon; never applied",
         _ => "unknown error",
     }

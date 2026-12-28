@@ -17,7 +17,8 @@ struct cluster_vol_rec; /* cluster.h */
 
 enum {
     CVS_NAMED = 1, /* a record names this server and the manager has no state for its volume yet (before prepare) */
-    CVS_UNNAMED,   /* the metadata copy's latest push does not name this server for a volume it knew (r: NULL); once.
+    CVS_UNNAMED,   /* the metadata copy's latest push does not name this server for a volume it knew (r: NULL); in every
+                    * round of the manager until a push names it or it is gone, for the answer changes with the copy.
                     * A HINT, never a reason to delete by itself: a push whose records the cluster thread could not all
                     * send is not used for it (cvolset_unnamed), but the push is this server's view of a copy that may
                     * lag or be rebuilt; the directory goes only once the committed record shows the removal (D12) */
@@ -27,7 +28,7 @@ enum {
 };
 #define CVS_AGAIN 1 /* cvolset_record of a CVS_RESET: forget the volume and prepare it again (cvolset_prepare sets the
                      * old directory aside); an open one is closed through cvolset_close first */
-/* The manager's thread, no lock held: 0, or CVS_AGAIN. */
+/* The manager's thread, no lock held: 0 (CVS_UNNAMED: no committed removal, the volume is kept), or CVS_AGAIN. */
 int cvolset_record(int change, uint32_t number, const struct cluster_vol_rec *r);
 /* A volume the manager is to forget (CVS_AGAIN; any state but MV_NONE): closes its driver and engine when they are open,
  * and sets the directory of a committed removal aside (v<N>.removed-<rid>, root fsynced, deleted in the background).

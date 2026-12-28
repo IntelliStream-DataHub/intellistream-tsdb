@@ -116,8 +116,9 @@ rm -f "$S/vol1/LOCK"
 "$T" "$S/rootdb" volume diverged "$S/vol1" --clear > /dev/null 2> "$S/vol1.err" || fail "volume diverged --clear as root"
 grep -q "running as uid $O" "$S/vol1.err" || fail "volume diverged secondary PATH did not drop to uid $O"
 [ "$(stat -c %u "$S/vol1/LOCK" 2> /dev/null)" = $O ] || fail "volume diverged created LOCK not owned by $O"
-as_owner rm -f "$S/vol1/LOCK"
-as_owner ln -s "$out/vol_lock" "$S/vol1/LOCK"
+# the link takes the file's place in one step, and is looked at: without it the case would judge the CLI on a plain LOCK
+as_owner ln -sfn "$out/vol_lock" "$S/vol1/LOCK"
+[ "$(readlink "$S/vol1/LOCK")" = "$out/vol_lock" ] || fail "set-up: LOCK is not the owner's link"
 "$T" "$S/rootdb" volume diverged "$S/vol1" --clear > /dev/null 2>&1 && fail "volume diverged followed LOCK symlink"
 [ ! -e "$out/vol_lock" ] || fail "volume diverged created LOCK target outside vol1"
 

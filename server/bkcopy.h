@@ -90,6 +90,7 @@ struct bkcopy_stats {
     uint64_t bytes_copied;
     uint64_t bytes_skipped;
     uint64_t pace_wait_ns;
+    uint64_t pace_waits; /* waits for the rate that were begun; a job told to stop begins none */
     uint32_t active;
     uint32_t queued;
     uint32_t backup_mb_s;

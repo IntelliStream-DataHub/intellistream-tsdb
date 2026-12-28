@@ -74,7 +74,7 @@ enum cluster_admin_op {
     /* R4 (design-cluster-data.md §6.2; R4 plan D10, D13, D14), on the Raft leader; server/ctransfer.c, cmove.c and
      * cset.c. Reply: text for the operator. TRANSFER: body u32 volume, u32 node
      * (the new leader, an ISR member). MOVE: body u32 volume, u32 from, u32 to, u32 flags (CLUSTER_MOVE_LOG,
-     * CLUSTER_MOVE_CANCEL). RESET: body u32 volume, u32 node (neither leader nor in the ISR). */
+     * CLUSTER_MOVE_CANCEL, CLUSTER_MOVE_FORCE). RESET: body u32 volume, u32 node (neither leader nor in the ISR). */
     CLUSTER_OP_VOLUME_TRANSFER = 10,
     CLUSTER_OP_VOLUME_MOVE = 11,
     CLUSTER_OP_REPLICA_RESET = 12,
@@ -128,7 +128,8 @@ enum cluster_admin_op {
      * no body; the reply body is a line of text. META_ERR_STATE when no backup runs. */
     CLUSTER_OP_BACKUP_ABORT = 35,
 };
-enum { CLUSTER_MOVE_LOG = 1, CLUSTER_MOVE_CANCEL = 2 }; /* CLUSTER_OP_VOLUME_MOVE's flags */
+/* CLUSTER_OP_VOLUME_MOVE's flags; FORCE goes with CANCEL: the ISR may fall below min_isr for it */
+enum { CLUSTER_MOVE_LOG = 1, CLUSTER_MOVE_CANCEL = 2, CLUSTER_MOVE_FORCE = 4 };
 enum { CLUSTER_HOLD_RELEASE = 1 };                      /* CLUSTER_OP_NODE_HOLD's flags */
 enum { CLUSTER_DRAIN_CANCEL = 1 };                      /* CLUSTER_OP_NODE_DRAIN's flags */
 enum { CLUSTER_BALANCE_APPLY = 1 };                     /* CLUSTER_OP_BALANCE's flags */
@@ -187,7 +188,9 @@ struct cluster_vol_report { /* a volume this server owns */
                                         * open saved (§8.5); the leader proposes REPLICA_OPEN for a higher one */
     uint64_t open_nonce;               /* that open's random draw, recorded with the generation */
     uint8_t store_id[16];              /* R13 (D14): disk store_id holding v<N> (all zeros when unknown) */
-    uint64_t log_start, log_end;       /* R9 (r9-return, D13): retained WAL log_start (>= 1) and durable log_end */
+    uint64_t log_start, log_end;       /* R9 (r9-return, D13): retained WAL log_start (>= 1) and durable log_end; 0 while
+                                        * no driver runs the volume (not open yet, an install, a failure). A DAMAGED
+                                        * copy has them too: they say nothing of its health */
 };
 struct cluster_dom_report {
     char name[META_DOMAIN_MAX];
@@ -205,7 +208,7 @@ struct cluster_unreach { /* a server this one shares a volume with and has not h
  * basis, so a request that is no longer current is refused at the apply. */
 struct cluster_isr_req {
     uint32_t volume;
-    uint64_t epoch, isr_version, commit;
+    uint64_t epoch, isr_version, commit, commit_epoch;
     uint32_t nisr;
     uint32_t node[META_REPLICAS_MAX];
     uint64_t rid[META_REPLICAS_MAX];
@@ -232,6 +235,8 @@ struct cluster_live_objs_report {
     struct meta_live_sv sv[META_LIVE_SV_MAX];
 };
 struct cluster_report {
+    uint64_t beat_ns; /* for the reporter: when the heartbeat that this report goes into was built, on the clock of
+                       * cluster_lease_covers; 0: it goes into none */
     uint32_t nvols, ndoms, nunreach, nisr, nfills;
     struct cluster_vol_report vols[CLUSTER_REPORT_VOLS];
     struct cluster_dom_report doms[CLUSTER_REPORT_DOMS];
@@ -242,6 +247,10 @@ struct cluster_report {
 /* A volume led here has a new request for the metadata group (any thread, an atomic store): the cluster thread sends
  * its next heartbeat within a duty round (100 ms) instead of after heartbeat_ms, so an ISR change waits that long. */
 void cluster_beat_soon(void);
+/* The same without the wait (any thread, no engine lock is taken): this server has begun to lead a volume, whose reads
+ * wait until a heartbeat that says so has earned a lease (cluster_lease_covers). Sent at once, or 20 ms after the last
+ * heartbeat, so that hundreds of volumes that begin together share a few. */
+void cluster_beat_now(void);
 /* TSDB_CLUSTER_TEST vol_trace=1 (tests only): the path of <state-dir>/voltrace, else NULL. The volume leader's driver
  * appends its ISR requests there with the core's reason (repld.c), beside the applied records (cmove_trace), so a test
  * tells a move's shrink (leave) from one for lag (drop). */
@@ -264,6 +273,12 @@ void cluster_loop_stamp(void);
 /* 1 while this server holds a read lease (a Raft leader's HB_ACK extended it into the future of the cluster thread's
  * clock, CLOCK_BOOTTIME); 0 outside a cluster, so callers ask only about cluster volumes. Any thread, no lock. A volume led here is answered only while it holds (§7.1). */
 int cluster_lease_valid(void);
+/* 1 while this server holds a read lease and has earned one with a heartbeat built at beat_ns or later. A lease says that
+ * no other server has been made the leader of what this server's heartbeat said it leads: the Raft leader refuses one to
+ * a server that says it leads a volume which its record or a promotion gives to another. It says nothing of a volume that
+ * this server began to lead after that heartbeat. So a volume counts as led under the lease only from the first
+ * heartbeat on that said so (cluster_report.beat_ns; test_cluster leadlate, faultback). beat_ns 0: 0. */
+int cluster_lease_covers(uint64_t beat_ns);
 /* A request that was admitted under the lease checks again once its snapshot is taken (§7.1: an answer from a snapshot
  * taken after the lease ended, by a process paused in between, is a stale read): cluster_lease_gen() at admission,
  * cluster_lease_still(gen) later is 1 only while the lease holds and has not lapsed in between (a lease that ended
@@ -407,11 +422,14 @@ struct cluster_vol_rec {
     uint32_t nstripe;
     uint64_t stripe_version;
     uint8_t restore_active; /* P3 (E42): 1 between RESTORE_BEGIN and RESTORE_END */
+    uint64_t push; /* cvol.c: the number of the push it came with, from 1; two of its threads hand records on, and a
+                    * driver never goes back to an older one (repld_update) */
 };
 /* Called on the cluster thread after the metadata copy changed, once the copy holds this run's incarnation (so it
  * holds every REPLICA_OPEN committed before this start), with every replicated volume that names this server (`self`)
  * as a replica, ascending by number (at most CLUSTER_REPORT_VOLS; past that a line is logged); it must copy what it
- * keeps and not block. */
+ * keeps and not block. A volume that is no longer in the list was taken from this server and its v<N> is deleted, so
+ * the lists are of states that never go back (as the copy below). */
 typedef void (*cluster_vol_watch_fn)(void *arg, uint32_t self, const struct cluster_vol_rec *v, uint32_t n);
 void cluster_set_volume_watch(cluster_vol_watch_fn fn, void *arg);
 
@@ -427,7 +445,9 @@ void cluster_del_settings_watch(cluster_settings_watch_fn fn, void *arg);
  * thread, no lock, never blocks) returns the current one with a reference, NULL before this server holds an
  * initialised copy or after cluster_stop; every get is paired with one cluster_copy_put(). A snapshot never changes
  * and lives until its last reference goes; holding one does not hold the cluster thread up (it is only memory). It is
- * as stale as any copy: leaders check epochs (design-cluster.md 2.4). A get and a put each write two shared counters
+ * as stale as any copy: leaders check epochs (design-cluster.md 2.4), but within a process it never goes back, except
+ * for a restore of the group (a higher restore generation): while a member made a voter builds its state again from the
+ * Raft log, the last snapshot stays (hand_out, cluster.c). A get and a put each write two shared counters
  * (cache lines every reader shares): a hot path (s2e's per-request routing) keeps a snapshot per thread and gets a new
  * one only when cluster_copy_builds() moved, so that per request it only reads a shared line.
  * Member states (to settle in S3/s2e, nothing proposes them yet): TOPOLOGY's alive and cluster_vol_owner take META_UP
@@ -505,9 +525,10 @@ void cluster_copy_put(const struct cluster_copy *c);
 bool cluster_volume_backup_pinned(void *ctx, uint32_t volume);
 /* how many snapshots this process has published: unchanged means a snapshot held since is still the current one */
 unsigned long cluster_copy_builds(void);
-/* Tests only (test_cluster ccstress), with no cluster running in the process: `readers` threads loop get/put while
- * `publishes` snapshots are swapped in; 0 when all were published within `ms` and every reader saw what it held
- * intact, else -1. why: a line either way (counts, the longest swap). */
+/* Tests only (test_cluster ccstress), with no cluster running in the process: snapshots are swapped in while one reader
+ * stands still inside cluster_copy_get, then `publishes` more while `readers` threads loop get/put; 0 when no swap
+ * waited for the reader, all were published within `ms` and every reader saw what it held intact, else -1. why: a line
+ * either way (counts, the longest swap). */
 int cluster_copy_stress(unsigned readers, unsigned long publishes, unsigned ms, char *why, size_t wn);
 const struct cluster_copy_member *cluster_copy_member(const struct cluster_copy *c, uint32_t id); /* NULL: none */
 /* True when member `m` acts as a client gateway (accepts client connections and forwarding): role is compute or both,

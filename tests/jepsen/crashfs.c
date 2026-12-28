@@ -100,6 +100,38 @@
  * destructor and cuts nothing.
  * With $CRASHFS_EIO_DIR, only files below that directory fail (CRASHFS_EIO_ONLY and it both apply).
  *
+ * A process that dies does not take the power with it: what it wrote and never synced stays readable in the page cache, and
+ * the next process finds it there, durable or not. $CRASHFS_STATE=FILE carries that over: a process that ends without a power
+ * loss writes there what is not durable (the records of files and directory operations below), and the next one that is started
+ * with it, on the same tree (each file is checked by its inode), goes on from it, so its syncs make the earlier life's writes
+ * durable and its power loss (CRASHFS_AT_EXIT, CRASHFS_PROB) takes away what nobody ever synced. FILE is removed as it is read.
+ * One process at a time: a helper that a process starts must not inherit the variable. For a process that dies BESIDE one that runs
+ * (a command line tool and the server that has the files open) the running one calls crashfs_give() before it starts the other and
+ * crashfs_take() after the other's end (dlsym): the state goes from the one to the other and back, and meanwhile every tracked
+ * operation of the giver waits. The two ways to come to such a state:
+ *  - CRASHFS_MODE=kill: the process dies (exit 98, no handler runs) at the operation CRASHFS_PROB and _WARMUP choose; with
+ *    CRASHFS_EIO_ONLY, _ON or _DIR at the next write or sync that they name, just before it is done (and with _ONLY, in both
+ *    modes, not at a sync that has nothing left to do: one that settles what an earlier life left, before the write that is meant);
+ *  - CRASHFS_MODE=eio: the file whose write or sync failed goes on lying in the next process, as the pages it left in the
+ *    cache do: they are clean, so no later sync writes them or says a word. (Without CRASHFS_STATE the exit is a power loss, as ever.)
+ * posix_fadvise(POSIX_FADV_DONTNEED) of a lying file drops those clean pages: reads give what the disk holds, zeros where the
+ * file had grown past it (the size in memory stays), and once the whole file was dropped it is an honest one again. Of a file that does
+ * not lie it drops nothing that matters: its unsynced pages are dirty, and the kernel keeps those.
+ * CRASHFS_LIE=pages: a lying file loses only what was written before the error. The pages written after it are dirty again, so a sync
+ * makes those, whole pages of 4096 bytes, durable: a record appended in a later page than the lost one lies behind a hole of zeros.
+ *
+ * What a real page cache does and this one does not, so no test under it says anything about it:
+ *  - an error that nobody has seen is reported once more, to the next process that syncs the file: a real start can get EIO
+ *    from its first fdatasync where the shim returns 0 (the shim's own EIO in a second life, CRASHFS_EIO_ONLY, stands for
+ *    it);
+ *  - the kernel drops clean pages whenever it wants the memory, so the bytes of a failed sync may vanish between two reads of
+ *    one process. Here they vanish at a DONTNEED or at the power loss only;
+ *  - a DONTNEED returns 0 and leaves the pages that another process has mapped, or is writing back. Here it always drops them;
+ *  - two processes that write one file at the same time. give and take pass the state between two that take turns;
+ *  - a directory after a failed fsync. Here it lies for ever and no call shows its disk (there is none on Linux either), so
+ *    what a later life makes in it is lost at the power loss, however often it syncs. ext4 and XFS shut the file system down
+ *    when the journal cannot be written: harsher here than there.
+ *
  * With CRASHFS_MODE=misdirect there is no power loss; instead, with
  * probability $CRASHFS_MD_RATE per write, pwrite, read or pread of a regular
  * file inside $CRASHFS_ROOT, the I/O goes to the wrong place, as a disk or a
@@ -134,7 +166,8 @@
  *    [OFF, OFF + LEN) is flipped (xor 0xff), as a bad page of the page cache would be, the file itself untouched; a
  *    later mapping is the real file. The copy is not connected to the file (a write of the range does not replace it,
  *    unlike a page cache); src/part.c's part_test_private_restore is the model of that for a part.
- * CRASHFS_MUTANT=mdtanyrange, mdtanyfile, mdtrepeat, mdtnoflip plant the bugs that tests/test_crashfs.c `target` catches.
+ * CRASHFS_MUTANT=mdtanyrange, mdtanyfile, mdtrepeat, mdtnoflip plant the bugs that tests/test_crashfs.c `target` catches,
+ * nofort (glibc's fortified open and read names not tracked) the one that `fortified` catches.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -180,6 +213,8 @@ typedef struct file {
     size_t nold, capold;
     unsigned tsave;  /* open(O_TRUNC) of a durable file: the id of the copy of what a power loss brings back (0: none), until the file is synced */
     off_t tsave_len; /* its length */
+    off_t *relit; /* CRASHFS_LIE=pages: the pages of a lying file written since the error, not synced yet */
+    size_t nrelit, caprelit;
     size_t tsave_ndops; /* how many directory operations there were when the truncation was made (CRASHFS_TEAR: a rename after it that survives takes it along) */
 } file;
 
@@ -222,6 +257,9 @@ static unsigned tear_prefix, tear_garbage, tear_old, tear_kept; /* what the powe
 static long undo_one = -1;          /* CRASHFS_UNDO_ONE: the one unsynced directory operation undone (-1: drawn at random) */
 static char undo_count[PATH_MAX];   /* CRASHFS_UNDO_COUNT: where their number goes at the power loss */
 static bool eio_mode, eio_done; /* CRASHFS_MODE=eio, and the error was injected */
+static bool kill_mode;          /* CRASHFS_MODE=kill: the process dies where the EIO would be injected, the power stays on */
+static bool lie_pages;          /* CRASHFS_LIE=pages */
+static char state_file[PATH_MAX]; /* CRASHFS_STATE */
 static bool loss_at_exit;       /* CRASHFS_AT_EXIT=1 */
 static bool md_mode;            /* CRASHFS_MODE=misdirect */
 static double md_rate, md_map_rate;
@@ -237,7 +275,9 @@ static struct { /* CRASHFS_MD_TARGET */
 static char lying_dir[PATH_MAX]; /* a directory whose syncs lie after the error */
 static char mark[PATH_MAX], eio_only[64], eio_on[16], eio_dir[PATH_MAX], exit_mark[PATH_MAX];
 static unsigned mark_slow_ms; /* CRASHFS_MARK_SLOW_MS: the mark file is created this long before its line is written (a thread that waits for a CPU does the same) */
+static unsigned sync_delay_ms; /* CRASHFS_SYNC_DELAY_MS: test-only delay injected into non-WAL fsyncs under lock */
 static char *fdpath[MAX_FDS];
+static uint8_t fd_wal[MAX_FDS]; /* 1 when fdpath[fd] names a wal_*.log file (atomic for pre-lock reads) */
 /* the file a tracked descriptor was opened on (round 14). A descriptor closed by a call the shim does not see (closedir
  * of a dup'ed directory descriptor; fclose) leaves its entry behind, and the next socket, pipe or eventfd of that number
  * would be taken for the file: a worker's wake-up write failed "on the directory" with EIO, the server went on, and the
@@ -295,12 +335,129 @@ REAL(mkdirat);
 REAL(rmdir);
 REAL(ftruncate);
 REAL(closedir);
+REAL(posix_fadvise);
 
 static volatile sig_atomic_t power_losing; /* the power loss is rolling files back: another thread that reads a mapping of one gets SIGBUS */
 static volatile sig_atomic_t usr2_seen; /* only a SIGUSR2 sets it: the power loss line says so (jepsen counts the nemesis's own) */
 static char pull_file[PATH_MAX];        /* $CRASHFS_PULL_FILE: a line per power loss that a SIGUSR2 asked for, written by the shim */
-static char cut_file[PATH_MAX];         /* $CRASHFS_CUT_FILE: "<pid> <mono_ns>\n" per power loss, for wal_sync_ms window checks */
+static char cut_file[PATH_MAX];         /* $CRASHFS_CUT_FILE: "<pid> <start_ns> <end_ns> [<e_prev_ns> <nspans> <s:e>...]\n" per power loss */
 static int ignore_usr2;                 /* $CRASHFS_IGNORE_USR2: 1: a shim that does not honour the pull, 2: one that honours it and does not log it (jepsen's self-test of its count) */
+
+#define WAL_INFLIGHT_MAX 8
+#define WAL_SPAN_MAX 16
+struct wal_io_span {
+    int64_t s, e;
+};
+static int64_t wal_inflight_ns[WAL_INFLIGHT_MAX];
+static struct wal_io_span wal_spans[WAL_SPAN_MAX];
+static size_t wal_nspans;
+static int64_t wal_sync_last_ns, wal_sync_prev_ns;
+static int64_t cut_e_prev_ns;
+static struct wal_io_span cut_spans[WAL_SPAN_MAX + WAL_INFLIGHT_MAX];
+static size_t cut_nspans;
+static int cut_wal_ready;
+
+static uint8_t is_wal_log_path(const char *p)
+{
+    if (!p)
+        return 0;
+    const char *base = strrchr(p, '/');
+    base = base ? base + 1 : p;
+    size_t len = strlen(base);
+    return (len > 8 && strncmp(base, "wal_", 4) == 0 && strcmp(base + len - 4, ".log") == 0) ? 1 : 0;
+}
+
+static int64_t crash_mono_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static int wal_io_enter(int fd, int64_t *t0_out)
+{
+    *t0_out = 0;
+    if (!cut_file[0] || fd < 0 || fd >= MAX_FDS || !__atomic_load_n(&fd_wal[fd], __ATOMIC_ACQUIRE))
+        return -1;
+    int64_t t0 = crash_mono_ns();
+    if (t0 <= 0)
+        return -1;
+    *t0_out = t0;
+    for (int i = 0; i < WAL_INFLIGHT_MAX; i++) {
+        int64_t zero = 0;
+        if (__atomic_compare_exchange_n(&wal_inflight_ns[i], &zero, t0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return i;
+    }
+    return -1;
+}
+
+static void wal_span_record_locked(int64_t s, int64_t e)
+{
+    if (s <= 0 || e <= s)
+        return;
+    if (wal_nspans > 0 && s <= wal_spans[wal_nspans - 1].e) {
+        if (s < wal_spans[wal_nspans - 1].s)
+            wal_spans[wal_nspans - 1].s = s;
+        if (e > wal_spans[wal_nspans - 1].e)
+            wal_spans[wal_nspans - 1].e = e;
+        return;
+    }
+    if (wal_nspans == WAL_SPAN_MAX) {
+        memmove(&wal_spans[0], &wal_spans[1], (WAL_SPAN_MAX - 1) * sizeof wal_spans[0]);
+        wal_nspans--;
+    }
+    wal_spans[wal_nspans++] = (struct wal_io_span){.s = s, .e = e};
+}
+
+static void wal_io_leave_locked(int slot, int64_t t0, int64_t t1)
+{
+    if (slot >= 0)
+        __atomic_store_n(&wal_inflight_ns[slot], 0, __ATOMIC_RELEASE);
+    if (t0 > 0 && t1 > t0)
+        wal_span_record_locked(t0, t1);
+}
+
+static void wal_cut_freeze_locked(int64_t start_ns)
+{
+    if (!cut_file[0])
+        return;
+    size_t m = 0;
+    for (size_t i = 0; i < wal_nspans && m < WAL_SPAN_MAX; i++)
+        cut_spans[m++] = wal_spans[i];
+    for (int i = 0; i < WAL_INFLIGHT_MAX && m < WAL_SPAN_MAX + WAL_INFLIGHT_MAX; i++) {
+        int64_t t0 = __atomic_load_n(&wal_inflight_ns[i], __ATOMIC_ACQUIRE);
+        if (t0 > 0 && start_ns > t0)
+            cut_spans[m++] = (struct wal_io_span){.s = t0, .e = start_ns};
+    }
+    for (size_t i = 1; i < m; i++) {
+        struct wal_io_span cur = cut_spans[i];
+        size_t j = i;
+        while (j > 0 && cut_spans[j - 1].s > cur.s) {
+            cut_spans[j] = cut_spans[j - 1];
+            j--;
+        }
+        cut_spans[j] = cur;
+    }
+    size_t out = 0;
+    for (size_t i = 0; i < m; i++) {
+        if (cut_spans[i].s <= 0 || cut_spans[i].e <= cut_spans[i].s)
+            continue;
+        if (out > 0 && cut_spans[i].s <= cut_spans[out - 1].e) {
+            if (cut_spans[i].e > cut_spans[out - 1].e)
+                cut_spans[out - 1].e = cut_spans[i].e;
+        } else {
+            cut_spans[out++] = cut_spans[i];
+        }
+    }
+    if (out > WAL_SPAN_MAX) {
+        memmove(&cut_spans[0], &cut_spans[out - WAL_SPAN_MAX], WAL_SPAN_MAX * sizeof cut_spans[0]);
+        out = WAL_SPAN_MAX;
+    }
+    cut_e_prev_ns = wal_sync_prev_ns;
+    cut_nspans = out;
+    __atomic_store_n(&cut_wal_ready, 1, __ATOMIC_RELEASE);
+}
 
 /* The harness's proof of a plug it pulled is written where the signal is delivered, not where the process dies of it: a loss
  * drawn by the shim's own odds on another thread can win the race to the exit (the signal arriving while that loss is rolling
@@ -333,6 +490,7 @@ static void log_pull_delivered(void)
 }
 
 static void on_bus(int sig);
+static void state_load(void);
 
 static void on_usr2(int sig)
 {
@@ -440,6 +598,7 @@ __attribute__((constructor)) static void init(void)
     LOAD(rmdir);
     LOAD(ftruncate);
     LOAD(closedir);
+    LOAD(posix_fadvise);
     const char *r = getenv("CRASHFS_ROOT");
     if (!r || !realpath(r, root))
         return;
@@ -468,6 +627,14 @@ __attribute__((constructor)) static void init(void)
     if (getenv("CRASHFS_MUTANT"))
         mutant = strdup(getenv("CRASHFS_MUTANT"));
     eio_mode = getenv("CRASHFS_MODE") && !strcmp(getenv("CRASHFS_MODE"), "eio");
+    kill_mode = getenv("CRASHFS_MODE") && !strcmp(getenv("CRASHFS_MODE"), "kill");
+    lie_pages = getenv("CRASHFS_LIE") && !strcmp(getenv("CRASHFS_LIE"), "pages");
+    if (getenv("CRASHFS_STATE"))
+        snprintf(state_file, sizeof state_file, "%s", getenv("CRASHFS_STATE"));
+    if (kill_mode && !state_file[0]) { /* a kill that forgets what was unsynced makes all of it durable: any test would pass */
+        fprintf(stderr, "crashfs: CRASHFS_MODE=kill needs CRASHFS_STATE\n");
+        abort();
+    }
     if (getenv("CRASHFS_EIO_ONLY"))
         snprintf(eio_only, sizeof eio_only, "%s", getenv("CRASHFS_EIO_ONLY"));
     if (getenv("CRASHFS_EIO_ON"))
@@ -518,10 +685,14 @@ __attribute__((constructor)) static void init(void)
         snprintf(pull_file, sizeof pull_file, "%s", getenv("CRASHFS_PULL_FILE"));
     if (getenv("CRASHFS_CUT_FILE"))
         snprintf(cut_file, sizeof cut_file, "%s", getenv("CRASHFS_CUT_FILE"));
+    if (getenv("CRASHFS_SYNC_DELAY_MS"))
+        sync_delay_ms = (unsigned)atoi(getenv("CRASHFS_SYNC_DELAY_MS"));
     ignore_usr2 = getenv("CRASHFS_IGNORE_USR2") ? atoi(getenv("CRASHFS_IGNORE_USR2")) : 0;
     signal(SIGUSR2, on_usr2);
     signal(SIGBUS, on_bus);
     init_pid = getpid();
+    if (state_file[0])
+        state_load();
     active = true;
 }
 
@@ -583,6 +754,7 @@ static void file_renew(file *f, off_t durable)
     f->ndirty = 0;
     f->nold = 0;
     f->lying = false;
+    f->nrelit = 0;
 }
 
 static size_t inode_hash(dev_t dev, ino_t ino)
@@ -620,6 +792,8 @@ static void record_drop(dev_t dev, ino_t ino)
         munmap(f->dirty, (size_t)f->capdirty * sizeof *f->dirty);
     if (f->old)
         munmap(f->old, f->capold * sizeof *f->old);
+    if (f->relit)
+        munmap(f->relit, f->caprelit * sizeof *f->relit);
     memset(f, 0, sizeof *f); /* not used */
     if ((size_t)(f - files) < files_free)
         files_free = (size_t)(f - files);
@@ -925,6 +1099,89 @@ static void keep_old(file *f, int fd, off_t off, off_t end)
         o->off = s;
         memcpy(o->data, data, SECTOR);
     }
+}
+
+static struct old_sector *old_find(file *f, off_t s)
+{
+    for (size_t i = 0; i < f->nold; i++)
+        if (f->old[i].off == s)
+            return &f->old[i];
+    return NULL;
+}
+
+static struct old_sector *old_new(file *f, off_t s)
+{
+    if (f->nold == f->capold) {
+        size_t cap = f->capold ? 2 * f->capold : 16;
+        struct old_sector *o = regrow(f->old, f->capold * sizeof *o, cap * sizeof *o);
+        if (!o) { /* the hole would be forgotten: never "nothing to undo" */
+            fprintf(stderr, "crashfs: no memory for a lost sector: no power loss can be judged now\n");
+            abort();
+        }
+        f->old = o;
+        f->capold = cap;
+    }
+    struct old_sector *o = &f->old[f->nold++];
+    o->off = s;
+    memset(o->data, 0, SECTOR);
+    return o;
+}
+
+#define LIE_PAGE 4096
+static bool relit_has(const file *f, off_t page)
+{
+    for (size_t i = 0; i < f->nrelit; i++)
+        if (f->relit[i] == page)
+            return true;
+    return false;
+}
+
+/* CRASHFS_LIE=pages: [off, off + n) of the lying file `f` was written: its pages are dirty again and the next sync writes them. */
+static void relit_note(file *f, off_t off, off_t n)
+{
+    if (!lie_pages || !f || !f->lying || n <= 0)
+        return;
+    for (off_t p = off / LIE_PAGE; p <= (off + n - 1) / LIE_PAGE; p++) {
+        if (relit_has(f, p))
+            continue;
+        if (f->nrelit == f->caprelit) {
+            size_t cap = f->caprelit ? 2 * f->caprelit : 64;
+            off_t *q = regrow(f->relit, f->caprelit * sizeof *q, cap * sizeof *q);
+            if (!q)
+                return; /* not remembered: the page stays lost, the harsher side */
+            f->relit = q;
+            f->caprelit = cap;
+        }
+        f->relit[f->nrelit++] = p;
+    }
+}
+
+/* A sync of the lying file `f`, now `size` bytes long: the pages written since the error reach the disk whole (what an earlier life
+ * put into them and lost is healed with them), everything else stays as the disk has it: a hole of zeros where it never got there. */
+static void relit_sync(file *f, int fd, off_t size)
+{
+    if (!lie_pages || !f->nrelit)
+        return;
+    off_t end = f->durable;
+    for (size_t i = 0; i < f->nrelit; i++) {
+        off_t e = (f->relit[i] + 1) * LIE_PAGE;
+        e = e < size ? e : size;
+        end = e > end ? e : end;
+    }
+    for (off_t s = f->durable / SECTOR * SECTOR; s < end; s += SECTOR) {
+        if (relit_has(f, s / LIE_PAGE) || old_find(f, s))
+            continue;
+        struct old_sector *o = old_new(f, s);
+        if (s < f->durable && !read_through(fd, f->path, o->data, (size_t)(f->durable - s), s))
+            memset(o->data, 0, SECTOR);
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < f->nold; i++)
+        if (!relit_has(f, f->old[i].off / LIE_PAGE))
+            f->old[n++] = f->old[i];
+    f->nold = n;
+    f->durable = end;
+    f->nrelit = 0;
 }
 
 /* A path inside directory `from` (not `from` itself) moved to the same place under `to`. */
@@ -1741,7 +1998,7 @@ static void log_cut_time(void)
     int64_t start_ns = __atomic_load_n(&cut_start_ns, __ATOMIC_ACQUIRE);
     if (start_ns == 0 || start_ns > end_ns)
         start_ns = end_ns;
-    char line[96];
+    char line[1024];
     int n = 0;
     long pid = (long)getpid();
     if (pid < 0)
@@ -1751,6 +2008,20 @@ static void log_cut_time(void)
     append_i64(line, &n, start_ns);
     line[n++] = ' ';
     append_i64(line, &n, end_ns);
+    if (__atomic_load_n(&cut_wal_ready, __ATOMIC_ACQUIRE)) {
+        line[n++] = ' ';
+        append_i64(line, &n, cut_e_prev_ns);
+        size_t avail = sizeof line > (size_t)n + 32 ? (sizeof line - (size_t)n - 32) / 48 : 0;
+        size_t fit = cut_nspans < avail ? cut_nspans : avail;
+        line[n++] = ' ';
+        append_i64(line, &n, (int64_t)fit);
+        for (size_t i = cut_nspans - fit; i < cut_nspans && n + 48 < (int)sizeof line; i++) {
+            line[n++] = ' ';
+            append_i64(line, &n, cut_spans[i].s);
+            line[n++] = ':';
+            append_i64(line, &n, cut_spans[i].e);
+        }
+    }
     line[n++] = '\n';
     int cfd = (int)syscall(SYS_openat, AT_FDCWD, cut_file, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (cfd >= 0) {
@@ -1787,10 +2058,12 @@ static void on_bus(int sig)
 __attribute__((noreturn)) static void power_loss(void)
 {
     struct timespec start_ts;
+    int64_t start_ns = 0;
     if (clock_gettime(CLOCK_MONOTONIC, &start_ts) == 0) {
-        int64_t t = (int64_t)start_ts.tv_sec * 1000000000LL + start_ts.tv_nsec;
-        __atomic_store_n(&cut_start_ns, t ? t : 1, __ATOMIC_RELAXED);
+        start_ns = (int64_t)start_ts.tv_sec * 1000000000LL + start_ts.tv_nsec;
+        __atomic_store_n(&cut_start_ns, start_ns ? start_ns : 1, __ATOMIC_RELAXED);
     }
+    wal_cut_freeze_locked(start_ns);
     __atomic_store_n(&power_losing, 1, __ATOMIC_RELEASE);
     rollback();
     char msg[200];
@@ -1811,11 +2084,266 @@ __attribute__((noreturn)) static void power_loss(void)
     power_cut_exit();
 }
 
+/* ------------------------------------------------ what outlives a process (CRASHFS_STATE) */
+
+struct state_head {
+    char magic[8];
+    int pid; /* of the copies tsave_name names */
+    unsigned saved_counter, tsave_counter;
+    uint64_t nfiles, ndops;
+    char lying_dir[PATH_MAX];
+};
+struct state_file_rec {
+    uint64_t dev, ino, npath, ndirty, nold, tsave_ndops;
+    int64_t durable, tsave_len;
+    unsigned tsave, lying;
+};
+struct state_op_rec {
+    uint64_t dev, ino, na, nb, nsaved; /* the lengths with their NUL, 0: none */
+    int kind, done, isdir;
+};
+#define STATE_MAGIC "CFSTATE1"
+
+static void state_bad(const char *why)
+{
+    fprintf(stderr, "crashfs: %s: %s: no power loss can be judged\n", state_file, why);
+    abort();
+}
+
+static void state_put(FILE *f, const void *p, size_t n)
+{
+    if (n && fwrite(p, 1, n, f) != n)
+        state_bad("cannot write the state");
+}
+
+static void state_get(FILE *f, void *p, size_t n)
+{
+    if (n && fread(p, 1, n, f) != n)
+        state_bad("the state is short");
+}
+
+/* Called with the lock held, by a process that ends while the power stays on. */
+static void state_save(void)
+{
+    relocate_stale_files(false, false);
+    FILE *f = fopen(state_file, "w");
+    if (!f)
+        state_bad("cannot make the state");
+    struct state_head h = {.pid = (int)getpid(), .saved_counter = saved_counter, .tsave_counter = tsave_counter, .ndops = ndops};
+    memcpy(h.magic, STATE_MAGIC, sizeof h.magic);
+    snprintf(h.lying_dir, sizeof h.lying_dir, "%s", lying_dir);
+    struct stat st;
+    for (int pass = 0; pass < 2; pass++) { /* the count, then the records */
+        if (pass)
+            state_put(f, &h, sizeof h);
+        for (size_t i = 0; i < nfiles; i++) {
+            file *r = &files[i];
+            if (!r->used || !file_path_stat(r, &st) || (!r->lying && !r->nold && !r->ndirty && !r->tsave && r->durable == st.st_size))
+                continue; /* all of it is durable: as a file the next process never heard of */
+            if (!pass) {
+                h.nfiles++;
+                continue;
+            }
+            struct state_file_rec s = {.dev = r->dev, .ino = r->ino, .npath = strlen(r->path) + 1, .ndirty = (uint64_t)r->ndirty,
+                                       .nold = r->nold, .tsave_ndops = r->tsave_ndops, .durable = r->durable,
+                                       .tsave_len = r->tsave_len, .tsave = r->tsave, .lying = r->lying};
+            state_put(f, &s, sizeof s);
+            state_put(f, r->path, s.npath);
+            state_put(f, r->dirty, s.ndirty * sizeof *r->dirty);
+            state_put(f, r->old, s.nold * sizeof *r->old);
+        }
+    }
+    for (size_t i = 0; i < ndops; i++) {
+        dirop *d = &dops[i];
+        struct state_op_rec s = {.dev = d->dev, .ino = d->ino, .na = strlen(OP_A(d)) + 1, .nb = d->b ? strlen(OP_B(d)) + 1 : 0,
+                                 .nsaved = d->saved ? strlen(OP_SAVED(d)) + 1 : 0, .kind = d->kind, .done = d->done,
+                                 .isdir = d->isdir};
+        state_put(f, &s, sizeof s);
+        state_put(f, OP_A(d), s.na);
+        state_put(f, OP_B(d), s.nb);
+        state_put(f, OP_SAVED(d), s.nsaved);
+    }
+    if (fclose(f) != 0)
+        state_bad("cannot write the state");
+}
+
+static void state_str(FILE *f, char *out, uint64_t n)
+{
+    if (n > PATH_MAX)
+        state_bad("a path is too long");
+    out[0] = '\0';
+    state_get(f, out, n);
+}
+
+static void dren_add(size_t opi);
+
+/* At the start, before any thread: the records of the process before this one. */
+static void state_load(void)
+{
+    FILE *f = fopen(state_file, "r");
+    if (!f) {
+        if (errno != ENOENT)
+            state_bad("cannot read the state");
+        return; /* the first life */
+    }
+    struct state_head h;
+    state_get(f, &h, sizeof h);
+    if (memcmp(h.magic, STATE_MAGIC, sizeof h.magic) != 0)
+        state_bad("not a state of this shim");
+    saved_counter = h.saved_counter;
+    tsave_counter = h.tsave_counter;
+    memcpy(lying_dir, h.lying_dir, sizeof lying_dir);
+    char path[PATH_MAX], b[PATH_MAX], saved[PATH_MAX];
+    for (uint64_t i = 0; i < h.nfiles; i++) {
+        struct state_file_rec s;
+        struct stat st;
+        state_get(f, &s, sizeof s);
+        state_str(f, path, s.npath);
+        if (stat(path, &st) != 0 || (uint64_t)st.st_dev != s.dev || (uint64_t)st.st_ino != s.ino)
+            state_bad("it is not of this tree (a file is gone or is another one)");
+        file *r = file_new(st.st_dev, st.st_ino, path);
+        r->durable = s.durable;
+        r->lying = s.lying;
+        r->tsave_len = s.tsave_len;
+        r->tsave_ndops = s.tsave_ndops;
+        if (s.tsave) { /* the copy is named by the pid of its process */
+            char from[PATH_MAX];
+            snprintf(from, sizeof from, "%s/.crashfs_tsave_%d_%u", root, h.pid, s.tsave);
+            tsave_name(s.tsave, b);
+            if (strcmp(from, b) != 0 && real_rename(from, b) != 0)
+                state_bad("a copy it names is gone");
+            r->tsave = s.tsave;
+        }
+        for (uint64_t k = 0; k < s.ndirty; k++) {
+            struct dirty_ext e;
+            state_get(f, &e, sizeof e);
+            dirty_add(r, e.off, e.len);
+        }
+        for (uint64_t k = 0; k < s.nold; k++) {
+            struct old_sector o;
+            state_get(f, &o, sizeof o);
+            memcpy(old_new(r, o.off)->data, o.data, SECTOR);
+        }
+    }
+    for (uint64_t i = 0; i < h.ndops; i++) {
+        struct state_op_rec s;
+        state_get(f, &s, sizeof s);
+        state_str(f, path, s.na);
+        state_str(f, b, s.nb);
+        state_str(f, saved, s.nsaved);
+        size_t k = add_dirop((op_kind)s.kind, path, s.nb ? b : NULL, s.nsaved ? saved : NULL);
+        dops[k].done = s.done;
+        dops[k].isdir = s.isdir;
+        dops[k].dev = (dev_t)s.dev;
+        dops[k].ino = (ino_t)s.ino;
+        if (dops[k].kind == OP_RENAME && dops[k].isdir)
+            dren_add(k);
+    }
+    fclose(f);
+    real_unlink(state_file); /* used once: a process that is killed from outside leaves none, and the next would take an old one */
+}
+
+/* Exported (see CRASHFS_STATE above): what this process has not synced becomes the next one's to know. Holds the lock until the
+ * take, so the caller must do nothing with a tracked file in between, and start the other process with posix_spawn (a fork would
+ * inherit the lock). */
+__attribute__((visibility("default"))) void crashfs_give(void);
+void crashfs_give(void)
+{
+    pthread_mutex_lock(&lock);
+    if (!state_file[0])
+        state_bad("CRASHFS_STATE is not set");
+    state_save();
+}
+
+/* Exported: the other process is gone and has left its state. What this one knew went into that. */
+__attribute__((visibility("default"))) void crashfs_take(void);
+void crashfs_take(void)
+{
+    if (access(state_file, F_OK) != 0) /* taken as "nothing is unsynced", it would let every test pass */
+        state_bad("the process between left none");
+    for (size_t i = 0; i < nfiles; i++)
+        if (files[i].used) {
+            files[i].tsave = 0; /* the copy is the other's now, under its name */
+            record_drop(files[i].dev, files[i].ino);
+        }
+    ndops = ndren = 0;
+    arena_used = 8;
+    state_load();
+    pthread_mutex_unlock(&lock);
+}
+
+/* CRASHFS_MODE=kill: called with the lock held, just before the operation `what` of `path`. */
+__attribute__((noreturn)) static void kill_now(const char *what, const char *path)
+{
+    state_save();
+    char msg[PATH_MAX + 64];
+    int n = snprintf(msg, sizeof msg, "crashfs: killed before %s of %s, the power stays on\n", what, path);
+    if (real_write(2, msg, (size_t)n) < 0) {
+    }
+    for (;;)
+        syscall(SYS_exit_group, 98);
+}
+
+/* A DONTNEED of the lying file `f` over [off, off + len) (len 0: to the end): its whole pages in there are clean, so they go, and
+ * what is read from now on is the disk's. */
+static void lie_drop(file *f, int fd, off_t off, off_t len)
+{
+    struct stat st;
+    char self[64];
+    snprintf(self, sizeof self, "/proc/self/fd/%d", fd); /* the caller's may be read only */
+    int wfd = real_open(self, O_WRONLY | O_CLOEXEC, 0);
+    if (wfd < 0 || fstat(fd, &st) != 0) {
+        if (wfd >= 0)
+            real_close(wfd);
+        return;
+    }
+    const off_t lo = (off + LIE_PAGE - 1) / LIE_PAGE * LIE_PAGE;
+    off_t hi = len == 0 || off + len >= st.st_size ? st.st_size : (off + len) / LIE_PAGE * LIE_PAGE;
+    if (f->tsave) {
+        if (lo == 0 && hi == st.st_size) {
+            tsave_restore(f, wfd);
+            f->durable = f->tsave_len;
+            tsave_drop(f);
+            f->lying = false;
+        }
+        real_close(wfd);
+        return;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < f->nold; i++) {
+        struct old_sector *o = &f->old[i];
+        off_t l = f->durable - o->off < SECTOR ? f->durable - o->off : SECTOR;
+        if (o->off < lo || o->off >= hi || relit_has(f, o->off / LIE_PAGE)) /* outside, or dirty again */
+            f->old[n++] = *o;
+        else if (l > 0 && real_pwrite(wfd, o->data, (size_t)l, o->off) != l)
+            state_bad("cannot show what the disk holds");
+    }
+    f->nold = n;
+    static const char zeros[SECTOR];
+    for (off_t at = f->durable > lo ? f->durable : lo; at < hi;) {
+        off_t e = (at / SECTOR + 1) * SECTOR;
+        e = e < hi ? e : hi;
+        if (!relit_has(f, at / LIE_PAGE) && real_pwrite(wfd, zeros, (size_t)(e - at), at) != e - at)
+            state_bad("cannot show what the disk holds");
+        at = e;
+    }
+    real_close(wfd);
+    if (lo == 0 && hi == st.st_size && !f->nrelit)
+        f->lying = false;
+}
+
 /* Called with the lock held, before each tracked operation. In eio mode a
  * fault only becomes due here; eio_now() injects it at the next write or sync. */
 static void maybe_crash(void)
 {
     ops++;
+    if (kill_mode) {
+        if (!crash_requested && ops > warmup && prob > 0 && urand() < prob)
+            crash_requested = 1;
+        if (crash_requested && !eio_only[0] && !eio_on[0] && !eio_dir[0])
+            kill_now("an operation", root);
+        return; /* eio_now finds the one that was named */
+    }
     if (eio_mode) {
         if (eio_done && crash_requested) /* a process that carried on after the error loses power */
             power_loss();
@@ -1827,11 +2355,31 @@ static void maybe_crash(void)
         power_loss();
 }
 
+/* A sync of a file (or directory) of which everything is on the disk already: neither its failure nor a death before it
+ * leaves anything to be mistaken about. */
+static bool sync_is_idle(int fd)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0)
+        return false;
+    if (S_ISDIR(st.st_mode)) {
+        char now[PATH_MAX];
+        for (size_t i = 0; i < ndops; i++)
+            if (!dops[i].done && (op_now(i, OP_DIR(&dops[i]), now), !strcmp(now, fdpath[fd])))
+                return false;
+        return true;
+    }
+    file *f = file_of_fd(fd);
+    if (f && f->lying && lie_pages)
+        return !f->nrelit; /* what it lies about is lost already */
+    return f && !f->lying && !f->ndirty && !f->nold && !f->tsave && f->durable == st.st_size;
+}
+
 /* Called with the lock held by a write or sync of fd: true if it must fail
  * with EIO now. Marks the file (or directory) as lying from here on. */
 static bool eio_now(int fd, const char *what)
 {
-    if (!eio_mode || eio_done || !crash_requested)
+    if ((!eio_mode && !kill_mode) || eio_done || !crash_requested)
         return false;
     const char *base = strrchr(fdpath[fd], '/') ? strrchr(fdpath[fd], '/') + 1 : fdpath[fd];
     if (eio_only[0] && strncmp(base, eio_only, strlen(eio_only)) != 0)
@@ -1840,6 +2388,10 @@ static bool eio_now(int fd, const char *what)
         return false;
     if (eio_dir[0] && (strncmp(fdpath[fd], eio_dir, strlen(eio_dir)) != 0 || fdpath[fd][strlen(eio_dir)] != '/'))
         return false;
+    if (state_file[0] && eio_only[0] && strstr(what, "sync") && sync_is_idle(fd))
+        return false;
+    if (kill_mode)
+        kill_now(what, fdpath[fd]);
     eio_done = true;
     crash_requested = 0;
     struct stat st;
@@ -1874,6 +2426,13 @@ static bool eio_now(int fd, const char *what)
  * (a command line tool: what it reported done must be on disk). */
 __attribute__((destructor)) static void fini(void)
 {
+    if (state_file[0] && active && !loss_at_exit) { /* the process ends, the power stays on */
+        if (getpid() == init_pid) {
+            pthread_mutex_lock(&lock); /* never released, as below */
+            state_save();
+        }
+        return;
+    }
     if (!eio_done && !(loss_at_exit && active)) {
         for (size_t i = 0; i < nfiles; i++) /* no power loss: the copies kept for one are not left in the directory */
             tsave_drop(&files[i]);
@@ -2090,11 +2649,14 @@ static void md_read(int fd, void *buf, size_t r, off_t off)
 
 static void fd_clear_locked(int fd)
 {
-    if (fd >= 0 && fd < MAX_FDS && fdpath[fd]) {
-        free(fdpath[fd]);
-        fdpath[fd] = NULL;
-        while (max_fd > 0 && !fdpath[max_fd - 1])
-            max_fd--;
+    if (fd >= 0 && fd < MAX_FDS) {
+        __atomic_store_n(&fd_wal[fd], 0, __ATOMIC_RELEASE);
+        if (fdpath[fd]) {
+            free(fdpath[fd]);
+            fdpath[fd] = NULL;
+            while (max_fd > 0 && !fdpath[max_fd - 1])
+                max_fd--;
+        }
     }
 }
 
@@ -2102,8 +2664,19 @@ static void fd_set_locked(int fd, const char *path, dev_t dev, ino_t ino)
 {
     if (fd < 0 || fd >= MAX_FDS)
         return;
+    char real[PATH_MAX], link[64];
+    size_t len = path ? strlen(path) : 0;
+    if (path && (strstr(path, "/../") || (len > 3 && !strcmp(path + len - 3, "/..")))) { /* its entries are kept by its own name */
+        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+        ssize_t n = readlink(link, real, sizeof real - 1);
+        if (n > 0) {
+            real[n] = '\0';
+            path = tracked(real) ? real : NULL;
+        }
+    }
     free(fdpath[fd]);
     fdpath[fd] = path ? strdup(path) : NULL;
+    __atomic_store_n(&fd_wal[fd], is_wal_log_path(fdpath[fd]), __ATOMIC_RELEASE);
     fddev[fd] = dev;
     fdino[fd] = ino;
     if (fdpath[fd]) {
@@ -2237,6 +2810,23 @@ int openat(int dirfd, const char *name, int flags, ...)
 int open64(const char *name, int flags, ...) __attribute__((alias("open")));
 int openat64(int dirfd, const char *name, int flags, ...) __attribute__((alias("openat")));
 
+/* glibc's fortified headers (_FORTIFY_SOURCE, on by default in Ubuntu's compiler at -O1 and up) turn an open without a mode
+ * whose flags are not a constant into these, and a read whose buffer's size is known into the _chk forms further down.
+ * Without them such a call passed the shim by: the descriptor was unknown to it, so nothing written there was lost at a
+ * power loss and no EIO ever met it. CLOCK, LOSSY and TIERS of a database that was there already are opened that way
+ * (`writer ? O_RDWR : O_RDONLY`), so on Ubuntu, CI included, their rewrites were never tested. The bug `nofort` leaves
+ * them out again. */
+int __open_2(const char *name, int flags)
+{
+    return mut("nofort") ? real_open(name, flags, 0) : do_open(AT_FDCWD, name, flags, 0, false);
+}
+int __openat_2(int dirfd, const char *name, int flags)
+{
+    return mut("nofort") ? real_openat(dirfd, name, flags, 0) : do_open(dirfd, name, flags, 0, true);
+}
+int __open64_2(const char *name, int flags) __attribute__((alias("__open_2")));
+int __openat64_2(int dirfd, const char *name, int flags) __attribute__((alias("__openat_2")));
+
 static bool fd_is(int fd) /* the entry is there and the descriptor still is the file it was made for */
 {
     struct stat st;
@@ -2341,16 +2931,22 @@ ssize_t write(int fd, const void *buf, size_t n)
         ssize_t r;
         return md_maybe_write(fd, buf, n, -1, false, &r) ? r : real_write(fd, buf, n);
     }
+    int64_t wal_t0 = 0;
+    int wal_slot = wal_io_enter(fd, &wal_t0);
     pthread_mutex_lock(&lock);
     maybe_crash();
     if (eio_now(fd, "write")) {
         if (n > 1 && real_write(fd, buf, n / 2) < 0) { /* a torn record */
         }
+        wal_io_leave_locked(wal_slot, wal_t0, wal_t0 ? crash_mono_ns() : 0);
         pthread_mutex_unlock(&lock);
         errno = EIO;
         return -1;
     }
     ssize_t r = real_write(fd, buf, n); /* tsdb only appends with write() */
+    if (lie_pages && r > 0)
+        relit_note(file_of_fd(fd), lseek(fd, 0, SEEK_CUR) - r, r);
+    wal_io_leave_locked(wal_slot, wal_t0, wal_t0 ? crash_mono_ns() : 0);
     pthread_mutex_unlock(&lock);
     return r;
 }
@@ -2363,6 +2959,8 @@ ssize_t pwrite(int fd, const void *buf, size_t n, off_t off)
         ssize_t r;
         return md_maybe_write(fd, buf, n, off, true, &r) ? r : real_pwrite(fd, buf, n, off);
     }
+    int64_t wal_t0 = 0;
+    int wal_slot = wal_io_enter(fd, &wal_t0);
     pthread_mutex_lock(&lock);
     maybe_crash();
     file *f = file_of_fd(fd);
@@ -2381,6 +2979,9 @@ ssize_t pwrite(int fd, const void *buf, size_t n, off_t off)
         off_t end = off + (off_t)r;
         dirty_add(f, off, (end < durable ? end : durable) - off);
     }
+    if (!fail && r > 0)
+        relit_note(f, off, r);
+    wal_io_leave_locked(wal_slot, wal_t0, wal_t0 ? crash_mono_ns() : 0);
     pthread_mutex_unlock(&lock);
     if (fail) {
         errno = EIO;
@@ -2473,6 +3074,21 @@ ssize_t pread(int fd, void *buf, size_t n, off_t off)
 
 ssize_t pread64(int fd, void *buf, size_t n, off_t off) __attribute__((alias("pread")));
 
+/* The fortified reads (see __open_2): the same reads, with the check they were made for. */
+ssize_t __read_chk(int fd, void *buf, size_t n, size_t buflen)
+{
+    if (n > buflen)
+        abort();
+    return mut("nofort") ? real_read(fd, buf, n) : read(fd, buf, n);
+}
+ssize_t __pread_chk(int fd, void *buf, size_t n, off_t off, size_t buflen)
+{
+    if (n > buflen)
+        abort();
+    return mut("nofort") ? real_pread(fd, buf, n, off) : pread(fd, buf, n, off);
+}
+ssize_t __pread64_chk(int fd, void *buf, size_t n, off_t off, size_t buflen) __attribute__((alias("__pread_chk")));
+
 /* misdirect mode, a part mapped for reading: sometimes a private copy with one chunk from elsewhere in the file.
  * Mappings of anything else, and every mapping before init loaded the real mmap, go straight through. */
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
@@ -2543,18 +3159,30 @@ static int do_sync(int fd, bool data_only)
 {
     if (!fd_tracked(fd) || md_mode)
         return data_only ? real_fdatasync(fd) : real_fsync(fd);
+    int64_t wal_t0 = 0;
+    int wal_slot = wal_io_enter(fd, &wal_t0);
     pthread_mutex_lock(&lock);
     maybe_crash();
     if (eio_now(fd, data_only ? "fdatasync" : "fsync")) { /* the pages are dropped: nothing becomes durable */
+        wal_io_leave_locked(wal_slot, wal_t0, wal_t0 ? crash_mono_ns() : 0);
         pthread_mutex_unlock(&lock);
         errno = EIO;
         return -1;
     }
+    if (sync_delay_ms > 0 && ops > warmup && !is_wal_log_path(fdpath[fd])) {
+        struct timespec req = {.tv_sec = (time_t)(sync_delay_ms / 1000),
+                               .tv_nsec = (long)((sync_delay_ms % 1000) * 1000000u)};
+        while (nanosleep(&req, &req) != 0 && errno == EINTR)
+            ;
+    }
     int r = data_only ? real_fdatasync(fd) : real_fsync(fd);
+    int64_t sync_end = wal_t0 ? crash_mono_ns() : 0;
     if (r == 0) {
         struct stat st;
-        if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        bool have_st = fstat(fd, &st) == 0;
+        if (have_st && S_ISDIR(st.st_mode)) {
             if (lying_dir[0] && !strcmp(lying_dir, fdpath[fd])) {
+                wal_io_leave_locked(wal_slot, wal_t0, sync_end);
                 pthread_mutex_unlock(&lock);
                 return 0;
             }
@@ -2575,22 +3203,47 @@ static int do_sync(int fd, bool data_only)
                 if (!strcmp(fdir, fdpath[fd]))
                     tsave_drop(&files[i]);
             }
-        } else {
+        } else if (have_st) {
             file *f = file_of_fd(fd);
             if (f && !f->lying) {
+                off_t prev_dur = f->durable;
                 f->durable = st.st_size;
                 f->ndirty = 0;
                 f->nold = 0;
                 tsave_drop(f); /* the truncation and the new content are durable */
+                if (is_wal_log_path(fdpath[fd]) && st.st_size > prev_dur) {
+                    int64_t t1 = sync_end ? sync_end : crash_mono_ns();
+                    if (t1 > 0) {
+                        wal_sync_prev_ns = wal_sync_last_ns;
+                        wal_sync_last_ns = t1;
+                    }
+                }
+            } else if (f) {
+                relit_sync(f, fd, st.st_size);
             }
         }
     }
+    wal_io_leave_locked(wal_slot, wal_t0, sync_end);
     pthread_mutex_unlock(&lock);
     return r;
 }
 
 int fsync(int fd) { return do_sync(fd, false); }
 int fdatasync(int fd) { return do_sync(fd, true); }
+
+/* Not an operation of its own (nothing on the disk changes): the steps of the sweeps stay where they were. */
+int posix_fadvise(int fd, off_t off, off_t len, int advice)
+{
+    if (advice == POSIX_FADV_DONTNEED && !md_mode && fd_tracked(fd)) {
+        pthread_mutex_lock(&lock);
+        file *f = file_of_fd(fd);
+        if (f && f->lying && !mut("dropkeeps"))
+            lie_drop(f, fd, off, len);
+        pthread_mutex_unlock(&lock);
+    }
+    return real_posix_fadvise(fd, off, len, advice);
+}
+int posix_fadvise64(int fd, off_t off, off_t len, int advice) __attribute__((alias("posix_fadvise")));
 
 int syncfs(int fd)
 {
@@ -2628,6 +3281,21 @@ int syncfs(int fd)
     }
     pthread_mutex_unlock(&lock);
     return r;
+}
+
+static void dren_add(size_t opi)
+{
+    if (ndren == capdren) {
+        size_t nc = capdren ? 2 * capdren : 64;
+        size_t *nd = realloc(dren, nc * sizeof *dren);
+        if (!nd) {
+            fprintf(stderr, "crashfs: out of memory: a directory rename is not tracked\n");
+            abort();
+        }
+        dren = nd;
+        capdren = nc;
+    }
+    dren[ndren++] = opi;
 }
 
 static int do_rename(int ofd, const char *oldp, int nfd, const char *newp, bool at)
@@ -2668,22 +3336,8 @@ static int do_rename(int ofd, const char *oldp, int nfd, const char *newp, bool 
                 dops[opi].dev = ds.st_dev;
                 dops[opi].ino = ds.st_ino;
             }
-            if (dops[opi].isdir) {
-                if (ndren == capdren) {
-                    size_t nc = capdren ? 2 * capdren : 64;
-                    size_t *nd = realloc(dren, nc * sizeof *dren);
-                    if (nd) {
-                        dren = nd;
-                        capdren = nc;
-                    }
-                }
-                if (ndren < capdren)
-                    dren[ndren++] = opi;
-                else {
-                    fprintf(stderr, "crashfs: out of memory: a directory rename is not tracked\n");
-                    abort();
-                }
-            }
+            if (dops[opi].isdir)
+                dren_add(opi);
         }
         file_get(b, false);
         if (stat(b, &st) == 0 && S_ISREG(st.st_mode)) { /* a descriptor still open on the file is the file under its new name */
@@ -2693,6 +3347,7 @@ static int do_rename(int ofd, const char *oldp, int nfd, const char *newp, bool 
                     if (n) {
                         free(fdpath[fd]);
                         fdpath[fd] = n;
+                        __atomic_store_n(&fd_wal[fd], is_wal_log_path(n), __ATOMIC_RELEASE);
                     }
                 }
         }
@@ -2715,6 +3370,7 @@ static int do_rename(int ofd, const char *oldp, int nfd, const char *newp, bool 
                 if (n) {
                     free(fdpath[fd]);
                     fdpath[fd] = n;
+                    __atomic_store_n(&fd_wal[fd], is_wal_log_path(n), __ATOMIC_RELEASE);
                 }
             }
         }
@@ -2926,6 +3582,8 @@ int close(int fd)
     if (fd >= 0 && fd < MAX_FDS && fdpath[fd]) {
         struct stat st;
         bool gone = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 0;
+        int64_t wal_t0 = 0;
+        int wal_slot = wal_io_enter(fd, &wal_t0);
         pthread_mutex_lock(&lock);
         fd_clear_locked(fd);
         for (int k = 0; gone && k < max_fd; k++)
@@ -2933,6 +3591,7 @@ int close(int fd)
                 gone = false;
         if (gone)
             record_drop(st.st_dev, st.st_ino);
+        wal_io_leave_locked(wal_slot, wal_t0, wal_t0 ? crash_mono_ns() : 0);
         pthread_mutex_unlock(&lock);
     }
     return real_close(fd);

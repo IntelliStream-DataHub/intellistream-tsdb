@@ -73,7 +73,9 @@ bool ec_eng_has_lost_obj(struct eng *db, ec_salvage_pos_fn pos_fn, void *pos_ctx
 /* Leader entry point for `tsdb cluster volume salvage V [--force]`. Commits MK_DROP_OBJ for every permanently lost
  * .ec object and retires them durably on the leader. Returns 0 on success (rep->nobjs may be 0 if none lost),
  * TSDB_ERR_LOCKED if refused because an OUT holder may still return (without force) or a part is busy,
- * TSDB_ERR_INDETERMINATE if deposed while committing MK_DROP_OBJ, or another TSDB_ERR_*. */
+ * TSDB_ERR_INDETERMINATE if deposed while committing MK_DROP_OBJ, or another TSDB_ERR_*. While the ISR is below min_isr
+ * a success is held back (leader_answer), here and in ec_salvage_from_backup_leader; deposed in that wait:
+ * TSDB_ERR_INDETERMINATE too, with the report filled (free it whatever the result). */
 int ec_salvage_leader(struct eng *db, ec_salvage_pos_fn pos_fn, void *pos_ctx, bool force, ec_salvage_report *rep,
                       char *why, size_t wn);
 

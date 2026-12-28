@@ -102,6 +102,8 @@ uint64_t eckeep_test_tries(eng *db);
 bool eckeep_test_stopped(eng *db);
 /* tests: while set the thread starts no digest */
 extern atomic_bool eckeep_test_pause;
+/* tests: while set the digest thread does not list the job files yet (its first step after an open) */
+extern atomic_bool eckeep_test_hold_load;
 /* tests: the process exits right after a release (its unlink and directory fsync), before anything else is written */
 extern atomic_bool eckeep_test_exit_released;
 /* MB per second the digest reads (the object and the file together), per engine: n tiered volumes read up to n times
@@ -121,6 +123,7 @@ enum {
     ECKEEP_MUT_ORPHANNOW,     /* orphannow: an orphan is released at once, not keep_s after it was found */
     ECKEEP_MUT_NOHALTSTOP,    /* nohaltstop: eng_halt leaves the digest thread running (src/db.c) */
     ECKEEP_MUT_FULLNORELEASE, /* fullnorelease: matched retired parts are not released early while disk_full (R13) */
+    ECKEEP_MUT_KEEPNOCLOCK,   /* keepnoclock: keep_s counts from the open's now before the clock is set (a replica's: 0) */
 };
 extern int eckeep_mutant;
 #endif

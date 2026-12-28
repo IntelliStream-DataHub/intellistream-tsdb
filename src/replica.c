@@ -39,6 +39,7 @@
 #include "ecsalvage.h"
 #include "ecunsettle.h"
 #include "ppos.h"
+#include "replfile.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -65,7 +66,8 @@ typedef struct rseg {
  * recovery asks what is listed (ecapply_cold_decide) instead of looking for a block. */
 struct rstate {
     uint64_t done; /* the last position of the last COMMIT, DROP or COLD applied */
-    uint64_t doing_pos, doing_b0, doing_n; /* a COMMIT being published: its position, first block, parts (0: none) */
+    uint64_t doing_pos, doing_b0, doing_n; /* a COMMIT being published: its position, first block, parts (0: none). Only
+                                            * rs_settle_doing, at the open, may ask what became of it */
     struct rdrop {
         uint64_t pos;  /* the DROP's position */
         int64_t until; /* dropped_before */
@@ -330,6 +332,8 @@ int replica_open_log(eng *db, uint64_t floor, int (*cut_tails)(eng *))
         }
         free(rs0.drops);
     }
+    if (rc == 0)
+        rc = wal_tail_true(db, segs, nseg);
     for (size_t k = 0; k < nseg && rc == 0; k++)
         rc = wal_check_segment(db, &segs[k]);
     if (rc == 0)
@@ -447,6 +451,8 @@ int replica_open_log(eng *db, uint64_t floor, int (*cut_tails)(eng *))
     }
     if (rc == 0 && cutany && db->opt.fsync && tsdb_fsync(db->dirfd) != 0)
         rc = TSDB_ERR_IO;
+    if (rc == 0 && eng_test_mutant == MUT_FLOOR_EARLYREADY)
+        rc = fno_open_floors(db, 0); /* planted: before the checks below */
     for (size_t k = 0; k < nseg && rc == 0; k++)
         rc = segs_push(rp, segs[k].seq, segs[k].fno_first, segs[k].end);
     if (rc) {
@@ -530,6 +536,21 @@ int replica_open_log(eng *db, uint64_t floor, int (*cut_tails)(eng *))
     }
     if ((rc = rs_load(db, &rp->rs)) == 0)
         rc = open_scan(db, rp);
+    /* Invariant: a segment skipped via RSTATE.kept must never contain an unapplied COMMIT/COLD marker
+     * (last > rs.done). open_scan scanned every segment on disk and entered all such markers in rp->cm; one
+     * below rp->apply_next would never be replayed and a later COMMIT raising rs.done would hide it for good. */
+    for (size_t i = 0; rc == 0 && i < rp->ncm && eng_test_mutant != MUT_REPLICA_OPEN_SKIP_CM; i++) {
+        if (rp->cm[i].first < rp->apply_next) {
+            fprintf(stderr, "tsdb: %s: RSTATE kept (%" PRIu64 ") skips unapplied COMMIT/COLD marker at %" PRIu64
+                            " (done %" PRIu64 ", apply_next %" PRIu64 "): rebuild the replica\n",
+                    db->dir, kept_eff, rp->cm[i].first, rp->rs.done, rp->apply_next);
+            rc = TSDB_ERR_CORRUPT;
+        }
+    }
+    /* Nothing refuses the open any more, and the apply below takes block numbers. Not the segments' numbers: those are the
+     * leader's. */
+    if (rc == 0)
+        rc = fno_open_floors(db, 0);
     if (rc)
         return rc;
     pthread_mutex_lock(&rp->mu);
@@ -553,6 +574,9 @@ void replica_free(eng *db)
     free(db->lk); /* the leader's kept segments: they stay on disk */
     db->lk = NULL;
     db->nlk = db->caplk = 0;
+    free(db->lkq);
+    db->lkq = NULL;
+    db->nlkq = db->caplkq = 0;
     struct replica *rp = db->rp;
     if (!rp)
         return;
@@ -667,6 +691,11 @@ void tsdb_test_replay_start_log(void)
 void tsdb_test_replica_drops_files(void)
 {
     eng_test_mutant = MUT_REPLICA_DROP_APPLIED_FILES;
+}
+
+void tsdb_test_replica_epoch_unstaged(void)
+{
+    eng_test_mutant = MUT_REPLICA_EPOCH_UNSTAGED;
 }
 
 void replica_keep_cap(eng *db, uint64_t max_bytes, uint64_t max_ms)
@@ -953,7 +982,7 @@ int replica_floor_saved(eng *db, uint64_t floor)
  * staged with the size and xxh64 the marker says. The apply flushes every sealed memtable (the leader flushed its own
  * before the marker: last write wins), links the staged files to tmp_0_<n>.part (pid 0 is never a writer's), and
  * commits them like a large insert (parts_commit under publish_lock). A crash anywhere leaves the stage_ files (the
- * link is swept, the stage stays) and RSTATE says whether the commit happened (see rs_committed).
+ * link is swept, the stage stays) and RSTATE says whether the commit happened: the open settles that (rs_settle_doing).
  * RSTATE is rewritten whole (tmp, fsync, rename, fsync of the directory): `done` is the last position of the last COMMIT
  * or DROP applied (a replay skips markers up to it), `doing` the COMMIT being published (position, first block, parts),
  * `drops` the DROPs applied, which a replay needs to keep the rows of dropped partitions out of the memtable again.
@@ -969,8 +998,8 @@ static void stage_path(char *buf, size_t cap, uint64_t key) { snprintf(buf, cap,
 /* A committed COMMIT marker's file, kept as long as the segment that holds the marker (design-cluster.md 8.3): every
  * member keeps them, so whichever is promoted serves a laggard both the log and the files its markers name. The name
  * holds the marker's position, which no other marker ever has (the marker is committed: no cut goes below it), so a
- * file of an earlier leadership is never confused with one a later COMMIT links under the same stage_ key, as names
- * repeat across engines and processes (r3a2 R5). */
+ * file of an earlier leadership is never confused with one a later marker links under the same stage_ key, as names can
+ * repeat across leaderships (stage_other_needs, below; r3a2 R5). */
 static void keep_path(char *buf, size_t cap, uint64_t fno, uint64_t key)
 {
     snprintf(buf, cap, "keep_%016" PRIx64 "_%016" PRIx64 ".part", fno, key);
@@ -1001,14 +1030,20 @@ out:
     return ok;
 }
 
+int (*replica_test_apply_hook)(eng *db, int at); /* test hook: the applier's windows (RH_*, replica.h) */
+void (*replica_test_stage_hook)(eng *db);        /* test hook: a stager's window (replica.h) */
+#define RP_HOOK(db, at) (replica_test_apply_hook ? replica_test_apply_hook(db, at) : 0)
+
 /* A staged file whose marker is applied (or was published by this member as the leader) becomes keep_<fno>_<key>: the
- * stage_ name is free for the next marker that names the same key. */
-static void stage_to_keep(eng *db, uint64_t fno, uint64_t key)
+ * stage_ name is free for the next marker that names the same key. `shared`: a later marker needs that very file, or may
+ * (stage_other_needs): the name is left to it and the keep_ one is a second link. */
+static void stage_to_keep(eng *db, uint64_t fno, uint64_t key, bool shared)
 {
     char sp[40], kp[64];
     stage_path(sp, sizeof sp, key);
     keep_path(kp, sizeof kp, fno, key);
-    if (renameat(db->dirfd, sp, db->dirfd, kp) != 0)
+    if (shared ? linkat(db->dirfd, sp, db->dirfd, kp, 0) != 0 && errno != EEXIST /* linked before a crash */
+               : renameat(db->dirfd, sp, db->dirfd, kp) != 0)
         return; /* not there: nothing to keep */
     if (!links_keep(db, fno, key))
         unlinkat(db->dirfd, kp, 0);
@@ -1157,19 +1192,43 @@ static int cm_add(struct replica *rp, const wal_rec *wr, const mk *m)
     return 0;
 }
 
-/* forgets the i-th COMMIT marker: the files it staged are kept with its segment when it was applied (stage_to_keep),
- * removed when it was cut */
+/* Whether another remembered marker than the i-th needs the file staged under `key` as it is (rp->mu held). A marker's
+ * files are staged by their names, and two markers can name a file alike:
+ *  - the same file: a COLD carries the young parts above its .ec parts along unchanged (Y), so the settle or re-encode
+ *    of the key that follows can carry them again;
+ *  - different files: a COLD's names are block numbers of the leader's directory, which can repeat at the next leader,
+ *    and a log may still hold COMMITs of a version that named their files by the pid (now commit_tag). Then the staged
+ *    file is of one of them, and stage_keep_existing() lets it be the earlier one's. */
+static bool stage_other_needs(struct replica *rp, size_t i, uint64_t key)
+{
+    const struct rstg *s = stg_find(rp, key);
+    for (size_t c = 0; s && c < rp->ncm; c++)
+        for (uint32_t k = 0; c != i && k < rp->cm[c].nf; k++) {
+            const struct rcf *f = &rp->cm[c].f[k];
+            if (f->key == key && f->size == s->size && f->xxh == s->xxh)
+                return true;
+        }
+    return false;
+}
+
+/* forgets the i-th COMMIT or COLD marker: the files it staged are kept with its segment when it was applied
+ * (stage_to_keep), removed when it was cut. Either way a file that another marker needs stays staged: that marker may be
+ * acknowledged on the strength of it, and the leader that had the file may be gone. Without it the marker is lost with a
+ * promotion of this member, and a replica that comes to apply it stops ("is not staged"). */
 static void cm_remove(eng *db, struct replica *rp, size_t i, bool applied)
 {
     struct rcm *x = &rp->cm[i];
     for (uint32_t k = 0; k < x->nf; k++) {
         char sp[40];
+        const bool shared = eng_test_mutant != (applied ? MUT_REPLICA_APPLY_SHARED : MUT_REPLICA_CUT_SHARED) &&
+                            stage_other_needs(rp, i, x->f[k].key);
         stage_path(sp, sizeof sp, x->f[k].key);
         if (applied && eng_test_mutant != MUT_REPLICA_DROP_APPLIED_FILES && eng_test_mutant != MUT_REPLICA_KEEP_STAGED)
-            stage_to_keep(db, x->first, x->f[k].key);
-        else if (eng_test_mutant != MUT_REPLICA_KEEP_STAGED)
+            stage_to_keep(db, x->first, x->f[k].key, shared);
+        else if (!shared && eng_test_mutant != MUT_REPLICA_KEEP_STAGED)
             unlinkat(db->dirfd, sp, 0);
-        stg_del(rp, x->f[k].key);
+        if (!shared)
+            stg_del(rp, x->f[k].key);
     }
     free(x->f);
     memmove(x, x + 1, (rp->ncm - i - 1) * sizeof *x);
@@ -1228,6 +1287,39 @@ static void rp_lock(struct replica *rp)
     pthread_mutex_lock(&rp->mu);
     atomic_fetch_sub(&rp->mu_want, 1);
 }
+
+/* The file `was`, just named stage_<key>, goes into rp->stg, by which the positions that name it count as held here
+ * (cm_satisfied), only if the name still is that file: a cut or an apply that forgets another marker of the same name
+ * takes the name away (cm_remove), and another stager may have put other bytes there. cm_remove holds rp->mu and not
+ * stage_mu, so the look and the record are one step under rp->mu: a cut between the two left a record without a file,
+ * and its positions were acknowledged. A file not recorded is asked for again (replica_missing). The caller holds the
+ * file open, so its inode number is no other file's yet. (stage_mu held.) */
+static int stage_record(eng *db, struct replica *rp, const char *sp, const struct stat *was, uint64_t key, uint64_t len,
+                        uint64_t xx)
+{
+    struct stat st;
+    int rc = 0;
+    if (replica_test_stage_hook)
+        replica_test_stage_hook(db);
+    rp_lock(rp);
+    if (eng_test_mutant == MUT_REPLICA_STAGE_UNSEEN ||
+        (fstatat(db->dirfd, sp, &st, AT_SYMLINK_NOFOLLOW) == 0 && st.st_dev == was->st_dev && st.st_ino == was->st_ino))
+        rc = stg_put(rp, key, len, xx);
+    pthread_mutex_unlock(&rp->mu);
+    return rc;
+}
+
+/* The file under this name is about to be replaced (rp->mu held; stage_mu too): its record goes first. A marker that
+ * names the old file can arrive before stage_record notes the new one, and would be acknowledged for a file that is
+ * gone; without the record its file is asked for again. */
+static void stage_forget(struct replica *rp, uint64_t key)
+{
+    if (eng_test_mutant != MUT_REPLICA_STAGE_STALE)
+        stg_del(rp, key);
+}
+
+static int stage_name(eng *db, struct replica *rp, const char *tp, const char *sp, const struct stat *was, uint64_t key,
+                      uint64_t len, uint64_t xx);
 
 int replica_stage(eng *db, const char *name, const void *buf, size_t len)
 {
@@ -1312,13 +1404,22 @@ int replica_stage(eng *db, const char *name, const void *buf, size_t len)
     }
     if (io_obs && fd >= 0)
         io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
-    if (fd >= 0)
-        close(fd);
     if (rc) {
+        if (fd >= 0)
+            close(fd);
         unlinkat(db->dirfd, tp, 0);
         return rc;
     }
+    rc = stage_name(db, rp, tp, sp, &st_tmp, key, len, xx);
+    close(fd); /* only now (stage_record) */
+    return rc;
+}
 
+/* replica_stage's second half: the synced file tp takes the name sp and goes into rp->stg */
+static int stage_name(eng *db, struct replica *rp, const char *tp, const char *sp, const struct stat *was, uint64_t key,
+                      uint64_t len, uint64_t xx)
+{
+    int rc = 0;
     pthread_mutex_lock(&rp->stage_mu);
     rp_lock(rp);
     const struct rstg *old = stg_find(rp, key);
@@ -1326,6 +1427,8 @@ int replica_stage(eng *db, const char *name, const void *buf, size_t len)
         rc = 1; /* staged already by a concurrent worker */
     else if (old && stage_keep_existing(rp, key, old->size, old->xxh, len, xx))
         rc = TSDB_ERR_INVALID;
+    else
+        stage_forget(rp, key);
     pthread_mutex_unlock(&rp->mu);
     if (rc) {
         unlinkat(db->dirfd, tp, 0);
@@ -1345,15 +1448,8 @@ int replica_stage(eng *db, const char *name, const void *buf, size_t len)
     if (db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC &&
         eng_sync_dir(db, "fsync of the directory after naming a staged file") != 0)
         return TSDB_ERR_IO;
-    /* Record in rp->stg only if sp still names the inode we renamed into place (prevents an out-of-order stg_put
-     * if two concurrent callers staged different bytes under the same key). */
     pthread_mutex_lock(&rp->stage_mu);
-    struct stat st_cur;
-    if (fstatat(db->dirfd, sp, &st_cur, AT_SYMLINK_NOFOLLOW) == 0 && st_cur.st_ino == st_tmp.st_ino) {
-        rp_lock(rp);
-        rc = stg_put(rp, key, len, xx);
-        pthread_mutex_unlock(&rp->mu);
-    }
+    rc = stage_record(db, rp, sp, was, key, len, xx);
     pthread_mutex_unlock(&rp->stage_mu);
     return rc;
 }
@@ -1405,6 +1501,8 @@ int replica_stage_spilled(eng *db, const char *name, int fd, const char *tmp, si
         rc = 1; /* staged already */
     else if (old && stage_keep_existing(rp, key, old->size, old->xxh, len, xx))
         rc = TSDB_ERR_INVALID;
+    else
+        stage_forget(rp, key);
     pthread_mutex_unlock(&rp->mu);
     const bool sync = db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC;
     if (rc == 0 && sync && tsdb_fdatasync(fd) != 0)
@@ -1418,9 +1516,7 @@ int replica_stage_spilled(eng *db, const char *name, int fd, const char *tmp, si
         pthread_mutex_unlock(&rp->stage_mu);
         return rc == 1 ? 0 : rc;
     }
-    rp_lock(rp);
-    rc = stg_put(rp, key, len, xx);
-    pthread_mutex_unlock(&rp->mu);
+    rc = stage_record(db, rp, sp, &st, key, len, xx);
     pthread_mutex_unlock(&rp->stage_mu);
     return rc;
 }
@@ -1576,18 +1672,57 @@ static void rs_prune_drops(struct replica *rp)
     rp->rs.ndrops = k;
 }
 
-/* Whether the COMMIT in `doing` reached the parts: a listed part covers its first block (a merge keeps the range of
- * its sources; blocks are never reused). intents_recover ran at the open, so the parts are all or none. */
-static bool rs_committed(eng *db, struct replica *rp)
+/* Whether the COMMIT in `doing` reached the parts: a listed part covers one of the blocks it was about to take (a merge
+ * keeps the block range of its sources). Its parts were published all or none (intents_recover ran), so one is enough,
+ * and one is asked for rather than the first: a retention pass may have retired the others before `done` was saved. */
+static bool rs_doing_listed(eng *db, const struct rstate *rs)
 {
     if (eng_test_mutant == MUT_REPLICA_RS_COMMITTED_TRUE || eng_test_mutant == MUT_REPLICA_RS_COMMITTED_FALSE)
         return eng_test_mutant == MUT_REPLICA_RS_COMMITTED_TRUE; /* planted: the answer without looking */
+    uint64_t lo = rs->doing_b0, hi = lo + (rs->doing_n ? rs->doing_n - 1 : 0);
+    if (eng_test_mutant == MUT_REPLICA_DOING_FIRST)
+        hi = lo; /* planted: only the first block counts */
     bool yes = false;
     pthread_mutex_lock(&db->lock);
     for (size_t i = 0; i < db->nparts && !yes; i++)
-        yes = db->parts[i]->min_block <= rp->rs.doing_b0 && rp->rs.doing_b0 <= db->parts[i]->max_block;
+        yes = db->parts[i]->min_block <= hi && lo <= db->parts[i]->max_block;
     pthread_mutex_unlock(&db->lock);
     return yes;
+}
+
+/* The open settles a COMMIT that a crash left as `doing`: published, and then it is `done`, or not, and then the replay
+ * applies its marker from the staged files like any other.
+ *
+ * It must be settled here, between the listing of the parts and the replay, because in a directory that a release without
+ * FNO's floors wrote (src/fno.c) a block number says whose part it is only until the next one is handed out: the open
+ * numbers from the highest block that is listed (load_parts), so a COMMIT that did not get as far as its parts' names
+ * leaves its numbers to whatever is published next. That is usually the flush of a segment the replay seals, and it may
+ * come long before the commit point reaches the marker. A replica that asked only
+ * then took the flushed part for the COMMIT's, reported the marker applied and lacked an acknowledged large write, with no
+ * error: promoted, it answered without the write, and a copy made from it lacked it too (tests/test_replica.c, case BR).
+ *
+ * Both answers are saved before anything is published, or a second restart would ask again and find the number taken. A
+ * `doing` is always a committed marker's (the leader and the replica both write it after the commit point passed it), so
+ * calling it done here, before the replay gets to it, is the state a crash right after `done` was saved leaves. Afterwards
+ * no question is left in this process: one COMMIT at a time goes from `doing` to `done` (a leader's under publish_lock, a
+ * replica's under apply_mu), and one that fails in between fails the engine. */
+int rs_settle_doing(eng *db)
+{
+    struct rstate rs = {0};
+    int rc = rs_load(db, &rs);
+    if (rc == 0 && rs.doing_pos) {
+        bool listed = rs_doing_listed(db, &rs);
+        /* A name that this open found may have been in the page cache only (a kill between the rename and its fsync), and
+         * unsynced names reach the disk in any order: `done` on disk without the parts would lose them. load_parts synced
+         * the directory after it had listed it (mutant doingnodirsync: it did not). */
+        if (listed)
+            rs.done = MAX(rs.done, rs.doing_pos);
+        rs.doing_pos = rs.doing_b0 = rs.doing_n = 0;
+        if (eng_test_mutant != (listed ? MUT_REPLICA_DOING_NO_SAVE : MUT_REPLICA_DOING_NO_CLEAR))
+            rc = rs_save(db, &rs);
+    }
+    free(rs.drops);
+    return rc;
 }
 
 /* ---- the replica API of a COLD's apply (src/ecapply.h; r8h-apply builds on it) ---- */
@@ -1679,8 +1814,6 @@ int replica_flush_through(eng *db, uint64_t f)
     return replica_flush(db);
 }
 
-int (*replica_test_apply_hook)(eng *db, int at); /* test hook: the applier's windows (RH_*, replica.h) */
-#define RP_HOOK(db, at) (replica_test_apply_hook ? replica_test_apply_hook(db, at) : 0)
 
 /* Drops what a prepare made: the parts and their tmp_0_ links (the staged files stay for the marker, or went with a cut) */
 static void prep_discard(eng *db, part **ps, size_t n)
@@ -1801,17 +1934,6 @@ static int apply_commit(eng *db, struct replica *rp, uint64_t seq, const wal_rec
     if (last <= rp->rs.done && eng_test_mutant != MUT_REPLICA_NO_DONE_SKIP) {
         apply_commit_sessions(db, m);
         return 0; /* a replay: its parts are listed */
-    }
-    if (rp->rs.doing_pos == last && eng_test_mutant != MUT_REPLICA_NO_DONE_SKIP && rs_committed(db, rp)) {
-        rp->rs.done = last;
-        rp->rs.doing_pos = rp->rs.doing_b0 = rp->rs.doing_n = 0;
-        int rc = rs_save(db, &rp->rs);
-        if (rc == 0) {
-            apply_commit_sessions(db, m);
-            if (ci < rp->ncm)
-                cm_remove(db, rp, ci, true);
-        }
-        return rc;
     }
     if (c->flush_through >= seq || c->nfiles == 0 || ci == rp->ncm || rp->cm[ci].nf != c->nfiles) {
         fprintf(stderr, "tsdb: %s: the COMMIT at position %" PRIu64 " (flush through %" PRIu64 ", segment %" PRIx64 ") is "
@@ -1965,7 +2087,9 @@ static int apply_drop(eng *db, struct replica *rp, uint64_t seq, const wal_rec *
 
 /* A COMMIT or COLD marker at or below RSTATE's `done` found by the open: its files, still staged (a crash between the
  * apply and stage_to_keep, or the stage_ links this member made as the leader before it was deposed), are kept with
- * its segment when they are what the marker names; anything else goes with the orphans below. */
+ * its segment when they are what the marker names; anything else goes with the orphans below. The stage_ name is left
+ * where it is: a marker further on, not read yet, may need the same file (stage_other_needs), and if none does it is
+ * such an orphan. */
 static void open_keep_done(eng *db, struct replica *rp, const wal_rec *wr, const mk *m)
 {
     size_t pos = 0;
@@ -1975,8 +2099,9 @@ static void open_keep_done(eng *db, struct replica *rp, const wal_rec *wr, const
         struct rstg *s = stg_find(rp, key);
         if (!s || s->size != f.size || s->xxh != f.xxh64 || eng_test_mutant == MUT_REPLICA_DROP_APPLIED_FILES)
             continue;
-        stg_del(rp, key);
-        stage_to_keep(db, wr->fno, key);
+        if (eng_test_mutant == MUT_REPLICA_OPEN_SHARED)
+            stg_del(rp, key);
+        stage_to_keep(db, wr->fno, key, eng_test_mutant != MUT_REPLICA_OPEN_SHARED);
     }
 }
 
@@ -2284,7 +2409,7 @@ static int cold_oids(const mk_cold *c, uint8_t **out, uint32_t *n)
 /* A committed COLD (R8; design-cluster-data.md 2.3 step 6): carried out by ecapply_cold (r8h), which records it in
  * RSTATE (rs_cold_begin, rs_cold_done) and may let go of rp->mu (replica_mu_drop: RP_AGAIN when a cut came). Its
  * files are staged (cm_add held the position back until they were). A replay skips one at or below `done`; one in
- * `doing` is decided by what is listed (its swap takes no block numbers, so rs_committed cannot tell). */
+ * `doing` is decided by what is listed (its swap takes no block numbers, so rs_settle_doing cannot tell). */
 static int apply_cold(eng *db, struct replica *rp, uint64_t seq, const wal_rec *wr, const mk *m)
 {
     uint64_t last = wr->fno + wr->span - 1;
@@ -3410,8 +3535,26 @@ int replica_log_start(eng *db, uint64_t *first)
     return dirty ? -1 : 0;
 }
 
+/* One segment for replica_log_epochs: its first position, and the epoch its number names when that is a new one */
+static void note_epoch(uint64_t seq, uint64_t fno, uint64_t *epochs, uint64_t *starts, uint32_t max_h, uint32_t *nh,
+                       uint64_t *last, uint64_t *first)
+{
+    if (!fno)
+        return;
+    if (!*first)
+        *first = fno;
+    uint64_t ep = seq >> 40;
+    if (!ep || ep <= *last)
+        return;
+    *last = ep;
+    if (*nh < max_h)
+        epochs[*nh] = ep, starts[*nh] = fno;
+    (*nh)++;
+}
+
 int replica_log_epochs(eng *db, uint64_t *epochs, uint64_t *starts, uint32_t max_h, uint32_t *nh, uint64_t *first)
 {
+    uint64_t last = 0;
     *nh = 0;
     *first = 0;
     if (!db)
@@ -3419,19 +3562,8 @@ int replica_log_epochs(eng *db, uint64_t *epochs, uint64_t *starts, uint32_t max
     if (db->rp) {
         struct replica *rp = db->rp;
         pthread_mutex_lock(&rp->segs_mu);
-        for (size_t i = 0; i < rp->nsegs; i++) {
-            uint64_t fno = rp->segs[i].first;
-            if (!fno)
-                continue;
-            if (!*first)
-                *first = fno;
-            uint64_t ep = rp->segs[i].seq >> 40;
-            if (ep && (*nh == 0 || epochs[*nh - 1] < ep) && *nh < max_h) {
-                epochs[*nh] = ep;
-                starts[*nh] = fno;
-                (*nh)++;
-            }
-        }
+        for (size_t i = 0; i < rp->nsegs; i++)
+            note_epoch(rp->segs[i].seq, rp->segs[i].first, epochs, starts, max_h, nh, &last, first);
         pthread_mutex_unlock(&rp->segs_mu);
         return 0;
     }
@@ -3439,31 +3571,19 @@ int replica_log_epochs(eng *db, uint64_t *epochs, uint64_t *starts, uint32_t max
         return -1;
     pthread_mutex_lock(&db->wsegs_mu);
     bool dirty = db->wsegs_dirty;
-    if (!dirty) {
-        for (size_t i = 0; i < db->nwsegs; i++) {
-            uint64_t fno = db->wsegs[i].first;
-            if (!fno)
-                continue;
-            if (!*first)
-                *first = fno;
-            uint64_t ep = db->wsegs[i].seq >> 40;
-            if (ep && (*nh == 0 || epochs[*nh - 1] < ep) && *nh < max_h) {
-                epochs[*nh] = ep;
-                starts[*nh] = fno;
-                (*nh)++;
-            }
-        }
-    }
+    for (size_t i = 0; !dirty && i < db->nwsegs; i++)
+        note_epoch(db->wsegs[i].seq, db->wsegs[i].first, epochs, starts, max_h, nh, &last, first);
     pthread_mutex_unlock(&db->wsegs_mu);
     return dirty ? -1 : 0;
 }
 
 /* -------------------------------------------------------------------- promotion (design-cluster.md 6.2 steps 3-4) */
 
-/* The new leader's first record: an EPOCH marker as the first record of the segment `epoch << 40`, at the end of the log
- * it has (the old epoch's tail included: it keeps every record, as Raft does). The only record a replica engine makes
- * itself, and its number is the next one of the log, never a new sequence. The driver ships the log to the other
- * members, and when the commit point passes the marker (and so the tail) calls replica_apply and then replica_promote. */
+/* The new leader's first record: an EPOCH marker as the first record of the segment `epoch << 40`, at the end of the
+ * durable log it has (the old epoch's durable tail included, as Raft does; any unstaged COMMIT/COLD marker must be cut
+ * first, CR-3). The only record a replica engine makes itself, and its number is the next one of the log, never a new
+ * sequence. The driver ships the log to the other members, and when the commit point passes the marker (and so the
+ * tail) calls replica_apply and then replica_promote. */
 int replica_epoch_begin(eng *db, uint64_t epoch, const char *owner, uint64_t *pos)
 {
     struct replica *rp = db->rp;
@@ -3476,6 +3596,10 @@ int replica_epoch_begin(eng *db, uint64_t epoch, const char *owner, uint64_t *po
     uint64_t fno = db->fno_next;
     /* the segment must be above every one the log has and every one in parts: a lower epoch's leader is not ours */
     if (rc == 0 && ((db->wal_fd >= 0 && seq <= db->wal_seq) || seq <= rp->sealed_seq || seq <= rp->act_seq))
+        rc = TSDB_ERR_INVALID;
+    /* an unstaged COMMIT or COLD marker in the tail would hold durable_next below the EPOCH marker forever (CR-3):
+     * the caller must cut the undurable tail before beginning the new epoch */
+    if (rc == 0 && hold_cap(rp) != UINT64_MAX && eng_test_mutant != MUT_REPLICA_EPOCH_UNSTAGED)
         rc = TSDB_ERR_INVALID;
     pthread_mutex_unlock(&rp->mu);
     if (rc)
@@ -3546,7 +3670,7 @@ int replica_promote(eng **dbp, uint64_t epoch_pos, eng **out)
         rc = TSDB_ERR_IO;
     uint64_t end = db->fno_next;
     if (rc == 0)
-        rc = fno_require(db, end); /* the epoch's segment holds it too; the bound is not left to that */
+        rc = fno_require(db, end, 0); /* the epoch's segment holds it too; the bound is not left to that */
     /* no COMMIT is waiting (ncm == 0): every file still staged was sent after its marker was applied, or for one that
      * never came, and the old leader sends nothing more */
     for (size_t i = rp->nstg; rc == 0 && i-- > 0 && eng_test_mutant != MUT_REPLICA_NO_STAGE_ORPHANS;) {
@@ -3663,11 +3787,16 @@ static int leader_marker_wait(eng *db, uint64_t last, const char *what)
 }
 
 /* The position of the marker this thread's write appended and saw committed (leader_commit, leader_drop), which the
- * publish that follows on the same thread records in the leader's RSTATE (jr_precommit, jr_commit, leader_rs_drop) */
+ * publish that follows on the same thread records in the leader's RSTATE (jr_precommit, jr_commit, leader_rs_drop).
+ * It belongs to one operation: jr_intent clears it when the next one begins, because a publish that failed past its
+ * marker leaves it set, that volume alone fails, and the thread goes on with others. A delete that matches no part
+ * appends no marker, and found the position left there: it recorded another volume's position as `done` in its own
+ * RSTATE, and once this directory was a replica again every COMMIT up to there was skipped, silently (Specular D-19;
+ * test_replica case_lead_pos_left, mutant leadposleft). */
 static __thread uint64_t lead_pos, lead_drop_pos;
-/* The engine whose next parts_commit on this thread commits lead_pos's files: armed by jr_precommit, used once. lead_pos
- * alone stays set after a publish that failed past its marker (that volume fails; the thread serves others), and a
- * flush of another volume on this thread would record its parts at that position instead of its memtable's. */
+/* The engine whose next parts_commit on this thread commits lead_pos's files: armed by jr_precommit, used once. A flush
+ * of another volume that runs on this thread before the next operation begins (above) would otherwise record its parts
+ * at that position instead of its memtable's. */
 static __thread eng *lead_armed;
 
 uint64_t jr_part_pos(eng *db)
@@ -3688,13 +3817,69 @@ uint64_t jr_part_pos(eng *db)
  * memory only: stage_ links of an earlier leadership are removed at attach (leader_links_sweep). The files of committed
  * markers of earlier leaderships (this member's own, or ones it applied as a replica) are keep_<fno>_<key>.part, kept
  * by every member with the marker's segment and served from the attach on (keep_path). */
+/* Whether a marker names this stage_ link: one that is noted, or the COLD on its way, whose links are made and whose
+ * marker is not in the log yet (lead_mu held). Two COLDs of a leadership can carry the same late part along
+ * (stage_other_needs, above): one link for both, which goes with the later one. A marker in the log without its link
+ * cannot be sent to a laggard, stops every snapshot while its segment is kept (snap_make finds no file), and is a
+ * position this member no longer holds when it is reopened as a replica. */
+static bool leader_link_used(const eng *db, uint64_t key)
+{
+    for (size_t i = 0; i < db->nlpend; i++)
+        if (db->lpend[i] == key && eng_test_mutant != MUT_LEADER_DROP_PENDING)
+            return true;
+    for (size_t i = 0; i < db->nlf; i++)
+        if (!db->lf[i].keep && db->lf[i].key == key)
+            return eng_test_mutant != MUT_LEADER_DROP_SHARED;
+    return false;
+}
+
+/* The links of a marker that was given up, but for those that another marker names */
 static void leader_links_unlink(eng *db, const uint64_t *keys, size_t n)
 {
+    pthread_mutex_lock(&db->links_mu);
     for (size_t i = 0; i < n; i++) {
         char sp[40];
+        pthread_mutex_lock(&db->lead_mu);
+        const bool used = leader_link_used(db, keys[i]);
+        pthread_mutex_unlock(&db->lead_mu);
+        if (used)
+            continue;
         stage_path(sp, sizeof sp, keys[i]);
         unlinkat(db->dirfd, sp, 0);
     }
+    pthread_mutex_unlock(&db->links_mu);
+}
+
+/* The names of the COLD that is about to make its links (NULL: noted, or given up). links_mu: a drop that found one of
+ * them without a marker has removed it before this returns, so the link made next is not the one it takes. */
+static void leader_links_pend(eng *db, const uint64_t *keys, size_t n)
+{
+    pthread_mutex_lock(&db->links_mu);
+    pthread_mutex_lock(&db->lead_mu);
+    db->lpend = keys;
+    db->nlpend = n;
+    pthread_mutex_unlock(&db->lead_mu);
+    pthread_mutex_unlock(&db->links_mu);
+}
+
+/* Links a marker's file as stage_<key>.part. A link that is there and is this very file (an earlier COLD carries the
+ * same late part) stays as it is: that marker names it, and must find it at any time and also when this one fails. Any
+ * other file under the name was left by a marker whose append failed, or by an earlier leadership. */
+static int leader_link_make(eng *db, const char *src, uint64_t key)
+{
+    char sp[40];
+    struct stat a, b;
+    stage_path(sp, sizeof sp, key);
+    if (eng_test_mutant == MUT_LEADER_RELINK)
+        unlinkat(db->dirfd, sp, 0);
+    if (linkat(db->dirfd, src, db->dirfd, sp, 0) == 0)
+        return 0;
+    if (errno != EEXIST || fstatat(db->dirfd, src, &a, AT_SYMLINK_NOFOLLOW) != 0)
+        return TSDB_ERR_IO;
+    if (fstatat(db->dirfd, sp, &b, AT_SYMLINK_NOFOLLOW) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+        return 0;
+    unlinkat(db->dirfd, sp, 0);
+    return linkat(db->dirfd, src, db->dirfd, sp, 0) == 0 ? 0 : TSDB_ERR_IO;
 }
 
 /* Room for a COMMIT's n links in db->lf, taken before its marker is appended: the note itself (leader_links_note, under
@@ -3741,6 +3926,9 @@ static void leader_links_note(eng *db, uint64_t fno, void *arg)
     for (size_t i = 0; i < ln->n; i++)
         db->lf[db->nlf++] = (struct lkfile){fno, ln->keys[i], false};
     db->rlf -= ln->n;
+    /* a COLD's: noted now, no longer pending. A drop of this very marker between the two would leave the links for good */
+    if (db->lpend == ln->keys && eng_test_mutant != MUT_LEADER_PEND_LATE)
+        db->lpend = NULL, db->nlpend = 0;
     pthread_mutex_unlock(&db->lead_mu);
 }
 
@@ -3751,6 +3939,7 @@ void leader_links_drop(eng *db, uint64_t fno_end)
     struct lkfile ents[64];
     for (;;) {
         size_t n = 0, k = 0;
+        pthread_mutex_lock(&db->links_mu);
         pthread_mutex_lock(&db->lead_mu);
         for (size_t i = 0; i < db->nlf; i++) {
             if (db->lf[i].fno < fno_end && n < 64)
@@ -3760,6 +3949,10 @@ void leader_links_drop(eng *db, uint64_t fno_end)
         }
         bool more = n == 64 && k < db->nlf;
         db->nlf = k;
+        for (size_t i = k = 0; i < n; i++) /* those that another marker names stay */
+            if (ents[i].keep || !leader_link_used(db, ents[i].key))
+                ents[k++] = ents[i];
+        n = k;
         pthread_mutex_unlock(&db->lead_mu);
         for (size_t i = 0; i < n; i++) { /* outside lead_mu, a leaf */
             char p[64];
@@ -3769,6 +3962,7 @@ void leader_links_drop(eng *db, uint64_t fno_end)
                 stage_path(p, sizeof p, ents[i].key);
             unlinkat(db->dirfd, p, 0);
         }
+        pthread_mutex_unlock(&db->links_mu);
         if (!more)
             return;
     }
@@ -3798,12 +3992,14 @@ void leader_links_sweep(eng *db, bool stages)
 }
 
 /* A file of the COMMIT marker at `pos`, by its name in the marker. Only a link this leadership noted for that very
- * marker, or a keep_ file named by that marker's position, is served: names repeat across engines in one process (the tmp counter starts at 0 at every open, a pid
- * repeats in a container), and a promoted leader keeps the replica-era segments, whose markers may name a file that a
- * COMMIT of this leadership links under the same key; serving that one would stall a replica's catch-up on a file
- * that fails its check, where NOTFOUND sends it to a snapshot (r3a2 R5). A link noted and then dropped with its
+ * marker, or a keep_ file named by that marker's position, is served: names can repeat across leaderships (a COLD's
+ * are block numbers; a COMMIT's held the pid before commit_tag, and such markers may still be in the log), and a
+ * promoted leader keeps the replica-era segments, whose markers may name a file that a marker of this leadership links
+ * under the same key; serving that one would stall a replica's catch-up on a file that fails its check, where NOTFOUND
+ * sends it to a snapshot (r3a2 R5). A link noted and then dropped with its
  * segment between the lookup and the open is ENOENT: NOTFOUND too. */
 void (*leader_test_marker_hook)(eng *db, uint64_t fno);
+void (*leader_test_after_commit_wait)(eng *db, uint64_t fno);
 
 int eng_leader_file_open(eng *db, uint64_t pos, const char *name)
 {
@@ -3837,6 +4033,18 @@ void jr_stage_abort(eng *db, struct jr_staged *st)
     memset(st, 0, sizeof *st);
 }
 
+/* 63 bits, so that a reader that takes the numbers of a part name as signed ones is right too */
+uint64_t leader_commit_tag(void)
+{
+    uint64_t t = replfile_new_rid(); /* /dev/urandom; 0: not there */
+    if (t == 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts); /* the clock differs between two leaderships where the pid does not */
+        t = (((uint64_t)ts.tv_sec << 30) ^ (uint64_t)ts.tv_nsec ^ ((uint64_t)getpid() << 40)) * 0x9e3779b97f4a7c15ull;
+    }
+    return (t >> 1) | 1;
+}
+
 int jr_stage_prepare(eng *db, part **ps, size_t n, struct jr_staged *out)
 {
     memset(out, 0, sizeof *out);
@@ -3868,21 +4076,16 @@ int jr_stage_prepare(eng *db, part **ps, size_t n, struct jr_staged *out)
             rc = TSDB_ERR_INVALID;
             break;
         }
-        snprintf(mname, sizeof mname, "p%" PRId64 "_%d_%u_0.part", p->partition, pid, cnt);
+        /* tmp_ names repeat (the pid and the counter begin anew), a marker's names must not: commit_tag */
+        snprintf(mname, sizeof mname, "p%" PRId64 "_%" PRIu64 "_%u_0.part", p->partition,
+                 eng_test_mutant == MUT_LEADER_NAME_PID ? (uint64_t)pid : db->commit_tag, cnt);
         mk_file f = {.name = mname, .name_len = (uint32_t)strlen(mname), .size = p->map_len,
                      .xxh64 = xxh64(p->map, p->map_len, 0), .header_check = p->index_hash};
         len += mk_file_put(files + len, &f);
         rc = jr->ship(jr->ctx, db, p->pending, mname, p->map_len);
         keys[i] = stage_key(mname);
-        if (rc == 0 && eng_test_mutant != MUT_LEADER_NO_HARDLINK) {
-            char sp[40];
-            stage_path(sp, sizeof sp, keys[i]);
-            unlinkat(db->dirfd, sp, 0); /* left by a marker whose append failed, or an earlier leadership */
-            if (linkat(db->dirfd, p->pending, db->dirfd, sp, 0) != 0)
-                rc = TSDB_ERR_IO;
-            else
-                linked = i + 1;
-        }
+        if (rc == 0 && eng_test_mutant != MUT_LEADER_NO_HARDLINK && (rc = leader_link_make(db, p->pending, keys[i])) == 0)
+            linked = i + 1;
     }
     if (jr->ship_wait) {
         int wr = jr->ship_wait(jr->ctx, db, rc != 0);
@@ -3981,7 +4184,14 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
         if (has_sess)
             sess_tab_pin_cancel(db->sess);
         free(sessions);
-        return rc; /* the marker may be in the log (a failed sync): the engine is failed by the WAL's own rules */
+        if (!fno)
+            return leader_unappended(rc); /* no marker in the log: definitely not applied */
+        if (eng_test_mutant == MUT_LEADER_COMMIT_SYNC_RC) /* planted: raw code on failed sync */
+            return rc;
+        if (atomic_load(&db->lead_deposed))
+            return TSDB_ERR_INDETERMINATE; /* deposed: next leader's log decides */
+        /* the marker's bytes were handed to replicas before fdatasync: outcome is unknown (D12) */
+        return leader_marked(db, rc, "a COMMIT marker was appended but its WAL sync failed");
     }
     if (has_sess) {
         if (fno)
@@ -4002,7 +4212,11 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
         sess_tab_unpin(db->sess, fno);
     }
     free(sessions);
+    if (rc == 0) /* published now, answered by leader_answer */
+        leader_owe(db, fno);
     lead_pos = rc == 0 ? fno : 0;
+    if (rc == 0 && leader_test_after_commit_wait)
+        leader_test_after_commit_wait(db, fno);
     return rc;
 }
 
@@ -4017,34 +4231,34 @@ int jr_cold_ex(eng *db, mk *m, const char *const *src, size_t n, uint64_t *pos, 
     if (!jr || db->rp || !m || m->type != MK_COLD || n != m->u.cold.nfiles || n > MK_FILES_MAX || (n && !src))
         return TSDB_ERR_INVALID;
     uint64_t *keys = calloc(n ? n : 1, sizeof *keys);
+    size_t nkeys = 0;
     if (!keys)
         return TSDB_ERR_NOMEM;
     int rc = 0;
-    size_t fp = 0, linked = 0;
-    for (size_t i = 0; i < n && rc == 0; i++) {
-        mk_file f;
-        char mname[64];
-        if (!mk_cold_file_next(&m->u.cold, &fp, &f) || f.name_len == 0 || f.name_len >= sizeof mname || !src[i]) {
-            rc = TSDB_ERR_INVALID;
+    mk_file f;
+    char mname[64];
+    size_t fp = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!mk_cold_file_next(&m->u.cold, &fp, &f) || f.name_len == 0 || f.name_len >= sizeof mname || !src[i])
             break;
-        }
-        memcpy(mname, f.name, f.name_len);
-        mname[f.name_len] = '\0';
-        if (!part_file_name(mname) && !ec_file_name(mname)) {
-            rc = TSDB_ERR_INVALID; /* a replica stages neither (replica_stage) */
-            break;
-        }
-        rc = jr->ship(jr->ctx, db, src[i], mname, f.size);
+        snprintf(mname, sizeof mname, "%.*s", (int)f.name_len, f.name);
+        if (!part_file_name(mname) && !ec_file_name(mname))
+            break; /* a replica stages neither (replica_stage) */
         keys[i] = stage_key(mname);
-        if (rc == 0) { /* served to a replica that missed it, and found by this member reopened as one (as a COMMIT's) */
-            char sp[40];
-            stage_path(sp, sizeof sp, keys[i]);
-            unlinkat(db->dirfd, sp, 0);
-            if (linkat(db->dirfd, src[i], db->dirfd, sp, 0) != 0)
-                rc = TSDB_ERR_IO;
-            else
-                linked = i + 1;
-        }
+        nkeys++;
+    }
+    if (nkeys < n) {
+        free(keys);
+        return TSDB_ERR_INVALID;
+    }
+    leader_links_pend(db, keys, n); /* from here on a drop leaves these links alone */
+    fp = 0;
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        (void)mk_cold_file_next(&m->u.cold, &fp, &f);
+        snprintf(mname, sizeof mname, "%.*s", (int)f.name_len, f.name);
+        rc = jr->ship(jr->ctx, db, src[i], mname, f.size);
+        if (rc == 0) /* served to a replica that missed it, and found by this member reopened as one (as a COMMIT's) */
+            rc = leader_link_make(db, src[i], keys[i]);
     }
     if (jr->ship_wait) {
         int wr = jr->ship_wait(jr->ctx, db, rc != 0);
@@ -4056,7 +4270,8 @@ int jr_cold_ex(eng *db, mk *m, const char *const *src, size_t n, uint64_t *pos, 
     if (rc == 0)
         rc = leader_links_reserve(db, n);
     if (rc) {
-        leader_links_unlink(db, keys, linked);
+        leader_links_pend(db, NULL, 0);
+        leader_links_unlink(db, keys, n); /* those not made are not there; one that lost its marker meanwhile goes too */
         free(keys);
         return rc;
     }
@@ -4069,6 +4284,7 @@ int jr_cold_ex(eng *db, mk *m, const char *const *src, size_t n, uint64_t *pos, 
     uint64_t fno = 0, lst = 0;
     struct lnote ln = {keys, n};
     rc = wal_markers_mk_at(db, m, 1, &fno, &lst, leader_links_note, &ln);
+    leader_links_pend(db, NULL, 0); /* given up (a noted one is not pending any more) */
     if (appended_fno)
         *appended_fno = fno;
     if (fno && leader_test_marker_hook)
@@ -4078,8 +4294,13 @@ int jr_cold_ex(eng *db, mk *m, const char *const *src, size_t n, uint64_t *pos, 
         leader_links_unlink(db, keys, n); /* no marker names them */
     }
     free(keys);
-    if (rc)
-        return rc; /* the marker may be in the log (a failed sync): the engine is failed by the WAL's own rules */
+    if (rc) {
+        if (!fno)
+            return leader_unappended(rc);
+        if (atomic_load(&db->lead_deposed))
+            return TSDB_ERR_INDETERMINATE;
+        return leader_marked(db, rc, "a COLD marker was appended but its WAL sync failed");
+    }
     rc = leader_marker_wait(db, fno, "a COLD marker was appended but its commit point did not come");
     if (rc == 0)
         *pos = fno;
@@ -4101,6 +4322,9 @@ int jr_cold_precommit(eng *db, uint64_t pos, int64_t key)
     return rs_save(db, rs);
 }
 
+static uint64_t leader_lkq_drain_locked(eng *db, const struct rstate *rs, uint64_t *end_out);
+static void lead_replay_note(eng *db, uint64_t seq, uint64_t fno_end);
+
 int jr_cold_commit(eng *db, uint64_t pos)
 {
     struct rstate *rs = db->lrs;
@@ -4109,7 +4333,21 @@ int jr_cold_commit(eng *db, uint64_t pos)
     rs->done = MAX(rs->done, pos);
     rs->cold_pos = 0;
     rs->cold_key = 0;
-    return rs_save(db, rs); /* fails the engine on error: reopened as a replica it would carry the COLD out again */
+    uint64_t kend = 0;
+    uint64_t kseq = eng_test_mutant != MUT_LEADER_KEPT_NOSAVE ? leader_lkq_drain_locked(db, rs, &kend) : 0;
+    if (kseq > rs->kept) {
+        rs->kept = kseq;
+        if (eng_test_mutant == MUT_REPLAY_START_UNSAVED)
+            lead_replay_note(db, kseq, kend);
+        if (replica_test_kept_hook)
+            replica_test_kept_hook(db);
+    } else {
+        kend = 0;
+    }
+    int rc = rs_save(db, rs); /* fails the engine on error: reopened as a replica it would carry the COLD out again */
+    if (rc == 0 && kend && eng_test_mutant != MUT_REPLAY_START_UNSAVED)
+        lead_replay_note(db, kseq, kend);
+    return rc;
 }
 
 int jr_cold_pending(eng *db, uint64_t *pos, int64_t *key)
@@ -4142,11 +4380,22 @@ static int leader_drop(eng *db, int64_t ts)
         return leader_unappended(nrc);
     /* eng_drop_before holds flush_lock until the retire (planted MUT_LEADER_DROP_UNHELD: it does not, as before) */
     int rc = eng_test_mutant == MUT_LEADER_DROP_UNHELD ? mt_flush_ex(db, &m, &fno) : mt_flush_held(db, &m, &fno);
-    if (rc)
-        return fno ? rc : leader_unappended(rc); /* no marker in the log: definitely not applied */
+    if (rc) {
+        if (!fno)
+            return leader_unappended(rc); /* no marker in the log: definitely not applied */
+        if (eng_test_mutant == MUT_LEADER_DROP_FLUSH_RC) /* planted: raw code, no fail-stop */
+            return rc;
+        if (atomic_load(&db->lead_deposed))
+            return TSDB_ERR_INDETERMINATE; /* deposed: next leader's log decides */
+        /* DROP marker entered the log (and mt_flush_do_inner synced/shipped it even after a flush write failure):
+         * replicas may carry out the drop, so fail-stop and answer outcome unknown. */
+        return leader_marked(db, rc, "a flush or WAL sync failed after a DROP marker was logged");
+    }
     if (fno == 0) /* a backstop: never retire without the marker */
         return TSDB_ERR_IO;
     rc = leader_marker_wait(db, fno, "a DROP marker was appended but its commit point did not come");
+    if (rc == 0)
+        leader_owe(db, fno);
     lead_drop_pos = rc == 0 ? fno : 0;
     return rc;
 }
@@ -4193,7 +4442,12 @@ int jr_markers(eng *db, const mk *m, size_t n, const char *what)
         return rc;
     if (eng_test_mutant == MUT_LEADER_DICT_EARLY) /* planted: the record goes to the file before the commit point */
         return 0;
-    return leader_marker_wait(db, last, what);
+    rc = leader_marker_wait(db, last, what);
+    /* The caller writes the record now and lets go of its lock; its client's answer waits after that (leader_answer).
+     * A CLASS marker is no client's: the write that made it has a later position of its own. */
+    if (rc == 0 && m[0].type != MK_CLASS)
+        leader_owe(db, last);
+    return rc;
 }
 
 static int jr_dict(eng *db, uint16_t type, uint32_t id, const char *name, size_t len, int vtype, uint8_t flags)
@@ -4251,6 +4505,8 @@ int jr_session(eng *db, const uint8_t session[16], uint64_t seq)
         if (db->sess)
             sess_tab_pin(db->sess, last);
         rc = leader_marker_wait(db, last, what);
+        if (rc == 0)
+            leader_owe(db, last);
         if (db->sess) {
             if (rc == 0)
                 sess_tab_commit_pin(db->sess, last, session, seq);
@@ -4289,8 +4545,27 @@ static int leader_retention(eng *db, const struct jr_ret_arg *ra)
     return jr_markers(db, &m, 1, "a RETENTION marker was appended but its commit point did not come");
 }
 
+int leader_outcome(eng *db, bool worked, int rc)
+{
+    const bool unknown = worked && rc == TSDB_ERR_IO && eng_jr(db) && eng_check(db) != 0;
+    if (unknown && eng_test_mutant != MUT_LEADER_MARKED_RC)
+        rc = TSDB_ERR_INDETERMINATE;
+    return leader_answer(db, rc);
+}
+
+int leader_marked(eng *db, int rc, const char *what)
+{
+    if (rc == 0 || !eng_jr(db))
+        return rc;
+    if (eng_test_mutant != MUT_LEADER_MARKED_GOES_ON)
+        eng_fail(db, what, rc == TSDB_ERR_NOMEM ? ENOMEM : rc == TSDB_ERR_ABANDONED ? ECANCELED : EIO);
+    return eng_test_mutant == MUT_LEADER_MARKED_RC ? rc : TSDB_ERR_INDETERMINATE;
+}
+
 int jr_intent(eng *db, enum jr_kind kind, const void *arg)
 {
+    if (kind == JR_COMMIT && eng_test_mutant != MUT_LEADER_POS_LEFT)
+        lead_pos = 0; /* what an earlier operation of this thread left; before anything that returns */
     if (!eng_jr(db))
         return 0;
     switch (kind) {
@@ -4310,8 +4585,8 @@ int jr_intent(eng *db, enum jr_kind kind, const void *arg)
  * log skips them; a leader publishes its own markers' effects without applying them, and records them the same way:
  * `doing` (the position and the first block) before parts_commit, `done` after it, a DROP with its `drops` entry after
  * its retire. Reopened as a replica (eng_open_replica on the same directory), the deposed leader then skips every
- * marker it published (its parts are listed: there are no staged files to apply them from) and settles one whose
- * publish a crash interrupted by its first block (rs_committed), as a replica does. All writes under publish_lock. */
+ * marker it published (its parts are listed: there are no staged files to apply them from), and the open has settled one
+ * whose publish a crash interrupted (rs_settle_doing), as for a replica. All writes under publish_lock. */
 /* A leader's replay start (D17) is the first position any open of its directory may replay. A writer's open skips the
  * segments up to RSTATE's `kept`, but the same directory reopened as a replica (a failover: cvol, demote) replays a
  * kept segment whose last position lies above its REPL floor (replica_open_log: a new leader may still cut there), and
@@ -4324,22 +4599,33 @@ static void lead_replay_raise(eng *db, uint64_t end)
     }
 }
 
+static void lead_kept_seq_raise(eng *db, uint64_t seq)
+{
+    uint64_t cur = atomic_load(&db->lead_kept_seq);
+    while (cur < seq && !atomic_compare_exchange_weak(&db->lead_kept_seq, &cur, seq)) {
+    }
+}
+
 static void lrq_pop_locked(eng *db)
 {
-    uint64_t floor = atomic_load(&db->lead_saved), hi = 0;
+    uint64_t floor = atomic_load(&db->lead_saved), hi = 0, hi_seq = 0;
     size_t k = 0;
     for (size_t i = 0; i < db->nlrq; i++) {
-        if (db->lrq[i] - 1 <= floor || eng_test_mutant == MUT_REPLAY_LEAD_NOFLOOR)
-            hi = MAX(hi, db->lrq[i]);
-        else
+        if (db->lrq[i].fno_end - 1 <= floor || eng_test_mutant == MUT_REPLAY_LEAD_NOFLOOR) {
+            hi = MAX(hi, db->lrq[i].fno_end);
+            hi_seq = MAX(hi_seq, db->lrq[i].seq);
+        } else {
             db->lrq[k++] = db->lrq[i];
+        }
     }
     db->nlrq = k;
     if (hi)
         lead_replay_raise(db, hi);
+    if (hi_seq)
+        lead_kept_seq_raise(db, hi_seq);
 }
 
-static void lead_replay_note(eng *db, uint64_t fno_end)
+static void lead_replay_note(eng *db, uint64_t seq, uint64_t fno_end)
 {
     if (!fno_end)
         return;
@@ -4354,7 +4640,7 @@ static void lead_replay_note(eng *db, uint64_t fno_end)
         db->lrq = p;
         db->caplrq = c;
     }
-    db->lrq[db->nlrq++] = fno_end;
+    db->lrq[db->nlrq++] = (struct lrq_ent){seq, fno_end};
     lrq_pop_locked(db); /* lead_saved is stored before leader_replay_floor takes lrq_mu: one of the two sees both */
     pthread_mutex_unlock(&db->lrq_mu);
 }
@@ -4384,9 +4670,69 @@ int leader_rs_open(eng *db)
     pthread_mutex_lock(&db->flush_lock);
     for (size_t i = 0; i < db->nlk; i++)
         if (db->lk[i].seq <= rs->kept && eng_test_mutant != MUT_REPLAY_OPEN_NONE)
-            lead_replay_note(db, db->lk[i].fno_end);
+            lead_replay_note(db, db->lk[i].seq, db->lk[i].fno_end);
     pthread_mutex_unlock(&db->flush_lock);
     return 0;
+}
+
+/* Lowest log position of an unpublished COMMIT or COLD marker of this leadership (publish_lock held; 0: none).
+ * Every MK_COMMIT (leader_commit) and MK_COLD (jr_cold_ex) notes its files in db->lf with keep=false under buf_lock
+ * before its WAL segment can be sealed, and raises rs->done under publish_lock once published. */
+static uint64_t leader_unpub_min_locked(eng *db, const struct rstate *rs)
+{
+    if (eng_test_mutant == MUT_LEADER_KEPT_UNPUB)
+        return 0; /* planted: ignores unpublished COMMIT/COLD markers */
+    uint64_t lo = 0;
+    pthread_mutex_lock(&db->lead_mu);
+    for (size_t i = 0; i < db->nlf; i++)
+        if (!db->lf[i].keep && db->lf[i].fno > rs->done && (!lo || db->lf[i].fno < lo))
+            lo = db->lf[i].fno;
+    pthread_mutex_unlock(&db->lead_mu);
+    if (rs->doing_pos > rs->done && (!lo || rs->doing_pos < lo))
+        lo = rs->doing_pos;
+    if (rs->cold_pos > rs->done && (!lo || rs->cold_pos < lo))
+        lo = rs->cold_pos;
+    return lo;
+}
+
+static uint64_t leader_kept_pin_locked(eng *db, const struct rstate *rs)
+{
+    uint64_t pin = leader_unpub_min_locked(db, rs);
+    uint64_t lpin = atomic_load_explicit(&db->lead_lossy_pin, memory_order_acquire);
+    if (lpin && (!pin || lpin < pin))
+        pin = lpin;
+    return pin;
+}
+
+/* Drains deferred flushed segments in db->lkq whose end lies strictly below any active publish/lossy pin
+ * (publish_lock held). Returns the highest unblocked segment seq (0: none) and its fno_end in *end_out. */
+static uint64_t leader_lkq_drain_locked(eng *db, const struct rstate *rs, uint64_t *end_out)
+{
+    uint64_t pin = leader_kept_pin_locked(db, rs);
+    size_t n = 0;
+    uint64_t seq = 0, end = 0;
+    while (n < db->nlkq && (!pin || db->lkq[n].fno_end <= pin)) {
+        seq = db->lkq[n].seq;
+        end = db->lkq[n].fno_end;
+        n++;
+    }
+    if (n) {
+        memmove(db->lkq, db->lkq + n, (db->nlkq - n) * sizeof *db->lkq);
+        db->nlkq -= n;
+    }
+    *end_out = end;
+    return seq;
+}
+
+uint64_t leader_unpub_pin(eng *db)
+{
+    struct rstate *rs = db->lrs;
+    if (!rs)
+        return 0;
+    pthread_mutex_lock(&db->publish_lock);
+    uint64_t pin = leader_unpub_min_locked(db, rs);
+    pthread_mutex_unlock(&db->publish_lock);
+    return pin;
 }
 
 int leader_rs_kept(eng *db, uint64_t seq, uint64_t fno_end)
@@ -4397,14 +4743,40 @@ int leader_rs_kept(eng *db, uint64_t seq, uint64_t fno_end)
     pthread_mutex_lock(&db->publish_lock); /* RSTATE's other writers (jr_precommit, jr_commit, leader_rs_drop) hold it */
     int rc = 0;
     if (seq > rs->kept) {
-        rs->kept = seq;
-        if (eng_test_mutant == MUT_REPLAY_START_UNSAVED) /* planted: told before the save is durable */
-            lead_replay_note(db, fno_end);
-        if (replica_test_kept_hook)
-            replica_test_kept_hook(db);
-        rc = rs_save(db, rs);
-        if (rc == 0 && eng_test_mutant != MUT_REPLAY_START_UNSAVED) /* a writer's open replays from the segment above */
-            lead_replay_note(db, fno_end);
+        uint64_t pin = leader_kept_pin_locked(db, rs);
+        uint64_t kseq = 0, kend = 0;
+        if (!pin || fno_end <= pin) {
+            /* This segment and every earlier deferred one lie below all active pins (flushes go in segment order). */
+            db->nlkq = 0;
+            kseq = seq;
+            kend = fno_end;
+        } else {
+            /* Blocked by an unpublished COMMIT/COLD or MK_LOSSY pin: drain any strictly earlier unblocked segments
+             * and defer (seq, fno_end) until the publish finishes (jr_commit / jr_cold_commit / later flush). */
+            kseq = leader_lkq_drain_locked(db, rs, &kend);
+            if (db->nlkq == db->caplkq) {
+                size_t c = db->caplkq ? db->caplkq * 2 : 8;
+                void *p = realloc(db->lkq, c * sizeof *db->lkq);
+                if (p) {
+                    db->lkq = p;
+                    db->caplkq = c;
+                }
+                /* realloc failure is safe: kept stays lower (never higher), an open replays the segment, and
+                 * lk_unlink_upto still pins the segment while any unpublished COMMIT/COLD lies in it. */
+            }
+            if (db->nlkq < db->caplkq)
+                db->lkq[db->nlkq++] = (struct lkept){seq, fno_end};
+        }
+        if (kseq > rs->kept) {
+            rs->kept = kseq;
+            if (eng_test_mutant == MUT_REPLAY_START_UNSAVED) /* planted: told before the save is durable */
+                lead_replay_note(db, kseq, kend);
+            if (replica_test_kept_hook)
+                replica_test_kept_hook(db);
+            rc = rs_save(db, rs);
+            if (rc == 0 && eng_test_mutant != MUT_REPLAY_START_UNSAVED) /* a writer's open replays from the segment above */
+                lead_replay_note(db, kseq, kend);
+        }
     }
     pthread_mutex_unlock(&db->publish_lock);
     return rc;
@@ -4467,7 +4839,20 @@ void jr_commit(eng *db, enum jr_kind kind, const void *arg)
         return;
     rs->done = MAX(rs->done, pos);
     rs->doing_pos = rs->doing_b0 = rs->doing_n = 0;
-    rs_save(db, rs); /* fails the engine on error: a replica reopened from here would apply the COMMIT again */
+    uint64_t kend = 0;
+    uint64_t kseq = eng_test_mutant != MUT_LEADER_KEPT_NOSAVE ? leader_lkq_drain_locked(db, rs, &kend) : 0;
+    if (kseq > rs->kept) {
+        rs->kept = kseq;
+        if (eng_test_mutant == MUT_REPLAY_START_UNSAVED)
+            lead_replay_note(db, kseq, kend);
+        if (replica_test_kept_hook)
+            replica_test_kept_hook(db);
+    } else {
+        kend = 0;
+    }
+    int rc = rs_save(db, rs); /* fails the engine on error: a replica reopened from here would apply the COMMIT again */
+    if (rc == 0 && kend && eng_test_mutant != MUT_REPLAY_START_UNSAVED)
+        lead_replay_note(db, kseq, kend);
 }
 
 int leader_rs_drop(eng *db, int64_t ts)
@@ -4553,6 +4938,8 @@ uint64_t replica_replay_start(eng *db)
 
 uint64_t replica_kept_seq(eng *db) { return db->rp ? atomic_load(&db->rp->kept_saved) : 0; }
 
+uint64_t leader_kept_seq(eng *db) { return atomic_load(&db->lead_kept_seq); }
+
 bool replica_test_mu_free(eng *db)
 {
     if (!db->rp || pthread_mutex_trylock(&db->rp->mu) != 0)
@@ -4597,4 +4984,145 @@ size_t replica_test_ndrops(eng *db)
     size_t n = rp->rs.ndrops;
     pthread_mutex_unlock(&rp->mu);
     return n;
+}
+
+int replica_disk_log_end(const char *vdir, const struct replfile_state *st, uint64_t *pos_out, uint64_t *epoch_out)
+{
+    *pos_out = 0;
+    *epoch_out = 0;
+    if (!st)
+        return 0;
+    if (st->unsure)
+        return TSDB_ERR_CORRUPT;
+    int dfd = open(vdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0)
+        return errno == ENOENT ? 0 : TSDB_ERR_IO;
+    DIR *d = dir_open_own(dfd);
+    if (!d) {
+        close(dfd);
+        return TSDB_ERR_IO;
+    }
+    wal_seg *segs = NULL;
+    size_t nseg = 0, cap = 0;
+    int rc = 0;
+    struct dirent *e;
+    for (errno = 0; (e = readdir(d)); errno = 0) {
+        uint64_t seq;
+        int consumed = 0;
+        if (!wal_file_name(e->d_name) || sscanf(e->d_name, "wal_%" SCNx64 ".log%n", &seq, &consumed) != 1 ||
+            e->d_name[consumed])
+            continue;
+        if (nseg == cap) {
+            size_t nc = cap ? cap * 2 : 16;
+            wal_seg *s = realloc(segs, nc * sizeof *s);
+            if (!s) {
+                rc = TSDB_ERR_NOMEM;
+                break;
+            }
+            segs = s;
+            cap = nc;
+        }
+        memset(&segs[nseg], 0, sizeof segs[nseg]);
+        segs[nseg].seq = seq;
+        snprintf(segs[nseg].name, sizeof segs[nseg].name, "%s", e->d_name);
+        nseg++;
+    }
+    if (rc == 0 && errno != 0)
+        rc = TSDB_ERR_IO;
+    closedir(d);
+    if (rc == 0 && nseg > 1)
+        qsort(segs, nseg, sizeof *segs, cmp_seg);
+
+    struct repl_epoch *seg_ep = NULL;
+    uint32_t nseg_ep = 0, seg_ep_cap = 0;
+    uint64_t last_ep = 0, prev_end = 0, wal_end = 0;
+
+    for (size_t k = 0; k < nseg && rc == 0; k++) {
+        uint8_t *buf = NULL;
+        size_t len = 0;
+        rc = read_file(dfd, segs[k].name, &buf, &len);
+        if (rc != 0)
+            break;
+        size_t pos = 0, rec;
+        uint64_t seg_first = 0, seg_end = 0;
+        wal_rec wr;
+        while ((rec = wal_record(buf + pos, len - pos, segs[k].seq, pos, &wr)) != 0) {
+            if (wr.fno >= FNO_BOUND_MAX || wr.span >= FNO_BOUND_MAX - wr.fno || wr.fno < seg_end) {
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
+            if (!seg_first)
+                seg_first = wr.fno;
+            seg_end = wr.fno + wr.span;
+            pos += rec;
+        }
+        if (rc == 0 && pos < len) {
+            if (k + 1 < nseg || wal_valid_after(buf, len, pos, segs[k].seq, 0))
+                rc = TSDB_ERR_CORRUPT;
+        }
+        free(buf);
+        if (rc != 0)
+            break;
+        if (seg_first) {
+            if (prev_end && seg_first < prev_end) {
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
+            prev_end = seg_end;
+            if (seg_end - 1 > wal_end)
+                wal_end = seg_end - 1;
+            uint64_t ep = segs[k].seq >> 40;
+            if (ep && ep > last_ep) {
+                if (nseg_ep == seg_ep_cap) {
+                    uint32_t nc = seg_ep_cap ? seg_ep_cap * 2 : 8;
+                    struct repl_epoch *p = realloc(seg_ep, nc * sizeof *p);
+                    if (!p) {
+                        rc = TSDB_ERR_NOMEM;
+                        break;
+                    }
+                    seg_ep = p;
+                    seg_ep_cap = nc;
+                }
+                seg_ep[nseg_ep++] = (struct repl_epoch){.epoch = ep, .start = seg_first};
+                last_ep = ep;
+            }
+        }
+    }
+    free(segs);
+    uint64_t fno_next = 0;
+    bool fno_torn = false;
+    int frc = rc == 0 ? fno_peek(dfd, &fno_next, &fno_torn) : 0;
+    (void)fno_torn;
+    close(dfd);
+
+    if (rc == 0 && frc == TSDB_ERR_IO)
+        rc = TSDB_ERR_IO;
+    if (rc == 0 && wal_end > 0 && wal_end < st->floor)
+        rc = TSDB_ERR_CORRUPT;
+    if (rc == 0) {
+        uint64_t log_end = MAX(st->floor, wal_end);
+        /* Match replica_open_log: when FNO is readable and proves the log once passed log_end, WAL records were lost
+         * or truncated and the true end is unknown. Corrupt/missing FNO alone is tolerated when WAL + REPL are intact
+         * (e.g. corrupt FNO that triggered the refused open, test_cluster snaprefused). */
+        if (frc == 0 && (fno_next >= FNO_BOUND_MAX || (fno_next > 0 && fno_next - 1 > log_end)))
+            rc = TSDB_ERR_CORRUPT;
+    }
+    if (rc == 0) {
+        uint64_t log_end = MAX(st->floor, wal_end);
+        struct repl_epoch *hist = NULL;
+        uint32_t nhist = 0;
+        rc = replfile_history(st, seg_ep, nseg_ep, log_end, &hist, &nhist);
+        if (rc == 0) {
+            uint64_t ep = 0;
+            for (uint32_t i = 0; i < nhist && hist[i].start <= log_end; i++)
+                ep = hist[i].epoch;
+            if (log_end > 0 && ep == 0)
+                rc = TSDB_ERR_CORRUPT;
+            else
+                *pos_out = log_end, *epoch_out = ep;
+        }
+        free(hist);
+    }
+    free(seg_ep);
+    return rc;
 }

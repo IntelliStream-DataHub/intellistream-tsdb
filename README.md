@@ -50,6 +50,15 @@ performance optimizations for different CPU architectures.
   year of data reads about 10 hours of it.
 - Downsample a series to N points that keep its shape, for charts: the peaks
   and dips stay (LTTB), and every point returned is a real stored point.
+- Get a value at regular times from readings that came at irregular ones
+  (resampling): the previous reading, the nearest, or a line or smooth curve
+  between them. Where there is nothing to go on, the answer is "no value".
+- Get the first and last value of each bucket: candles for charts, or how much
+  a meter counted in each hour.
+- Keep only the readings in a range of values ("above 80", "without the -999
+  dropouts"), for raw points and for summaries.
+- Follow every write as it happens with the change feed, to keep a copy
+  elsewhere or to react to new readings ([docs/feed.md](docs/feed.md)).
 - Besides count, sum, min, max and average, each bucket tells how much the
   values spread: the range (max - min) and the standard deviation and
   variance. They stay exact for a sensor with a large offset and a small
@@ -397,6 +406,9 @@ build/tsdb /data/sensors query pump7.flow 2024-01-01 2024-01-02 avg 5m
 build/tsdb /data/sensors query pump7.flow now-1h now raw --desc --limit 10
 build/tsdb /data/sensors query pump7.flow 2024-01-01 2025-01-01 avg 1h --desc --limit 10   # the last 10 hours
 build/tsdb /data/sensors query pump7.flow 2024-01-01 2025-01-01 lttb 1000   # 1000 points for a chart
+build/tsdb /data/sensors query pump7.flow 2024-01-01 2024-01-02 resample 10s --method linear --max-gap 5m   # a value every 10 s
+build/tsdb /data/sensors query pump7.flow 2024-01-01 2024-01-02 ohlc 1h      # first, highest, lowest and last per hour
+build/tsdb /data/sensors query pump7.temp 2024-01-01 2024-02-01 count 1d --min 80   # readings of 80 and more per day
 build/tsdb /data/sensors query pump7.flow 2024-01-01 2025-01-01 all 1mo --tz Europe/Oslo
 build/tsdb /data/sensors query pump7.temp 2024-01-01 2024-02-01 twa 1d --linear --max-gap 10m
 build/tsdb /data/sensors latest pump7.flow pump7.temp          # the newest row of each series
@@ -682,6 +694,13 @@ make jepsen        # crash tests: kill -9, power loss, pauses, disk errors
 make test-clients  # the Rust, Python and Java clients (needs cargo, python3, mvn)
 make integration-tests  # tsdbd, the CLI and all four clients end to end, both server backends (same tools)
 ```
+
+Two more tools look for the bugs that ordinary tests miss:
+
+- **Jepsen-style tests**, modelled on [Jepsen](https://jepsen.io): they crash real servers, cut the power and the
+  network, and then check that every write tsdb confirmed is still there and correct.
+- **[Specular](https://github.com/specular-org/Specular)**: it builds a TLA+ model of our cluster code and searches
+  that model for a rare order of events that would break it.
 
 ## License
 

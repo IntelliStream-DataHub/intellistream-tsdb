@@ -614,6 +614,7 @@ def main():
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            why = r0.stderr.strip()  # podman's own words: a machine that cannot start containers looks like our fault
             if r0.returncode == 0:
                 container_name = cname0
                 for _ in range(100):
@@ -659,6 +660,7 @@ def main():
                         stderr=subprocess.PIPE,
                         text=True,
                     )
+                    why = r.stderr.strip() or why
                     if r.returncode == 0:
                         time.sleep(0.4)
                         if podman_is_running(cname):
@@ -667,7 +669,8 @@ def main():
                             break
                         subprocess.run(["podman", "rm", "-f", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if not prom_port:
-                print("soak_alerts: FAIL: could not start Prometheus container", file=sys.stderr)
+                print(f"soak_alerts: FAIL: could not start Prometheus container: {why[-1200:] or 'it started and ended'}",
+                      file=sys.stderr)
                 sys.exit(1)
         else:
             port_file = os.path.join(prom_dir, "port")

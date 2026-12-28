@@ -62,6 +62,8 @@ void tsdb_test_replay_start_log(void); /* the engine's mutant replaystartlog, pl
 /* tests: plants mutant replicadropsfiles (a replica removes an applied COMMIT's files at once, and a deposed leader its
  * own, so a member promoted later cannot serve them); TSDB_REPLD_MUTANT=replicadropsfiles in tsdbd */
 void tsdb_test_replica_drops_files(void);
+/* tests: plants mutant epochunstaged (replica_epoch_begin accepts a log with an unstaged COMMIT/COLD marker, CR-3) */
+void tsdb_test_replica_epoch_unstaged(void);
 /* Cuts the log after position `last` (a record end, or 0): the segment that holds it is truncated there, later
  * segments are removed, the cut is durable before it returns. TSDB_ERR_CORRUPT (nothing changed) when `last` is below
  * the applied end (the core never asks: damage or a bug) or is not a record end. */
@@ -100,17 +102,30 @@ extern void (*replica_test_sync_hook)(struct eng *db); /* test hook: between a s
 enum { RH_COMMIT_FLUSHED, RH_COMMIT_OPEN, RH_COMMIT_PREPARED, RH_DROP, RH_CLASS, RH_ROWS_HELD, RH_ROWS_YIELD,
        RH_ROWS_SPLIT, RH_DROP_SAVED, RH_DROP_RETIRED };
 extern int (*replica_test_apply_hook)(struct eng *db, int at);
+/* test hook: a stager's file has its stage_ name and is not recorded yet; stage_mu held, rp->mu free (a hook of its
+ * own: stagers run beside the applier, on other threads) */
+extern void (*replica_test_stage_hook)(struct eng *db);
 extern void (*leader_test_marker_hook)(struct eng *db, uint64_t fno); /* test hook: a COMMIT's marker appended and
                                                                          * synced, before leader_commit goes on */
+extern void (*leader_test_after_commit_wait)(struct eng *db, uint64_t fno); /* test hook: COMMIT committed, before publish_lock */
 int replica_read(struct eng *db, uint64_t from, uint8_t **buf, size_t *len, size_t cap, uint64_t *seq, uint64_t *off,
                  uint64_t *last);
 /* First position currently retained in db's WAL segments (0 if none), from the in-memory segment index without
  * directory scans. Returns 0 on success, -1 if the index is unavailable (caller should fall back to scanning disk). */
 int replica_log_start(struct eng *db, uint64_t *first);
 /* Epoch history (epoch, first fno) and first retained position from db's in-memory WAL segment index (0 syscalls).
- * Writes at most max_h entries to epochs[]/starts[]. Returns 0 on success, -1 if fallback to disk scan is needed. */
+ * Writes at most max_h entries to epochs[]/starts[], the oldest; *nh is how many epochs the log has, also when that is
+ * more (the caller comes again with room for them). Returns 0 on success, -1 if fallback to disk scan is needed. */
 int replica_log_epochs(struct eng *db, uint64_t *epochs, uint64_t *starts, uint32_t max_h, uint32_t *nh,
                        uint64_t *first);
+
+struct replfile_state;
+/* Scan a closed/unopened replica directory `vdir` using its on-disk REPL state `st` and WAL segments to recover the
+ * durable log end (*pos_out) and the epoch of that position (*epoch_out), without opening the engine or touching
+ * FNO/parts (used when a volume is refused at open due to a corrupt part/FNO so a snapshot install under the same rid
+ * never replaces a log with an older copy; design-cluster.md 8.1, CR-4). Returns 0 on success, TSDB_ERR_CORRUPT if
+ * REPL is unsure or WAL segments are damaged/inconsistent, TSDB_ERR_IO / TSDB_ERR_NOMEM on I/O or allocation error. */
+int replica_disk_log_end(const char *vdir, const struct replfile_state *st, uint64_t *pos_out, uint64_t *epoch_out);
 
 /* Promotion (design-cluster.md 6.2): the new leader appends its EPOCH marker (epoch >= 1: the segment epoch << 40, above
  * every segment of the log; its position is *pos) after the log it holds, tail included; the driver ships the log and

@@ -36,7 +36,7 @@ int chunksrv_mutant_parse(const char *name)
 {
     static const char *const names[] = {"none", "chunknofence", "chunkselfraise", "putokearly", "nocellcheck",
                                         "storeforeign", "nometacheck", "sumsonly", "noreqcheck", "noopmatch",
-                                        "norespcheck"};
+                                        "norespcheck", "nogiveup", "listnograce"};
     for (int i = 0; i < (int)(sizeof names / sizeof *names); i++)
         if (strcmp(name, names[i]) == 0)
             return i;
@@ -3556,10 +3556,28 @@ static void pend_unref(struct chunksrv *cs, struct cs_pend *q)
     free(q);
 }
 
-/* wait on the request's own monotonic condvar until target_ns (CLOCK_MONOTONIC ns) */
+/* The calling thread's request or put is not wanted any more: the server ends its calls (chunksrv_abort_calls), or the
+ * thread works for an engine that is closing. Such a thread sets its abandon flag (cur_abandon, src/internal.h): the
+ * clean-up worker for the engine whose round it runs (ecgcmk_work), a settle around its put (settle_put_as; the put's
+ * pool tasks take the flag over, chunkpeer.c put_pos_work). A deposed leader closes its engine before it can be a
+ * replica and waits for both; a stripe member that is dead or hangs held them, and so the volume's new role, for up to
+ * the whole request timeout of 30 s. Giving up is as safe as that timeout: the caller takes it for a member that is
+ * away, and what the member still does with the request is fenced by its epoch and collected as any orphan (E14). */
+static bool call_over(const struct chunksrv *cs)
+{
+    return atomic_load_explicit(&cs->abort_calls, memory_order_acquire) ||
+           (chunksrv_mutant != CS_MUT_NOGIVEUP && eng_abandoned());
+}
+
+#define CS_GIVEUP_POLL_NS (50 * 1000000ull) /* nobody signals an abandon flag: a waiter that has one looks this often */
+
+/* wait on the request's own monotonic condvar until target_ns (CLOCK_MONOTONIC ns), or for one look at the caller's
+ * abandon flag if it has one: the callers loop */
 static void wait_until_ns(struct chunksrv *cs, struct cs_pend *pd, uint64_t target_ns)
 {
     uint64_t now = now_ns(), left = target_ns > now ? target_ns - now : 0;
+    if (cur_abandon && left > CS_GIVEUP_POLL_NS)
+        left = CS_GIVEUP_POLL_NS;
     struct timespec t;
     tsdb_cond_deadline_ns(&t, (int64_t)left);
     pthread_cond_timedwait(&pd->cv, &cs->cmu, &t);
@@ -3571,6 +3589,8 @@ static void wait_until_ns(struct chunksrv *cs, struct cs_pend *pd, uint64_t targ
  * as away (unfenced, asked again every second: chunkpeer.c p_see_epoch), so the full timeout on a dead member only held
  * the open on the volume manager's thread, which opens a server's volumes one after the other, and kept a restarted
  * server DOWN (still opening) 30 s per such volume, a promoted leader as long from its writes (test_cluster ecopendown).
+ * The clean-up's listings and deletes (LIST, DEL, DEL_REL) as well: one worker serves every volume of the server and
+ * asks again each round, so a member that just died held the clean-up of all of them for 30 s per question.
  * Allow a short reconnect grace when the link was already up before (gen > 0), counted from when the link dropped
  * (lc_down_ns): a member that stays down costs nothing per call once that grace has passed, so every object open
  * (fan_run, FAN_GRACE_MS) and degraded read does not wait CS_READ_DOWN_MS on it again. A wider startup grace applies
@@ -3578,11 +3598,27 @@ static void wait_until_ns(struct chunksrv *cs, struct cs_pend *pd, uint64_t targ
 #define CS_READ_DOWN_MS 200ull
 #define CS_READ_INIT_DOWN_MS 2000ull
 
+static bool op_fails_fast(uint8_t op)
+{
+    switch (op) {
+    case CS_OP_READ:
+    case CS_OP_SUMS:
+    case CS_OP_EPOCH:
+        return true;
+    case CS_OP_LIST:
+    case CS_OP_DEL:
+    case CS_OP_DEL_REL:
+        return chunksrv_mutant != CS_MUT_LISTNOGRACE;
+    default:
+        return false;
+    }
+}
+
 static int send_until(const struct chunksrv *cs, struct plink *l, const uint8_t *p, size_t n, uint64_t deadline,
                       uint64_t down_deadline, uint64_t *gen_out)
 {
     for (;;) {
-        if (atomic_load_explicit(&cs->abort_calls, memory_order_acquire))
+        if (call_over(cs))
             return -1;
         uint64_t gen = plink_gen(l);
         int rc = gen ? plink_send_gen(l, gen, CS_T_REQ, p, n, 100) : PL_E_DOWN;
@@ -3619,7 +3655,7 @@ int chunksrv_call_kind(struct chunksrv *cs, uint32_t peer, int kind, const struc
     uint64_t now = now_ns();
     uint64_t deadline = now + (uint64_t)(timeout_ms > 0 ? timeout_ms : 30000) * 1000000ull;
     uint64_t down_deadline = deadline;
-    if (kind == PL_KIND_CHUNK && (r->op == CS_OP_READ || r->op == CS_OP_SUMS || r->op == CS_OP_EPOCH)) {
+    if (kind == PL_KIND_CHUNK && op_fails_fast(r->op)) {
         /* both graces run from an event (the drop, or the peer's addition), never afresh per call */
         uint64_t since = plink_gen(link) ? down_ns : added_ns;
         uint64_t grace = plink_gen(link) ? CS_READ_DOWN_MS : CS_READ_INIT_DOWN_MS;
@@ -3654,7 +3690,7 @@ int chunksrv_call_kind(struct chunksrv *cs, uint32_t peer, int kind, const struc
                 pd->aborted = true;
         }
     }
-    while (ret == 0 && !pd->done && !pd->aborted && now_ns() < deadline)
+    while (ret == 0 && !pd->done && !pd->aborted && !call_over(cs) && now_ns() < deadline)
         wait_until_ns(cs, pd, deadline);
     if (ret == 0 && !pd->done)
         ret = TSDB_ERR_UNAVAILABLE;
@@ -3754,10 +3790,9 @@ int chunksrv_put_remote(struct chunksrv *cs, uint32_t peer, const struct cs_put_
     if (!cs->pl || peer_links(cs, peer, &lc, &lb, NULL) != 0)
         return TSDB_ERR_UNAVAILABLE;
     uint64_t deadline = now_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 30000) * 1000000ull;
-    while (!(plink_up(lc) && plink_up(lb)) && now_ns() < deadline &&
-           !atomic_load_explicit(&cs->abort_calls, memory_order_acquire)) /* the answer comes back on the CHUNK link */
+    while (!(plink_up(lc) && plink_up(lb)) && now_ns() < deadline && !call_over(cs)) /* the answer comes on CHUNK */
         nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
-    if (atomic_load_explicit(&cs->abort_calls, memory_order_acquire) || !(plink_up(lc) && plink_up(lb)))
+    if (call_over(cs) || !(plink_up(lc) && plink_up(lb)))
         return TSDB_ERR_UNAVAILABLE;
     uint8_t meta[CS_PUT_META_MAX];
     size_t meta_len = cs_put_meta_encode(m, meta);
@@ -3793,7 +3828,7 @@ int chunksrv_put_remote(struct chunksrv *cs, uint32_t peer, const struct cs_put_
     for (;;) {
         if (pd->done)
             break;
-        if (pd->aborted || atomic_load_explicit(&cs->abort_calls, memory_order_acquire)) {
+        if (pd->aborted || call_over(cs)) {
             ret = TSDB_ERR_UNAVAILABLE;
             break;
         }

@@ -26,7 +26,7 @@ only receives the exact operations it needs:
 
 | Right | Wire bit | What it allows |
 | --- | --- | --- |
-| `read` | `1` | Queries (`raw`, `values`, `buckets`, `bounds`, `lttb`, `twa`, `multi`, `latest`), series stats, and looking up existing series |
+| `read` | `1` | Queries (`raw`, `values`, `buckets`, `bounds`, `lttb`, `twa`, `resample`, `multi`, `latest`), following the [change feed](feed.md), series stats, and looking up existing series |
 | `insert` | `2` | Inserting rows into **existing** series and creating state dictionary codes (cannot create new timeseries, delete rows, or change retention) |
 | `delete` | `4` | Deleting ranges (`DELETE_RANGE`); replacing a range (`REPLACE_RANGE`) requires both `insert` and `delete` (cannot change retention or create series) |
 | `admin` | `8` | Implies `read`, `insert`, `delete`, `retention`, and `create` on its selector, plus managing users and grants inside its scope |

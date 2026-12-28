@@ -39,6 +39,8 @@
  */
 #define _GNU_SOURCE
 #include "replica.h"
+#include "replfile.h"
+#include "snapshot.h"
 #include "marker.h"
 #include "ecapply.h"
 #include "eccold.h"
@@ -1832,8 +1834,20 @@ static void case_open_checks(void)
         CHECK(atomic_load(&db->st_wal_syncs) >= 3);
         eng_close(db);
     }
-    /* a floor beyond the log */
-    CHECK_EQ(open_replica(dir, end + 5, &db) != 0, true);
+    /* a floor beyond the log: refused, and the next open finds what this one found, FNO and the files that a drop retired
+     * (nobody is promised them, but their names tell of block numbers; mutant earlyready) */
+    CHECK(sh("cp '%s/FNO' '%s/FNO.aside' && echo x > '%s/retired_p0_900_900_0.part'", dir, dir, dir) == 0);
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.merge_threads = 0;
+    o.create_volumes = 0;
+    o.wal_sync_ms = 0;
+    o.obsolete_part_lifetime_s = 0;
+    CHECK_EQ(eng_open_replica(dir, &o, end + 5, &db) != 0, true);
+    if (sh("cmp -s '%s/FNO' '%s/FNO.aside' && test -e '%s/retired_p0_900_900_0.part'", dir, dir, dir) != 0) {
+        fprintf(stderr, "J: a refused open of a replica wrote FNO or REMOVED A RETIRED FILE\n");
+        failures++;
+    }
     /* segment 2 gone: positions 13..24 are missing, the open must not claim them */
     seg_file(p, sizeof p, dir, 2);
     CHECK_EQ(unlink(p), 0);
@@ -2687,6 +2701,7 @@ typedef struct xport {
     uint64_t synced_last;  /* the last position jr_ops.synced reported */
     size_t synced_bad;     /* reports that went back, or that were not the durable end at the time */
     size_t tear;           /* the ship reads the newest segment short by this many bytes (a write still in flight) */
+    atomic_bool isr_short; /* the ISR is below min_isr: the commit point moves, no answer goes (LA) */
 } xport;
 
 static int cmp_u64(const void *a, const void *b)
@@ -2864,7 +2879,7 @@ static void xp_bytes(void *ctx, eng *db, uint64_t seq, uint64_t off, const void 
         x->bytes_fresh = true;
     }
     if (!x->manual)
-        eng_leader_commit(db, last);
+        (atomic_load(&x->isr_short) ? eng_leader_commit_held : eng_leader_commit)(db, last);
 }
 
 static void xp_synced(void *ctx, eng *db, uint64_t last)
@@ -3650,7 +3665,7 @@ static void case_ppos_pos(void)
     float v[40];
     for (int i = 0; i < 40; i++)
         ts[i] = T0 + 1000LL * (60 + i), v[i] = (float)i;
-    CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT32, 0, ts, v, 40), TSDB_ERR_ABANDONED);
+    CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT32, 0, ts, v, 40), TSDB_ERR_INDETERMINATE);
     tsdb_set_abandon_flag(NULL);
     CHECK(eng_check(x.ld) != 0);
     if (b) {
@@ -4635,10 +4650,10 @@ static void case_promote(int variant)
        * CLASSES with no marker, a record of this member alone (jepsen-cluster meta,classes partition, r3e: the next
        * epoch's leader decided another T for the same offset; mutant switchunattached) */
         uint64_t off = n->cls_off;
-        struct stat cs0, cs1;
+        struct stat cs;
         char cp[PATH_MAX + 16];
         snprintf(cp, sizeof cp, "%s/CLASSES", rd);
-        int had = stat(cp, &cs0) == 0;
+        long long len0 = stat(cp, &cs) == 0 ? (long long)cs.st_size : 0;
         CHECK(n->cls_on);
         CHECK_EQ(eng_class_switch(n, 0, 2, NULL), TSDB_ERR_UNAVAILABLE);
         /* the other way to a record (review R20): the first class of a series made after the open (the open takes
@@ -4654,9 +4669,9 @@ static void case_promote(int variant)
             CHECK_EQ(eng_insert_series(n, TSDB_FLOAT32, fid, fts, fv, 100), TSDB_ERR_UNAVAILABLE);
         }
         CHECK_EQ(n->cls_off, off);
-        CHECK_EQ(stat(cp, &cs1) == 0, had);
-        if (had && stat(cp, &cs1) == 0)
-            CHECK_EQ((long long)cs1.st_size, (long long)cs0.st_size);
+        /* no record: the file may be there now, but empty, which every reader takes as none (it is opened before the
+         * markers, so that a leader without a descriptor refuses the switch instead of failing after them) */
+        CHECK_EQ(stat(cp, &cs) == 0 ? (long long)cs.st_size : 0, len0);
     }
     CHECK_EQ(eng_leader_attach(n, &XOPS), 0);
     /* item 6: the promoted leader has the latest table (a replica runs without one) and keeps the replica's RSTATE,
@@ -5780,7 +5795,7 @@ static void case_rstate_crash(void)
         between += e > P[0];
         eng_close(db);
         /* the leader of the same run, opened as a replica: power lost between its publish (parts_commit) and the
-         * RSTATE save of its COMMIT must not let the COMMIT's file be listed again (rs_committed reads doing_b0;
+         * RSTATE save of its COMMIT must not let the COMMIT's file be listed again (rs_settle_doing reads doing_b0;
          * mutant b0off) */
         eng *ex;
         rc = open_replica(ld, 0, &ex);
@@ -5821,6 +5836,432 @@ static void case_rstate_crash(void)
     printf("  power lost at each of %d steps of a replica applying COMMITs and a DROP: applied to its durable end it "
            "answers as the leader did there, each COMMIT's file listed once, and so does the leader\n", crashes);
 }
+
+/* ------------------------------------------------------------ BR: a block number taken again after a crash
+ * RSTATE's `doing` names a COMMIT by its position and by the first block its parts were about to take. A crash before the
+ * parts are named leaves that number free, and in a directory without FNO's floors (0.13.0 and before; the rounds with
+ * eng_test_no_floors) the next open hands it out again: to whatever is published first. Asked
+ * only when the replay reached the marker, "is that block listed?" took a flushed segment's part for the COMMIT's own: the
+ * replica passed the marker, reported it applied and lacked an acknowledged large write, silently; promoted, it would have
+ * answered without it (Specular's finding D-1, 2026-12-22). The open settles the question now, before any number is handed
+ * out (rs_settle_doing).
+ *
+ * The leader: a large write W of series 0 ships its files while a small write R of series 1 fills segment S; S is sealed
+ * and its flush waits for the commit point; a small write R2 opens the next segment and W's marker M follows it there. W
+ * publishes before the flush of S does. The power goes at every file system step. The leader's directory then opens as a
+ * replica at a floor that covers R2 and not M (the driver saves its floor on its own clock), the flush of S publishes, and
+ * only then the commit point reaches M.
+ *
+ * W is a delete or a replace: they flush the memtable first and ship then, so all of the shipping is open to R. An insert
+ * ships first: only the moment between its flush and its marker is, and no hook of this test reaches in there. */
+enum { BR_DELETE, BR_REPLACE, BR_TWO_DAYS, BR_VARIANTS }; /* W: tombstones; tombstones and rows; a part in each of two days */
+static const char *const BR_NAME[BR_VARIANTS] = {"a delete", "a replace", "a replace across midnight"};
+#define BR_NIGHT (T0 + DAY_MS - T0 % DAY_MS) /* the first midnight after T0 */
+
+static struct {
+    bool on;
+    uint64_t r2, m; /* R2's position (the floor), M's */
+    bool switching;
+    pthread_t r_thr, r2_thr, flush_thr, switch_thr;
+    char ack[PATH_MAX];
+} BR;
+
+static void *br_r_main(void *x)
+{
+    xp_rows(x, 1, 0, 3, 700);
+    return NULL;
+}
+
+static void *br_r2_main(void *x)
+{
+    xp_rows(x, 1, 10, 3, 800);
+    return NULL;
+}
+
+static void *br_flush_main(void *x)
+{
+    CHECK_EQ(eng_flush(((xport *)x)->ld), 0);
+    return NULL;
+}
+
+/* Waits until the leader's log is longer than `pos` and durable (the small write itself waits for the commit point) */
+static void br_logged_past(xport *x, uint64_t pos)
+{
+    for (int i = 0; i < 20000 && (ld_last(x) <= pos || eng_wal_durable_fno(x->ld) <= pos); i++)
+        usleep(500);
+}
+
+/* W's first file is on its way: everything of the scenario that comes before M goes in here */
+static int br_ship(void *ctx, eng *db, const char *name, const char *mname, uint64_t size)
+{
+    xport *x = ctx;
+    if (BR.on && !BR.r2) {
+        x->manual = true; /* the commit point stays below R until W's marker is waited for (br_wait) */
+        uint64_t p = ld_last(x), seq, now;
+        pthread_create(&BR.r_thr, NULL, br_r_main, x);
+        br_logged_past(x, p);
+        pthread_mutex_lock(&x->ld->buf_lock);
+        seq = now = x->ld->active->wal_seq;
+        pthread_mutex_unlock(&x->ld->buf_lock);
+        pthread_create(&BR.flush_thr, NULL, br_flush_main, x);
+        for (int i = 0; i < 20000 && now == seq; i++) { /* S is sealed once the active memtable is the next segment's */
+            usleep(500);
+            pthread_mutex_lock(&x->ld->buf_lock);
+            now = x->ld->active->wal_seq;
+            pthread_mutex_unlock(&x->ld->buf_lock);
+        }
+        p = ld_last(x);
+        pthread_create(&BR.r2_thr, NULL, br_r2_main, x);
+        br_logged_past(x, p);
+        BR.r2 = ld_last(x);
+    }
+    return xp_ship(ctx, db, name, mname, size);
+}
+
+static void br_marker(eng *db, uint64_t fno)
+{
+    (void)db;
+    if (!BR.on || BR.m)
+        return;
+    BR.m = fno;
+    FILE *f = fopen(BR.ack, "w"); /* outside the crashfs root: what the parent needs to judge the crash */
+    if (f) {
+        fprintf(f, "%" PRIu64 " %" PRIu64 "\n", BR.r2, BR.m);
+        fclose(f);
+    }
+}
+
+/* What a class switch does while W places its rows: it waits for cls_rw, and nobody else gets it for reading meanwhile */
+static void *br_switch_main(void *arg)
+{
+    eng *db = arg;
+    pthread_rwlock_wrlock(&db->cls_rw);
+    pthread_rwlock_unlock(&db->cls_rw);
+    return NULL;
+}
+
+/* M's wait: the replica has the log on disk, so M is committed. The commit point passes R, R2 and M in one go and lets W
+ * and the flush of S run on together. W has only to name its parts, S has yet to write and sync its own, so W nearly always
+ * publishes first; a switch that waits makes it always (the flush starts once W let go of cls_rw), and the crash points
+ * between `doing` and W's names are the same few in every run. */
+static int br_wait(void *ctx, eng *db, uint64_t last)
+{
+    int rc = xp_pump(ctx, 0);
+    if (rc == 0 && last == BR.m && !BR.switching) {
+        BR.switching = pthread_create(&BR.switch_thr, NULL, br_switch_main, db) == 0;
+        CHECK(BR.switching);
+        while (BR.switching && pthread_rwlock_tryrdlock(&db->cls_rw) == 0) { /* until it waits */
+            pthread_rwlock_unlock(&db->cls_rw);
+            usleep(100);
+        }
+    }
+    if (rc == 0)
+        eng_leader_commit(db, last);
+    return rc;
+}
+
+static int powerbr_child(const char *ldir, const char *ackfile)
+{
+    xport x;
+    memset(&x, 0, sizeof x);
+    char rd[PATH_MAX + 8];
+    snprintf(BR.ack, sizeof BR.ack, "%s", ackfile);
+    snprintf(x.ldir, sizeof x.ldir, "%s", ldir);
+    snprintf(rd, sizeof rd, "%s_r", ldir);
+    if (open_replica(rd, 0, &x.rep) != 0)
+        return 2;
+    xp_open_leader(&x);
+    leader_test_marker_hook = br_marker;
+    xp_rows(&x, 0, 0, 10, 100); /* rows that W deletes or replaces */
+    if (eng_flush(x.ld) != 0)
+        return 3;
+    XOPS.ship = br_ship;
+    XOPS.wait = br_wait;
+    BR.on = true;
+    switch (atoi(getenv("TEST_REPLICA_BR_W"))) {
+    case BR_DELETE: CHECK_EQ(eng_delete_range(x.ld, 0, T0 + 5000, T0 + 45000), 0); break;
+    case BR_REPLACE: xp_replace(&x, 0, 5, 45, 20, 2000); break;
+    default: xp_replace(&x, 0, (int)((BR_NIGHT - T0) / 1000) - 20, (int)((BR_NIGHT - T0) / 1000) + 20, 20, 2000); break;
+    }
+    if (!BR.r2 || !BR.switching) /* nothing was shipped, or no marker written: the scenario is not the one above */
+        return 5;
+    pthread_join(BR.r_thr, NULL);
+    pthread_join(BR.flush_thr, NULL);
+    pthread_join(BR.r2_thr, NULL);
+    pthread_join(BR.switch_thr, NULL);
+    return failures ? 3 : 0;
+}
+
+/* RSTATE's `doing` as it is on disk; false: none */
+static bool br_doing(const char *dir, uint64_t *pos, uint64_t *b0)
+{
+    char p[PATH_MAX + 16];
+    snprintf(p, sizeof p, "%s/RSTATE", dir);
+    FILE *f = fopen(p, "rb");
+    uint64_t w[4] = {0}; /* magic, done, doing_pos, doing_b0 */
+    size_t n = f ? fread(w, sizeof w[0], 4, f) : 0;
+    if (f)
+        fclose(f);
+    *pos = w[2];
+    *b0 = w[3];
+    return n == 4 && w[2] != 0;
+}
+
+/* The name in `dir` of the part that took block b0 when it was published, or of W's tmp_ file (b0 0): the one with the
+ * lowest number, the flush of S may have begun its own */
+static bool br_file(const char *dir, uint64_t b0, char *name, size_t cap)
+{
+    DIR *d = opendir(dir);
+    long best = LONG_MAX;
+    for (struct dirent *e; d && (e = readdir(d));) {
+        uint64_t lo, hi;
+        int64_t part;
+        long pid, no = 0;
+        if (b0 ? sscanf(e->d_name, "p%" SCNd64 "_%" SCNu64 "_%" SCNu64 "_0.part", &part, &lo, &hi) == 3 && lo == b0
+               : sscanf(e->d_name, "tmp_%ld_%ld.part", &pid, &no) == 2 && no < best) {
+            snprintf(name, cap, "%s", e->d_name);
+            best = no;
+        }
+    }
+    if (d)
+        closedir(d);
+    return best != LONG_MAX;
+}
+
+/* Opens `dir` as a replica at the floor `opens` times. Every open flushes what the replay sealed (S) before the commit
+ * point moves; the last one then applies M: it must answer as the replica of the run does, each file listed once.
+ * *taken: whether the flush's part got block b0. */
+static bool br_judge(const char *dir, uint64_t floor, uint64_t m, uint64_t want, int opens, uint64_t b0, bool *taken,
+                     const char *what)
+{
+    bool ok = true;
+    for (int i = 1; i <= opens && ok; i++) {
+        eng *ex;
+        int rc = open_replica(dir, floor, &ex);
+        if (rc != 0) {
+            fprintf(stderr, "BR: %s: open %d as a replica failed: %d\n", what, i, rc);
+            return false;
+        }
+        uint64_t next = atomic_load(&ex->next_block);
+        CHECK_EQ(eng_flush(ex), 0);
+        if (taken)
+            *taken = next == b0 && atomic_load(&ex->next_block) > b0;
+        if (i == opens) {
+            if ((rc = replica_apply(ex, m)) != 0 || r_digest(ex) != want) {
+                fprintf(stderr, "BR: %s: LOST: the replica says it applied the committed large write at %" PRIu64
+                                " (%d) and does not answer with it\n", what, m, rc);
+                ok = false;
+            } else if (parts_twice(ex)) {
+                fprintf(stderr, "BR: %s: TWICE: a file of the committed large write is listed twice\n", what);
+                ok = false;
+            }
+        }
+        eng_close(ex);
+    }
+    return ok;
+}
+
+/* The open itself loses power, at every step: `name` (when set) is what W's tmp_ file is renamed to first and not synced,
+ * as a kill right after the rename leaves it. The name is then in the page cache only, and an open that saw it listed must
+ * not save `done` in a way that can outlive it (mutant doingnodirsync). */
+static int powerbo_child(const char *dir, const char *ackfile)
+{
+    const char *name = getenv("TEST_REPLICA_BR_NAME"), *floor = getenv("TEST_REPLICA_BR_FLOOR");
+    char tmp[256], from[PATH_MAX + 300], to[PATH_MAX + 300];
+    (void)ackfile;
+    if (name && *name) {
+        if (!br_file(dir, 0, tmp, sizeof tmp))
+            return 4;
+        snprintf(from, sizeof from, "%s/%s", dir, tmp);
+        snprintf(to, sizeof to, "%s/%s", dir, name);
+        if (rename(from, to) != 0)
+            return 4;
+    }
+    eng *ex;
+    if (open_replica(dir, strtoull(floor, NULL, 10), &ex) != 0)
+        return 2;
+    if (eng_flush(ex) != 0)
+        return 3;
+    eng_close(ex);
+    return failures ? 3 : 0;
+}
+
+/* Every step, and at each of them every directory operation that is not durable yet undone alone (CRASHFS_UNDO_ONE): a name
+ * and the RSTATE that relies on it are two such operations, and a disk may keep the second without the first */
+static void br_power_open(const char *win, const char *name, uint64_t floor, uint64_t m, uint64_t want)
+{
+    char dir[PATH_MAX], what[160], fl[32], one[32], ack[PATH_MAX + 16], cnt[PATH_MAX + 16];
+    snprintf(dir, sizeof dir, "%s/bro", S);
+    snprintf(ack, sizeof ack, "%s/unused.ack", S);
+    snprintf(cnt, sizeof cnt, "%s/undo.count", S);
+    snprintf(fl, sizeof fl, "%" PRIu64, floor);
+    setenv("TEST_REPLICA_BR_NAME", name, 1);
+    setenv("TEST_REPLICA_BR_FLOOR", fl, 1);
+    setenv("CRASHFS_UNDO_COUNT", cnt, 1);
+    int crashes = 0, settled = 0; /* steps that left the COMMIT settled on disk: a few past the first are enough */
+    bool finished = false;
+    for (int k = 0; k < 400 && settled < 4 && !finished && !failures; k++) {
+        long nops = 0;
+        for (long u = 0; u <= nops && !finished && !failures; u++) { /* (the last one, u == nops, undoes none) */
+            sh("rm -rf '%s' && cp -a '%s' '%s'", dir, win, dir);
+            unlink(cnt);
+            snprintf(one, sizeof one, "%ld", u);
+            setenv("CRASHFS_UNDO_ONE", one, 1);
+            int code = run_power_child_as("--powerbo", dir, dir, ack, k, k + 1);
+            CHECK(code == 99 || code == 0);
+            crashes += code == 99;
+            finished = code != 99;
+            FILE *f = fopen(cnt, "r");
+            CHECK(finished || (f && fscanf(f, "%ld", &nops) == 1));
+            if (f)
+                fclose(f);
+            uint64_t pos, b0;
+            settled += u == nops && !br_doing(dir, &pos, &b0);
+            snprintf(what, sizeof what, "the open cut at step %d, directory operation %ld of %ld undone, %s", k, u, nops,
+                     *name ? "W just named" : "W not named");
+            if (!failures && !br_judge(dir, floor, m, want, 1, 0, NULL, what))
+                failures++;
+        }
+    }
+    unsetenv("CRASHFS_UNDO_ONE");
+    unsetenv("CRASHFS_UNDO_COUNT");
+    CHECK(failures || (settled > 0 && crashes >= 8));
+}
+
+static void case_block_reuse(void)
+{
+    if (access(SHIM, R_OK) != 0) {
+        printf("  a block number taken again after a crash: skipped (no %s)\n", SHIM);
+        return;
+    }
+    char ack[PATH_MAX + 16], ld[PATH_MAX], rd[PATH_MAX + 8], cp[PATH_MAX], win[PATH_MAX], what[128], fin[256] = "";
+    snprintf(ack, sizeof ack, "%s/acks-of-br.ack", S);
+    snprintf(cp, sizeof cp, "%s/brcopy", S);
+    snprintf(win, sizeof win, "%s/brwin", S);
+    int crashes = 0;
+    /* A volume whose FNO keeps no floor for its block numbers (written by 0.13.0 or before) hands out W's number again:
+     * the three variants. With the floor nobody gets a number that a file has had, whatever the crash (the round after
+     * them). (One that W had only written into RSTATE, and not taken yet, may go to another part: the open settles the
+     * record, by the files, before it hands out any.) */
+    for (int round = 0; round <= BR_VARIANTS; round++) {
+        const int v = round % BR_VARIANTS;
+        const bool floors = round == BR_VARIANTS;
+        eng_test_no_floors = !floors;
+        floors ? setenv("TEST_REPLICA_BR_FLOORS", "1", 1) : unsetenv("TEST_REPLICA_BR_FLOORS");
+        char vs[8];
+        snprintf(vs, sizeof vs, "%d", v);
+        setenv("TEST_REPLICA_BR_W", vs, 1);
+        /* free: `doing` on disk and W not listed, retaken: the flush of S got its number; listed: `doing` on disk, W listed */
+        int nfree = 0, retaken = 0, listed = 0;
+        uint64_t wfloor = 0, wm = 0, wwant = 0;
+        bool finished = false, seen = false, begun = false;
+        /* The steps before M is written say nothing: sixteen at a time up to the first that has it, then back, and one by one */
+        for (int k = 0, after = 0; k < 4000 && !finished && after < 4; k += seen ? 1 : 16) {
+            fresh(ld, "br");
+            snprintf(rd, sizeof rd, "%s_r", ld);
+            sh("rm -rf '%s' && cp -a '%s' '%s'", rd, ld, rd);
+            unlink(ack);
+            int code = run_power_child_as("--powerbr", ld, ld, ack, k, k + 1);
+            if (code != 99 && code != 0)
+                fprintf(stderr, "BR: %s: step %d: the child ended with status %d\n", BR_NAME[v], k, code);
+            CHECK(code == 99 || code == 0);
+            if (code != 99 && code != 0)
+                return;
+            crashes += code == 99;
+            finished = code == 0;
+            uint64_t floor = 0, m = 0, pos, b0;
+            FILE *f = fopen(ack, "r");
+            if (f) {
+                if (fscanf(f, "%" SCNu64 " %" SCNu64, &floor, &m) != 2)
+                    m = 0;
+                fclose(f);
+            }
+            if (!m)
+                continue; /* before M was written */
+            if (!seen) {
+                seen = true;
+                finished = false;
+                k = MAX(k - 16, -1); /* (the next step is the one after the last that had no M) */
+                continue;
+            }
+            /* M is committed when both logs hold it: the replica of the run says what the answer is */
+            eng *rep, *ex;
+            CHECK_EQ(open_replica(rd, 0, &rep), 0);
+            bool committed = replica_durable_end(rep) >= m;
+            uint64_t want = 0;
+            if (committed) {
+                CHECK_EQ(replica_apply(rep, m), 0);
+                want = r_digest(rep);
+            }
+            eng_close(rep);
+            sh("rm -rf '%s' && cp -a '%s' '%s'", cp, ld, cp);
+            CHECK_EQ(open_replica(cp, floor, &ex), 0);
+            committed = committed && replica_durable_end(ex) >= m;
+            eng_close(ex);
+            if (!committed || failures)
+                continue;
+            bool doing = br_doing(ld, &pos, &b0) && pos == m, got = false;
+            char name[256];
+            bool has = doing && br_file(ld, b0, name, sizeof name);
+            begun |= doing;
+            after += begun && !doing; /* W is done: a crash from there on is case R's */
+            for (int opens = 1; opens <= (doing ? 2 : 1); opens++) { /* 2: restarted again before M (mutant doingnoclear) */
+                sh("rm -rf '%s' && cp -a '%s' '%s'", cp, ld, cp);
+                snprintf(what, sizeof what, "%s: step %d, open %d times", BR_NAME[v], k, opens);
+                if (!br_judge(cp, floor, m, want, opens, doing ? b0 : 0, opens == 1 ? &got : NULL, what))
+                    failures++;
+            }
+            nfree += doing && !has;
+            retaken += doing && !has && got;
+            listed += doing && has;
+            if (doing && !has && v == BR_DELETE && !wm && br_file(ld, 0, name, sizeof name)) {
+                sh("rm -rf '%s' && cp -a '%s' '%s'", win, ld, win);
+                wfloor = floor, wm = m, wwant = want;
+            }
+            if (doing && has && v == BR_DELETE)
+                snprintf(fin, sizeof fin, "%s", name);
+            if (doing && has && v == BR_TWO_DAYS && !failures) {
+                /* W's first part retired by the retention pass before `done` was saved: its other part still says that W
+                 * was published (mutant doingfirst) */
+                sh("rm -rf '%s' && cp -a '%s' '%s' && mv '%s/%s' '%s/retired_%s'", cp, ld, cp, cp, name, cp, name);
+                CHECK_EQ(open_replica(cp, floor, &ex), 0);
+                CHECK_EQ(replica_apply(ex, m), 0);
+                if (parts_twice(ex)) {
+                    fprintf(stderr, "BR: %s: step %d: TWICE: its first part had expired, and the rest is listed again\n",
+                            BR_NAME[v], k);
+                    failures++;
+                }
+                eng_close(ex);
+            }
+            if (failures)
+                break;
+        }
+        if (failures)
+            return;
+        if (!nfree || !listed || (!floors && !retaken))
+            fprintf(stderr, "BR: %s: %d crashes left W's number free (%d taken again), %d left W listed and not `done`: the "
+                            "scenario was not reached\n", BR_NAME[v], nfree, retaken, listed);
+        CHECK(nfree > 0 && listed > 0);
+        if (floors && retaken)
+            fprintf(stderr, "BR: %s: W's number was TAKEN AGAIN after %d of %d crashes, in spite of FNO's floor\n", BR_NAME[v],
+                    retaken, nfree);
+        CHECK(floors ? retaken == 0 : retaken > 0);
+        if (v == BR_DELETE && !floors && !failures) {
+            br_power_open(win, "", wfloor, wm, wwant);
+            if (!failures)
+                br_power_open(win, fin, wfloor, wm, wwant);
+        }
+        if (failures)
+            break;
+    }
+    eng_test_no_floors = false;
+    if (failures)
+        return;
+    printf("  power lost at each of %d steps while a large write is published beside a flush, and in the open after it: the "
+           "deposed leader, a replica now, lists the committed large write once, and with FNO's floor nobody else gets a "
+           "block number that a file has had\n", crashes);
+}
+
 /* ------------------------------------------------------------ N: review round 2 (drop ordering, staged files, promotion) */
 
 /* A drop on the leader while a large write waits for its commit point (a second thread, as tsdbd's request threads):
@@ -5921,6 +6362,14 @@ static void case_restage(void)
     free(x.held);
 }
 
+/* the counter in a COMMIT file's name (p<partition>_<tag>_<n>_0.part) */
+static unsigned name_count(const char *name)
+{
+    unsigned n = 0;
+    CHECK_EQ(sscanf(name, "p%*[-0-9]_%*[0-9]_%u_0.part", &n), 1);
+    return n;
+}
+
 /* Reused part name across two pending COMMIT markers (e.g. leader reopen resets tmp_counter): if the later marker's
  * bytes were staged first under the shared stage_<key>.part name, staging the earlier marker's fetched bytes must
  * replace them (breaking the hold_cap/apply deadlock), while the reverse (a later marker overwriting an earlier
@@ -5945,11 +6394,7 @@ static void case_stage_reused_name_order(void)
     snprintf(name1, sizeof name1, "%s", x.held_name);
 
     /* Reset leader's tmp_counter to P1's part counter so P2 reuses the exact same part name with different bytes. */
-    int64_t pk1 = 0;
-    int ppid1 = 0;
-    unsigned cnt1 = 0;
-    CHECK_EQ(sscanf(name1, "p%" SCNd64 "_%d_%u_0.part", &pk1, &ppid1, &cnt1), 3);
-    atomic_store(&x.ld->tmp_counter, cnt1);
+    atomic_store(&x.ld->tmp_counter, name_count(name1));
     x.withhold = false;
     xp_rows(&x, 0, 10, 50, 3000); /* P2 > P1: stages P2's bytes into stage_<key>.part while P1 is still un-staged */
     uint64_t p2 = ld_last(&x);
@@ -5994,6 +6439,218 @@ static void case_stage_reused_name_order(void)
     CHECK(xp_same(&x, "SRO: after both applied"));
     free(b1);
     free(b2);
+    xp_stop(&x);
+}
+
+/* Two markers of the log name their files alike: the first of an earlier leader, the second of a later one (a COLD's
+ * names are block numbers of the leader's directory; a COMMIT's were p<K>_<pid>_<n>, whose pid and counter begin anew:
+ * in a container at every restart, elsewhere when a volume comes back to the process that led it). They share one staged
+ * name, stage_<key>, which holds the first marker's file: P1 is acknowledged on the strength of it. P2's file is still
+ * to come when the log is cut between the two, as a third leader does that never had P2. The cut must leave the file:
+ * P1 stays acknowledged, nobody is asked for a file again (the leader that had it may be gone), and P1 is applied,
+ * `reopen`: by the replica opened again. Mutant cutshared. */
+static void case_stage_shared(bool reopen)
+{
+    xport x;
+    char rd[PATH_MAX], name[64], name1[64];
+    uint64_t sz = 0, mpos = 0;
+    xp_start(&x, reopen ? "ksso" : "kss");
+    rdir(rd, sizeof rd, &x);
+    xp_rows(&x, 0, 0, 10, 100);
+    xp_step(&x, "SS: before");
+    x.noapply = true;
+    xp_rows(&x, 0, 5, 35, 2000);
+    uint64_t p1 = ld_last(&x);
+    snprintf(name1, sizeof name1, "%s", x.held_name);
+    CHECK_EQ(replica_durable_end(x.rep), p1); /* staged: acknowledged */
+    atomic_store(&x.ld->tmp_counter, name_count(name1));
+    x.withhold = true;
+    xp_rows(&x, 0, 10, 50, 3000);
+    uint64_t p2 = ld_last(&x);
+    CHECK(p2 > p1 && strcmp(x.held_name, name1) == 0);
+    CHECK_EQ(replica_durable_end(x.rep), p2 - 1);
+    CHECK_EQ(replica_cut(x.rep, p2 - 1), 0);
+    if (reopen)
+        xp_reopen(&x, rd, 0);
+    CHECK_EQ(replica_durable_end(x.rep), p2 - 1);
+    CHECK_EQ(replica_missing(x.rep, &mpos, name, sizeof name, &sz), 0);
+    CHECK_EQ(count_files(rd, "stage_"), 1);
+    CHECK_EQ(replica_apply(x.rep, p2 - 1), 0);
+    CHECK_EQ(replica_applied_end(x.rep), p2 - 1);
+    CHECK_EQ(count_files(rd, "stage_"), 0);
+    CHECK_EQ(count_files(rd, "keep_"), 1);
+    qctx q = {.n = 0};
+    CHECK_EQ(eng_query_raw_ex(x.rep, 0, T0 - 1000, T0 + 1000LL * (NT + 1), false, 0, qfn, &q), 0);
+    CHECK_EQ(q.n, 40);
+    CHECK(q.n == 40 && q.v[4] == 104.0f && q.v[5] == 2000.0f && q.v[39] == 2034.0f); /* P1's rows, none of P2's */
+    x.noship = true;
+    xp_stop(&x);
+}
+
+static uint64_t stage_race_cut;
+static int stage_race_fired;
+static void stage_race_hook(eng *db)
+{
+    stage_race_fired++;
+    CHECK_EQ(replica_cut(db, stage_race_cut), 0);
+}
+
+/* A cut between a stager's rename and its record. P1 and P2 name their files alike and neither file is here. P1's file
+ * arrives and has its name on disk; before the stager notes it, the volume's thread cuts P2 off, which takes that name
+ * away (nothing was recorded that says P1 needs it). The stager must not record a file that is gone: P1 would be
+ * acknowledged without it. The file is asked for again, and then all is as if there had been no cut. `spilled`: the
+ * large files' way in (replica_stage_spilled). Mutant stageunseen. */
+static void case_stage_cut_race(bool spilled)
+{
+    xport x;
+    char rd[PATH_MAX], name[64], name1[64];
+    uint64_t sz = 0, mpos = 0;
+    xp_start(&x, spilled ? "kscrs" : "kscr");
+    rdir(rd, sizeof rd, &x);
+    xp_rows(&x, 0, 0, 10, 100);
+    xp_step(&x, "SCR: before");
+    x.noapply = x.withhold = true;
+    xp_rows(&x, 0, 5, 35, 2000);
+    uint64_t p1 = ld_last(&x);
+    size_t n1 = x.held_len;
+    uint8_t *b1 = malloc(n1 ? n1 : 1);
+    CHECK(b1 != NULL && n1 > 0);
+    memcpy(b1, x.held, n1);
+    snprintf(name1, sizeof name1, "%s", x.held_name);
+    atomic_store(&x.ld->tmp_counter, name_count(name1));
+    xp_rows(&x, 0, 10, 50, 3000);
+    uint64_t p2 = ld_last(&x);
+    CHECK(p2 > p1 && strcmp(x.held_name, name1) == 0);
+    stage_race_cut = p2 - 1;
+    stage_race_fired = 0;
+    for (int again = 0; again < 2; again++) {
+        replica_test_stage_hook = again ? NULL : stage_race_hook;
+        if (spilled) {
+            char tmp[64];
+            int fd = replica_spill_open(x.rep, tmp, sizeof tmp);
+            CHECK(fd >= 0 && write(fd, b1, n1) == (ssize_t)n1);
+            CHECK_EQ(replica_stage_spilled(x.rep, name1, fd, tmp, n1), 0);
+            close(fd);
+        } else {
+            CHECK_EQ(replica_stage(x.rep, name1, b1, n1), 0);
+        }
+        replica_test_stage_hook = NULL;
+        CHECK_EQ(stage_race_fired, 1);
+        CHECK_EQ(replica_sync(x.rep), 0);
+        if (!again) {
+            CHECK_EQ(count_files(rd, "stage_"), 0);
+            CHECK(replica_durable_end(x.rep) < p1); /* no file, no acknowledgement */
+            CHECK_EQ(replica_missing(x.rep, &mpos, name, sizeof name, &sz), 1);
+            CHECK(mpos == p1 && strcmp(name, name1) == 0 && sz == n1);
+        }
+    }
+    CHECK_EQ(replica_durable_end(x.rep), p2 - 1);
+    CHECK_EQ(replica_apply(x.rep, p2 - 1), 0);
+    qctx q = {.n = 0};
+    CHECK_EQ(eng_query_raw_ex(x.rep, 0, T0 - 1000, T0 + 1000LL * (NT + 1), false, 0, qfn, &q), 0);
+    CHECK(q.n == 40 && q.v[4] == 104.0f && q.v[5] == 2000.0f && q.v[39] == 2034.0f);
+    free(b1);
+    x.noship = true;
+    xp_stop(&x);
+}
+
+static xport *STALE_X;
+static uint64_t stage_stale_p1;
+static void stage_stale_hook(eng *db)
+{
+    stage_race_fired++;
+    CHECK_EQ(xp_ship_logs(STALE_X), 0); /* P1 arrives and is synced */
+    CHECK(replica_durable_end(db) < stage_stale_p1);
+}
+
+/* A marker that arrives while its file is being replaced. P1's file is staged before P1's record is here (a leader sends
+ * the file first), then other bytes come under the same name (another leader's COLD: block numbers repeat), which take
+ * its place because nothing yet says that it is needed. P1's record arrives between the rename and the record of the new
+ * bytes: the old record must be gone by then, or P1 is acknowledged for a file that is not there any more. P1's file is
+ * asked for again. Mutant stagestale. */
+static void case_stage_stale(bool spilled)
+{
+    xport x;
+    char rd[PATH_MAX], name[64], name1[64];
+    uint64_t sz = 0, mpos = 0;
+    xp_start(&x, spilled ? "kssts" : "ksst");
+    rdir(rd, sizeof rd, &x);
+    xp_rows(&x, 0, 0, 10, 100);
+    xp_step(&x, "SST: before");
+    x.noapply = x.noship = true; /* the file is staged, the log stays with the leader */
+    xp_rows(&x, 0, 5, 35, 2000);
+    uint64_t p1 = stage_stale_p1 = ld_last(&x);
+    size_t n1 = x.held_len;
+    uint8_t *b1 = malloc(n1 ? n1 : 1), *b2 = malloc(n1 ? n1 : 1);
+    CHECK(b1 != NULL && b2 != NULL && n1 > 64);
+    memcpy(b1, x.held, n1);
+    memcpy(b2, x.held, n1);
+    b2[n1 / 2] ^= 1;
+    snprintf(name1, sizeof name1, "%s", x.held_name);
+    CHECK_EQ(count_files(rd, "stage_"), 1);
+    CHECK(replica_durable_end(x.rep) < p1);
+    STALE_X = &x;
+    stage_race_fired = 0;
+    replica_test_stage_hook = stage_stale_hook;
+    if (spilled) {
+        char tmp[64];
+        int fd = replica_spill_open(x.rep, tmp, sizeof tmp);
+        CHECK(fd >= 0 && write(fd, b2, n1) == (ssize_t)n1);
+        CHECK_EQ(replica_stage_spilled(x.rep, name1, fd, tmp, n1), 0);
+        close(fd);
+    } else {
+        CHECK_EQ(replica_stage(x.rep, name1, b2, n1), 0);
+    }
+    replica_test_stage_hook = NULL;
+    CHECK_EQ(stage_race_fired, 1);
+    CHECK_EQ(replica_sync(x.rep), 0);
+    CHECK(replica_durable_end(x.rep) < p1);
+    CHECK_EQ(replica_missing(x.rep, &mpos, name, sizeof name, &sz), 1);
+    CHECK(mpos == p1 && strcmp(name, name1) == 0 && sz == n1);
+    CHECK_EQ(replica_stage(x.rep, name1, b1, n1), 0); /* P1's own bytes, fetched, take the others' place */
+    CHECK_EQ(replica_sync(x.rep), 0);
+    CHECK_EQ(replica_durable_end(x.rep), p1);
+    x.noapply = x.noship = false;
+    xp_step(&x, "SST: applied");
+    free(b1);
+    free(b2);
+    xp_stop(&x);
+}
+
+/* Two leaderships of one volume never name a COMMIT's file alike, though they run under the same pid and count their
+ * files from the same number (two containers, or one process that leads a volume again): the name holds a number drawn
+ * at random at the attach. Mutant namepid (the pid again). */
+static void case_commit_names(void)
+{
+    xport x;
+    char name1[64];
+    uint64_t pos = 0;
+    eng *n = NULL;
+    xp_start(&x, "kcn");
+    xp_replace(&x, 0, 0, 40, 5, 100); /* a replace is a COMMIT however few rows it has */
+    CHECK_EQ(xp_pump(&x, ld_last(&x)), 0);
+    snprintf(name1, sizeof name1, "%s", x.held_name);
+    CHECK(part_file_name(name1));
+    CHECK_EQ(replica_epoch_begin(x.rep, 1, "node-b", &pos), 0);
+    CHECK_EQ(replica_sync(x.rep), 0);
+    CHECK_EQ(replica_apply(x.rep, pos), 0);
+    CHECK_EQ(replica_promote(&x.rep, pos, &n), 0);
+    if (n) {
+        eng *old = x.ld;
+        x.ld = n;
+        for (int k = 0; k < 2; k++) { /* 0: another member leads; 1: it leads again */
+            CHECK_EQ(eng_leader_attach(n, &XOPS), 0);
+            atomic_store(&n->tmp_counter, name_count(name1));
+            x.held_name[0] = 0;
+            xp_replace(&x, 0, 0, 40, 5, 200);
+            CHECK(part_file_name(x.held_name)); /* sent */
+            CHECK_EQ(name_count(x.held_name), name_count(name1));
+            CHECK(strcmp(x.held_name, name1) != 0);
+            snprintf(name1, sizeof name1, "%s", x.held_name);
+        }
+        x.ld = old;
+        eng_close(n);
+    }
     xp_stop(&x);
 }
 
@@ -6044,13 +6701,83 @@ static void case_promote_refused(void)
     x.withhold = true;
     x.noapply = true;
     xp_rows(&x, 0, 5, 40, 2000); /* its file is withheld: the marker waits for it */
+    /* CR-3: replica_epoch_begin must refuse while an unstaged COMMIT marker holds durable_next */
+    CHECK_EQ(replica_epoch_begin(x.rep, 1, "node-a", &pos), TSDB_ERR_INVALID);
+    /* Once the file is staged, replica_epoch_begin succeeds, and replica_promote still refuses unapplied COMMIT */
+    CHECK_EQ(replica_stage(x.rep, x.held_name, x.held, x.held_len), 0);
     CHECK_EQ(replica_epoch_begin(x.rep, 1, "node-a", &pos), 0);
     CHECK_EQ(replica_sync(x.rep), 0);
-    CHECK_EQ(replica_apply(x.rep, pos), 0);
     n = NULL;
     CHECK_EQ(replica_promote(&x.rep, pos, &n), TSDB_ERR_INVALID);
     CHECK(x.rep && !n);
     xp_stop(&x);
+
+    /* CR-3: cutting an unstaged COMMIT marker at replica_durable_end lets promotion succeed cleanly */
+    xp_start(&x, "kpwc");
+    xp_rows(&x, 0, 0, 10, 100);
+    xp_step(&x, "N: before cut");
+    uint64_t before_dur = replica_durable_end(x.rep);
+    x.withhold = true;
+    x.noapply = true;
+    xp_rows(&x, 0, 5, 40, 2000);
+    CHECK_EQ(replica_sync(x.rep), 0);
+    CHECK_EQ(replica_durable_end(x.rep), before_dur);
+    CHECK_EQ(replica_epoch_begin(x.rep, 1, "node-a", &pos), TSDB_ERR_INVALID);
+    CHECK_EQ(replica_cut(x.rep, before_dur), 0);
+    CHECK_EQ(replica_epoch_begin(x.rep, 1, "node-a", &pos), 0);
+    CHECK_EQ(pos, before_dur + 1);
+    CHECK_EQ(replica_sync(x.rep), 0);
+    CHECK_EQ(replica_apply(x.rep, pos), 0);
+    n = NULL;
+    CHECK_EQ(replica_promote(&x.rep, pos, &n), 0);
+    CHECK(!x.rep && n != NULL);
+    if (n)
+        eng_close(n);
+    eng_close(x.ld);
+    free(x.held);
+
+    /* CR-3: same for an unstaged COLD marker (MK_COLD) */
+    {
+        char cdir[PATH_MAX];
+        fresh(cdir, "kpcold");
+        leader l;
+        unsigned rng = 29;
+        leader_init(&l);
+        for (int i = 0; i < 4; i++)
+            leader_rows(&l, 5, &rng);
+        static const char ecname[] = "p5_1_4_1.ec";
+        uint8_t body[1024];
+        memset(body, 0x5a, sizeof body);
+        mk_file f = {ecname, (uint32_t)strlen(ecname), sizeof body, xxh64(body, sizeof body, 0), 0, MK_FILE_EC};
+        uint8_t files[256], rec[8] = {1, 2, 3, 4, 5, 6, 7, 8}, oid[MK_OID] = {7};
+        size_t fl = mk_file_put(files, &f);
+        uint8_t objs[256];
+        size_t ol = mk_cold_obj_put(objs, oid, rec, sizeof rec);
+        mk m = {.type = MK_COLD};
+        m.u.cold = (mk_cold){.z = 1, .flush_through = 0, .stripe_version = 1, .key = 21, .nobjs = 1, .nfiles = 1,
+                             .objs = objs, .objs_len = ol, .files = files, .files_len = fl};
+        lrec *cm = leader_marker(&l, &m, T0 + (int64_t)l.next);
+        eng *db = NULL;
+        CHECK_EQ(open_replica(cdir, 0, &db), 0);
+        if (db) {
+            CHECK_EQ(feed(db, &l, 0, l.n), 0);
+            CHECK_EQ(replica_sync(db), 0);
+            uint64_t cdur = replica_durable_end(db);
+            CHECK(cdur < cm->last);
+            CHECK_EQ(replica_epoch_begin(db, 1, "node-a", &pos), TSDB_ERR_INVALID);
+            CHECK_EQ(replica_cut(db, cdur), 0);
+            CHECK_EQ(replica_epoch_begin(db, 1, "node-a", &pos), 0);
+            CHECK_EQ(pos, cdur + 1);
+            CHECK_EQ(replica_sync(db), 0);
+            CHECK_EQ(replica_apply(db, pos), 0);
+            n = NULL;
+            CHECK_EQ(replica_promote(&db, pos, &n), 0);
+            CHECK(!db && n != NULL);
+            if (n)
+                eng_close(n);
+        }
+        leader_free(&l);
+    }
 }
 
 /* ------------------------------------------------------------ L: the leader's commit point (C7, design-cluster.md 5.1)
@@ -6364,12 +7091,14 @@ static void *djob_main(void *a)
     return NULL;
 }
 
+/* The bytes of a dictionary file; none when it is not there: RETENTION is made, empty, before the marker goes out (its
+ * open must not fail after it), and only a record in it would be the leader's alone */
 static off_t fsize(const char *dir, const char *name)
 {
     char p[PATH_MAX + 32];
     struct stat st;
     snprintf(p, sizeof p, "%s/%s", dir, name);
-    return stat(p, &st) == 0 ? st.st_size : -1;
+    return stat(p, &st) == 0 ? st.st_size : 0;
 }
 
 static void case_dict_commit(void)
@@ -7359,12 +8088,704 @@ static void case_leader_abandon(void)
             rc = eng_insert_series(x.ld, TSDB_FLOAT32, 0, ts, v, 40);
         }
         tsdb_set_abandon_flag(NULL);
-        CHECK_EQ(rc, TSDB_ERR_ABANDONED);
+        CHECK_EQ(rc, TSDB_ERR_INDETERMINATE); /* not ABANDONED, "discarded": the replicas have it */
         CHECK(ld_last(&x) > before); /* the marker went out before the abandoned publish */
         CHECK(eng_check(x.ld) != 0); /* fail-stop */
         xp_stop(&x); /* a failed engine closes without a flush */
     }
     printf("  a leader whose publish fails after its COMMIT marker is committed fails the engine\n");
+}
+
+/* Specular D-19: a leader's large write that fails past its COMMIT marker leaves that marker's position on its thread
+ * (lead_pos), and tsdbd's worker goes on with other volumes. A delete that matches no part takes no marker, but it did
+ * record the position left behind as `done` in the RSTATE of its own volume: every COMMIT of that volume up to there
+ * was then skipped once the directory was a replica again (a failover), and the acknowledged rows were missing without
+ * a word. Volume A fails far ahead at posA; the same thread deletes nothing on volume B; B's other member leads and
+ * writes a large insert below posA, which the old leader must have. Mutant leadposleft. */
+static void case_lead_pos_left(void)
+{
+    xport a, b;
+    xp_start(&a, "lpla");
+    for (int i = 0; i < 20; i++)
+        xp_rows(&a, 0, i * 10, 10, 100); /* A's log is well ahead of B's */
+    volatile int flag = 1;
+    int64_t ts[40];
+    float v[40];
+    for (int i = 0; i < 40; i++)
+        ts[i] = T0 + 1000LL * (300 + i), v[i] = (float)i;
+    tsdb_set_abandon_flag(&flag);
+    CHECK(eng_insert_series(a.ld, TSDB_FLOAT32, 0, ts, v, 40) != 0);
+    tsdb_set_abandon_flag(NULL);
+    CHECK(eng_check(a.ld) != 0);
+    uint64_t pos_a = ld_last(&a);
+    xp_stop(&a);
+
+    char od[PATH_MAX], rd[PATH_MAX];
+    xp_start(&b, "lplb");
+    snprintf(od, sizeof od, "%s", b.ldir);
+    rdir(rd, sizeof rd, &b);
+    xp_rows(&b, 0, 0, 10, 100);
+    xp_step(&b, "LP: rows");
+    CHECK_EQ(eng_delete_range(b.ld, 1, T0 + 90 * DAY_MS, T0 + 91 * DAY_MS), 0); /* no part there */
+    uint64_t end = ld_last(&b), done = 0;
+    CHECK(end < pos_a);
+    uint8_t *img = NULL;
+    size_t il = 0;
+    pthread_mutex_lock(&b.ld->publish_lock);
+    CHECK_EQ(leader_rs_image(b.ld, &img, &il, &done), 0);
+    pthread_mutex_unlock(&b.ld->publish_lock);
+    free(img);
+    if (done > end)
+        fprintf(stderr, "LP: B's RSTATE says every COMMIT up to %" PRIu64 " is done, its log ends at %" PRIu64 " (A failed at %"
+                PRIu64 ")\n", done, end, pos_a);
+    CHECK(done <= end);
+    /* the failover: the other member leads and the old leader follows it */
+    eng_close(b.ld);
+    b.ld = NULL;
+    eng *ex = NULL, *n = NULL;
+    CHECK_EQ(open_replica(od, end, &ex), 0);
+    uint64_t pos = 0;
+    CHECK_EQ(replica_epoch_begin(b.rep, 1, "node-b", &pos), 0);
+    CHECK_EQ(replica_sync(b.rep), 0);
+    CHECK_EQ(ship_from(b.rep, ex), 0);
+    CHECK_EQ(replica_apply(b.rep, pos), 0);
+    CHECK_EQ(replica_apply(ex, pos), 0);
+    uint64_t old[256];
+    size_t nold = wal_seqs(rd, old, 256);
+    CHECK(nold >= 1 && nold < 256);
+    CHECK_EQ(replica_promote(&b.rep, pos, &n), 0);
+    if (!n || !ex)
+        exit(2);
+    b.ld = n;
+    b.rep = ex;
+    snprintf(b.ldir, sizeof b.ldir, "%s", rd);
+    struct stat st;
+    char p[PATH_MAX + 64], nm[64];
+    wal_name(nm, sizeof nm, old[nold - 1]);
+    snprintf(p, sizeof p, "%s/%s", rd, nm);
+    CHECK_EQ(stat(p, &st), 0);
+    b.cseq = old[nold - 1];
+    b.coff = (uint64_t)st.st_size;
+    n->opt.wal_max_batch_rows = 16;
+    CHECK_EQ(eng_leader_attach(n, &XOPS), 0);
+    eng_leader_replay_floor(n, n->fno_next);
+    xp_rows(&b, 0, 20, 40, 2000); /* a COMMIT below posA */
+    CHECK(ld_last(&b) < pos_a);
+    xp_step(&b, "LP: the new leader's large insert on the old leader");
+    xp_stop(&b);
+    printf("  a position left on a thread by a large write that failed is not taken for another volume's\n");
+}
+
+/* What a leader's operation needs after its marker (memory, a file) is there before the marker goes out, where a failure
+ * is a plain refusal: nothing in the log, the engine healthy, the next operation accepted and the replica its equal. A
+ * step that fails after the committed marker all the same fails the engine and answers "outcome unknown": the replicas
+ * carry the marker out whatever the leader does (leader_marked). Specular D-20 to D-23: a RETENTION file that could not
+ * be opened and records of CLASSES without memory left the marker out and the leader without them, and its next record
+ * named the same offset (every replica stopped as damaged); a drop without memory for the list of its parts left the
+ * leader with rows that the replicas had dropped. Mutants preparelate, markedgoeson, markedrc, manifestrc. */
+
+/* Every write to `fd` fails from now on (EBADF). */
+static void unwritable(int fd)
+{
+    int ro = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0 && ro >= 0 && dup2(ro, fd) == fd);
+    close(ro);
+}
+
+/* The operations of a leader whose own step fails behind the committed marker, one per kind of marker and file. */
+enum { LM_RET_WRITE, LM_RET_TABLE, LM_RET_MANIFEST, LM_DROP, LM_DROP_FLUSH, LM_DELETE, LM_COMMIT_SYNC_INS,
+       LM_COMMIT_SYNC_DEL, LM_CLASSES, LM_SERIES, LM_STATES, LM_LOSSY_CREATE, LM_LOSSY_SET, LM_LOSSY_RULE,
+       LM_LOSSY_RULE_DROP, LM_SUM_SET, LM_SUM_RULE, LM_SUM_RULE_DROP, LM_N };
+static const char *const lm_names[LM_N] = {
+    "RETENTION's write", "RETENTION's table", "MANIFEST's write after a limit", "a drop's list", "a drop's flush",
+    "a delete's parts", "a large insert's WAL sync", "a delete's WAL sync", "CLASSES' write", "SERIES' write",
+    "STATES' write", "LOSSY's write (a create)", "LOSSY's write (a setting)", "LOSSY's write (a rule)",
+    "LOSSY's write (a rule's drop)", "LOSSY's write (a summary policy)", "LOSSY's write (a summary rule)",
+    "LOSSY's write (a summary rule's drop)"};
+
+/* One-shot wal_test_sync_hook: replaces db->wal_fd with a pipe fd right after jr->bytes shipped the marker and
+ * before tsdb_fdatasync, so fdatasync fails with EINVAL while the marker's bytes are already on the replica. */
+static eng *lm_sync_target;
+static void lm_sync_fail_hook(eng *db)
+{
+    if (db != lm_sync_target)
+        return;
+    lm_sync_target = NULL;
+    int pfd[2];
+    if (pipe(pfd) == 0) {
+        (void)dup2(pfd[0], db->wal_fd);
+        close(pfd[0]);
+        close(pfd[1]);
+    }
+}
+
+struct lm_drop_job {
+    eng *db;
+    int64_t ts;
+    int rc;
+};
+
+static void *lm_drop_worker(void *arg)
+{
+    struct lm_drop_job *j = arg;
+    j->rc = eng_drop_before(j->db, j->ts);
+    return NULL;
+}
+
+struct lm_ids {
+    uint32_t lossy, plain;       /* float64 series: one with a LOSSY setting, one without */
+    uint64_t rule, sum_rule;
+};
+
+/* Each file has a record already, so that the step under test fails at its write and not at the file's making. */
+static void lm_setup(xport *x, struct lm_ids *id)
+{
+    const tsdb_lossy l1 = {.mode = TSDB_LOSSY_STEP10, .exp = 3, .from_ts = TSDB_LOSSY_TS_ALL};
+    const tsdb_summary_policy sp = {.summarize_after_ms = 3 * DAY_MS, .interval_ms = 300000};
+    uint32_t code;
+    xp_rows(x, 0, 0, 10, 100);
+    CHECK_EQ(eng_flush(x->ld), 0);
+    CHECK_EQ(eng_set_retention(x->ld, 1, 30 * DAY_MS), 0);
+    eng_leader_replay_floor(x->ld, x->ld->fno_next); /* a switch waits for it */
+    CHECK_EQ(eng_class_switch(x->ld, 0, 2, NULL), 0);
+    CHECK_EQ(eng_state(x->ld, "lm-on", true, &code), 0);
+    CHECK_EQ(eng_series_create_lossy(x->ld, "lm/lossy", TSDB_FLOAT64, 0, &l1, &id->lossy), 0);
+    CHECK_EQ(eng_series(x->ld, "lm/plain", TSDB_FLOAT64, &id->plain), 0);
+    CHECK_EQ(eng_lossy_rule_add(x->ld, 1, TSDB_LOSSY_SEL_PREFIX, "lmr/", &l1, 0, &id->rule), 0);
+    CHECK_EQ(eng_summary_rule_add(x->ld, 1, TSDB_LOSSY_SEL_PREFIX, "lms/", &sp, 0, &id->sum_rule), 0);
+}
+
+static int lm_step(xport *x, int k, const struct lm_ids *id)
+{
+    const tsdb_lossy l0 = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = T0 + 20 * DAY_MS};
+    const tsdb_summary_policy sp = {.summarize_after_ms = 4 * DAY_MS, .interval_ms = 300000};
+    eng *ld = x->ld;
+    char p[PATH_MAX + 32];
+    uint32_t n;
+    uint64_t r;
+    if (k == LM_RET_TABLE || k == LM_DROP || k == LM_DROP_FLUSH || k == LM_DELETE) {
+        if (k == LM_DROP_FLUSH) /* ensure active memtable is non-empty so leader_drop rotates and flushes it */
+            xp_rows(x, 0, 50, 8, 500);
+        eng_test_fail_db = ld;
+        atomic_store(&eng_test_fail_step, k == LM_RET_TABLE   ? TF_RETENTION_TABLE
+                                          : k == LM_DROP      ? TF_DROP_RETIRE
+                                          : k == LM_DROP_FLUSH ? TF_DROP_FLUSH : TF_DELETE_PUBLISH);
+    } else if (k == LM_COMMIT_SYNC_INS || k == LM_COMMIT_SYNC_DEL) {
+        lm_sync_target = ld;
+        __atomic_store_n(&wal_test_sync_hook, lm_sync_fail_hook, __ATOMIC_RELEASE);
+    } else if (k == LM_RET_WRITE) {
+        unwritable(ld->ret_fd);
+    } else if (k == LM_CLASSES) {
+        unwritable(ld->cls_fd);
+    } else if (k == LM_SERIES || k == LM_STATES) {
+        unwritable(k == LM_SERIES ? ld->series.fd : ld->states.fd);
+    } else if (k >= LM_LOSSY_CREATE) {
+        unwritable(ld->lossy.fd);
+    } else { /* the open of MANIFEST for writing fails: EISDIR */
+        snprintf(p, sizeof p, "%s/MANIFEST", x->ldir);
+        CHECK(unlink(p) == 0 && mkdir(p, 0755) == 0);
+    }
+    int rc = TSDB_ERR_INVALID;
+    switch (k) {
+    case LM_RET_WRITE:
+    case LM_RET_TABLE:
+    case LM_RET_MANIFEST: rc = eng_set_retention(ld, 1, 60 * DAY_MS); break;
+    case LM_DROP:
+    case LM_DROP_FLUSH: rc = eng_drop_before(ld, T0 + 10 * DAY_MS); break;
+    case LM_DELETE:
+    case LM_COMMIT_SYNC_DEL: rc = eng_delete_range(ld, 0, T0, T0 + 5000); break;
+    case LM_COMMIT_SYNC_INS: {
+        int64_t ts[40];
+        float v[40];
+        for (int i = 0; i < 40; i++)
+            ts[i] = T0 + 20 * DAY_MS + 1000LL * i, v[i] = (float)(1000 + i);
+        rc = eng_insert_series(ld, TSDB_FLOAT32, 0, ts, v, 40);
+        break;
+    }
+    case LM_CLASSES: rc = eng_class_switch(ld, 1, 2, NULL); break;
+    case LM_SERIES: rc = eng_series(ld, "lm/new", TSDB_FLOAT64, &n); break;
+    case LM_STATES: rc = eng_state(ld, "lm-off", true, &n); break;
+    case LM_LOSSY_CREATE: rc = eng_series_create_lossy(ld, "lm/newlossy", TSDB_FLOAT64, 0, &l0, &n); break;
+    case LM_LOSSY_SET: rc = eng_series_set_lossy(ld, id->lossy, &l0, NULL); break;
+    case LM_LOSSY_RULE: rc = eng_lossy_rule_add(ld, 1, TSDB_LOSSY_SEL_PREFIX, "lmr2/", &l0, 0, &r); break;
+    case LM_LOSSY_RULE_DROP: rc = eng_lossy_rule_drop(ld, id->rule); break;
+    case LM_SUM_SET: rc = eng_series_set_summary(ld, id->plain, &sp); break;
+    case LM_SUM_RULE: rc = eng_summary_rule_add(ld, 1, TSDB_LOSSY_SEL_PREFIX, "lms2/", &sp, 0, &r); break;
+    case LM_SUM_RULE_DROP: rc = eng_summary_rule_drop(ld, id->sum_rule); break;
+    }
+    __atomic_store_n(&wal_test_sync_hook, NULL, __ATOMIC_RELEASE);
+    CHECK(lm_sync_target == NULL);
+    CHECK_EQ(atomic_load(&eng_test_fail_step), TF_NONE); /* the step was reached */
+    return rc;
+}
+
+static void case_leader_marked(void)
+{
+    xport x;
+    char p[PATH_MAX + 32];
+    /* refusals before the marker */
+    xp_start(&x, "lmkd");
+    xp_rows(&x, 0, 0, 10, 100);
+    xp_step(&x, "LM: rows");
+    CHECK(x.ld->ret_fd < 0);
+    snprintf(p, sizeof p, "%s/RETENTION", x.ldir);
+    CHECK_EQ(mkdir(p, 0755), 0); /* the open for writing fails (EISDIR), as it would for want of a descriptor */
+    uint64_t before = ld_last(&x);
+    CHECK_EQ(eng_set_retention(x.ld, 1, 30 * DAY_MS), TSDB_ERR_IO);
+    CHECK_EQ(ld_last(&x), before);
+    CHECK_EQ(eng_check(x.ld), 0);
+    CHECK_EQ(rmdir(p), 0);
+    CHECK_EQ(eng_set_retention(x.ld, 1, 60 * DAY_MS), 0); /* the next record: at the offset the refused one named */
+    xp_step(&x, "LM: a limit after a refused one");
+    CHECK_EQ(eng_retention(x.rep, 1), 60 * DAY_MS);
+    xp_stop(&x);
+    xp_start(&x, "lmkc"); /* a pair of its own: the mutant breaks the one above */
+    xp_rows(&x, 0, 0, 10, 100);
+    xp_step(&x, "LM: rows for a class switch");
+    before = ld_last(&x);
+    eng_leader_replay_floor(x.ld, x.ld->fno_next); /* a switch waits for it */
+    CHECK(x.ld->cls_fd < 0);
+    snprintf(p, sizeof p, "%s/CLASSES", x.ldir);
+    CHECK_EQ(mkdir(p, 0755), 0);
+    CHECK_EQ(eng_class_switch(x.ld, 0, 2, NULL), TSDB_ERR_IO);
+    CHECK_EQ(ld_last(&x), before);
+    CHECK_EQ(eng_check(x.ld), 0);
+    CHECK_EQ(rmdir(p), 0);
+    eng_test_fail_db = x.ld;
+    atomic_store(&eng_test_fail_step, TF_CLASS_RECORDS);
+    CHECK_EQ(eng_class_switch(x.ld, 0, 2, NULL), TSDB_ERR_NOMEM);
+    CHECK_EQ(atomic_load(&eng_test_fail_step), TF_NONE); /* the step was reached */
+    CHECK_EQ(ld_last(&x), before);
+    CHECK_EQ(eng_check(x.ld), 0);
+    CHECK_EQ(eng_class_switch(x.ld, 0, 2, NULL), 0);
+    xp_step(&x, "LM: a class switch after a refused one");
+    xp_stop(&x);
+
+    /* a limit in force whose MANIFEST had no memory: done, not failed (its followers see it with the next publish) */
+    xp_start(&x, "lmkm");
+    xp_rows(&x, 0, 0, 10, 100);
+    CHECK_EQ(eng_flush(x.ld), 0);
+    eng_test_fail_db = x.ld;
+    atomic_store(&eng_test_fail_step, TF_MANIFEST);
+    CHECK_EQ(eng_set_retention(x.ld, 1, 60 * DAY_MS), 0);
+    CHECK_EQ(atomic_load(&eng_test_fail_step), TF_NONE);
+    CHECK_EQ(eng_check(x.ld), 0);
+    xp_step(&x, "LM: a limit whose MANIFEST waits");
+    CHECK_EQ(eng_retention(x.rep, 1), 60 * DAY_MS);
+    xp_stop(&x);
+
+    /* refusal of a DROP before its marker (admit refuses -> fno == 0): plain refusal, engine healthy, no drop */
+    xp_start(&x, "lmkd0");
+    xp_rows(&x, 0, 0, 8, 100);
+    xp_step(&x, "LM: rows before refused drop");
+    before = ld_last(&x);
+    x.refuse_once = TSDB_ERR_UNAVAILABLE;
+    CHECK_EQ(eng_drop_before(x.ld, T0 + 10 * DAY_MS), TSDB_ERR_UNAVAILABLE);
+    CHECK_EQ(ld_last(&x), before);
+    CHECK_EQ(eng_check(x.ld), 0);
+    CHECK(xp_same(&x, "LM: refused drop left rows intact"));
+    xp_stop(&x);
+
+    /* deposed during a DROP's flush (fno != 0, lead_deposed): INDETERMINATE without failing the engine */
+    xp_start(&x, "lmkdd");
+    xp_rows(&x, 0, 0, 4, 100);
+    xp_step(&x, "LM: committed rows before deposed drop");
+    uint64_t c0 = ld_last(&x);
+    x.manual = true;
+    ljob wj = {.db = x.ld, .s = 0, .t0 = 10, .n = 4};
+    pthread_t wth;
+    CHECK_EQ(pthread_create(&wth, NULL, ljob_main, &wj), 0);
+    for (int i = 0; i < 5000 && eng_wal_durable_fno(x.ld) < c0 + 4; i++)
+        usleep(1000);
+    CHECK(eng_wal_durable_fno(x.ld) >= c0 + 4); /* uncommitted rows in active memtable */
+    before = ld_last(&x);
+    struct lm_drop_job dj = {.db = x.ld, .ts = T0 + 10 * DAY_MS, .rc = -999};
+    pthread_t dth;
+    CHECK_EQ(pthread_create(&dth, NULL, lm_drop_worker, &dj), 0);
+    for (int i = 0; i < 5000 && ld_last(&x) <= before; i++)
+        usleep(1000);
+    CHECK(ld_last(&x) > before); /* DROP marker entered the log while flush waits on eng_leader_wait */
+    eng_leader_depose(x.ld);
+    pthread_join(dth, NULL);
+    pthread_join(wth, NULL);
+    CHECK_EQ(wj.rc, TSDB_ERR_INDETERMINATE);
+    CHECK_EQ(dj.rc, TSDB_ERR_INDETERMINATE);
+    CHECK_EQ(eng_check(x.ld), 0);
+    xp_stop(&x);
+
+    /* failures after it */
+    for (int k = 0; k < LM_N; k++) {
+        struct lm_ids id = {0};
+        xp_start(&x, "lmkf");
+        lm_setup(&x, &id);
+        xp_step(&x, "LM: one record of each kind");
+        before = ld_last(&x);
+        int rc = lm_step(&x, k, &id);
+        CHECK(ld_last(&x) > before); /* the marker is in the log (and for sync fail, its bytes went out) */
+        if (rc != TSDB_ERR_INDETERMINATE || eng_check(x.ld) == 0) {
+            fprintf(stderr, "LM: %s failed after its marker: the call answered %d, the engine %s\n", lm_names[k], rc,
+                    eng_check(x.ld) == 0 ? "GOES ON WITHOUT IT" : "failed");
+            failures++;
+        }
+        if (k == LM_DROP_FLUSH) {
+            /* The DROP marker was synced and shipped despite the flush failure: the replica drops the rows. */
+            CHECK_EQ(xp_pump(&x, ld_last(&x)), 0);
+            qctx qr = {.n = 0};
+            CHECK_EQ(eng_query_raw_ex(x.rep, 0, T0 - 1000, T0 + 10 * DAY_MS, false, 0, qfn, &qr), 0);
+            CHECK_EQ(qr.n, 0);
+        }
+        /* the outcome of a call that finds the engine failed is known: nothing was done */
+        CHECK_EQ(eng_series_set_lossy(x.ld, id.plain, &(tsdb_lossy){.mode = TSDB_LOSSY_STEP10, .exp = 1,
+                                                                    .from_ts = T0 + 20 * DAY_MS}, NULL), TSDB_ERR_IO);
+        atomic_store(&eng_test_fail_step, TF_NONE);
+        xp_stop(&x);
+    }
+
+    /* an engine without replicas: a limit whose durable record cannot be put in force fails it too (the next open would
+     * put it in force, after an answer that said it was refused) */
+    char d[PATH_MAX];
+    fresh(d, "lmk1");
+    tsdb_options o;
+    tsdb_options_init(&o);
+    eng *e;
+    CHECK_EQ(eng_open(d, &o, &e), 0);
+    uint32_t id;
+    CHECK_EQ(eng_series(e, "s", TSDB_FLOAT32, &id), 0);
+    eng_test_fail_db = e;
+    atomic_store(&eng_test_fail_step, TF_RETENTION_TABLE);
+    CHECK_EQ(eng_set_retention(e, id, 30 * DAY_MS), TSDB_ERR_IO);
+    CHECK(eng_check(e) != 0);
+    eng_close(e);
+    CHECK_EQ(eng_open(d, &o, &e), 0);
+    CHECK_EQ(eng_retention(e, id), 30 * DAY_MS);
+    eng_close(e);
+    printf("  a leader refuses before its marker what it has no memory or file for, and one that fails after a committed "
+           "marker stops, the outcome unknown\n");
+}
+
+/* LA: below min_isr a leader's operation is carried out and its answer waits, with no engine lock held. Every kind of
+ * operation that a client waits for is held between the two (the commit point has passed its record, the ISR is short):
+ * the locks that a flush and a snapshot take must be free, a flush and a snapshot (cut at the end of the log) must go
+ * through, the replica that applies the same records must answer the same, and the client must not have its answer.
+ * It comes when the ISR is back, or "outcome unknown" when the leader is deposed first. Until 2026-12-23 one point
+ * served for both, and an operation that waited kept its locks: no snapshot could be made, although a member that needs
+ * one may be what the ISR waits for. Mutants: onepoint (as it was), answerheld (answered at the commit point),
+ * batchanswer (a large insert that another thread committed is answered at the commit point), seenheld (the second try
+ * of an idempotent write is told "done" below min_isr).
+ * A write that finds nothing to change logs nothing, so nothing of it is ever committed: its "done" says how the volume
+ * is, as a read does, and is given only where a read would be answered (jr_ops.read_probe; review of D-40). Mutant
+ * unloggedok (answered whatever the probe says: by a leader that was replaced and has not heard of it, too). */
+enum { LA_SMALL, LA_LARGE, LA_REPLACE, LA_DELETE, LA_SESSION, LA_DROP, LA_RETENTION, LA_SERIES, LA_STATE,
+       LA_LOSSY_CREATE, LA_LOSSY_SET, LA_LOSSY_RULE, LA_LOSSY_RULE_DROP, LA_SUM_SET, LA_SUM_RULE, LA_SUM_RULE_DROP,
+       LA_N };
+static const char *const la_names[LA_N] = {
+    "a small insert", "a large insert", "a replace", "a delete", "a delete of nothing with a session", "a drop",
+    "a retention limit", "a new series", "a new state", "a new lossy series", "a lossy setting", "a lossy rule",
+    "a lossy rule's drop", "a summary policy", "a summary rule", "a summary rule's drop"};
+
+typedef struct la_job {
+    xport *x;
+    struct lm_ids id;
+    int k, rc;
+    const tsdb_write_idemp *idemp;
+    atomic_bool done;
+} la_job;
+
+static atomic_int LA_GATE; /* 1: a marker's wait (jr_ops.wait) does not return */
+static atomic_int LA_WAITS; /* the waits that a gate has held */
+
+static int la_wait(void *ctx, eng *db, uint64_t last)
+{
+    if (atomic_load(&LA_GATE))
+        atomic_fetch_add(&LA_WAITS, 1);
+    while (atomic_load(&LA_GATE))
+        usleep(1000);
+    return xp_wait(ctx, db, last);
+}
+
+static int la_probe(void *ctx, eng *db) /* as the driver's: no write is taken while the ISR is short */
+{
+    (void)db;
+    return atomic_load(&((xport *)ctx)->isr_short) ? TSDB_ERR_UNAVAILABLE : 0;
+}
+
+static atomic_bool LA_NOREADS; /* this leader may answer no read now (its lease does not count for the volume) */
+
+static int la_read_probe(void *ctx, eng *db)
+{
+    (void)ctx, (void)db;
+    return atomic_load(&LA_NOREADS) ? TSDB_ERR_UNAVAILABLE : 0;
+}
+
+static void *la_main(void *arg)
+{
+    la_job *j = arg;
+    eng *ld = j->x->ld;
+    const tsdb_lossy l0 = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = T0 + 20 * DAY_MS};
+    const tsdb_summary_policy sp = {.summarize_after_ms = 4 * DAY_MS, .interval_ms = 300000};
+    int64_t ts[NT];
+    float v[NT];
+    for (int i = 0; i < NT; i++)
+        ts[i] = T0 + 1000LL * i, v[i] = 5000.0f + (float)i;
+    uint32_t n;
+    uint64_t r;
+    int rc = TSDB_ERR_INVALID;
+    cur_write_idemp = j->idemp;
+    switch (j->k) {
+    case LA_SMALL: rc = eng_insert_series(ld, TSDB_FLOAT32, 0, ts, v, 5); break;
+    case LA_LARGE: rc = eng_insert_series(ld, TSDB_FLOAT32, 0, ts, v, NT); break;
+    case LA_REPLACE: rc = eng_replace_range(ld, TSDB_FLOAT32, 0, T0, T0 + 9000, ts, v, 9); break;
+    case LA_DELETE: rc = eng_delete_range(ld, 0, T0, T0 + 5000); break;
+    case LA_SESSION: rc = eng_delete_range(ld, 0, T0 + 50 * DAY_MS, T0 + 51 * DAY_MS); break;
+    case LA_DROP: rc = eng_drop_before(ld, T0 + 10 * DAY_MS); break;
+    case LA_RETENTION: rc = eng_set_retention(ld, 1, 60 * DAY_MS); break;
+    case LA_SERIES: rc = eng_series(ld, "la/new", TSDB_FLOAT64, &n); break;
+    case LA_STATE: rc = eng_state(ld, "la-off", true, &n); break;
+    case LA_LOSSY_CREATE: rc = eng_series_create_lossy(ld, "la/newlossy", TSDB_FLOAT64, 0, &l0, &n); break;
+    case LA_LOSSY_SET: rc = eng_series_set_lossy(ld, j->id.lossy, &l0, NULL); break;
+    case LA_LOSSY_RULE: rc = eng_lossy_rule_add(ld, 1, TSDB_LOSSY_SEL_PREFIX, "lar/", &l0, 0, &r); break;
+    case LA_LOSSY_RULE_DROP: rc = eng_lossy_rule_drop(ld, j->id.rule); break;
+    case LA_SUM_SET: rc = eng_series_set_summary(ld, j->id.plain, &sp); break;
+    case LA_SUM_RULE: rc = eng_summary_rule_add(ld, 1, TSDB_LOSSY_SEL_PREFIX, "las/", &sp, 0, &r); break;
+    case LA_SUM_RULE_DROP: rc = eng_summary_rule_drop(ld, j->id.sum_rule); break;
+    }
+    cur_write_idemp = NULL;
+    j->rc = rc;
+    atomic_store(&j->done, true);
+    return NULL;
+}
+
+/* n operations, each on its thread, come to where their answers wait (the write wait hook says so). False, with a line,
+ * when one has its answer or they do not get there. */
+static bool la_held(la_job *j, int n, const char *what)
+{
+    for (int i = 0; i < 5000; i++) {
+        for (int k = 0; k < n; k++)
+            if (atomic_load(&j[k].done)) {
+                fprintf(stderr, "LA: %s was answered (%d) below min_isr\n", what, j[k].rc);
+                failures++;
+                return false;
+            }
+        if (atomic_load(&HOOK_N) >= n)
+            return true;
+        usleep(2000);
+    }
+    fprintf(stderr, "LA: %s does not get to its answer below min_isr\n", what);
+    failures++;
+    return false;
+}
+
+/* What a flush and a snapshot need is free, and both go through; a flush waiting for good would hang the test, so the
+ * commit point and the locks are looked at first. */
+static bool la_goes_on(xport *x, const char *what)
+{
+    eng *ld = x->ld;
+    if (eng_leader_commit_pos(ld) < ld_last(x)) {
+        fprintf(stderr, "LA: %s holds the commit point back below min_isr\n", what);
+        failures++;
+        return false;
+    }
+    struct {
+        pthread_mutex_t *m;
+        const char *name;
+    } l[] = {{&ld->flush_lock, "flush_lock"}, {&ld->series.append_lock, "SERIES' lock"},
+             {&ld->states.append_lock, "STATES' lock"}, {&ld->lossy_lock, "lossy_lock"}, {&ld->ret_lock, "ret_lock"},
+             {&ld->class_lock, "class_lock"}, {&ld->publish_lock, "publish_lock"}};
+    struct timespec t;
+    bool ok = true;
+    for (size_t i = 0; i < sizeof l / sizeof l[0]; i++) {
+        clock_gettime(CLOCK_REALTIME, &t);
+        t.tv_sec += 5; /* another thread of the engine may have it for a moment */
+        if (pthread_mutex_timedlock(l[i].m, &t) == 0) {
+            pthread_mutex_unlock(l[i].m);
+        } else {
+            fprintf(stderr, "LA: %s waits for its answer below min_isr with %s\n", what, l[i].name);
+            failures++;
+            ok = false;
+        }
+    }
+    clock_gettime(CLOCK_REALTIME, &t);
+    t.tv_sec += 5;
+    if (pthread_rwlock_timedwrlock(&ld->cls_rw, &t) == 0) {
+        pthread_rwlock_unlock(&ld->cls_rw);
+    } else {
+        fprintf(stderr, "LA: %s waits for its answer below min_isr with cls_rw\n", what);
+        failures++;
+        ok = false;
+    }
+    if (!ok)
+        return false;
+    CHECK_EQ(eng_flush(ld), 0);
+    struct snap_info si = {0};
+    CHECK_EQ(snap_make(ld, "snap_la", &si), 0);
+    CHECK_EQ(si.p, ld_last(x));
+    char p[PATH_MAX + 32];
+    snprintf(p, sizeof p, "%s/snap_la", x->ldir);
+    CHECK_EQ(snap_release(p), 0);
+    CHECK_EQ(xp_pump(x, ld_last(x)), 0);
+    if (!xp_same(x, what)) { /* the leader answers as the replicas do, which apply up to the commit point */
+        failures++;
+        return false;
+    }
+    return true;
+}
+
+static void la_start(xport *x, struct lm_ids *id)
+{
+    xp_start(x, "lans");
+    XOPS.wait = la_wait;
+    XOPS.admit_probe = la_probe;
+    lm_setup(x, id);
+    xp_step(x, "LA: one record of each kind");
+    set_count_hook(x->ld);
+}
+
+/* Writes that log nothing, on a leader that may answer reads and on one that may not; the same operations with
+ * something to log are answered on both: their commit is what makes them true. */
+static void case_leader_unlogged(void)
+{
+    xport x;
+    struct lm_ids id;
+    la_start(&x, &id);
+    XOPS.read_probe = la_read_probe;
+    const tsdb_lossy l = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = T0 + 20 * DAY_MS};
+    const tsdb_write_idemp w = {.session = "la-unlogged", .seq = 1};
+    static const char *const what[] = {"a delete of nothing", "a lossy setting that is the setting already"};
+    CHECK_EQ(eng_series_set_lossy(x.ld, id.lossy, &l, NULL), 0);
+    for (int noreads = 0; noreads < 2; noreads++) {
+        atomic_store(&LA_NOREADS, noreads != 0);
+        uint64_t end = ld_last(&x);
+        int rc[2] = {eng_delete_range(x.ld, 0, T0 + 50 * DAY_MS, T0 + 51 * DAY_MS),
+                     eng_series_set_lossy(x.ld, id.lossy, &l, NULL)};
+        CHECK_EQ(ld_last(&x), end);
+        for (int k = 0; k < 2; k++)
+            if (rc[k] != (noreads ? TSDB_ERR_UNAVAILABLE : 0)) {
+                fprintf(stderr, "LA: %s was answered %d by a leader that may %s\n", what[k], rc[k],
+                        noreads ? "answer no reads" : "answer reads");
+                failures++;
+            }
+    }
+    uint64_t end = ld_last(&x);
+    cur_write_idemp = &w;
+    CHECK_EQ(eng_delete_range(x.ld, 0, T0 + 50 * DAY_MS, T0 + 51 * DAY_MS), 0); /* its session record is logged */
+    cur_write_idemp = NULL;
+    CHECK(ld_last(&x) > end);
+    end = ld_last(&x);
+    CHECK_EQ(eng_delete_range(x.ld, 0, T0, T0 + 5000), 0);
+    CHECK(ld_last(&x) > end);
+    atomic_store(&LA_NOREADS, false);
+    XOPS.read_probe = NULL;
+    xp_step(&x, "LA: writes that log nothing");
+    xp_stop(&x);
+    printf("  a write that changes nothing and logs nothing is answered only where a read is\n");
+}
+
+static void case_leader_answers(void)
+{
+    xport x;
+    pthread_t th[4];
+    for (int k = 0; k < LA_N; k++)
+        for (int depose = 0; depose < 2; depose++) {
+            tsdb_write_idemp w = {.session = "la-session", .seq = 7};
+            la_job j = {.x = &x, .k = k, .idemp = k == LA_SESSION ? &w : NULL};
+            la_start(&x, &j.id);
+            uint64_t before = ld_last(&x);
+            atomic_store(&x.isr_short, true);
+            CHECK_EQ(pthread_create(&th[0], NULL, la_main, &j), 0);
+            bool ok = la_held(&j, 1, la_names[k]) && la_goes_on(&x, la_names[k]);
+            CHECK(ld_last(&x) > before);
+            if (ok && atomic_load(&j.done)) { /* after the flush and the snapshot still */
+                fprintf(stderr, "LA: %s was answered (%d) below min_isr\n", la_names[k], j.rc);
+                failures++;
+                ok = false;
+            }
+            atomic_store(&x.isr_short, false);
+            if (depose && ok)
+                eng_leader_depose(x.ld);
+            else
+                eng_leader_commit(x.ld, ld_last(&x));
+            pthread_join(th[0], NULL);
+            CHECK_EQ(j.rc, depose && ok ? TSDB_ERR_INDETERMINATE : 0);
+            CHECK_EQ(eng_check(x.ld), 0);
+            xp_stop(&x);
+            if (!ok)
+                return; /* the rest would only take time */
+        }
+
+    /* A class switch is no client's: nothing waits for an answer, and the next operation of the thread owes nothing */
+    la_job a[3] = {{.x = &x}};
+    la_start(&x, &a[0].id);
+    atomic_store(&x.isr_short, true);
+    CHECK_EQ(eng_class_switch(x.ld, 1, 2, NULL), 0);
+    uint32_t code;
+    CHECK_EQ(eng_state(x.ld, "lm-on", true, &code), 0); /* a name that is there: a read */
+    CHECK_EQ(atomic_load(&HOOK_N), 0);
+    xp_stop(&x);
+
+    /* Large inserts that one thread commits for the others: the first is kept in its marker's wait until two more are
+     * queued, so one of these commits both */
+    la_start(&x, &a[0].id);
+    atomic_store(&x.isr_short, true);
+    atomic_store(&LA_GATE, 1);
+    for (int i = 0; i < 3; i++) {
+        a[i] = (la_job){.x = &x, .k = LA_LARGE};
+        CHECK_EQ(pthread_create(&th[i], NULL, la_main, &a[i]), 0);
+        for (int t = 0; t < 5000 && (i == 0 ? atomic_load(&LA_WAITS) == 0
+                                            : jr_p2_test_queued(x.ld->p2_grp) < (size_t)i); t++)
+            usleep(2000);
+        CHECK_EQ(jr_p2_test_queued(x.ld->p2_grp), (size_t)i);
+    }
+    atomic_store(&LA_GATE, 0);
+    bool ok = la_held(a, 3, "one of three large inserts committed together") &&
+              la_goes_on(&x, "one of three large inserts committed together");
+    atomic_store(&x.isr_short, false);
+    eng_leader_commit(x.ld, ld_last(&x));
+    for (int i = 0; i < 3; i++) {
+        pthread_join(th[i], NULL);
+        CHECK_EQ(a[i].rc, 0);
+    }
+    xp_step(&x, "LA: three large inserts");
+    xp_stop(&x);
+    if (!ok)
+        return;
+
+    /* An idempotent write sent again: while the first waits for its answer the second waits too, and one whose session
+     * record says "done" (a leader that was restarted has it from its log) is not told so below min_isr */
+    for (int k = LA_SMALL; k <= LA_DELETE; k++) {
+        tsdb_write_idemp w = {.session = "la-again", .seq = 3};
+        la_start(&x, &a[0].id);
+        a[1] = a[0] = (la_job){.x = &x, .k = k, .idemp = &w, .id = a[0].id};
+        atomic_store(&x.isr_short, true);
+        CHECK_EQ(pthread_create(&th[0], NULL, la_main, &a[0]), 0);
+        ok = la_held(a, 1, la_names[k]);
+        CHECK_EQ(pthread_create(&th[1], NULL, la_main, &a[1]), 0);
+        usleep(50000); /* time to be answered wrongly: a right one passes however long it is */
+        if (ok && (atomic_load(&a[0].done) || atomic_load(&a[1].done))) {
+            fprintf(stderr, "LA: %s sent again was answered below min_isr, the first of it not\n", la_names[k]);
+            failures++;
+        }
+        atomic_store(&x.isr_short, false);
+        eng_leader_commit(x.ld, ld_last(&x));
+        pthread_join(th[0], NULL);
+        pthread_join(th[1], NULL);
+        CHECK(a[0].rc == 0 && a[1].rc == 0);
+        uint64_t end = ld_last(&x);
+        atomic_store(&x.isr_short, true);
+        la_main(&a[1]);
+        if (a[1].rc != TSDB_ERR_UNAVAILABLE) {
+            fprintf(stderr, "LA: %s sent again below min_isr was answered %d from its session record\n", la_names[k],
+                    a[1].rc);
+            failures++;
+        }
+        atomic_store(&x.isr_short, false);
+        la_main(&a[1]);
+        CHECK_EQ(a[1].rc, 0);
+        CHECK_EQ(ld_last(&x), end); /* none was written twice */
+        xp_step(&x, "LA: a write sent again");
+        xp_stop(&x);
+    }
+    printf("  below min_isr a leader carries out what is committed and holds only the answers, with no lock\n");
+    case_leader_unlogged();
 }
 
 static void stop_flusher(eng *db) /* eng_halt's first step: no flush of the flusher's own from here on */
@@ -7517,6 +8938,8 @@ static void case_leader_guards(void)
     char rd[PATH_MAX + 8];
     snprintf(rd, sizeof rd, "%s_relog", x.ldir);
     CHECK_EQ(wal_relog(ld, rd, &rows), TSDB_ERR_INVALID);
+    CHECK_EQ(rows, 0);
+    CHECK_EQ(wal_relog(x.rep, rd, &rows), 0); /* a replica writes nothing, its log is the leader's: no such directory */
     CHECK_EQ(rows, 0);
     ljob a = {.db = ld, .s = 0, .t0 = 0, .n = 7};
     pthread_t ta, tf;
@@ -8052,7 +9475,7 @@ static void case_hardlink(void)
     printf("  a leader keeps its COMMITs' files linked while their segment is retained; a power loss before the publish keeps them\n");
 }
 
-/* r3a2 R5: names of COMMIT files repeat across engines in one process (the tmp counter starts again at every open), so
+/* r3a2 R5: names of COMMIT files repeated across engines in one process (before commit_tag; a COLD's still can), so
  * a leader serves a link only for the marker position that named it in this leadership. A leader's first large insert
  * names N at P1; reopened (a new leadership in the same process), its first large insert names N again, at P2, with
  * other bytes. P2 gives the new bytes; P1 is NOTFOUND (the replica takes a snapshot), never the new file under the old
@@ -8095,8 +9518,10 @@ static void case_link_pos(void)
     CHECK(p1 != 0);
     CHECK(leader_file_is(x.ld, p1, n1, x.held, x.held_len));
     CHECK_EQ(eng_leader_file_open(x.ld, p1 + 1, n1), TSDB_ERR_NOTFOUND); /* no marker there names it */
+    const uint64_t tag1 = x.ld->commit_tag;
     eng_close(x.ld);
     xp_open_leader(&x);
+    x.ld->commit_tag = tag1; /* a leadership draws its own (case_commit_names); a log written before that repeats names */
     xp_rows(&x, 0, 0, 40, 5000); /* the same rows' keys, other values: the same partition, other bytes */
     xp_step(&x, "LP: second leadership");
     const uint64_t p2 = x.ld->nlf ? x.ld->lf[x.ld->nlf - 1].fno : 0;
@@ -8480,6 +9905,10 @@ static int mutant_of(const char *m)
                         : strcmp(m, "earlyseal") == 0 ? MUT_REPLICA_EARLY_SEAL
                         : strcmp(m, "nostagehold") == 0 ? MUT_REPLICA_NO_STAGE_HOLD
                         : strcmp(m, "cutnohold") == 0 ? MUT_REPLICA_CUT_NO_HOLD
+                        : strcmp(m, "cutshared") == 0 ? MUT_REPLICA_CUT_SHARED
+                        : strcmp(m, "stageunseen") == 0 ? MUT_REPLICA_STAGE_UNSEEN
+                        : strcmp(m, "stagestale") == 0 ? MUT_REPLICA_STAGE_STALE
+                        : strcmp(m, "namepid") == 0 ? MUT_LEADER_NAME_PID
                         : strcmp(m, "nocommitflush") == 0 ? MUT_REPLICA_NO_COMMIT_FLUSH
                         : strcmp(m, "nodoneskip") == 0 ? MUT_REPLICA_NO_DONE_SKIP
                         : strcmp(m, "keepstaged") == 0 ? MUT_REPLICA_KEEP_STAGED
@@ -8496,6 +9925,7 @@ static int mutant_of(const char *m)
                         : strcmp(m, "ppostale") == 0 ? MUT_LEADER_PPOS_STALE
                         : strcmp(m, "noorphans") == 0 ? MUT_REPLICA_NO_STAGE_ORPHANS
                         : strcmp(m, "epochseg") == 0 ? MUT_REPLICA_EPOCH_SEG
+                        : strcmp(m, "epochunstaged") == 0 ? MUT_REPLICA_EPOCH_UNSTAGED
                         : strcmp(m, "leadervisible") == 0 ? MUT_LEADER_VISIBLE_DURABLE
                         : strcmp(m, "leaderflush") == 0 ? MUT_LEADER_FLUSH_UNCOMMITTED
                         : strcmp(m, "deposefails") == 0 ? MUT_LEADER_DEPOSE_FAILS
@@ -8508,6 +9938,16 @@ static int mutant_of(const char *m)
                         : strcmp(m, "wtaillocal") == 0 ? MUT_LEADER_WTAIL_LOCAL
                         : strcmp(m, "classmarkerlate") == 0 ? MUT_LEADER_CLASS_MARKER_LATE
                         : strcmp(m, "nowtailfrom") == 0 ? MUT_LEADER_NO_WTAIL_FROM
+                        : strcmp(m, "leadposleft") == 0 ? MUT_LEADER_POS_LEFT
+                        : strcmp(m, "markedgoeson") == 0 ? MUT_LEADER_MARKED_GOES_ON
+                        : strcmp(m, "markedrc") == 0 ? MUT_LEADER_MARKED_RC
+                        : strcmp(m, "preparelate") == 0 ? MUT_LEADER_PREPARE_LATE
+                        : strcmp(m, "manifestrc") == 0 ? MUT_MANIFEST_RC
+                        : strcmp(m, "onepoint") == 0 ? MUT_LEADER_ONE_POINT
+                        : strcmp(m, "answerheld") == 0 ? MUT_LEADER_ANSWER_HELD
+                        : strcmp(m, "batchanswer") == 0 ? MUT_LEADER_BATCH_ANSWER
+                        : strcmp(m, "seenheld") == 0 ? MUT_LEADER_SEEN_HELD
+                        : strcmp(m, "unloggedok") == 0 ? MUT_LEADER_UNLOGGED_OK
                         : strcmp(m, "markersplit") == 0 ? MUT_LEADER_MARKERS_SPLIT
                         : strcmp(m, "switchunattached") == 0 ? MUT_LEADER_SWITCH_UNATTACHED
                         : strcmp(m, "replicadropsfloor") == 0 ? MUT_REPLICA_KEEP_FLOOR
@@ -8535,6 +9975,10 @@ static int mutant_of(const char *m)
                         : strcmp(m, "freshunchecked") == 0 ? MUT_REPLICA_FRESH_UNCHECKED
                         : strcmp(m, "rscommittedtrue") == 0 ? MUT_REPLICA_RS_COMMITTED_TRUE
                         : strcmp(m, "rscommittedfalse") == 0 ? MUT_REPLICA_RS_COMMITTED_FALSE
+                        : strcmp(m, "doingnosave") == 0 ? MUT_REPLICA_DOING_NO_SAVE
+                        : strcmp(m, "doingnoclear") == 0 ? MUT_REPLICA_DOING_NO_CLEAR
+                        : strcmp(m, "doingnodirsync") == 0 ? MUT_REPLICA_DOING_NO_DIRSYNC
+                        : strcmp(m, "doingfirst") == 0 ? MUT_REPLICA_DOING_FIRST
                         : strcmp(m, "dropnorsave") == 0 ? MUT_REPLICA_DROP_NO_SAVE
                         : strcmp(m, "leaderclose") == 0 ? MUT_LEADER_CLOSE_FLUSH
                         : strcmp(m, "leadernorstate") == 0 ? MUT_LEADER_NO_RSTATE
@@ -8564,7 +10008,12 @@ static int mutant_of(const char *m)
                         : strcmp(m, "walsequnlocked") == 0 ? MUT_REPLICA_WALSEQ_UNLOCKED
                         : strcmp(m, "cutwalsequnlocked") == 0 ? MUT_REPLICA_CUT_WALSEQ_UNLOCKED
                         : strcmp(m, "ropendropflush") == 0 ? MUT_REPLICA_OPEN_DROP_FLUSH
-                        : strcmp(m, "droplatesave") == 0 ? MUT_REPLICA_DROP_LATE_SAVE : 0;
+                        : strcmp(m, "earlyready") == 0 ? MUT_FLOOR_EARLYREADY
+                        : strcmp(m, "droplatesave") == 0 ? MUT_REPLICA_DROP_LATE_SAVE
+                        : strcmp(m, "leaderkeptunpub") == 0 ? MUT_LEADER_KEPT_UNPUB
+                        : strcmp(m, "ropenskipcm") == 0 ? MUT_REPLICA_OPEN_SKIP_CM
+                        : strcmp(m, "dropflushrc") == 0 ? MUT_LEADER_DROP_FLUSH_RC
+                        : strcmp(m, "commitsyncrc") == 0 ? MUT_LEADER_COMMIT_SYNC_RC : 0;
 }
 
 /* Required 3 (R2 REVIEW M1): ACK latency (replica_append of the next record, replica_sync, replica_durable_end) on a
@@ -8794,6 +10243,209 @@ static void case_leader_replay(void)
     printf("  a leader's replay start passes a kept segment only once the saved floor covers it (told %" PRIu64
            ", a reopen at floor %" PRIu64 " replays from there), and a promoted leader's at its first floor save\n",
            told, c2);
+}
+
+/* CR-1: RSTATE.kept and leader segment unlinking must never pass a COMMIT marker that has not yet been published
+ * (rs->done < marker fno). A leader that flushes segment S while a large insert or delete in S is between
+ * leader_marker_wait and publish_lock must hold RSTATE.kept below S and keep S on disk; once jr_commit publishes
+ * the COMMIT, the deferred kept segment drains into RSTATE.kept in the same save and S can be unlinked.
+ * Defense in depth: replica_open_log refuses (TSDB_ERR_CORRUPT) an RSTATE.kept that skips an unapplied COMMIT/COLD.
+ * Mutants: leaderkeptunpub (skips unpublished-marker check), ropenskipcm (skips replica_open_log invariant). */
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    eng *target;
+    bool armed, paused, go;
+    uint64_t pos;
+} ku_gate = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+
+static void ku_hook(eng *db, uint64_t fno)
+{
+    pthread_mutex_lock(&ku_gate.mu);
+    if (ku_gate.armed && db == ku_gate.target) {
+        ku_gate.armed = false;
+        ku_gate.pos = fno;
+        ku_gate.paused = true;
+        pthread_cond_signal(&ku_gate.cv);
+        while (!ku_gate.go)
+            pthread_cond_wait(&ku_gate.cv, &ku_gate.mu);
+    }
+    pthread_mutex_unlock(&ku_gate.mu);
+}
+
+struct ku_job {
+    eng *db;
+    bool is_del;
+    int rc;
+};
+
+static void *ku_worker(void *arg)
+{
+    struct ku_job *j = arg;
+    if (j->is_del) {
+        j->rc = eng_delete_range(j->db, 0, T0 + 100000, T0 + 120000);
+    } else {
+        int64_t ts[40];
+        float v[40];
+        for (int i = 0; i < 40; i++)
+            ts[i] = T0 + 1000LL * (100 + i), v[i] = (float)(2000 + i);
+        j->rc = eng_insert_series(j->db, TSDB_FLOAT32, 0, ts, v, 40);
+    }
+    return NULL;
+}
+
+/* Rewrites RSTATE.kept in `dir/RSTATE` to `new_kept` with a valid trailing xxh64 checksum (for testing the
+ * replica_open_log defense-in-depth invariant against an on-disk RSTATE that skips an unapplied COMMIT). */
+static void patch_rstate_kept(const char *dir, uint64_t new_kept)
+{
+    char p[PATH_MAX + 32];
+    snprintf(p, sizeof p, "%s/RSTATE", dir);
+    int fd = open(p, O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    struct stat st;
+    CHECK_EQ(fstat(fd, &st), 0);
+    CHECK(st.st_size >= 80);
+    uint8_t *b = malloc((size_t)st.st_size);
+    CHECK(b != NULL);
+    CHECK_EQ(pread(fd, b, (size_t)st.st_size, 0), st.st_size);
+    uint64_t nd = 0;
+    memcpy(&nd, b + 40, 8);
+    size_t koff = 48 + (size_t)nd * 16;
+    CHECK(koff + 8 <= (size_t)st.st_size - 8);
+    memcpy(b + koff, &new_kept, 8);
+    uint64_t sum = xxh64(b, (size_t)st.st_size - 8, 0);
+    memcpy(b + (size_t)st.st_size - 8, &sum, 8);
+    CHECK_EQ(pwrite(fd, b, (size_t)st.st_size, 0), st.st_size);
+    close(fd);
+    free(b);
+}
+
+static void case_kept_unpub_commit(void)
+{
+    xport x;
+    xp_start(&x, "kuc");
+    /* Establish segment 1 as kept before the test segment 2. */
+    xp_rows(&x, 1, 0, 4, 10.0f);
+    CHECK_EQ(eng_flush(x.ld), 0);
+    xp_step(&x, "KU: initial segment");
+    uint64_t kept0 = 0;
+    CHECK_EQ(rs_kept_seq(x.ld, &kept0), 0);
+    CHECK(kept0 >= 1);
+
+    for (int phase = 0; phase < 2; phase++) {
+        bool is_del = phase == 1;
+        pthread_mutex_lock(&x.ld->buf_lock);
+        uint64_t seg_m = x.ld->wal_seq;
+        pthread_mutex_unlock(&x.ld->buf_lock);
+
+        /* Start large insert (phase 0) or delete (phase 1) and pause right after leader_marker_wait. */
+        pthread_mutex_lock(&ku_gate.mu);
+        ku_gate.target = x.ld;
+        ku_gate.armed = true;
+        ku_gate.paused = false;
+        ku_gate.go = false;
+        ku_gate.pos = 0;
+        pthread_mutex_unlock(&ku_gate.mu);
+        leader_test_after_commit_wait = ku_hook;
+
+        struct ku_job job = {.db = x.ld, .is_del = is_del, .rc = -999};
+        pthread_t th;
+        CHECK_EQ(pthread_create(&th, NULL, ku_worker, &job), 0);
+        pthread_mutex_lock(&ku_gate.mu);
+        while (!ku_gate.paused)
+            pthread_cond_wait(&ku_gate.cv, &ku_gate.mu);
+        uint64_t cpos = ku_gate.pos;
+        pthread_mutex_unlock(&ku_gate.mu);
+        leader_test_after_commit_wait = NULL;
+        CHECK(cpos > 0);
+
+        /* Write small rows on series 1 (outside series 0's lw_fence) into the SAME segment seg_m, then flush it
+         * while the COMMIT at cpos is committed but not yet published under publish_lock. */
+        xp_rows(&x, 1, 20 + phase * 10, 4, 100.0f + (float)phase * 50.0f);
+        uint64_t end = ld_last(&x);
+        CHECK(end > cpos);
+        eng_leader_keep_floor(x.ld, end, end); /* tight floor/keep: would unlink seg_m if unpinned */
+        CHECK_EQ(eng_flush(x.ld), 0);
+
+        uint64_t kept = 0;
+        CHECK_EQ(rs_kept_seq(x.ld, &kept), 0);
+        if (kept >= seg_m) {
+            fprintf(stderr, "KU: phase %d: RSTATE.kept (%" PRIu64 ") passed unpublished COMMIT at %" PRIu64
+                            " in segment %" PRIu64 "\n", phase, kept, cpos, seg_m);
+            failures++;
+        }
+        if (!seg_exists(x.ldir, seg_m)) {
+            fprintf(stderr, "KU: phase %d: segment %" PRIu64 " was unlinked before its COMMIT at %" PRIu64
+                            " published\n", phase, seg_m, cpos);
+            failures++;
+        }
+        if (replica_replay_start(x.ld) > cpos) {
+            fprintf(stderr, "KU: phase %d: replay_start (%" PRIu64 ") passed unpublished COMMIT at %" PRIu64 "\n",
+                    phase, replica_replay_start(x.ld), cpos);
+            failures++;
+        }
+
+        /* Simulate crash right here: copy leader's directory and open as a replica at floor == end. */
+        char crash_dir[PATH_MAX + 32];
+        snprintf(crash_dir, sizeof crash_dir, "%s_crash%d", x.ldir, phase);
+        sh("rm -rf '%s' && cp -a '%s' '%s'", crash_dir, x.ldir, crash_dir);
+        eng *ex = NULL;
+        int orc = open_replica(crash_dir, end, &ex);
+        if (orc != 0 || !ex) {
+            fprintf(stderr, "KU: phase %d: open_replica of crash copy failed (%d)\n", phase, orc);
+            failures++;
+        } else {
+            qctx q0 = {.n = 0};
+            CHECK_EQ(eng_query_raw_ex(ex, 0, T0, T0 + 1000LL * 200, false, 0, qfn, &q0), 0);
+            size_t want = is_del ? 20 : 40;
+            if (q0.n != want) {
+                fprintf(stderr, "KU: phase %d: crash copy has %zu rows of series 0, want %zu (COMMIT lost)\n",
+                        phase, q0.n, want);
+                failures++;
+            }
+            eng_close(ex);
+        }
+
+        /* Phase 0 defense-in-depth check: corrupt RSTATE.kept on a separate copy to seg_m and verify
+         * replica_open_log refuses it (TSDB_ERR_CORRUPT) rather than silently skipping the unapplied COMMIT. */
+        if (phase == 0 && kept < seg_m) {
+            char bad_dir[PATH_MAX + 32];
+            snprintf(bad_dir, sizeof bad_dir, "%s_bad", x.ldir);
+            sh("rm -rf '%s' && cp -a '%s' '%s'", bad_dir, x.ldir, bad_dir);
+            patch_rstate_kept(bad_dir, seg_m);
+            eng *bad = NULL;
+            int brc = open_replica(bad_dir, end, &bad);
+            if (brc != TSDB_ERR_CORRUPT || bad != NULL) {
+                fprintf(stderr, "KU: replica_open_log accepted RSTATE.kept=%" PRIu64
+                                " skipping unapplied COMMIT at %" PRIu64 " (rc=%d)\n", seg_m, cpos, brc);
+                failures++;
+                if (bad)
+                    eng_close(bad);
+            }
+        }
+
+        /* Resume the paused publish: jr_commit must now drain the deferred segment into RSTATE.kept. */
+        pthread_mutex_lock(&ku_gate.mu);
+        ku_gate.go = true;
+        pthread_cond_signal(&ku_gate.cv);
+        pthread_mutex_unlock(&ku_gate.mu);
+        pthread_join(th, NULL);
+        CHECK_EQ(job.rc, 0);
+
+        CHECK_EQ(rs_kept_seq(x.ld, &kept), 0);
+        if (kept < seg_m) {
+            fprintf(stderr, "KU: phase %d: RSTATE.kept (%" PRIu64 ") did not advance to %" PRIu64 " after publish\n",
+                    phase, kept, seg_m);
+            failures++;
+        }
+        eng_leader_keep_floor(x.ld, end, end);
+        CHECK(replica_replay_start(x.ld) > end);
+        CHECK(!seg_exists(x.ldir, seg_m)); /* now unlinked once published and covered by keep/floor */
+        xp_step(&x, is_del ? "KU: after delete publish" : "KU: after insert publish");
+    }
+
+    xp_stop(&x);
+    printf("  RSTATE.kept and segment unlinking hold behind unpublished COMMIT markers and drain on publish\n");
 }
 
 /* When a deposed leader with RSTATE.kept >= S reopens as a replica at a floor below S's end, replica_open_log() clamps
@@ -10584,7 +12236,183 @@ static void case_lossy_summary_leader(void)
         CHECK(hold > 0 && hold <= eng_wal_durable_fno(x.ld));
         xp_stop(&x);
     }
+
+    /* 5. Retained WAL segments on a promoted leader (wal_removed_synced == 0 while RSTATE.kept and lead_saved cover
+     *    the part's wal_seq): sum_key_is_open_locked must stay true before eng_leader_keep_floor confirms REPL.floor,
+     *    and become false once eng_leader_keep_floor covers the kept segment even with keep == 0 (WAL kept on disk). */
+    {
+        xport x;
+        xp_start(&x, "lossy_sum_kept");
+        int64_t t_base = (T0 / 60000LL) * 60000LL;
+        int64_t key = floor_div(t_base, x.ld->partition_ms) * x.ld->cls_kmul;
+        uint32_t sid = 0;
+        CHECK_EQ(eng_series_ex(x.ld, "rep.sum.kept", TSDB_FLOAT64, 0, &sid), 0);
+        int64_t ts[60];
+        double v[60];
+        for (int i = 0; i < 60; i++) {
+            ts[i] = t_base + 1000LL * i;
+            v[i] = 1.0 + (double)i;
+            CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT64, sid, &ts[i], &v[i], 1), 0);
+        }
+        CHECK_EQ(eng_flush(x.ld), 0);
+        tsdb_summary_policy pol = {.summarize_after_ms = 3LL * DAY_MS, .interval_ms = 60000LL};
+        CHECK_EQ(eng_series_set_summary(x.ld, sid, &pol), 0);
+        xp_step(&x, "sum kept setup");
+
+        /* Promote replica (which still retains wal_00000001.log on disk) into a new leader. */
+        uint64_t pos = 0;
+        CHECK_EQ(replica_epoch_begin(x.rep, 2, "node-b", &pos), 0);
+        CHECK_EQ(replica_sync(x.rep), 0);
+        CHECK_EQ(replica_apply(x.rep, pos), 0);
+        eng *n = NULL;
+        CHECK_EQ(replica_promote(&x.rep, pos, &n), 0);
+        CHECK(x.rep == NULL && n != NULL);
+        if (n) {
+            CHECK_EQ(eng_leader_attach(n, &XOPS), 0);
+            CHECK_EQ(atomic_load(&n->wal_removed_synced), 0u);
+            int64_t now = eng_now_ms(n);
+            part *sel[16];
+            size_t nsel = 0;
+            sum_sel_plan sp = {0};
+            bool elig = false, sw = false;
+            pthread_mutex_lock(&n->flush_lock);
+            pthread_mutex_lock(&n->lock);
+            for (size_t i = 0; i < n->nparts && nsel < 16; i++) {
+                if (n->parts[i]->partition == key) {
+                    sel[nsel] = n->parts[i];
+                    part_ref(sel[nsel++]);
+                }
+            }
+            CHECK(nsel >= 1);
+            if (nsel >= 1) {
+                CHECK(sel[0]->wal_seq > 0);
+                CHECK_EQ(sum_build_plan_for_parts_locked(n, sel, nsel, now, &sp, &elig), 0);
+                CHECK(elig);
+                /* Before eng_leader_keep_floor confirms REPL.floor: kept segment could still be replayed as a replica. */
+                CHECK_EQ(leader_kept_seq(n), 0u);
+                CHECK(sum_key_is_open_locked(n, sel, nsel, now, &sp, &sw));
+            }
+            pthread_mutex_unlock(&n->lock);
+            pthread_mutex_unlock(&n->flush_lock);
+
+            /* Confirm saved floor covers the kept segment while keeping keep=0 so WAL stays on disk. */
+            eng_leader_keep_floor(n, 0, pos);
+            CHECK_EQ(atomic_load(&n->wal_removed_synced), 0u);
+            if (nsel >= 1) {
+                CHECK(leader_kept_seq(n) >= sel[0]->wal_seq);
+                pthread_mutex_lock(&n->flush_lock);
+                pthread_mutex_lock(&n->lock);
+                CHECK(!sum_key_is_open_locked(n, sel, nsel, now, &sp, &sw));
+                pthread_mutex_unlock(&n->lock);
+                pthread_mutex_unlock(&n->flush_lock);
+            }
+
+            sum_sel_plan_free(&sp);
+            for (size_t i = 0; i < nsel; i++)
+                part_unref(sel[i]);
+            eng_close(n);
+        }
+        xp_stop(&x);
+    }
     printf("  lossy_summary_leader: ok\n");
+}
+
+/* CR-4: replica_disk_log_end scans REPL + FNO + WAL without opening the engine (intact WAL, corrupt FNO with intact
+ * WAL, unsure REPL, WAL < floor, FNO > WAL end, damaged WAL). */
+static void case_disk_log_end(void)
+{
+    char dir[PATH_MAX], p[PATH_MAX + 64];
+    leader l;
+    unsigned rng = 31;
+    eng *db;
+    fresh(dir, "dle");
+    leader_init(&l);
+    l.seq = (UINT64_C(1) << 40) + 1;
+    for (int i = 0; i < 3; i++)
+        leader_rows(&l, 4, &rng);
+    l.seq = (UINT64_C(2) << 40) + 1;
+    l.off = 0;
+    for (int i = 0; i < 3; i++)
+        leader_rows(&l, 4, &rng);
+    CHECK_EQ(open_replica(dir, 0, &db), 0);
+    if (!db) {
+        leader_free(&l);
+        return;
+    }
+    CHECK_EQ(feed(db, &l, 0, l.n), 0);
+    CHECK_EQ(replica_sync(db), 0);
+    uint64_t end = l.r[l.n - 1].last;
+    CHECK_EQ(replica_apply(db, end), 0);
+    eng_close(db);
+
+    struct repl_epoch hist0 = {.epoch = 1, .start = 1};
+    struct replfile_state st = {.fence = 2, .floor = 1, .hist = &hist0, .nhist = 1};
+    uint64_t pos = 99, ep = 99;
+
+    /* NULL state / missing directory */
+    CHECK_EQ(replica_disk_log_end(dir, NULL, &pos, &ep), 0);
+    CHECK_EQ(pos, 0);
+    CHECK_EQ(ep, 0);
+    snprintf(p, sizeof p, "%s/does-not-exist", dir);
+    CHECK_EQ(replica_disk_log_end(p, &st, &pos, &ep), 0);
+    CHECK_EQ(pos, 0);
+    CHECK_EQ(ep, 0);
+
+    /* Intact 2-epoch WAL */
+    CHECK_EQ(replica_disk_log_end(dir, &st, &pos, &ep), 0);
+    CHECK_EQ(pos, end);
+    CHECK_EQ(ep, 2);
+
+    /* Unsure REPL must be refused */
+    st.unsure = true;
+    CHECK_EQ(replica_disk_log_end(dir, &st, &pos, &ep), TSDB_ERR_CORRUPT);
+    st.unsure = false;
+
+    /* WAL end < floor must be refused */
+    st.floor = end + 10;
+    CHECK_EQ(replica_disk_log_end(dir, &st, &pos, &ep), TSDB_ERR_CORRUPT);
+    st.floor = 1;
+
+    /* FNO > WAL end + 1 (records truncated/lost below FNO bound) must be refused */
+    snprintf(p, sizeof p, "%s/FNO", dir);
+    uint8_t pages[8192];
+    fno_slot_page(pages, end + 10, 5);
+    fno_slot_page(pages + 4096, end + 10, 4);
+    int fd = open(p, O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK_EQ(pwrite(fd, pages, sizeof pages, 0), (ssize_t)sizeof pages);
+        close(fd);
+    }
+    CHECK_EQ(replica_disk_log_end(dir, &st, &pos, &ep), TSDB_ERR_CORRUPT);
+
+    /* Corrupt FNO (both slots unreadable, as in test_cluster snaprefused) with intact WAL + REPL still succeeds */
+    fd = open(p, O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK_EQ(pwrite(fd, "CORRUPT!", 8, 0), 8);
+        CHECK_EQ(pwrite(fd, "CORRUPT!", 8, 4096), 8);
+        close(fd);
+    }
+    CHECK_EQ(replica_disk_log_end(dir, &st, &pos, &ep), 0);
+    CHECK_EQ(pos, end);
+    CHECK_EQ(ep, 2);
+
+    /* Damaged earlier WAL segment must be refused */
+    seg_file(p, sizeof p, dir, (UINT64_C(1) << 40) + 1);
+    fd = open(p, O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        uint8_t b = 0;
+        CHECK_EQ(pread(fd, &b, 1, 16), 1);
+        b ^= 0xff;
+        CHECK_EQ(pwrite(fd, &b, 1, 16), 1);
+        close(fd);
+    }
+    CHECK_EQ(replica_disk_log_end(dir, &st, &pos, &ep), TSDB_ERR_CORRUPT);
+
+    leader_free(&l);
+    printf("  replica_disk_log_end: intact, corrupt-FNO, unsure-REPL, floor-mismatch, FNO>WAL, and damaged-WAL checks ok\n");
 }
 
 int main(int argc, char **argv)
@@ -10618,6 +12446,12 @@ int main(int argc, char **argv)
         if (argc >= 5)
             eng_test_mutant = mutant_of(argv[4]);
         return powerr_child(argv[2], argv[3]);
+    }
+    if (argc >= 4 && (strcmp(argv[1], "--powerbr") == 0 || strcmp(argv[1], "--powerbo") == 0)) {
+        eng_test_no_floors = getenv("TEST_REPLICA_BR_FLOORS") == NULL;
+        if (argc >= 5)
+            eng_test_mutant = mutant_of(argv[4]);
+        return strcmp(argv[1], "--powerbr") == 0 ? powerbr_child(argv[2], argv[3]) : powerbo_child(argv[2], argv[3]);
     }
     if (argc >= 4 && strcmp(argv[1], "--powerq") == 0) {
         if (argc >= 5)
@@ -10655,6 +12489,22 @@ int main(int argc, char **argv)
         if (failures == 0)
             sh("rm -rf '%s'", S);
         printf(failures ? "test_replica (R8 cases): %d failures\n" : "test_replica (R8 cases): ok\n", failures);
+        return failures != 0;
+    }
+    if (getenv("TEST_REPLICA_MARKED")) { /* what follows a committed marker, alone (a quick run) */
+        case_leader_abandon();
+        case_lead_pos_left();
+        case_leader_marked();
+        if (failures == 0)
+            sh("rm -rf '%s'", S);
+        printf("test_replica (after the marker): %s\n", failures ? "FAILED" : "ok");
+        return failures != 0;
+    }
+    if (getenv("TEST_REPLICA_ANSWERS")) { /* the commit point and the answers below min_isr, alone (a quick run) */
+        case_leader_answers();
+        if (failures == 0)
+            sh("rm -rf '%s'", S);
+        printf("test_replica (answers below min_isr): %s\n", failures ? "FAILED" : "ok");
         return failures != 0;
     }
     if (getenv("TEST_REPLICA_BENCH")) {
@@ -10763,10 +12613,17 @@ int main(int argc, char **argv)
         printf("test_replica: %s\n", failures ? "FAILED" : "ok");
         return failures != 0;
     }
+    if (getenv("TEST_REPLICA_BLOCK_ONLY")) { /* the quick run of case BR */
+        case_block_reuse();
+        sh("rm -rf '%s'", S);
+        printf("test_replica: %s\n", failures ? "FAILED" : "ok");
+        return failures != 0;
+    }
     if (getenv("TEST_REPLICA_KEPT_ONLY")) { /* the quick run of D17's cases (RSTATE kept, the replay start) */
         case_replaykept();
         case_leader_replay();
         case_kept_clamped_advance();
+        case_kept_unpub_commit();
         case_power_kept();
         case_power_leader_kept();
         sh("rm -rf '%s'", S);
@@ -10780,6 +12637,7 @@ int main(int argc, char **argv)
         case_power_trailing_empty();
         case_power_commit();
         case_rstate_crash();
+        case_block_reuse();
         case_promote_crash();
         case_leader_power();
         printf("test_replica: %s\n", failures ? "FAILED" : "ok");
@@ -10849,6 +12707,7 @@ int main(int argc, char **argv)
     case_replaykept();
     case_leader_replay();
     case_kept_clamped_advance();
+    case_kept_unpub_commit();
     case_cut();
     case_cut_publish();
     case_refused();
@@ -10859,6 +12718,7 @@ int main(int argc, char **argv)
     case_class_exact();
     case_class_fresh_held();
     case_open_checks();
+    case_disk_log_end();
     case_seal();
     case_replay_skip();
     case_clock_source();
@@ -10895,6 +12755,13 @@ int main(int argc, char **argv)
     case_drop_race();
     case_restage();
     case_stage_reused_name_order();
+    case_stage_shared(false);
+    case_stage_shared(true);
+    case_stage_cut_race(false);
+    case_stage_cut_race(true);
+    case_stage_stale(false);
+    case_stage_stale(true);
+    case_commit_names();
     case_stage_damage();
     case_leader_gate();
     case_leader_parallel_bulk();
@@ -10920,6 +12787,9 @@ int main(int argc, char **argv)
     case_leader_flusher_deposed();
     case_leader_guards();
     case_leader_abandon();
+    case_lead_pos_left();
+    case_leader_marked();
+    case_leader_answers();
     case_delete_reopen_race();
     case_close_bound();
     case_depose();
@@ -10964,6 +12834,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "case E failed at seed %u\n", seed);
     }
     case_kill();
+    case_block_reuse(); /* near the last: the planted bugs of the other cases need not wait for its many children */
     sh("rm -rf '%s'", S);
     if (failures) {
         fprintf(stderr, "test_replica: %d failures\n", failures);

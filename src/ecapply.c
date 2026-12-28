@@ -261,10 +261,10 @@ static int cold_apply_summary(struct eng *db, uint64_t pos, const mk_cold *c)
         qsort(ord, n, sizeof *ord, by_lblock);
 
     pthread_mutex_lock(&db->publish_lock);
-    rc = eng_check(db) ? TSDB_ERR_IO : 0;
-    for (size_t i = 0; i < n && rc == 0; i++) {
+    uint64_t b = 0;
+    rc = eng_check(db) ? TSDB_ERR_IO : block_take(db, n, &b);
+    for (size_t i = 0; i < n && rc == 0; i++, b++) {
         cfile *x = ord[i];
-        uint64_t b = atomic_fetch_add(&db->next_block, 1);
         x->p->min_block = x->p->max_block = b;
         snprintf(x->fin, sizeof x->fin, "p%" PRId64 "_%" PRIu64 "_%" PRIu64 "_%u.part", x->p->partition, b, b,
                  x->p->level);
@@ -705,6 +705,7 @@ static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
     uint64_t gen = replica_mu_drop(db);
     const uint64_t tft = atomic_load(&ecapply_test_ft);
     rc = replica_flush_through(db, tft ? tft : c->flush_through); /* planted coldnoflushthrough there: the active one */
+    ecdigest_jobs_ready(db); /* here, with no lock held: the job file below is written under publish_lock and db->lock */
     uint8_t *seen = calloc(c->nobjs ? c->nobjs : 1, 1);
     if (!seen && rc == 0)
         rc = TSDB_ERR_NOMEM;
@@ -796,7 +797,9 @@ static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
             rc = cold_ec_write_at(db, x, inp_lo, inp_hi, inp_lvl);
             continue;
         }
-        uint64_t b = atomic_fetch_add(&db->next_block, 1);
+        uint64_t b;
+        if ((rc = block_take(db, 1, &b)) != 0)
+            break;
         if (x->kind == MK_FILE_EC) {
             rc = cold_ec_write(db, x, b);
         } else {
@@ -882,7 +885,8 @@ static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
     }
     if (rc == 0 && state == CS_APPLY) {
         size_t ntot = n + nown + nret_ec;
-        if (nown || nret_ec) {
+        rc = ecswap_settled_clear_locked(db, own, nown);
+        if (rc == 0 && (nown || nret_ec)) {
             char jfile[64];
             rc = ecdigest_cold_prebind_ex(db, c->key, c->z, own, nown, ret_ec, nret_ec, jfile, sizeof jfile);
             job_written = rc == 0 && jfile[0] != '\0';
@@ -1149,7 +1153,7 @@ static int swap_ppos(struct eng *db, struct part **ec, size_t n)
  * committed marker (`logged`): the replicas list them whatever this swap does. Before the intent's commit point: the
  * .ec parts' PPOS records, then RSTATE's `doing` (jr_cold_precommit), so a leader that loses power anywhere after it
  * and reopens as a replica asks ecapply_cold_decide what is listed instead of applying the COLD a second time (its swap
- * took no block number that rs_committed could find). A failed save failed the engine; the swap refuses (logged). */
+ * took no block number that rs_settle_doing could find). A failed save failed the engine; the swap refuses (logged). */
 int ecapply_swap_pre(struct eng *db, struct part **in, struct part **ec, size_t n, bool *logged)
 {
     (void)in;

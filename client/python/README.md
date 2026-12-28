@@ -201,8 +201,8 @@ A row is a timestamp and a value. Timestamps are int milliseconds since
 client.insert_series(series, [1_700_000_000_000, 1_700_000_060_000], [4.2, 4.3])
 ```
 
-If you write the same timestamp twice, the last value wins. The call returns
-when the server has stored the rows.
+If you write the same timestamp twice, the series keeps both rows. In a series made with
+`series_create(name, unique_ts=True)` the last value wins. The call returns when the server has stored the rows.
 
 For many small inserts, `insert_series_async` is much faster: it does not
 wait for the answer. Call `client.wait()` at the end to get any error.
@@ -292,6 +292,62 @@ how long it held, which suits readings sent only when the value changes.
 
 `query_lttb` thins a series out for a chart: at most the number of points you
 ask for, chosen so the line keeps its shape.
+
+### A regular grid, first and last, and a filter on the value
+
+These need a server newer than 0.13.0 (protocol 18).
+
+```python
+# One value every 10 seconds, made from readings that came whenever they came. None where a
+# reading is missing: before the first one, after the last one, or in a gap of over 5 minutes.
+ts, values = db.resample(s, every=timedelta(seconds=10), start=t0, end=t1,
+                         method="linear", max_gap=timedelta(minutes=5), numpy=False)
+
+# The first and last value of every hour: candles, or what a meter counted.
+for b in db.first_last(s, every=timedelta(hours=1)):
+    print(b.start, b.first, b.max, b.min, b.last, b.delta)
+
+# Only the readings from 80 up; (None, 5.0) is "at most 5", a single number is "equal to".
+hot = db.aggregate(s, every=timedelta(hours=1), filter=(80, None))
+```
+
+A filter that no value fits gives no rows; a minimum above the maximum is an error.
+
+`method` is "previous" (each reading holds until the next one), "nearest", "linear", "pchip" (a
+smooth curve that stays between the readings) or "akima" (a smooth curve that may overshoot a little).
+
+### Follow every write
+
+`feed()` calls a function with every write as it happens. The feed is turned on by the operator:
+[docs/feed.md](https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/feed.md).
+
+```python
+from tsdb_client import FeedCursor
+
+def on_event(ev):
+    if ev.kind == "rows":
+        print(ev.name, ev.ts, ev.values)
+    if ev.kind != "end":
+        save(ev.cursor.volume, bytes(ev.cursor))    # keep the last one of every volume
+    return True                                     # False stops
+
+saved = [FeedCursor.from_bytes(b) for b in load_all()]      # none the first time
+db.feed(on_event, select=["prefix:tank1."], cursors=saved)
+```
+
+The position (`ev.cursor`) says where to go on after a restart. There is one per volume, and the feed also sends
+events that carry nothing but a position (`ev.kind == "position"`): first one for every volume, then about once a
+second. Save those too, or a volume in which nothing happened for a long time has none. An `"end"` event says why a
+volume cannot be followed any more (`ev.status`); it has no new position to save.
+
+After a restart, the last events before the stop can come a second time. What that means depends on the series:
+
+- A series with unique timestamps (`ev.series_flags & SERIES_UNIQUE_TS`): a row replaces the one with the same time,
+  so writing it twice changes nothing.
+- Any other series can hold several rows with the same time, and the rows of a counter add up. A row must not be
+  written twice there: save the position in the same transaction as the rows.
+
+A `Client` that follows the feed does nothing else: use a second one for queries.
 
 Every query of one series takes `order="desc"` (newest first) and `limit`:
 `query_raw`, `query_values`, `query_points`, `query_agg`, `query_group`,
@@ -478,7 +534,7 @@ The call copies your arrays once, before it lets go of Python, so other
 Python threads keep running while it works, and changing an array from
 another thread during the call cannot hurt it. In `insert_many`, entries
 for the same series are written in list order, so where two of them have
-a row at the same time, the later entry wins, as with separate inserts.
+a row at the same time, the later entry counts as the newer one, as with separate inserts.
 
 A `tsdb_client.Pool` has several connections to one server (by default one per CPU of this machine; the
 example above opens 4) and runs the queries over all of them.

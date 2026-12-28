@@ -4,7 +4,10 @@
 what the bug touches, runs the scenario that should notice, and expects it to fail. A mutation the suite does not
 catch (SURVIVED) is a hole in the suite.
 
-  mutate.py [--list] [--only M1,M5] [--keep]
+  mutate.py [--list] [--check] [--only M1,M5] [--keep]
+
+--check builds and runs nothing: it only asks whether every planted bug still finds its text in the sources (`make test`
+does, so that a change of that text shows at once and not in the weekly run).
 
 The copy lives under $TMPDIR; the real tree and build/ are never written. Untouched components are linked from the
 real build (build/integ/rust, client/java/target, build/pyvenv), so a mutation costs one component rebuild plus the
@@ -70,20 +73,19 @@ mut("M3", "server loses the acknowledgement of every 61st values insert (a dropp
     ["c"], "matrix", hang=True)
 mut("M4", "Java client sends limit + 1 for raw queries (off by one in limits)",
     "client/java/src/main/java/ai/intellistream/tsdb/TsdbClient.java",
-    "begin(Protocol.OP_QUERY_RAW, opts ? 33 : 24);\n        out.putLong(series).putLong(start).putLong(end);\n"
-    "        if (opts)\n            out.put((byte) (order == Order.DESC ? 1 : 0)).putLong(limit);",
-    "begin(Protocol.OP_QUERY_RAW, opts ? 33 : 24);\n        out.putLong(series).putLong(start).putLong(end);\n"
-    "        if (opts)\n            out.put((byte) (order == Order.DESC ? 1 : 0)).putLong(limit > 0 ? limit + 1 : 0);",
+    "            out.put((byte) (order == Order.DESC ? 1 : 0)).putLong(limit);\n        putFilter(out, filter);",
+    "            out.put((byte) (order == Order.DESC ? 1 : 0)).putLong(!lttb && limit > 0 ? limit + 1 : limit);\n"
+    "        putFilter(out, filter);",
     ["java"], "matrix")
 mut("M5", "server mixes up two fields of a bucket reply (min and max swapped): all clients agree, the engine does not",
     "server/tsdbd.c",
-    "    reply_rows(c, NULL, id, NULL, bb, nb, fields & TSDB_SPREAD ? TSDB_SPREAD_ROW : TSDB_BUCKET_ROW);\n}",
-    "    if (!(fields & TSDB_SPREAD)) { /* the rows are the handler's own buffer: swapped in place */\n"
+    "    reply_rows(c, NULL, id, NULL, bb, nb, bucket_row(fields));\n}",
+    "    if (bucket_row(fields) == TSDB_BUCKET_ROW) { /* the rows are the handler's own buffer: swapped in place */\n"
     "        tsdb_bucket *sw = (tsdb_bucket *)bb;\n"
     "        for (size_t i = 0; i < nb; i++) {\n"
     "            double t = sw[i].min;\n            sw[i].min = sw[i].max;\n            sw[i].max = t;\n        }\n"
     "    }\n"
-    "    reply_rows(c, NULL, id, NULL, bb, nb, fields & TSDB_SPREAD ? TSDB_SPREAD_ROW : TSDB_BUCKET_ROW);\n}",
+    "    reply_rows(c, NULL, id, NULL, bb, nb, bucket_row(fields));\n}",
     ["c"], "matrix")
 mut("M6", "merge keeps the OLDEST value on equal keys (a correction is undone by optimize)",
     "src/merge.c",
@@ -121,8 +123,8 @@ mut("M11", "worker send: a large send is accounted one byte short (a corrupt rep
     ["c"], "matrix")
 mut("M12", "Python client sends limit - 1 (off by one in limits, in the PyO3 layer)",
     "client/python-common/src/lib.rs",
-    "    Ok(tc::QueryOpts { order, limit, approximate })",
-    "    Ok(tc::QueryOpts { order, limit: limit.map(|l| if l > 1 { l - 1 } else { l }), approximate })",
+    "    Ok(tc::QueryOpts { order, limit, approximate, filter })",
+    "    Ok(tc::QueryOpts { order, limit: limit.map(|l| if l > 1 { l - 1 } else { l }), approximate, filter })",
     ["python"], "matrix")
 
 # found by review: these four survived the first version of the suite
@@ -295,6 +297,7 @@ def run_one(m, keep, logdir):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--check", action="store_true")
     ap.add_argument("--only", default="")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--io", help="run every mutation on this backend only (default: the one that exposes it)")
@@ -304,6 +307,12 @@ def main():
         for m in M:
             print("%-4s %-9s %-6s %s" % (m["id"], m["scen"], m["io"], m["what"]))
         return 0
+    if a.check:
+        stale = [(m["id"], why) for m in M for _, why in [plant(m, (ROOT / m["file"]).read_text())] if why]
+        for i, why in stale:
+            print("mutate.py: %s cannot be planted: %s" % (i, why))
+        print("mutate.py: %d of %d planted bugs find their text" % (len(M) - len(stale), len(M)))
+        return 1 if stale else 0
     want = [x for x in a.only.split(",") if x] or [m["id"] for m in M]
     logdir = Path(a.logs) / time.strftime("%Y%m%d-%H%M%S")
     logdir.mkdir(parents=True)

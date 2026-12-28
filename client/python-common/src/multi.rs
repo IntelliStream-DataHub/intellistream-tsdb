@@ -26,6 +26,8 @@ pub enum Kind {
     Spread,
     Twa,
     Lttb,
+    FirstLast,
+    Resample,
 }
 
 impl Kind {
@@ -36,6 +38,8 @@ impl Kind {
             Kind::Spread => "spread",
             Kind::Twa => "twa",
             Kind::Lttb => "lttb",
+            Kind::FirstLast => "first_last",
+            Kind::Resample => "resample",
         }
     }
 }
@@ -79,6 +83,8 @@ pub struct Req {
     opts: tc::QueryOpts,
     twa: tc::TwaOpts,
     threshold: u64,
+    step_ms: i64,
+    resample: tc::ResampleOpts,
     threads: u16,
     max_rows: u64,
     raise: bool,
@@ -125,6 +131,8 @@ impl Req {
             opts,
             twa: tc::TwaOpts { order: opts.order, limit: opts.limit, ..tc::TwaOpts::default() },
             threshold: 0,
+            step_ms: 0,
+            resample: tc::ResampleOpts::default(),
             threads,
             max_rows,
             raise,
@@ -178,6 +186,26 @@ impl Req {
         self.opts.approximate = yes;
         self.twa.approximate = yes;
         self
+    }
+
+    /// The value filter (`crate::value_filter`); `types` looks up those of the series.
+    pub fn filter<F>(mut self, filter: Option<&Bound<'_, PyAny>>, types: F) -> PyResult<Req>
+    where
+        F: FnOnce(&[u64]) -> PyResult<crate::Types>,
+    {
+        self.opts.filter = crate::value_filter(filter, || types(&self.series))?;
+        Ok(self)
+    }
+
+    /// The grid's step and the method of a resampling, whose range has both ends.
+    pub fn resample(mut self, step_ms: i64, method: &str, max_gap_ms: i64, approximate: bool) -> PyResult<Req> {
+        if (self.start.is_none() && self.starts.is_none()) || (self.end.is_none() && self.ends.is_none()) {
+            return Err(PyValueError::new_err("start and end are required"));
+        }
+        let o = crate::resample_opts(method, max_gap_ms, "asc", None, approximate)?;
+        self.step_ms = step_ms;
+        self.resample = tc::ResampleOpts { order: self.opts.order, limit: self.opts.limit, ..o };
+        Ok(self)
     }
 
     pub fn threshold(mut self, threshold: u64) -> Req {
@@ -240,6 +268,22 @@ pub trait MultiCalls {
         opts: tc::QueryOpts,
         m: tc::MultiOpts<'_>,
     ) -> tc::Result<Vec<tc::Result<tc::Rows>>>;
+    fn query_resample_multi(
+        &self,
+        series: &[u64],
+        range: (Range<i64>, Range<i64>),
+        step_ms: i64,
+        opts: tc::ResampleOpts,
+        m: tc::MultiOpts<'_>,
+    ) -> tc::Result<Vec<tc::Result<tc::Rows>>>;
+    fn query_first_last_multi(
+        &self,
+        series: &[u64],
+        range: (Range<i64>, Range<i64>),
+        b: tc::Buckets<'_>,
+        opts: tc::QueryOpts,
+        m: tc::MultiOpts<'_>,
+    ) -> tc::Result<Vec<tc::Result<Vec<tc::FirstLastBucket>>>>;
     fn query_buckets_multi(
         &self,
         series: &[u64],
@@ -395,6 +439,8 @@ pub fn run(t: Target<'_>, q: &Req) -> tc::Result<Prepared> {
         Kind::Lttb => prepare_rows(on!(t, query_lttb_multi(s, r, q.threshold, o, m))?),
         Kind::Buckets => prepare_buckets(on!(t, query_buckets_multi(s, r, q.b(), o, m))?),
         Kind::Spread => prepare_buckets(on!(t, query_spread_multi(s, r, q.b(), o, m))?),
+        Kind::FirstLast => prepare_buckets(on!(t, query_first_last_multi(s, r, q.b(), o, m))?),
+        Kind::Resample => prepare_rows(on!(t, query_resample_multi(s, r, q.step_ms, q.resample, m))?),
         Kind::Twa => {
             let (status, messages, parts) = split(on!(t, query_twa_multi(s, r, q.b(), q.twa, m))?);
             let offsets = offsets(parts.iter().map(Vec::len));
@@ -417,8 +463,8 @@ pub enum PyData {
 /// the series) where each series' rows or buckets begin in the columns,
 /// which hold every series' results concatenated in series order. r[i] is
 /// series i's result as the single call returns it, and raises TsdbError
-/// for a series that failed. Columns: r.ts and r.values for the values and
-/// LTTB calls; r.buckets (a Buckets or TwaBuckets) for the bucket calls,
+/// for a series that failed. Columns: r.ts and r.values for the values,
+/// LTTB and resample calls; r.buckets (a Buckets or TwaBuckets) for the bucket calls,
 /// whose columns read straight from r too (r.counts, r.sum, r.twa, ...).
 /// Without numpy the columns are lists.
 #[cfg_attr(not(feature = "embedded"), pyclass(frozen, sequence, module = "tsdb_client"))]
@@ -515,7 +561,8 @@ pub fn finish(py: Python<'_>, q: Req, p: Prepared) -> PyResult<Py<Many>> {
 
 #[pymethods]
 impl Many {
-    /// The call that answered: "values", "buckets", "spread", "twa" or "lttb".
+    /// The call that answered: "values", "buckets", "spread", "first_last",
+    /// "twa", "lttb" or "resample".
     #[getter]
     fn kind(&self) -> &'static str {
         self.kind.name()
@@ -554,12 +601,12 @@ impl Many {
         Ok((me.status[i] != 0).then(|| me.error(slf.py(), Some(slf.clone().unbind()), i)))
     }
 
-    /// Every series' timestamps, concatenated (the values and LTTB calls).
+    /// Every series' timestamps, concatenated (the values, LTTB and resample calls).
     #[getter]
     fn ts(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match &self.data {
             PyData::Rows(ts, _) => Ok(ts.clone_ref(py)),
-            _ => Err(PyAttributeError::new_err("ts: only the values and LTTB calls have it; use .buckets")),
+            _ => Err(PyAttributeError::new_err("ts: only the values, LTTB and resample calls have it; use .buckets")),
         }
     }
 
@@ -571,7 +618,7 @@ impl Many {
             PyData::Rows(_, Err(_)) => {
                 Err(PyTypeError::new_err("values: the series have different value types; use r[i]"))
             }
-            _ => Err(PyAttributeError::new_err("values: only the values and LTTB calls have it; use .buckets")),
+            _ => Err(PyAttributeError::new_err("values: only the values, LTTB and resample calls have it; use .buckets")),
         }
     }
 

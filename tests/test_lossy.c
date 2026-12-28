@@ -155,6 +155,7 @@ static void test_default_lossless(const char *root)
     tsdb_options o;
     tsdb_options_init(&o);
     o.fsync = 0;
+    o.merge_threads = 0; /* test toggles e0->leader_open directly without concurrent merge_thread_main reads */
     tsdb *db = NULL;
     CHECK(tsdb_open(dir, &o, &db) == 0);
 
@@ -1039,6 +1040,7 @@ static void test_durability_failstop_and_apply(const char *root)
     tsdb_options o;
     tsdb_options_init(&o);
     o.fsync = 1;
+    o.merge_threads = 0; /* test toggles e->leader_open directly without concurrent merge_thread_main reads */
     tsdb *db = NULL;
     CHECK(tsdb_open(dir, &o, &db) == 0);
 

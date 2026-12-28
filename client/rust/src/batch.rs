@@ -38,7 +38,10 @@ use crate::error::{Error, Result};
 use std::ops::{ControlFlow, RangeBounds};
 
 use crate::client::bounds;
-use crate::types::{Bucket, Buckets, MultiOpts, Points, QueryOpts, Rows, SpreadBucket, TwaBucket, TwaOpts};
+use crate::types::{
+    Bucket, Buckets, FirstLastBucket, MultiOpts, Points, QueryOpts, ResampleOpts, Rows, SpreadBucket, TwaBucket,
+    TwaOpts,
+};
 use crate::value::{Column, ColumnRef};
 
 /// One query of a batch: `series` over the half-open range `[start, end)` in ms since the
@@ -450,6 +453,32 @@ impl Pool {
     ) -> Result<Vec<Result<Vec<SpreadBucket>>>> {
         let (s, e) = bounds(&range);
         self.one(|c| c.query_spread_multi(series, s..e, b, opts, m))
+    }
+
+    /// [`Client::query_first_last_multi`] on one of the pool's connections.
+    pub fn query_first_last_multi(
+        &self,
+        series: &[SeriesId],
+        range: impl RangeBounds<i64>,
+        b: Buckets<'_>,
+        opts: QueryOpts,
+        m: MultiOpts<'_>,
+    ) -> Result<Vec<Result<Vec<FirstLastBucket>>>> {
+        let (s, e) = bounds(&range);
+        self.one(|c| c.query_first_last_multi(series, s..e, b, opts, m))
+    }
+
+    /// [`Client::query_resample_multi`] on one of the pool's connections.
+    pub fn query_resample_multi(
+        &self,
+        series: &[SeriesId],
+        range: impl RangeBounds<i64>,
+        step_ms: i64,
+        opts: ResampleOpts,
+        m: MultiOpts<'_>,
+    ) -> Result<Vec<Result<Rows>>> {
+        let (s, e) = bounds(&range);
+        self.one(|c| c.query_resample_multi(series, s..e, step_ms, opts, m))
     }
 
     /// [`Client::query_twa_multi`] on one of the pool's connections.

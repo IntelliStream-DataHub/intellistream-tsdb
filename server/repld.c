@@ -70,7 +70,8 @@
  * (replicate); tests/repld_mutants.sh names the rest and pins each mutant to its scenario's FAIL line.
  * Faults for tests, TSDB_REPLD_TEST=NAME[,NAME]: `admithold` holds one marker's admit until a transfer drains (admit_held); `dropbulk` has the first bulk file this process receives taken as staged but not kept, so its COMMIT marker finds
  * the file missing and FETCHes it; `fetchlate` has a replica send its first FETCH of a name only 5 s after it found
- * the file missing (the leader has sealed and flushed the marker's segment by then); `nofetch` has a replica send no
+ * the file missing (the leader has sealed and flushed the marker's segment by then); `fetchhold` has it send none while
+ * <dir>/fetchhold exists, and say so once per name; `nofetch` has a replica send no
  * FETCH at all and say once per name that it withholds it (reopenhold kills it there); `syncpause` has a replica's
  * SYNCs wait 4 s after its core's open (its ACKs carry the durable end it opened with; reopenhold); `synchold` holds a
  * replica's SYNCs while <dir>/synchold exists (drvcheck-ack); `promotewait` waits 1 s between
@@ -86,9 +87,16 @@
  * read take SLOW_READ_MS more (a slow disk or NFS); `slowtick` has a writer's catch-up step take SLOW_TICK_MS at every
  * tick it runs (tickwall); `latetick` has every tick of a writer take LATE_TICK_MS more (rejoinlate); `drainhold` keeps
  * a transfer's drain from READY while <dir>/drainhold exists (rtransfer.c, transferraftdrain); `slowack` has a replica's ACKs report the durable end it had
- * SLOW_ACK_MS before (a far replica: always a few writes behind the leader's end while it keeps up); `latebytes` holds
+ * SLOW_ACK_MS before (a far replica: always a few writes behind the leader's end while it keeps up); `steadysend` has
+ * the last send to a peer count as new while <dir>/steadysend exists, as under writes that never pause (rejoin);
+ * `steadycommit` has a writer take a learner's ACK for one position short of its commit point while <dir>/steadycommit
+ * exists and the commit point is not held for that learner: again as under writes that never pause (rejoinsteady);
+ * `demotehold` keeps a deposed writer's engine open while <dir>/demotehold exists (ecgc); `promotehold` keeps a new
+ * leader from its reopen as the writer while <dir>/promotehold exists, for a minute at most (leadlate);
+ * `latebytes` holds
  * the writer's first rows record written while <dir>/latebytes exists in op_bytes, after its write(), until a demote has
- * begun (deposetail).
+ * begun (deposetail); `lateappend` holds one, and the demote, until the core follows a newer epoch (lateappend), and
+ * `oldsender` then sends it under that epoch, as versions before may_append_locked() did.
  * TSDB_REPLD_TRACE=1 (debugging; jepsen-cluster passes the environment on) logs every 2 s per volume a line of the
  * core's state (repl_debug: per peer next, match, acked) and the driver's cursors (sent, want, acked, ages, link).
  */
@@ -231,6 +239,7 @@ static void vol_free(struct rvol *rv)
         replfile_close(rv->rf);
     replfile_state_free(&rv->st);
     free(rv->idx);
+    free(rv->hist);
     free(rv->recs);
     free(rv->lens);
     free(rv->coff);
@@ -392,6 +401,8 @@ static void damaged_leader_sync_locked(struct rvol *rv)
     if (move_active || rset_drop_nomove(rv))
         return;
 
+    if (G.mutant == RM_SETKEEPLEAVE)
+        return; /* the leaving member that the mutant keeps at a set change (rset.c) would be cleared here instead */
     int lv = repl_leaving(rv->core);
     if (lv >= 0 && (uint32_t)lv < rv->rec.nrep && (!rv->peer[lv].damaged || !peer_in_isr_locked(rv, lv))) {
         if (!rv->peer[lv].damaged)
@@ -583,19 +594,38 @@ static void opening_done(void)
 
 /* ------------------------------------------------------------------ the index and the epoch history (under rv->mu) */
 
-static void idx_push(struct rvol *rv, uint64_t start, uint64_t end)
+static int test_file(const char *name);
+
+static int idx_push(struct rvol *rv, uint64_t start, uint64_t end)
 {
     if (start <= rv->idx_end)
-        return; /* known already (the leader's catch-up read and its bytes may both report a record) */
+        return 0; /* known already (the leader's catch-up read and its bytes may both report a record) */
     if (rv->nidx == rv->cidx) {
         size_t c = rv->cidx ? rv->cidx * 2 : 1024;
-        uint64_t *p = realloc(rv->idx, c * sizeof *p);
-        if (!p)
-            return; /* rec_find answers (pos, 1) past the index: only the leader's rounding would notice */
+        uint64_t *p = NULL;
+        int sim_oom = 0;
+#ifdef TSDB_TEST_HOOKS
+        if (G.idx_oom && rv->cidx == 1024) {
+            char f[sizeof G.dir + 24];
+            snprintf(f, sizeof f, "%s/idxoom", G.dir);
+            if (unlink(f) == 0) {
+                say("test: volume %" PRIu32 ": failing idx_push realloc at %zu entries (idxoom)", rv->number, rv->cidx);
+                sim_oom = 1;
+            }
+        }
+#endif
+        if (!sim_oom)
+            p = realloc(rv->idx, c * sizeof *p);
+        if (!p) {
+            if (G.mutant == RM_IDXOOMIGNORE)
+                return 0; /* planted (CR-D-28): silent hole merges this record into its predecessor */
+            return TSDB_ERR_NOMEM;
+        }
         rv->idx = p, rv->cidx = c;
     }
     rv->idx[rv->nidx++] = start;
     rv->idx_end = end;
+    return 0;
 }
 
 static void idx_cut(struct rvol *rv, uint64_t last)
@@ -648,15 +678,24 @@ static uint64_t rec_start(struct rvol *rv, uint64_t pos)
     return idx_find(rv, pos, &s, &n) == 0 ? s : pos;
 }
 
-static void hist_note(struct rvol *rv, uint64_t epoch, uint64_t pos)
+/* An epoch's first position, noted as its first record is written. None is ever forgotten: a leader that dropped the
+ * oldest once there were 247 told a member that returned with one of them that its log had nothing in common, although
+ * it still held those positions (Specular D-31). Not 0: no memory, which is the volume's end here. */
+static int hist_note(struct rvol *rv, uint64_t epoch, uint64_t pos)
 {
     if (rv->nhist && rv->hist[rv->nhist - 1].epoch >= epoch)
-        return;
-    if (rv->nhist == REPLFILE_MAX_HIST) {
-        memmove(rv->hist, rv->hist + 1, (REPLFILE_MAX_HIST - 1) * sizeof rv->hist[0]);
-        rv->nhist--;
+        return 0;
+    if (G.mutant == RM_HISTDROP && rv->nhist >= replfile_test_max_hist)
+        memmove(rv->hist, rv->hist + 1, --rv->nhist * sizeof rv->hist[0]);
+    if (rv->nhist == rv->chist) {
+        uint32_t c = rv->chist ? 2 * rv->chist : 16;
+        struct repl_epoch *p = realloc(rv->hist, c * sizeof *p);
+        if (!p)
+            return TSDB_ERR_NOMEM;
+        rv->hist = p, rv->chist = c;
     }
     rv->hist[rv->nhist++] = (struct repl_epoch){.epoch = epoch, .start = pos};
+    return 0;
 }
 
 static void hist_cut(struct rvol *rv, uint64_t last)
@@ -667,10 +706,24 @@ static void hist_cut(struct rvol *rv, uint64_t last)
 
 static uint64_t epoch_at(const struct rvol *rv, uint64_t pos)
 {
-    uint64_t e = 0;
-    for (uint32_t i = 0; i < rv->nhist && rv->hist[i].start <= pos; i++)
-        e = rv->hist[i].epoch;
-    return pos ? e : 0;
+    uint32_t lo = 0, hi = rv->nhist; /* the entries that start at or below pos: hist[0 .. lo) */
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (rv->hist[mid].start <= pos)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return pos && lo ? rv->hist[lo - 1].epoch : 0;
+}
+
+/* The floor the engine may remove its log up to: the saved one, but never past the positions whose epoch REPL tells.
+ * It stores 247 epochs; of a log with more it lacks the newest, which only their segments name. (rv->mu held, or the
+ * driver not started.) */
+static uint64_t floor_told(const struct rvol *rv, uint64_t floor)
+{
+    uint64_t end = replfile_hist_end(&rv->st);
+    return floor < end ? floor : end;
 }
 
 /* ------------------------------------------------------------------ the log on disk */
@@ -680,16 +733,20 @@ struct segscan {
 };
 
 /* The segments of the volume's directory: the epoch history they name (a segment `e << 40` and above belongs to epoch
- * e; its first record starts the epoch where it is the first of its epoch) and the first position the log holds. */
-static int scan_segments(struct rvol *rv, struct repl_epoch *h, uint32_t *nh, uint64_t *first)
+ * e; its first record starts the epoch where it is the first of its epoch), malloc'd in *hp unless hp is NULL, and the
+ * first position the log holds. What cannot be read is an error: a segment left out would be a hole in the history. */
+static int scan_segments(struct rvol *rv, struct repl_epoch **hp, uint32_t *nh, uint64_t *first)
 {
+    *nh = 0;
+    *first = 0;
     DIR *d = opendir(rv->dir);
     if (!d)
-        return -1;
+        return TSDB_ERR_IO;
     uint64_t *seqs = NULL;
     size_t n = 0, c = 0;
     struct dirent *e;
-    while ((e = readdir(d))) {
+    int rc = 0;
+    while ((errno = 0, e = readdir(d))) {
         uint64_t seq;
         char tail[8];
         if (sscanf(e->d_name, "wal_%16" SCNx64 ".lo%1s", &seq, tail) != 2 || strlen(e->d_name) != 24)
@@ -697,50 +754,123 @@ static int scan_segments(struct rvol *rv, struct repl_epoch *h, uint32_t *nh, ui
         if (n == c) {
             c = c ? 2 * c : 64;
             uint64_t *p = realloc(seqs, c * sizeof *p);
-            if (!p)
+            if (!p) {
+                rc = TSDB_ERR_NOMEM;
                 break;
+            }
             seqs = p;
         }
         seqs[n++] = seq;
     }
+    if (rc == 0 && errno != 0)
+        rc = TSDB_ERR_IO;
     closedir(d);
+    struct repl_epoch *h = hp ? malloc((n ? n : 1) * sizeof *h) : NULL;
+    if (hp && !h)
+        rc = TSDB_ERR_NOMEM;
     for (size_t i = 1; i < n; i++) /* insertion sort: a few segments */
         for (size_t j = i; j > 0 && seqs[j - 1] > seqs[j]; j--) {
             uint64_t x = seqs[j];
             seqs[j] = seqs[j - 1], seqs[j - 1] = x;
         }
-    *nh = 0;
-    *first = 0;
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; rc == 0 && i < n; i++) {
         char nm[4300];
         uint8_t hd[WAL_HDR];
         snprintf(nm, sizeof nm, "%s/wal_%016" PRIx64 ".log", rv->dir, seqs[i]);
         int fd = open(nm, O_RDONLY | O_CLOEXEC);
+        if (fd < 0 && errno == ENOENT)
+            continue; /* gone meanwhile */
         ssize_t got = fd >= 0 ? pread(fd, hd, sizeof hd, 0) : -1;
         if (fd >= 0)
             close(fd);
+        if (got < 0) {
+            rc = TSDB_ERR_IO;
+            break;
+        }
         if (got != (ssize_t)sizeof hd)
-            continue; /* empty (a new segment) or gone meanwhile */
+            continue; /* empty (a new segment) */
         uint64_t fno;
         memcpy(&fno, hd + 16, 8);
         if (!*first)
             *first = fno;
         uint64_t ep = seqs[i] >> 40;
-        if (ep && (*nh == 0 || h[*nh - 1].epoch < ep) && *nh < REPLFILE_MAX_HIST)
+        if (h && ep && (*nh == 0 || h[*nh - 1].epoch < ep))
             h[(*nh)++] = (struct repl_epoch){.epoch = ep, .start = fno};
     }
     free(seqs);
-    return 0;
+    if (rc)
+        free(h);
+    else if (hp)
+        *hp = h;
+    return rc;
 }
 
-/* Reads the log from `from` into the index (at open). */
-static void index_log(struct rvol *rv, struct eng *db, uint64_t from, uint64_t end)
+/* The epochs that the log's own segments name, malloc'd in *h, and its first position: from the engine's index of its
+ * segments, or from the directory where it has none. */
+static int log_epochs(struct rvol *rv, struct eng *db, struct repl_epoch **h, uint32_t *nh, uint64_t *first)
 {
-    while (from && from <= end) {
+    *h = NULL;
+    *nh = 0;
+    *first = 0;
+    for (uint32_t cap = 64;;) {
+        uint64_t *eps = malloc(2 * (size_t)cap * sizeof *eps); /* the epochs, then their starts */
+        if (!eps)
+            return TSDB_ERR_NOMEM;
+        if (!db || replica_log_epochs(db, eps, eps + cap, cap, nh, first) != 0) {
+            free(eps);
+            return scan_segments(rv, h, nh, first);
+        }
+        if (*nh > cap) { /* more than there was room for: once more (a replica's log may grow meanwhile, so a loop) */
+            cap = *nh + 16;
+            free(eps);
+            continue;
+        }
+        if (*nh && !(*h = malloc(*nh * sizeof **h))) {
+            free(eps);
+            return TSDB_ERR_NOMEM;
+        }
+        for (uint32_t i = 0; i < *nh; i++)
+            (*h)[i] = (struct repl_epoch){.epoch = eps[i], .start = eps[cap + i]};
+        free(eps);
+        return 0;
+    }
+}
+
+/* Reads the log from `from` into the index (at open or demote). Returns 0 or error (e.g. TSDB_ERR_NOMEM from idx_push,
+ * or I/O, OOM, or corruption from replica_read / wal_rec_hdr). */
+static int index_log(struct rvol *rv, struct eng *db, uint64_t from, uint64_t end)
+{
+    int rc = 0;
+    while (rc == 0 && from && from <= end) {
         uint8_t *buf = NULL;
         size_t len = 0;
         uint64_t seq, off, last;
-        if (replica_read(db, from, &buf, &len, READ_CAP, &seq, &off, &last) != 0 || len == 0) {
+        int rrc = 0;
+#ifdef TSDB_TEST_HOOKS
+        if (G.idx_read_fail) {
+            char f[sizeof G.dir + 24], fv[sizeof G.dir + 40];
+            snprintf(f, sizeof f, "%s/idxreadfail", G.dir);
+            snprintf(fv, sizeof fv, "%s/idxreadfail.%" PRIu32, G.dir, rv->number);
+            if (unlink(fv) == 0 || unlink(f) == 0) {
+                say("test: volume %" PRIu32 ": failing index_log replica_read at %" PRIu64 " (idxreadfail)",
+                    rv->number, from);
+                rrc = TSDB_ERR_IO;
+            }
+        }
+#endif
+        if (rrc == 0)
+            rrc = replica_read(db, from, &buf, &len, READ_CAP, &seq, &off, &last);
+        if (rrc != 0) {
+            free(buf);
+            /* TSDB_ERR_NOTFOUND (below retained log start) or TSDB_ERR_INVALID (from past the last retained WAL record
+             * when FNO is ahead after a torn/cut open) ends the walk; genuine I/O, OOM, or corruption errors must fail
+             * open/demote rather than leaving a partial index with a silent hole (CR-D-28). */
+            if ((rrc == TSDB_ERR_IO || rrc == TSDB_ERR_NOMEM || rrc == TSDB_ERR_CORRUPT) &&
+                G.mutant != RM_IDXREADIGNORE)
+                rc = rrc;
+            break;
+        }
+        if (len == 0) {
             free(buf);
             break;
         }
@@ -748,14 +878,19 @@ static void index_log(struct rvol *rv, struct eng *db, uint64_t from, uint64_t e
         while (o < len) {
             wal_rec wr;
             size_t sz = wal_rec_hdr(buf + o, len - o, &wr);
-            if (!sz)
+            if (!sz) {
+                if (G.mutant != RM_IDXREADIGNORE)
+                    rc = TSDB_ERR_CORRUPT;
                 break;
-            idx_push(rv, wr.fno, wr.fno + wr.span - 1);
+            }
+            if ((rc = idx_push(rv, wr.fno, wr.fno + wr.span - 1)) != 0)
+                break;
             o += sz;
         }
         free(buf);
         from = last + 1;
     }
+    return rc;
 }
 
 /* ------------------------------------------------------------------ sending */
@@ -781,7 +916,62 @@ static void send_msg(struct rvol *rv, const struct repl_msg *m)
     pthread_mutex_lock(&rv->mu);
 }
 
+/* Tells the leader of `rec` that this member is fenced at `fence`, above the epoch it leads: the REFUSE that a running
+ * replica's core answers an APPEND of an older epoch with. For a replica that has none: it stopped, or its volume was
+ * refused at its open (rsnap.c). The leader steps down on it (msg_refused lets one epoch above its own pass), and the
+ * group elects the next one at `fence` or above. `held`, or NULL, is let go of for the send, as in send_msg. */
+void rd_tell_fence(const struct cluster_vol_rec *rec, uint64_t fence, pthread_mutex_t *held)
+{
+    struct repl_msg m = {.type = REPL_M_REFUSE, .from = -1, .to = -1, .epoch = fence, .leader = -1};
+    m.set_version = rec->set_version;
+    for (uint32_t k = 0; k < rec->nrep; k++) {
+        if (rec->rep[k].node == G.self)
+            m.from = (int)k;
+        else if (rec->rep[k].node == rec->leader)
+            m.to = (int)k;
+    }
+    if (m.from < 0 || m.to < 0)
+        return;
+    uint32_t node = rec->leader;
+    uint8_t b[RW_HEAD + RW_CHECK];
+    size_t n = rw_encode_msg(b, sizeof b, rec->number, &m, NULL, 0, 0, NULL, 0);
+    if (held)
+        pthread_mutex_unlock(held);
+    if (n && pl_send_enter()) {
+        struct plink *l = link_of(node, 0);
+        if (l)
+            plink_send(l, RW_T_MSG, b, n, 0); /* lost: the caller says it again */
+        pl_send_leave();
+    }
+    if (held)
+        pthread_mutex_lock(held);
+}
+
 static void cvol_close(uint32_t v);
+
+/* a file `name` in the server's directory, by which a test switches one of its hooks on and off */
+static int test_file(const char *name)
+{
+    char f[sizeof G.dir + 24];
+    snprintf(f, sizeof f, "%s/%s", G.dir, name);
+    return access(f, F_OK) == 0;
+}
+
+/* steadysend (tests): while <dir>/steadysend exists the last send to a peer is never old, whatever the disk does to the
+ * writes (test_cluster rejoin) */
+static int steady_send(void) { return G.steady_send && test_file("steadysend"); }
+
+/* steadycommit (tests; test_cluster rejoinsteady): under writes that never pause the commit point is always past what a
+ * learner one round trip away has reported, and only holding it for the learner lets that one join. A disk that takes
+ * 100 ms for one write makes such a pause and hides a leader that holds nothing (mutant nojoinhold). So the learner's
+ * ACK is taken for one position short of the commit point, which is always true of it, until it is counted. */
+static void steady_commit(const struct rvol *rv, int from, struct repl_msg *m)
+{
+    uint64_t c = repl_commit(rv->core);
+    if (rv->mode == M_WRITER && c > 0 && m->durable >= c && !repl_counted(rv->core, from) &&
+        test_file("steadycommit"))
+        m->durable = c - 1;
+}
 
 /* slowack (tests): the ACK reports the highest durable end an ACK of SLOW_ACK_MS ago had, never more than it has now
  * (a lower durable end is always true). Coalesces multiple ACKs within the same millisecond so high write rates
@@ -1029,11 +1219,23 @@ static void ahead_mark(struct rpeer *p, uint64_t now)
         p->ahead_ms = now;
 }
 
+/* Whether this member may send records under the core's epoch: only its leader may. The core sends nothing once it has
+ * stepped down, but the writer's bytes and the catch-up reads go out past it (op_bytes, catch_up), and a core that
+ * learns of a newer epoch follows it at once: repl_epoch() is then the epoch of another leader, while this driver
+ * saves REPL and has yet to demote its engine. An APPEND sent in that window names this member as the leader of an
+ * epoch it does not lead (Specular's D-5). A member that has not heard the record of that epoch yet follows it, and
+ * the record that comes after does not put that right (the epoch is no newer): it waited for the wrong leader, out of
+ * the ISR, until the next failover. rv->mu held. */
+static int may_append_locked(const struct rvol *rv)
+{
+    return repl_is_leader(rv->core) || G.mutant == RM_STAMPDEPOSED || G.old_sender;
+}
+
 /* Catch-up of the peers whose cursor is behind what the core wants them to have: one read per peer per call. */
 static int catch_up(struct rvol *rv, struct eng *db)
 {
     int did_read = 0;
-    for (int i = 0; !rv->stop && rv->core && i < (int)rv->rec.nrep; i++) {
+    for (int i = 0; !rv->stop && rv->core && may_append_locked(rv) && i < (int)rv->rec.nrep; i++) {
         struct rpeer *p = &rv->peer[i];
         if (i == rv->self || p->sent >= p->want)
             continue;
@@ -1125,10 +1327,8 @@ static int catch_up(struct rvol *rv, struct eng *db)
 /* latebytes (tests): a writer's record admitted before its depose whose bytes reach op_bytes only after the demote
  * began (a write held in the WAL writer while the process was stopped: jepsen-cluster pause, 2026-11-22). Held here
  * after the write() and before anything is indexed or shipped, with no lock, until the driver has no core. */
-static void late_bytes_hold(struct rvol *rv, const void *buf, size_t len, uint64_t seq, uint64_t off, uint64_t first,
-                            uint64_t last)
+static int bytes_have_rows(const void *buf, size_t len)
 {
-    (void)seq, (void)off;
     int rows = 0;
     for (size_t o = 0; o < len;) {
         wal_rec wr;
@@ -1138,6 +1338,14 @@ static void late_bytes_hold(struct rvol *rv, const void *buf, size_t len, uint64
         rows |= wal_rec_is_rows(&wr);
         o += sz;
     }
+    return rows;
+}
+
+static void late_bytes_hold(struct rvol *rv, const void *buf, size_t len, uint64_t seq, uint64_t off, uint64_t first,
+                            uint64_t last)
+{
+    (void)seq, (void)off;
+    int rows = bytes_have_rows(buf, len);
     char f[sizeof G.dir + 16];
     snprintf(f, sizeof f, "%s/latebytes", G.dir);
     if (!rows || access(f, F_OK) != 0 || atomic_exchange(&G.late_bytes_done, 1))
@@ -1158,6 +1366,51 @@ static void late_bytes_hold(struct rvol *rv, const void *buf, size_t len, uint64
         now_ms() - t0 > 30000 ? "go on after 30 s" : "released by the demote");
 }
 
+/* lateappend (tests): a writer's record whose bytes reach op_bytes when the core follows a newer epoch already and the
+ * driver, still saving REPL, has not begun the demote: a window of one fdatasync, held open here. It lasts until the
+ * peers' links have been up for a second as well: the process was stopped meanwhile, and a link that its peer gave up
+ * looks up until its thread has read so; what is sent on that goes nowhere. */
+static int late_append_asked(void)
+{
+    char f[sizeof G.dir + 16];
+    snprintf(f, sizeof f, "%s/lateappend", G.dir);
+    return access(f, F_OK) == 0;
+}
+
+static void late_append_hold(struct rvol *rv, const void *buf, size_t len, uint64_t first, uint64_t last)
+{
+    if (!bytes_have_rows(buf, len) || atomic_load(&G.late_append_at) || !late_append_asked())
+        return;
+    pthread_mutex_lock(&rv->mu);
+    uint64_t e = G.late_append_epoch = rv->core ? repl_epoch(rv->core) : 0;
+    atomic_store(&G.late_append_at, 1);
+    pthread_mutex_unlock(&rv->mu);
+    say("test: volume %" PRIu32 ": the bytes of %" PRIu64 "..%" PRIu64 " are held until a newer epoch than %" PRIu64,
+        rv->number, first, last, e);
+    uint64_t since = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 60000;) {
+        uint32_t peers[REPL_MAX_NODES], np = 0;
+        pthread_mutex_lock(&rv->mu);
+        int ready = !rv->core || repl_epoch(rv->core) > e;
+        for (int i = 0; i < (int)rv->rec.nrep; i++)
+            if (i != rv->self)
+                peers[np++] = rv->rec.rep[i].node;
+        pthread_mutex_unlock(&rv->mu);
+        for (uint32_t i = 0; i < np; i++) {
+            struct plink *l = link_of(peers[i], 0);
+            ready &= l && plink_up(l);
+        }
+        if (!ready)
+            since = 0;
+        else if (!since)
+            since = now_ms();
+        else if (now_ms() - since >= 1000)
+            break;
+        struct timespec ts = {0, 5000000};
+        nanosleep(&ts, NULL);
+    }
+}
+
 /* jr_ops.bytes: the writer's records, before its fdatasync; out at once to every peer whose cursor is at them.
  * WAL headers are parsed once outside rv->mu, targets are snapshotted under a brief lock, and the APPEND header is
  * encoded once and scattered with buf via plink_sendv() outside rv->mu (no payload copy, no lock held across send). */
@@ -1172,6 +1425,8 @@ static void op_bytes(void *ctx, struct eng *db, uint64_t seq, uint64_t off, cons
      * log, its CLASSES record not yet) */
     if (G.late_bytes)
         late_bytes_hold(rv, buf, len, seq, off, first, last);
+    if (G.late_append)
+        late_append_hold(rv, buf, len, first, last);
     struct wal_batch wb;
     wal_batch_init(&wb);
     int parsed = wal_batch_parse(&wb, buf, len) == 0;
@@ -1184,8 +1439,12 @@ static void op_bytes(void *ctx, struct eng *db, uint64_t seq, uint64_t off, cons
     uint64_t snap_epoch = 0, snap_commit = 0, snap_setv = 0, snap_rec_setv = 0, snap_prev_epoch = 0;
     uint32_t vol = rv->number;
     pthread_mutex_lock(&rv->mu);
-    for (uint32_t k = 0; k < wb.nrec; k++)
-        idx_push(rv, wb.recs[k].pos, wb.recs[k].pos + wb.recs[k].n - 1);
+    for (uint32_t k = 0; k < wb.nrec; k++) {
+        if (idx_push(rv, wb.recs[k].pos, wb.recs[k].pos + wb.recs[k].n - 1) != 0) {
+            vol_fail(rv, "out of memory growing the WAL record index");
+            break;
+        }
+    }
     /* Stopped (repld_stop): the links are freed or about to be. The engine may still write: a record admitted before
      * the depose, a NOW marker of the flusher; its bytes stay in the WAL for the next epoch. */
     if (G.late_wal && rv->stop && !atomic_exchange(&G.said_late, 1)) {
@@ -1195,7 +1454,8 @@ static void op_bytes(void *ctx, struct eng *db, uint64_t seq, uint64_t off, cons
         say("test: volume %" PRIu32 " writes WAL records %" PRIu64 "..%" PRIu64 " after its driver stopped (%d peers"
             " were at them)", rv->number, first, last, at);
     }
-    if (!rv->stop && rv->core && parsed && wb.nrec && wb.recs[0].pos == first && G.mutant != RM_NOFASTPATH) {
+    if (!rv->stop && !rv->failed && rv->core && may_append_locked(rv) && parsed && wb.nrec && wb.recs[0].pos == first &&
+        G.mutant != RM_NOFASTPATH) {
         size_t cap = rw_msg_size(wb.nrec, len);
         if (cap > PL_FRAME_MAX) {
             for (int i = 0; i < (int)rv->rec.nrep; i++)
@@ -1241,8 +1501,9 @@ static void op_bytes(void *ctx, struct eng *db, uint64_t seq, uint64_t off, cons
         }
     }
     pthread_mutex_unlock(&rv->mu);
+    int nsent = 0;
     if (nt > 0) {
-        int nsent = send_append_unlocked(vol, snap_self, snap_epoch, first - 1, snap_prev_epoch, snap_commit, snap_setv,
+        nsent = send_append_unlocked(vol, snap_self, snap_epoch, first - 1, snap_prev_epoch, snap_commit, snap_setv,
                                          seq, off, wb.recs, wb.lens, wb.nrec, buf, len, targets, nt);
         if (nsent < nt) {
             uint64_t now = now_ms();
@@ -1265,6 +1526,15 @@ static void op_bytes(void *ctx, struct eng *db, uint64_t seq, uint64_t off, cons
                 pthread_cond_signal(&rv->cv);
             pthread_mutex_unlock(&rv->mu);
         }
+    }
+    if (G.late_append && atomic_load(&G.late_append_at) == 1) {
+        if (nsent > 0)
+            say("test: volume %" PRIu32 ": the bytes of %" PRIu64 "..%" PRIu64 " held meanwhile went out under epoch %"
+                PRIu64, rv->number, first, last, snap_epoch);
+        else
+            say("test: volume %" PRIu32 ": the bytes of %" PRIu64 "..%" PRIu64 " held meanwhile were not sent", rv->number,
+                first, last);
+        atomic_store(&G.late_append_at, 2);
     }
     wal_batch_free(&wb);
 }
@@ -1305,6 +1575,12 @@ static int op_admit(void *ctx, struct eng *db, uint64_t fno, uint32_t span)
         admit_held(rv);
     pthread_mutex_lock(&rv->mu);
     uint64_t pos = 0;
+    if (rv->failed && G.mutant != RM_PROMOTEFAILEDWRITER) {
+        pthread_mutex_unlock(&rv->mu);
+        if (G.mutant != RM_NODEPOSE)
+            eng_leader_depose(db);
+        return TSDB_ERR_UNAVAILABLE;
+    }
     /* M_PROMOTING: the new writer engine is listed (tsdb_cvol_replace) before the driver's mode says so; a write in
      * that window is refused for a retry, never taken as a sign that this node no longer leads (that deposed the
      * fresh leader for good) */
@@ -1317,7 +1593,8 @@ static int op_admit(void *ctx, struct eng *db, uint64_t fno, uint32_t span)
         pthread_mutex_unlock(&rv->mu);
         return TSDB_ERR_UNAVAILABLE;
     }
-    /* no read lease (§7.1): a write that raced the check in tsdbd is refused the same way, never taken as a deposal */
+    /* no read lease (§7.1): a write that raced the check in tsdbd is refused the same way, never taken as a deposal.
+     * Any lease will do for a write, whatever heartbeat earned it (cvol_why_write). */
     if (rv->mode == M_WRITER && !cluster_lease_valid() && !(G.late_wal && rv->stop)) {
         pthread_mutex_unlock(&rv->mu);
         return TSDB_ERR_UNAVAILABLE;
@@ -1360,10 +1637,32 @@ static int op_admit_probe(void *ctx, struct eng *db)
     struct rvol *rv = ctx;
     pthread_mutex_lock(&rv->mu);
     int rc = REPL_E_NOTLEADER;
-    if (rv->mode == M_WRITER && rtr_admit_would(rv) && (cluster_lease_valid() || (G.late_wal && rv->stop)) && rv->core)
+    if ((!rv->failed || G.mutant == RM_PROMOTEFAILEDWRITER) && rv->mode == M_WRITER && rtr_admit_would(rv) &&
+        (cluster_lease_valid() || (G.late_wal && rv->stop)) && rv->core)
         rc = repl_can_write(rv->core);
     pthread_mutex_unlock(&rv->mu);
     return rc == REPL_OK ? 0 : TSDB_ERR_UNAVAILABLE;
+}
+
+static int leading_locked(struct rvol *rv, uint64_t *epoch);
+
+/* When the first heartbeat was built that says this server leads rv in the epoch it leads now; 0: none, or it does not
+ * lead (rv->mu held) */
+static uint64_t led_beat_locked(struct rvol *rv)
+{
+    uint64_t e = 0;
+    return leading_locked(rv, &e) == 1 && rv->led_beat_epoch == e ? rv->led_beat_ns : 0;
+}
+
+/* jr_ops.read_probe: what cvol_why says of a read */
+static int op_read_probe(void *ctx, struct eng *db)
+{
+    (void)db;
+    struct rvol *rv = ctx;
+    pthread_mutex_lock(&rv->mu);
+    uint64_t beat = led_beat_locked(rv);
+    pthread_mutex_unlock(&rv->mu);
+    return cluster_lease_covers(beat) ? 0 : TSDB_ERR_UNAVAILABLE;
 }
 
 /* The writer's durable end to the core (rv->mu held); db NULL for synclate's held report */
@@ -2091,6 +2390,10 @@ static const char *msg_refused(struct rvol *rv, const struct rw_msg *c)
             return "an ACK beyond the log";
         return NULL;
     case REPL_M_APPEND:
+        /* An epoch has one leader, and the record names it. The core takes the sender's word for an epoch above its own
+         * (the message may come before the record's push has reached it), so what the record says is asked here. */
+        if (m->epoch == rv->rec.epoch && rv->rec.rep[m->from].node != rv->rec.leader && G.mutant != RM_APPENDANYLEADER)
+            return "an APPEND from a member that does not lead its epoch";
         for (uint32_t i = 0; i < m->nrec; i++) {
             uint64_t below = i ? m->rec[i - 1].epoch : m->prev_epoch;
             if (G.mutant != RM_NODESCEPOCH && (m->rec[i].epoch > m->epoch || m->rec[i].epoch < below))
@@ -2172,11 +2475,27 @@ void vol_fail(struct rvol *rv, const char *why)
     if (rv->failed)
         return;
     rv->failed = 1;
+    pthread_cond_signal(&rv->cv);
     say("volume %" PRIu32 ": stopped: %s", rv->number, why);
     struct eng *db = tsdb_cvol_ref(G.t, rv->number);
-    if (db && rv->mode == M_WRITER && G.mutant != RM_NODEPOSE)
+    if (db && (rv->mode == M_WRITER || (eng_jr(db) && G.mutant != RM_PROMOTEFAILEDWRITER)) && G.mutant != RM_NODEPOSE)
         eng_leader_depose(db);
     tsdb_cvol_unref(&db);
+}
+
+/* Clears per-leadership-epoch peer tracking fields on promotion and demotion (rv->mu held). Preserves cross-epoch
+ * liveness (heard_ms) and retention-state tracking (was_down, bulk_n, rderr). */
+static void peer_epoch_reset(struct rvol *rv)
+{
+    for (int i = 0; i < REPL_MAX_NODES; i++) {
+        struct rpeer *p = &rv->peer[i];
+        p->sent = p->want = p->sent_ms = p->acked = p->acked_ms = p->gen = p->wrote = p->wrote_ms = p->ahead_ms = 0;
+        p->heard = 0;
+        p->full = 0;
+        p->full_probe_ms = 0;
+        p->damaged = 0;
+    }
+    full_sync_locked(rv);
 }
 
 /* TSDB_REPLD_TEST=plantdiverge: the volume's DIVERGED file as a settle's failed digest writes it. Under rv->mu, which
@@ -2187,6 +2506,20 @@ static void plant_diverge(struct rvol *rv)
     snprintf(f, sizeof f, "%s/diverge.%" PRIu32, G.dir, rv->number);
     if (access(f, F_OK) != 0)
         return;
+    /* <dir>/plantfence: a FENCE for the next epoch comes first, of a promotion that is given up and that nobody else
+     * hears of (test_cluster divergefence) */
+    char ff[sizeof G.dir + 32];
+    snprintf(ff, sizeof ff, "%s/plantfence", G.dir);
+    if (rv->core && access(ff, F_OK) == 0) {
+        unlink(ff);
+        struct repl_msg m = {.type = REPL_M_FENCE, .from = REPL_META, .to = rv->self, .leader = -1};
+        m.epoch = repl_epoch(rv->core) + 1;
+        rset_stamp(rv, &m);
+        rv->fence_from = 0;
+        repl_recv(rv->core, &m);
+        drain(rv);
+        say("test: volume %" PRIu32 ": planted a fence at epoch %" PRIu64, rv->number, rv->st.fence);
+    }
     pthread_mutex_unlock(&rv->mu);
     unlink(f);
     struct eng *db = tsdb_cvol_ref(G.t, rv->number);
@@ -2201,6 +2534,13 @@ static int promote_fn(void *ctx, struct eng **old, struct eng **neu)
     struct rvol *rv = ctx;
     if (G.promote_slow) /* a fault for tests: the volume has no engine in the table for as long as this */
         nanosleep(&(struct timespec){1, 0}, NULL);
+#ifdef TSDB_TEST_HOOKS
+    if (G.promote_swap_hold && test_file("promoteswaphold")) {
+        say("test: volume %" PRIu32 ": promote_fn held inside engine swap (promoteswaphold)", rv->number);
+        for (uint64_t h0 = now_ms(); test_file("promoteswaphold") && now_ms() - h0 < 30000;)
+            nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
+    }
+#endif
     int prc = chunkpeer_cluster_prepare(rv->number, rv->dir);
     if (prc != 0)
         say("volume %" PRIu32 ": promote EC prepare failed (%s)", rv->number, tsdb_strerror(prc));
@@ -2226,7 +2566,8 @@ int save_repl(struct rvol *rv, uint64_t fence, uint64_t led, uint64_t floor)
     struct repl_epoch *h = malloc((rv->nhist ? rv->nhist : 1) * sizeof *h);
     if (!h)
         return TSDB_ERR_NOMEM;
-    memcpy(h, rv->hist, rv->nhist * sizeof *h);
+    if (rv->nhist) /* rv->hist is NULL until the first epoch */
+        memcpy(h, rv->hist, rv->nhist * sizeof *h);
     free(rv->st.hist);
     rv->st.hist = h;
     rv->st.nhist = rv->nhist;
@@ -2244,9 +2585,8 @@ static void log_start_check(struct rvol *rv)
     struct eng *db = tsdb_cvol_ref(G.t, rv->number);
     int rc = db ? replica_log_start(db, &first) : -1;
     if (rc != 0) {
-        struct repl_epoch h[REPLFILE_MAX_HIST];
-        uint32_t nh = 0;
-        rc = scan_segments(rv, h, &nh, &first);
+        uint32_t nh;
+        rc = scan_segments(rv, NULL, &nh, &first);
     }
     uint64_t rstart = db ? replica_replay_start(db) : 0;
     tsdb_cvol_unref(&db);
@@ -2261,7 +2601,7 @@ static void log_start_check(struct rvol *rv)
 }
 
 static int isr_short_locked(const struct rvol *rv);
-
+static int may_answer_locked(const struct rvol *rv, uint64_t pos);
 
 /* TSDB_REPLD_TEST=keepall is lifted while <dir>/keepoff exists (test_cluster addswitch: a log start pinned at 1 also
  * pins the class switches' replay floor, so the scenario lifts it once its learner's own ack holds the log) */
@@ -2445,7 +2785,7 @@ static void retain_refresh(struct rvol *rv)
     rv->ret_last_capb = capb;
     rv->ret_last_capms = capms;
     rv->ret_caps_set = 1;
-    uint64_t floor = rv->st.floor;
+    uint64_t floor = floor_told(rv, rv->st.floor);
     int mode = rv->mode;
     uint64_t keep = floor;
     if (mode == M_WRITER) {
@@ -2510,8 +2850,11 @@ static void exec(struct rvol *rv, struct repl_action *a)
                 rv->mode = M_PROMOTING;
                 rv->fetch_wait_until = 0;
                 rv->epoch_pos = pos;
-                hist_note(rv, a->rec.epoch, pos);
-                idx_push(rv, pos, pos);
+                if (G.mutant != RM_ACKSTALEPEER)
+                    peer_epoch_reset(rv);
+                rc = hist_note(rv, a->rec.epoch, pos);
+                if (rc == 0)
+                    rc = idx_push(rv, pos, pos);
             }
         } else {
             /* Valid REPL_SRC_MSG writes are batched by drain_msgs() -> exec_write_batch(); anything else is invalid. */
@@ -2590,7 +2933,7 @@ static void exec(struct rvol *rv, struct repl_action *a)
         if (!db)
             break;
         if (rv->mode == M_WRITER) {
-            uint64_t keep = save_floor;
+            uint64_t floor = floor_told(rv, save_floor), keep = floor;
             for (int i = 0; i < (int)rv->rec.nrep; i++)
                 if (i != rv->self && rv->peer[i].acked < keep && G.mutant != RM_KEEPIGNORESPEERS)
                     keep = rv->peer[i].acked; /* a peer never heard from holds everything */
@@ -2603,7 +2946,6 @@ static void exec(struct rvol *rv, struct repl_action *a)
             rv->ret_last_capb = capb;
             rv->ret_last_capms = capms;
             rv->ret_caps_set = 1;
-            uint64_t floor = save_floor;
             uint64_t idle_seal = G.mutant == RM_NOSEAL || G.no_clock ? 0 : rv->rec.idle_seal_ms;
             pthread_mutex_unlock(&rv->mu);
             eng_leader_keep_cap(db, capb, capms);
@@ -2616,7 +2958,7 @@ static void exec(struct rvol *rv, struct repl_action *a)
             rv->ret_last_capb = capb;
             rv->ret_last_capms = capms;
             rv->ret_caps_set = 1;
-            uint64_t floor = save_floor;
+            uint64_t floor = floor_told(rv, save_floor);
             pthread_mutex_unlock(&rv->mu);
             replica_keep_cap(db, capb, capms); /* the settings may have changed since the open */
             rc = G.mutant == RM_FLOORNOTTOLD ? 0 : replica_floor_saved(db, floor);
@@ -2681,7 +3023,8 @@ static void exec(struct rvol *rv, struct repl_action *a)
              * slow peer is not sent its backlog twice */
             int lost = p->ahead_ms && now - p->ahead_ms >= LOST_MS && now - p->wrote_ms >= LOST_MS &&
                        G.mutant != RM_FASTRIDE;
-            if (a->msg.prev_pos < p->sent && (now - p->sent_ms >= RESEND_MS || lost || !p->heard)) {
+            int quiet = now - p->sent_ms >= RESEND_MS && !steady_send();
+            if (a->msg.prev_pos < p->sent && (quiet || lost || !p->heard)) {
                 p->sent = a->msg.prev_pos ? rec_start(rv, a->msg.prev_pos + 1) - 1 : 0;
                 if (p->sent > a->msg.prev_pos)
                     p->sent = a->msg.prev_pos;
@@ -2712,9 +3055,11 @@ static void exec(struct rvol *rv, struct repl_action *a)
         if (!db)
             break;
         if (rv->mode == M_WRITER) {
-            if (isr_short_locked(rv) && G.mutant != RM_ACKBELOWMINISR) {
+            if (!may_answer_locked(rv, a->pos) && G.mutant != RM_ACKBELOWMINISR) {
                 if (a->pos > rv->held_commit)
-                    rv->held_commit = a->pos; /* handed over by isr_meta once the ISR is back at min_isr */
+                    rv->held_commit = a->pos; /* handed over by isr_meta once an ISR of min_isr members has it */
+                if (G.mutant != RM_SNAPNOHELD)
+                    eng_leader_commit_held(db, a->pos); /* the engine and its snapshots go on; the answers wait */
                 break;
             }
             crash_point(CP_ACKED_BEFORE_OK); /* the replicas acknowledged; no client has its answer yet */
@@ -2750,6 +3095,21 @@ static void exec(struct rvol *rv, struct repl_action *a)
             pthread_mutex_unlock(&rv->mu);
             if (G.promote_slow) /* a fault for tests: a reopen of seconds (a large volume, a loaded host) */
                 nanosleep(&(struct timespec){5, 0}, NULL);
+            if (G.promote_hold && test_file("promotehold")) {
+                say("test: volume %" PRIu32 ": the first record of epoch %" PRIu64 " is applied, the reopen as its writer "
+                    "held (promotehold)", rv->number, rv->epoch);
+                for (uint64_t h0 = now_ms(); test_file("promotehold") && now_ms() - h0 < 60000;)
+                    nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
+            }
+            if (G.mutant != RM_PROMOTEFAILEDWRITER) {
+                pthread_mutex_lock(&rv->mu);
+                int abort_swap = rv->failed || rv->stop;
+                pthread_mutex_unlock(&rv->mu);
+                if (abort_swap) {
+                    pthread_mutex_lock(&rv->mu);
+                    break;
+                }
+            }
             uint64_t t_promote = now_ms();
             rc = tsdb_cvol_replace(G.t, rv->number, promote_fn, rv, CVOL_WRITER);
             t_promote = now_ms() - t_promote; /* D6: the promotion is a reopen; its time is in the log line */
@@ -2758,9 +3118,37 @@ static void exec(struct rvol *rv, struct repl_action *a)
             pthread_mutex_lock(&rv->mu);
             if (rc != 0) {
                 vol_fail(rv, "the promotion to the writer failed");
+                /* If repld_disk_down/repld_engine_failed ran while the slot was empty during tsdb_cvol_replace,
+                 * its quiesce missed the re-listed old engine and vol_fail() returned early: quiesce again. */
+                uint32_t vnum = rv->number;
+                pthread_mutex_unlock(&rv->mu);
+                if (G.mutant != RM_NOQUIESCE)
+                    tsdb_volume_quiesce(G.t, vnum);
+                pthread_mutex_lock(&rv->mu);
+                break;
+            }
+            if ((rv->failed || rv->stop) && G.mutant != RM_PROMOTEFAILEDWRITER) {
+                /* Failed or stopped while rv->mu was dropped for the engine swap (CR-D-25): depose and quiesce the
+                 * newly installed writer so background settles/writes never hang on a dead commit point. */
+                db = tsdb_cvol_ref(G.t, rv->number);
+                if (db && G.mutant != RM_NODEPOSE)
+                    eng_leader_depose(db);
+                tsdb_cvol_unref(&db);
+                if (rv->failed) {
+                    uint32_t vnum = rv->number;
+                    pthread_mutex_unlock(&rv->mu);
+                    if (G.mutant != RM_NOQUIESCE)
+                        tsdb_volume_quiesce(G.t, vnum);
+                    pthread_mutex_lock(&rv->mu);
+                    say("volume %" PRIu32 ": failed during promotion to epoch %" PRIu64 ": writer deposed", rv->number,
+                        rv->epoch);
+                }
                 break;
             }
             rv->mode = M_WRITER;
+            rv->ret_caps_set = 0; /* brand-new writer engine needs retain caps and saved floor (lead_saved) pushed */
+            rv->led_beat_ns = 0; /* no heartbeat has said so yet: no read is answered before one was given a lease */
+            cluster_beat_now();
             rv->synced_rep = a->pos;
             rv->held_commit = 0;
             say("volume %" PRIu32 ": leads epoch %" PRIu64 " from position %" PRIu64
@@ -2840,11 +3228,13 @@ static void exec_write_batch(struct rvol *rv, uint32_t i0, const struct repl_rec
     pthread_mutex_lock(&rv->mu);
     if (rc == 0) {
         rv->fetch_wait_until = 0;
-        for (uint32_t k = 0; k < cnt; k++) {
-            hist_note(rv, brecs[k].epoch, brecs[k].pos);
-            idx_push(rv, brecs[k].pos, brecs[k].pos + brecs[k].n - 1);
+        for (uint32_t k = 0; k < cnt && rc == 0; k++) {
+            rc = hist_note(rv, brecs[k].epoch, brecs[k].pos);
+            if (rc == 0)
+                rc = idx_push(rv, brecs[k].pos, brecs[k].pos + brecs[k].n - 1);
         }
-    } else {
+    }
+    if (rc != 0) {
         char why[96];
         snprintf(why, sizeof why, "a write of the log failed: %s", tsdb_strerror(rc));
         vol_fail(rv, why);
@@ -2917,6 +3307,37 @@ static int isr_short_locked(const struct rvol *rv)
     return G.mutant != RM_NOMINISR && rv->rec.min_isr > 1 && rv->rec.nisr < rv->rec.min_isr;
 }
 
+/* Whether the writer may answer its clients up to position `pos`, which the core has committed (rv->mu held): with a
+ * min_isr, only while the record says that this member leads, at the core's epoch, with enough members in the ISR, and
+ * every one of them has `pos`.
+ *
+ * The record's leader and epoch: the ISR of a record that names another leader, or a later epoch, says who holds THAT
+ * leader's log. A leader that was cut off and replaced (`volume force-leader`) found two members in it, took them for
+ * its own ISR grown back, and answered OK a write that neither of them had (Specular's D-6). A replaced leader's
+ * waiters are told INDETERMINATE when it is deposed; one that leads the later epoch itself answers after the META that
+ * tells the core (isr_meta).
+ *
+ * What the members have: an ISR that this leader made grow has every committed position (the core adds a member only
+ * at the commit point), but `volume force-leader` also adds one, in a record of the OLD epoch that still names the old
+ * leader, just before the promotion. That member may lack what was committed by a smaller ISR, and it is the next
+ * leader: the write answered on the strength of its name was thrown away by the promotion (Specular's D-33,
+ * test_cluster forcedown). Every member, not min_isr of them: any one of the ISR may lead next. */
+static int may_answer_locked(const struct rvol *rv, uint64_t pos)
+{
+    if (isr_short_locked(rv))
+        return 0;
+    if (rv->rec.min_isr <= 1 || G.mutant == RM_NOMINISR || G.mutant == RM_HELDANYLEADER)
+        return 1; /* one copy is enough: whatever the core commits was promised no more */
+    if (!rv->core || !repl_is_leader(rv->core) || rv->rec.epoch != repl_epoch(rv->core))
+        return 0;
+    for (uint32_t i = 0; pos && i < rv->rec.nisr && G.mutant != RM_HELDANYMEMBER; i++) {
+        int k = node_index(rv, rv->rec.isr[i]); /* rv->rec is of the core's replica set: a newer one waits in rset.c */
+        if (k < 0 || repl_peer_match(rv->core, k) < pos)
+            return 0;
+    }
+    return 1;
+}
+
 /* rv->rec = *r (rv->mu held, or the volume not yet listed), with G.nshort kept: the write path's check of min_isr
  * (repld_isr_short, every write request) takes no lock while no volume is short (r3d-isr review M3) */
 void rec_set(struct rvol *rv, const struct cluster_vol_rec *r)
@@ -2930,13 +3351,31 @@ void rec_set(struct rvol *rv, const struct cluster_vol_rec *r)
     full_sync_locked(rv);
 }
 
-/* After a META on the writer (rv->mu held): says when the ISR fell below min_isr and when it is back, and hands a
- * held commit point to the engine once it is (every member of the larger ISR has the held positions: the core grows
- * the ISR only by a member at the commit point). */
+/* The record's min_isr as the core takes it (rv->mu held) */
+static int rec_min_isr(const struct rvol *rv)
+{
+    return rv->rec.min_isr && G.mutant != RM_NOMINISR ? (int)rv->rec.min_isr : 1; /* planted nominisr: never checked */
+}
+
+/* The core has been given the driver's record: its IN_META is not still in the inbox */
+static int core_has_rec(const struct rvol *rv)
+{
+    return rv->core_epoch == rv->rec.epoch && rv->core_isr_version == rv->rec.isr_version && rv->core &&
+           (repl_min_isr(rv->core) == rec_min_isr(rv) || G.mutant == RM_MINISRKEPT);
+}
+
+/* After a META on the writer, and in every round of vol_main while a commit point is held (rv->mu held): says when the
+ * ISR fell below min_isr and when it is back, and hands the held commit point to the engine once every member of an ISR
+ * of min_isr members has it, which lets the answers go. That is so at the META, for an ISR that this leader made grow;
+ * a member that force-leader added has it only later, if this leader stays: then its ACK comes and no META. The rounds
+ * wait for the META of a new record (core_has_rec): until then the core refuses writes, and a client that has just been
+ * told OK would be refused its next one (test_cluster minisr, mutant heldearly). */
 static void isr_meta(struct rvol *rv)
 {
     if (rv->mode != M_WRITER || rv->failed)
         return;
+    if (!isr_short_locked(rv) && !may_answer_locked(rv, rv->held_commit))
+        return; /* another leader's ISR, or a member without the held writes: nothing is said, and they stay held */
     if (isr_short_locked(rv)) {
         if (!rv->short_said)
             say("volume %" PRIu32 ": an ISR of %" PRIu32 " members, below min_isr %" PRIu32
@@ -3004,7 +3443,18 @@ static void handle(struct rvol *rv, struct item *it)
         m.meta = vmeta_of(rv);
         m.epoch = m.meta.epoch;
         rset_stamp(rv, &m);
+        rv->core_epoch = m.meta.epoch;
+        rv->core_isr_version = m.meta.isr_version;
+        /* A conversion changes min_isr alone: no new ISR version, so the core would pass the record over. It kept the
+         * min_isr the volume was opened with, and a volume converted from three copies to two (min_isr 3 to 2) refused
+         * every write until its servers were restarted (Specular's D-29, test_cluster minisrconv). Higher before the
+         * record, lower after it (src/repl.h). */
+        int min = G.mutant == RM_MINISRKEPT ? repl_min_isr(rv->core) : rec_min_isr(rv);
+        if (min > repl_min_isr(rv->core))
+            repl_set_min_isr(rv->core, min);
         repl_recv(rv->core, &m);
+        if (min < repl_min_isr(rv->core))
+            repl_set_min_isr(rv->core, min);
         drain(rv);
         isr_meta(rv);
         /* the damaged mask follows the new ISR at once: one join below min_isr must not leave nojoin open to a
@@ -3193,25 +3643,12 @@ static void handle(struct rvol *rv, struct item *it)
         return;
     }
     rv->peer[from].heard_ms = now_ms();
-    if (rv->cur.m.type == REPL_M_ACK) {
-        struct rpeer *p = &rv->peer[from];
-        p->acked = G.mutant == RM_KEEPWRITTEN ? rv->cur.m.written : rv->cur.m.durable;
-        p->heard = 1;
-        p->acked_ms = now_ms();
-        p->full = rv->cur.m.full != 0;
-        p->damaged = rv->cur.m.damaged != 0;
-        if (!p->full)
-            p->full_probe_ms = 0;
-        if (rv->cur.m.written != p->wrote || !p->wrote_ms) {
-            p->wrote = rv->cur.m.written;
-            p->wrote_ms = now_ms();
-        }
-        ahead_mark(p, now_ms());
-        full_sync_locked(rv);
-        damaged_leader_sync_locked(rv);
-    } else if (rv->mode == M_REPLICA && rv->cur.m.type == REPL_M_APPEND &&
-               (rv->cur.m.nrec > 0 || (rv->core && rv->cur.m.commit > repl_written(rv->core))) &&
-               !self_in_isr_locked(rv) && vol_local_full(rv->number)) {
+    if (G.steady_commit && rv->cur.m.type == REPL_M_ACK && repl_is_leader(rv->core) &&
+        rv->cur.m.epoch == repl_epoch(rv->core))
+        steady_commit(rv, from, &rv->cur.m);
+    if (rv->mode == M_REPLICA && rv->cur.m.type == REPL_M_APPEND &&
+        (rv->cur.m.nrec > 0 || (rv->core && rv->cur.m.commit > repl_written(rv->core))) &&
+        !self_in_isr_locked(rv) && vol_local_full(rv->number)) {
         if (!rv->full_pause_said) {
             say("volume %" PRIu32 ": non-ISR replica is FULL (fill %" PRIu8 "%% >= %" PRIu32
                 "%%): pausing catch-up", rv->number, vol_local_fill_pct(rv->number), rv->rec.young_high_pct);
@@ -3227,6 +3664,25 @@ static void handle(struct rvol *rv, struct item *it)
     }
     int cur_verified = G.mutant != RM_NOMSGCHECK && G.mutant != RM_NODESCCMP;
     repl_recv(rv->core, &rv->cur.m);
+    /* Only record peer ACK state after the core accepts the ACK (leading, matching epoch, valid bounds/rid/order;
+     * CR-D-27), and before drain_msgs() so REPL_A_SEND sees the fresh acked/heard cursors. */
+    if (rv->cur.m.type == REPL_M_ACK && (repl_last_ack_accepted(rv->core) || G.mutant == RM_ACKSTALEPEER)) {
+        struct rpeer *p = &rv->peer[from];
+        p->acked = G.mutant == RM_KEEPWRITTEN ? rv->cur.m.written : rv->cur.m.durable;
+        p->heard = 1;
+        p->acked_ms = now_ms();
+        p->full = rv->cur.m.full != 0;
+        p->damaged = rv->cur.m.damaged != 0;
+        if (!p->full)
+            p->full_probe_ms = 0;
+        if (rv->cur.m.written != p->wrote || !p->wrote_ms) {
+            p->wrote = rv->cur.m.written;
+            p->wrote_ms = now_ms();
+        }
+        ahead_mark(p, now_ms());
+        full_sync_locked(rv);
+        damaged_leader_sync_locked(rv);
+    }
     drain_msgs(rv, cur_verified);
     rv->cur.m.nrec = 0;
     if (flipped && rv->cur.m.type == REPL_M_ACK)
@@ -3302,6 +3758,13 @@ static void do_sync(struct rvol *rv)
     }
     if (missing && G.fetch_late && now - rv->fetch_late_ms < FETCH_LATE_MS)
         missing = 0;
+    if (missing && G.fetch_hold && test_file("fetchhold")) {
+        if (strcmp(name, rv->fetch_late_name))
+            say("test: volume %" PRIu32 ": withholds the FETCH of %s (the marker at %" PRIu64 ") for now", rv->number,
+                name, mpos);
+        snprintf(rv->fetch_late_name, sizeof rv->fetch_late_name, "%s", name);
+        missing = 0; /* looked at again within a second (fetch_wait_until) */
+    }
     if (missing && G.no_fetch) {
         if (strcmp(name, rv->fetch_name))
             say("test: volume %" PRIu32 ": withholds the FETCH of %s (the marker at %" PRIu64 ")", rv->number, name,
@@ -3313,10 +3776,11 @@ static void do_sync(struct rvol *rv)
     if (local_staging)
         missing = 0; /* already received and staging asynchronously; IN_WAKE will trigger do_sync on completion */
     bool fetch_tried = false, fetch_sent = false;
-    if (missing && (strcmp(name, rv->fetch_name) != 0 || rv->fetch_ms == 0 || now - rv->fetch_ms >= 1000)) {
+    if (missing && rv->mode == M_REPLICA &&
+        (strcmp(name, rv->fetch_name) != 0 || rv->fetch_ms == 0 || now - rv->fetch_ms >= 1000)) {
         fetch_tried = true;
         int ld = node_index(rv, rv->rec.leader);
-        struct plink *l = ld >= 0 ? link_of(rv->rec.rep[ld].node, 0) : NULL;
+        struct plink *l = ld >= 0 && ld != rv->self ? link_of(rv->rec.rep[ld].node, 0) : NULL;
         uint8_t b[RW_NAME_MAX + 24 + RW_CHECK];
         size_t n = rw_encode_fetch(b, sizeof b, rv->number, mpos, name);
         if (l && n && plink_send(l, RW_T_FETCH, b, n, 0) == PL_OK) {
@@ -3328,7 +3792,7 @@ static void do_sync(struct rvol *rv)
             fetch_sent = true;
         }
     }
-    if (still_missing && rv->mode == M_REPLICA) {
+    if (still_missing && (rv->mode == M_REPLICA || rv->mode == M_PROMOTING)) {
         /* Avoid busy-looping do_sync + flooding duplicate ACKs while waiting for a fetched file: IN_WAKE (on stage or
          * leader link reconnect), new WAL appends/cuts, leader changes (IN_META), or the retry timer wake it. */
         if (local_staging) {
@@ -3416,6 +3880,32 @@ static int demote_fn(void *ctx, struct eng **old, struct eng **neu)
     return replica_demote(old, dc->floor, demote_between, neu);
 }
 
+/* A failed step-down has no core, so no log end to compare with: its log, a former leader's, is replaced whole once the
+ * record has the replica out of the ISR, and by nothing before (unknown). A DIVERGED replica keeps its core, which
+ * nothing moves any more: the end and the epoch of the log it stopped with, at or above all that it acknowledged. */
+void log_end_of(const struct rvol *rv, struct repld_end *e)
+{
+    *e = (struct repld_end){.pos = REPLD_END_UNKNOWN};
+    if (!rv->core) {
+        if (rv->failed && rv->demote_failed && !rset_in_isr(rv))
+            *e = (struct repld_end){.whole = true};
+        return;
+    }
+    e->pos = repl_durable_end(rv->core);
+    e->whole = rv->failed && rv->div_rebuild && G.mutant != RM_SNAPDIVLOGEND;
+    for (size_t i = 0; i < rv->nhist && rv->hist[i].start <= e->pos; i++)
+        e->epoch = rv->hist[i].epoch;
+    if (e->whole && G.mutant == RM_SNAPDIVOLD)
+        e->pos = e->epoch = 0;
+}
+
+int repld_end_refuses(const struct repld_end *e, uint64_t p, uint64_t p_epoch)
+{
+    if (e->pos == REPLD_END_UNKNOWN)
+        return 1;
+    return e->whole ? !repl_log_as_new(p_epoch, p, e->epoch, e->pos) : p <= e->pos;
+}
+
 /* The core stepped down (a FENCE or REFUSE with a higher epoch, a REPLY REPL_MOVED; design-cluster.md 6.3) while this
  * node was the writer or promoting: the writer is deposed (its waiting writers end indeterminate, D12: tsdbd closes
  * their connections; new writes are refused), its engine closed without a flush and the directory opened as a replica,
@@ -3424,18 +3914,10 @@ static int demote_fn(void *ctx, struct eng **old, struct eng **neu)
  * of across the swap and the core's build (both read the engine: buf_lock is above rv->mu). While it runs rv->core is
  * NULL: op_admit refuses, op_synced and the heartbeat's ISR requests skip it, and the engine is a replica's from the
  * swap on, which calls no jr hook. */
-static int rvol_in_isr(const struct rvol *rv)
-{
-    for (uint32_t k = 0; k < rv->rec.nisr; k++)
-        if (rv->rec.isr[k] == G.self)
-            return 1;
-    return 0;
-}
-
 static void demote(struct rvol *rv)
 {
     struct repl *old = rv->core;
-    uint64_t floor = rv->st.floor, epoch = rv->epoch;
+    uint64_t floor = floor_told(rv, rv->st.floor), epoch = rv->epoch;
     int was = rv->mode;
     struct eng *db = tsdb_cvol_ref(G.t, rv->number);
     if (db && was == M_WRITER)
@@ -3450,16 +3932,17 @@ static void demote(struct rvol *rv)
     rv->synced_rep = rv->held_commit = rv->epoch_pos = 0;
     rv->cstall_at = rv->cstall_ms = 0;
     rv->cstall_said = rv->short_said = rv->snap_said = rv->dmg_below_said = 0;
-    for (int i = 0; i < REPL_MAX_NODES; i++) {
-        struct rpeer *p = &rv->peer[i];
-        p->sent = p->want = p->sent_ms = p->acked = p->acked_ms = p->gen = p->wrote = p->wrote_ms = p->ahead_ms = 0;
-        p->damaged = 0;
-    }
+    peer_epoch_reset(rv);
     rv->nidx = 0;
     rv->idx_end = 0;
     rv->nhist = 0;
     pthread_mutex_unlock(&rv->mu);
     repl_free(old);
+    if (G.demote_hold && test_file("demotehold")) {
+        say("test: volume %" PRIu32 ": deposed, the demote held (demotehold)", rv->number);
+        for (uint64_t h0 = now_ms(); test_file("demotehold") && now_ms() - h0 < 60000;)
+            nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
+    }
     uint64_t t0 = now_ms();
     replica_caps_next(rv);
     struct demote_ctx dctx = {.floor = floor, .number = rv->number, .dir = rv->dir};
@@ -3581,6 +4064,14 @@ static void *vol_main(void *arg)
     pthread_mutex_lock(&rv->mu);
     while (!rv->stop) {
         drain(rv);
+        if (rv->held_commit && G.mutant != RM_HELDNORECHECK && (core_has_rec(rv) || G.mutant == RM_HELDEARLY)) {
+            isr_meta(rv);
+            if (G.mutant == RM_HELDEARLY && !rv->held_commit) {
+                pthread_mutex_unlock(&rv->mu);
+                nanosleep(&(struct timespec){0, 300000000}, NULL);
+                pthread_mutex_lock(&rv->mu);
+            }
+        }
         if (rv->failed) {
             if (!rv->div_rebuild && !rv->demote_failed) {
                 pthread_cond_wait(&rv->cv, &rv->mu);
@@ -3591,6 +4082,11 @@ static void *vol_main(void *arg)
             continue;
         }
         if ((rv->mode == M_WRITER || rv->mode == M_PROMOTING) && !repl_is_leader(rv->core)) {
+            if (G.late_append && atomic_load(&G.late_append_at) == 1 && repl_epoch(rv->core) > G.late_append_epoch) {
+                /* until op_bytes is through (a core deposed by a FENCE alone keeps its epoch: nothing to see there) */
+                tsdb_cond_timedwait_ms(&rv->cv, &rv->mu, 5);
+                continue;
+            }
             demote(rv);
             continue;
         }
@@ -3765,6 +4261,8 @@ static void *vol_main(void *arg)
             long_step(rv, now, &next_tick);
             uint64_t cu0 = now_ms();
             int step = !behind || (cu0 >= rv->cu_next && G.mutant != RM_STEPCURRENTONLY);
+            if (G.late_append && atomic_load(&G.late_append_at) < 2 && late_append_asked())
+                step = 0; /* the bytes held count as not written yet: a catch-up read would find and send them */
             if (step && (rv->mode == M_WRITER || rv->mode == M_PROMOTING)) {
                 struct eng *db = tsdb_cvol_ref(G.t, rv->number);
                 int did_cu = db ? catch_up(rv, db) : 0;
@@ -3798,7 +4296,7 @@ static void *vol_main(void *arg)
                                                          * and was refused (floor beyond the applied): save it now */
                 /* what REPL holds on disk, never the apply position: an unsettle clamp or a floor not yet saved
                  * keeps it lower, and the WAL below it only is free to go */
-                uint64_t fl = rv->st.floor < held ? rv->st.floor : held;
+                uint64_t fl = floor_told(rv, rv->st.floor < held ? rv->st.floor : held);
                 pthread_mutex_unlock(&rv->mu);
                 struct eng *hdb = tsdb_cvol_ref(G.t, rv->number);
                 if (hdb) {
@@ -4112,6 +4610,7 @@ void repld_init(tsdb *t, const char *dir)
                : !strcmp(mu, "keepignorespeers") ? RM_KEEPIGNORESPEERS
                : !strcmp(mu, "keepwritten")    ? RM_KEEPWRITTEN
                : !strcmp(mu, "nologstartcheck") ? RM_NOLOGSTARTCHECK
+               : !strcmp(mu, "histdrop") ? RM_HISTDROP
                : !strcmp(mu, "stopnodepose")   ? RM_STOPNODEPOSE
                : !strcmp(mu, "lateclock")      ? RM_LATECLOCK
                : !strcmp(mu, "syncbyrep")      ? RM_SYNCBYREP
@@ -4161,6 +4660,21 @@ void repld_init(tsdb *t, const char *dir)
                : !strcmp(mu, "snapnoendafter") ? RM_SNAPNOENDAFTER
                : !strcmp(mu, "snapnofence")    ? RM_SNAPNOFENCE
                : !strcmp(mu, "snapdivlogend")  ? RM_SNAPDIVLOGEND
+               : !strcmp(mu, "snapdivold")     ? RM_SNAPDIVOLD
+               : !strcmp(mu, "snapdeadepoch")  ? RM_SNAPDEADEPOCH
+               : !strcmp(mu, "snapnoheld")     ? RM_SNAPNOHELD
+               : !strcmp(mu, "snapstopnostall") ? RM_SNAPSTOPNOSTALL
+               : !strcmp(mu, "snapsetfrozen")  ? RM_SNAPSETFROZEN
+               : !strcmp(mu, "stopfencemute")  ? RM_STOPFENCEMUTE
+               : !strcmp(mu, "refusedfencemute") ? RM_REFUSEDFENCEMUTE
+               : !strcmp(mu, "minisrkept")     ? RM_MINISRKEPT
+               : !strcmp(mu, "stampdeposed")   ? RM_STAMPDEPOSED
+               : !strcmp(mu, "appendanyleader") ? RM_APPENDANYLEADER
+               : !strcmp(mu, "heldanyleader")  ? RM_HELDANYLEADER
+               : !strcmp(mu, "heldanymember")  ? RM_HELDANYMEMBER
+               : !strcmp(mu, "heldnorecheck")  ? RM_HELDNORECHECK
+               : !strcmp(mu, "heldearly")      ? RM_HELDEARLY
+               : !strcmp(mu, "setnodepose")    ? RM_SETNODEPOSE
                : !strcmp(mu, "snapnoleftovers") ? RM_SNAPNOLEFTOVERS
                : !strcmp(mu, "snapstalekeep")  ? RM_SNAPSTALEKEEP
                : !strcmp(mu, "snapkeepdiverged") ? RM_SNAPKEEPDIVERGED
@@ -4170,7 +4684,17 @@ void repld_init(tsdb *t, const char *dir)
                : !strcmp(mu, "fullafteradmit") ? RM_FULLAFTERADMIT
                : !strcmp(mu, "youngleavebelow") ? RM_YOUNGLB
                : !strcmp(mu, "shipdead")       ? RM_SHIPDEAD
+               : !strcmp(mu, "promotekeepunstaged") ? RM_PROMOTEKEEPUNSTAGED
+               : !strcmp(mu, "idxoomignore")   ? RM_IDXOOMIGNORE
+               : !strcmp(mu, "promotefailedwriter") ? RM_PROMOTEFAILEDWRITER
+               : !strcmp(mu, "ackstalepeer")   ? RM_ACKSTALEPEER
+               : !strcmp(mu, "idxreadignore")  ? RM_IDXREADIGNORE
+               : !strcmp(mu, "snaprefusedold") ? RM_SNAPREFUSEDOLD
                                                : RM_NONE;
+    if (G.mutant == RM_PROMOTEKEEPUNSTAGED) {
+        repl_test_promote_keep_tail(1);
+        tsdb_test_replica_epoch_unstaged();
+    }
     rw_mutant = !mu                         ? RW_MUT_NONE
                 : !strcmp(mu, "checknocmp") ? RW_MUT_NOCMP
                 : !strcmp(mu, "checkshort") ? RW_MUT_SHORT
@@ -4181,6 +4705,9 @@ void repld_init(tsdb *t, const char *dir)
     G.drop_bulk = te && strstr(te, "dropbulk");
     G.promote_wait = te && strstr(te, "promotewait");
     G.promote_slow = te && strstr(te, "promoteslow");
+    G.promote_swap_hold = te && strstr(te, "promoteswaphold");
+    G.idx_oom = te && strstr(te, "idxoom");
+    G.idx_read_fail = te && strstr(te, "idxreadfail");
     G.fail_demote = te && strstr(te, "faildemote");
     G.open_slow = te && strstr(te, "openslow");
     G.skip_pos = te && strstr(te, "skippos");
@@ -4191,11 +4718,16 @@ void repld_init(tsdb *t, const char *dir)
     G.set_drain_wait = te && strstr(te, "setdrainwait");
     G.late_wal = te && strstr(te, "latewal");
     G.late_bytes = te && strstr(te, "latebytes");
+    G.late_append = te && strstr(te, "lateappend");
+    G.old_sender = te && strstr(te, "oldsender");
     G.no_clock = te && strstr(te, "noclock");
     G.sync_by_hook = te && strstr(te, "syncbyhook");
     G.sync_late = te && strstr(te, "synclate");
     G.fetch_late = te && strstr(te, "fetchlate");
     G.no_fetch = te && strstr(te, "nofetch");
+    G.fetch_hold = te && strstr(te, "fetchhold");
+    G.demote_hold = te && strstr(te, "demotehold");
+    G.promote_hold = te && strstr(te, "promotehold");
     G.sync_pause = te && strstr(te, "syncpause");
     G.sync_hold = te && strstr(te, "synchold");
     G.tick_stall = te && strstr(te, "tickstall");
@@ -4252,9 +4784,15 @@ void repld_init(tsdb *t, const char *dir)
     G.slow_tick = te && strstr(te, "slowtick");
     G.late_tick = te && strstr(te, "latetick");
     G.slow_ack = te && strstr(te, "slowack");
+    G.steady_send = te && strstr(te, "steadysend");
+    G.steady_commit = te && strstr(te, "steadycommit");
     G.drain_hold = te && strstr(te, "drainhold");
     if (te && strstr(te, "fullafteradmit") && !G.mutant)
         G.mutant = RM_FULLAFTERADMIT;
+    const char *hc = te ? strstr(te, "histcap=") : NULL; /* how many epochs REPL stores: 247 are many failovers */
+    int hcap = hc ? atoi(hc + 8) : 0;
+    if (hcap >= 3 && hcap <= REPLFILE_MAX_HIST) /* with fewer the log can stop at an epoch longer than one position */
+        replfile_test_max_hist = (uint32_t)hcap;
     if (te && strstr(te, "spill"))
         G.spill_bytes = 64u << 10;
     if (G.mutant == RM_NOSPILL)
@@ -4268,23 +4806,24 @@ void repld_init(tsdb *t, const char *dir)
 }
 
 /* The index, the history and a new core from what the volume's directory and REPL hold: at the open, and after a
- * deposed leader's engine was reopened as a replica (demote). rv->nhist is empty, the index is emptied here; rv->rec is
- * set. Without
+ * deposed leader's engine was reopened as a replica (demote). Both are emptied and made here; rv->rec is set. Without
  * rv->mu (it reads the engine, whose buf_lock is above it): the caller lists the core under it. */
 static int core_build(struct rvol *rv, bool unsure, uint64_t *log_end_out, struct repl **core_out)
 {
-    struct repl_epoch h[REPLFILE_MAX_HIST];
-    uint32_t nh = 0;
+    struct repl_epoch *segs = NULL, *hist = NULL;
+    uint32_t nsegs = 0, nhist = 0;
     uint64_t first = 0;
     struct eng *db = tsdb_cvol_ref(G.t, rv->number);
-    uint64_t eps[REPLFILE_MAX_HIST], sts[REPLFILE_MAX_HIST];
-    if (db && replica_log_epochs(db, eps, sts, REPLFILE_MAX_HIST, &nh, &first) == 0) {
-        for (uint32_t i = 0; i < nh; i++)
-            h[i] = (struct repl_epoch){.epoch = eps[i], .start = sts[i]};
-    } else {
-        scan_segments(rv, h, &nh, &first);
-    }
     uint64_t log_end = db ? replica_log_end(db) : 0;
+    int hrc = log_epochs(rv, db, &segs, &nsegs, &first);
+    if (hrc == 0)
+        hrc = replfile_history(&rv->st, segs, nsegs, log_end, &hist, &nhist);
+    free(segs);
+    if (hrc != 0) {
+        say("volume %" PRIu32 ": the epoch history of %s could not be read: %s", rv->number, rv->dir, tsdb_strerror(hrc));
+        tsdb_cvol_unref(&db);
+        return hrc;
+    }
     *log_end_out = log_end;
     /* the durable end the core starts from: below a COMMIT marker whose files are not staged (replica.c's hold), not
      * the log end. A replica killed between such a marker and its file's FETCH otherwise acknowledged its whole log at
@@ -4294,12 +4833,6 @@ static int core_build(struct rvol *rv, bool unsure, uint64_t *log_end_out, struc
      * claimed positions it could not apply too. test_cluster reopenhold; mutant opennohold */
     uint64_t dur = db ? replica_durable_end(db) : 0;
     uint64_t hold = dur < log_end && G.mutant != RM_OPENNOHOLD ? dur + 1 : 0;
-    /* the history: REPL's entries below the first segment's, then the segments' own */
-    for (uint32_t i = 0; i < rv->st.nhist; i++)
-        if (!nh || rv->st.hist[i].start < h[0].start)
-            hist_note(rv, rv->st.hist[i].epoch, rv->st.hist[i].start);
-    for (uint32_t i = 0; i < nh; i++)
-        hist_note(rv, h[i].epoch, h[i].start);
     /* The index is the log's alone, rebuilt whole. A deposed writer's engine writes the records it admitted before
      * the depose until demote's swap closes it, and an entry pushed after demote cleared the index, kept here below
      * the entries read from the log, left it unsorted with its first start above positions the log holds: idx_find
@@ -4308,6 +4841,13 @@ static int core_build(struct rvol *rv, bool unsure, uint64_t *log_end_out, struc
      * deposetail, mutant demotestaleidx). The old engine is closed here (the swap waited for its writers), so nothing
      * pushes from here on: the entries read below are the only ones, in log order. */
     pthread_mutex_lock(&rv->mu);
+    if (G.mutant == RM_HISTDROP && nhist > replfile_test_max_hist) { /* planted: as hist_note does */
+        memmove(hist, hist + nhist - replfile_test_max_hist, replfile_test_max_hist * sizeof *hist);
+        nhist = replfile_test_max_hist;
+    }
+    free(rv->hist); /* under rv->mu: a snapshot's or a backup's thread copies it there */
+    rv->hist = hist;
+    rv->nhist = rv->chist = nhist;
     if (G.mutant != RM_DEMOTESTALEIDX)
         rv->nidx = 0;
     rv->log_start = first ? first : log_end + 1;
@@ -4315,9 +4855,12 @@ static int core_build(struct rvol *rv, bool unsure, uint64_t *log_end_out, struc
         rv->log_start = 1;
     rv->idx_end = rv->log_start - 1;
     pthread_mutex_unlock(&rv->mu);
-    if (db)
-        index_log(rv, db, rv->log_start, log_end);
+    int irc = db ? index_log(rv, db, rv->log_start, log_end) : 0;
     tsdb_cvol_unref(&db);
+    if (irc != 0) {
+        say("volume %" PRIu32 ": the log index of %s could not be built: %s", rv->number, rv->dir, tsdb_strerror(irc));
+        return irc;
+    }
     if (unsure) {
         /* The surviving slot's floor may be older than the segments this replica removed: one goes only once a floor
          * at or past its end is saved (replica_floor_saved), so the log's start proves that floor. Left below it, the
@@ -4344,10 +4887,10 @@ static int core_build(struct rvol *rv, bool unsure, uint64_t *log_end_out, struc
      * repld_update rewrites rv->rec whole (rec_set; a TSan race in test_cluster manystuck) */
     pthread_mutex_lock(&rv->mu);
     uint32_t lag = rv->rec.isr_lag_ms ? rv->rec.isr_lag_ms : 1000;
-    uint32_t rmin = rv->rec.min_isr, unans = rv->rec.unanswered_ms;
+    uint32_t unans = rv->rec.unanswered_ms;
+    int min_isr = rec_min_isr(rv); /* a later change comes with IN_META */
     uint64_t setv = rv->rec.set_version; /* the core's indexes are rv->rec's (rset.c changes both in one step) */
     pthread_mutex_unlock(&rv->mu);
-    int min_isr = rmin && G.mutant != RM_NOMINISR ? (int)rmin : 1; /* planted nominisr: never checked */
     struct repl_config cfg = {.self = rv->self, .nnodes = rv->nnodes, .min_isr = min_isr,
                               .isr_lag_ticks = lag / TICK_MS, .resend_ticks = 200 / TICK_MS, .heartbeat_ticks = 1,
                               .idle_heartbeat_ticks = IDLE_HEARTBEAT_MS / TICK_MS,
@@ -4386,6 +4929,7 @@ int repld_open(const struct cluster_vol_rec *r, const char *disk_root)
         return TSDB_ERR_NOMEM;
     }
     rv->number = r->number;
+    rv->rec_push = r->push;
     rec_set(rv, r);
     const char *root = (disk_root && *disk_root) ? disk_root : G.dir;
     snprintf(rv->disk_root, sizeof rv->disk_root, "%s", root);
@@ -4396,7 +4940,8 @@ int repld_open(const struct cluster_vol_rec *r, const char *disk_root)
     tsdb_cond_init_mono(&rv->cv);
     tsdb_cond_init_mono(&rv->in_space);
     rv->ops = (struct jr_ops){.ctx = rv, .ship = op_ship, .ship_wait = op_ship_wait, .admit = op_admit,
-                              .admit_probe = op_admit_probe, .bytes = op_bytes, .synced = op_synced};
+                              .admit_probe = op_admit_probe, .read_probe = op_read_probe, .bytes = op_bytes,
+                              .synced = op_synced};
     int dfd = open(rv->dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     bool torn = false;
     int rc = dfd < 0 ? TSDB_ERR_IO : replfile_load(dfd, &rv->rf, &rv->st, &torn);
@@ -4424,7 +4969,7 @@ int repld_open(const struct cluster_vol_rec *r, const char *disk_root)
         goto fail;
     }
     replica_caps_next(rv);
-    rc = tsdb_cvol_open(G.t, r->number, rv->dir, true, rv->st.floor);
+    rc = tsdb_cvol_open(G.t, r->number, rv->dir, true, floor_told(rv, rv->st.floor));
     if (rc != 0) {
         say("volume %" PRIu32 ": the open of %s failed: %s", r->number, rv->dir, tsdb_strerror(rc));
         goto fail;
@@ -4495,7 +5040,15 @@ void repld_update(const struct cluster_vol_rec *r)
     pthread_mutex_unlock(&G.mu);
     links_up(r);
     pthread_mutex_lock(&rv->mu);
-    int changed = r->epoch != rv->rec.epoch || r->isr_version != rv->rec.isr_version || r->leader != rv->rec.leader;
+    if (r->push < rv->rec_push) { /* an engine opened with a newer one while this was on its way */
+        pthread_mutex_unlock(&rv->mu);
+        opening_done();
+        vol_put(rv);
+        return;
+    }
+    rv->rec_push = r->push;
+    int changed = r->epoch != rv->rec.epoch || r->isr_version != rv->rec.isr_version || r->leader != rv->rec.leader ||
+                  r->min_isr != rv->rec.min_isr; /* a conversion changes this one alone */
     int ret_changed = r->repl_retain_down_gb != rv->rec.repl_retain_down_gb ||
                       r->repl_retain_s != rv->rec.repl_retain_s || r->repl_retain_mb != rv->rec.repl_retain_mb ||
                       r->nrep != rv->rec.nrep || r->nisr != rv->rec.nisr;
@@ -4505,6 +5058,9 @@ void repld_update(const struct cluster_vol_rec *r)
             ret_changed = 1;
     if (rset_change(rv, r)) /* another set version: kept for the volume's thread (rset.c) */
         changed = 1;
+    if (G.tick_stall && changed && tick_stalled())
+        say("test: volume %" PRIu32 ": the record of epoch %" PRIu64 " came while the ticks are held", rv->number,
+            r->epoch);
     if (ret_changed) {
         rv->ret_dirty = 1;
         pthread_cond_signal(&rv->cv);
@@ -4626,6 +5182,7 @@ unsigned repld_isr_requests(struct cluster_isr_req *out, unsigned max)
             o->epoch = q->epoch;
             o->isr_version = q->isr_version;
             o->commit = repl_commit(rv->core);
+            o->commit_epoch = repl_commit_epoch(rv->core);
             for (uint32_t k = 0; k < rv->rec.nrep && k < META_REPLICAS_MAX; k++)
                 if (q->isr & (1u << k)) {
                     o->node[o->nisr] = rv->rec.rep[k].node;
@@ -4719,19 +5276,55 @@ int repld_failed(uint32_t v)
     return f;
 }
 
-int repld_leading(uint32_t v, uint64_t *epoch)
+static int leading_locked(struct rvol *rv, uint64_t *epoch)
 {
-    struct rvol *rv = vol_find(v);
-    if (!rv)
-        return -1;
-    pthread_mutex_lock(&rv->mu);
     int l = rv->mode == M_WRITER && !rv->failed && rv->core && repl_is_leader(rv->core);
     if (!l && rv->mode == M_PROMOTING && !rv->failed && rv->core && G.mutant != RM_PROMOTENONE)
         l = 2; /* named the leader, not the writer yet: the group must not take it for deposed (review F3) */
     if (l && epoch)
         *epoch = rv->mode == M_PROMOTING ? rv->epoch : repl_epoch(rv->core);
+    return l;
+}
+
+int repld_led(uint32_t v, uint64_t *epoch, uint64_t *beat)
+{
+    struct rvol *rv = vol_find(v);
+    if (beat)
+        *beat = 0;
+    if (!rv)
+        return -1;
+    uint64_t e = 0;
+    pthread_mutex_lock(&rv->mu);
+    int l = leading_locked(rv, &e);
+    if (beat)
+        *beat = led_beat_locked(rv);
     pthread_mutex_unlock(&rv->mu);
     vol_put(rv);
+    if (l && epoch)
+        *epoch = e;
+    return l;
+}
+
+int repld_leading(uint32_t v, uint64_t *epoch) { return repld_led(v, epoch, NULL); }
+
+int repld_led_report(uint32_t v, uint64_t *epoch, uint64_t beat_ns, int failed)
+{
+    struct rvol *rv = vol_find(v);
+    if (!rv)
+        return -1;
+    uint64_t e = 0;
+    pthread_mutex_lock(&rv->mu);
+    int l = leading_locked(rv, &e);
+    if (beat_ns && (l != 1 || failed)) {
+        rv->led_beat_ns = 0;
+    } else if (beat_ns && (!rv->led_beat_ns || rv->led_beat_epoch != e)) {
+        rv->led_beat_ns = beat_ns;
+        rv->led_beat_epoch = e;
+    }
+    pthread_mutex_unlock(&rv->mu);
+    vol_put(rv);
+    if (l && epoch)
+        *epoch = e;
     return l;
 }
 
@@ -4811,10 +5404,10 @@ int repld_close(uint32_t v)
     return rc;
 }
 
-int repld_close_end(uint32_t v, uint64_t *log_end)
+int repld_close_end(uint32_t v, struct repld_end *end)
 {
-    if (log_end)
-        *log_end = REPLD_END_UNKNOWN;
+    if (end)
+        *end = (struct repld_end){.pos = REPLD_END_UNKNOWN};
     pthread_mutex_lock(&G.mu);
     struct rvol *rv = NULL;
     for (uint32_t i = 0; i < G.nvols && !rv; i++)
@@ -4848,14 +5441,10 @@ int repld_close_end(uint32_t v, uint64_t *log_end)
         if (rv->isr_full)
             __atomic_add_fetch(&G.nfull_isr, -1, __ATOMIC_RELEASE);
         rv->isr_full = 0;
-        /* the driver is joined: nothing appends from here on, so this end is the one an install must stay above (a
-         * DIVERGED replica's log, or a failed-demote replica already out of the ISR, is replaced whole: 0, while
-         * snap_install still enforces P >= keep.floor from REPL on disk) */
-        if (log_end && rv->failed &&
-            ((rv->div_rebuild && G.mutant != RM_SNAPDIVLOGEND) || (rv->demote_failed && !rvol_in_isr(rv))))
-            *log_end = 0;
-        else if (log_end && rv->core)
-            *log_end = repl_durable_end(rv->core);
+        /* the driver is joined: nothing appends from here on, so this end is the one the install compares with
+         * (repld_end_refuses; snap_install also enforces P >= keep.floor from REPL on disk) */
+        if (end)
+            log_end_of(rv, end);
         pthread_mutex_unlock(&rv->mu);
         say("volume %" PRIu32 ": driver stopped (the replica is closed)", v);
     }
@@ -4893,6 +5482,22 @@ void repld_wake_vol(uint32_t v)
         return;
     post(rv, IN_WAKE, 0, NULL, 0);
     vol_put(rv);
+}
+
+void repld_end_waits(void)
+{
+    for (uint32_t i = 0;; i++) { /* the manager may still unlist a volume: one passed over is found by the next call */
+        pthread_mutex_lock(&G.mu);
+        const bool more = i < G.nvols;
+        const uint32_t vol = more ? G.vols[i]->number : 0;
+        pthread_mutex_unlock(&G.mu);
+        if (!more)
+            break;
+        struct eng *db = tsdb_cvol_ref(G.t, vol);
+        if (db && eng_jr(db)) /* a leader's */
+            eng_leader_depose(db);
+        tsdb_cvol_unref(&db);
+    }
 }
 
 void repld_stop(void)

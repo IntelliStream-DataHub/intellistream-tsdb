@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* Database lifecycle, the active parts list, buffered appends and maintenance. */
 #include "internal.h"
+#include "ondisk.h"
 #include "summary.h"
 #include "snapshot.h"
 #include "ppos.h"
@@ -49,6 +50,8 @@ const char *tsdb_strerror(int err)
     case TSDB_ERR_ABANDONED: return "request abandoned";
     case TSDB_ERR_DENIED: return "permission denied";
     case TSDB_ERR_AUTH: return "login failed";
+    case TSDB_ERR_FEED_GONE: return "the change feed no longer keeps what follows this position";
+    case TSDB_ERR_FEED_RESET: return "the position belongs to another history of the change feed: start again";
     case TSDB_ERR_SUMMARIZED: return "below the series' summary horizon; never applied";
     default: return "unknown error";
     }
@@ -832,9 +835,10 @@ bool meta_tmp_name(const char *name)
 {
     if (strcmp(name, META_FILE ".tmp") == 0)
         return true;
-    if (strncmp(name, META_FILE ".tmp.", sizeof META_FILE + 4) != 0)
+    size_t pfx_len = sizeof META_FILE + 4;
+    if (strncmp(name, META_FILE ".tmp.", pfx_len) != 0)
         return false;
-    const char *host = name + sizeof META_FILE + 4, *tid = strrchr(host, '.');
+    const char *host = name + pfx_len, *tid = strrchr(host, '.');
     if (!tid || tid == host)
         return false;
     const char *pid = tid - 1;
@@ -1072,8 +1076,41 @@ void tsdb_test_before_parts(void (*fn)(void *), void *arg)
  * that a merged part covers (a crash between publishing the merged part and
  * deleting its sources leaves both on disk). */
 
+/* The highest block number in the name of a file that was a part and is not listed any more (retired_, settled_, or the
+ * change feed's link to a large insert's part), 0 for any other name. */
+static uint64_t gone_part_block(const char *name)
+{
+    int64_t partition;
+    uint64_t lo, hi;
+    const char *p = strncmp(name, "retired_", 8) == 0 || strncmp(name, "settled_", 8) == 0 ? name + 8 : NULL;
+    if ((!p && !feed_link_file(name, NULL, &p)) || (!part_file_name(p) && !ec_file_name(p)) ||
+        sscanf(p, "p%" SCNd64 "_%" SCNu64 "_%" SCNu64 "_", &partition, &lo, &hi) != 3 || hi >= FNO_BOUND_MAX - 1)
+        return 0; /* (never handed out: the floor above it, hi + 1, would be past the limit; block_take) */
+    return hi;
+}
+
+/* Removes a leftover of an earlier process, false (errno says why) when it is still there. A directory with such a name
+ * was never one: every temporary of the engine is a file, and no intent can publish a directory as a part. It stays. */
+static bool leftover_unlink(eng *db, const char *name)
+{
+    struct stat st;
+    int r = -1;
+    if (drop_test_eio_name && strcmp(name, drop_test_eio_name) == 0) /* tests/test_intents.c */
+        errno = drop_test_mutant == DROP_MUT_EIO_AS_GONE ? ENOENT : EIO;
+    else
+        r = unlinkat(db->dirfd, name, 0);
+    if (r == 0 || errno == ENOENT)
+        return true;
+    int err = errno;
+    if (fstatat(db->dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode))
+        return true;
+    errno = err;
+    return false;
+}
+
 static int load_parts(eng *db, bool read_only, uint64_t min_block)
 {
+    uint64_t max_block = 0; /* of every name in the directory */
     DIR *d = dir_open_own(db->dirfd);
     if (!d)
         return TSDB_ERR_IO;
@@ -1084,24 +1121,35 @@ static int load_parts(eng *db, bool read_only, uint64_t min_block)
      * NFS server must not look like a directory with fewer parts) */
     for (errno = 0; (e = readdir(d)) != NULL; errno = 0) {
         const char *name = e->d_name;
+        /* FNO has the floor of the block numbers, unless a release before the floors wrote it last: the names still on
+         * disk then tell of the parts that a drop, a merge or a settle took. */
+        if (eng_test_mutant != MUT_FLOOR_NONAMES)
+            max_block = MAX(max_block, gone_part_block(name));
         /* Only names the engine writes: a volume may be a directory with the user's own files in it
          * (tsdb_volume_add_dir), and their tmp_notes.txt or retired_old.csv is not ours to delete. */
         if (part_tmp_name(name) || ec_tmp_name(name) || meta_tmp_name(name) || sess_tmp_name(name) ||
             strcmp(name, FNO_FILE ".tmp") == 0 || strcmp(name, "MANIFEST.tmp") == 0 ||
             strcmp(name, "SERIES.tmp") == 0 || strcmp(name, FEED_FILE ".tmp") == 0 ||
             strcmp(name, FEEDSLOTS_FILE ".tmp") == 0 || strcmp(name, "LOSSY.tmp") == 0 ||
-            strcmp(name, "CLOCK.tmp") == 0) { /* an interrupted fno_create, clk_create, `tsdb upgrade` or feed file */
-            if (!read_only)
-                unlinkat(db->dirfd, name, 0);
+            strcmp(name, "CLOCK.tmp") == 0 || strcmp(name, WAL_RELOG_TMP) == 0 ||
+            strcmp(name, SESS_RELOG) == 0 || wal_relog_name(name)) {
+            /* an interrupted fno_create, clk_create, `tsdb upgrade` or feed file, or a wal_relog that never came to its
+             * RELOG (wal_relog_finish has run) */
+            if (!read_only && !leftover_unlink(db, name)) {
+                /* one that stays could be published under a name of this process's (below, at the directory's fsync) */
+                fprintf(stderr, "tsdb: %s: removing the leftover %s: %s: the open fails\n", db->dir, name, strerror(errno));
+                rc = TSDB_ERR_IO;
+                break;
+            }
             continue;
         }
         if (strncmp(name, "retired_", 8) == 0 && part_file_name(name + 8)) {
-            /* replaced before the last shutdown: followers may still read it */
-            if (!read_only && db->opt.obsolete_part_lifetime_s <= 0) {
-                unlinkat(db->dirfd, name, 0); /* no lifetime: nobody is promised the file */
-            } else if (!read_only && db->ngraveyard < 1u << 20) {
+            /* replaced before the last shutdown: followers may still read it. Without a lifetime nobody is promised the
+             * file, but it stays until the number in its name is in FNO as well (graveyard_purge): were it removed here and
+             * the open refused, or the power lost, the next open would hand the number out again. */
+            if (!read_only && db->ngraveyard < 1u << 20) {
                 rc = graveyard_add(db, name, GY_PART,
-                                   eng_mono_ms() + (int64_t)db->opt.obsolete_part_lifetime_s * 1000);
+                                   eng_mono_ms() + (int64_t)MAX(db->opt.obsolete_part_lifetime_s, 0) * 1000);
                 if (rc)
                     break;
             }
@@ -1171,7 +1219,6 @@ static int load_parts(eng *db, bool read_only, uint64_t min_block)
     if (db->nparts)
         qsort(db->parts, db->nparts, sizeof *db->parts, part_qsort_cmp);
     size_t kept = 0, total = db->nparts;
-    uint64_t max_block = 0;
     for (size_t i = 0; i < total; i++) {
         part *p = db->parts[i];
         part *cover = kept ? db->parts[kept - 1] : NULL;
@@ -1203,6 +1250,19 @@ static int load_parts(eng *db, bool read_only, uint64_t min_block)
     if (min_block > next_blk)
         next_blk = min_block;
     atomic_store(&db->next_block, next_blk);
+    if (read_only)
+        return 0;
+    /* Every tmp_ file and every intent of an earlier process is gone now, and must be gone on disk before this process
+     * names one of its own. The names are made of the pid and a counter that starts at 0, and the pid can be the same (it
+     * always is in a container): after a power cut an old intent could come back beside this process's temporaries, or an
+     * old temporary under a name that this process's intent holds, and the next open would publish the wrong file. (With
+     * the change feed an insert's intent can stay until the end of the open: it moves the counter past its own names.)
+     * It makes the names listed above durable as well, which rs_settle_doing relies on. */
+    if (db->opt.fsync && intents_test_mutant != INTENTS_MUT_NO_OPEN_SYNC && eng_test_mutant != MUT_REPLICA_DOING_NO_DIRSYNC &&
+        tsdb_fsync(db->dirfd) != 0) {
+        fprintf(stderr, "tsdb: %s: fsync of the directory: %s: the open fails\n", db->dir, strerror(errno));
+        return TSDB_ERR_IO;
+    }
     return 0;
 }
 
@@ -1212,6 +1272,7 @@ int eng_open(const char *dir, const tsdb_options *opts, eng **out) { return eng_
 
 /* eng_open_min_block: optional minimum starting block number for the next eng_open on this thread (consumed at start). */
 static __thread uint64_t open_min_block;
+static __thread uint64_t open_min_seq; /* the same for the number of its WAL segment (eng_reopen) */
 
 void eng_open_min_block(uint64_t min_block) { open_min_block = min_block; }
 
@@ -1255,6 +1316,13 @@ int eng_reopen(eng *old, const char *dir, const tsdb_options *opts, sched *qs, e
     open_check = check; /* taken by the open; cleared below when it failed before that */
     open_check_arg = arg;
     adopt_from = old;
+    /* The storage may have lost anything of the last moments, the newest store of FNO as well: the numbers go on from the
+     * old engine's all the same. Else the replay's flush could take the number of a part that was lost, and with it its
+     * name, by which `check` would find it there: the loss would go unreported. */
+    if (eng_test_mutant != MUT_FLOOR_NOREOPEN) {
+        open_min_block = atomic_load(&old->next_block);
+        open_min_seq = old->wal_seq + 1;
+    }
     int rc;
     if (old->lockfd < 0) {
         rc = eng_open_sched(dir, opts, qs, out);
@@ -1263,6 +1331,7 @@ int eng_reopen(eng *old, const char *dir, const tsdb_options *opts, sched *qs, e
         if (fd < 0) {
             open_check = NULL;
             adopt_from = NULL;
+            open_min_block = open_min_seq = 0;
             return TSDB_ERR_IO;
         }
         adopt_lockfd = fd;
@@ -1278,6 +1347,7 @@ int eng_reopen(eng *old, const char *dir, const tsdb_options *opts, sched *qs, e
 }
 
 int eng_test_flusher_fail;
+int eng_test_walsync_fail;
 
 int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **out)
 {
@@ -1291,8 +1361,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     replica_want = false;
     bool leader = leader_want;
     leader_want = false;
-    uint64_t min_block = open_min_block;
-    open_min_block = 0;
+    uint64_t min_block = open_min_block, min_seq = open_min_seq;
+    open_min_block = open_min_seq = 0;
     simd_init();
     /* 64-byte aligned: the hot fields of the write path are laid out in whole cache lines (internal.h, buf_lock) */
     _Static_assert(_Alignof(eng) == 64, "eng is aligned to a cache line");
@@ -1345,6 +1415,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         return TSDB_ERR_INVALID;
     }
     db->wal_enabled = !ro && db->opt.wal_sync_ms >= 0 && !replica;
+    db->wal_seq_min = min_seq;
     db->latest_cache_asked = db->opt.latest_cache; /* replica_promote opens the writer with it */
     if (replica)
         db->opt.latest_cache = 0; /* its parts arrive whole (COMMIT): no fold lists to build the table from */
@@ -1365,6 +1436,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     pthread_mutex_init(&db->jr_serial.mu, NULL);
     pthread_cond_init(&db->jr_serial.cv, NULL);
     pthread_mutex_init(&db->lead_mu, NULL);
+    pthread_mutex_init(&db->links_mu, NULL);
     pthread_mutex_init(&db->lrq_mu, NULL);
     pthread_mutex_init(&db->wsegs_mu, NULL);
     pthread_cond_init(&db->lead_cv, NULL);
@@ -1381,6 +1453,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     db->p2_grp = jr_p2_group_new();
     pthread_mutex_init(&db->feed_lock, NULL);
     tsdb_cond_init_mono(&db->feed_cv);
+    feed_rw_init(db);
     pthread_mutex_init(&db->meta_lock, NULL);
     pthread_mutex_init(&db->lossy_lock, NULL);
     pthread_rwlock_init(&db->lossy_rw, NULL);
@@ -1396,16 +1469,19 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     tsdb_cond_init_mono(&db->merge_cv);
     tsdb_cond_init_mono(&db->merged_cv);
     tsdb_cond_init_mono(&db->flush_cv);
+    tsdb_cond_init_mono(&db->walsync_cv);
 
     int rc;
     db->dir = strdup(dir);
-    if (!ro)
-        mkdir(dir, 0755);
+    const bool made = !ro && mkdir(dir, 0755) == 0;
     db->dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (!db->dir || db->dirfd < 0) {
         rc = db->dir ? TSDB_ERR_IO : TSDB_ERR_NOMEM;
         goto fail;
     }
+    /* A new database's own name, before anything goes into it: made here, or by a process that died before this (no META) */
+    if (!ro && db->opt.fsync && (made || faccessat(db->dirfd, META_FILE, F_OK, 0) != 0) && (rc = ondisk_parent(dir, "parent")) != 0)
+        goto fail;
     if (!ro) {
         if (adopt_lockfd >= 0) {
             /* a reopen of this directory by the process that holds its lock (eng_reopen_lockfd): the same open
@@ -1438,6 +1514,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         rc = TSDB_ERR_INVALID;
         goto fail;
     }
+    if (!ro && (rc = wal_relog_finish(db->dirfd, dir)) != 0) /* before SESSIONS and any segment is read */
+        goto fail;
     if ((rc = feed_open_reconcile(db, feed_want, &feed_wanted)) != 0)
         goto fail;
     if ((rc = series_open(&db->series, db->dirfd, "SERIES", ro, db->opt.fsync)) != 0 ||
@@ -1454,8 +1532,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         }
         if ((rc = sess_tab_load(db->sess, db->dirfd)) != 0)
             goto fail;
-        if (old_eng && old_eng->sess)
-            sess_tab_merge(db->sess, old_eng->sess);
+        if (old_eng && (rc = sess_tab_merge(db->sess, old_eng->sess)) != 0)
+            goto fail;
     }
     db->series.before_append = jr_dict_series; /* a leader's marker first (jr_markers); nothing without one */
     db->series.before_arg = db;
@@ -1513,6 +1591,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
             (rc = cls_check_parts(db)) != 0 || (rc = latest_build(db)) != 0 ||
             (rc = ppos_open(db)) != 0 || (rc = ecgcmk_open(db)) != 0) /* PPOS & GCMK before WAL/replica replay */
             goto fail;
+        if (!ro && (rc = rs_settle_doing(db)) != 0) /* before the replay: its flushes take block numbers */
+            goto fail;
         /* a follower takes WAL rows from the writer's manifest once there is one; a writer cuts torn tails only
            after the WAL's checks too, just before the replay writes anything */
         if (replica)
@@ -1563,6 +1643,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         open_check = NULL;
         check(db, open_check_arg);
     }
+    if (!ro && atomic_load(&db->feed_on) && (rc = feed_open_finish(db)) != 0) /* F2: commits, drops, limits cut short */
+        goto fail;
     if (!ro && db->tier && (rc = ecgc_open_sweep(db)) != 0) /* R7 (D6): orphan chunks, before any thread starts */
         goto fail;
     if (!ro && db->opt.merge_threads > 0) {
@@ -1571,7 +1653,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
             if (tsdb_thread_create(&db->mergers[db->nmergers], merge_thread_main, db) == 0)
                 db->nmergers++;
     }
-    /* The periodic WAL sync's clock starts here, with the flusher of every open (a volume's reopen included): left at
+    /* The periodic WAL sync's clock starts here, before the walsync thread starts (a volume's reopen included): left at
      * 0, the first wake would find the sync overdue on any machine up longer than wal_sync_ms and sync (closing the
      * open rows record) at once instead of wal_sync_ms after the open. Taken before the thread starts, not by it, so
      * a row acknowledged right after the open waits no longer than wal_sync_ms either. */
@@ -1587,6 +1669,16 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
             goto fail;
         }
         db->has_flusher = true;
+        if (db->wal_enabled && db->opt.wal_sync_ms > 0) {
+            trc = eng_test_walsync_fail > 0 ? (eng_test_walsync_fail--, EAGAIN)
+                                            : tsdb_thread_create(&db->walsync, walsync_main, db);
+            if (trc != 0) {
+                fprintf(stderr, "tsdb: %s: cannot start walsync thread: %s\n", dir, strerror(trc));
+                rc = TSDB_ERR_NOMEM;
+                goto fail;
+            }
+            db->has_walsync = true;
+        }
     }
     if (!ro && atomic_load(&db->feed_on) && (rc = feed_cleaner_start(db)) != 0)
         goto fail;
@@ -1598,6 +1690,9 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         ecsettle_eng_ready(db); /* R7: the settle thread may take this engine from here on */
         ecgc_eng_ready(db);     /* R8: the GC worker may take this cluster EC engine from here on */
     }
+    if (!ro && db->opt.obsolete_part_lifetime_s <= 0) /* what earlier processes retired: nobody is promised the files, and
+                                                       * FNO has the numbers of their names now (load_parts) */
+        graveyard_purge(db, false);
     if (old_eng) {
         /* Commit name ownership transfer: db now owns [0..adopted_*); old_eng skips freeing them. */
         db->series.keep_prefix = 0;
@@ -1616,16 +1711,25 @@ fail:
 
 /* Stops and joins the threads of the engine, which then does nothing on its own: for a volume that is about to be
  * opened again (ha.md 15.5), so no thread of the old engine writes beside the new one. No flush: what was durable
- * is in the WAL, which the new open replays. A thread inside a hung call keeps this waiting: no deadline. */
+ * is in the WAL, which the new open replays. A thread inside a hung call keeps this waiting: no deadline. There is no
+ * way back into service, and the close of a halted engine writes nothing (eng_hands_off). */
 void eng_halt(eng *db)
 {
-    if (db->has_flusher) {
+    atomic_store(&db->halted, true);
+    if (db->has_flusher || db->has_walsync) {
         pthread_mutex_lock(&db->buf_lock);
         db->flusher_stop = true;
         pthread_cond_broadcast(&db->flush_cv);
+        pthread_cond_broadcast(&db->walsync_cv);
         pthread_mutex_unlock(&db->buf_lock);
-        pthread_join(db->flusher, NULL);
-        db->has_flusher = false;
+        if (db->has_walsync) {
+            pthread_join(db->walsync, NULL);
+            db->has_walsync = false;
+        }
+        if (db->has_flusher) {
+            pthread_join(db->flusher, NULL);
+            db->has_flusher = false;
+        }
     }
     if (db->has_follower) {
         pthread_mutex_lock(&db->buf_lock);
@@ -1721,12 +1825,20 @@ int eng_close(eng *db)
      * row; the directory opens as a replica (or a writer again) and replays it (internal.h, eng_leader_attach). */
     if (eng_jr(db) && eng_test_mutant != MUT_LEADER_CLOSE_WAIT)
         eng_leader_depose(db);
-    if (db->has_flusher) {
+    if (db->has_flusher || db->has_walsync) {
         pthread_mutex_lock(&db->buf_lock);
         db->flusher_stop = true;
         pthread_cond_broadcast(&db->flush_cv);
+        pthread_cond_broadcast(&db->walsync_cv);
         pthread_mutex_unlock(&db->buf_lock);
-        pthread_join(db->flusher, NULL);
+        if (db->has_walsync) {
+            pthread_join(db->walsync, NULL);
+            db->has_walsync = false;
+        }
+        if (db->has_flusher) {
+            pthread_join(db->flusher, NULL);
+            db->has_flusher = false;
+        }
     }
     if (db->has_follower) {
         pthread_mutex_lock(&db->buf_lock);
@@ -1736,10 +1848,12 @@ int eng_close(eng *db)
         pthread_join(db->follower, NULL);
     }
     feed_cleaner_stop(db); /* before the final flush and wal_close: it unlinks and syncs the directory */
-    /* a retired engine writes nothing: its replacement owns the directory */
+    const bool hands_off = eng_hands_off(db);
     bool deposed = eng_jr(db) && atomic_load(&db->lead_deposed) && eng_test_mutant != MUT_LEADER_CLOSE_FLUSH;
-    if (!db->opt.read_only && db->active && !db->retiring && !deposed)
+    if (!db->opt.read_only && db->active && !hands_off && !deposed)
         rc = eng_flush(db);
+    else if (hands_off && !db->retiring)
+        rc = eng_check(db); /* a failed engine's close fails, halted or not */
 
     pthread_mutex_lock(&db->lock);
     atomic_store(&db->stop, true);
@@ -1767,7 +1881,7 @@ int eng_close(eng *db)
     for (size_t i = 0; i < db->ntails; i++)
         mt_unref(db->tails[i].m);
     db->ntails = 0;
-    if (db->dirfd >= 0 && !db->opt.read_only && !db->retiring)
+    if (db->dirfd >= 0 && !db->opt.read_only && !hands_off)
         graveyard_purge(db, false); /* the rest is collected at the next open */
     if (eng_test_close_hook)
         eng_test_close_hook(db);
@@ -1781,7 +1895,7 @@ int eng_close(eng *db)
         series_close(&db->series);
     if (db->states.file)
         series_close(&db->states);
-    if (db->ret_fd != -2 && !db->opt.read_only && !db->retiring && rc == 0)
+    if (db->ret_fd != -2 && !db->opt.read_only && !hands_off && rc == 0)
         (void)ret_clock_close(db, clk_log_now); /* every reader of the clock is joined: CLOCK gets the newest now (a
                                                  * failure loses nothing for the next writer: its now never passed
                                                  * clk_durable; a read-only open takes the lead off, design.md) */
@@ -1818,6 +1932,7 @@ int eng_close(eng *db)
     pthread_mutex_destroy(&db->jr_serial.mu);
     pthread_cond_destroy(&db->jr_serial.cv);
     pthread_mutex_destroy(&db->lead_mu);
+    pthread_mutex_destroy(&db->links_mu);
     pthread_mutex_destroy(&db->lrq_mu);
     free(db->lrq);
     pthread_mutex_destroy(&db->wsegs_mu);
@@ -1834,6 +1949,8 @@ int eng_close(eng *db)
     db->p2_grp = NULL;
     pthread_mutex_destroy(&db->feed_lock);
     pthread_cond_destroy(&db->feed_cv);
+    feed_rw_destroy(db);
+    feed_replay_free(db);
     pthread_mutex_destroy(&db->meta_lock);
     pthread_mutex_destroy(&db->lossy_lock);
     pthread_rwlock_destroy(&db->lossy_rw);
@@ -1842,6 +1959,7 @@ int eng_close(eng *db)
     pthread_cond_destroy(&db->merge_cv);
     pthread_cond_destroy(&db->merged_cv);
     pthread_cond_destroy(&db->flush_cv);
+    pthread_cond_destroy(&db->walsync_cv);
     tier_engine_detach(db); /* R7: after the parts went (an .ec part reaches the tier through its engine) */
     ecdiverge_close(db); /* after the tier's threads stopped (eckeep's digest appends to it) */
     free(db->dir);
@@ -1969,7 +2087,9 @@ static int dict_get_hook(eng *db, series_dict *d, const char *what, const char *
      * one knows none, and the first eng_fail names the failure. */
     if (rc == TSDB_ERR_IO && create && !db->opt.read_only && errno != 0)
         eng_fail(db, what, errno);
-    return rc;
+    /* The engine worked when a creation began (above). A leader's marker of the name is committed before the record is
+     * written, so the replicas may have the name although this append failed. */
+    return leader_outcome(db, create, rc);
 }
 
 static int dict_get(eng *db, series_dict *d, const char *what, const char *name, bool create, int type, uint8_t flags,
@@ -2156,6 +2276,8 @@ static int write_rows_inner(eng *db, int type, const uint32_t *series, uint32_t 
     int rc;
     if ((rc = lw_fence_rows(&f, series, cs, ts, n)) != 0)
         return rc;
+    feed_commit fc;
+    bool fw = feed_write_begin(db, &fc, MK_OP_INSERT, 0, 0, 0); /* above every lock the write takes */
     rc = lw_enter(db, &f) ? leader_unappended(mt_flush(db)) : 0; /* nothing of this insert is appended yet */
     if (rc == 0)
         rc = summary_check_write(db, series, cs, ts, n); /* re-check under lw_fence (summary_select_locked skips while lw_head != NULL) */
@@ -2165,11 +2287,12 @@ static int write_rows_inner(eng *db, int type, const uint32_t *series, uint32_t 
         if (rc == 0)
             rc = eng_check_part_cap(db, series, cs, ts, n, -1, 0);
     }
-    if (rc) {
+    if (rc)
         lw_leave(db, &f);
-        return rc;
-    }
-    return insert_rows_ex(db, type, series, cs, ts, v, n, 0, NULL, true, ucls, &gen, &f, do_quant);
+    else
+        rc = insert_rows_ex(db, type, series, cs, ts, v, n, 0, NULL, true, ucls, &gen, &f, do_quant);
+    feed_write_end(db, fw);
+    return rc;
 }
 
 static int write_rows(eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v,
@@ -2184,10 +2307,12 @@ static int write_rows(eng *db, int type, const uint32_t *series, uint32_t cs, co
         sess_tab_lock_session(db, idemp->session, &sg);
         if (sess_tab_seen(db->sess, idemp->session, idemp->seq)) {
             sess_tab_unlock_session(db->sess, &sg);
-            return 0;
+            return leader_seen(db);
         }
     }
     rc = write_rows_inner(db, type, series, cs, ts, v, n, ucls, gen, write_flags);
+    /* before the session is let go of: the same write sent again waits there, and is not answered ahead of this one */
+    rc = leader_answer(db, rc);
     if (idemp) {
         if (rc == 0)
             sess_tab_record(db->sess, idemp->session, idemp->seq);
@@ -2286,7 +2411,18 @@ int eng_drop_before(eng *db, int64_t ts)
      * the marker stay in the memtable meanwhile. A flush between the two would put them into parts the retire then
      * takes away on the leader, while every replica keeps them in its active memtable (the marker begins its
      * segment): the leader would lose acknowledged rows. Lock order: jr_serial > flush_lock. */
-    const bool held = eng_jr(db) && eng_test_mutant != MUT_LEADER_DROP_UNHELD;
+    /* With the change feed on it is the same with a DROP marker of its own (feedlog.c): it is in the log, durable, before
+     * anything is retired, and an open that finds it does the drop again. */
+    bool feed = false, frw = !eng_jr(db);
+    if (frw) {
+        feed_rdlock(db);
+        if (atomic_load(&db->feed_on)) { /* the large writes out as well: their parts and markers fall on one side */
+            feed_rwunlock(db);
+            feed_wrlock(db);
+            feed = atomic_load(&db->feed_on);
+        }
+    }
+    const bool held = feed || (eng_jr(db) && eng_test_mutant != MUT_LEADER_DROP_UNHELD);
     if (held) {
         /* The merges of the partitions it drops are waited for (seconds for a big one) before flush_lock, so the
          * leader's flushes do not wait for them too (r3g REVIEW F4); the intent stays set, so no new one starts, and
@@ -2299,8 +2435,11 @@ int eng_drop_before(eng *db, int64_t ts)
         pthread_mutex_lock(&db->flush_lock);
     }
     int rc = jr_intent(db, JR_DROP, &ts);
-    if (rc == 0 && !eng_jr(db))
+    if (rc == 0 && feed)
+        rc = feed_drop_marker(db, ts); /* flushes too */
+    else if (rc == 0 && !eng_jr(db))
         rc = eng_flush(db);
+    const bool marked = rc == 0;
     if (rc == 0 && eng_test_drop_hook)
         eng_test_drop_hook(db, 1);
     if (rc == 0)
@@ -2314,11 +2453,19 @@ int eng_drop_before(eng *db, int64_t ts)
     }
     if (held)
         pthread_mutex_unlock(&db->flush_lock);
+    if (feed && marked && rc != 0) /* the marker is durable: the parts go at the next open, whatever stopped this */
+        eng_fail(db, "a drop after its marker in the change feed", EIO);
+    if (frw)
+        feed_rwunlock(db);
     if (rc == 0 && eng_jr(db))
         rc = leader_rs_drop(db, ts); /* RSTATE says the DROP is done (replica.c) */
+    /* On a leader the marker is committed: the replicas drop these partitions. A leader that kept them (no memory for
+     * the list of them) went on serving what the replicas had dropped, and its answers changed at the next failover */
+    if (marked)
+        rc = leader_marked(db, rc, "a drop after its committed marker");
     if (serial)
         jr_serial_unlock(db);
-    return rc;
+    return leader_answer(db, rc);
 }
 
 /* The part of tsdb_drop_before after the flush: retires every partition that ends at or before ts. A replica runs
@@ -2365,7 +2512,7 @@ static int drop_collect_locked(eng *db, int64_t ts, part ***out, size_t *nout)
         *out = NULL;
         return 0;
     }
-    part **ps = malloc(n * sizeof *ps);
+    part **ps = eng_test_fails(db, TF_DROP_RETIRE) ? NULL : malloc(n * sizeof *ps);
     if (!ps)
         return TSDB_ERR_NOMEM;
     for (size_t i = 0, j = 0; i < db->nparts; i++) {
@@ -2535,7 +2682,7 @@ int drop_retire(eng *db, int64_t ts)
     if ((rc = eng_sync_dir(db, "fsync of the directory after retiring dropped parts")) != 0)
         return rc; /* failed since the flush, here or elsewhere: the intent stays, the open finishes the drop */
     drop_intent_done(db, intent);
-    return manifest_publish(db);
+    return manifest_publish_done(db);
 
 fail_unlocked:
     /* Remove any durable stale drop intent and sync the directory BEFORE clearing drop_pending/drop_settled, so no
@@ -2559,6 +2706,41 @@ fail_locked:
     pthread_mutex_unlock(&db->lock);
     free(inames);
     return rc;
+}
+
+int drop_redo(eng *db, uint64_t seq, uint64_t block, int64_t ts)
+{
+    lt_sec lsec;
+    size_t n = 0, k = 0, done = 0;
+    char intent[64] = "";
+    lt_begin(db, &lsec);
+    pthread_mutex_lock(&db->lock);
+    part **ps = NULL;
+    int rc = drop_collect_locked(db, ts, &ps, &n);
+    for (size_t i = 0; i < n; i++) {
+        /* Written before the drop: by a flush of an earlier segment (the drop's own flush included), or by a direct
+         * commit, whose blocks are below the marker's. A part with rows of the marker's segment or a later one, and a
+         * commit after it, stay. Nothing older than the drop can sit in a merged part with something newer: until the
+         * drop had retired everything it saw, flushes, large writes and merges of these partitions waited. */
+        const part *p = ps[i];
+        if ((p->wal_seq > 0 ? p->wal_seq < seq : p->min_block < block) || feedlog_test_mutant == FL_MUT_DROP_ALL)
+            ps[k++] = ps[i];
+    }
+    if (rc == 0 && k)
+        rc = drop_retire_parts_locked(db, ps, k, intent, &done, true);
+    free(ps);
+    pthread_mutex_unlock(&db->lock);
+    if (done)
+        lt_drop_floor(db, ts);
+    lt_end(db, &lsec);
+    if (rc || !k)
+        return rc;
+    if ((rc = eng_sync_dir(db, "fsync of the directory after retiring dropped parts")) != 0)
+        return rc;
+    drop_intent_done(db, intent);
+    fprintf(stderr, "tsdb: %s: a drop that a crash cut short is finished from its marker: %zu parts retired\n", db->dir,
+            done);
+    return manifest_publish(db);
 }
 
 /* The numbers of tsdb_stats in one pass over the parts; the volume statistics ask for the granule

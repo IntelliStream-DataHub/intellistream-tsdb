@@ -284,7 +284,8 @@ EOF
 chmod +x "$scratch/stub/sfo$$"
 conf "SE_REMOTES=\"$A:1 $B:2:nvme\""
 export WATCHDOG_ORPHANS=sfo$$
-( setsid nohup "$scratch/stub/sfo$$" --dir "$scratch/orph" --port-file "$scratch/pf" > /dev/null 2>&1 & )
+# its --dir is only a name: the watchdog looks at servers with one below /tmp or /var/tmp, wherever this test's scratch is
+( setsid nohup "$scratch/stub/sfo$$" --dir "/var/tmp/orph$$" --port-file "$scratch/pf" > /dev/null 2>&1 & )
 wait_for "the orphan stub to run" 30 bash -c "pgrep -u $(id -u) -x sfo$$ > /dev/null"
 BGRUN_TAG=nvme start j11 job11 > /dev/null
 # the watchdog judges a job on its host once rpgid is written and the pulled out shows the slot it took

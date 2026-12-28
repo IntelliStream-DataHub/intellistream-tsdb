@@ -29,8 +29,8 @@ use crate::client::Client;
 use crate::cluster::ClusterClient;
 use crate::error::Result;
 use crate::types::{
-    Bucket, Group, Order, Points, QueryOpts, Rows, SpreadBucket, TwaBucket, TwaMethod, TwaOpts,
-    duration_to_ms_i64, system_time_to_ms,
+    Bucket, FirstLastBucket, Group, Order, Points, QueryOpts, Rows, SpreadBucket, TwaBucket, TwaMethod, TwaOpts,
+    ValueFilter, duration_to_ms_i64, system_time_to_ms,
 };
 use crate::SeriesId;
 
@@ -226,6 +226,7 @@ pub struct AggregateQuery<'a> {
     window: Window,
     order: Order,
     limit: Option<u64>,
+    filter: Option<ValueFilter>,
 }
 
 impl<'a> AggregateQuery<'a> {
@@ -238,6 +239,7 @@ impl<'a> AggregateQuery<'a> {
             window: Window::FixedMs(0),
             order: Order::Asc,
             limit: None,
+            filter: None,
         }
     }
 
@@ -250,6 +252,7 @@ impl<'a> AggregateQuery<'a> {
             window: Window::FixedMs(0),
             order: Order::Asc,
             limit: None,
+            filter: None,
         }
     }
 
@@ -327,6 +330,12 @@ impl<'a> AggregateQuery<'a> {
         self
     }
 
+    /// Only the rows whose value matches (protocol version 18): `.matching(ValueFilter::at_least(80.0))`.
+    pub fn matching(mut self, filter: ValueFilter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
     /// Limit the number of buckets returned.
     pub fn limit(mut self, max_buckets: u64) -> Self {
         self.limit = Some(max_buckets);
@@ -335,7 +344,7 @@ impl<'a> AggregateQuery<'a> {
 
     /// Execute the aggregate query.
     pub fn execute(self) -> Result<Vec<Bucket>> {
-        let opts = QueryOpts { order: self.order, limit: self.limit, approximate: false };
+        let opts = QueryOpts { order: self.order, limit: self.limit, filter: self.filter, ..QueryOpts::default() };
         let range = self.start_ms..self.end_ms;
         match (self.target, self.window) {
             (Target::Client(c), Window::FixedMs(ms)) => c.query_agg_ex(self.series, range, ms, opts),
@@ -344,6 +353,20 @@ impl<'a> AggregateQuery<'a> {
             (Target::Cluster(c), Window::FixedMs(ms)) => c.query_agg_ex(self.series, range, ms, opts),
             (Target::Cluster(c), Window::Calendar(g)) => c.query_group(self.series, range, Some(&g), opts),
             (Target::Cluster(c), Window::Bounds(b)) => c.query_bounds(self.series, range, &b, opts),
+        }
+    }
+
+    /// Execute the query with the first and last value of every bucket (candles, the change of a meter).
+    pub fn execute_first_last(self) -> Result<Vec<FirstLastBucket>> {
+        let opts = QueryOpts { order: self.order, limit: self.limit, filter: self.filter, ..QueryOpts::default() };
+        let range = self.start_ms..self.end_ms;
+        match (self.target, self.window) {
+            (Target::Client(c), Window::FixedMs(ms)) => c.query_first_last(self.series, range, ms, opts),
+            (Target::Client(c), Window::Calendar(g)) => c.query_first_last_group(self.series, range, Some(&g), opts),
+            (Target::Client(c), Window::Bounds(b)) => c.query_first_last_bounds(self.series, range, &b, opts),
+            (Target::Cluster(c), Window::FixedMs(ms)) => c.query_first_last(self.series, range, ms, opts),
+            (Target::Cluster(c), Window::Calendar(g)) => c.query_first_last_group(self.series, range, Some(&g), opts),
+            (Target::Cluster(c), Window::Bounds(b)) => c.query_first_last_bounds(self.series, range, &b, opts),
         }
     }
 }
@@ -357,6 +380,7 @@ pub struct SpreadQuery<'a> {
     window: Window,
     order: Order,
     limit: Option<u64>,
+    filter: Option<ValueFilter>,
 }
 
 impl<'a> SpreadQuery<'a> {
@@ -369,6 +393,7 @@ impl<'a> SpreadQuery<'a> {
             window: Window::FixedMs(0),
             order: Order::Asc,
             limit: None,
+            filter: None,
         }
     }
 
@@ -381,6 +406,7 @@ impl<'a> SpreadQuery<'a> {
             window: Window::FixedMs(0),
             order: Order::Asc,
             limit: None,
+            filter: None,
         }
     }
 
@@ -458,6 +484,12 @@ impl<'a> SpreadQuery<'a> {
         self
     }
 
+    /// Only the rows whose value matches (protocol version 18): `.matching(ValueFilter::at_least(80.0))`.
+    pub fn matching(mut self, filter: ValueFilter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
     /// Limit the number of buckets returned.
     pub fn limit(mut self, max_buckets: u64) -> Self {
         self.limit = Some(max_buckets);
@@ -466,7 +498,7 @@ impl<'a> SpreadQuery<'a> {
 
     /// Execute the spread query.
     pub fn execute(self) -> Result<Vec<SpreadBucket>> {
-        let opts = QueryOpts { order: self.order, limit: self.limit, approximate: false };
+        let opts = QueryOpts { order: self.order, limit: self.limit, filter: self.filter, ..QueryOpts::default() };
         let range = self.start_ms..self.end_ms;
         match (self.target, self.window) {
             (Target::Client(c), Window::FixedMs(ms)) => c.query_spread(self.series, range, ms, opts),
@@ -488,6 +520,7 @@ pub struct DownsampleQuery<'a> {
     max_points: u64,
     order: Order,
     limit: Option<u64>,
+    filter: Option<ValueFilter>,
 }
 
 impl<'a> DownsampleQuery<'a> {
@@ -500,6 +533,7 @@ impl<'a> DownsampleQuery<'a> {
             max_points: 1000,
             order: Order::Asc,
             limit: None,
+            filter: None,
         }
     }
 
@@ -512,6 +546,7 @@ impl<'a> DownsampleQuery<'a> {
             max_points: 1000,
             order: Order::Asc,
             limit: None,
+            filter: None,
         }
     }
 
@@ -554,6 +589,12 @@ impl<'a> DownsampleQuery<'a> {
         self
     }
 
+    /// Only the rows whose value matches (protocol version 18): `.matching(ValueFilter::at_least(80.0))`.
+    pub fn matching(mut self, filter: ValueFilter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
     /// Limit the number of points returned.
     pub fn limit(mut self, max_returned: u64) -> Self {
         self.limit = Some(max_returned);
@@ -562,7 +603,7 @@ impl<'a> DownsampleQuery<'a> {
 
     /// Execute the LTTB downsampling query.
     pub fn execute(self) -> Result<Rows> {
-        let opts = QueryOpts { order: self.order, limit: self.limit, approximate: false };
+        let opts = QueryOpts { order: self.order, limit: self.limit, filter: self.filter, ..QueryOpts::default() };
         let range = self.start_ms..self.end_ms;
         match self.target {
             Target::Client(c) => c.query_lttb(self.series, range, self.max_points, opts),
@@ -579,6 +620,7 @@ pub struct PointsQuery<'a> {
     end_ms: i64,
     order: Order,
     limit: Option<u64>,
+    filter: Option<ValueFilter>,
 }
 
 impl<'a> PointsQuery<'a> {
@@ -590,6 +632,7 @@ impl<'a> PointsQuery<'a> {
             end_ms: i64::MAX,
             order: Order::Asc,
             limit: None,
+            filter: None,
         }
     }
 
@@ -601,6 +644,7 @@ impl<'a> PointsQuery<'a> {
             end_ms: i64::MAX,
             order: Order::Asc,
             limit: None,
+            filter: None,
         }
     }
 
@@ -637,6 +681,12 @@ impl<'a> PointsQuery<'a> {
         self
     }
 
+    /// Only the rows whose value matches (protocol version 18): `.matching(ValueFilter::at_least(80.0))`.
+    pub fn matching(mut self, filter: ValueFilter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
     /// Limit the number of points returned.
     pub fn limit(mut self, max_points: u64) -> Self {
         self.limit = Some(max_points);
@@ -645,7 +695,7 @@ impl<'a> PointsQuery<'a> {
 
     /// Fetch float32 points.
     pub fn execute(self) -> Result<Points> {
-        let opts = QueryOpts { order: self.order, limit: self.limit, approximate: false };
+        let opts = QueryOpts { order: self.order, limit: self.limit, filter: self.filter, ..QueryOpts::default() };
         let range = self.start_ms..self.end_ms;
         match self.target {
             Target::Client(c) => c.query_points(self.series, range, opts),
@@ -655,7 +705,7 @@ impl<'a> PointsQuery<'a> {
 
     /// Fetch typed rows (float32, float64, int64, bool, state, nullable).
     pub fn execute_rows(self) -> Result<Rows> {
-        let opts = QueryOpts { order: self.order, limit: self.limit, approximate: false };
+        let opts = QueryOpts { order: self.order, limit: self.limit, filter: self.filter, ..QueryOpts::default() };
         let range = self.start_ms..self.end_ms;
         match self.target {
             Target::Client(c) => c.query_rows(self.series, range, opts),

@@ -28,6 +28,14 @@ impl EngineRow for SpreadBucket {
     }
 }
 
+impl EngineRow for FirstLastBucket {
+    const KIND: sys::tsdb_multi_kind = sys::TSDB_MULTI_FIRST_LAST;
+    type C = sys::tsdb_first_last_bucket;
+    fn conv(c: &Self::C) -> Self {
+        first_last_bucket(c)
+    }
+}
+
 impl EngineRow for TwaBucket {
     const KIND: sys::tsdb_multi_kind = sys::TSDB_MULTI_TWA;
     type C = sys::tsdb_twa_bucket;
@@ -73,7 +81,7 @@ impl Db {
         m: MultiOpts<'_>,
     ) -> Result<Vec<Result<Rows>>> {
         let (start, end) = bounds(&range);
-        self.rows_multi(sys::TSDB_MULTI_VALUES, series, start, end, 0, opts, m)
+        self.rows_multi(RowsKind::Values, series, start, end, opts, m)
     }
 
     /// LTTB of many series, as [`Client::query_lttb_multi`](crate::Client::query_lttb_multi).
@@ -87,7 +95,20 @@ impl Db {
     ) -> Result<Vec<Result<Rows>>> {
         let (start, end) = bounds(&range);
         let threshold = usize::try_from(threshold).unwrap_or(usize::MAX);
-        self.rows_multi(sys::TSDB_MULTI_LTTB, series, start, end, threshold, opts, m)
+        self.rows_multi(RowsKind::Lttb(threshold), series, start, end, opts, m)
+    }
+
+    /// Many series on one regular grid, as [`Client::query_resample_multi`](crate::Client::query_resample_multi).
+    pub fn query_resample_multi(
+        &self,
+        series: &[SeriesId],
+        range: impl RangeBounds<i64>,
+        step_ms: i64,
+        opts: ResampleOpts,
+        m: MultiOpts<'_>,
+    ) -> Result<Vec<Result<Rows>>> {
+        let (start, end) = bounds(&range);
+        self.rows_multi(RowsKind::Resample(step_ms, opts), series, start, end, opts.query_opts(), m)
     }
 
     /// Streams the rows of many series, as [`Client::query_chunks_multi`](crate::Client::query_chunks_multi).
@@ -166,6 +187,20 @@ impl Db {
         self.bucket_multi(series, start, end, b, opts, TwaOpts::default(), m)
     }
 
+    /// The first and last values of many series, as
+    /// [`Client::query_first_last_multi`](crate::Client::query_first_last_multi).
+    pub fn query_first_last_multi(
+        &self,
+        series: &[SeriesId],
+        range: impl RangeBounds<i64>,
+        b: Buckets<'_>,
+        opts: QueryOpts,
+        m: MultiOpts<'_>,
+    ) -> Result<Vec<Result<Vec<FirstLastBucket>>>> {
+        let (start, end) = bounds(&range);
+        self.bucket_multi(series, start, end, b, opts, TwaOpts::default(), m)
+    }
+
     /// Time-weighted averages of many series, as [`Client::query_twa_multi`](crate::Client::query_twa_multi).
     pub fn query_twa_multi(
         &self,
@@ -210,11 +245,10 @@ impl Db {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rows_multi(
         &self,
-        kind: sys::tsdb_multi_kind,
+        kind: RowsKind,
         series: &[SeriesId],
         start: i64,
         end: i64,
-        threshold: usize,
         opts: QueryOpts,
         m: MultiOpts<'_>,
     ) -> Result<Vec<Result<Rows>>> {
@@ -225,15 +259,25 @@ impl Db {
         if series.is_empty() {
             return Ok(Vec::new());
         }
-        let q = sys::tsdb_multi_query {
-            kind,
+        let mut q = sys::tsdb_multi_query {
             start,
             end,
             starts: opt_ptr(m.starts),
             ends: opt_ptr(m.ends),
             opts: o,
-            threshold,
             ..Default::default()
+        };
+        q.kind = match kind {
+            RowsKind::Values => sys::TSDB_MULTI_VALUES,
+            RowsKind::Lttb(n) => {
+                q.threshold = n;
+                sys::TSDB_MULTI_LTTB
+            }
+            RowsKind::Resample(step, o) => {
+                q.interval_ms = step;
+                q.resample = c_resample_opts(o);
+                sys::TSDB_MULTI_RESAMPLE
+            }
         };
         let mut out: Vec<Result<Rows>> = Vec::with_capacity(series.len());
         let mut cur: Option<Rows> = None;
@@ -258,10 +302,12 @@ impl Db {
             return Err(Error::Protocol(format!("value type {t} from the engine")));
         }
         // a series without rows is typed as the dictionary has it (an unknown one float32), as query_rows does
+        // (a resampling's that computes values is float64, as query_resample's)
+        let computed = matches!(&kind, RowsKind::Resample(_, o) if o.method as c_int >= sys::TSDB_RESAMPLE_LINEAR);
         for (r, &id) in out.iter_mut().zip(series) {
             if let Ok(rows) = r
                 && rows.is_empty()
-                && let Ok(t) = self.series_type(id)
+                && let Some(t) = if computed { Some(ValueType::Float64) } else { self.series_type(id).ok() }
             {
                 rows.values = Column::empty(t);
             }
@@ -330,6 +376,16 @@ impl Db {
         })?;
         complete(out, series.len())
     }
+}
+
+/// Which of the calls that answer rows.
+#[derive(Clone, Copy)]
+pub(crate) enum RowsKind {
+    Values,
+    /// At most this many points.
+    Lttb(usize),
+    /// The step.
+    Resample(i64, ResampleOpts),
 }
 
 /// A result per series, or the engine was short of some.

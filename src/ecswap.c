@@ -238,12 +238,59 @@ static int name_at(eng *db, const char *intent, const char *name)
     return TSDB_ERR_IO;
 }
 
+/* A temporary of an intent beside the name it was to get, or beside retired_ of it (renamed, and dropped since): the swap
+ * renamed its own, so this file is another process's, which had the same pid (src/part.c intents_recover says how). It must
+ * not replace the part, nor bring one back that a drop took. `on`: which of tmp, final and retired_ are there. */
+static bool foreign_tmp(const char *intent, const char *tmp, const char *fin, const unsigned char on[3])
+{
+    if (!on[0] || !(on[1] || on[2]) || intents_test_mutant == INTENTS_MUT_OVERWRITE)
+        return false;
+    fprintf(stderr, "tsdb: intent %s: %s%s is there already: %s is not its file and stays out\n", intent,
+            on[1] ? "" : "retired_", fin, tmp);
+    return true;
+}
+
 /* ------------------------------------------------------------ the commit */
 
 static inline void sn_add(size_t *len, size_t cap, int r)
 {
     if (r > 0 && *len < cap)
         *len += (size_t)r < cap - *len ? (size_t)r : cap - *len - 1;
+}
+
+/* No file may have the name settled_<source> when a swap writes its intent: recovery takes that name for a rename which
+ * the swap did (`renamed` in ecswap_recover and ecapply_recover). An older one can be there: of an earlier part with the
+ * source's name, whose .ec was dropped, in a directory of a release before the block floors of src/fno.c; or left by an
+ * unsettle that a crash cut short. With one, a swap that a drop had beaten, and a power cut had stopped before its intent
+ * was gone, was rolled forward at the next open: the dropped rows were back. The rename would have replaced the file
+ * anyway. The directory is synced before the caller writes the intent: a power cut can keep the intent's name and undo an
+ * unlink that came before it, and then the old file is there again (test_settle --case reencode). Such files are rare, so
+ * one more fsync under the locks is too. Caller holds publish_lock and db->lock. */
+int ecswap_settled_clear_locked(eng *db, part *const *in, size_t n)
+{
+    char name[sizeof in[0]->name + 16];
+    bool removed = false;
+    for (size_t i = 0; i < n && eng_test_mutant != MUT_SWAP_OLDSETTLED; i++) {
+        if (atomic_load(&in[i]->ec))
+            continue; /* a re-encode's .ec source is renamed to retired_ */
+        settled_of(in[i]->name, name, sizeof name);
+        if (faccessat(db->dirfd, name, F_OK, 0) != 0) {
+            if (errno == ENOENT)
+                continue;
+            fprintf(stderr, "tsdb: %s: lookup of %s: %s: no settle\n", db->dir, name, strerror(errno));
+            return TSDB_ERR_IO;
+        }
+        fprintf(stderr, "tsdb: %s: %s is of an older part than the %s that settles now: removed\n", db->dir, name,
+                in[i]->name);
+        eckeep_unsettle_locked(db, name); /* nor may the new file take over what is known of the old one */
+        if (unlinkat(db->dirfd, name, 0) != 0 && errno != ENOENT) {
+            fprintf(stderr, "tsdb: %s: removing %s: %s: no settle\n", db->dir, name, strerror(errno));
+            return TSDB_ERR_IO;
+        }
+        removed = true;
+    }
+    return removed && eng_test_mutant != MUT_SWAP_OLDNOSYNC ?
+               eng_sync_dir(db, "fsync of the directory after removing an older part's settled_ file") : 0;
 }
 
 static int intent_write(eng *db, const char *intent, part **in, part **ec, const char *const *pend, size_t n)
@@ -489,15 +536,22 @@ int ec_swap_commit(eng *db, part **in, part **ec, size_t n)
             return rc;
         }
     }
-    if (rc == 0 && !early && (rc = intent_write(db, intent, in, ec, NULL, n)) != 0) {
-        pthread_mutex_unlock(&db->publish_lock);
-        free(at);
-        if (logged)
-            return swap_refuse_logged(db, "its intent could not be written");
-        if (rc != TSDB_ERR_NOMEM || settle_mutant == SETTLE_MUT_GCDOUBLE) /* NOMEM: nothing written, the caller
-                                                                           * cleans up (ecswap.h), never both */
-            swap_discard(db, NULL, ec, n);
-        return rc;
+    if (rc == 0 && !early) {
+        pthread_mutex_lock(&db->lock);
+        rc = ecswap_settled_clear_locked(db, in, n);
+        pthread_mutex_unlock(&db->lock);
+        if (rc == 0)
+            rc = intent_write(db, intent, in, ec, NULL, n);
+        if (rc) {
+            pthread_mutex_unlock(&db->publish_lock);
+            free(at);
+            if (logged)
+                return swap_refuse_logged(db, "its intent could not be written");
+            if (rc != TSDB_ERR_NOMEM || settle_mutant == SETTLE_MUT_GCDOUBLE) /* NOMEM: nothing written, the caller
+                                                                               * cleans up (ecswap.h), never both */
+                swap_discard(db, NULL, ec, n);
+            return rc;
+        }
     }
     if (rc == 0 && !early && ecswap_mutant != SWAP_MUT_NODIRSYNC &&
         eng_sync_dir(db, "fsync of the directory after writing a settle's intent") != 0)
@@ -789,7 +843,8 @@ int ec_swap_reencode(eng *db, part **in, size_t nin, part *out)
     bool renamed = false;
     bool wrote_intent = false;
     if (ok && !early) {
-        rc = intent_write_reencode(db, intent, in, nin, out, NULL);
+        if ((rc = ecswap_settled_clear_locked(db, in, nin)) == 0)
+            rc = intent_write_reencode(db, intent, in, nin, out, NULL);
         if (rc == 0) {
             wrote_intent = true;
             if (ecswap_mutant != SWAP_MUT_NODIRSYNC &&
@@ -1853,7 +1908,7 @@ int ecswap_recover(eng *db, const char *name, char *buf, size_t len)
     } else if (rc == 0) {
         bool did_l = false;
         for (size_t i = 0; i < p.nl && rc == 0; i++)
-            if (on_l[i][0]) {
+            if (on_l[i][0] && !foreign_tmp(name, p.l[i].tmp, p.l[i].fin, on_l[i])) {
                 if (renameat(db->dirfd, p.l[i].tmp, db->dirfd, p.l[i].fin) != 0) {
                     fprintf(stderr, "tsdb: rolling settle intent %s forward: rename of %s: %s\n", name, p.l[i].tmp,
                             strerror(errno));
@@ -2082,6 +2137,9 @@ static int salvage_recover(eng *db, const char *name, const v5_line *s, size_t n
  *   - nothing renamed, every L.from and every U.from (P.ec) present: cut before renames -> roll forward.
  *   - nothing renamed, a source or P.ec missing (e.g. settled_ purged before renames, or already dropped+cleaned):
  *     roll back — unlink ONLY tmp_*.part (NEVER settled_*.part!).
+ * Rolled forward, a temporary beside P.part, or beside retired_P.part with P.ec gone (unsettled, and dropped since), is
+ * another process's (foreign_tmp). One picture could be read two ways: retired_P.part of an even older part, and U on disk
+ * before L. A settle takes hours, and a retired_ file stays for minutes: that is not what it is.
  * The directory is synced before returning so the intent is unlinked only after its renames are durable. */
 static int unsettle_recover(eng *db, const char *name, const v5_line *s, size_t n)
 {
@@ -2149,7 +2207,8 @@ static int unsettle_recover(eng *db, const char *name, const v5_line *s, size_t 
     } else if (rc == 0) {
         bool did_l = false;
         for (size_t i = 0; i < m && rc == 0; i++) {
-            if (on_l[i][0] && !on_l[i][1]) {
+            const unsigned char on[3] = {on_l[i][0], on_l[i][1], on_l[i][2] && !on_u[i][0]};
+            if (on_l[i][0] && (part_tmp_name(ls[i].from) ? !foreign_tmp(name, ls[i].from, ls[i].to, on) : !on_l[i][1])) {
                 if (renameat(db->dirfd, ls[i].from, db->dirfd, ls[i].to) != 0) {
                     fprintf(stderr, "tsdb: rolling unsettle intent %s forward: rename of %s: %s\n", name, ls[i].from,
                             strerror(errno));
@@ -2255,7 +2314,8 @@ int ecapply_recover(eng *db, const char *name, char *buf, size_t len)
             rc = ec_diverge(db, key, NULL, EC_DIV_PPOS);
     } else if (rc == 0) {
         for (size_t i = 0; i < n && rc == 0; i++)
-            if (on[i][0] && renameat(db->dirfd, s[i].from, db->dirfd, s[i].to) != 0) {
+            if (on[i][0] && (s[i].kind == 'R' || !foreign_tmp(name, s[i].from, s[i].to, on[i])) &&
+                renameat(db->dirfd, s[i].from, db->dirfd, s[i].to) != 0) {
                 fprintf(stderr, "tsdb: rolling cold apply intent %s forward: rename of %s: %s\n", name, s[i].from,
                         strerror(errno));
                 rc = TSDB_ERR_IO;

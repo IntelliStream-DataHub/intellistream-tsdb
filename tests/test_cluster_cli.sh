@@ -262,23 +262,27 @@ sys.exit(0 if any(v["name"] == "ecv" for v in json.load(sys.stdin)["volumes"]) e
 done
 [ "$ec_ok" -eq 1 ] || fail "volume add ecv did not succeed after chunk servers started: $(cat "$scratch/ecerr")"
 
-# Wait for both volumes to reach full ISR (3 for repv, 2 for ecv).
-isr_ok=0
-for _ in $(seq 300); do
+# Wait until both volumes are led and have their full ISR (3 for repv, 2 for ecv). A new volume's record names the full
+# ISR from the start, so that alone says nothing: the leader takes over (its log says so) once the members have opened
+# their replicas, and leaves one that is slow to do so out of the ISR for a while. A transfer asked for before that is
+# refused, rightly (part 5).
+vol_ok=0
+for _ in $(seq 600); do
     j=$("$T" cluster status volumes --json "$p1" --secret-file "$sec" 2>/dev/null || true)
-    if printf '%s\n' "$j" | python3 -I -c '
+    if led=$(printf '%s\n' "$j" | python3 -I -c '
 import json, sys
-d = json.load(sys.stdin)
-vs = {v["name"]: v for v in d["volumes"]}
-ok = (len(vs.get("repv", {}).get("isr", [])) == 3 and len(vs.get("ecv", {}).get("isr", [])) == 2)
-sys.exit(0 if ok else 1)
-' 2>/dev/null; then
-        isr_ok=1
+vs = {v["name"]: v for v in json.load(sys.stdin)["volumes"]}
+if len(vs["repv"]["isr"]) != 3 or len(vs["ecv"]["isr"]) != 2:
+    sys.exit(1)
+print(vs["repv"]["leader"], vs["ecv"]["leader"])
+' 2>/dev/null) && read -r l1 l2 <<<"$led" && \
+       grep -q "volume 1: leads epoch" "$scratch/n$l1.log" && grep -q "volume 2: leads epoch" "$scratch/n$l2.log"; then
+        vol_ok=1
         break
     fi
     sleep 0.1
 done
-[ "$isr_ok" -eq 1 ] || fail "volumes did not reach full ISR"
+[ "$vol_ok" -eq 1 ] || fail "the volumes were not led with their full ISR"
 
 # ---- 4. Verify all four status views (text & --json in both positions) ----
 
@@ -509,6 +513,9 @@ case $out in *"node $target_node leads at epoch "*) ;; *) fail "unexpected trans
 out=$("$T" cluster volume move "$p2" 99 --log --from 1 --to 2 --secret-file "$sec" 2>&1); rc=$?
 [ "$rc" -eq 1 ] || fail "volume move 99: exit $rc, want 1"
 case $out in *"no such volume"*) ;; *) fail "unexpected volume move error: $out" ;; esac
+out=$("$T" cluster volume move "$p2" 99 --log --from 1 --to 2 --force --secret-file "$sec" 2>&1); rc=$?
+[ "$rc" -eq 2 ] || fail "volume move --force without --cancel: exit $rc, want 2"
+case $out in *"--force goes with --cancel"*) ;; *) fail "unexpected volume move --force error: $out" ;; esac
 
 "$T" cluster volume move "$p1" 1 --log --from 2 --to 2 --secret-file "$sec" >/dev/null 2>&1; rc=$?
 [ "$rc" -eq 2 ] || fail "volume move --from 2 --to 2: exit $rc, want 2"

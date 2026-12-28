@@ -110,6 +110,7 @@ int ecgc_mutant_parse(const char *name)
         {"followdel", GC_MUT_FOLLOWDEL},
         {"gcbeforedigest", GC_MUT_BEFORE_DIGEST},
         {"gcunderpin", GC_MUT_UNDERPIN},
+        {"gcnogiveup", GC_MUT_NOGIVEUP},
     };
     if (!name)
         return -1;

@@ -48,7 +48,7 @@ pub type tsdb_sid = u64;
 
 /// Raised with every incompatible change of a public struct's layout or of a function's signature;
 /// bindings refuse a library whose [`tsdb_abi_version`] differs.
-pub const TSDB_ABI_VERSION: c_int = 9;
+pub const TSDB_ABI_VERSION: c_int = 10;
 
 pub const TSDB_TS_MIN: i64 = i64::MIN;
 pub const TSDB_TS_MAX: i64 = i64::MAX;
@@ -161,6 +161,24 @@ pub type tsdb_order = c_int;
 pub const TSDB_ASC: tsdb_order = 0;
 pub const TSDB_DESC: tsdb_order = 1;
 
+pub type tsdb_filter_kind = c_int;
+pub const TSDB_FILTER_NONE: tsdb_filter_kind = 0;
+pub const TSDB_FILTER_FLOAT: tsdb_filter_kind = 1;
+pub const TSDB_FILTER_INT: tsdb_filter_kind = 2;
+
+/// A filter on the value; both ends are inclusive.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct tsdb_value_filter {
+    pub kind: tsdb_filter_kind,
+    /// TSDB_FILTER_FLOAT.
+    pub min: f64,
+    pub max: f64,
+    /// TSDB_FILTER_INT.
+    pub imin: i64,
+    pub imax: i64,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct tsdb_query_opts {
@@ -169,6 +187,142 @@ pub struct tsdb_query_opts {
     pub limit: usize,
     /// TSDB_QOPT_*.
     pub flags: u32,
+    /// Zeroed: every value.
+    pub filter: tsdb_value_filter,
+}
+
+/// A bucket and its first and last known value (`tsdb_query_first_last*`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct tsdb_first_last_bucket {
+    pub b: tsdb_bucket,
+    pub first_ts: i64,
+    pub last_ts: i64,
+    pub first: f64,
+    pub last: f64,
+    pub ifirst: i64,
+    pub ilast: i64,
+}
+
+pub type tsdb_resample_method = c_int;
+pub const TSDB_RESAMPLE_PREVIOUS: tsdb_resample_method = 0;
+pub const TSDB_RESAMPLE_NEAREST: tsdb_resample_method = 1;
+pub const TSDB_RESAMPLE_LINEAR: tsdb_resample_method = 2;
+pub const TSDB_RESAMPLE_PCHIP: tsdb_resample_method = 3;
+pub const TSDB_RESAMPLE_AKIMA: tsdb_resample_method = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct tsdb_resample_opts {
+    pub method: tsdb_resample_method,
+    /// 0: any distance.
+    pub max_gap_ms: i64,
+    pub order: tsdb_order,
+    /// 0: no limit.
+    pub limit: usize,
+    /// TSDB_QOPT_*.
+    pub flags: u32,
+}
+
+/// A position in one volume's change feed; all 24 bytes are to be stored.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct tsdb_feed_cursor {
+    pub feed_id: u64,
+    pub event: u64,
+    pub check: u32,
+    pub volume: u32,
+}
+
+pub const TSDB_FEED_SEL_ALL: u32 = 0;
+pub const TSDB_FEED_SEL_PREFIX: u32 = 1;
+pub const TSDB_FEED_SEL_NAME: u32 = 2;
+pub const TSDB_FEED_SEL_GLOB: u32 = 3;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct tsdb_feed_selector {
+    pub kind: u32,
+    pub pattern: *const c_char,
+}
+
+pub const TSDB_FEED_FROM_OLDEST: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct tsdb_feed_opts {
+    pub ids: *const tsdb_sid,
+    pub nids: usize,
+    pub selectors: *const tsdb_feed_selector,
+    pub nselectors: usize,
+    pub volumes: *const u32,
+    pub nvolumes: usize,
+    pub cursors: *const tsdb_feed_cursor,
+    pub ncursors: usize,
+    pub flags: u32,
+    pub accept: Option<unsafe extern "C" fn(ctx: *mut c_void, id: tsdb_sid, name: *const c_char) -> c_int>,
+    pub accept_ctx: *mut c_void,
+}
+
+pub const TSDB_FEED_ROWS: i32 = 1;
+pub const TSDB_FEED_DELETE: i32 = 2;
+pub const TSDB_FEED_RETENTION: i32 = 3;
+pub const TSDB_FEED_DROP: i32 = 4;
+pub const TSDB_FEED_END: i32 = 5;
+
+/// One event; its pointers hold until the next `tsdb_feed_next`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct tsdb_feed_event {
+    pub kind: i32,
+    pub origin: i32,
+    pub status: i32,
+    pub value_type: i32,
+    pub volume: u32,
+    pub check: u32,
+    pub feed_id: u64,
+    pub event: u64,
+    pub group_last: u64,
+    pub commit_ms: i64,
+    pub series: tsdb_sid,
+    pub name: *const c_char,
+    pub n: usize,
+    pub ts: *const i64,
+    pub values: tsdb_values,
+    pub start: i64,
+    pub end: i64,
+    pub limit_ms: i64,
+    pub series_flags: u32,
+    pub reserved: u32,
+}
+
+/// How much of the feed is kept; 0 is the default of each.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct tsdb_feed_options {
+    pub retention_s: u32,
+    pub max_bytes: u64,
+    pub min_free_pct: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct tsdb_feed_info {
+    pub on: c_int,
+    pub feed_id: u64,
+    pub retention_s: u32,
+    pub min_free_pct: u32,
+    pub max_bytes: u64,
+    pub floor_event: u64,
+    pub retained_segments: u64,
+    pub retained_bytes: u64,
+    pub last_event: u64,
+}
+
+/// An open reader of the change feed.
+#[repr(C)]
+pub struct tsdb_feed {
+    _private: [u8; 0],
 }
 
 pub type tsdb_unit = c_int;
@@ -508,6 +662,55 @@ unsafe extern "C" {
         out: *mut *mut tsdb_spread_bucket,
         nout: *mut usize,
     ) -> c_int;
+    pub fn tsdb_query_first_last(
+        db: *mut tsdb,
+        series: tsdb_sid,
+        start: i64,
+        end: i64,
+        interval_ms: i64,
+        opts: *const tsdb_query_opts,
+        out: *mut *mut tsdb_first_last_bucket,
+        nout: *mut usize,
+    ) -> c_int;
+    pub fn tsdb_query_first_last_group(
+        db: *mut tsdb,
+        series: tsdb_sid,
+        start: i64,
+        end: i64,
+        group: *const tsdb_group,
+        opts: *const tsdb_query_opts,
+        out: *mut *mut tsdb_first_last_bucket,
+        nout: *mut usize,
+    ) -> c_int;
+    pub fn tsdb_query_first_last_bounds(
+        db: *mut tsdb,
+        series: tsdb_sid,
+        start: i64,
+        end: i64,
+        bounds: *const i64,
+        n: usize,
+        opts: *const tsdb_query_opts,
+        out: *mut *mut tsdb_first_last_bucket,
+        nout: *mut usize,
+    ) -> c_int;
+    pub fn tsdb_feed_enable(db: *mut tsdb, opts: *const tsdb_feed_options) -> c_int;
+    pub fn tsdb_feed_disable(db: *mut tsdb) -> c_int;
+    pub fn tsdb_feed_new_id(db: *mut tsdb) -> c_int;
+    pub fn tsdb_feed_info_get(db: *mut tsdb, volume: u32, out: *mut tsdb_feed_info) -> c_int;
+    pub fn tsdb_feed_open(db: *mut tsdb, opts: *const tsdb_feed_opts, out: *mut *mut tsdb_feed) -> c_int;
+    pub fn tsdb_feed_next(f: *mut tsdb_feed, timeout_ms: c_int, ev: *mut tsdb_feed_event) -> c_int;
+    pub fn tsdb_feed_position(f: *mut tsdb_feed, cur: *mut tsdb_feed_cursor, cap: usize) -> usize;
+    pub fn tsdb_feed_close(f: *mut tsdb_feed);
+    pub fn tsdb_query_resample(
+        db: *mut tsdb,
+        series: tsdb_sid,
+        start: i64,
+        end: i64,
+        step_ms: i64,
+        opts: *const tsdb_resample_opts,
+        f: tsdb_values_fn,
+        ctx: *mut c_void,
+    ) -> c_int;
     pub fn tsdb_query_twa(
         db: *mut tsdb,
         series: tsdb_sid,
@@ -600,6 +803,16 @@ unsafe extern "C" {
         out: *mut *mut tsdb_spread_bucket,
         nout: *mut usize,
     ) -> c_int;
+    pub fn tsdb_query_first_last_group_local(
+        db: *mut tsdb,
+        series: tsdb_sid,
+        start: i64,
+        end: i64,
+        group: *const tsdb_group,
+        opts: *const tsdb_query_opts,
+        out: *mut *mut tsdb_first_last_bucket,
+        nout: *mut usize,
+    ) -> c_int;
     pub fn tsdb_query_twa_group_local(
         db: *mut tsdb,
         series: tsdb_sid,
@@ -618,6 +831,8 @@ pub const TSDB_MULTI_BUCKETS: tsdb_multi_kind = 2;
 pub const TSDB_MULTI_SPREAD: tsdb_multi_kind = 3;
 pub const TSDB_MULTI_TWA: tsdb_multi_kind = 4;
 pub const TSDB_MULTI_LTTB: tsdb_multi_kind = 5;
+pub const TSDB_MULTI_FIRST_LAST: tsdb_multi_kind = 6;
+pub const TSDB_MULTI_RESAMPLE: tsdb_multi_kind = 7;
 pub const TSDB_MULTI_TRIM_LO: c_uint = 1;
 pub const TSDB_MULTI_TRIM_HI: c_uint = 2;
 
@@ -641,6 +856,8 @@ pub struct tsdb_multi_query {
     /// LTTB.
     pub threshold: usize,
     pub twa: tsdb_twa_opts,
+    /// RESAMPLE; its step is `interval_ms` or `intervals`.
+    pub resample: tsdb_resample_opts,
 }
 
 impl Default for tsdb_multi_query {
@@ -660,11 +877,12 @@ impl Default for tsdb_multi_query {
             trim: 0,
             threshold: 0,
             twa: tsdb_twa_opts::default(),
+            resample: tsdb_resample_opts::default(),
         }
     }
 }
 
-/// One call of a `tsdb_multi_fn`: rows (VALUES, LTTB) or buckets of the series at `index`.
+/// One call of a `tsdb_multi_fn`: rows (VALUES, LTTB, RESAMPLE) or buckets of the series at `index`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct tsdb_series_result {

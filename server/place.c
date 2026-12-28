@@ -14,7 +14,8 @@
  *   - `place_plan`:
  *       1. `STRIPE_WHOLE` proposals for `META_STRIPE_FILLING` positions whose fill report reports `whole == 1` at the
  *          volume's current `stripe_version` (D10 version barrier).
- *       2. `place_return` empty hook (filled by r9-return, D13).
+ *       2. `place_cancel_gone`: a log move whose new server is out of the cluster, or whose new copy has failed, is
+ *          cancelled; `place_return` (r9-return, D13): a server that came back takes its positions and copies back.
  *       3. Re-placement of log replicas and EC stripe positions on `META_OUT` / `META_DESTROYED` / `META_DRAINING`
  *          members, faulted replicas (D6, either forwarded from `pout_plan` or reported in `in->members[].faults`),
  *          and active `node replace OLD NEW` intents (D22), ordered by E13 (smallest margin first via
@@ -28,6 +29,11 @@
  *   - `twoperserver`   (PLACE_MUT_TWO_PER_SERVER):   place a second replica/position on a server already holding one.
  *   - `moveshrinks`    (PLACE_MUT_MOVE_SHRINKS):     emit REPLICA_REMOVE before the replacement joins.
  *   - `wholenobarrier` (PLACE_MUT_WHOLE_NO_BARRIER): emit STRIPE_WHOLE ignoring `whole == 1` and `stripe_version`.
+ *   - `deadtarget`     (PLACE_MUT_DEAD_TARGET):      a move to a server that is out of the cluster is never cancelled.
+ *   - `deadlearner`    (PLACE_MUT_DEAD_LEARNER):     a learner on a server that is out counts as a running move.
+ *   - `faulttarget`    (PLACE_MUT_FAULT_TARGET):     a move whose new copy has failed (LOCAL_FAULT) is never cancelled.
+ *   - `faultlearner`   (PLACE_MUT_FAULT_LEARNER):    a learner whose copy has failed counts as a running move.
+ *   - `badagain`       (PLACE_MUT_BAD_AGAIN):        a copy goes to a server where one of the same volume just failed.
  */
 #include "place.h"
 
@@ -151,6 +157,20 @@ int place_mutant_parse(const char *name)
         return PLACE_MUT_USE_CHANGE;
     if (!strcmp(name, "wholenolive"))
         return PLACE_MUT_WHOLE_NO_LIVE;
+    if (!strcmp(name, "targetkept"))
+        return PLACE_MUT_TARGET_KEPT;
+    if (!strcmp(name, "deadtarget"))
+        return PLACE_MUT_DEAD_TARGET;
+    if (!strcmp(name, "deadlearner"))
+        return PLACE_MUT_DEAD_LEARNER;
+    if (!strcmp(name, "faulttarget"))
+        return PLACE_MUT_FAULT_TARGET;
+    if (!strcmp(name, "faultlearner"))
+        return PLACE_MUT_FAULT_LEARNER;
+    if (!strcmp(name, "badagain"))
+        return PLACE_MUT_BAD_AGAIN;
+    if (!strcmp(name, "balancebad"))
+        return PLACE_MUT_BALANCE_BAD;
     return -1;
 #else
     return (!name || !*name) ? PLACE_MUT_NONE : -1;
@@ -769,14 +789,6 @@ static int vol_has_stripe(const struct meta_volume *v, uint32_t node)
     return 0;
 }
 
-static int vol_has_move(const struct meta_volume *v)
-{
-    for (uint32_t i = 0; i < v->nrep; i++)
-        if (v->rep[i].learner || v->rep[i].replaces)
-            return 1;
-    return 0;
-}
-
 /* Precompute symmetric nm x nm co-location matrices for §3.2 rule 4 pair spreading in O(nvolumes * group^2). */
 static void build_pair_matrices(const struct meta_state *sm, const struct u32_map *sm_map, uint32_t *log_pairs,
                                 uint32_t *stripe_pairs)
@@ -1360,8 +1372,23 @@ static const struct place_vol_log *find_vol_log(const struct place_in *in, uint3
  *   2. For a log move (recorded in return_cands) whose learner B has not joined the ISR, cancel the move when the
  *      returned replica A is UP, healthy, and can catch up from retained segments (already in ISR, or A's log_end >=
  *      leader's log_start / leader log_start <= 1). */
+struct fault_req { /* the copy of `volume` on `node` has failed for failstop_out_s, and no operator holds the server */
+    uint32_t volume;
+    uint32_t node;
+};
+
+static int fault_req_has(const struct fault_req *reqs, uint32_t nreqs, uint32_t volume, uint32_t node)
+{
+    for (uint32_t i = 0; i < nreqs; i++)
+        if (reqs[i].volume == volume && reqs[i].node == node)
+            return 1;
+    return 0;
+}
+
 struct plan_ctx {
     const struct place_in *in;
+    const struct fault_req *faults; /* set once step 1 has collected them */
+    uint32_t nfaults;
     struct u32_map sm_map;
     const struct place_member **pm_by_mi;
     int32_t *rack_id;
@@ -1384,6 +1411,100 @@ struct plan_ctx {
     uint32_t n_rackless_stripe_reb_elig;
     uint32_t n_rackless_stripe_drn_elig;
 };
+
+/* 1 if the record has `node` out of the cluster: OUT, DESTROYED, or no member at all */
+static int node_gone(const struct plan_ctx *ctx, uint32_t node)
+{
+    int32_t mi = u32_map_get(&ctx->sm_map, node);
+    return mi < 0 || ctx->in->sm->members[mi].state >= META_OUT;
+}
+
+/* 1 if this replica is being filled now: it moves in for another one, or it is a learner that can still catch up (a
+ * copy that was reset, or added). A learner whose server is out of the cluster, or has lost every disk that could hold
+ * it, fills up no more: it is a lost copy like any other, to be placed again. Taken for a running move, it kept the
+ * volume one copy short for ever: a server that died for good while its copy was being rebuilt after a reset
+ * (Specular's D-17; mutant `deadlearner`). So does one that has failed (LOCAL_FAULT) for failstop_out_s on a server
+ * that lives: a copy that was reset because its disk is bad fails again there (Specular's D-42; mutant
+ * `faultlearner`). */
+static int rep_filling(const struct plan_ctx *ctx, const struct meta_volume *v, const struct meta_replica *r)
+{
+    if (r->replaces)
+        return 1; /* one whose server is gone, or whose copy has failed, is cancelled first (place_cancel_gone) */
+    if (!r->learner)
+        return 0;
+    int32_t mi = u32_map_get(&ctx->sm_map, r->node);
+    if (node_gone(ctx, r->node) || (mi >= 0 && ctx->lost_compute[mi]))
+        return ctx->in->mutant == PLACE_MUT_DEAD_LEARNER;
+    return !fault_req_has(ctx->faults, ctx->nfaults, v->number, r->node) || ctx->in->mutant == PLACE_MUT_FAULT_LEARNER;
+}
+
+static int vol_has_move(const struct plan_ctx *ctx, const struct meta_volume *v)
+{
+    for (uint32_t i = 0; i < v->nrep; i++)
+        if (rep_filling(ctx, v, &v->rep[i]))
+            return 1;
+    return 0;
+}
+
+static int plan_member_live(const void *vctx, uint32_t node)
+{
+    const struct plan_ctx *ctx = vctx;
+    int32_t mi = u32_map_get(&ctx->sm_map, node);
+    if (mi < 0 || ctx->pend_gone[mi])
+        return 0;
+    return ctx->heard_fresh[mi];
+}
+
+/* A move whose new server is out of the cluster before its copy is in the ISR ends by nothing: the learner never catches
+ * up, and no other move of the volume starts while the record shows this one. It is cancelled: the new server leaves the
+ * record, and the old one's place is planned again (step 5) if that needs a new home. Whoever asked for the move, an
+ * operator too. A copy in the ISR stays: it may be the last one that has the newest rows (Specular's D-16; mutant
+ * `deadtarget`).
+ * The same for a new server that is UP, but whose copy of this volume has failed (LOCAL_FAULT) for failstop_out_s:
+ * `faults`. A copy that fails anywhere else is replaced by a move, and there is none to start while this one runs, so
+ * the volume waited for the failed copy to join (Specular's D-37; mutant `faulttarget`). */
+static int place_cancel_gone(const struct plan_ctx *ctx, struct place_out *out, const int *vol_ym)
+{
+    const struct meta_state *sm = ctx->in->sm;
+    for (uint32_t vi = 0; vi < sm->nvolumes; vi++) {
+        const struct meta_volume *v = &sm->volumes[vi];
+        if (v->kind != META_VOL_REPLICATED || !v->nhist)
+            continue;
+        for (uint32_t k = 0; k < v->nrep && k < META_REPLICAS_MAX; k++) {
+            const struct meta_replica *rb = &v->rep[k];
+            if (!rb->replaces || meta_volume_in_isr(v, rb->node))
+                continue;
+            int gone = node_gone(ctx, rb->node) && ctx->in->mutant != PLACE_MUT_DEAD_TARGET;
+            int failed = plan_member_live(ctx, rb->node) && fault_req_has(ctx->faults, ctx->nfaults, v->number, rb->node) &&
+                         ctx->in->mutant != PLACE_MUT_FAULT_TARGET;
+            if (!gone && !failed)
+                continue;
+            struct place_prop prop = {
+                .kind = PLACE_PROP_MOVE_CANCEL,
+                .volume = v->number,
+                .node = rb->node,
+                .other_node = rb->replaces,
+                .epoch = v->epoch,
+                .version = rb->rid,
+                .reason = gone ? 0 : META_DOWN_FAULT,
+                .margin = vol_ym[vi],
+            };
+            if (place_out_push(out, &prop) != 0)
+                return -1;
+            break; /* at most one move per volume */
+        }
+    }
+    return 0;
+}
+
+/* 1 if this round cancels the volume's move already */
+static int out_cancels_move(const struct place_out *out, uint32_t volume)
+{
+    for (uint32_t i = 0; i < out->nprops; i++)
+        if (out->props[i].kind == PLACE_PROP_MOVE_CANCEL && out->props[i].volume == volume)
+            return 1;
+    return 0;
+}
 
 static int place_return(const struct plan_ctx *ctx, struct place_out *out, const uint32_t *whole_mask,
                         const int *vol_ym, const int *vol_sm, uint8_t *vol_stripe_moved)
@@ -1470,7 +1591,7 @@ static int place_return(const struct plan_ctx *ctx, struct place_out *out, const
                 continue;
             uint32_t a = rb->replaces;
             uint32_t b = rb->node;
-            if (meta_volume_in_isr(v, b))
+            if (meta_volume_in_isr(v, b) || out_cancels_move(out, v->number)) /* place_cancel_gone cancels it already */
                 continue;
             if (!return_cand_has(in, v->number, 0, a, rb->rid, 1))
                 continue;
@@ -1513,28 +1634,6 @@ static int place_return(const struct plan_ctx *ctx, struct place_out *out, const
     return 0;
 }
 
-static int plan_member_live(const void *vctx, uint32_t node)
-{
-    const struct plan_ctx *ctx = vctx;
-    int32_t mi = u32_map_get(&ctx->sm_map, node);
-    if (mi < 0 || ctx->pend_gone[mi])
-        return 0;
-    return ctx->heard_fresh[mi];
-}
-
-struct fault_req {
-    uint32_t volume;
-    uint32_t node;
-};
-
-static int fault_req_has(const struct fault_req *reqs, uint32_t nreqs, uint32_t volume, uint32_t node)
-{
-    for (uint32_t i = 0; i < nreqs; i++)
-        if (reqs[i].volume == volume && reqs[i].node == node)
-            return 1;
-    return 0;
-}
-
 enum job_kind { JOB_LOG = 0, JOB_STRIPE = 1 };
 
 struct place_job {
@@ -1567,7 +1666,82 @@ static int job_cmp(const void *va, const void *vb)
     return 0;
 }
 
-/* Pick a log-replica target for volume `v`, replacing `v->rep[rep_idx]` (node A). Returns target node id or 0. */
+/* Where a copy of a volume has failed (place.h, D-41). */
+static struct place_bad *bad_find(struct place_bads *t, uint32_t volume, uint32_t node)
+{
+    for (uint32_t i = 0; i < t->n; i++)
+        if (t->e[i].volume == volume && t->e[i].node == node)
+            return &t->e[i];
+    return NULL;
+}
+
+const struct place_bad *place_bad_note(struct place_bads *t, const struct meta_state *sm, uint32_t volume, uint32_t node,
+                                       uint32_t failstop_out_s, uint64_t mono_ms)
+{
+    const struct meta_member *mb = meta_member(sm, node);
+    struct place_bad *b = bad_find(t, volume, node);
+    if (!b && t->n < PLACE_BADS_MAX) {
+        b = &t->e[t->n++];
+        *b = (struct place_bad){.volume = volume, .node = node};
+    } else if (!b) {
+        b = &t->e[0];
+        for (uint32_t i = 1; i < t->n; i++)
+            if (t->e[i].last_ms < b->last_ms)
+                b = &t->e[i];
+        *b = (struct place_bad){.volume = volume, .node = node};
+    }
+    uint64_t pause_s = failstop_out_s ? failstop_out_s : 60;
+    for (uint32_t i = 0; i < b->fails && pause_s < PLACE_BAD_PAUSE_MAX_S; i++)
+        pause_s *= 2;
+    if (pause_s > PLACE_BAD_PAUSE_MAX_S)
+        pause_s = PLACE_BAD_PAUSE_MAX_S;
+    b->fails++;
+    b->incarnation = mb ? mb->incarnation : 0;
+    b->last_ms = mono_ms;
+    b->until_ms = mono_ms + pause_s * 1000;
+    return b;
+}
+
+void place_bad_forget(struct place_bads *t, uint32_t volume, uint32_t node)
+{
+    struct place_bad *b = bad_find(t, volume, node);
+    if (b)
+        *b = t->e[--t->n];
+}
+
+void place_bad_prune(struct place_bads *t, const struct meta_state *sm, uint64_t mono_ms)
+{
+    for (uint32_t i = 0; i < t->n;) {
+        const struct place_bad *b = &t->e[i];
+        const struct meta_member *mb = meta_member(sm, b->node);
+        const struct meta_volume *v = meta_volume(sm, b->volume);
+        const struct meta_replica *r = v ? meta_replica(v, b->node) : NULL;
+        int old = mono_ms >= b->last_ms + PLACE_BAD_KEEP_S * 1000ull && !(r && r->learner);
+        if (!mb || !v || mb->incarnation != b->incarnation || old)
+            t->e[i] = t->e[--t->n];
+        else
+            i++;
+    }
+}
+
+enum place_bad_rank place_bad_rank(const struct place_bads *t, uint32_t volume, uint32_t node, uint64_t mono_ms)
+{
+    for (uint32_t i = 0; t && i < t->n; i++)
+        if (t->e[i].volume == volume && t->e[i].node == node)
+            return mono_ms < t->e[i].until_ms ? PLACE_BAD_PAUSED : PLACE_BAD_LAST;
+    return PLACE_BAD_NONE;
+}
+
+static enum place_bad_rank plan_bad(const struct plan_ctx *ctx, const struct meta_volume *v, uint32_t node)
+{
+    if (ctx->in->mutant == PLACE_MUT_BAD_AGAIN)
+        return PLACE_BAD_NONE;
+    return place_bad_rank(ctx->in->bads, v->number, node, ctx->in->mono_ms);
+}
+
+/* Pick a log-replica target for volume `v`, replacing `v->rep[rep_idx]` (node A). Returns target node id or 0. A server
+ * where a copy of `v` has failed comes last, whatever else speaks for it, and not at all while its pause lasts or while
+ * a better one only has to finish other copies first. */
 static uint32_t pick_log_target(const struct plan_ctx *ctx, const struct meta_volume *v, uint32_t rep_idx,
                                 uint64_t vbytes, const uint32_t *log_holds, const uint32_t *log_recv,
                                 const uint32_t *log_recv_urgent, const uint32_t *log_pairs, uint32_t rebuild_max,
@@ -1608,10 +1782,10 @@ static uint32_t pick_log_target(const struct plan_ctx *ctx, const struct meta_vo
     int32_t best_mi = -1;
     uint32_t best_rack = UINT32_MAX, best_holds = UINT32_MAX, best_pairs = UINT32_MAX;
     uint64_t best_yppm = UINT64_MAX;
-    int best_dup = 0, best_fast = -1;
+    int best_dup = 0, best_fast = -1, best_bad = 0, clean_busy = 0;
     for (uint32_t i = 0; i < nm; i++) {
         uint32_t used_recv = urgent ? log_recv_urgent[i] : log_recv[i];
-        if (used_recv >= rebuild_max || ctx->pend_gone[i] || !ctx->placeable[i] || !ctx->log_ok_0[i])
+        if (ctx->pend_gone[i] || !ctx->placeable[i] || !ctx->log_ok_0[i])
             continue;
         const struct meta_member *mb = &sm->members[i];
         if (mb->id == old_node)
@@ -1624,6 +1798,13 @@ static uint32_t pick_log_target(const struct plan_ctx *ctx, const struct meta_vo
         if (vbytes > 0) {
             if (!member_log_eval_pm(in, mb, ctx->pm_by_mi[i], vbytes, &is_fast, &yppm, NULL))
                 continue;
+        }
+        int bad = (int)plan_bad(ctx, v, mb->id);
+        if (bad == PLACE_BAD_PAUSED)
+            continue;
+        if (used_recv >= rebuild_max) {
+            clean_busy |= bad == PLACE_BAD_NONE;
+            continue;
         }
         uint32_t rack_used = 0;
         if (racks) {
@@ -1638,6 +1819,8 @@ static uint32_t pick_log_target(const struct plan_ctx *ctx, const struct meta_vo
         int better = 0;
         if (best_mi < 0) {
             better = 1;
+        } else if (bad != best_bad) {
+            better = bad < best_bad;
         } else if (in->mutant == PLACE_MUT_TWO_PER_SERVER && dup != best_dup) {
             better = dup > best_dup; /* planted mutant: actively pick an existing holder of v */
         } else if (in->mutant != PLACE_MUT_LOG_HDD && is_fast != best_fast) {
@@ -1661,8 +1844,11 @@ static uint32_t pick_log_target(const struct plan_ctx *ctx, const struct meta_vo
             best_pairs = pairs;
             best_dup = dup;
             best_fast = is_fast;
+            best_bad = bad;
         }
     }
+    if (best_bad && clean_busy)
+        return 0;
     return best_mi >= 0 ? sm->members[best_mi].id : 0;
 }
 
@@ -2026,6 +2212,8 @@ void place_plan(const struct place_in *in, struct place_out *out)
         }
     }
 
+    ctx.faults = faults, ctx.nfaults = nfaults;
+
     struct meta_liveness liveness = {.live = plan_member_live, .ctx = &ctx};
     for (uint32_t vi = 0; vi < nv; vi++)
         meta_vol_margins(sm, &sm->volumes[vi], &liveness, &vol_ym[vi], &vol_sm[vi]);
@@ -2082,7 +2270,9 @@ void place_plan(const struct place_in *in, struct place_out *out)
         }
     }
 
-    /* 3. Return-during-rebuild (r9-return; E28, §5.4, D13). */
+    /* 3. Return-during-rebuild (r9-return; E28, §5.4, D13), and moves to a server that is gone. */
+    if (place_cancel_gone(&ctx, out, vol_ym) != 0)
+        goto cleanup;
     if (place_return(&ctx, out, whole_mask, vol_ym, vol_sm, vol_stripe_moved) != 0)
         goto cleanup;
 
@@ -2092,14 +2282,14 @@ void place_plan(const struct place_in *in, struct place_out *out)
         if (v->kind != META_VOL_REPLICATED)
             continue;
         int ym = vol_ym[vi], smarg = vol_sm[vi];
-        uint32_t sender = vol_has_move(v) ? log_move_sender(&ctx, v) : 0;
+        uint32_t sender = vol_has_move(&ctx, v) ? log_move_sender(&ctx, v) : 0;
         int32_t si = sender ? u32_map_get(&ctx.sm_map, sender) : -1;
         for (uint32_t k = 0; k < v->nrep; k++) {
             int32_t mi = u32_map_get(&ctx.sm_map, v->rep[k].node);
             if (mi < 0)
                 continue;
             log_holds[mi]++;
-            if (v->rep[k].learner || v->rep[k].replaces) {
+            if (rep_filling(&ctx, v, &v->rep[k])) {
                 log_recv[mi]++;
                 if (ym <= 0)
                     log_recv_urg[mi]++;
@@ -2135,7 +2325,7 @@ void place_plan(const struct place_in *in, struct place_out *out)
         uint64_t vbytes = vsi >= 0 ? in->vol_sizes[vsi].bytes : 0;
 
         /* Log replica re-placement: at most one move per volume (never start while a learner/move or conversion runs). */
-        if (!vol_has_move(v) && v->conv.phase == META_CONV_NONE && v->nrep < META_REPLICAS_MAX) {
+        if (!vol_has_move(&ctx, v) && v->conv.phase == META_CONV_NONE && v->nrep < META_REPLICAS_MAX) {
             int best_prio = 99; /* 1: OUT/DESTROYED, 2: fault, 3: replace intent, 4: DRAINING */
             uint32_t best_k = 0, best_forced = 0;
             for (uint32_t k = 0; k < v->nrep; k++) {
@@ -2276,6 +2466,7 @@ void place_plan(const struct place_in *in, struct place_out *out)
             if (j->forced_target) {
                 int32_t ti = u32_map_get(&ctx.sm_map, j->forced_target);
                 if (ti >= 0 && !pend_gone[ti] && ctx.placeable[ti] && ctx.log_ok_0[ti] &&
+                    plan_bad(&ctx, v, j->forced_target) != PLACE_BAD_PAUSED && /* no other: again after the pause */
                     (j->bytes == 0 ||
                      member_log_eval_pm(in, &sm->members[ti], ctx.pm_by_mi[ti], j->bytes, NULL, NULL, NULL)) &&
                     !vol_has_rep(v, j->forced_target)) {

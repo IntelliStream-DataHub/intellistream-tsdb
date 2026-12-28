@@ -1569,7 +1569,8 @@ static bool vname_ours(const char *s, const char *prefix, const char *suffix)
 static bool vname_engine(const char *s)
 {
     static const char *const fixed[] = {"LOCK", "MANIFEST", "META", "META.tmp", "ROOT_ID", "SERIES", "STATES",
-                                        "RETENTION", "CLASSES", "LOSSY", "FNO", "FNO.tmp", "CLOCK", "CLOCK.tmp"};
+                                        "RETENTION", "CLASSES", "LOSSY", "FNO", "FNO.tmp", "CLOCK", "CLOCK.tmp",
+                                        "RELOG", "RELOG.tmp", "SESSIONS", "SESSIONS.relog"};
     for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++)
         if (strcmp(s, fixed[i]) == 0)
             return true;
@@ -1581,7 +1582,8 @@ static bool vname_engine(const char *s)
     for (int i = 4; i < 20; i++)
         if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f')))
             return false;
-    return strcmp(s + 20, ".log") == 0;
+    return strcmp(s + 20, ".log") == 0 || strcmp(s + 20, ".relog") == 0 ||
+           strcmp(s + 20, ".relog.tmp") == 0;
 }
 
 static uint64_t vname_hash(const char *s)

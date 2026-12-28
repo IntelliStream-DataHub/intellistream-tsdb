@@ -329,6 +329,39 @@ that cut granules; with the data in memtables, in overlapping parts with
 corrections, merged, and through a follower. `test_server` does the same over
 the network.
 
+## Values on a regular grid, first and last, and the value filter
+
+**Resampling** (`tsdb_query_resample`, `QUERY_RESAMPLE`, `src/resample.c`) returns one value for each time start, start +
+step, ... below the end. The methods are previous (last observation carried forward), nearest, linear, PCHIP and Akima.
+Their rules:
+
+- A time without an answer is null and still returned, so the result always has the shape of the grid: before the
+  first reading (nearest takes the first one there), after the last one (previous and nearest hold on) and next to a null
+  reading. `max_gap_ms` bounds this. For previous and nearest it is the distance from the time to the reading taken; for the
+  others it is the distance between the two readings around the time. A curve ends at such a place and begins anew after it.
+- Readings outside the range are used: previous needs one before it, linear one on each side, PCHIP two and Akima three
+  (its slope at a reading comes from the four segments around it). So the values do not depend on where the range
+  was cut. Deleted and expired rows are no readings.
+- Previous and nearest answer in the series' type; the others in float64, and not for bool and state. PCHIP uses the
+  Fritsch-Butland slopes (scipy's `PchipInterpolator`) and never leaves the range of the two readings around a time; Akima
+  is the method of 1970 (scipy's `Akima1DInterpolator`) and can overshoot. No FMA: every CPU gives the same bits.
+- At most 4 Mi times in a call.
+
+**First and last** (`tsdb_query_first_last`) add the earliest and the latest known value of each bucket, with their
+times. The granule index already keeps both ends of every granule for time-weighted averages, so whole granules are not
+decoded. Where the index cannot hold a value exactly (int64 from 2^53 on, states, NaN, a null at the end), the bucket's
+first or last granule is.
+
+**The value filter** (`tsdb_query_opts.filter`) keeps the rows whose value lies in a closed range. It works on what the
+query would see without it, so a value that was replaced does not come back because its successor fails the filter.
+A granule is judged by its minimum and maximum: outside the range it is skipped, inside it is answered from its
+statistics, otherwise it is decoded. NaN is in neither minimum nor maximum, so a granule that may hold one is decoded.
+Nulls and NaN never match, and bool and state series take equality only. Time-weighted averages and resampling
+have no filter, since a reading left out would give its time to its neighbours.
+
+Tests: `tests/test_qfeatures.c` compares all three with plain models over what `tsdb_query_values` returns, for every type,
+memtables, overlapping parts, deletes, retention and merged parts, with planted bugs that must be found.
+
 ## Time-weighted averages
 
 Sensors that report irregularly or only when their value changes make a plain
@@ -886,6 +919,27 @@ means restarts that serve reads in between, until space is freed. The failure
 message goes to stderr once, possibly while the caller holds engine locks;
 it is one short line per engine lifetime. With several volumes,
 a failure stops only the volume it happened in.
+
+"From what is on disk" takes some care. The bytes that a process wrote and never got to the disk outlive it in the
+page cache, and the next process reads them like any others. There are two ways to get there. A process killed before
+its sync leaves dirty pages: a sync still writes them. A process that stopped because the sync *failed* leaves clean
+ones: no later sync writes them or reports them, and they read as if they were there until the kernel drops them. In
+both cases the next start would build on them (a series id, a user, a fence), acknowledge what rests on them, and lose
+the ground under it with the power. So before a writer or a replica relies on a file it found, it syncs it, tells the
+kernel to drop its pages (`posix_fadvise(DONTNEED)`, which drops clean pages and nothing else) and only then reads it
+(`ondisk_file`, `src/ondisk.c`). What was really lost then looks like what it is: a torn tail, which is cut, or a slot
+without a valid checksum. The directory is synced before its names are relied on (`ondisk_dir`): a volume's line in
+VOLUMES, an insert's intent before the first rename it asks for, `v<N>`, the segments of the metadata log. A sync that
+fails there fails the open, naming the file; a data disk of a cluster server that cannot sync its directory is down,
+and the server starts without it. A directory has no second half: nothing drops its names from the cache, so after a
+*failed* sync of a directory a later start could take a name for safe that is not. What is left there is that the
+process which saw the failure stopped, and that ext4 and XFS shut a file system down whose journal cannot be written.
+The last WAL segment of a replica, or of a database with a change feed, is compared with what the cache held: records
+that a failed sync lost but that are still readable are written again rather than cut, because cutting could leave a
+hole in front of records that did reach the disk. A plain writer needs none of that for its WAL: it replays the
+segment into parts of its own and syncs those. The same goes for the other files that are always written anew before
+anything relies on them (MANIFEST and the scrub cursors). Read-only opens and followers acknowledge nothing and sync
+nothing. The cost is one sync and one read from the disk for each small file, about 1 ms per volume at the open.
 
 ### Damage on disk
 

@@ -22,6 +22,7 @@
  * p<partition>_<min_block>_<max_block>_<level>.part, which makes it visible.
  */
 #include "internal.h"
+#include "ondisk.h"
 #include "busguard.h"
 #include "fpmode.h"
 #include "eccache.h"
@@ -153,7 +154,7 @@ bool part_map_intact(const part *p)
     part_header h;
     part_footer f;
     memcpy(&h, p->map, sizeof h);
-    memcpy(&f, p->map + p->map_len - sizeof f, sizeof f);
+    memcpy(&f, p->map + (p->map_len - sizeof f), sizeof f);
     /* the geometry of the open, not the footer's now: damaged lengths must not move the read */
     size_t ilen = (size_t)p->index_len, tlen = p->map_len - sizeof f - (size_t)p->index_off - ilen;
     const uint8_t *ib = p->map + p->index_off;
@@ -261,7 +262,7 @@ int part_open_as(int dirfd, const char *file, const char *name, bool pin, part *
     part_footer f;
     memset(&h, 0, sizeof h);
     memcpy(&h, p->map, 24); /* magic and version are in the first 12 bytes */
-    memcpy(&f, p->map + size - sizeof f, sizeof f);
+    memcpy(&f, p->map + (size - sizeof f), sizeof f);
     int rc = TSDB_ERR_CORRUPT;
     if (memcmp(h.magic, PART_MAGIC, 8) != 0 || memcmp(f.magic, PART_END_MAGIC, 8) != 0)
         goto fail;
@@ -519,7 +520,7 @@ int part_scrub_pread(const part *p, uint32_t g_start, uint64_t bytes_budget, uin
     part_footer f;
     if (use_mmap) {
         memcpy(&h, p->map, sizeof h);
-        memcpy(&f, p->map + size - sizeof f, sizeof f);
+        memcpy(&f, p->map + (size - sizeof f), sizeof f);
     } else {
         if ((rc = scrub_pread_exact(fd, &h, sizeof h, 0)) != 0 ||
             (rc = scrub_pread_exact(fd, &f, sizeof f, size - sizeof f)) != 0)
@@ -650,6 +651,16 @@ out:
 
 __thread uint64_t cur_fno_lo, cur_fno_hi;
 int eng_test_mutant;
+atomic_int eng_test_fail_step;
+const eng *eng_test_fail_db;
+
+bool eng_test_fails(const eng *db, int step)
+{
+    if (__builtin_expect(atomic_load(&eng_test_fail_step) != step, 1) || db != eng_test_fail_db)
+        return false;
+    atomic_store(&eng_test_fail_step, TF_NONE);
+    return true;
+}
 
 static void pw_header(const part_writer *w, part_header *h)
 {
@@ -1576,6 +1587,10 @@ int pw_finish_pending(part_writer *w, uint64_t min_block, uint64_t max_block, ui
  * Not covered: an intent damaged on disk after its renames ran (a synced file
  * gone bad) also reads as torn, and the parts it renamed are rolled back
  * although the insert may have been acknowledged.
+ *
+ * With the change feed on, the intent of a direct commit reads
+ * "tsdb-intent 6 <n>" (also for n = 1) and ends with a feed line: it stays
+ * until the commit's marker is durable in the log (feedlog.c).
  */
 
 #define INTENT_PREFIX "txn_"
@@ -1605,9 +1620,13 @@ int parts_commit(eng *db, part **ps, size_t n)
         if (!ps[i]->pending)
             return TSDB_ERR_INVALID;
     /* block numbers in commit order: the caller publishes before anyone else commits */
+    uint64_t block;
+    int trc = block_take(db, n, &block);
+    if (trc)
+        return trc;
     for (size_t i = 0; i < n; i++) {
         part *p = ps[i];
-        p->min_block = p->max_block = atomic_fetch_add(&db->next_block, 1);
+        p->min_block = p->max_block = block + i;
         p->level = 0;
         snprintf(p->name, sizeof p->name, "p%" PRId64 "_%" PRIu64 "_%" PRIu64 "_0.part", p->partition, p->min_block,
                  p->max_block);
@@ -1630,12 +1649,21 @@ int parts_commit(eng *db, part **ps, size_t n)
     }
     char intent[64] = "";
     const tsdb_write_idemp *idemp = (!db->jr && cur_write_idemp && cur_write_idemp->seq) ? cur_write_idemp : NULL;
-    if (n > 1 || idemp) {
-        size_t cap = 128 + n * 200, len = 0;
+    feed_commit *fc = cur_feed_commit && cur_feed_commit->armed ? cur_feed_commit : NULL;
+    if (fc) {
+        int rc = feed_commit_prepare(db, ps, n, fc);
+        if (rc)
+            return rc;
+    }
+    if (n > 1 || idemp || fc) {
+        size_t cap = 320 + n * 200, len = 0;
         char *buf = malloc(cap);
-        if (!buf)
+        if (!buf) {
+            if (fc)
+                feed_commit_abort(db, fc);
             return TSDB_ERR_NOMEM;
-        int r = snprintf(buf + len, cap - len, "tsdb-intent 3 %zu\n", n);
+        }
+        int r = snprintf(buf + len, cap - len, "tsdb-intent %d %zu\n", fc ? 6 : 3, n);
         if (r > 0)
             len += (size_t)r < cap - len ? (size_t)r : cap - len - 1;
         for (size_t i = 0; i < n && len + 1 < cap; i++) {
@@ -1648,6 +1676,11 @@ int parts_commit(eng *db, part **ps, size_t n)
             for (int k = 0; k < 16; k++)
                 snprintf(hex + 2 * k, 3, "%02x", idemp->session[k]);
             r = snprintf(buf + len, cap - len, "session %s %" PRIu64 "\n", hex, idemp->seq);
+            if (r > 0)
+                len += (size_t)r < cap - len ? (size_t)r : cap - len - 1;
+        }
+        if (fc && len + 1 < cap) {
+            r = feed_line_write(buf + len, cap - len, fc);
             if (r > 0)
                 len += (size_t)r < cap - len ? (size_t)r : cap - len - 1;
         }
@@ -1665,30 +1698,44 @@ int parts_commit(eng *db, part **ps, size_t n)
         free(buf);
         if (rc) { /* nothing is committed: the intent's name was not synced, and is gone now */
             unlinkat(db->dirfd, intent, 0);
+            if (fc)
+                feed_commit_abort(db, fc);
             return rc;
         }
         if (eng_sync_dir(db, "fsync of the directory after writing an insert's intent") != 0)
-            return TSDB_ERR_IO; /* the intent's name is the commit; committed or not: the next open decides */
+            goto failed; /* the intent's name is the commit; committed or not: the next open decides */
     }
     for (size_t i = 0; i < n; i++) {
         if (renameat(db->dirfd, ps[i]->pending, db->dirfd, ps[i]->name) != 0) {
             eng_fail(db, "rename of a new part", errno);
-            return TSDB_ERR_IO;
+            goto failed;
         }
         part_clear_pending(ps[i]);
     }
     if (eng_sync_dir(db, "fsync of the directory after publishing parts") != 0)
-        return TSDB_ERR_IO; /* not published; the next open lists the parts that made it */
+        goto failed; /* not published; the next open lists the parts that made it */
     if (idemp && db->sess) {
         sess_tab_record(db->sess, idemp->session, idemp->seq);
         if (sess_tab_save_eng(db, db->opt.fsync) != 0) {
             eng_fail(db, "saving SESSIONS after publishing parts", errno ? errno : EIO);
-            return TSDB_ERR_IO;
+            goto failed;
         }
+    }
+    if (fc) {
+        if (feedlog_test_mutant == FL_MUT_INTENT_EARLY) { /* planted: the intent goes before the marker is durable */
+            unlinkat(db->dirfd, intent, 0);
+            (void)eng_sync_dir(db, "planted");
+        }
+        if (feed_commit_log(db, fc) != 0)
+            return TSDB_ERR_IO; /* failed: the open finds the intent */
     }
     if (intent[0])
         unlinkat(db->dirfd, intent, 0);
     return 0;
+failed: /* the engine failed: every file stays for the next open, the feed's links too */
+    if (fc)
+        feed_commit_free(fc);
+    return TSDB_ERR_IO;
 }
 
 /* An intent renames a part writer's tmp file to a part name, nothing else: the hash is no authentication, and a
@@ -1772,10 +1819,12 @@ static int hex_nibble(char c)
     return -1;
 }
 
-/* Parses an intent into its n renames and optional trailing session line; false when torn or damaged. */
+/* Parses an intent into its n renames, the optional session line and, for version 6, the feed line (*has_feed, fc);
+ * false when torn or damaged. */
 static bool intent_parse(char *buf, size_t len, char (**tmp)[96], char (**fin)[128], size_t *n, bool *has_sess,
-                         uint8_t sess[16], uint64_t *seq)
+                         uint8_t sess[16], uint64_t *seq, bool *has_feed, feed_commit *fc)
 {
+    *has_feed = false;
     *tmp = NULL;
     *fin = NULL;
     *n = 0;
@@ -1786,10 +1835,12 @@ static bool intent_parse(char *buf, size_t len, char (**tmp)[96], char (**fin)[1
     char extra;
     char *line = buf, *next = strchr(line, '\n');
     size_t count;
+    unsigned ver;
     if (!next)
         return false;
     *next = '\0';
-    if (sscanf(line, "tsdb-intent 3 %zu%c", &count, &extra) != 1 || count < 1 || count > 1u << 20)
+    if (sscanf(line, "tsdb-intent %u %zu%c", &ver, &count, &extra) != 2 || (ver != 3 && ver != 6) || count < 1 ||
+        count > 1u << 20)
         return false;
     *tmp = malloc(count * sizeof **tmp);
     *fin = malloc(count * sizeof **fin);
@@ -1807,6 +1858,15 @@ static bool intent_parse(char *buf, size_t len, char (**tmp)[96], char (**fin)[1
     }
     if (*n != count)
         return false;
+    if (ver == 6) { /* the feed line is the last */
+        char *last = next ? strrchr(next + 1, '\n') : NULL;
+        if (!next || !feed_line_parse(last ? last + 1 : next + 1, count, fc))
+            return false;
+        *has_feed = true;
+        if (!last)
+            return true;
+        *last = '\0';
+    }
     if (next) {
         line = next + 1;
         if (strchr(line, '\n') != NULL)
@@ -1838,8 +1898,10 @@ static bool intent_parse(char *buf, size_t len, char (**tmp)[96], char (**fin)[1
  * with a rename lost would leave the drop half done and nothing to finish it). intents_recover rolls a complete one
  * forward at the open: every listed name still there is renamed retired_<name> (an .ec part retired_<name>.ec, as
  * db_retire_locked does, so r7-gc's load at the listing owns it), a name already retired_ is done, a name with neither
- * was retired and its file deleted (its last reference went, or the graveyard) before the intent's unlink: blocks are
- * never reused, so no other part can carry that name. A torn one was never synced whole, so no rename followed it:
+ * was retired and its file deleted (its last reference went, or the graveyard) before the intent's unlink. No other part
+ * can carry that name: a process hands a block number out once, and an open, which counts on from the highest listed block
+ * and may so give a dropped part's number again, does it only after its intents are done. A torn one was never synced
+ * whole, so no rename followed it:
  * the drop never started and nothing is retired. Not covered, as for an insert's intent: an intent damaged on disk
  * after it was synced reads as torn; renames it already led to stay (they were synced before a crash only by luck).
  * One whose checksum holds but whose lines break the rules fails the open (damage). Drop intents are rolled forward
@@ -1850,8 +1912,8 @@ static bool intent_parse(char *buf, size_t len, char (**tmp)[96], char (**fin)[1
  * a replica, db->rp: drop_marker_logged), because the replicas carry out that marker whatever the leader does; the
  * retention drop logs no marker and is never fail-stop there. A drop of two parts or more now needs a new file: on a
  * full disk it fails until space is found (a drop of one part needs none). Cost: one fdatasync and one directory
- * fsync more per drop of two parts or more. Design-cdc F17 (the feed's drop as a direct commit, fcommit_) would add
- * its record here, beside the intent, before the renames.
+ * fsync more per drop of two parts or more. With the change feed on tsdb_drop_before logs its marker first as well
+ * (feed_drop_marker) and is fail-stop like a leader's; the open does it again from the marker (drop_redo).
  */
 #define DROP_INTENT_HEAD "tsdb-drop 1 "
 
@@ -1864,7 +1926,7 @@ _Atomic bool drop_test_marker;
 const char *drop_test_eio_name;
 _Atomic int drop_test_intent_fails;
 
-bool drop_marker_logged(eng *db) { return eng_jr(db) || db->rp || drop_test_marker; }
+bool drop_marker_logged(eng *db) { return eng_jr(db) || db->rp || atomic_load(&db->feed_on) || drop_test_marker; }
 
 bool drop_needs_intent(size_t n)
 {
@@ -2000,6 +2062,16 @@ static int drop_name_at(eng *db, const char *name)
     return r < 0 && drop_test_mutant == DROP_MUT_EIO_AS_GONE ? 0 : r;
 }
 
+/* The same for a name in an insert's intent, with a line in the log. Read as "gone", a published part would make the rest of
+ * the insert roll back, and a part that is not published yet would be left out of it. */
+static int insert_name_at(eng *db, const char *intent, const char *name)
+{
+    int r = drop_name_at(db, name);
+    if (r < 0)
+        fprintf(stderr, "tsdb: insert intent %s: lookup of %s: %s: the open fails\n", intent, name, strerror(errno));
+    return r;
+}
+
 /* One name of a drop intent at open: renamed retired_<name> when there, counted when already retired or deleted.
  * A part that a settle's swap replaced by its .ec (settled_<name> there: the swap, rolled forward by this open's
  * first pass or an earlier one, was cut before its renames were synced, so the drop listed the source) is retired
@@ -2132,7 +2204,7 @@ int intents_recover(eng *db)
     if (!d)
         return TSDB_ERR_IO;
     struct dirent *e;
-    bool any = false;
+    bool any = false, synced = false;
     int rc = 0;
     /* Two passes: drop intents last. A drop does not wait for a settle (drop_settle_locked), so a settle's swap
      * intent and a drop's can both be on disk, and the order decides. The swap first: rolled forward, its source is
@@ -2154,6 +2226,16 @@ int intents_recover(eng *db)
             int fd = openat(db->dirfd, e->d_name, O_RDONLY | O_CLOEXEC);
             struct stat st;
             char *buf = NULL;
+            /* The process that wrote it may have died before its syncs. The content decides whether it is rolled forward, and
+             * the renames then rely on its name: without the directory first, a power loss could keep some of them and
+             * lose the intent that finishes the rest. */
+            if (fd >= 0 && db->opt.fsync &&
+                (ondisk_file(fd, "txn_") != 0 || (!synced && ondisk_dir(db->dirfd, "dir-of-txn_") != 0))) {
+                close(fd);
+                rc = TSDB_ERR_IO;
+                break;
+            }
+            synced = true;
             if (fd < 0 || fstat(fd, &st) != 0 || !(buf = malloc((size_t)st.st_size + 1)) ||
                 pread(fd, buf, (size_t)st.st_size, 0) != st.st_size) {
                 fprintf(stderr, "tsdb: cannot read the insert intent %s: %s\n", e->d_name,
@@ -2176,6 +2258,8 @@ int intents_recover(eng *db)
             bool has_sess = false;
             uint8_t isess[16];
             uint64_t iseq = 0;
+            bool has_feed = false, keep = false; /* keep: until its marker is in the log (feed_open_finish) */
+            feed_commit fc;
             bool forward = false; /* rolled forward: its parts are under their final names, by this open or not */
             if ((size_t)st.st_size >= sizeof INTENT_V4_HEAD - 1 &&
                 memcmp(buf, INTENT_V4_HEAD, sizeof INTENT_V4_HEAD - 1) == 0) {
@@ -2190,27 +2274,50 @@ int intents_recover(eng *db)
                 int r = drop_intent_recover(db, e->d_name, buf, (size_t)st.st_size);
                 rc = r < 0 ? r : 0;
                 forward = r > 0;
-            } else if (!intent_parse(buf, (size_t)st.st_size, &tmp, &fin, &n, &has_sess, isess, &iseq)) {
+            } else if (!intent_parse(buf, (size_t)st.st_size, &tmp, &fin, &n, &has_sess, isess, &iseq,
+                                     &has_feed, &fc)) {
                 fprintf(stderr, "tsdb: insert intent %s is torn: the insert is rolled back\n", e->d_name);
             } else {
                 size_t missing = 0, renamed = 0;
-                for (size_t i = 0; i < n; i++) {
-                    if (faccessat(db->dirfd, tmp[i], F_OK, 0) == 0)
-                        continue;
-                    if (faccessat(db->dirfd, fin[i], F_OK, 0) == 0)
-                        renamed++;
-                    else
-                        missing++;
+                for (size_t i = 0; i < n && rc == 0; i++) {
+                    int t = insert_name_at(db, e->d_name, tmp[i]);
+                    int f = t == 0 ? insert_name_at(db, e->d_name, fin[i]) : 0;
+                    if (t < 0 || f < 0)
+                        rc = TSDB_ERR_IO;
+                    else if (!t)
+                        f ? renamed++ : missing++;
                 }
-                if (missing && !renamed) {
+                if (rc) {
+                    /* the intent stays for the next open */
+                } else if (has_feed && !missing && !renamed && !feed_links_there(db, &fc, fin, n)) {
+                    fprintf(stderr, "tsdb: a link of insert intent %s never reached the disk: the insert is rolled "
+                                    "back\n", e->d_name);
+                } else if (missing && !renamed) {
                     fprintf(stderr,
                             "tsdb: %zu of the %zu parts of insert intent %s are gone: the insert is rolled back\n",
                             missing, n, e->d_name);
                 } else {
                     forward = true;
                     for (size_t i = 0; i < n && rc == 0; i++) {
-                        if (faccessat(db->dirfd, tmp[i], F_OK, 0) != 0)
+                        int t = insert_name_at(db, e->d_name, tmp[i]);
+                        if (t == 0)
                             continue;
+                        /* Both names there: this insert published the part, and the tmp file is another process's, which
+                         * had the same pid (always 1 in a container) and counts from 0 as well. Such an intent is one
+                         * whose unlink a power cut took back; renamed, a few rows of the later process would replace the
+                         * whole part. The file goes with the other temporaries (load_parts). With the final name gone
+                         * again (merged or dropped) no later process's file can be here: load_parts syncs the directory,
+                         * the intent's unlink with it, before a process names its first temporary. */
+                        int there = t < 0 ? t : insert_name_at(db, e->d_name, fin[i]);
+                        if (there < 0) { /* never read as "not there": the rename could replace a part */
+                            rc = TSDB_ERR_IO;
+                            break;
+                        }
+                        if (there && intents_test_mutant != INTENTS_MUT_OVERWRITE) {
+                            fprintf(stderr, "tsdb: insert intent %s: %s is there already: %s is not its file and stays "
+                                            "out\n", e->d_name, fin[i], tmp[i]);
+                            continue;
+                        }
                         if (renameat(db->dirfd, tmp[i], db->dirfd, fin[i]) != 0) {
                             fprintf(stderr, "tsdb: rolling insert intent %s forward: rename of %s: %s\n", e->d_name,
                                     tmp[i], strerror(errno));
@@ -2220,6 +2327,10 @@ int intents_recover(eng *db)
                     if (rc == 0 && has_sess && db->sess) {
                         sess_tab_record(db->sess, isess, iseq);
                         rc = sess_tab_save_eng(db, db->opt.fsync);
+                    }
+                    if (rc == 0 && has_feed && atomic_load(&db->feed_on)) {
+                        rc = feed_note_intent(db, e->d_name, &fc, fin, n);
+                        keep = rc == 0;
                     }
                 }
             }
@@ -2240,7 +2351,7 @@ int intents_recover(eng *db)
                         e->d_name, strerror(errno));
                 rc = TSDB_ERR_IO;
             }
-            if (rc == 0) {
+            if (rc == 0 && !keep) {
                 /* the tmp files of a rolled-back insert go with the other tmp files, after this */
                 if (unlinkat(db->dirfd, e->d_name, 0) != 0 && errno != ENOENT)
                     rc = TSDB_ERR_IO;

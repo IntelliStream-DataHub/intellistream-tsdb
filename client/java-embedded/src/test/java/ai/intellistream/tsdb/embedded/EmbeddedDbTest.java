@@ -7,6 +7,7 @@ import ai.intellistream.tsdb.Group;
 import ai.intellistream.tsdb.Order;
 import ai.intellistream.tsdb.Points;
 import ai.intellistream.tsdb.QueryStats;
+import ai.intellistream.tsdb.ResampleOptions;
 import ai.intellistream.tsdb.Stats;
 import ai.intellistream.tsdb.SpreadBucket;
 import ai.intellistream.tsdb.Status;
@@ -871,6 +872,27 @@ class EmbeddedDbTest {
             EmbeddedDb.collectLimit = old;
         }
         assertEquals(1000, db.queryValues(s, Long.MIN_VALUE, Long.MAX_VALUE).size());
+    }
+
+    /** A series that another thread creates while it is asked for answers with its own type, not as an unknown one. */
+    @Test
+    void resamplingASeriesCreatedMeanwhile() throws TsdbException {
+        db.series("first");
+        long next = (1L << 32) | db.seriesCount();
+        EmbeddedDb.beforeResample = () -> {
+            try {
+                assertEquals(next, db.seriesCreate("meanwhile", ValueType.INT64));
+                db.insertSeriesValues(next, new long[] {T0}, Column.ofLongs(1L << 60));
+            } catch (TsdbException e) {
+                throw new IllegalStateException(e);
+            }
+        };
+        try {
+            ValuePoints p = db.queryResample(next, T0, T0 + 1, 0, ResampleOptions.previous());
+            assertEquals(1L << 60, p.values().longs()[0]);
+        } finally {
+            EmbeddedDb.beforeResample = null;
+        }
     }
 
     /* rows in a part and in the memtable reach the stub in several engine callbacks */

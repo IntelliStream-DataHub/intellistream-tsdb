@@ -20,6 +20,7 @@
  *
  * <p>Start with {@link ai.intellistream.tsdb.TsdbClient}. Other value types (float64, int64, bool, state) and nulls
  * travel in a {@link ai.intellistream.tsdb.Column}; aggregates come back as {@link ai.intellistream.tsdb.Bucket}s;
+ * {@link ai.intellistream.tsdb.TsdbClient#feed} follows every write as it happens (the change feed);
  * failures throw {@link ai.intellistream.tsdb.TsdbException} with a {@link ai.intellistream.tsdb.Status} code.
  *
  * <p>The client speaks the protocol of {@code include/tsdb_protocol.h} over one blocking socket per client. Its one

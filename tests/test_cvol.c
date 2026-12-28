@@ -10,6 +10,8 @@
  *  promote  a replica volume becomes the writer (replica_promote through tsdb_cvol_replace) while reader threads
  *           query it: every answer is the rows or UNAVAILABLE, never another error; a name pointer handed out by the
  *           old engine stays valid (asan); the writer then takes rows
+ *  split    a batch over two volumes led here whose second volume refuses after the first has its rows: unknown, never
+ *           "not written"
  *
  *   ./build/test_cvol [scratch dir]
  */
@@ -343,13 +345,82 @@ static void test_cluster(void)
     CHECK_EQ(tsdb_close(t), 0);
 }
 
+/* A second leader that refuses the marker of its part of a batch: what a driver answers once its lease lapsed */
+static int split_refusal;
+static int split_admit(void *ctx, struct eng *db, uint64_t fno, uint32_t span)
+{
+    (void)ctx, (void)db, (void)fno, (void)span;
+    return split_refusal;
+}
+
+/* Specular D-24: a batch of rows of two cluster volumes led here is written one volume after the other. The first has its
+ * rows when the second refuses, so the call may not answer UNAVAILABLE or READONLY ("nothing written, send it again":
+ * the increments of a counter would count twice): the outcome is unknown. Refused by the first volume it is a plain
+ * refusal, and an error that no retry changes keeps its code. Mutant splitrefused. */
+static void test_split(void)
+{
+    char root[PATH_MAX], v3[PATH_MAX], v5[PATH_MAX];
+    snprintf(root, sizeof root, "%s/split", S);
+    sh("rm -rf '%s' && mkdir -p '%s'", root);
+    snprintf(v3, sizeof v3, "%s/v3", root);
+    snprintf(v5, sizeof v5, "%s/v5", root);
+    make_vol(v3, 3, false);
+    make_vol(v5, 5, false);
+    tsdb_options o = opts();
+    tsdb *t;
+    CHECK_EQ(tsdb_open(root, &o, &t), 0);
+    if (!t)
+        exit(2);
+    CHECK_EQ(tsdb_cvol_mode(t), 0);
+    CHECK_EQ(tsdb_cvol_declare(t, 3, "alpha"), 0);
+    CHECK_EQ(tsdb_cvol_declare(t, 5, "beta"), 0);
+    CHECK_EQ(tsdb_cvol_open(t, 3, v3, false, 0), 0);
+    CHECK_EQ(tsdb_cvol_open(t, 5, v5, false, 0), 0);
+    static const struct jr_ops ops = {.admit = split_admit};
+    struct eng *b = tsdb_cvol_ref(t, 5);
+    CHECK(b != NULL);
+    if (!b)
+        exit(2);
+    CHECK_EQ(eng_leader_attach(b, &ops), 0);
+    const tsdb_sid ab[2] = {TSDB_SID(3, 0), TSDB_SID(5, 0)}, bb[2] = {TSDB_SID(5, 0), TSDB_SID(5, 1)};
+    static const int codes[] = {TSDB_ERR_UNAVAILABLE, TSDB_ERR_READONLY, TSDB_ERR_SUMMARIZED};
+    size_t n;
+    for (int i = 0; i < 3; i++) {
+        const int64_t ts[2] = {T0 + i * 1000, T0 + i * 1000};
+        const float v[2] = {1, 2};
+        split_refusal = codes[i];
+        CHECK_EQ(tsdb_insert(t, bb, ts, v, 2), codes[i]); /* nothing of it is written */
+        int rc = tsdb_insert(t, ab, ts, v, 2), want = codes[i] == TSDB_ERR_SUMMARIZED ? codes[i] : TSDB_ERR_INDETERMINATE;
+        CHECK_EQ(qcount(t, ab[0], &n), 0);
+        CHECK_EQ(n, (size_t)i + 1); /* the first volume has its row */
+        CHECK_EQ(qcount(t, ab[1], &n), 0);
+        CHECK_EQ(n, 0);
+        if (rc != want) {
+            fprintf(stderr, "SPLIT: the first volume's row is written, the second volume answered %d, the call %d\n", codes[i], rc);
+            failures++;
+        }
+    }
+    eng_leader_depose(b);
+    tsdb_cvol_unref(&b);
+    CHECK_EQ(tsdb_close(t), 0);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 2 && strcmp(argv[1], "--mutant") == 0) {
+        if (strcmp(argv[2], "splitrefused") != 0) {
+            fprintf(stderr, "test_cvol: unknown mutant %s\n", argv[2]);
+            return 2;
+        }
+        eng_test_mutant = MUT_SPLIT_REFUSED;
+        argc -= 2, argv += 2;
+    }
     const char *base = argc > 1 ? argv[1] : "/tmp";
     snprintf(S, sizeof S, "%s/test_cvol.%d", base, (int)getpid());
     sh("rm -rf '%s' && mkdir -p '%s'", S);
     test_mode();
     test_cluster();
+    test_split();
     if (failures) {
         fprintf(stderr, "test_cvol: %d FAILED (%s kept)\n", failures, S);
         return 1;

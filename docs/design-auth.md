@@ -302,7 +302,9 @@ existing sessions (as in PostgreSQL); dropping the user does.
 | STATE, create 0; STATE_NAME | any right | id (picks the volume's dictionary) |
 | STATE, create 1 | insert | id |
 | INSERT, INSERT_VALUES (plain and packed) | insert | id, or an id per row (packed: after unpacking); one id without the right refuses the whole frame (inserts are all or nothing) |
-| QUERY_RAW, QUERY_VALUES, QUERY_LTTB, QUERY_BUCKETS, QUERY_BOUNDS, QUERY_TWA | read | id |
+| QUERY_RAW, QUERY_VALUES, QUERY_LTTB, QUERY_BUCKETS, QUERY_BOUNDS, QUERY_TWA, QUERY_RESAMPLE | read | id |
+| FEED_SUBSCRIBE | read | ids given: each, DENIED for the whole request; selectors or none: every record's series is checked when it is sent, and one without the right is left out |
+| FEED_INFO | (logged in) | (positions and sizes per volume, no series) |
 | QUERY_MULTI | read | each of its ids; DENIED per series (A17) |
 | DELETE_RANGE, SET_RETENTION | delete | id |
 | REPLACE_RANGE | insert and delete | id |

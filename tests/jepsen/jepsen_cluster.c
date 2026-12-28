@@ -90,7 +90,7 @@
  *    write or newer (a read answered by a lagging replica fails it: the run under
  *    TSDB_REPLICA_READS=1, a test hook that lets replicas with a lease answer reads, must fail, selftest);
  *  7 old frame: nemesis fwdstall steers the writers to a random member that does not lead kvr and makes it hold its
- *    next forwards (the hook file `fwd-stall` in its directory, TSDBD_TEST_FWD_STALL) for 2 s, beyond the 1 s forward
+ *    next forwards (the hook file `fwd-stall` in its directory, TSDBD_TEST_FWD_STALL) for 1.8 s, beyond the 1 s forward
  *    age, so a frame the entry sent late would be a write the client has long given up on: no write that begins in the
  *    window and lasts 1.3 s or more may be acknowledged by it (TSDBD_FWD_MUTANT=fwdoldframe must fail, selftest). The
  *    run also fails when no write, read and read-your-writes read went through a member that does not lead kvr, and
@@ -339,7 +339,29 @@ static int soak_prepare_s = -1;         /* --soak-prepare-s S (-1: 43200s = 12h;
 static int soak_backup_s = -1;          /* --soak-backup-s S (-1: 21600s = 6h; 0: off) */
 static int soak_restore_s = -1;         /* --soak-restore-s S (-1: 86400s = 24h; 0: off) */
 static int soak_redund_s = -1;          /* --soak-redund-s S (-1: random hour in 72h; 0: off) */
-static const char *soak_mutant = "";    /* --soak-mutant leakseries|lostwrite|noretention; slowwrite and slowread are honest runs with a slow write and a slow read, smallring one whose record ring forgets while the check looks for the leader; nowindow reads no window; onlyrebuild draws only the rebuild fault */
+static const char *soak_mutant = "";    /* --soak-mutant leakseries|lostwrite|noretention; slowwrite and slowread are honest runs with a slow write and a slow read, smallring one whose record ring forgets while the check looks for the leader; nowindow reads no window; onlyrebuild draws only the rebuild fault, rebuildmoved too, whose first round loses the replica to a move */
+/* A soak on a machine whose transparent huge pages are "always" (AlmaLinux's default; docs/cluster-operations.md asks for
+ * madvise): the kernel fills the sparse heaps of malloc's arenas up with 2 MiB pages, a few every 10 s, for as long as it
+ * finds some. One server went from 115 to 371 MB in 8 minutes that way, 322 of them in huge pages, and stayed below 175
+ * with a single arena. The memory check would call it a leak, and a leak of tsdbd could hide in it: the soak's servers run
+ * as on a machine set up as documented, or without any huge pages where the kernel cannot tell the two apart. */
+static int soak_thp_off;
+static int thp_is_always(void)
+{
+    char b[128] = "";
+    FILE *f = fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
+    if (!f)
+        return 0;
+    const int on = fgets(b, sizeof b, f) && strstr(b, "[always]");
+    fclose(f);
+    return on;
+}
+static void soak_no_huge_pages(void) /* in the child, before the exec, which keeps it */
+{
+    if (prctl(PR_SET_THP_DISABLE, 1UL, 1UL << 1, 0UL, 0UL) != 0) /* PR_THP_DISABLE_EXCEPT_ADVISED, Linux 6.18 */
+        (void)prctl(PR_SET_THP_DISABLE, 1UL, 0UL, 0UL, 0UL);
+}
+static int soak_only_rebuild(void) { return !strcmp(soak_mutant, "onlyrebuild") || !strcmp(soak_mutant, "rebuildmoved"); }
 static const char *soak_check_csv;      /* --soak-check-csv FILE (standalone drift checker) */
 static int64_t soak_partition_ms = 60000;
 static int64_t soak_retain_ms = 300000;
@@ -1090,6 +1112,8 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
         int fd = open(n->log, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (fd >= 0)
             dup2(fd, 2);
+        if (soak_thp_off)
+            soak_no_huge_pages();
         /* lets dump_threads' gdb (not an ancestor of the node) attach under yama ptrace_scope 1; kept across exec */
         if (prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0) != 0) {
         }
@@ -2437,8 +2461,12 @@ static void rep_setup(void)
         /* The leader promotes itself once its EPOCH marker commits. Before the workload starts a member that has not yet
          * heard the leader (a slow start of many nodes) may report it unreachable and the group moves the leadership
          * (PLANNED): MOVED, or no answer from the old leader, then re-reads the record and goes to the new leader, within
-         * the same bound. A setup that cannot create its series in 30 s is a harness failure (2), not a wrong answer. */
-        for (int64_t t1 = now_ms();; usleep(100000)) {
+         * the same bound. A setup that cannot create its series in 30 s is a harness failure (2), not a wrong answer;
+         * so is one whose leader changes again and again (its peer links never came up), after 3 minutes in all: with
+         * the 30 s alone, which every new leader gets, such a run sat here for hours and said nothing. */
+        int64_t t0 = now_ms();
+        int nlead = 0;
+        for (int64_t t1 = t0;; usleep(100000)) {
             tsdbc *c = NULL;
             tsdb_sid sid = 0;
             rc = connect_node(rep_leader, 1, &c);
@@ -2451,11 +2479,14 @@ static void rep_setup(void)
                     hist_sid[i] = sid;
                 break;
             }
-            if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_MOVED) || now_ms() - t1 > 30000)
-                die(2, "kv setup: cannot create %s in kvr on its leader (node %d): %s", names[i], rep_leader,
-                    tsdbc_strerror(rc));
-            if (rep_leader_refresh())
+            if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_MOVED) ||
+                now_ms() - t1 > 30000 || now_ms() - t0 > 180000)
+                die(2, "kv setup: cannot create %s in kvr on its leader (node %d, %d leader changes in %lld s): %s",
+                    names[i], rep_leader, nlead, (long long)(now_ms() - t0) / 1000, tsdbc_strerror(rc));
+            if (rep_leader_refresh()) {
                 t1 = now_ms(); /* a new leader: its own 30 s for its promotion */
+                nlead++;
+            }
         }
         if (i == 0)
             rep_setup_move();
@@ -3621,8 +3652,11 @@ static void nem_pause(void)
 /* fwdstall (kv-via): the entry node of some client holds every forward before its send (the test hook
  * TSDBD_TEST_FWD_STALL: while the file exists the node stalls there) for longer than fwd_max_age (1 s). A request that
  * reached it meanwhile is too old when the stall ends and must be answered UNAVAILABLE, definitely not applied, and
- * never sent late (check 7 of check_hist). The round is a failure when no write was held a second at the node. */
-#define STALL_HOLD_MS 2000
+ * never sent late (check 7 of check_hist). The round is a failure when no write was held a second at the node.
+ * The hold must end before the entry's own limit for getting a frame written (--fwd-wait-ms, 2 s): past it the entry
+ * takes back a frame that its link has not written yet, so an old frame that a bug sends is mostly not sent at all, and
+ * check 7 has nothing to find (with a hold of 2 s the fwdoldframe mutant passed every run on fast servers). */
+#define STALL_HOLD_MS 1800
 static unsigned fwdstall_once(void)
 {
     int i = rnd_range(0, nn - 1), l = atomic_load(&kv_leader);
@@ -3696,8 +3730,8 @@ static void nem_fwdstall(void)
 
 /* ------------------------------------------------------------------ R4's nemeses */
 
-static unsigned kill2_rep, kill2_done, slow_done, longdown_done, longdown_snaps, rebuild_done, rebuild_ok, rebuild_snaps, churn_moves,
-    churn_transfers, churn_refused, churn_cancels, churn_landed;
+static unsigned kill2_rep, kill2_done, slow_done, longdown_done, longdown_snaps, rebuild_done, rebuild_ok, rebuild_snaps,
+    rebuild_void, churn_moves, churn_transfers, churn_refused, churn_cancels, churn_landed;
 
 /* an admin op to some running node, which follows the Raft leader (the R4 ops are the leader's) */
 static int admin_any(int op, const void *req, size_t rl, int timeout_ms)
@@ -3750,9 +3784,13 @@ static int rep_wait_whole(int ms)
     return 0;
 }
 
-/* a replica of kvr that does not lead it (the leader's own failover is the other nemeses' business): its node */
+/* a replica of kvr that does not lead it (the leader's own failover is the other nemeses' business): its node. Where the
+ * replica set changes, the table is read again first: the cluster moves replicas by itself too (a server that was OUT),
+ * and the last sync may have met such a move half way and kept the old members. */
 static int rep_follower_pick(void)
 {
+    if (r4_dynamic)
+        rep_sync_members();
     int l = atomic_load(&kv_leader), pick[META_REPLICAS_MAX], np = 0;
     for (int r = 0; r < rep_n; r++)
         if (rep_nodes[r] != l)
@@ -3969,13 +4007,97 @@ static long log_size(int i)
     return stat(nodes[i].log, &sb) == 0 ? (long)sb.st_size : 0;
 }
 
+/* the replica id of kvr's replica on `node` by the record: 1 and *rid, 0 when the record names no replica there, -1 when
+ * no server answered */
+static int rep_rid_of(int node, uint64_t *rid)
+{
+    struct rrec r;
+    *rid = 0;
+    if (rep_rec_get(&r) != 0)
+        return -1;
+    for (int k = 0; k < r.nrep && k < META_REPLICAS_MAX; k++)
+        if (r.node[k] == node) {
+            *rid = r.rid[k];
+            return 1;
+        }
+    return 0;
+}
+
+/* rebuild: did the cluster itself take away the replica `rid` whose directory the round removed? A server the record does
+ * not name has no volume to refuse and nothing to reset, and one that holds a newer replica was told to make it: neither
+ * says anything about a lost directory, so the round is void: counted, never a pass and never a violation. Only a record
+ * that was read decides: with no answer (-1) the round goes on and is judged. `made`: the server has a directory of the
+ * volume again, which only a newer replica explains, never a record without one. */
+static int rebuild_is_void(int i, uint64_t rid, int made)
+{
+    uint64_t now_rid;
+    int in = rep_rid_of(i, &now_rid);
+    if (in < 0 || (in == 1 && now_rid == rid) || (in == 0 && made))
+        return 0;
+    if (in == 0)
+        printf("rebuild: void: the cluster moved kvr's replica away from node %d during the round\n", i);
+    else
+        printf("rebuild: void: the cluster gave node %d a new replica of kvr during the round (rid %" PRIu64 ", was %" PRIu64 ")\n",
+               i, now_rid, rid);
+    fflush(stdout);
+    rebuild_void++;
+    atomic_store(&rebuild_excuse_until_ms, now_ms() + 5000); /* as at the end of a whole round */
+    return 1;
+}
+
+/* --soak-mutant rebuildmoved: the move that makes a round void, between the pick and the stop, where the cluster's own
+ * moves came by chance (a server that had been OUT). To any server without a replica; done when the record says so. */
+static void rebuild_plant_move(int from)
+{
+    struct rrec r;
+    uint8_t body[16];
+    uint64_t rid;
+    int to = -1, rc = -1;
+    if (rep_rec_get(&r) != 0)
+        die(2, "rebuildmoved: no server gave kvr's record");
+    for (int i = 0; i < nn && to < 0; i++) {
+        int in = 0;
+        for (int k = 0; k < r.nrep; k++)
+            in |= r.node[k] == i;
+        if (!in)
+            to = i;
+    }
+    if (to < 0)
+        die(2, "rebuildmoved: every server has a replica of kvr");
+    size_t bl = cluster_volume_move_encode(rep_number, atomic_load(&nodes[from].id), atomic_load(&nodes[to].id),
+                                           CLUSTER_MOVE_LOG, body);
+    for (int64_t t0 = now_ms(); rc != 0 && now_ms() - t0 < 30000; usleep(500000))
+        rc = admin_any(CLUSTER_OP_VOLUME_MOVE, body, bl, 20000);
+    if (rc != 0)
+        die(2, "rebuildmoved: the move from node %d to node %d was refused for 30 s: %s", from, to, cluster_strerror(rc));
+    for (int64_t t0 = now_ms(); rep_rid_of(from, &rid) != 0; usleep(300000)) {
+        check_unexpected_exits();
+        if (now_ms() - t0 > 120000)
+            die(2, "rebuildmoved: the move from node %d to node %d did not end in 120 s", from, to);
+    }
+    printf("rebuildmoved: planted: kvr's replica moved from node %d to node %d\n", from, to);
+    fflush(stdout);
+}
+
 /* rebuild: a stopped replica's v<N> removed (a lost directory), the server started (it refuses the volume),
  * `replica reset`, and kvr rebuilt by a snapshot. */
 static void nem_rebuild(void)
 {
+    struct rrec settled;
+    /* a move in flight is about to change who holds a replica: its end first (as churn waits; 60 s without one: the round is
+     * not started, and a round that did nothing is the caller's to judge) */
+    for (int64_t t0 = now_ms(); rep_rec_get(&settled) != 0 || settled.nrep != rep_n || settled.moving ||
+                                !rep_no_learners(&settled); usleep(300000)) {
+        check_unexpected_exits();
+        if (now_ms() - t0 > 60000)
+            return;
+    }
     int i = rep_follower_pick();
-    if (i < 0)
+    uint64_t rid = 0;
+    if (i < 0 || rep_rid_of(i, &rid) != 1)
         return;
+    if (!strcmp(soak_mutant, "rebuildmoved") && !rebuild_void)
+        rebuild_plant_move(i);
     uint32_t id = atomic_load(&nodes[i].id);
     char vd[PATH_MAX + 64];
     node_vol_dir(i, rep_number, vd, sizeof vd);
@@ -3999,19 +4121,33 @@ static void nem_rebuild(void)
     char made[PATH_MAX + 80]; /* "volume 1 (kvr): made <path>, replica ..." is the open that makes one; the refusal says "not made again" */
     snprintf(made, sizeof made, "): made %s", vd);
     int refused = 0;
-    for (int64_t t0 = now_ms(); !refused && now_ms() - t0 < 60000; ) {
+    for (int64_t t0 = now_ms(), asked = t0; !refused && now_ms() - t0 < 60000; ) {
         check_unexpected_exits();
-        if (stat(vd, &vsb) == 0 || log_has_since(i, off, made, NULL))
+        if (stat(vd, &vsb) == 0 || log_has_since(i, off, made, NULL)) {
+            if (rebuild_is_void(i, rid, 1))
+                return;
             die(1, "rebuild: node %d started with its %s removed and made it again before any `replica reset`", i, vd);
+        }
         refused = log_has_since(i, off, vd, NULL);
+        if (!refused && now_ms() - asked >= 1000) { /* asks every server: once a second is enough */
+            if (rebuild_is_void(i, rid, 0))
+                return;
+            asked = now_ms();
+        }
         if (!refused)
             usleep(100000);
     }
-    if (!refused)
+    if (!refused) {
+        if (rebuild_is_void(i, rid, 0))
+            return;
         die(1, "rebuild: node %d, restarted with %s removed, has no line in its log that names the path and refuses the "
                "volume in 60 s (log %s)", i, vd, nodes[i].log);
-    if (stat(vd, &vsb) == 0 || log_has_since(i, off, made, NULL))
+    }
+    if (stat(vd, &vsb) == 0 || log_has_since(i, off, made, NULL)) {
+        if (rebuild_is_void(i, rid, 1))
+            return;
         die(1, "rebuild: node %d started with its %s removed and made it again before any `replica reset`", i, vd);
+    }
     uint8_t body[16];
     size_t bl = cluster_volume_force_encode(rep_number, id, body); /* RESET's body is VOLUME_FORCE's: volume, node */
     int rc = -1;
@@ -4020,6 +4156,9 @@ static void nem_rebuild(void)
         rc = admin_any(CLUSTER_OP_REPLICA_RESET, body, bl, 15000);
         if (rc == 0)
             break;
+        uint64_t now_rid;
+        if (rep_rid_of(i, &now_rid) == 0 && rebuild_is_void(i, rid, 0)) /* moved away: a new rid is this reset, its answer lost */
+            return;
     }
     if (rc != 0)
         die(1, "rebuild: `replica reset` of volume %" PRIu32 " on node %d (member %" PRIu32 ") was refused for 60 s: %s",
@@ -4030,8 +4169,12 @@ static void nem_rebuild(void)
     struct stat sb;
     char repl[PATH_MAX + 80];
     snprintf(repl, sizeof repl, "%s/REPL", vd);
-    if (stat(repl, &sb) != 0)
+    if (stat(repl, &sb) != 0) {
+        uint64_t now_rid;
+        if (rep_rid_of(i, &now_rid) == 0 && rebuild_is_void(i, rid, 0)) /* whole again, on another server by now */
+            return;
         die(1, "rebuild: node %d has no %s after the reset: the replica was not made again", i, repl);
+    }
     rebuild_ok++;
     /* SNAPDONE stays in the directory a snapshot's install swapped in (the replicas that were never rebuilt have none):
      * the log alone would have filled a replica with no SNAPDONE, which the run's end counts */
@@ -5532,14 +5675,18 @@ static int selftest_checker(void)
 #define SOAK_ORACLE_KEYS 32
 /* The ring of the worker's operations holds the retention window it checks: the worker issues at most 15 records a second
  * (a stream insert per tick of 100 ms, and every sixth tick a bulk insert, a delete and a replace), 20 are counted. The
- * short soaks (retention 3 s or 10 s) keep 16384; the 72 h soak (1 h) 76,000 of 24 B. Rows older than the ring are not
+ * short soaks (retention 6 s or 10 s) keep 16384; the 72 h soak (1 h) 76,000 of 24 B. Rows older than the ring are not
  * read, and rows that have settled, been scrubbed and rebuilt are the old ones. */
 static size_t soak_rec_max = 16384;
 #define SOAK_REC_MAX soak_rec_max
 #define SOAK_ARCH_ROWS 4000
 #define SOAK_ARCH_STEP_MS 20
 #define SOAK_ROWS_MARGIN_MS 30000 /* stay this far above the retention cutoff (a tenth of a short retention) */
-#define SOAK_ROWS_SKEW_MS 200     /* the engine's retention clock may run this far ahead of the harness's reading of it */
+/* The engine's retention clock may run this far ahead of the harness's: a promoted leader starts from the last committed
+ * MK_NOW, whose bound is the old leader's wall clock + 2 s (RET_CLOCK_FAILOVER_MARGIN_MS, src/internal.h; by design,
+ * docs/tasks/retention-clock.md), and 200 ms for the reading itself. With the 200 ms alone 11 of 48 honest 45 s soaks
+ * said "acked row missing" after a failover: the oldest rows of the window, never one above the oldest row returned. */
+#define SOAK_ROWS_SKEW_MS (2000 + 200)
 #define SOAK_ROWS_LAG_MS 1000     /* and this far below now: a tick that starts later issues from 600 ms below its own now (tick_floor covers the one in progress) */
 
 /* One operation of the worker on the stream series (all SOAK_STREAM_SERIES at every ts of [lo, hi)), the bulk series,
@@ -5687,10 +5834,17 @@ struct soak_sample_pt {
     uint64_t rss;
     uint64_t fds;
     uint64_t thr;
+    unsigned roles;
 };
 
+/* The samples of one server life with one set of roles, and only those are compared. A role is a volume the server holds, a
+ * volume it leads, or the metadata group's lead (soak_roles_of), counted from the first time in this life on: what it costs is
+ * no drift, and is not all given back when the role goes. Taking over an erasure-coded volume (a move, the cluster's own after
+ * a server was OUT too) is 200 to 230 descriptors and 360 to 490 threads, leading a volume about 20 MB on top of 99. The
+ * set only grows, so it is soon full in a long run, and from there on any growth counts. */
 struct soak_inc_buf {
     int id;
+    unsigned roles;
     struct soak_sample_pt *pts;
     size_t n, cap;
 };
@@ -5717,6 +5871,26 @@ static double soak_median_u64(const uint64_t *vals, size_t n)
     double med = (n & 1) ? (double)tmp[n / 2] : 0.5 * ((double)tmp[n / 2 - 1] + (double)tmp[n / 2]);
     free(tmp);
     return med;
+}
+
+/* The most that a median may be: 110% of the baseline, and in a short run at least `slack` more than it. A short run is
+ * still warming up (the first merges, settles and queries of each thread, pools that start their workers at first use):
+ * 8 MiB, 32 descriptors or 40 threads more are not a leak at any size. The slack once ended at a baseline of 40 MB, where
+ * the limit fell from 49.2 MB to 45: an honest run at 43.3 MB failed at 48.1. From 80 MB on the 110% are the larger of the
+ * two. Used for the windows of one life and for one life against the first: a server that started a pool of 32 workers
+ * in its second life only went from 224 threads to 256 and failed (2026-12-25). */
+#define SOAK_SLACK_RSS_KB 8192.0
+#define SOAK_SLACK_FDS 32.0
+#define SOAK_SLACK_THREADS 40.0
+static double soak_drift_limit(double base, double slack, int64_t span_s, char *what, size_t cap)
+{
+    double limit = base * 1.10;
+    if (span_s < 300 && base > 0.0 && base + slack > limit) {
+        snprintf(what, cap, "short-run limit %.0f of", base + slack);
+        return base + slack;
+    }
+    snprintf(what, cap, "110%% of");
+    return limit;
 }
 
 static int soak_check_pt_windows(const struct soak_sample_pt *pts, size_t m, int node, int inc_id, const char *scope,
@@ -5746,18 +5920,10 @@ static int soak_check_pt_windows(const struct soak_sample_pt *pts, size_t m, int
         base_fds = floor_fds;
     if (floor_thr > base_thr)
         base_thr = floor_thr;
-    double rss_limit = base_rss * 1.10;
-    int rss_slack_used = 0;
-    if (span_s < 300 && base_rss > 0.0 && base_rss < 40960.0 && base_rss + 8192.0 > rss_limit) {
-        rss_limit = base_rss + 8192.0;
-        rss_slack_used = 1;
-    }
-    double fds_limit = base_fds * 1.10;
-    int fds_slack_used = 0;
-    if (span_s < 300 && base_fds > 0.0 && base_fds < 250.0 && base_fds + 32.0 > fds_limit) {
-        fds_limit = base_fds + 32.0;
-        fds_slack_used = 1;
-    }
+    char wr[48], wf[48], wt[48];
+    double rss_limit = soak_drift_limit(base_rss, SOAK_SLACK_RSS_KB, span_s, wr, sizeof wr);
+    double fds_limit = soak_drift_limit(base_fds, SOAK_SLACK_FDS, span_s, wf, sizeof wf);
+    double thr_limit = soak_drift_limit(base_thr, SOAK_SLACK_THREADS, span_s, wt, sizeof wt);
     int bad = 0;
     for (size_t j = start_j; j + w <= m; j++) {
         double cr = soak_median_u64(rss + j, w);
@@ -5765,35 +5931,22 @@ static int soak_check_pt_windows(const struct soak_sample_pt *pts, size_t m, int
         double ct = soak_median_u64(thr + j, w);
         int eff_inc = inc_id >= 0 ? inc_id : pts[j + w - 1].inc;
         if (base_rss > 0.0 && cr > rss_limit) {
-            if (rss_slack_used) {
-                snprintf(err, err_cap,
-                         "RSS drift on node %d (%s inc %d, ts %" PRId64 "): median vm_rss_kb=%.0f > short-run limit %.0f (early baseline %.0f)",
-                         node, scope, eff_inc, pts[j + w - 1].ts_s, cr, rss_limit, base_rss);
-            } else {
-                snprintf(err, err_cap,
-                         "RSS drift on node %d (%s inc %d, ts %" PRId64 "): median vm_rss_kb=%.0f > 110%% of early baseline %.0f",
-                         node, scope, eff_inc, pts[j + w - 1].ts_s, cr, base_rss);
-            }
+            snprintf(err, err_cap,
+                     "RSS drift on node %d (%s inc %d, ts %" PRId64 "): median vm_rss_kb=%.0f > %s early baseline %.0f",
+                     node, scope, eff_inc, pts[j + w - 1].ts_s, cr, wr, base_rss);
             bad = -1;
             break;
         }
         if (base_fds > 0.0 && cf > fds_limit) {
-            if (fds_slack_used) {
-                snprintf(err, err_cap,
-                         "FDs drift on node %d (%s inc %d, ts %" PRId64 "): median fds=%.1f > short-run limit %.1f (early baseline %.1f)",
-                         node, scope, eff_inc, pts[j + w - 1].ts_s, cf, fds_limit, base_fds);
-            } else {
-                snprintf(err, err_cap,
-                         "FDs drift on node %d (%s inc %d, ts %" PRId64 "): median fds=%.1f > 110%% of early baseline %.1f",
-                         node, scope, eff_inc, pts[j + w - 1].ts_s, cf, base_fds);
-            }
+            snprintf(err, err_cap, "FDs drift on node %d (%s inc %d, ts %" PRId64 "): median fds=%.1f > %s early baseline %.1f",
+                     node, scope, eff_inc, pts[j + w - 1].ts_s, cf, wf, base_fds);
             bad = -1;
             break;
         }
-        if (base_thr > 0.0 && ct > base_thr * 1.10) {
+        if (base_thr > 0.0 && ct > thr_limit) {
             snprintf(err, err_cap,
-                     "Threads drift on node %d (%s inc %d, ts %" PRId64 "): median threads=%.1f > 110%% of early baseline %.1f",
-                     node, scope, eff_inc, pts[j + w - 1].ts_s, ct, base_thr);
+                     "Threads drift on node %d (%s inc %d, ts %" PRId64 "): median threads=%.1f > %s early baseline %.1f",
+                     node, scope, eff_inc, pts[j + w - 1].ts_s, ct, wt, base_thr);
             bad = -1;
             break;
         }
@@ -5893,7 +6046,9 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
         struct soak_sample_pt *all_pw = NULL;
         size_t n_pw = 0, c_pw = 0;
         unsigned leak_idx = 0;
-        int first_node_inc = -1;
+        int first_node_inc = -1, last_inc = -1;
+        unsigned last_roles = 0;
+        int64_t roles_since = INT64_MIN;
 
         while (fgets(ln, sizeof ln, f)) {
             if (ln[0] == '#' || ln[0] == '\n' || !strncmp(ln, "ts_s,", 5))
@@ -5901,13 +6056,19 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
             long long ts_s = 0, age_s = 0;
             int rnode = 0, inc = 0;
             unsigned long long rss = 0;
-            unsigned fds = 0, thr = 0;
-            if (sscanf(ln, "%lld,%d,%d,%lld,%llu,%u,%u", &ts_s, &rnode, &inc, &age_s, &rss, &fds, &thr) != 7)
+            unsigned fds = 0, thr = 0, roles = 0; /* roles: the last column, which a file of an older run does not have */
+            if (sscanf(ln, "%lld,%d,%d,%lld,%llu,%u,%u,%u", &ts_s, &rnode, &inc, &age_s, &rss, &fds, &thr, &roles) < 7)
                 continue;
             if (rnode != node)
                 continue;
             if (first_node_inc < 0)
                 first_node_inc = inc;
+            if (inc == last_inc && roles != last_roles)
+                roles_since = (int64_t)ts_s; /* a new role in this life: it settles in like a start */
+            else if (inc != last_inc)
+                roles_since = INT64_MIN;
+            last_inc = inc;
+            last_roles = roles;
             if (apply_leak_mut) {
                 unsigned k = leak_idx++;
                 rss = (unsigned long long)((double)rss * pow(1.03, (double)k));
@@ -5915,6 +6076,8 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
             if ((int64_t)ts_s - min_ts < warmup_s)
                 continue;
             if (inc != first_node_inc && (int64_t)age_s < inc_warmup_s)
+                continue;
+            if (roles_since != INT64_MIN && (int64_t)ts_s - roles_since < inc_warmup_s)
                 continue;
 
             struct soak_sample_pt pt = {
@@ -5924,6 +6087,7 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
                 .rss = (uint64_t)rss,
                 .fds = (uint64_t)fds,
                 .thr = (uint64_t)thr,
+                .roles = roles,
             };
             if (n_pw == c_pw) {
                 c_pw = c_pw ? c_pw * 2 : 128;
@@ -5936,7 +6100,7 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
 
             size_t found = ninc;
             for (size_t k = 0; k < ninc; k++)
-                if (incs[k].id == inc) {
+                if (incs[k].id == inc && incs[k].roles == roles) {
                     found = k;
                     break;
                 }
@@ -5948,7 +6112,7 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
                         die(2, "out of memory");
                     incs = ni;
                 }
-                incs[ninc++] = (struct soak_inc_buf){.id = inc, .pts = NULL, .n = 0, .cap = 0};
+                incs[ninc++] = (struct soak_inc_buf){.id = inc, .roles = roles, .pts = NULL, .n = 0, .cap = 0};
             }
             struct soak_inc_buf *ib = &incs[found];
             if (ib->n == ib->cap) {
@@ -5965,48 +6129,71 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
             snprintf(err, err_cap, "insufficient post-warmup samples on node %d (%zu < 3)", node, n_pw);
             rc = 1;
         } else {
-            int have_first_inc = 0, first_inc_id = -1;
-            double first_rss = 0.0, first_fds = 0.0, first_thr = 0.0;
-            for (size_t ik = 0; ik < ninc && rc == 0; ik++) {
-                if (incs[ik].n == 0)
+            /* each set of roles on its own: its first life is the baseline of its later ones */
+            for (size_t g = 0; g < ninc && rc == 0; g++) {
+                const unsigned roles = incs[g].roles;
+                int seen = 0;
+                for (size_t k = 0; k < g; k++)
+                    seen |= incs[k].roles == roles;
+                if (seen)
                     continue;
-                if (soak_check_pt_windows(incs[ik].pts, incs[ik].n, node, incs[ik].id, "steady",
-                                          have_first_inc ? first_rss : 0.0, have_first_inc ? first_fds : 0.0,
-                                          have_first_inc ? first_thr : 0.0, span_s, err, err_cap) != 0) {
-                    rc = 1;
-                    break;
-                }
-                double mr = 0.0, mf = 0.0, mt = 0.0;
-                (void)soak_inc_median(&incs[ik], &mr, &mf, &mt);
-                if (!have_first_inc) {
-                    first_rss = mr;
-                    first_fds = mf;
-                    first_thr = mt;
-                    first_inc_id = incs[ik].id;
-                    have_first_inc = 1;
-                } else {
-                    if (first_rss > 0.0 && mr > first_rss * 1.10) {
-                        snprintf(err, err_cap,
-                                 "RSS drift across incarnations on node %d (inc %d median %.0f kB > 110%% of inc %d median %.0f kB)",
-                                 node, incs[ik].id, mr, first_inc_id, first_rss);
+                int have_first_inc = 0, first_inc_id = -1;
+                double first_rss = 0.0, first_fds = 0.0, first_thr = 0.0;
+                size_t lives = 0;
+                for (size_t ik = g; ik < ninc && rc == 0; ik++) {
+                    if (incs[ik].n == 0 || incs[ik].roles != roles)
+                        continue;
+                    lives++;
+                    if (soak_check_pt_windows(incs[ik].pts, incs[ik].n, node, incs[ik].id, "steady",
+                                              have_first_inc ? first_rss : 0.0, have_first_inc ? first_fds : 0.0,
+                                              have_first_inc ? first_thr : 0.0, span_s, err, err_cap) != 0) {
                         rc = 1;
-                    } else if (first_fds > 0.0 && mf > first_fds * 1.10) {
-                        snprintf(err, err_cap,
-                                 "FDs drift across incarnations on node %d (inc %d median %.1f > 110%% of inc %d median %.1f)",
-                                 node, incs[ik].id, mf, first_inc_id, first_fds);
-                        rc = 1;
-                    } else if (first_thr > 0.0 && mt > first_thr * 1.10) {
-                        snprintf(err, err_cap,
-                                 "Threads drift across incarnations on node %d (inc %d median %.1f > 110%% of inc %d median %.1f)",
-                                 node, incs[ik].id, mt, first_inc_id, first_thr);
-                        rc = 1;
+                        break;
+                    }
+                    double mr = 0.0, mf = 0.0, mt = 0.0;
+                    (void)soak_inc_median(&incs[ik], &mr, &mf, &mt);
+                    if (!have_first_inc) {
+                        first_rss = mr;
+                        first_fds = mf;
+                        first_thr = mt;
+                        first_inc_id = incs[ik].id;
+                        have_first_inc = 1;
+                    } else {
+                        char wr[48], wf[48], wt[48];
+                        double lr = soak_drift_limit(first_rss, SOAK_SLACK_RSS_KB, span_s, wr, sizeof wr);
+                        double lf = soak_drift_limit(first_fds, SOAK_SLACK_FDS, span_s, wf, sizeof wf);
+                        double lt = soak_drift_limit(first_thr, SOAK_SLACK_THREADS, span_s, wt, sizeof wt);
+                        if (first_rss > 0.0 && mr > lr) {
+                            snprintf(err, err_cap,
+                                     "RSS drift across incarnations on node %d (inc %d median %.0f kB > %s inc %d median %.0f kB)",
+                                     node, incs[ik].id, mr, wr, first_inc_id, first_rss);
+                            rc = 1;
+                        } else if (first_fds > 0.0 && mf > lf) {
+                            snprintf(err, err_cap,
+                                     "FDs drift across incarnations on node %d (inc %d median %.1f > %s inc %d median %.1f)",
+                                     node, incs[ik].id, mf, wf, first_inc_id, first_fds);
+                            rc = 1;
+                        } else if (first_thr > 0.0 && mt > lt) {
+                            snprintf(err, err_cap,
+                                     "Threads drift across incarnations on node %d (inc %d median %.1f > %s inc %d median %.1f)",
+                                     node, incs[ik].id, mt, wt, first_inc_id, first_thr);
+                            rc = 1;
+                        }
                     }
                 }
-            }
-            if (rc == 0 && ninc > 1 && n_pw >= 4) {
-                if (soak_check_pt_windows(all_pw, n_pw, node, -1, "cross-incarnation", 0.0, 0.0, 0.0, span_s, err,
-                                          err_cap) != 0)
-                    rc = 1;
+                if (rc == 0 && lives > 1) { /* and over its lives in the order of time */
+                    size_t n_g = 0;
+                    struct soak_sample_pt *gp = malloc(n_pw * sizeof *gp);
+                    if (!gp)
+                        die(2, "out of memory");
+                    for (size_t k = 0; k < n_pw; k++)
+                        if (all_pw[k].roles == roles)
+                            gp[n_g++] = all_pw[k];
+                    if (n_g >= 4 && soak_check_pt_windows(gp, n_g, node, -1, "cross-incarnation", 0.0, 0.0, 0.0, span_s, err,
+                                                          err_cap) != 0)
+                        rc = 1;
+                    free(gp);
+                }
             }
         }
 
@@ -6459,8 +6646,20 @@ static int soak_rows_compare(tsdbc *c, const char *vol, int idx, tsdb_sid sid, i
         if (w0 + k < must_from) /* maybe expired by now: neither required nor wrong */
             continue;
         if (!seen[k]) {
+            /* a hole above the oldest row that came back is a lost write; missing rows below it only, up to an age, are an
+             * expiry that came too early: say which */
+            int64_t first = 0, nmiss = 0, holes = 0;
+            while (first < W && !seen[first])
+                first++;
+            for (int64_t j = k; j < W; j++)
+                if (!((S[j] | E[j]) & SB_ABSENT) && w0 + j >= must_from && !seen[j]) {
+                    nmiss++;
+                    holes += j > first;
+                }
             soak_rows_fail("soak rows check on %s: acked row missing: series %d ts %" PRId64 " (window %" PRId64 " + %" PRId64
-                           " ms)", vol, idx, w0 + k, w0, W);
+                           " ms; %" PRId64 " missing, %" PRId64 " of them above the oldest row returned, which was %" PRId64
+                           " ms old after the read; retention %" PRId64 " ms)", vol, idx, w0 + k, w0, W, nmiss, holes,
+                           first < W ? clk_after - (w0 + first) : (int64_t)-1, soak_retain_ms);
             bad = 1;
         } else {
             (*must)++;
@@ -6505,7 +6704,7 @@ static int soak_rows_window(struct soak_vol *sv, tsdbc *c, int64_t w0, int64_t W
     if (W < 1)
         return 2;
     if (strstr(soak_mutant, "slowread")) /* honest: the worker goes on between the cut and the first read */
-        usleep(600000);
+        usleep((SOAK_ROWS_SKEW_MS + 400) * 1000); /* past the skew too, or nothing of the window expires meanwhile */
 
     const int nser = SOAK_STREAM_SERIES + 1; /* 16 stream + the bulk */
     uint8_t *S = malloc((size_t)nser * (size_t)W), *E = calloc((size_t)nser, (size_t)W);
@@ -6551,6 +6750,8 @@ static void soak_rows_verify_vol(int vi, int is_final)
     int64_t now_w = soak_wall_ms();
     int64_t clk = now_w > atomic_load(&soak_clock_ceiling_ms) ? now_w : atomic_load(&soak_clock_ceiling_ms);
     int64_t margin = soak_retain_ms / 10 < SOAK_ROWS_MARGIN_MS ? soak_retain_ms / 10 : SOAK_ROWS_MARGIN_MS;
+    if (margin < SOAK_ROWS_SKEW_MS) /* soak_rows_compare requires no row below that */
+        margin = SOAK_ROWS_SKEW_MS;
     int64_t lo = clk - soak_retain_ms + margin;
     int64_t hi = is_final ? now_w : now_w - SOAK_ROWS_LAG_MS;
     pthread_mutex_lock(&sv->omu);
@@ -6744,12 +6945,7 @@ static void *soak_ingest_worker(void *arg)
     if (!sids || !ts || !val || !bts || !bval)
         die(2, "out of memory");
 
-    const int leak_mut = !strcmp(soak_mutant, "leakseries");
     const int lost_mut = !strcmp(soak_mutant, "lostwrite");
-    char leak_pad[4000];
-    memset(leak_pad, 'x', sizeof leak_pad - 1);
-    leak_pad[sizeof leak_pad - 1] = '\0';
-    uint64_t leak_seq = 0;
 
     tsdbc *c = NULL;
     int64_t last_stream_ts = 0, last_bulk_ts = 0;
@@ -6803,25 +6999,6 @@ static void *soak_ingest_worker(void *arg)
                 usleep(30000);
                 continue;
             }
-        }
-
-        /* Planted mutant `leakseries`: continuously create unique 4 KB series + write rows so real tsdbd VmRSS grows >10% post-warmup. */
-        if (leak_mut && now_ms() - soak_t0_ms >= 3000) {
-            char lname[4096];
-            for (int ls = 0; ls < 80 && atomic_load(&soak_run); ls++) {
-                snprintf(lname, sizeof lname, "%s.leak.%010" PRIu64 ".%.3900s", sv->name, ++leak_seq, leak_pad);
-                tsdb_sid lsid = 0;
-                if (tsdbc_series_at(c, lname, sv->name, &lsid) == 0) {
-                    float lv = (float)(leak_seq & 1023);
-                    (void)tsdbc_insert_series(c, lsid, &now_w, &lv, 1);
-                } else {
-                    tsdbc_close(c);
-                    c = NULL;
-                    break;
-                }
-            }
-            if (!c)
-                continue;
         }
 
         /* 2. Periodic large insert (>= 500 rows), delete, and replace (every 6th tick ~600 ms). */
@@ -7023,9 +7200,56 @@ static int64_t soak_disk_warmup_s(void)
     return w < 4 ? 4 : w;
 }
 
+/* Who leads each of the soak's volumes and the metadata group, as nodes, from the first server that answers (-1: nobody
+ * known). A role held for less than one sample is not seen, and costs little. */
+static void soak_leads(int vol_lead[SOAK_MAX_VOLS], int *raft_lead)
+{
+    for (int vi = 0; vi < SOAK_MAX_VOLS; vi++)
+        vol_lead[vi] = -1;
+    *raft_lead = r9_find_raft_leader();
+    for (int k = 0; k < nn; k++) {
+        const int i = *raft_lead >= 0 ? (*raft_lead + k) % nn : k;
+        pid_t pid;
+        struct view v;
+        node_snap(i, &pid, NULL, NULL);
+        if (pid <= 0 || node_paused(i) || view_get(i, &v, 2000) != 0)
+            continue;
+        for (uint32_t m = 0; m < v.m.nvolumes; m++)
+            for (int vi = 0; vi < soak_nvols; vi++)
+                if (v.m.volumes[m].number == soak_vols[vi].number)
+                    vol_lead[vi] = node_by_id(v.m.volumes[m].leader);
+        view_free(&v);
+        return;
+    }
+}
+
+/* the roles server i has had since its life `inc` began: bit vi a replica of volume vi, bit 8 + vi its lead, bit 16 the lead of
+ * the metadata group (control thread only) */
+static unsigned soak_roles_of(int i, int inc, const int vol_lead[SOAK_MAX_VOLS], int raft_lead)
+{
+    static unsigned had[MAXN];
+    static int of_inc[MAXN];
+    if (of_inc[i] != inc)
+        of_inc[i] = inc, had[i] = 0;
+    for (int vi = 0; vi < soak_nvols; vi++) {
+        char vd[PATH_MAX + 64];
+        struct stat vsb;
+        node_vol_dir(i, soak_vols[vi].number, vd, sizeof vd);
+        if (stat(vd, &vsb) == 0)
+            had[i] |= 1u << vi;
+        if (vol_lead[vi] == i)
+            had[i] |= 1u << (8 + vi);
+    }
+    if (raft_lead == i)
+        had[i] |= 1u << 16;
+    return had[i];
+}
+
 static void soak_sample_once(void)
 {
     int64_t ts_s = (now_ms() - soak_t0_ms) / 1000;
+    int vol_lead[SOAK_MAX_VOLS], raft_lead;
+    soak_leads(vol_lead, &raft_lead);
 
     /* 1. Sample /proc/<pid>/status + /proc/<pid>/fd and stream directly to resources.csv (O(1) RAM). */
     for (int i = 0; i < nn; i++) {
@@ -7046,19 +7270,19 @@ static void soak_sample_once(void)
         unsigned threads = 0;
         if (proc_status_rss_threads(pid, &rss_kb, &threads) != 0)
             continue;
-        unsigned fds = proc_count_fds(pid);
+        unsigned fds = proc_count_fds(pid), roles = soak_roles_of(i, inc, vol_lead, raft_lead);
         int64_t age_s = (now_ns() - proc_ns) / 1000000000LL;
         if (age_s < 0)
             age_s = 0;
         pthread_mutex_lock(&soak_res_mu);
         if (soak_csv_fp) {
-            fprintf(soak_csv_fp, "%" PRId64 ",%d,%d,%" PRId64 ",%" PRIu64 ",%u,%u\n",
-                    ts_s, i, inc, age_s, rss_kb, fds, threads);
+            fprintf(soak_csv_fp, "%" PRId64 ",%d,%d,%" PRId64 ",%" PRIu64 ",%u,%u,%u\n",
+                    ts_s, i, inc, age_s, rss_kb, fds, threads, roles);
             fflush(soak_csv_fp);
         }
         if (soak_csv_opt_fp) {
-            fprintf(soak_csv_opt_fp, "%" PRId64 ",%d,%d,%" PRId64 ",%" PRIu64 ",%u,%u\n",
-                    ts_s, i, inc, age_s, rss_kb, fds, threads);
+            fprintf(soak_csv_opt_fp, "%" PRId64 ",%d,%d,%" PRId64 ",%" PRIu64 ",%u,%u,%u\n",
+                    ts_s, i, inc, age_s, rss_kb, fds, threads, roles);
             fflush(soak_csv_opt_fp);
         }
         pthread_mutex_unlock(&soak_res_mu);
@@ -7204,7 +7428,7 @@ static int soak_pick_fault_idx(int *out_idx, int ncap)
             continue;
         if (!nem_dispatch_find(e->name))
             continue;
-        if (!strcmp(soak_mutant, "onlyrebuild") && strcmp(e->name, "rebuild")) /* honest test run: the one fault that needs an excuse */
+        if (soak_only_rebuild() && strcmp(e->name, "rebuild")) /* honest test run: the one fault that needs an excuse */
             continue;
         int dup = 0;
         for (int j = 0; j < n; j++)
@@ -7224,8 +7448,8 @@ static int soak_pick_fault_idx(int *out_idx, int ncap)
             ok = outagefs_so != NULL;
         } else if (!strcmp(e->name, "clockjump")) {
             ok = clockjump_so != NULL;
-        } else if (!strcmp(e->name, "rebuild") && !strcmp(soak_mutant, "onlyrebuild")) {
-            ok = 1; /* the test run of tests/test_soak_harness.sh section 15: 100 s, under the settle backlog bound of 120 s */
+        } else if (!strcmp(e->name, "rebuild") && soak_only_rebuild()) {
+            ok = 1; /* the test runs of tests/test_soak_harness.sh section 15: 100 s, under the settle backlog bound of 120 s */
         } else if (seconds >= 120 &&
                    (!strcmp(e->name, "longdown") || !strcmp(e->name, "rebuild") || !strcmp(e->name, "two") ||
                     !strcmp(e->name, "hold"))) {
@@ -8507,11 +8731,11 @@ static int run_soak(void)
     soak_csv_fp = fopen(soak_csv_path, "w");
     soak_csv_opt_fp = strcmp(soak_csv_opt_path, soak_csv_path) ? fopen(soak_csv_opt_path, "w") : NULL;
     if (soak_csv_fp) {
-        fprintf(soak_csv_fp, "ts_s,node,incarnation,age_s,vm_rss_kb,fds,threads\n");
+        fprintf(soak_csv_fp, "ts_s,node,incarnation,age_s,vm_rss_kb,fds,threads,roles\n");
         fflush(soak_csv_fp);
     }
     if (soak_csv_opt_fp) {
-        fprintf(soak_csv_opt_fp, "ts_s,node,incarnation,age_s,vm_rss_kb,fds,threads\n");
+        fprintf(soak_csv_opt_fp, "ts_s,node,incarnation,age_s,vm_rss_kb,fds,threads,roles\n");
         fflush(soak_csv_opt_fp);
     }
 
@@ -8540,7 +8764,7 @@ static int run_soak(void)
     int elig[NRELEASE_SET];
     unsigned char elig_ran[NRELEASE_SET] = {0};
     int nelig = soak_pick_fault_idx(elig, NRELEASE_SET);
-    if (soak_fault_s != 0 && strcmp(soak_mutant, "onlyrebuild")) { /* a soak without power and slow faults is not the one the design asks for: say so, never pass */
+    if (soak_fault_s != 0 && !soak_only_rebuild()) { /* a soak without power and slow faults is not the one the design asks for: say so, never pass */
         int has_power = 0, has_slow = 0;
         for (int i = 0; i < nelig; i++) {
             has_power |= !strcmp(release_set[elig[i]].name, "power");
@@ -8553,6 +8777,8 @@ static int run_soak(void)
     }
     char tbuf[32];
     soak_fmt_wall(tbuf, sizeof tbuf);
+    if (soak_thp_off)
+        printf("jepsen-cluster: transparent huge pages are \"always\" on this machine: the soak's servers run without them\n");
     printf("[%s] jepsen-cluster soak started: %d nodes (epoll), %d volumes, %d s, rate %d rows/s, "
            "sample %d s, fault interval %d s, prepare %d s, backup %d s, restore %d s, redund %d s, "
            "eligible release_set faults %d%s%s\n",
@@ -8572,32 +8798,47 @@ static int run_soak(void)
     int64_t next_backup = eff_backup_s > 0 ? t_start + (int64_t)eff_backup_s * 1000LL : INT64_MAX;
     int64_t next_restore = eff_restore_s > 0 ? t_start + (int64_t)eff_restore_s * 1000LL : INT64_MAX;
     int64_t next_redund = eff_redund_s > 0 ? t_start + (int64_t)eff_redund_s * 1000LL : INT64_MAX;
-    int redund_done = 0;
+    int redund_done = 0, backups = 0, restores = 0, prepares = 0;
 
-    while (now_ms() < t_end) {
+    /* The operations take turns on this thread, so one that takes long (a restore on a slow disk) can use up the time of
+     * the next. One that came due in time for the run (3 s before its end) is owed its first turn, and the run goes on
+     * until it had it: a run that says PASS must not have left out an operation it was asked for without a word. Faults
+     * and second turns are not owed. Each operation has its own bounds on time, so the extra time has one too. */
+    for (;;) {
+        int64_t now = now_ms();
+        const int64_t last = t_end - 3000;
+        const int owe_redund = eff_redund_s > 0 && !redund_done && next_redund <= last;
+        const int owe_backup = eff_backup_s > 0 && !backups && next_backup <= last;
+        const int owe_restore = eff_restore_s > 0 && !restores && soak_have_bk && next_restore <= last;
+        const int owe_prepare = eff_prepare_s > 0 && !prepares && next_prepare <= last;
+        if (now >= t_end && !owe_redund && !owe_backup && !owe_restore && !owe_prepare)
+            break;
         check_unexpected_exits();
         soak_maybe_sample();
-        int64_t now = now_ms();
+        now = now_ms();
         if (now >= next_log) {
             soak_log_state((now - t_start) / 1000);
             next_log = now + (int64_t)soak_log_s * 1000LL;
         }
-        if (eff_redund_s > 0 && !redund_done && now >= next_redund && (t_end - now) >= 3000) {
+        if (eff_redund_s > 0 && !redund_done && now >= next_redund && (now <= last || owe_redund)) {
             redund_done = 1;
             soak_op_redundancy(t_start);
             continue;
         }
-        if (eff_backup_s > 0 && now >= next_backup && (t_end - now) >= 3000) {
+        if (eff_backup_s > 0 && now >= next_backup && (now <= last || owe_backup)) {
+            backups++;
             soak_op_backup(t_start);
             next_backup = now_ms() + (int64_t)eff_backup_s * 1000LL;
             continue;
         }
-        if (eff_restore_s > 0 && soak_have_bk && now >= next_restore && (t_end - now) >= 3000) {
+        if (eff_restore_s > 0 && soak_have_bk && now >= next_restore && (now <= last || owe_restore)) {
+            restores++;
             soak_op_restore(t_start);
             next_restore = now_ms() + (int64_t)eff_restore_s * 1000LL;
             continue;
         }
-        if (eff_prepare_s > 0 && now >= next_prepare && (t_end - now) >= 3000) {
+        if (eff_prepare_s > 0 && now >= next_prepare && (now <= last || owe_prepare)) {
+            prepares++;
             soak_op_prepare(t_start);
             next_prepare = now_ms() + (int64_t)eff_prepare_s * 1000LL;
             continue;
@@ -8606,7 +8847,7 @@ static int run_soak(void)
             int64_t nd_need = soak_nodedown_hold_ms() + 2000LL;
             int do_nodedown = (soak_faults_run == 0 && (t_end - now) >= nd_need) ||
                               (nelig == 0 && (t_end - now) >= nd_need) ||
-                              ((t_end - now) >= nd_need && (rnd() % (uint64_t)(nelig + 1)) == 0);
+                              (!soak_only_rebuild() && (t_end - now) >= nd_need && (rnd() % (uint64_t)(nelig + 1)) == 0);
             if (do_nodedown) {
                 char fts[32];
                 soak_fmt_wall(fts, sizeof fts);
@@ -8826,7 +9067,7 @@ static void usage(void)
                     "         [--soak HOURS] [--soak-seconds S] [--soak-nodes N] [--rate R]\n"
                     "         [--soak-fault-s S] [--soak-sample-s S] [--soak-log-s S]\n"
                     "         [--soak-prepare-s S] [--soak-backup-s S] [--soak-restore-s S] [--soak-redund-s S]\n"
-                    "         [--soak-mutant leakseries|lostwrite|noretention|slowwrite|slowread|slowwrite,slowread|nowindow|onlyrebuild] [--soak-check-csv FILE]\n"
+                    "         [--soak-mutant leakseries|lostwrite|noretention|slowwrite|slowread|slowwrite,slowread|nowindow|onlyrebuild|rebuildmoved] [--soak-check-csv FILE]\n"
                     "         | --selftest-replicas | --selftest-checker | --built-nemeses\n"
                     "         | --release-set [--check] [--check-built]\n");
     exit(2);
@@ -8898,6 +9139,7 @@ static int check_limits(int nodes_n, const char *dir)
 int main(int argc, char **argv)
 {
     int64_t wall_t0 = now_ms();
+    unsigned long long ct_drops0 = th_conntrack_drops();
     signal(SIGPIPE, SIG_IGN);
     int self_replicas = 0, self_checker = 0, nodes_set = 0, workload_set = 0;
     int opt_release_set = 0, opt_release_check = 0, opt_release_check_built = 0;
@@ -9203,9 +9445,9 @@ int main(int argc, char **argv)
     if (soak_mutant[0] && strcmp(soak_mutant, "leakseries") && strcmp(soak_mutant, "lostwrite") &&
         strcmp(soak_mutant, "noretention") && strcmp(soak_mutant, "slowwrite") && strcmp(soak_mutant, "slowread") &&
         strcmp(soak_mutant, "slowwrite,slowread") && strcmp(soak_mutant, "smallring") && strcmp(soak_mutant, "nowindow") &&
-        strcmp(soak_mutant, "onlyrebuild")) {
+        !soak_only_rebuild()) {
         fprintf(stderr, "jepsen-cluster: --soak-mutant %s: expected leakseries, lostwrite, noretention, slowwrite, slowread, "
-                "slowwrite,slowread, smallring, nowindow or onlyrebuild\n", soak_mutant);
+                "slowwrite,slowread, smallring, nowindow, onlyrebuild or rebuildmoved\n", soak_mutant);
         return 2;
     }
     if (soak_check_csv)
@@ -9216,6 +9458,11 @@ int main(int argc, char **argv)
     }
     if (opt_release_set)
         return run_release_set(opt_release_check, opt_release_check_built);
+    /* Planted: every tsdbd loses 4 MB a second. The mutant used to create series with long names, one after the other, each
+     * of them waiting for the disk: where a sync is slow a run of 22 s grew by less than the 8 MiB that a short run may,
+     * and the check passed it (2026-12-25). */
+    if (soak_on && !strcmp(soak_mutant, "leakseries"))
+        setenv("TSDBD_TEST_LEAK_KB_S", "4096", 1);
     if (soak_on) {
         if (!nodes_set)
             nn = 22;
@@ -9229,7 +9476,7 @@ int main(int argc, char **argv)
             seconds = 1;
         if (seconds <= 60) {
             soak_partition_ms = 2000;
-            soak_retain_ms = 3000;
+            soak_retain_ms = 6000; /* less SOAK_ROWS_SKEW_MS and SOAK_ROWS_LAG_MS: windows of 2.8 s */
         } else if (seconds <= 600) {
             soak_partition_ms = 5000;
             soak_retain_ms = 10000;
@@ -9243,7 +9490,7 @@ int main(int argc, char **argv)
         if (soak_retain_ms / 1000 * 20 + 4096 > (int64_t)soak_rec_max)
             soak_rec_max = (size_t)(soak_retain_ms / 1000 * 20 + 4096);
         if (!strcmp(soak_mutant, "smallring"))
-            soak_rec_max = 24; /* about 2 s of a worker's records, less than the shortest retention (3 s) */
+            soak_rec_max = 24; /* about 2 s of a worker's records, less than the shortest retention (6 s) */
         want_meta = 1;
         want_rep = 1;
         want_kv = 0;
@@ -9425,6 +9672,7 @@ int main(int argc, char **argv)
     use_outagefs = (nemeses & (N_SLOW | N_SLOWLOSS | N_HDDEIO | N_NVMESTUCK | N_DISKBACK)) != 0 ||
                    (r13_disks_on && outagefs_so != NULL) || (soak_on && outagefs_so != NULL);
     use_clockjump = (nemeses & N_CLOCKJUMP) != 0 || (soak_on && clockjump_so != NULL && access(clockjump_so, R_OK) == 0);
+    soak_thp_off = soak_on && thp_is_always();
     r4_dynamic = (nemeses & (N_CHURN | N_OUT | N_BACK | N_TWO | N_SLOWLOSS | N_M1 | N_R13)) != 0 || r13_disks_on ||
                  r10_convert_on || soak_on;
     /* repl_retain_s: --retain-s; longdown 3 s (a replica down for longer needs a snapshot); a classes run until r4-replay
@@ -9817,9 +10065,9 @@ int main(int argc, char **argv)
            faults[14], faults[15], faults[16], faults[17], faults[18], restarts, rounds);
     if (nemeses & (N_KILL2 | N_SLOW | N_R4_KV))
         printf("r4: kill2 %u rounds (%u took two of kvr's replicas), slow %u, longdown %u (%u of them with a snapshot installed), "
-               "rebuild %u (%u rebuilt, %u by a snapshot), churn %u (%u moves, %u transfers accepted of which %u landed, %u cancels, %u refused)\n",
+               "rebuild %u (%u rebuilt, %u by a snapshot, %u void), churn %u (%u moves, %u transfers accepted of which %u landed, %u cancels, %u refused)\n",
                kill2_done, kill2_rep, slow_done, longdown_done, longdown_snaps, rebuild_done,
-               rebuild_ok, rebuild_snaps, faults[10], churn_moves, churn_transfers, churn_landed, churn_cancels, churn_refused);
+               rebuild_ok, rebuild_snaps, rebuild_void, faults[10], churn_moves, churn_transfers, churn_landed, churn_cancels, churn_refused);
     if (use_crashfs)
         printf("crashfs: %" PRIu64 " node starts, %" PRIu64 " of them with CRASHFS_TEAR, the rest CRASHFS_REWRITE=old\n",
                (uint64_t)atomic_load(&crashfs_starts), (uint64_t)atomic_load(&crashfs_tears));
@@ -9912,6 +10160,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "jepsen-cluster: FAIL: %u longdown round(s) (a replica down past repl_retain_s %d) and only %u "
                         "took a snapshot (the directory of its volume was replaced): the others caught up from the log, "
                         "which tests nothing of R4\n", longdown_done, retain_eff > 0 ? retain_eff : 3, longdown_snaps);
+        rc = 1;
+    }
+    if ((nemeses & N_REBUILD) && rebuild_done >= 1 && !rebuild_ok) { /* every round void: plain kills, nothing was rebuilt */
+        fprintf(stderr, "jepsen-cluster: FAIL: %u rebuild round(s) and none rebuilt a replica (%u void: the cluster moved the "
+                        "replica away meanwhile)\n", rebuild_done, rebuild_void);
         rc = 1;
     }
     if ((nemeses & N_REBUILD) && rebuild_ok >= 1 && 2 * rebuild_snaps < rebuild_ok) { /* as longdown's: the rebuild is by snapshot */
@@ -10048,6 +10301,10 @@ int main(int argc, char **argv)
                nn ? (double)rss_sum / (1024.0 * nn) : 0.0, (double)rss_sum / 1024.0, fd_max,
                nn ? (double)fd_sum / nn : 0.0, (unsigned)atomic_load(&harness_peak_fds));
     }
+    if (th_conntrack_drops() > ct_drops0)
+        printf("machine: the kernel's connection tracking dropped %llu packets during the run (a full table, "
+               "nf_conntrack_max): connections on localhost went unanswered; run fewer jobs at once here\n",
+               th_conntrack_drops() - ct_drops0);
     if (cj_end_check())
         rc = 1;
     if (atomic_load(&unmapped_links)) {

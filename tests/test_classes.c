@@ -376,9 +376,10 @@ static void test_live(void)
     CK(cls_of(db, d) == 3, "1,440 rows a day in one flush: class %d", cls_of(db, d));
     long before = classes_bytes(dir);
     /* with merge_idle_s = 1 a slow build (TSan) can let the idle merge move "slow" to class 3 already: a third
-     * record, and the only one allowed here */
-    CK(before == 2 * 24 || (before == 3 * 24 && cls_of(db, a) == 3), "CLASSES holds %ld bytes after two decisions",
-       before);
+     * record, and the only one allowed here. The record is in the file before its fdatasync and in memory only after it:
+     * the class is waited for, not read at once (it was, and failed on a machine with slow syncs) */
+    CK(before == 2 * 24 || (before == 3 * 24 && wait_class(db, a, 3, 30) && classes_bytes(dir) == 3 * 24),
+       "CLASSES holds %ld bytes after two decisions", before);
 
     CK(wait_class(db, a, 3, 30), "the slow series did not move to class 3 after idle merges (class %d)", cls_of(db, a));
     sleep(3); /* let the other idle merges observe their partitions too */

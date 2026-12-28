@@ -7,14 +7,17 @@
  *    reported through *torn, and the next save repairs it; both slots bad is CORRUPT; a missing file is NOTFOUND; a
  *    slot with a good checksum and an impossible content (rid 0, a history out of order) is bad too;
  *  - a save that changes the identity or sends a value back is refused with nothing written; a history over a slot
- *    drops its entries wholly below the log start, and is refused when that is not enough;
+ *    loses its entries wholly below the log start, then its newest, which the log's segments name;
+ *  - the history at an open (replfile_history): REPL's below the segments' own; without the epoch that REPL has and the
+ *    log lost with the power, which the core refuses; whole again for a log of 600 epochs, whatever part of it was
+ *    removed up to replfile_hist_end before the power went;
  *  - a write that fails (EFBIG, a short write) fails the handle for good: no retry, the old state is what the file holds;
  *  - the conversions to and from struct repl_durable;
  *  - power lost at every step of create (with the caller's rename of its tmp directory) and of every save (crashfs,
  *    unsynced data torn): the state found is the last one a save acknowledged or the one in flight, whole, never a mix.
  *
  *   ./build/test_replfile [scratch dir]
- *   ./build/test_replfile --mutant nosync|sameslot|nochecksum [scratch dir]    must fail
+ *   ./build/test_replfile --mutant nosync|sameslot|nochecksum|histbeyond|histoldest|histend|histfull [scratch dir]    must fail
  *   ./build/test_replfile --child DIR ACKFILE      (internal: a process the shim kills)
  */
 #define _GNU_SOURCE
@@ -491,8 +494,11 @@ static void test_trim_boundary(void)
     for (uint32_t i = 0; i < s.nhist; i++)
         s.hist[i] = (struct repl_epoch){.epoch = i + 1, .start = 10 * i + 1};
     s.fence = 400, s.floor = 5000;
-    s.log_start = s.hist[1].start; /* position log_start - 1 is still in epoch 1: entry 0 is needed, nothing fits */
-    CHECK(replfile_save(rf, &s) == TSDB_ERR_INVALID && !replfile_failed(rf));
+    s.log_start = s.hist[1].start; /* position log_start - 1 is still in epoch 1: entry 0 is needed, the newest goes */
+    CHECK(replfile_save(rf, &s) == 0);
+    replfile_close(rf);
+    CHECK(load_k(dir, &rf, &got, &torn) == 0 && got.nhist == REPLFILE_MAX_HIST && got.hist[0].epoch == 1);
+    replfile_state_free(&got);
     s.log_start = s.hist[1].start + 1; /* position log_start - 1 is the first of epoch 2: entry 0 may go */
     CHECK(replfile_save(rf, &s) == 0);
     replfile_close(rf);
@@ -541,8 +547,7 @@ static void test_rules(void)
     s.incarnation += 5;
     CHECK(replfile_save(rf, &s) == 0);
     replfile_state_free(&s);
-    /* a long history: 300 epochs. With the log start high the entries wholly below it go; with a low one the save is
-       refused */
+    /* a long history: 300 epochs. With the log start high the entries wholly below it go; with a low one the newest */
     struct replfile_state big;
     state_of(&big, 4);
     big.incarnation += 5;
@@ -551,14 +556,22 @@ static void test_rules(void)
     big.hist = calloc(300, sizeof *big.hist);
     for (int i = 0; i < 300; i++)
         big.hist[i] = (struct repl_epoch){.epoch = (uint64_t)i + 1, .start = 10 * (uint64_t)i + 1};
-    big.fence = 400, big.floor = 5000, big.log_start = 1;
+    big.fence = 400, big.floor = 5000, big.log_start = cur.log_start;
+    struct repl_epoch was = big.hist[298];
+    big.hist[298].epoch = big.hist[297].epoch; /* out of order among the entries that are not stored: refused too */
     CHECK(replfile_save(rf, &big) == TSDB_ERR_INVALID && !replfile_failed(rf));
-    big.log_start = 10 * 100 + 1; /* epoch index 100 starts here: entries 0..99 end below it */
+    big.hist[298] = was;
     CHECK(replfile_save(rf, &big) == 0);
     replfile_close(rf);
     struct replfile_state got;
+    CHECK(load_k(dir, &rf, &got, &torn) == 0 && !torn && got.nhist == REPLFILE_MAX_HIST);
+    CHECK(got.hist[0].epoch == 1 && got.hist[got.nhist - 1].epoch == REPLFILE_MAX_HIST);
+    replfile_state_free(&got);
+    big.log_start = 10 * 100 + 1; /* epoch index 100 starts here: entries 0..99 end below it */
+    CHECK(replfile_save(rf, &big) == 0);
+    replfile_close(rf);
     CHECK(load_k(dir, &rf, &got, &torn) == 0 && !torn);
-    CHECK(got.nhist == 247 || got.nhist == 300 - 53); /* trimmed to what fits */
+    CHECK(got.nhist == REPLFILE_MAX_HIST - 1); /* trimmed to what fits, one place left free */
     CHECK(got.nhist <= REPLFILE_MAX_HIST && got.hist[got.nhist - 1].epoch == 300);
     /* the entry in force at the log start is kept (an epoch that began below it and runs into the log) */
     CHECK(got.hist[0].start <= big.log_start);
@@ -585,7 +598,7 @@ static void test_rules(void)
     replfile_state_free(&got);
     replfile_state_free(&s);
     replfile_close(rf);
-    printf("  identity and the values that never go back are enforced, a long history is trimmed or refused\n");
+    printf("  identity and the values that never go back are enforced, a long history is trimmed\n");
 }
 
 static void test_failstop(void)
@@ -660,6 +673,124 @@ static void test_convert(void)
     replfile_state_free(&other);
     CHECK(replfile_new_rid() != 0);
     printf("  conversions to and from struct repl_durable\n");
+}
+
+static int no_rec(void *ctx, uint64_t pos, uint64_t *start, uint32_t *n)
+{
+    (void)ctx, (void)pos, (void)start, (void)n;
+    return -1;
+}
+
+/* The core opens a replica of a log 1..log_end with this history (0: it refuses) */
+static int core_opens(const struct repl_epoch *h, uint32_t n, uint64_t log_end)
+{
+    struct repl_config cfg = {.self = 0, .nnodes = 3, .min_isr = 2, .isr_lag_ticks = 50, .resend_ticks = 10,
+                              .heartbeat_ticks = 1, .floor_ticks = 50, .max_batch = 100, .window = 1000, .rec_find = no_rec};
+    struct repl_durable d = {.rid = 1, .fence = 1000, .log_start = 1, .log_end = log_end, .hist = h, .nhist = n};
+    struct repl *r = repl_open(&cfg, &d);
+    int ok = r && !repl_failed(r);
+    repl_free(r);
+    return ok;
+}
+
+static uint64_t epoch_of(const struct repl_epoch *h, uint32_t n, uint64_t pos)
+{
+    uint64_t e = 0;
+    for (uint32_t i = 0; i < n && h[i].start <= pos; i++)
+        e = h[i].epoch;
+    return e;
+}
+
+/* The history of a log at its open */
+static void test_history(void)
+{
+    struct repl_epoch *h;
+    uint32_t n;
+    /* an epoch that REPL has and the log lost: a FENCE saved REPL while the epoch's first record waited for its
+     * fdatasync, and the power went. The core refuses a history beyond its log: the volume did not open again */
+    struct repl_epoch lost[] = {{3, 1}, {7, 41}};
+    struct replfile_state st = {.nhist = 2, .hist = lost, .log_start = 1, .fence = 7};
+    CHECK(!core_opens(lost, 2, 40) && core_opens(lost, 2, 41));
+    CHECK(replfile_history(&st, NULL, 0, 40, &h, &n) == 0 && n == 1 && h[0].epoch == 3 && core_opens(h, n, 40));
+    free(h);
+    st.hist = lost + 1, st.nhist = 1; /* a volume that never had another record */
+    lost[1].start = 1;
+    CHECK(!core_opens(st.hist, 1, 0));
+    CHECK(replfile_history(&st, NULL, 0, 0, &h, &n) == 0 && n == 0 && h == NULL && core_opens(h, n, 0));
+    /* the log says it from its first segment on, which here begins inside epoch 5; REPL has where that one began, and
+     * (7, 101) is of a log since cut and written again by epoch 8 */
+    struct repl_epoch old[] = {{3, 1}, {5, 40}, {7, 101}}, segs[] = {{5, 60}, {8, 90}};
+    st.hist = old, st.nhist = 3;
+    CHECK(replfile_history(&st, segs, 2, 120, &h, &n) == 0 && n == 3);
+    CHECK(n == 3 && h[0].epoch == 3 && h[1].epoch == 5 && h[1].start == 40 && h[2].epoch == 8 && h[2].start == 90);
+    free(h);
+    st.nhist = 0;
+    CHECK(replfile_history(&st, segs, 2, 120, &h, &n) == 0 && n == 2 && h[0].start == 60);
+    free(h);
+    CHECK(replfile_history(&st, NULL, 0, 120, &h, &n) == 0 && n == 0 && h == NULL);
+
+    /* 600 epochs of ten positions each, a segment each, all in the log. The power goes after any save, and after any
+     * removal of segments that the save allows: the history of the next open is right for every position the log still
+     * has and for the one before it (the one a returning member's question and an append's check are about) */
+    enum { NE = 600 };
+    struct repl_epoch all[NE];
+    for (int i = 0; i < NE; i++)
+        all[i] = (struct repl_epoch){.epoch = (uint64_t)i + 1, .start = 10 * (uint64_t)i + 1};
+    char dir[PATH_MAX + 32];
+    fresh("hist", dir, sizeof dir);
+    make(dir, 0);
+    struct replfile *rf;
+    struct replfile_state got, s;
+    bool torn;
+    CHECK(load_k(dir, &rf, &got, &torn) == 0);
+    replfile_state_free(&got);
+    state_of(&s, 1);
+    free(s.hist);
+    s.hist = all, s.nhist = NE, s.fence = NE, s.log_start = 1;
+    s.floor = 10 * 550; /* the end of epoch 550: what a cap on the retained log may remove at once */
+    int saves = 0, gone = 0;
+    while (gone < 550 && saves < 20) {
+        CHECK(replfile_save(rf, &s) == 0);
+        saves++;
+        uint64_t end = replfile_hist_end(&s), upto = s.floor < end ? s.floor : end;
+        replfile_close(rf);
+        CHECK(load_k(dir, &rf, &got, &torn) == 0 && !torn && got.nhist <= REPLFILE_MAX_HIST);
+        CHECK(replfile_hist_end(&got) <= end); /* the open, which does not know what did not fit, allows no more */
+        int from = gone;
+        for (; gone < NE && all[gone].start + 9 <= upto; gone++)
+            ; /* the segments that may go; any number of them may have before the power went */
+        for (int k = from; k <= gone; k += k + 1 < gone && gone - from > 40 ? 13 : 1) {
+            CHECK(replfile_history(&got, all + k, (uint32_t)(NE - k), 10 * NE, &h, &n) == 0);
+            int bad = 0;
+            for (uint64_t p = all[k].start > 1 ? all[k].start - 1 : 1; p <= 10 * NE; p++)
+                bad += epoch_of(h, n, p) != (p + 9) / 10;
+            CHECK(bad == 0);
+            free(h);
+            if (bad)
+                break;
+        }
+        replfile_state_free(&got);
+        CHECK(gone > from);
+        s.log_start = all[gone].start;
+    }
+    CHECK(gone == 550 && saves <= 4); /* the bound follows the saves: the log is removed all the same */
+    /* a lagging member is back and the log goes on in the last epoch: nothing the log has needs the old entries, so
+     * they are no reason to hold it. They were (Gemini's review, 2026-12-23): a history that had once filled the slot
+     * counted as cut short for ever, and no segment of the epoch it ended with was removed again */
+    s.floor = 10 * NE + 100000;
+    s.log_start = all[NE - 1].start + 5000;
+    CHECK(replfile_save(rf, &s) == 0);
+    CHECK(replfile_hist_end(&s) == UINT64_MAX);
+    replfile_close(rf);
+    CHECK(load_k(dir, &rf, &got, &torn) == 0 && !torn && got.nhist && got.hist[got.nhist - 1].epoch == NE);
+    CHECK(replfile_hist_end(&got) == UINT64_MAX);
+    CHECK(replfile_history(&got, all, 0, s.floor, &h, &n) == 0 && epoch_of(h, n, s.log_start - 1) == NE);
+    free(h);
+    replfile_state_free(&got);
+    s.hist = NULL;
+    replfile_state_free(&s);
+    replfile_close(rf);
+    printf("  the history at an open: REPL's below the segments' own, none beyond the log, 600 epochs in %d saves\n", saves);
 }
 
 /* ------------------------------------------------------------ power loss */
@@ -830,6 +961,10 @@ static void set_mutant(const char *m)
     replfile_test_mutant = strcmp(m, "nosync") == 0       ? REPLFILE_MUT_NOSYNC
                            : strcmp(m, "sameslot") == 0   ? REPLFILE_MUT_SAMESLOT
                            : strcmp(m, "nochecksum") == 0 ? REPLFILE_MUT_NOCHECKSUM
+                           : strcmp(m, "histbeyond") == 0 ? REPLFILE_MUT_HISTBEYOND
+                           : strcmp(m, "histoldest") == 0 ? REPLFILE_MUT_HISTOLDEST
+                           : strcmp(m, "histend") == 0    ? REPLFILE_MUT_HISTEND
+                           : strcmp(m, "histfull") == 0   ? REPLFILE_MUT_HISTFULL
                                                           : REPLFILE_MUT_NONE;
     if (replfile_test_mutant == REPLFILE_MUT_NONE) {
         fprintf(stderr, "unknown mutant %s\n", m);
@@ -877,6 +1012,7 @@ int main(int argc, char **argv)
         test_rules();
         test_failstop();
         test_convert();
+        test_history();
         if (!mutant || replfile_test_mutant == REPLFILE_MUT_SAMESLOT)
             test_power_loss();
     }

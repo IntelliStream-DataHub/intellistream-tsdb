@@ -4,8 +4,8 @@ package ai.intellistream.tsdb;
 /** Constants of the wire protocol; the authoritative description is {@code include/tsdb_protocol.h}. */
 final class Protocol {
     /* HELLO answers the lower of both versions; 17 adds opt-in lossy compression ops (55..60),
-     * TSDB_EXACT and 128-byte LAST_STATS (P7). */
-    static final int VERSION = 17;
+     * TSDB_EXACT and 128-byte LAST_STATS (P7); 18 a filter on the value, first and last per bucket, QUERY_RESAMPLE. */
+    static final int VERSION = 18;
     static final int MIN_VERSION = 16;     /* the oldest server the client connects to */
     static final int DEFAULT_PORT = 7070;
     static final int MAX_FRAME = 256 << 20;
@@ -17,6 +17,11 @@ final class Protocol {
     static final int REPLACE_HEADER = 32;  /* REPLACE_RANGE: VALUES_HEADER, then i64 start, i64 end (v7) */
     static final int SPREAD = 1;           /* QUERY_BUCKETS/QUERY_BOUNDS fields: the spread follows each bucket (v8) */
     static final int QFIELDS_APPROX = 2;   /* QUERY_BUCKETS/QUERY_BOUNDS fields: TSDB_QOPT_APPROXIMATE (v17) */
+    static final int QFIELDS_FIRST_LAST = 4; /* the first and last value follow each bucket (v18), not with SPREAD */
+    static final int QFIELDS_FILTER = 8;   /* a filter record follows the fields byte (v18) */
+    static final int FILTER_REC = 17;      /* u8 kind (1: f64 min, max; 2: i64 min, max), the two ends (v18) */
+    static final int FIRST_LAST_ROW = 112; /* BUCKET_ROW + i64 first_ts, last_ts, f64 first, last, i64 ifirst, ilast */
+    static final int RESAMPLE_LEN = 52;    /* QUERY_RESAMPLE (v18), answered in QUERY_VALUES chunks */
     static final int SPREAD_ROW = 104;     /* BUCKET_ROW + f64 range, var_pop, var_samp, stddev_pop, stddev_samp */
     static final int TWA_HEADER = 60;      /* QUERY_TWA before the bounds (v6) */
     static final int TWA_F_APPROX = 1;     /* QUERY_TWA p[27]: TSDB_QOPT_APPROXIMATE (v17) */
@@ -108,6 +113,13 @@ final class Protocol {
     static final byte OP_STATS_SERIES = 46;   /* version 15: the storage numbers of series */
     static final byte OP_STATS_TENANTS = 47;  /* version 15: the numbers of tenants */
     static final byte OP_QUERY_LATEST = 39;   /* version 14: the newest value of each of many series */
+    static final byte OP_FEED_SUBSCRIBE = 40; /* version 18: a stream of event frames until a status other than 0 */
+    static final byte OP_FEED_INFO = 41;
+    static final int FEED_EVENT = 56;         /* the header of an event frame */
+    static final int FEED_INFO_REC = 72;
+    static final int FEED_MAX_IDS = 1 << 20;
+    static final int FEED_MAX_SELECTORS = 1024;
+    static final int FEED_MAX_PATTERN = 1024;
     static final byte OP_TOPOLOGY = 48;       /* version 13: the nodes and volumes of the server */
     static final byte OP_STATUS = 49;         /* version 13: key=value lines, a superuser */
     static final byte OP_SET_RETENTION_ALL = 51;
@@ -128,6 +140,7 @@ final class Protocol {
     static final byte OP_SUMMARY_RULE_ADD = 66;
     static final byte OP_SUMMARY_RULE_DROP = 67;
     static final byte OP_SUMMARY_RULE_LIST = 68;
+    static final byte OP_QUERY_RESAMPLE = 69; /* version 18 */
     static final int SUMMARY_RULE_ADD_HDR = 32;
     static final int SUMMARY_RULE_WIRE_HDR = 40;
     static final int SUMMARY_RULE_REPLY_ENT = 12;

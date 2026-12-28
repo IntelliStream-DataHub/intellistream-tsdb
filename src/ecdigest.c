@@ -28,6 +28,7 @@
 int ecdigest_mutant;
 atomic_bool ecdigest_test_alter;
 _Atomic int64_t ecdigest_test_retry_ms = -1;
+void (*_Atomic ecdigest_test_tmp_hook)(struct eng *db, const char *tmp);
 static _Thread_local bool alter_next; /* the job check of this thread changes the value of the next row it hashes */
 
 int ecdigest_mutant_parse(const char *name)
@@ -36,7 +37,7 @@ int ecdigest_mutant_parse(const char *name)
                                          "digestnoretention", "releasenosync", "rotdiverges",        "digestbelowtrue",
                                          "digestnots",     "digestfreezerows", "digestlocalbelow",   "digestjobnosync",
                                          "digestnocrcwalk", "digestrotmatches", "digestnojobremove", "digestanyz",
-                                         "digestnosupersede", "digestcorruptrot"};
+                                         "digestnosupersede", "digestcorruptrot", "digestnotready"};
     for (size_t i = 0; i < sizeof names / sizeof *names; i++)
         if (strcmp(name, names[i]) == 0)
             return (int)i;
@@ -684,6 +685,9 @@ int ecdigest_job_write(eng *db, const ecd_job *j)
     if (fd >= 0)
         close(fd);
     free(w.b);
+    void (*th)(eng *, const char *) = atomic_load(&ecdigest_test_tmp_hook);
+    if (th && rc == 0)
+        th(db, tmp);
     if (rc == 0 && renameat(db->dirfd, tmp, db->dirfd, j->file) != 0)
         rc = TSDB_ERR_IO;
     if (rc) {
@@ -809,6 +813,12 @@ static void job_name(char *out, size_t n, int64_t key, uint64_t z)
     snprintf(out, n, "digest_%" PRId64 "_%" PRIu64, key, z);
 }
 
+void ecdigest_jobs_ready(eng *db)
+{
+    if (ecdigest_mutant != ECDIGEST_MUT_NOTREADY)
+        eckeep_jobs_load(db);
+}
+
 /* an unarmed job over names[0 .. n) (taken), durable, then known to eckeep */
 static void bind_job(eng *db, int64_t key, uint64_t z, char (*names)[256], size_t n)
 {
@@ -926,6 +936,7 @@ int ecdigest_leader_reencode_prebind(eng *db, int64_t key, uint64_t z, const cha
 {
     if (!eckeep_active(db) || nnames == 0)
         return 0;
+    ecdigest_jobs_ready(db);
     char (*copy)[256] = copy_names(names, nnames);
     if (!copy) {
         fprintf(stderr, "tsdb: %s: the leader re-encode job for key %" PRId64 " Z %" PRIu64 " was not written "
@@ -1299,7 +1310,8 @@ void ecdigest_load_jobs(eng *db)
         if (!ecdigest_job_file(de->d_name))
             continue;
         size_t l = strlen(de->d_name);
-        if (l > 4 && strcmp(de->d_name + l - 4, ".tmp") == 0) { /* never renamed: its marker is applied again */
+        if (l > 4 && strcmp(de->d_name + l - 4, ".tmp") == 0) { /* never renamed: its marker is applied again. No job
+                                                                 * is being written now: ecdigest_jobs_ready */
             unlinkat(db->dirfd, de->d_name, 0);
             continue;
         }

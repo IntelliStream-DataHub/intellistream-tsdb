@@ -46,6 +46,7 @@ static struct {
     size_t max_jobs, max_bytes;
     int hold_ms; /* tests: how long a pool found full refuses at once (0: FULL_HOLD_MS) */
     int mutant;
+    void (*on_active)(void); /* tests: stagepool_inflight is about to read a running job */
 } SP = {.mu = PTHREAD_MUTEX_INITIALIZER, .drain_cv = PTHREAD_COND_INITIALIZER};
 
 void stagepool_test_config(int workers, int wait_ms, size_t max_jobs)
@@ -74,6 +75,13 @@ void stagepool_set_mutant(int m)
 {
     pthread_mutex_lock(&SP.mu);
     SP.mutant = m;
+    pthread_mutex_unlock(&SP.mu);
+}
+
+void stagepool_test_on_active(void (*fn)(void))
+{
+    pthread_mutex_lock(&SP.mu);
+    SP.on_active = fn;
     pthread_mutex_unlock(&SP.mu);
 }
 
@@ -244,14 +252,24 @@ int stagepool_enqueue(const struct stagepool_ops *ops, const char *disk, void *c
 int stagepool_inflight(uint32_t volume, const char *name)
 {
     int found = 0;
+    /* one hold of SP.mu over both lists of every pool: a worker takes its job out of `active` under it and frees the job
+     * right after, so a walk of `active` without it would read jobs that are gone */
     pthread_mutex_lock(&SP.mu);
+    bool unlocked = SP.mutant == STAGEPOOL_MUT_ACTIVEUNLOCKED;
     for (struct pool *p = SP.pools; p && !found; p = p->next) {
         for (struct job *j = p->qhead; j && !found; j = j->next)
             if (j->volume == volume && strcmp(j->name, name) == 0)
                 found = 1;
-        for (struct job *j = p->active; j && !found; j = j->next)
+        if (unlocked)
+            pthread_mutex_unlock(&SP.mu);
+        for (struct job *j = p->active; j && !found; j = j->next) {
+            if (SP.on_active)
+                SP.on_active();
             if (j->volume == volume && strcmp(j->name, name) == 0)
                 found = 1;
+        }
+        if (unlocked)
+            pthread_mutex_lock(&SP.mu);
     }
     pthread_mutex_unlock(&SP.mu);
     return found;

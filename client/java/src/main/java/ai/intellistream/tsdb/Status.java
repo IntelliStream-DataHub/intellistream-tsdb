@@ -52,6 +52,10 @@ public final class Status {
      * verifier), or the server requires one. The connection is closed.
      */
     public static final int ERR_AUTH = -17;
+    /** The change feed no longer keeps what follows the position (protocol 18): copy the volume again. */
+    public static final int ERR_FEED_GONE = -18;
+    /** The position belongs to another history of the change feed (protocol 18): copy the volume again. */
+    public static final int ERR_FEED_RESET = -19;
     /** Below the series' summary horizon; never applied, never resend (final). */
     public static final int ERR_SUMMARIZED = -20;
 
@@ -82,6 +86,8 @@ public final class Status {
         case ERR_DROPPED: return "rows older than the drop watermark";
         case ERR_DENIED: return "permission denied";
         case ERR_AUTH: return "login failed or required";
+        case ERR_FEED_GONE: return "the change feed no longer keeps what follows this position";
+        case ERR_FEED_RESET: return "the position belongs to another history of the change feed: start again";
         case ERR_SUMMARIZED: return "below the series' summary horizon; never applied";
         default: return "unknown error";
         }

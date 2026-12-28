@@ -50,6 +50,34 @@ static inline int th_stop(pid_t pid, int ms, int *hung)
     return status;
 }
 
+/* Packets the kernel's connection tracking has dropped on this machine since it started, 0 where nothing is tracked. A
+ * firewall tracks connections on localhost too, and a full table (nf_conntrack_max; each closed connection stays in it for
+ * two minutes) drops their packets: many network tests at once then see servers that do not answer for tens of seconds
+ * and nothing in any log of ours. A harness prints the difference over its run, as a pointer to the cause; it never
+ * excuses a failure with it. */
+static inline unsigned long long th_conntrack_drops(void)
+{
+    FILE *f = fopen("/proc/net/stat/nf_conntrack", "re");
+    char line[1024];
+    unsigned long long sum = 0;
+    int col = -1; /* of "drop" in the header line; then a line of hexadecimal counters per CPU */
+    while (f && fgets(line, sizeof line, f)) {
+        int i = 0, header = col < 0;
+        char *save = NULL;
+        for (char *w = strtok_r(line, " \t\n", &save); w; w = strtok_r(NULL, " \t\n", &save), i++) {
+            if (header && !strcmp(w, "drop"))
+                col = i;
+            else if (!header && i == col)
+                sum += strtoull(w, NULL, 16);
+        }
+        if (col < 0)
+            break;
+    }
+    if (f)
+        fclose(f);
+    return sum;
+}
+
 /* "--exit-with-parent=PID" for a tsdbd this process is about to fork, PID being this process: the server stops once
  * the test is gone, and refuses to start when it is gone already. Call it before the fork: in the child, getppid()
  * may already name a subreaper that adopted it. */

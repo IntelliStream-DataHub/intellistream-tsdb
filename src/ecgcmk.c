@@ -26,6 +26,7 @@
  */
 #define _GNU_SOURCE
 #include "internal.h"
+#include "ondisk.h"
 #include "chunk.h"
 #include "coldops.h"
 #include "eccache.h"
@@ -133,6 +134,9 @@ struct ecgcmk {
     atomic_bool fenced; /* a CHUNK_DEL returned CHUNK_ERR_FENCED (or INDETERMINATE): stop GC */
     atomic_bool stop;
     atomic_uint applying; /* >0 while ecgcmk_apply(RETIRED/ORPHAN) is moving oids from ge->r into GCMK */
+    /* `stop` once more, as the abandon flag of the worker that runs a round here (cur_abandon): the round looks at `stop`
+     * between its steps, a call it waits in looks at this. A word of its own, by __atomic builtins only. */
+    union { int give_up; uint64_t give_up_word_; };
 };
 
 #ifdef TSDB_TEST_HOOKS
@@ -489,6 +493,10 @@ int ecgcmk_open(eng *db)
         fprintf(stderr, "tsdb: %s/GCMK: %s: the open fails\n", db->dir, strerror(errno));
         return TSDB_ERR_IO;
     }
+    if (db->opt.fsync && ondisk_file(fd, GCMK_FILE) != 0) {
+        close(fd);
+        return TSDB_ERR_IO;
+    }
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size < 0) {
         int err = errno;
@@ -567,8 +575,10 @@ int ecgcmk_open(eng *db)
 
 void ecgcmk_stop(eng *db)
 {
-    if (db && db->gcmk)
+    if (db && db->gcmk) {
         atomic_store(&db->gcmk->stop, true);
+        __atomic_store_n(&db->gcmk->give_up, 1, __ATOMIC_RELEASE);
+    }
 }
 
 void ecgcmk_close(eng *db)
@@ -1748,6 +1758,10 @@ void ecgcmk_work(eng *db)
     coldvol *cv = tier_cold(db);
     if (!cv)
         goto out;
+    /* From here on the round asks stripe members, and a stop of the engine must not wait for their answers: a deposed
+     * leader closes its engine first and is no replica until then (ecgc_eng_stop waits for this round). */
+    if (ecgc_mutant != GC_MUT_NOGIVEUP)
+        cur_abandon = &g->give_up;
 
     /* 1. Finish any already-committed MK_GC deletes and position releases (including those inherited across failover). */
     process_pending(db, cv);
@@ -1788,5 +1802,6 @@ void ecgcmk_work(eng *db)
     /* 4. Position releases for former holders once the current holder is whole (D12; stopped while suspended/pinned). */
     collect_releases(db, cv);
 out:
+    cur_abandon = NULL; /* one worker serves every engine of the tier: the next round has its own engine's flag */
     pthread_mutex_unlock(&g->wmu);
 }

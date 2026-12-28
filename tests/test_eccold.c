@@ -13,7 +13,8 @@
  * write into P does not wait for it; the objects go to r7-gc) and at the re-check after it; the TTL pass skips a key
  * with a settling part; a deposed leader in the wait is INDETERMINATE and fails nothing; large inserts, replaces,
  * deletes and small writes during a settle all stay visible; the policy's cluster branch (whole keys after the grace,
- * never level 0, never a key about to expire, never on a diverged engine).
+ * never level 0, never a key about to expire, never on a diverged engine); a salvage below min_isr (answered only once the
+ * ISR is back, or INDETERMINATE).
  *
  * swappower: crashfs power loss at every step of a settle, a drop of its .ec part and an open that compacts PPOS: the
  * leader reopens with a PPOS record for every listed part, the .ec included (src/ppos.h; the swap's records, written
@@ -22,8 +23,8 @@
  * Planted bugs (--mutant NAME, eccold.h): cutnogate cutnowait ttlsettling cutnorotate fencekeyonly stripewaitfenced
  * noadmitprobe (down);
  * ppos.h's pposswapnone (the swap records nothing for its .ec parts) and pposswapafter (only after its renames: only
- * a power loss sees it); jrbarge (eng_test_mutant: jr_serial a plain mutex again, ticket); the Makefile requires each
- * to fail this test. An alarm ends a hung run with status 3 (a hang must not survive).
+ * a power loss sees it); jrbarge (eng_test_mutant: jr_serial a plain mutex again, ticket); salvageanswer (salvage); the
+ * Makefile requires each to fail this test. An alarm ends a hung run with status 3 (a hang must not survive).
  */
 #define _GNU_SOURCE
 #include "internal.h"
@@ -36,6 +37,8 @@
 #include "ecskip.h"
 #include "ecgc.h"
 #include "eccold.h"
+#include "ecsalvage.h"
+#include "bkrenc.h"
 #include "feed.h"
 #include "marker.h"
 #include "ecswap.h"
@@ -122,7 +125,8 @@ static int w_make(void *arg, tier *t, uint32_t volume, const uint8_t vuuid[16], 
 /* ------------------------------------------------------------ the leader's transport (no replica) */
 
 typedef struct xport {
-    _Atomic bool manual; /* only the test moves the commit point */
+    union { _Atomic bool manual; uint64_t manual_word_; }; /* only the test moves the commit point */
+    union { _Atomic bool held; uint64_t held_word_; };     /* only the test moves the answer point */
     pthread_mutex_t mu;
     uint64_t adm_fno[1024];
     uint32_t adm_span[1024];
@@ -180,7 +184,9 @@ static void xp_bytes(void *ctx, eng *db, uint64_t seq, uint64_t off, const void 
         }
         at += sz;
     }
-    if (!atomic_load(&x->manual))
+    if (atomic_load(&x->held)) /* the ISR is below min_isr: committed, not yet to be answered */
+        eng_leader_commit_held(db, last);
+    else if (!atomic_load(&x->manual))
         eng_leader_commit(db, last);
 }
 static void xp_synced(void *ctx, eng *db, uint64_t last) { (void)ctx, (void)db, (void)last; }
@@ -1005,11 +1011,24 @@ typedef struct cw {
     _Atomic bool *stop;
     int last, errs;
 } cw;
+/* The writers go on while the settle encodes, and every write is a part of its own: nothing here merges them. On a fast
+ * scratch directory they made more than the 3000 parts a partition may have (db_partcap: UNAVAILABLE, which is right)
+ * within the hook's two waits. So a writer that finds this many listed waits until the swap has taken them, or the end. */
+enum { CW_PARTS = 1000 };
+static bool cw_full(eng *db)
+{
+    pthread_mutex_lock(&db->lock);
+    bool full = db->nparts >= CW_PARTS;
+    pthread_mutex_unlock(&db->lock);
+    return full;
+}
 static void *cw_run(void *a)
 {
     cw *c = a;
     for (int v = 1; !atomic_load(c->stop) || v < 4; v++) {
         int rc = 0;
+        while (!atomic_load(c->stop) && cw_full(c->db))
+            msleep(1);
         int64_t ts[40];
         float val[40];
         for (int i = 0; i < 40; i++)
@@ -1361,6 +1380,116 @@ static void test_deposeappend(void)
     printf("  deposeappend: deposed between the append and the commit: INDETERMINATE, the object kept\n");
 }
 
+/* CR-1 for COLD: a flush between ECCOLD_STEP_MARKER (MK_COLD committed) and ec_swap_commit (jr_cold_commit) must
+ * keep RSTATE.kept and segment unlinking behind the unpublished COLD marker, then drain on jr_cold_commit. */
+static _Atomic uint64_t CK_SEG;
+static _Atomic int CK_RAN;
+static void ck_hook(eng *db, int step)
+{
+    if (step != ECCOLD_STEP_MARKER)
+        return;
+    pthread_mutex_lock(&db->buf_lock);
+    uint64_t seg = db->wal_seq;
+    pthread_mutex_unlock(&db->buf_lock);
+    /* Write small rows on a different series/partition (outside KEY's fence) into `seg`, then flush `seg`. */
+    int64_t ts[4];
+    float v[4];
+    for (int i = 0; i < 4; i++)
+        ts[i] = (KEY + 5) * DAY_MS + 1000LL * i, v[i] = (float)(10 + i);
+    CHECK(eng_insert_series(db, TSDB_FLOAT32, CUR_L->s[1], ts, v, 4) == 0);
+    pthread_mutex_lock(&db->buf_lock);
+    uint64_t end = db->fno_next - 1;
+    pthread_mutex_unlock(&db->buf_lock);
+    eng_leader_keep_floor(db, end, end);
+    CHECK(eng_flush(db) == 0);
+    uint64_t kept = 0;
+    CHECK(rs_kept_seq(db, &kept) == 0);
+    if (kept >= seg) {
+        fprintf(stderr, "coldkept: RSTATE.kept (%" PRIu64 ") passed unpublished COLD in segment %" PRIu64 "\n",
+                kept, seg);
+        failures++;
+    }
+    char nm[64], p[PATH_MAX + 80];
+    wal_name(nm, sizeof nm, seg);
+    snprintf(p, sizeof p, "%s/%s", CUR_L->dir, nm);
+    if (access(p, F_OK) != 0) {
+        fprintf(stderr, "coldkept: segment %" PRIu64 " was unlinked before COLD published\n", seg);
+        failures++;
+    }
+    atomic_store(&CK_SEG, seg);
+    atomic_store(&CK_RAN, 1);
+}
+static void test_coldkept(void)
+{
+    lt L;
+    if (!start("coldkept", &L))
+        return;
+    make_i(&L);
+    CUR_L = &L;
+    atomic_store(&CK_SEG, 0);
+    atomic_store(&CK_RAN, 0);
+    atomic_store(&CASE_HOOK, ck_hook);
+    int rc = settle_key(L.db, KEY);
+    atomic_store(&CASE_HOOK, NULL);
+    CHECK(rc == 0);
+    CHECK(atomic_load(&CK_RAN) == 1);
+    uint64_t seg = atomic_load(&CK_SEG), kept = 0;
+    CHECK(seg > 0 && rs_kept_seq(L.db, &kept) == 0 && kept >= seg);
+    if (kept < seg)
+        fprintf(stderr, "coldkept: RSTATE.kept (%" PRIu64 ") did not advance to %" PRIu64 " after jr_cold_commit\n",
+                kept, seg);
+    lclose(&L);
+    printf("  coldkept: RSTATE.kept and segment unlinking hold behind unpublished COLD and drain on jr_cold_commit\n");
+}
+
+/* CR-9 secondary for COLD: when jr_cold_ex's WAL fdatasync fails after jr_ops.bytes handed MK_COLD to replicas,
+ * jr_cold_ex fail-stops the leader and returns TSDB_ERR_INDETERMINATE (never raw TSDB_ERR_IO), keeping chunks. */
+static eng *CSF_TARGET;
+static void csf_sync_hook(eng *db)
+{
+    if (db != CSF_TARGET)
+        return;
+    CSF_TARGET = NULL;
+    int pfd[2];
+    if (pipe(pfd) == 0) {
+        (void)dup2(pfd[0], db->wal_fd);
+        close(pfd[0]);
+        close(pfd[1]);
+    }
+}
+static void csf_step_hook(eng *db, int step)
+{
+    if (step == ECCOLD_STEP_PRE_MARKER) {
+        atomic_store(&NC_HOOK, chunks(CUR_L));
+        CSF_TARGET = db;
+        __atomic_store_n(&wal_test_sync_hook, csf_sync_hook, __ATOMIC_RELEASE);
+    }
+}
+static void test_coldsyncfail(void)
+{
+    lt L;
+    if (!start("coldsyncfail", &L))
+        return;
+    make_i(&L);
+    CUR_L = &L;
+    atomic_store(&CASE_HOOK, csf_step_hook);
+    int rc = settle_key(L.db, KEY);
+    atomic_store(&CASE_HOOK, NULL);
+    __atomic_store_n(&wal_test_sync_hook, NULL, __ATOMIC_RELEASE);
+    CHECK(CSF_TARGET == NULL);
+    CHECK(rc == TSDB_ERR_INDETERMINATE);
+    CHECK(eng_check(L.db) != 0);
+    for (int i = 0; i < 10; i++) {
+        graveyard_purge(L.db, false);
+        ecgc_tier_work(L.db->tier);
+        msleep(20);
+    }
+    int nc = chunks(&L);
+    CHECK(nc > 0 && nc == atomic_load(&NC_HOOK));
+    lclose(&L);
+    printf("  coldsyncfail: COLD WAL sync failure fail-stops and returns INDETERMINATE, keeping chunks\n");
+}
+
 /* killed (as kill -9) right after the append, and right after the commit before the swap: the reopen as leader opens
  * and answers the same rows from the source part (the swap never ran) */
 static void crash_marker(eng *db, uint64_t fno) { (void)db, (void)fno, _exit(99); }
@@ -1696,6 +1825,7 @@ static void test_ymerging(void)
 /* jr_serial is taken in turn: a thread writing large inserts back to back (into another day: no fence, no late part)
  * does not keep the settle's gate out (a plain mutex let it take jr_serial again first: the settle waited until the
  * writer stopped), and a second such writer gets turns too */
+#define TW_DAYS 64 /* the writers' days: one alone reached the 3000 parts at which a partition refuses inserts on a fast disk */
 typedef struct tw {
     pthread_t th;
     eng *db;
@@ -1709,7 +1839,7 @@ static void *tw_run(void *a)
     tw *w = a;
     int64_t t_end = now_ms() + 20000; /* the bound without the turns: the settle waits this long */
     for (int v = 0; !atomic_load(w->stop) && now_ms() < t_end; v++) {
-        if (rows(w->db, w->s, 3, 0, 40, (float)v) != 0)
+        if (rows(w->db, w->s, 3 + v % TW_DAYS, 0, 40, (float)v) != 0)
             w->errs++;
         else
             atomic_fetch_add(&w->n, 1);
@@ -2191,6 +2321,145 @@ static void test_degraded(void)
            "pre-MK_COLD UP check aborts on drop (degnoupcheck)\n");
 }
 
+/* A salvage of lost objects while the ISR is below min_isr: its markers are committed and carried out, no lock is held,
+ * and the operator hears "dropped" or "restored" only once the ISR is back, or "outcome unknown" when the leader is
+ * deposed instead: the next leader may not hold the markers (mutant salvageanswer: told at once). Day 0's object is in
+ * the backup, day 1's is not; without a backup both are dropped. */
+typedef struct salv {
+    pthread_t th;
+    lt *L;
+    char broot[PATH_MAX];
+    struct bks_obj_entry oe; /* day 0's object in the backup */
+    bool backup;
+    int rc;
+    size_t restored, dropped;
+    char why[256];
+    union { _Atomic bool done; uint64_t done_word_; };
+} salv;
+static int salv_pos(void *c, const ec_record *rec, unsigned pos)
+{
+    (void)c, (void)rec, (void)pos;
+    return EC_SALV_DESTROYED;
+}
+static int salv_lookup(void *c, const uint8_t oid[16], struct bks_obj_entry *oe, uint64_t *id, uint64_t *bp, char *why,
+                       size_t wn)
+{
+    const salv *s = c;
+    (void)why, (void)wn;
+    if (memcmp(oid, s->oe.oid, 16) != 0)
+        return 0;
+    *oe = s->oe, *id = 1, *bp = 1;
+    return 1;
+}
+static int salv_prepare(void *c, unsigned *k, unsigned *m, uint64_t *epoch, uint64_t *sv)
+{
+    *k = 2, *m = 1, *epoch = coldvol_epoch(tier_cold(((lt *)c)->db)), *sv = atomic_load(&SV);
+    return 0;
+}
+static int salv_put(void *c, const uint8_t oid[16], const chunk_geom *g, uint64_t epoch, const chunk_put_src *src,
+                    uint64_t *sums)
+{
+    coldvol *cv = tier_cold(((lt *)c)->db);
+    return cv->ops->put_stream(cv->ctx, oid, g, epoch, src, sums);
+}
+static void *salv_run(void *a)
+{
+    salv *s = a;
+    if (s->backup) {
+        struct bkrenc_ops ops = {.prepare = salv_prepare, .put_stream = salv_put, .ctx = s->L};
+        struct bkrenc_cfg cfg = {.max_inflight = 1, .cluster_ec = true};
+        ec_salvage_backup_report rep;
+        s->rc = ec_salvage_from_backup_leader(s->L->db, salv_pos, NULL, salv_lookup, s, s->broot, &ops, &cfg, true, &rep,
+                                              s->why, sizeof s->why);
+        s->restored = rep.restored, s->dropped = rep.dropped;
+        ec_salvage_backup_report_free(&rep);
+    } else {
+        ec_salvage_report rep;
+        s->rc = ec_salvage_leader(s->L->db, salv_pos, NULL, true, &rep, s->why, sizeof s->why);
+        s->dropped = rep.nobjs;
+        ec_salvage_report_free(&rep);
+    }
+    atomic_store(&s->done, true);
+    return NULL;
+}
+/* the oid of the one .ec part of `key`, or false when there is none */
+static bool ec_oid(eng *db, int64_t key, uint8_t oid[16], char *name, size_t cap)
+{
+    part *p[4];
+    size_t n = parts_of(db, key, p, 4, true);
+    CHECK(n <= 1);
+    if (n) {
+        memcpy(oid, atomic_load(&p[0]->ec)->rec.oid, 16);
+        if (name)
+            snprintf(name, cap, "%s", p[0]->name);
+    }
+    unref_all(p, n);
+    return n > 0;
+}
+static void salvage_one(bool backup, bool depose)
+{
+    lt L;
+    if (!start("salvage", &L))
+        return;
+    make_i(&L);
+    CHECK(rows(L.db, L.s[1], 1, 0, 500, 2.0f) == 0 && eng_optimize(L.db) == 0);
+    CHECK(settle_key(L.db, KEY) == 0 && settle_key(L.db, KEY + 1) == 0);
+    salv s = {.L = &L, .backup = backup};
+    uint8_t old1[16], now0[16];
+    CHECK(ec_oid(L.db, KEY, s.oe.oid, s.oe.name, sizeof s.oe.name) && ec_oid(L.db, KEY + 1, old1, NULL, 0));
+    /* the backup's object is the part as it was before the settle: the settled_ copy */
+    char hex[33], settled[128], cmd[4 * PATH_MAX];
+    chunk_oid_hex(s.oe.oid, hex);
+    snprintf(settled, sizeof settled, "settled_%.*s.part", (int)(strlen(s.oe.name) - 3), s.oe.name);
+    CHECK(fsum(L.db, settled, &s.oe.size, &s.oe.xxh64) == 0);
+    snprintf(s.broot, sizeof s.broot, "%s/backup", L.root);
+    snprintf(cmd, sizeof cmd, "mkdir -p '%s/objects' && cp '%s/%s' '%s/objects/%s.part'", s.broot, L.dir, settled,
+             s.broot, hex);
+    CHECK(system(cmd) == 0);
+    /* every chunk is gone: more positions than m, so both objects are lost */
+    snprintf(cmd, sizeof cmd, "find '%s' '%s' '%s' -path '*/s0/*' ! -name EPOCH -type f -delete", L.st[0], L.st[1],
+             L.st[2]);
+    CHECK(system(cmd) == 0 && chunks(&L) == 0);
+
+    atomic_store(&L.x.held, true);
+    pthread_create(&s.th, NULL, salv_run, &s);
+    bool worked = false;
+    for (int i = 0; i < 4000 && !worked; i++, msleep(5)) {
+        uint8_t o[16];
+        bool has0 = ec_oid(L.db, KEY, now0, NULL, 0);
+        worked = !ec_oid(L.db, KEY + 1, o, NULL, 0) && (backup ? has0 && memcmp(now0, s.oe.oid, 16) != 0 : !has0);
+    }
+    CHECK(worked);
+    msleep(200);
+    CHECK(!atomic_load(&s.done)); /* THE CHECK: not answered below min_isr */
+    CHECK(eng_flush(L.db) == 0);  /* and nothing that a snapshot or a write needs is held meanwhile */
+    jr_serial_lock(L.db);
+    jr_serial_unlock(L.db);
+    if (depose)
+        eng_leader_depose(L.db);
+    else
+        eng_leader_commit(L.db, ld_last(L.db));
+    pthread_join(s.th, NULL);
+    CHECK(s.rc == (depose ? TSDB_ERR_INDETERMINATE : 0));
+    if (s.rc != 0 && !depose)
+        fprintf(stderr, "salvage: %d, %s\n", s.rc, s.why);
+    CHECK(s.why[0] == '\0'); /* empty: the server's own "outcome unknown" is what the operator reads */
+    CHECK(s.restored == (backup ? 1u : 0u) && s.dropped == (backup ? 1u : 2u));
+    CHECK(eng_check(L.db) == 0);
+    if (!depose)
+        CHECK(backup ? holds(L.db, L.s[0], 0, 0, 500, 1.0f) : holds(L.db, L.s[0], 0, 0, 0, 0.0f));
+    atomic_store(&L.x.held, false);
+    lclose(&L);
+}
+static void test_salvage(void)
+{
+    salvage_one(false, false);
+    salvage_one(false, true);
+    salvage_one(true, false);
+    salvage_one(true, true);
+    printf("  salvage: below min_isr the work is done, nothing is held and the operator waits for the answer\n");
+}
+
 static void alarm_exit(int sig)
 {
     (void)sig;
@@ -2225,6 +2494,10 @@ int main(int argc, char **argv)
         setenv("TSDB_PPOS_MUTANT", v, 1);
     } else if (!strcmp(mutant, "jrbarge")) {
         eng_test_mutant = MUT_JR_BARGE; /* jr_serial a plain mutex again: ticket must fail */
+    } else if (!strcmp(mutant, "salvageanswer")) {
+        eng_test_mutant = MUT_LEADER_SALVAGE_ANSWER; /* a salvage answered at the commit point: salvage must fail */
+    } else if (!strcmp(mutant, "leaderkeptunpub")) {
+        eng_test_mutant = MUT_LEADER_KEPT_UNPUB; /* RSTATE.kept ignores unpublished COLD/COMMIT: coldkept must fail */
     } else if (strcmp(mutant, "none")) {
         int m = eccold_mutant_parse(mutant);
         if (m < 0) {
@@ -2261,7 +2534,8 @@ int main(int argc, char **argv)
                  {"drop", test_drop},     {"indexfail", test_indexfail}, {"ymerging", test_ymerging},
                  {"swappower", test_swappower}, {"toomany", test_toomany}, {"turns", test_turns},
                  {"ticket", test_ticket}, {"jrpair", test_jrpair}, {"degraded", test_degraded},
-                 {"ybelow", test_ybelow}};
+                 {"ybelow", test_ybelow}, {"salvage", test_salvage},
+                 {"coldkept", test_coldkept}, {"coldsyncfail", test_coldsyncfail}};
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
         if (!only || !strcmp(only, cases[i].name))
             cases[i].fn();

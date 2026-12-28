@@ -13,12 +13,12 @@ B=${B:-build}
 mode=${1:-quick}
 
 # Active planted mutants present in server/place.c, server/pout.c, server/balance.c, and tests/sim_place.c:
-#   place.c   (r9-plan, r9-return): orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive takebackwhole partialdelnow
+#   place.c   (r9-plan, r9-return): orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive takebackwhole partialdelnow deadtarget faulttarget badagain
 #   place.c   (r13-place, r13-sim): loghdd mixstripe placefull usechange
-#   pout.c    (r9-out):             noguard guardunbounded holdignored openingunbounded failstopslow
+#   pout.c    (r9-out):             noguard guardunbounded holdignored openingunbounded failstopslow targetkept
 #   balance.c (r9-balance):         balanceunbounded
 #   sim_place (r9-sim):             deleteunmarked belowk
-mutants_active="orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive noguard guardunbounded holdignored openingunbounded failstopslow deleteunmarked belowk takebackwhole partialdelnow balanceunbounded"
+mutants_active="orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive noguard guardunbounded holdignored openingunbounded failstopslow deleteunmarked belowk takebackwhole partialdelnow balanceunbounded targetkept deadtarget faulttarget badagain"
 mutants_classes="loghdd mixstripe placefull usechange twoperserver"
 
 PLACE_MUTANT_SEEDS=${PLACE_MUTANT_SEEDS:-2000}
@@ -53,6 +53,10 @@ case $mode in
     belowk)           pat='below k=[0-9]+ readable positions' ;;
     takebackwhole)    pat='STRIPE_SET took back WHOLE UP position' ;;
     partialdelnow)    pat='chunk deleted (without committed MK_GC|before current holder reported whole)' ;;
+    targetkept)       pat='(DOWN member .* not marked OUT at rebuild_after_s|mass-OUT guard held member .* past bound|not marked OUT at failstop_out_s)' ;;
+    deadtarget)       pat='still moves to node [0-9]+, which is out of the cluster' ;;
+    faulttarget)      pat='still moves to node [0-9]+, where its copy has failed' ;;
+    badagain)         pat='REPLICA_ADD of vol [0-9]+ to node [0-9]+, where its copy failed' ;;
     balanceunbounded) pat='exceeded 25% plan cap' ;;
     loghdd)           pat='(R13 log capability/class|HDD-only node|from fast node .* to HDD-only)' ;;
     mixstripe)        pat='(mixed disk classes|across disk classes)' ;;
@@ -85,6 +89,18 @@ run_class_mutants() {
     }
 }
 
+# The rare part of the coverage floor (sim_place.c): over all the seeds of the outputs on stdin, at least one cancelled log
+# move whose new copy had failed on a live server (the third number of lcan=). One process of a soak may see none.
+need_rare() {
+    awk -v what="$1" '
+        match($0, /lcan=[0-9]+\/[0-9]+\/[0-9]+/) { split(substr($0, RSTART + 5, RLENGTH - 5), a, "/"); n += a[3]; seen++ }
+        END {
+            if (!seen) { print "sim_place.sh: no lcan= in the output of " what > "/dev/stderr"; exit 1 }
+            if (!n) { print "sim_place.sh: " what ": no cancelled move whose new copy had failed (coverage floor)" \
+                          > "/dev/stderr"; exit 1 }
+        }'
+}
+
 run_parallel_batch() {
     local extra_flag=$1 seeds=$2 jobs=$3 first=$4
     local chunk=$(( (seeds + jobs - 1) / jobs ))
@@ -105,6 +121,7 @@ run_parallel_batch() {
     done
     for p in $(jobs -p); do wait "$p" || rc=1; done
     cat "$dir"/*.log
+    [ "$seeds" -lt 1000 ] || cat "$dir"/*.log | need_rare "$seeds seeds from $first" || rc=1
     rm -rf "$dir"
     trap - EXIT INT TERM
     return "$rc"
@@ -112,8 +129,11 @@ run_parallel_batch() {
 
 case $mode in
 quick)
-    "$B"/sim_place --seeds 200 || exit 1
-    "$B"/sim_place --classes --seeds 200 || exit 1
+    for c in "" --classes; do
+        out=$("$B"/sim_place $c --seeds 200) || { echo "$out"; exit 1; }
+        echo "$out"
+        need_rare "sim_place $c --seeds 200" <<< "$out" || exit 1
+    done
     # Regression seeds past the first 200: a delayed STRIPE_WHOLE committed after an m+1 fault took its new holder
     # down (the volume below k by the faults; allow_below_k at the commit). Each must still take that path
     # (wdead > 0): a change to the simulator moves its random stream, and a seed that no longer reaches the path

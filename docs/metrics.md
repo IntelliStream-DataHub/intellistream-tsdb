@@ -67,6 +67,8 @@ directory) and `path`.
 | `tsdb_inserted_rows_total` | counter | rows in successful insert requests |
 | `tsdb_multi_series_total` | counter | series answered by many-series requests (QUERY_MULTI, `op="query_multi"` in the request counters) |
 | `tsdb_multi_deferred_total` | counter | series of such requests too large to hold ahead of their turn, run again at it (streaming); a high rate next to `tsdb_multi_series_total` means the requests are mostly large series |
+| `tsdb_feed_streams` | gauge | change feed streams (FEED_SUBSCRIBE) being served; one more than `--feed-streams` is refused |
+| `tsdb_feed_events_total`, `tsdb_feed_rows_total` | counter | change feed events sent to subscribers, and the rows in them |
 | `tsdb_latest_series_total{volume,path,how}` | counter | series QUERY_LATEST (and `tsdb_latest`) answered, per volume: `how="table"` from the latest table, `how="search"` by a search of the parts. A high `search` share means entries still unknown (see `tsdb_latest_unknown`), `WITH_NULLS` or as-of requests, or a volume the budget capped |
 | `tsdb_latest_floor_reads_total{volume,path}` | counter | table entries read as unknown below a `tsdb_drop_before` floor (answered by a search) |
 | `tsdb_latest_fills_total{volume,path,result}` | counter | the warmer's batches: `stored`, or `refused` (a write section ran after its cut; the next round tries again) |

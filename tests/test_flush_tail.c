@@ -69,6 +69,28 @@ static long rss(void)
 }
 #endif
 
+/* 1 if the kernel may not use huge pages for the mapping at p ("nh" in its VmFlags), 0 if it may, -1 if this machine
+ * cannot say (macOS, a kernel without transparent huge pages) */
+static int small_pages_only(const void *p)
+{
+    if (access("/sys/kernel/mm/transparent_hugepage/enabled", F_OK) != 0)
+        return -1;
+    FILE *f = fopen("/proc/self/smaps", "r");
+    if (!f)
+        return -1;
+    char l[1024];
+    int in = 0, r = -1;
+    while (fgets(l, sizeof l, f)) {
+        unsigned long a, b;
+        if (sscanf(l, "%lx-%lx ", &a, &b) == 2)
+            in = (uintptr_t)p >= a && (uintptr_t)p < b;
+        else if (in && !strncmp(l, "VmFlags:", 8))
+            r = strstr(l, " nh") != NULL;
+    }
+    fclose(f);
+    return r;
+}
+
 static void add(memtable *m, uint32_t id, int64_t ts, double x)
 {
     uint64_t slot;
@@ -111,6 +133,9 @@ static void test_series_array(void)
     CHECK(mt_collect(m, 2000000, 8, INT64_MIN, INT64_MAX, UINT64_MAX, TS_MODE_DUP, &r) == 0 && r.n == 0);
     mem_run_free(&r);
     CHECK(!rss_ok || rss() - r0 < (8l << 20));
+    /* Where huge pages are "always", staying off them has to be asked for; the flag shows it on every machine, the sizes
+     * below only on such a one. It holds after the growth by mremap as well. */
+    CHECK(small_pages_only(m->s) != 0);
     /* Sparse high-id writes across a ~134 MiB array (64 ids spaced 2 MiB apart in mt_series):
      * mt->s must stay on 4 KiB pages (never MADV_HUGEPAGE), so sparse writes do not blow up RSS by 512x. */
     uint32_t stride = (uint32_t)(((size_t)2 << 20) / sizeof(mt_series)) + 1;

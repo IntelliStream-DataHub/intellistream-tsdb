@@ -18,6 +18,9 @@
  *   halt      an engine halted (a volume reopen) during a slow encode: the settle is abandoned before eng_halt returns
  *   threads   8 writers (appends, large inserts, deletes, replaces), merges, a drop and settles at once
  *   crash     TSDB_SETTLE_CRASH_AT after-put and after-ec-tmp, then power loss (crashfs) at every step
+ *   oldsettled  settled_<P>.part files of older parts, beside P.part or beside the parts that a merge makes P.part of: they
+ *             go when P.part settles; a drop that beat a settle whose intent a kill left holds (mutant oldsettled: its rows
+ *             are back, or no open works any more)
  *   gcpaths   every failure after the put (src/settle.h SETTLE_FAIL_*, src/ecswap.h ECSWAP_FAIL_*, a drop inside the
  *             swap): each failed object goes to r7-gc once, a gc round leaves exactly the listed objects in the
  *             stores, the key settles again, the rows equal the oracle's, a reopen's sweep finds nothing
@@ -25,6 +28,8 @@
  *             intent write whose name another sync made durable (intentio), after a failed discard sync (syncfail):
  *             an intent that rolls forward finds whole objects, nothing is left behind; a drop of two parts (its
  *             intent durable) is finished at the open and its retired .ec parts collected, one of one part is not
+ *   rebackoff the settle thread's re-encodes under failures: UNAVAILABLE is asked again after seconds, the wait doubling
+ *             to its cap and starting over after a success; CORRUPT waits the hour
  *   coldops   two volumes with recording ops and a provider (2, 3): settle by call and by the thread, a cold read, the
  *             gc's deletes and a reopen's sweep of volume 1 each go through volume 1's ops at its provider's epoch;
  *             provider 0 or ops not writable: nothing put or deleted; a failed attach keeps the registry's entry
@@ -32,8 +37,8 @@
  * Mutants (--mutant NAME, src/settle.h; each must fail it): ecrankdown (basic), settlenocheck (corrupt), settletwopass
  * (flip), settlebusy (policy), coarsewhole (coarse); gcskipput gcskipindex gcskipopen gcskipelse gcskipswap
  * gcskipdiscard gccommitted gcdouble (gcpaths), gcearly nullnosync syncfailgo (gcpower), nohaltstop (halt),
- * backoffhour (backoff). Usage: test_settle [--quick] [--case NAME]
- * [--mutant NAME] [SCRATCH]
+ * backoffhour (backoff), reencodehour reencodenoforget (rebackoff), oldsettled (oldsettled, reencode), oldnosync
+ * (reencode). Usage: test_settle [--quick] [--case NAME] [--mutant NAME] [SCRATCH]
  */
 #include "internal.h"
 #include "chunk.h"
@@ -1387,6 +1392,7 @@ static void copy_base(const char *what, where *w)
 }
 
 static int child_gcpower(const where *w);
+static int child_olddrop(const where *w);
 static int child_settle(const char *root)
 {
     where w;
@@ -1397,6 +1403,8 @@ static int child_settle(const char *root)
     const char *kind = getenv("TSDB_TEST_SETTLE_CHILD");
     if (kind && !strcmp(kind, "gcpower"))
         return child_gcpower(&w);
+    if (kind && !strcmp(kind, "olddrop"))
+        return child_olddrop(&w);
     tier_env(&w, QUIET_GRACE, 86400, 0);
     eopts e = {.merge_threads = 0, .classes = 0};
     tdb d;
@@ -1650,6 +1658,112 @@ static void gc_drop_hook(eng *db)
     CHECK(pthread_create(&t, NULL, gc_drop_run, NULL) == 0);
     CHECK(pthread_join(t, &ret) == 0);
     CHECK((intptr_t)ret == 0);
+}
+
+/* ------------------------------------------------------------ a settled_ file of an older part */
+
+/* Key 0 is dropped, acknowledged, while its swap waits (as above), and the process dies before the swap takes its intent
+ * back. No lifetime: the dropped parts' files are gone. */
+static void olddrop_hook(eng *db)
+{
+    gc_drop_hook(db);
+    _exit(failures ? 5 : 99);
+}
+
+static int child_olddrop(const where *w)
+{
+    tier_env(w, QUIET_GRACE, 86400, 0);
+    eopts e = {.merge_threads = 0, .classes = 0, .lifetime_s = -1};
+    tdb d;
+    if (t_open(w, &e, &d) != 0)
+        return 3;
+    gc_drop_db = d.db;
+    ec_swap_hook = olddrop_hook;
+    (void)settle_key(d.db, 0, NULL);
+    return 4; /* the hook did not run */
+}
+
+/* The files settled_<P>.part of older parts with the name of a P.part that settles now (src/ecswap.c
+ * ecswap_settled_clear_locked says where they come from). The recovery of a settle takes a settled_ name for a rename of the
+ * swap whose intent it reads. So with such files there a swap that a drop had beaten, cut before its intent was taken back,
+ * was rolled forward at the next open: the .ec parts got their names, and the rows of the acknowledged drop were back. With
+ * such a file for some of the parts alone it read as damage, and no open of the volume worked any more. `nold`: for how many
+ * of the key's two parts there is one. `merged`: the file has the name of the part that a merge makes of the two after the
+ * open, so nothing at the open tells that it is in the way. */
+static void olddrop_run(int nold, bool merged)
+{
+    where w;
+    fresh("oldsettled", &w);
+    tier_env(&w, QUIET_GRACE, 86400, 0);
+    eopts e = {.merge_threads = 0, .classes = 0, .lifetime_s = -1};
+    tdb d;
+    CHECK(t_open(&w, &e, &d) == 0);
+    if (!d.db)
+        return;
+    uint32_t s;
+    CHECK(eng_series(d.db, "s", TSDB_FLOAT32, &s) == 0);
+    two_parts(d.db, s, 1);
+    const acc rest = digest(d.db, "s"); /* without key 0 */
+    two_parts(d.db, s, 0);
+    const acc whole = digest(d.db, "s");
+    part *p[4];
+    CHECK(key_parts(d.db, 0, p, 4) == 2);
+    char cmd[2][4 * PATH_MAX], old[2][PATH_MAX + 128], what[64];
+    snprintf(what, sizeof what, "%d of %d%s", nold, merged ? 1 : 2, merged ? ", merged" : "");
+    for (int i = 0; i < nold; i++) {
+        if (merged)
+            snprintf(old[i], sizeof old[i], "%s/settled_p0_%" PRIu64 "_%" PRIu64 "_1.part", w.db, p[0]->min_block,
+                     p[1]->max_block);
+        else
+            snprintf(old[i], sizeof old[i], "%s/settled_%s", w.db, p[i]->name);
+        snprintf(cmd[i], sizeof cmd[i], "cp '%s/%s' '%s'", w.db, p[1 - i]->name, old[i]); /* any part's content */
+    }
+    unref_all(p, 2);
+    CHECK(t_close(&d) == 0);
+
+    /* the drop that beat the swap */
+    for (int i = 0; i < nold; i++)
+        CHECK(system(cmd[i]) == 0);
+    if (merged) {
+        CHECK(t_open(&w, &e, &d) == 0 && eng_optimize(d.db) == 0);
+        CHECK(key_parts(d.db, 0, p, 4) == 1 && !strcmp(p[0]->name, strrchr(old[0], '/') + 1 + strlen("settled_")));
+        unref_all(p, 1);
+        CHECK(same(digest(d.db, "s"), whole) && t_close(&d) == 0);
+    }
+    setenv("TSDB_TEST_SETTLE_CHILD", "olddrop", 1);
+    CHECK(run_child(&w, NULL, -1, 0) == 99);
+    unsetenv("TSDB_TEST_SETTLE_CHILD");
+    CHECK(count_names(w.db, "txn_", ".intent") == 1 && count_names(w.db, "tmp_", ".ec") == (merged ? 1 : 2));
+    CHECK(count_names(w.db, "p0_", ".part") == 0);
+    for (int i = 0; i < nold; i++)
+        CHECK(eng_test_mutant != MUT_NONE || access(old[i], F_OK) != 0);
+    tier_env(&w, QUIET_GRACE, 86400, 0);
+    int rc = t_open(&w, &e, &d);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL old settled_ files (%s): THE OPEN FAILS after the drop: %d\n", what, rc);
+        failures++;
+        return;
+    }
+    const acc got = digest(d.db, "s");
+    if (!same(got, rest)) {
+        fprintf(stderr, "FAIL old settled_ files (%s): DROPPED ROWS BACK: %zu rows after the drop, not %zu\n", what, got.n,
+                rest.n);
+        failures++;
+    }
+    CHECK(count_names(w.db, "tmp_", ".ec") == 0 && count_names(w.db, "txn_", ".intent") == 0);
+    CHECK(settle_key(d.db, 1, NULL) == 0 && same(digest(d.db, "s"), got)); /* and the volume settles on */
+    CHECK(t_close(&d) == 0);
+}
+
+static void oldsettled_case(void)
+{
+    int f0 = failures;
+    olddrop_run(2, false);
+    olddrop_run(1, false);
+    olddrop_run(1, true);
+    if (failures == f0)
+        printf("  settled_ files of older parts go when a part of their name settles; a drop that beat the settle holds although "
+               "the settle's intent stayed\n");
 }
 
 /* One failure path on key `key`: settle it with the failure planted, expect rc; the failed objects' chunks must be in
@@ -2270,6 +2384,86 @@ out:
            "provider's epoch; provider 0 or not writable: nothing put or deleted; a failed attach keeps the entry\n");
 }
 
+/* A stripe member that never answers a put: it waits until the thread's work is given up (as the chunk server's client
+ * does), or, with a planted bug, until its own timeout. */
+static atomic_int hang_entered, hang_given_up, hang_timed_out;
+static int r_put_hang(void *ctx, const uint8_t oid[16], const chunk_geom *g, uint64_t epoch, const chunk_put_src *src,
+                      uint64_t *sums)
+{
+    (void)ctx, (void)oid, (void)g, (void)epoch, (void)src, (void)sums;
+    atomic_fetch_add(&hang_entered, 1);
+    for (int i = 0; i < 1000; i++) {
+        if (eng_abandoned()) {
+            atomic_fetch_add(&hang_given_up, 1);
+            return TSDB_ERR_UNAVAILABLE;
+        }
+        sleep_ms(10);
+    }
+    atomic_fetch_add(&hang_timed_out, 1);
+    return TSDB_ERR_UNAVAILABLE;
+}
+
+/* A stop of the engine ends the put that its settle waits in: a close (a deposed leader's, before it can be a replica)
+ * waits for the settle, and a stripe member that is dead or hangs held it for the put's whole timeout of 30 s
+ * (mutant putnogiveup). Nothing was swapped, so the engine's next open has every row in its parts. */
+static void putstop_case(void)
+{
+    where w;
+    fresh("putstop", &w);
+    tier_env(&w, 3600, 86400, 0);
+    atomic_store(&NOW, 1000);
+    atomic_store(&ecgc_test_manual, true);
+    REC = coldops_dir;
+    REC.name = "hang", REC.put_stream = r_put_hang, REC.obj_open = r_open, REC.del = r_del, REC.list_names = r_list;
+    REC.owner = r_owner, REC.see_epoch = r_see, REC.epoch = r_epoch, REC.writable = r_writable;
+    REC.all_up = r_all_up, REC.ctx_free = r_free;
+    REC.put_stream_pos = NULL, REC.obj_open_pos = NULL, REC.chunk_info = NULL;
+    static rec r;
+    memset(&r, 0, sizeof r);
+    r.want = 2;
+    atomic_store(&PROV[0], 2);
+    atomic_store(&hang_entered, 0), atomic_store(&hang_given_up, 0), atomic_store(&hang_timed_out, 0);
+    eopts e = {.merge_threads = 0, .classes = 0};
+    tsdb_options o;
+    opts_of(&e, &o);
+    tier *t = NULL;
+    eng *db = NULL;
+    CHECK(tier_open(w.db, &o, &t) == 0);
+    if (t)
+        CHECK(rec_open(t, w.db, 0, &r, NULL, &db) == 0);
+    uint32_t s;
+    acc want = {0};
+    if (db) {
+        CHECK(eng_series(db, "s", TSDB_FLOAT32, &s) == 0);
+        two_parts(db, s, 0);
+        want = digest(db, "s");
+        atomic_store(&NOW, 3 * DAY); /* due: the settle thread takes the key */
+        for (int i = 0; i < 2000 && !atomic_load(&hang_entered); i++)
+            sleep_ms(10);
+        CHECK(atomic_load(&hang_entered) >= 1);
+        eng_halt(db);
+        if (!atomic_load(&hang_given_up))
+            fprintf(stderr, "FAIL putstop: the engine's stop waited for the member's timeout\n");
+        CHECK(atomic_load(&hang_given_up) >= 1 && atomic_load(&hang_timed_out) == 0);
+        CHECK(same(digest(db, "s"), want));
+        CHECK(eng_close(db) == 0);
+        db = NULL;
+        CHECK(count_names(w.db, "", ".ec") == 0 && count_names(w.db, "settled_", "") == 0);
+        atomic_store(&NOW, 1000 + 3 * DAY);
+        REC.put_stream = r_put; /* the member answers again: the next open settles the key */
+        CHECK(rec_open(t, w.db, 0, &r, NULL, &db) == 0);
+    }
+    if (db) {
+        CHECK(wait_settled(db, 0, 20000));
+        CHECK(same(digest(db, "s"), want));
+        CHECK(eng_close(db) == 0);
+    }
+    if (t)
+        tier_put(t);
+    atomic_store(&ecgc_test_manual, false);
+    printf("  putstop: a stop ends the settle's put that waits for a stripe member; the next open settles the key\n");
+}
+
 /* ------------------------------------------------------------ R10 re-encode */
 
 static int reencode_key(eng *db, int64_t key, size_t *got)
@@ -2458,7 +2652,9 @@ static int child_reencode(const char *root)
     return rc == 0 && crc == 0 ? 0 : 4;
 }
 
-static int run_reencode_child(const where *w, const char *crash_at, int warmup, int seed)
+/* `undo` >= 0: the power loss undoes that one of the directory operations not synced yet and keeps the others (their number
+ * goes to the file `count`); -1: it keeps a random subset. */
+static int run_reencode_child(const where *w, const char *crash_at, int warmup, int seed, int undo, const char *count)
 {
     pid_t pid = fork();
     if (pid == 0) {
@@ -2482,6 +2678,12 @@ static int run_reencode_child(const where *w, const char *crash_at, int warmup, 
             setenv("CRASHFS_AT_EXIT", "1", 1);
             setenv("CRASHFS_TEAR", "1", 1);
             setenv("CRASHFS_SEED", sd, 1);
+            if (undo >= 0) {
+                char u[16];
+                snprintf(u, sizeof u, "%d", undo);
+                setenv("CRASHFS_UNDO_ONE", u, 1);
+                setenv("CRASHFS_UNDO_COUNT", count, 1);
+            }
         }
         int null = open("/dev/null", O_WRONLY);
         if (null >= 0) {
@@ -2495,6 +2697,34 @@ static int run_reencode_child(const where *w, const char *crash_at, int warmup, 
     if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st))
         return -1;
     return WEXITSTATUS(st);
+}
+
+/* A whole intent on disk, the young part it settles still under its own name, and settled_<that name> beside it: that file
+ * is an older part's, and recovery would take it for a rename that the swap did. */
+static bool old_copy_under_intent(const where *w, const char *young)
+{
+    char p[2 * PATH_MAX], buf[4096];
+    snprintf(p, sizeof p, "%s/%s", w->db, young);
+    if (access(p, F_OK) != 0)
+        return false;
+    snprintf(p, sizeof p, "%s/settled_%s", w->db, young);
+    if (access(p, F_OK) != 0)
+        return false;
+    bool whole = false;
+    DIR *d = opendir(w->db);
+    for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
+        if (strncmp(e->d_name, "txn_", 4))
+            continue;
+        snprintf(p, sizeof p, "%s/%.*s", w->db, NAME_MAX, e->d_name);
+        FILE *f = fopen(p, "r");
+        size_t n = f ? fread(buf, 1, sizeof buf, f) : 0;
+        if (f)
+            fclose(f);
+        whole |= n > 0 && intent_unseal(buf, n);
+    }
+    if (d)
+        closedir(d);
+    return whole;
 }
 
 static int reencode_reopen_check(const where *w, acc want, const char *what)
@@ -2539,6 +2769,140 @@ static void *bp_waiter(void *arg)
     db_wait_merges(a->db, a->key);
     atomic_store(&a->done, true);
     return NULL;
+}
+
+/* waits until the settle thread's re-encodes failed `want` times in all, and for the round that did to note its wait (it
+ * does at the round's end, before the clock may move); whether they did */
+static bool wait_refused(uint64_t want, int ms)
+{
+    for (int i = 0; i < ms / 10 && atomic_load(&reencode_failed) < want; i++)
+        sleep_ms(10);
+    bool ok = atomic_load(&reencode_failed) == want;
+    if (ok)
+        wait_rounds(1);
+    return ok;
+}
+
+/* n settled objects on key 0 and nothing in the granule cache, made while the re-encodes are paused and the reads work */
+static void rebackoff_objects(tier *t, eng *db, uint32_t s, int from, int n)
+{
+    atomic_store(&settle_reencode_pause, true);
+    wait_rounds(2); /* no re-encode in flight */
+    atomic_store(&seam_read_err, 0);
+    for (int k = from; k < from + n; k++) {
+        write_rows(db, s, k * 2000000, 2000, 1000, k);
+        CHECK(eng_flush(db) == 0);
+        CHECK(settle_key(db, 0, NULL) == 0);
+    }
+    for (int i = 0; i < 500 && eckeep_key_pending(db, 0); i++)
+        sleep_ms(10);
+    CHECK(!eckeep_key_pending(db, 0));
+    part *ps[16];
+    size_t np = key_parts(db, 0, ps, 16);
+    for (size_t i = 0; i < np; i++) {
+        struct ecpart *ep = atomic_load(&ps[i]->ec);
+        if (ep)
+            eccache_forget(t, 0, ep->rec.oid);
+    }
+    unref_all(ps, np);
+}
+
+/* The settle thread's re-encodes under failures. One refused for now (a store or a server away: UNAVAILABLE) is asked
+ * again after ECPOLICY_RETRY_MS, twice as long at each refusal in a row, never longer than ECPOLICY_RETRY_MAX_MS: every
+ * settle meanwhile adds an .ec part to the key, so the hour of a real failure let hundreds pile up after a member had
+ * been away for seconds (reencodehour). A re-encode that succeeds starts the waits over (reencodenoforget). A real
+ * failure (CORRUPT) keeps the hour. */
+static void rebackoff_case(void)
+{
+    where w;
+    fresh("rebackoff", &w);
+    tier_env(&w, QUIET_GRACE, 86400, 0); /* only re-encodes run by themselves */
+    atomic_store(&NOW, 1000);
+    atomic_store(&seam_read_err, 0);
+    SREC = coldops_dir;
+    SREC.name = "srec";
+    SREC.obj_read = s_obj_read;
+    eopts e = {.merge_threads = 0, .classes = 0, .lifetime_s = -1};
+    tsdb_options o;
+    opts_of(&e, &o);
+    tier *t = NULL;
+    eng *db = NULL;
+    atomic_store(&settle_reencode_pause, true);
+    CHECK(tier_open(w.db, &o, &t) == 0);
+    if (t) {
+        tier_attach a = {.ops = &SREC, .make = coldops_dir_make};
+        tier_want_attach(t, 0, &a);
+        CHECK(eng_open(w.db, &o, &db) == 0);
+        tier_want(NULL, 0);
+    }
+    if (db) {
+        uint32_t s = 0;
+        size_t all, ec;
+        CHECK(eng_series(db, "s", TSDB_FLOAT32, &s) == 0);
+        rebackoff_objects(t, db, s, 0, 5); /* one more than ECPOLICY_OBJECTS_MAX_DEFAULT: a re-encode is due */
+        uint64_t f = atomic_load(&reencode_failed);
+        atomic_store(&seam_read_err, TSDB_ERR_UNAVAILABLE);
+        atomic_store(&settle_reencode_pause, false);
+        CHECK(wait_refused(++f, 20000));
+        wait_rounds(5); /* the clock stands: not asked again */
+        CHECK(atomic_load(&reencode_failed) == f);
+        /* seconds later it is; and then only after twice as long */
+        atomic_fetch_add(&NOW, ECPOLICY_RETRY_MS + 1000);
+        if (!wait_refused(++f, 20000)) { /* reencodehour */
+            fprintf(stderr, "FAIL rebackoff: a re-encode refused for now was not asked again after seconds\n");
+            failures++;
+            goto close;
+        }
+        atomic_fetch_add(&NOW, ECPOLICY_RETRY_MS + 1000);
+        wait_rounds(5);
+        CHECK(atomic_load(&reencode_failed) == f);
+        atomic_fetch_add(&NOW, ECPOLICY_RETRY_MS);
+        CHECK(wait_refused(++f, 20000));
+        /* the wait stops growing at the cap: from here every ECPOLICY_RETRY_MAX_MS brings one attempt */
+        for (int i = 0; i < 6; i++) {
+            atomic_fetch_add(&NOW, ECPOLICY_RETRY_MAX_MS + 1000);
+            CHECK(wait_refused(++f, 20000));
+        }
+        key_count(db, 0, &all, &ec);
+        CHECK(all == 5 && ec == 5);
+        /* reads work again: combined at the next attempt */
+        atomic_store(&seam_read_err, 0);
+        atomic_fetch_add(&NOW, ECPOLICY_RETRY_MAX_MS + 1000);
+        CHECK(wait_parts(db, 0, 1, 1, 20000));
+        wait_rounds(2);
+        /* the next refusal of the key starts at the first wait again */
+        rebackoff_objects(t, db, s, 5, 4);
+        f = atomic_load(&reencode_failed);
+        atomic_store(&seam_read_err, TSDB_ERR_UNAVAILABLE);
+        atomic_store(&settle_reencode_pause, false);
+        CHECK(wait_refused(++f, 20000));
+        atomic_fetch_add(&NOW, ECPOLICY_RETRY_MS + 1000);
+        if (!wait_refused(++f, 20000)) { /* reencodenoforget: it went on at the cap */
+            fprintf(stderr, "FAIL rebackoff: the first refusal after a success did not start the waits over\n");
+            failures++;
+            goto close;
+        }
+        /* a real failure waits the hour, past the cap of the refusals */
+        atomic_store(&seam_read_err, TSDB_ERR_CORRUPT);
+        atomic_fetch_add(&NOW, 2 * ECPOLICY_RETRY_MS + 1000);
+        CHECK(wait_refused(++f, 20000));
+        atomic_fetch_add(&NOW, ECPOLICY_RETRY_MAX_MS + 1000);
+        wait_rounds(5);
+        CHECK(atomic_load(&reencode_failed) == f);
+        atomic_store(&seam_read_err, 0);
+        atomic_fetch_add(&NOW, HOUR);
+        CHECK(wait_parts(db, 0, 1, 1, 20000));
+        CHECK(digest(db, "s").n == 9 * 2000);
+    close:
+        atomic_store(&seam_read_err, 0);
+        CHECK(eng_close(db) == 0);
+    }
+    if (t)
+        tier_put(t);
+    atomic_store(&settle_reencode_pause, false);
+    atomic_store(&seam_read_err, 0);
+    printf("  rebackoff: a re-encode refused for now is asked again after seconds, the wait doubling up to its cap, and "
+           "from the start after a success; a failed one (CORRUPT) waits the hour\n");
 }
 
 static void reencode_case(void)
@@ -2726,7 +3090,9 @@ static void reencode_case(void)
         fresh("re-maxbytes", &w);
         tier_env(&w, QUIET_GRACE, 86400, 0);
         atomic_store(&NOW, 1000);
-        eopts e = {.merge_threads = 0, .classes = 0, .lifetime_s = -1};
+        /* 1 byte: no two objects fit together, so the settle thread leaves the five alone until this open is closed (without
+         * a limit it re-encoded them right away where the close came late) */
+        eopts e = {.merge_threads = 0, .classes = 0, .lifetime_s = -1, .max_part_bytes = 1};
         tdb d;
         CHECK(t_open(&w, &e, &d) == 0);
         uint64_t obj_sz = 0;
@@ -3024,7 +3390,8 @@ static void reencode_case(void)
     }
 
     /* 8. Crash points & crashfs power loss at every step of a re-encode swap (2 .ec + 1 .part -> 1 .ec). */
-    if (!quick || !strcmp(mutant, "none")) {
+    const bool old_mutant = !strcmp(mutant, "oldsettled") || !strcmp(mutant, "oldnosync");
+    if (!quick || !strcmp(mutant, "none") || old_mutant) {
         where base, w;
         fresh("re-pbase", &base);
         tier_env(&base, QUIET_GRACE, 86400, 0);
@@ -3046,14 +3413,27 @@ static void reencode_case(void)
             want = digest(d.db, "s");
             CHECK(t_close(&d) == 0);
         }
+        /* an older part's settled_ file under the young part's name (oldsettled_case says why): gone before the intent */
+        char cmd[3 * PATH_MAX + 64], old[NAME_MAX + 1] = "";
+        DIR *dd = opendir(base.db);
+        for (struct dirent *de; dd && (de = readdir(dd)) != NULL;)
+            if (!strncmp(de->d_name, "p0_", 3) && strstr(de->d_name, ".part"))
+                snprintf(old, sizeof old, "%.*s", NAME_MAX - 8, de->d_name);
+        if (dd)
+            closedir(dd);
+        snprintf(cmd, sizeof cmd, "cp '%s/%s' '%s/settled_%s'", base.db, old, base.db, old);
+        CHECK(old[0] && system(cmd) == 0);
         const char *pts[] = {"after-put", "after-ec-tmp", "after-intent", "between-renames:1", "between-renames:2",
                              "between-renames:3", "before-unlink"};
         for (size_t i = 0; i < sizeof pts / sizeof *pts; i++) {
             fresh("re-cp", &w);
-            char cmd[3 * PATH_MAX + 32];
             snprintf(cmd, sizeof cmd, "rm -rf '%s' && cp -a '%s' '%s'", w.root, base.root, w.root);
             CHECK(system(cmd) == 0);
-            CHECK(run_reencode_child(&w, pts[i], -1, 0) == 99);
+            CHECK(run_reencode_child(&w, pts[i], -1, 0, -1, NULL) == 99);
+            if (old_copy_under_intent(&w, old)) {
+                fprintf(stderr, "FAIL re-encode: OLD COPY UNDER THE INTENT: settled_%s at %s\n", old, pts[i]);
+                failures++;
+            }
             int st = reencode_reopen_check(&w, want, pts[i]);
             if (i < 2)
                 CHECK(st == 1); /* before intent: original 2 .ec + 1 .part stay */
@@ -3066,10 +3446,9 @@ static void reencode_case(void)
             for (int k = 0; k < 4000 && !finished; k++)
                 for (int sd = 0; sd < seeds; sd++) {
                     fresh("re-pl", &w);
-                    char cmd[3 * PATH_MAX + 32];
                     snprintf(cmd, sizeof cmd, "rm -rf '%s' && cp -a '%s' '%s'", w.root, base.root, w.root);
                     CHECK(system(cmd) == 0);
-                    int code = run_reencode_child(&w, NULL, k, k * 7 + sd + 1);
+                    int code = run_reencode_child(&w, NULL, k, k * 7 + sd + 1, -1, NULL);
                     CHECK(code == 99 || code == 0);
                     if (code != 99 && code != 0) {
                         k = 1 << 20;
@@ -3085,6 +3464,40 @@ static void reencode_case(void)
                     back += st == 1;
                 }
             CHECK(finished && crashes > 20 && back > 0 && fwd > 0);
+        }
+        /* and each directory operation that is not synced undone alone, the others kept: which steps rely on the order in
+         * which the disk got two of them does not depend on a seed then */
+        if ((!quick || old_mutant) && access(SHIM, R_OK) == 0) {
+            char count[2 * PATH_MAX];
+            int runs = 0, intents = 0, bad = 0;
+            bool finished = false;
+            for (int k = 0; k < 4000 && !finished && bad < 3; k++)
+                for (int u = 0, nu = 1; u < nu && bad < 3; u++) {
+                    fresh("re-undo", &w);
+                    snprintf(count, sizeof count, "%s.count", w.root);
+                    unlink(count);
+                    snprintf(cmd, sizeof cmd, "rm -rf '%s' && cp -a '%s' '%s'", w.root, base.root, w.root);
+                    CHECK(system(cmd) == 0);
+                    int code = run_reencode_child(&w, NULL, k, 1, u, count);
+                    CHECK(code == 99 || code == 0);
+                    finished |= code != 99;
+                    FILE *f = u == 0 && code == 99 ? fopen(count, "r") : NULL;
+                    if (f) {
+                        CHECK(fscanf(f, "%d", &nu) == 1);
+                        fclose(f);
+                    }
+                    runs++;
+                    intents += count_names(w.db, "txn_", ".intent") > 0;
+                    if (old_copy_under_intent(&w, old)) {
+                        fprintf(stderr, "FAIL re-encode: OLD COPY UNDER THE INTENT: settled_%s, power lost before operation "
+                                        "%d, unsynced operation %d undone\n", old, k, u);
+                        failures++;
+                        bad++;
+                    } else if (reencode_reopen_check(&w, want, "reencode power loss, one operation undone") < 0) {
+                        bad++;
+                    }
+                }
+            CHECK(bad || (finished && runs > 20 && intents > 3));
         }
     }
     /* 9. Concurrent eng_reencode + eng_drop_before: drop_settle_locked must wait for p->reencoding before unlocked
@@ -3873,7 +4286,10 @@ int main(int argc, char **argv)
             scratch = argv[i];
         }
     }
-    int m = settle_mutant_parse(mutant);
+    const bool oldsettled = !strcmp(mutant, "oldsettled") || !strcmp(mutant, "oldnosync"); /* a bug of the swap, not of the settle's own table */
+    if (oldsettled)
+        eng_test_mutant = !strcmp(mutant, "oldsettled") ? MUT_SWAP_OLDSETTLED : MUT_SWAP_OLDNOSYNC;
+    int m = oldsettled ? 0 : settle_mutant_parse(mutant);
     if (m < 0) {
         fprintf(stderr, "test_settle: unknown mutant %s\n", mutant);
         return 2;
@@ -3889,7 +4305,7 @@ int main(int argc, char **argv)
     char *slash = strrchr(SELF, '/');
     snprintf(SHIM, sizeof SHIM, "%.*s/libcrashfs.so", slash ? (int)(slash - SELF) : 1, slash ? SELF : ".");
     snprintf(S, sizeof S, "%s", scratch);
-    printf("test_settle%s%s\n", m ? " --mutant " : "", m ? mutant : "");
+    printf("test_settle%s%s\n", m || oldsettled ? " --mutant " : "", m || oldsettled ? mutant : "");
 #define RUN(name) (!only || !strcmp(only, #name) ? name##_case() : (void)0)
     RUN(basic);
     RUN(zc_stripe);
@@ -3907,10 +4323,13 @@ int main(int argc, char **argv)
     RUN(halt);
     RUN(threads);
     RUN(crash);
+    RUN(oldsettled);
     RUN(gcpaths);
     RUN(gcpower);
     RUN(coldops);
+    RUN(putstop);
     RUN(reencode);
+    RUN(rebackoff);
     RUN(r15policy);
     RUN(workers);
 #undef RUN

@@ -847,6 +847,16 @@ int chunksrv_cluster_start_ex2(const char *const *paths, const int *prefs, const
         chunkmove_mutant = m;
         fprintf(stderr, "tsdbd: chunk move MUTANT %s (tests only)\n", lmu);
     }
+    const char *csm = getenv("TSDB_CHUNKSRV_MUTANT");
+    if (csm && *csm) {
+        int m = chunksrv_mutant_parse(csm);
+        if (m < 0) {
+            snprintf(err, errlen, "TSDB_CHUNKSRV_MUTANT=%s is not a planted bug", csm);
+            return -1;
+        }
+        chunksrv_mutant = m;
+        fprintf(stderr, "tsdbd: chunk server MUTANT %s (tests only)\n", csm);
+    }
 #endif
     G.cs = chunksrv_open_ex(paths, prefs, draining, n, err, errlen);
     if (!G.cs)

@@ -502,17 +502,54 @@ static void globs(void)
     printf("  globs: the table of §9, 65,535-byte names, an adversarial pattern, 200,000 random ones\n");
 }
 
-static double ms_since(const struct timespec *t0)
+static double cpu_ms(void)
 {
-    struct timespec t1;
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    return (double)(t1.tv_sec - t0->tv_sec) * 1e3 + (double)(t1.tv_nsec - t0->tv_nsec) / 1e6;
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
+}
+
+/* the least CPU time of three calls of rights_of, whose answer must be `want` */
+static double rights_ms(const user *u, const char *name, size_t len, uint8_t want)
+{
+    double best = 0;
+    for (int i = 0; i < 3; i++) {
+        double t0 = cpu_ms();
+        CHECK(rights_of(u, name, len) == want);
+        double ms = cpu_ms() - t0;
+        if (!i || ms < best)
+            best = ms;
+    }
+    return best;
+}
+
+/* The matcher the bit-parallel one replaced: greedy, back to the last '*' at every mismatch ('?' and '\\' left out). */
+static bool greedy_match(const char *g, size_t gl, const char *s, size_t sl)
+{
+    size_t i = 0, j = 0, star = SIZE_MAX, from = 0;
+    while (i < sl) {
+        if (j < gl && g[j] == '*')
+            star = j++, from = i;
+        else if (j < gl && g[j] == s[i])
+            i++, j++;
+        else if (star != SIZE_MAX)
+            j = star + 1, i = ++from;
+        else
+            return false;
+    }
+    while (j < gl && g[j] == '*')
+        j++;
+    return j == gl;
 }
 
 /* The bit-parallel matcher on globs of one to five words (up to 300 tokens) against the recursive matcher, names
  * made from the glob so that about half match; then review 2's worst case: 64 globs of A24's longest that pass
  * the literal prefix and suffix filters, against the longest names (rights_of took 578 ms on 65,535 bytes with the
- * backtracking matcher). */
+ * backtracking matcher, 13 with this one). What A24 promises is a cost that is linear in the name whatever the shape, so
+ * the check compares CPU times of one build on one machine: the worst name may cost no more than ten times a name of the
+ * same length that no glob gets anywhere on. The bit-parallel run does the same work for both; the greedy matcher, run
+ * beside it on one glob, is two orders of magnitude apart and shows that the measure sees such a matcher. (A bound in
+ * milliseconds failed on a slower CPU under ASan.) */
 static void globs_linear(void)
 {
     unsigned seed = (unsigned)ts_seed("glob linear", 4242);
@@ -578,26 +615,30 @@ static void globs_linear(void)
     memcpy(name, "acme/", 5);
     memset(name + 5, 'a', len - 6);
     name[len - 1] = 'b';
+    char *easy = malloc(len); /* the same prefix and suffix, and nothing in between that a glob's literals take */
+    memcpy(easy, "acme/", 5);
+    memset(easy + 5, 'x', len - 6);
+    easy[len - 1] = easy[32766] = 'b';
     CHECK(user_index_build(u));
-    struct timespec t0;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    CHECK(rights_of(u, name, len) == 0);
-    double ms = ms_since(&t0);
+    double e1 = rights_ms(u, easy, len, 0), ms = rights_ms(u, name, len, 0);
     name[32766] = 'b';
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    CHECK(rights_of(u, name, 32767) == 0);
-    double ms2 = ms_since(&t0);
+    double e2 = rights_ms(u, easy, 32767, 0), ms2 = rights_ms(u, name, 32767, 0);
+    double t0 = cpu_ms();
+    CHECK(!greedy_match(u->g[0].sel, u->g[0].len, easy, 32767));
+    double t1 = cpu_ms();
+    CHECK(!greedy_match(u->g[0].sel, u->g[0].len, name, 32767));
+    double t2 = cpu_ms(), greedy = (t2 - t1) / (t1 - t0);
     memcpy(name + 1000, "c07", 3); /* and one that matches: glob 7 */
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    CHECK(rights_of(u, name, 32767) == R_READ);
-    double ms3 = ms_since(&t0);
-    /* about 13 ms here, 70 under TSan, 106 under ASan; the backtracking matcher took 578 ms on the first */
-    CHECK(ms < 300 && ms2 < 300 && ms3 < 300);
+    double ms3 = rights_ms(u, name, 32767, R_READ);
+    CHECK(ms < 10 * e1 && ms2 < 10 * e2 && ms3 < 10 * e2);
+    CHECK(greedy > 10);
+    free(easy);
     free(name);
     users_close(&us);
     cleanup(dir);
-    printf("  globs: 20,000 random globs of 40-300 tokens against the reference; 64 globs x a 65,535-byte name: %.1f "
-           "ms (32,767 bytes: %.1f ms, a match %.1f ms)\n", ms, ms2, ms3);
+    printf("  globs: 20,000 random globs of 40-300 tokens against the reference; 64 globs x a 65,535-byte name: %.1f ms of "
+           "CPU, %.1f for an easy name (32,767 bytes: %.1f and %.1f, a match %.1f; greedy: %.0f times an easy one)\n",
+           ms, e1, ms2, e2, ms3, greedy);
 }
 
 static void free_grant(user_grant *g) { grant_clear(g); }

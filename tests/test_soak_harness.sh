@@ -247,6 +247,66 @@ echo "$out" | grep -q "FDs drift" || {
 }
 echo "ok: --soak-check-csv caught 2-sample FD tail drift at m=5 ($out)"
 
+echo "=== 4h. --soak-check-csv: a server that takes over a volume, or its lead, needs more, and that is no drift ==="
+# the last column says which roles the server has had (one bit each); $1 its value after the take-over, $2 a leak on top from ts 1140 on
+roles_csv() {
+    echo "ts_s,node,incarnation,age_s,vm_rss_kb,fds,threads,roles"
+    for k in $(seq 0 24); do
+        ts=$((k * 60)); rss=120000 fds=198 thr=362 roles=2
+        if [ "$k" -ge 12 ]; then rss=140000 fds=230 thr=489 roles=$1; fi
+        if [ "$k" -ge 19 ]; then rss=$((rss + $2)); fi
+        echo "$ts,0,1,$ts,$rss,$fds,$thr,$roles"
+    done
+}
+roles_csv 3 0 >"$SCRATCH/roles_gain.csv"
+roles_csv 2 0 >"$SCRATCH/roles_same.csv"
+roles_csv 3 20000 >"$SCRATCH/roles_leak.csv"
+"$BIN" --soak-check-csv "$SCRATCH/roles_gain.csv" || { echo "FAIL: a gained role was called drift" >&2; exit 1; }
+set +e
+out=$("$BIN" --soak-check-csv "$SCRATCH/roles_same.csv" 2>&1); rc=$?
+out2=$("$BIN" --soak-check-csv "$SCRATCH/roles_leak.csv" 2>&1); rc2=$?
+set -e
+if [ "$rc" -ne 1 ] || ! echo "$out" | grep -q "drift on node 0"; then
+    echo "FAIL: the same rise without a new role passed (exit $rc): $out" >&2; exit 1
+fi
+if [ "$rc2" -ne 1 ] || ! echo "$out2" | grep -q "RSS drift on node 0"; then
+    echo "FAIL: a leak after a gained role passed (exit $rc2): $out2" >&2; exit 1
+fi
+echo "ok: --soak-check-csv compares samples with the same roles only"
+
+echo "=== 4i. --soak-check-csv: the slack of a short run has no step ==="
+# an honest 100 s run went from 43.3 to 48.1 MB and failed, where one from 40.9 to 49.1 passed; more than 8 MiB fails at either size
+short_csv() {
+    echo "ts_s,node,incarnation,age_s,vm_rss_kb,fds,threads,roles"
+    for k in $(seq 0 20); do rss=$1; [ "$k" -ge 15 ] && rss=$2; echo "$((k * 5)),0,1,$((k * 5)),$rss,64,12,1"; done
+}
+short_csv 43300 48080 >"$SCRATCH/short_ok.csv"
+short_csv 43300 52000 >"$SCRATCH/short_bad.csv"
+short_csv 90000 100000 >"$SCRATCH/short_big.csv"
+"$BIN" --soak-check-csv "$SCRATCH/short_ok.csv" || { echo "FAIL: 4.8 MB in a short run were called drift" >&2; exit 1; }
+for b in short_bad short_big; do
+    set +e; out=$("$BIN" --soak-check-csv "$SCRATCH/$b.csv" 2>&1); rc=$?; set -e
+    [ "$rc" -eq 1 ] && echo "$out" | grep -q "RSS drift" || { echo "FAIL: $b passed (exit $rc): $out" >&2; exit 1; }
+done
+echo "ok: --soak-check-csv allows a short run 8 MiB or 10%, whichever is more"
+
+echo "=== 4j. --soak-check-csv: a pool of workers that starts in a server's second life only ==="
+# an honest 100 s run failed with 224 threads in the first life and 256 in the second; $1 threads in the second, $2 s between samples
+pool_csv() {
+    echo "ts_s,node,incarnation,age_s,vm_rss_kb,fds,threads,roles"
+    for k in $(seq 0 13); do echo "$((k * $2)),3,1,$((k * $2)),60000,64,224,1"; done # the first half of a run is warm-up
+    for k in $(seq 14 19); do echo "$((k * $2)),3,2,$(((k - 14) * $2)),60000,64,$1,1"; done
+}
+pool_csv 256 5 >"$SCRATCH/pool_ok.csv"
+pool_csv 270 5 >"$SCRATCH/pool_bad.csv"
+pool_csv 256 60 >"$SCRATCH/pool_long.csv"
+"$BIN" --soak-check-csv "$SCRATCH/pool_ok.csv" || { echo "FAIL: 32 threads more in a short run were called drift" >&2; exit 1; }
+for b in pool_bad pool_long; do
+    set +e; out=$("$BIN" --soak-check-csv "$SCRATCH/$b.csv" 2>&1); rc=$?; set -e
+    [ "$rc" -eq 1 ] && echo "$out" | grep -q "Threads drift" || { echo "FAIL: $b passed (exit $rc): $out" >&2; exit 1; }
+done
+echo "ok: --soak-check-csv allows a short run 40 threads or 10%, a long one 10%"
+
 echo "=== 5. --soak-check-csv clean CSV with --soak-mutant leakseries ==="
 set +e
 out=$("$BIN" --soak-check-csv "$CLEAN_CSV" --soak-mutant leakseries 2>&1)
@@ -294,11 +354,12 @@ echo "$out" | grep -q "RSS drift" || {
 echo "ok: live mini-soak caught mutant leakseries (real VmRSS growth)"
 
 echo "=== 8. Mini-soak mutant: noretention ==="
+# the disk's baseline is taken at 10 s (retention 6 s and two partitions), and 2.2 times that in three samples running fails
 NORET_DIR="$SCRATCH/mut-noretention"
 rm -rf "$NORET_DIR"
 mkdir -p "$NORET_DIR"
 set +e
-out=$("$BIN" --dir "$NORET_DIR" --soak-nodes 5 --soak-seconds 22 --soak-sample-s 2 --soak-fault-s 0 --rate 5000 --soak-mutant noretention 2>&1)
+out=$("$BIN" --dir "$NORET_DIR" --soak-nodes 5 --soak-seconds 36 --soak-sample-s 2 --soak-fault-s 0 --rate 5000 --soak-mutant noretention 2>&1)
 rc=$?
 set -e
 if [ "$rc" -eq 0 ]; then
@@ -394,7 +455,8 @@ echo "$out" | grep -q "RSS drift" || {
 echo "ok: the RSS check names a leak with the shims preloaded"
 
 echo "=== 13. honest soaks with a slow read (retention moves under the window) and a slow write (the tick's later calls) ==="
-# slowread: 0.6 s between the cut of the records and the first read, retention 3 s. slowwrite: 2.5 s between a tick's insert
+# slowread: 2.6 s between the cut of the records and the first read, retention 6 s (2.2 s of it are the clock skew that the
+# check allows). slowwrite: 2.5 s between a tick's insert
 # and its bulk insert, delete and replace, which then land below the window the verifier chose. Neither is a fault of tsdb.
 for m in slowread slowwrite,slowread; do
     HONEST_DIR="$SCRATCH/honest-$m"
@@ -470,5 +532,25 @@ if [ "$rc" -ne 0 ] || echo "$out" | grep -q 'LOCAL_FAULT'; then
     exit 1
 fi
 echo "ok: the rebuild fault passes in a soak"
+
+echo "=== 16. a rebuild round whose server lost the volume to a move is void, not a violation, and the next one counts ==="
+# the cluster moves replicas by itself (a server that had been OUT): the round removed the directory of a server that had just
+# handed kvr on, waited 60 s for a refusal that server had no reason to write, and called it a violation (a 900 s soak did)
+MOV_DIR="$SCRATCH/honest-rebuildmoved"
+rm -rf "$MOV_DIR"
+mkdir -p "$MOV_DIR"
+set +e
+out=$("$BIN" --dir "$MOV_DIR" --soak-nodes 5 --soak-seconds 100 --soak-sample-s 5 --soak-fault-s 10 --rate 1000 \
+    --soak-mutant rebuildmoved 2>&1)
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then
+    echo "FAIL: a soak whose rebuild round lost its volume to a move ended with exit $rc: $(echo "$out" | grep -E 'FAIL|LOCAL_FAULT' | head -3)" >&2
+    echo "$out" | tail -n 15 >&2
+    exit 1
+fi
+echo "$out" | grep -q "rebuildmoved: planted" || { echo "FAIL: the move was not planted: $out" >&2; exit 1; }
+[ "$(echo "$out" | grep -c "rebuild: void")" -eq 1 ] || { echo "FAIL: not exactly the planted round was void: $out" >&2; exit 1; }
+echo "ok: a round the cluster made void is counted as void"
 
 echo "test_soak_harness: ALL PASSED"

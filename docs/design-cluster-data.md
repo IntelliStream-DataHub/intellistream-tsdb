@@ -449,6 +449,11 @@ passed. Outcomes (E15): fewer than k good cells because positions are unreachabl
 k good cells present among reachable positions: `TSDB_ERR_CORRUPT` naming the partition and the granule, and a
 repair is scheduled; positions destroyed: lost.
 
+A range on several cells is read as one batch, one request to each server at once (`try_remote_read_parallel`). A batch
+that is not whole by the hedge time is given up and its cells are read again one by one, each of which may then be
+hedged. These second reads are not hedges: the 5% budget does not count them, and `tsdb_chunk_reads_total` shows them as
+ordinary reads. Read-avoid bounds them: after 8 late answers of a server in 10 s it is read around for 30 s.
+
 ### 3.3 The granule cache
 
 Per server, `ec_cache_mb` (10% of RAM by default), keyed by (oid, granule offset), LRU, filled by reads and by
@@ -685,6 +690,50 @@ A log position whose learner has not yet joined the ISR is taken back by cancell
 log_end >= log_start`, carried in `HBS_VOLUMES`, E29). If the member comes back before the metadata committed the
 reassignment, it keeps the position.
 
+**A server that dies while it fills a copy** (0.13.0 left the volume a copy short for ever, Specular's D-16 and D-17). The
+target of a log move goes `OUT` like any other server; the planner spared it, for the move's sake, and with it every
+other volume that had a copy there. Once it is `OUT` or `DESTROYED` and its copy is not in the ISR, `place_cancel_gone`
+cancels the move (an operator's too), and the old member's place is planned again. A copy in the ISR stays: it may hold
+the newest rows. A learner that moves in for nobody (a copy that was reset) counts as a move under way only while its
+server is in the cluster (`rep_filling`); after that it is a lost copy like any other. `test_cluster gonetarget`,
+`test_place`, `test_pout`, `sim_place`; mutants `targetkept deadtarget deadlearner`.
+
+**A reset copy that fails** (Specular's D-42). The same learner can fail on a server that stays up: its new directory
+cannot be made or opened, often on the very disk that made the reset necessary. It reports `LOCAL_FAULT`, and
+`pout_plan` asked for a new home after `failstop_out_s`, but `rep_filling` still counted it as a copy that was on its
+way, and the volume stayed a copy short until an operator reset it again. A learner whose copy has failed for that long is
+now replaced like any copy that has failed. `pout_plan` also leaves a server alone that an operator holds or prepares,
+as the planner's own look at the faults does. `test_cluster resetfault`, `test_place`, `test_pout`; mutant
+`faultlearner`.
+
+**A copy that breaks while it is filled** (Specular's D-37). A copy that fails anywhere else is replaced by a move,
+and a damaged one is reset; both left a copy alone that was itself part of a move, which waited for it to join. A copy
+that has reported `LOCAL_FAULT` for `failstop_out_s` now ends the move like a server that is gone
+(`place_cancel_gone`, reason `META_DOWN_FAULT`), and the old member's place is planned again. A `DAMAGED` one is reset
+by `cheal.c` as if it were no part of a move: the record keeps its `replaces`, and `cmove.c` goes on with the new
+copy. `test_cluster movefault movedamaged`, `test_place`, `sim_place`; mutants `faulttarget healskipmove`.
+
+**Where a copy has failed** (Specular's D-41). Nothing in the record says where the cancelled move failed, so the planner,
+which picks the same server for the same input, took the same one again: one server with a bad directory, and the volume
+stayed a copy short with other servers free, with a new move every few seconds. The Raft leader now remembers the
+pair (volume, server) in `g_bads` (`cmove.c`; the rules are pure functions in `place.c`, so that `sim_place` runs the
+same ones), and gives it to the planner as `place_in.bads`:
+
+- Noted: when a move is cancelled, by the planner or an operator, while its new copy is at `LOCAL_FAULT`; and when a
+  move has taken a volume off a copy that has failed, because the balancer would bring it back there.
+- While another server can take the copy it gets it, whatever else speaks for the failed one, also when it has to finish
+  other copies first (`rebuild_max`). With no other, the same server is tried again after a pause: `failstop_out_s`,
+  doubled for each failure in a row, an hour at most. `node replace OLD NEW` names its server, so only the pause counts.
+- `balance_plan` never picks such a pair, `dev_fast_rebuild_duty` picks as the planner does, and `cmove_start_auto` refuses
+  a pair in its pause. `cluster volume move --to` goes where the operator says. Initial placement needs no rule: the number
+  of a new volume was never used before.
+- Forgotten: when a copy of the volume joins there, when the server restarts (its incarnation), when the volume is
+  gone, and six hours after the last failure. The table has 256 entries, the oldest makes room.
+- It is not in the metadata record: a new Raft leader starts with an empty table and may try each server once more.
+
+STATUS lists the pairs under the moves. `test_cluster badserver`, `test_place`, `sim_place`; mutants `badagain
+balancebad`.
+
 `tsdb cluster node replace OLD NEW` (`server/cnode.c`, `META_OP_NODE_REPLACE` persisting `replaced_by` across Raft
 failover) assigns OLD's positions to NEW directly while holding OLD: filled once, by 1x copy where OLD's chunks are
 readable and by decode otherwise; no headroom on the survivors, no second move. `--cancel` clears `replaced_by` and
@@ -809,7 +858,8 @@ destroyed and the highest known log position whose unsettled writes cannot be ac
   member away past `isr_lag`) a damaged follower may join, one at a time, else the volume would refuse every write
   with nothing able to heal it (cheal needs healthy ISR `>= min_isr`; `test_cluster youngscrub` step 4b). On the Raft
   leader, `server/cheal.c` (`cheal_duty`, D8) heals `DAMAGED` replicas automatically — planned transfer via `ctransfer`
-  if the damaged replica leads, then `REPLICA_RESET` once out of the ISR while healthy non-DAMAGED ISR `>= min_isr`
+  if the damaged replica leads, then `REPLICA_RESET` once out of the ISR while healthy non-DAMAGED ISR `>= min_isr`, also
+  of the copy that a move is filling (but of no other copy while a move runs)
   (setting the old directory aside as `v<N>.lost-<rid>`, never deleted automatically, with 10 min per-volume cooldown
   backing off to 1 h, and exporting `tsdb_cluster_auto_resets_total{why}` and `tsdb_cluster_heal_blocked{volume,why}`).
   Partition-level repair of a damaged young part (design-cluster.md §8.5) remains deferred in favor of D8's whole-replica
@@ -891,7 +941,16 @@ redundancy change is refused, and one already running pauses at its next key unt
   refuses while any position being dropped is active, covered by `mixed_redundancy`, or has unknown/nonzero live objects
   below its `retired_ver` (`stripe_drop_safe`). `META_OP_VOLUME_CONV_CANCEL` (`server/meta.c:3223-3272`) cancels before
   `DROP`; cancelling in `REENCODE` reverts geometry/`min_isr` and persists `mixed_redundancy` until leftover objects in
-  `[mixed_sv_lo .. mixed_sv_hi]` clear.
+  `[mixed_sv_lo .. mixed_sv_hi]` clear. `RECORD` and that cancel change `min_isr` with no new ISR version, epoch or set
+  version, so every member's driver compares `min_isr` itself (`repld_update`) and gives it to the running replication
+  core (`repl_set_min_isr`, on replicas too: any of them may lead next). Up to 0.13.0 the core kept the one the volume
+  was opened with: a volume converted from `min_isr` 3 on three replicas to two refused every write (`test_cluster
+  minisrconv`, mutant `minisrkept`; `test_repl` `min_change`).
+- **Stopping during a conversion** (`conv_stop`, `server/chunkpeer_cluster.c`): a step waits for the commit point with no
+  deadline, and a server's stop joins the worker after the cluster thread. A step has a second to end; then
+  `repld_end_waits` deposes the leaders' engines and its wait answers `INDETERMINATE`. The marker stays in the log, the next
+  leader commits or cuts it, and `credund_duty` sends the work again. Up to 0.13.0 a server hung there when the other
+  servers were stopped too (`test_cluster convstop`, mutant `convstop`).
 - **Raft-leader driver & volume-leader worker** (`server/credund.c:1-852`, `server/chunkpeer_cluster.c:1856-2438`,
   `src/ecgc.c:1545`): `credund_admin` (`CLUSTER_OP_VOLUME_REDUNDANCY = 26`) and `credund_duty` drive the 5 phases on the
   cluster thread and resume cleanly across Raft leader failovers from durable `v->conv`. For `replicas -> ec`,

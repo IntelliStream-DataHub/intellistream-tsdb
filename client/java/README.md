@@ -348,9 +348,69 @@ ValuePoints chart = client.downsample(energy)
         .execute();
 ```
 
+These need a server newer than 0.13.0 (protocol 18):
+
+```java
+Instant start = Instant.ofEpochMilli(t0);
+Instant end = start.plus(Duration.ofDays(1));
+
+// One value every 10 seconds, made from readings that came whenever they came. Null where a reading is
+// missing: before the first one, after the last one, or in a gap of over 5 minutes.
+ValuePoints grid = client.resample(energy)
+        .between(start, end)
+        .every(Duration.ofSeconds(10))
+        .method(ResampleMethod.LINEAR)
+        .maxGap(Duration.ofMinutes(5))
+        .execute();
+
+// The first and last value of every hour: candles, or what a meter counted.
+for (FirstLastBucket b : client.firstLast(energy).between(start, end).every(Duration.ofHours(1)).execute()) {
+    System.out.printf("%s %.2f %.2f%n", Instant.ofEpochMilli(b.bucket().start()), b.first(), b.last());
+}
+
+// Only the readings from 80 up.
+var hot = client.aggregate(energy).between(start, end).every(Duration.ofHours(1))
+        .matching(ValueFilter.atLeast(80)).execute();
+```
+
 Use `.byCalendar(Group.days().inTimeZone("Europe/Oslo"))` or `.atBounds(...)` on `spread(...)` and
 `timeWeightedAverage(...)` for calendar periods or explicit boundaries. The same fluent builders work identically on
 `TsdbClusterClient`.
+
+## Follow every write
+
+`feed` calls your code with every write as it happens. The operator turns the feed on:
+[docs/feed.md](https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/feed.md).
+It blocks, so give it a client of its own.
+
+```java
+Map<Integer, FeedCursor> positions = new HashMap<>();   // per volume; store toBytes() to go on after a restart
+client.feed(FeedOptions.defaults().select(Selector.prefix("plant1.")), ev -> {
+    if (ev.kind() == FeedEvent.Kind.END) {
+        return true;    // this volume stopped with ev.status(); keep the position you have
+    }
+    if (ev.kind() == FeedEvent.Kind.ROWS) {
+        System.out.println(ev.name() + " " + ev.timestamps().length + " rows");
+    }
+    positions.put(ev.cursor().volume(), ev.cursor());
+    return true;    // false stops
+});
+```
+
+Rows can arrive a second time after a restart, so how you store them matters:
+
+- `ev.uniqueTimestamps()` is true: a row replaces the one you have at that time. Rows that come twice do no harm.
+- Otherwise rows add up. Several can share a time, and the rows of a counter are amounts to add. Storing them twice
+  counts them twice, so save the position in the same transaction as the rows.
+
+The first events are the positions of all volumes. After that they come about once a second while they move. Save all of
+them and give them back with `FeedOptions.cursors(...)`:
+
+- With no positions at all, the feed starts at now.
+- When some volumes have a position and one has none, that volume starts at its first event. If the server has removed
+  some of its events by then, the volume ends with `ERR_FEED_GONE`.
+
+`series(...)`, `select(...)` and `volumes(...)` refuse an empty list. Leave them out to follow everything.
 
 ## Value types and nulls
 

@@ -32,6 +32,8 @@
 #   JV_OPENANY=blip:S  the same start sits in D state for S seconds, then pause()s for ever (round 15; VERIFY14: a stall that ended before the wait ran out
 #                  excused the hang as the environment); JV_OPENANY=wdbg-fhang with JV_OPENWHO=follower: the WRITER has a thread in D state for good
 #                  while the follower hangs at open (a writer's stall must not excuse the follower's hang)
+#   JV_NOFAILSTOP=1  a storage failure (eng_fail) does not end the server: it goes on after an EIO on the WAL (the eio nemesis's own check)
+#   JV_CLOCKFATAL=1  a failed store of CLOCK is a fail-stop, which docs/design.md ("Retention") says it never is
 # and runs them through tests/jepsen/rerun.sh:
 #   crash under kill, pause, none, eio and power: exit 1 at the FIRST attempt (no "jepsen-rerun: attempt" line, never 0 or 3), naming the
 #     signal and the server's log;
@@ -245,6 +247,11 @@ sed -i 's/^    case TSDB_OP_INSERT: {$/&\
 sed -i 's/^    int rc = tsdb_open(dir, &o, &db);$/    jv_openfail();\
     jv_openany(dir);\
 &/' "$f"
+r=$tmp/src/retention.c
+sed -i 's/^        int triggered = dom_failwatch(msg, sizeof msg);$/&\
+        if (getenv("JV_NOFAILSTOP")) triggered = 0;/' "$f"
+sed -i 's/if (eng_test_mutant == MUT_CLOCK_FATAL)/if (eng_test_mutant == MUT_CLOCK_FATAL || getenv("JV_CLOCKFATAL"))/' "$r"
+if [ "$(grep -c 'JV_NOFAILSTOP' "$f")" -ne 1 ] || [ "$(grep -c 'JV_CLOCKFATAL' "$r")" -ne 1 ]; then echo "mutant-crash: the hooks did not apply"; rm -rf "$tmp"; exit 1; fi
 if [ "$(grep -c 'jv_every(' "$f")" -ne 11 ] || [ "$(grep -c 'jv_extra();' "$f")" -ne 2 ] || [ "$(grep -c 'jv_openfail();' "$f")" -ne 1 ] || [ "$(grep -c 'jv_openany(dir);' "$f")" -ne 1 ]; then echo "mutant-crash: the hooks did not apply"; rm -rf "$tmp"; exit 1; fi
 (cd "$tmp" && make -j8 build/tsdbd >"$tmp/build.log" 2>&1) || { echo "mutant-crash: build failed"; tail -5 "$tmp/build.log"; rm -rf "$tmp"; exit 1; }
 mut=$tmp/build/tsdbd
@@ -293,6 +300,12 @@ for nem in eio power; do
     run_case "crash-$nem" "$CR" "a server that aborts on every 40th insert, $nem nemesis" JV_CRASH=40 -- --nemesis "$nem" --seconds 12 \
         --crashfs "$crashfs"
 done
+# the eio nemesis's judgement of the file that failed, in both directions: a server that goes on after an EIO on the WAL, and one that stops
+# after an EIO on CLOCK, whose failed store is logged and tried again (it was called a missing fail-stop: a false violation)
+run_case "eio-nostop" "after EIO on .*/wal_[0-9a-f]*.log the server is still running after" "a server that goes on after an EIO on the WAL" \
+    JV_NOFAILSTOP=1 CRASHFS_EIO_ONLY=wal_ -- --nemesis eio --seconds 12 --crashfs "$crashfs"
+run_case "eio-clockstop" "after EIO on .*/CLOCK the server stopped" "a server that stops after an EIO on CLOCK" \
+    JV_CLOCKFATAL=1 CRASHFS_EIO_ONLY=CLOCK -- --nemesis eio --seconds 20 --crashfs "$crashfs"
 # one abort per gate, with a core dump of up to CRASH_MB (512 by default) on the core handler of the machine: the kill
 # nemesis' SIGKILL meets a server that is not a zombie yet. Under kv and under classes the kill nemesis hid it
 # before round 12 (7 of 10 kv kill gates passed VALID at load 125, 3 of 6 quiet; VERIFY11 (A)).

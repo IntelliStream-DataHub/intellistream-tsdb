@@ -2087,8 +2087,8 @@ static int r9_stripe_end_check(void)
         return 0;
     struct view v;
     if (view_get(rl, &v, 5000) != 0) {
-        fprintf(stderr, "jepsen-cluster: FAIL: r9: Raft leader node %d did not answer STATUS for stripe end check\n",
-                rl);
+        fprintf(stderr, "jepsen-cluster: FAIL: r9: Raft leader node %d did not answer STATUS for stripe end check: %s\n",
+                rl, view_err);
         return 1;
     }
     int bad = 0;

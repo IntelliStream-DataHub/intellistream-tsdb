@@ -530,15 +530,19 @@ static int reencode_one(struct renc_pool *p, const struct bks_obj_entry *oe, cha
 
 #ifdef TSDB_TEST_HOOKS
     if (p->cfg.stall_file && p->cfg.stall_file[0] && access(p->cfg.stall_file, F_OK) == 0) {
-        char hit[PATH_MAX + 8];
+        char hit[PATH_MAX + 8], tmp[PATH_MAX + 64];
         snprintf(hit, sizeof hit, "%s.hit", p->cfg.stall_file);
-        int hfd = open(hit, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        snprintf(tmp, sizeof tmp, "%s.hit.tmp.%lu.%lu", p->cfg.stall_file, (unsigned long)getpid(),
+                 (unsigned long)pthread_self());
+        int hfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (hfd >= 0) {
             char msg[160];
             int l = snprintf(msg, sizeof msg, "%" PRId64 " %s\n", p->vm->volume, oe->name);
-            if (l > 0)
-                (void)write_all_fd(hfd, msg, (size_t)l);
-            close(hfd);
+            int ok = (l > 0 && write_all_fd(hfd, msg, (size_t)l) == 0);
+            if (close(hfd) == 0 && ok)
+                (void)rename(tmp, hit);
+            else
+                (void)unlink(tmp);
         }
         fprintf(stderr, "tsdb: TEST: bkrenc volume %" PRId64 " (%s) stalled at %s\n", p->vm->volume, oe->name,
                 p->cfg.stall_file);

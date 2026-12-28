@@ -16,13 +16,14 @@ import time
 import pytest
 
 import tsdb_client
-from tsdb_client import Client, TsdbError, TsdbUnavailable, TsdbMoved, TsdbPartial, TsdbDropped
+from tsdb_client import Client, Pool, TsdbError, TsdbUnavailable, TsdbMoved, TsdbPartial, TsdbDropped
 
 from conftest import TSDBD
 
 WHY_NFS_DOWN = 1
 OP_FLUSH = 8
 OP_INSERT_VALUES = 14
+OP_SERIES_TYPE = 13
 SID = 0x1_0000_0001
 
 
@@ -117,6 +118,20 @@ def test_unavailable_is_retried_after_retry_after(fake):
         seen = f.seen(OP_FLUSH)
         assert len(seen) == 2 and seen[0] == seen[1], "the same request again"
         c.flush()
+
+
+def test_a_filter_whose_series_type_is_not_told(fake):
+    """The filter needs the type here (farfilter.py). Not told, it must not be guessed: on a float series the guess
+    "int64" returned values above the maximum."""
+    f = fake(lambda op, nth: unavailable(5))
+    far = ((1 << 53) + 1, 1 << 70)
+    with Client("127.0.0.1", f.port, retry=0) as c, Pool("127.0.0.1", f.port, 1, retry=0) as p:
+        for call in (lambda: c.query_values(SID, filter=far), lambda: c.query_values_multi([SID], filter=far),
+                     lambda: p.query_values_multi([SID], filter=far)):
+            del f.log[:]
+            with pytest.raises(TsdbUnavailable):
+                call()
+            assert {op for op, _ in f.log} == {OP_SERIES_TYPE}, "the query was sent"
 
 
 def test_the_exception_carries_the_body(fake):

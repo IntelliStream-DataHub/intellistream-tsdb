@@ -499,7 +499,12 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
     }
     if (rq && k == 1) {
         /* Strictly higher max_block ensures out deterministically sorts before and covers src[0] on crash recovery. */
-        uint64_t nb = atomic_fetch_add(&db->next_block, 1);
+        uint64_t nb;
+        int nrc = block_take(db, 1, &nb);
+        if (nrc) {
+            free(cur);
+            return nrc;
+        }
         max_block = nb > max_block ? nb : max_block + 1;
     }
     uint64_t wal_seq = 0, fno_lo = 0, fno_hi = 0;
@@ -1455,6 +1460,13 @@ static bool sum_series_open_locked(eng *db, uint32_t sid, int64_t iv_end, uint64
 #endif
     uint64_t synced = atomic_load(&db->wal_removed_synced);
     uint64_t removed = atomic_load(&db->wal_removed);
+    if (eng_jr(db) && !db->rp) {
+        /* Cluster leaders retain flushed WAL segments on disk for replica catch-up (repl_retain_s); segments durably
+         * recorded in RSTATE.kept and covered by the saved commit floor are never replayed on writer or replica reopen. */
+        uint64_t kept = leader_kept_seq(db);
+        if (kept > synced)
+            synced = kept;
+    }
     if (p_max_wal > synced) {
         *sync_wal |= (p_max_wal <= removed);
         return true;

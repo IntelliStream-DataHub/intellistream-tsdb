@@ -19,6 +19,14 @@
  *   below_start a follower filled by a snapshot (log start and epoch history above 1) skips the records below its log
  *               start that a new leader's catch-up sends from position 1, and still fails on another epoch at a
  *               position it holds (MUT(59): judged them by the history and stopped).
+ *   old_epoch   a replica back with a log of an epoch older than any the leader's history holds (the leader was filled
+ *               by a snapshot): the leader says where its history begins, not "ends at 0" (MUT(68): the replica was to
+ *               cut below its applied end and failed at every restart); the replica keeps the tail it cannot compare,
+ *               does not verify it (MUT(69)), not on an empty append either (MUT(70)), and installs a snapshot. With
+ *               nothing unapplied (idle when it went away) it takes such an append, whose epoch the leader does not
+ *               know, for what it is (MUT(71): it stopped as "the log differs"), and goes on from the log where the
+ *               leader's begins right behind its own.
+ *   log_as_new  which of two logs may replace the other: the last epoch decides, then the end
  *   idle_shrink a member that stops acknowledging leaves the ISR after isr_lag although nothing is written (MUT(40):
  *               only a member behind the log end isr_lag ago went, so an idle volume kept a dead member, and min_isr
  *               never refused), and stays out until it answers again (MUT(67): its last match was enough, so it
@@ -56,6 +64,9 @@
  *               p->rid back, raise match or replay, or revive it (MUT(66)), while delayed/duplicated ACKs of an
  *               earlier learner rid never permanently silence a live instance.
  *   stale_epoch a leader ignores an ACK carrying an older epoch even when its durable end is within r->written (MUT(8)).
+ *   min_change  a lower min_isr lets the answers go that waited for it, at once (MUT(73)), a higher one refuses writes.
+ *   stalled_leader_no_drop  a leader whose own WAL sync is stalled (written > durable) does not evict a heartbeating
+ *               follower caught up to r->durable; once durable advances past it, the lagging follower is evicted.
  */
 #include "repl.h"
 
@@ -317,6 +328,102 @@ static void open_hold(void)
     repl_free(r);
 }
 
+/* CR-3: a member promoted while its log holds an undurable tail (an unstaged COMMIT or COLD marker held at 7, or
+ * unsynced records above durable 6) cuts to its durable end before writing its EPOCH marker so promotion completes. */
+static void promote_unstaged(void)
+{
+    static struct drv d;
+    memset(&d, 0, sizeof d);
+    fill(&d, 1, 10, 1, 1);
+    struct repl_config c = config(1, &d);
+    struct repl_epoch h[1] = {{.epoch = 1, .start = 1}};
+    struct repl_durable du = {.rid = 22, .fence = 1, .floor = 5, .log_end = 10, .hold = 7, .hist = h, .nhist = 1};
+    struct repl *r = repl_open(&c, &du);
+    CHECK(r && !repl_failed(r) && repl_durable_end(r) == 6 && repl_written(r) == 10, "open with hold at 7");
+    struct repl_msg m = meta_msg(1, 2, 1, 0x2, 0);
+    m.meta.rid[1] = 22;
+    repl_recv(r, &m);
+    drain(r, &d, NULL);
+    int trunc_idx = -1, epoch_idx = -1;
+    uint64_t trunc_pos = 0, epoch_pos = 0;
+    for (int i = 0; i < d.nact; i++) {
+        if (d.act[i].type == REPL_A_TRUNCATE && trunc_idx < 0)
+            trunc_idx = (int)i, trunc_pos = d.act[i].pos;
+        if (d.act[i].type == REPL_A_WRITE && d.act[i].src == REPL_SRC_EPOCH && epoch_idx < 0)
+            epoch_idx = (int)i, epoch_pos = d.act[i].rec.pos;
+    }
+    CHECK(trunc_idx >= 0 && trunc_pos == 6 && epoch_idx > trunc_idx && epoch_pos == 7,
+          "lead() did not cut undurable tail before EPOCH (trunc_idx=%d pos=%llu epoch_idx=%d pos=%llu)", trunc_idx,
+          (unsigned long long)trunc_pos, epoch_idx, (unsigned long long)epoch_pos);
+    CHECK(repl_written(r) == 7 && repl_durable_end(r) == 6, "written %llu durable %llu",
+          (unsigned long long)repl_written(r), (unsigned long long)repl_durable_end(r));
+    /* Syncing the EPOCH marker succeeds only if the held tail at 7 was cut; without the cut the hold keeps durable at 6 */
+    repl_synced(r, trunc_idx >= 0 ? 7 : 6);
+    drain(r, &d, NULL);
+    CHECK(repl_durable_end(r) == 7 && repl_commit(r) == 7 && repl_applied(r) == 7,
+          "promotion did not commit EPOCH (durable=%llu commit=%llu applied=%llu)",
+          (unsigned long long)repl_durable_end(r), (unsigned long long)repl_commit(r),
+          (unsigned long long)repl_applied(r));
+    repl_free(r);
+}
+
+/* CR-D-27: repl_last_ack_accepted() reports 1 only when on_ack() actually accepted the ACK (leading, matching epoch,
+ * valid bounds, rid, and monotonic durable end). */
+static void ack_accepted(void)
+{
+    static struct drv d;
+    memset(&d, 0, sizeof d);
+    struct repl_config c = config(0, &d);
+    struct repl_durable du = {.rid = 11};
+    struct repl *r = repl_open(&c, &du);
+    /* Follower (not leading): ACK must not be accepted. */
+    struct repl_msg a = {.type = REPL_M_ACK, .from = 1, .to = 0, .epoch = 1, .durable = 1, .written = 1, .rid = 22};
+    repl_recv(r, &a);
+    CHECK(!repl_last_ack_accepted(r), "follower accepted ACK");
+    drain(r, &d, NULL);
+    /* Promote to lead epoch 2. */
+    struct repl_msg m = meta_msg(0, 2, 0, 0x3, 0);
+    m.meta.rid[0] = 11;
+    m.meta.rid[1] = 22;
+    repl_recv(r, &m);
+    drain(r, &d, NULL);
+    repl_synced(r, 1);
+    drain(r, &d, NULL);
+    uint64_t p2 = 0;
+    CHECK(repl_write(r, 1, &p2) == REPL_OK && p2 == 2, "write pos 2");
+    drain(r, &d, NULL);
+    /* Older epoch ACK while leading epoch 2: rejected. */
+    a = (struct repl_msg){.type = REPL_M_ACK, .from = 1, .to = 0, .epoch = 1, .durable = 2, .written = 2, .rid = 22};
+    repl_recv(r, &a);
+    CHECK(!repl_last_ack_accepted(r), "leader accepted older-epoch ACK");
+    drain(r, &d, NULL);
+    /* Out-of-bounds ACK (written > r->written): rejected. */
+    a = (struct repl_msg){.type = REPL_M_ACK, .from = 1, .to = 0, .epoch = 2, .durable = 5, .written = 5, .rid = 22};
+    repl_recv(r, &a);
+    CHECK(!repl_last_ack_accepted(r), "leader accepted out-of-bounds ACK");
+    drain(r, &d, NULL);
+    /* Valid ACK of epoch 2: accepted. */
+    a = (struct repl_msg){.type = REPL_M_ACK, .from = 1, .to = 0, .epoch = 2, .durable = 2, .written = 2, .rid = 22};
+    repl_recv(r, &a);
+    CHECK(repl_last_ack_accepted(r), "leader rejected valid ACK");
+    drain(r, &d, NULL);
+    /* Stale lower-durable ACK of same rid: rejected. */
+    a = (struct repl_msg){.type = REPL_M_ACK, .from = 1, .to = 0, .epoch = 2, .durable = 1, .written = 1, .rid = 22};
+    repl_recv(r, &a);
+    CHECK(!repl_last_ack_accepted(r), "leader accepted stale lower-durable ACK");
+    drain(r, &d, NULL);
+    /* Non-ACK message resets repl_last_ack_accepted() to 0. */
+    struct repl_msg q = {.type = REPL_M_QUERY, .from = 1, .to = 0, .epoch = 2, .last_epoch = 2, .written = 2, .rid = 22};
+    repl_recv(r, &q);
+    CHECK(!repl_last_ack_accepted(r), "QUERY left ack_ok set");
+    drain(r, &d, NULL);
+    /* Higher epoch ACK deposes and is not accepted. */
+    a = (struct repl_msg){.type = REPL_M_ACK, .from = 1, .to = 0, .epoch = 3, .durable = 2, .written = 2, .rid = 22};
+    repl_recv(r, &a);
+    CHECK(!repl_last_ack_accepted(r) && !repl_is_leader(r), "higher-epoch ACK accepted or did not depose");
+    repl_free(r);
+}
+
 static void cut_applied(void)
 {
     static struct drv d;
@@ -534,6 +641,172 @@ static void below_start(void)
         CHECK(repl_failed(r), "%s of another epoch at the log start was accepted", k ? "a prev_pos" : "a record");
         repl_free(r);
     }
+}
+
+/* Which of two logs may replace the other (repl_log_as_new, asked before a snapshot replaces the log of a replica that
+ * has stopped): the last epoch decides, the length only within one epoch. */
+static void log_as_new(void)
+{
+    static const struct {
+        uint64_t epoch, end, than_epoch, than_end;
+        int as_new;
+        const char *what;
+    } t[] = {
+        {3, 52, 3, 53, 0, "a copy one record short of an acknowledged one, in the same epoch"},
+        {3, 53, 3, 53, 1, "a copy that ends where the log does"},
+        {3, 54, 3, 53, 1, "a longer copy of the same epoch"},
+        {4, 54, 3, 90, 1, "a shorter copy of a later epoch: the longer log's tail was never committed"},
+        {2, 90, 3, 53, 0, "a longer copy of an older epoch: it may lack what the later epoch wrote"},
+        {1, 1, 0, 0, 1, "any copy against an empty log"},
+        {0, 0, 0, 0, 1, "an empty copy against an empty log"},
+    };
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++)
+        CHECK(!repl_log_as_new(t[i].epoch, t[i].end, t[i].than_epoch, t[i].than_end) == !t[i].as_new,
+              "%s is %s", t[i].what, t[i].as_new ? "refused" : "taken");
+}
+
+/* A replica that was away while the rest went through epochs 3 and 4 and through a snapshot: the leader's log starts at
+ * 1001, and its epoch history at 900 (epoch 3), the entry that covers the log start. The replica has 1..60 of epoch 1,
+ * 50 of them applied. The leader knows no epoch as old as 1, which says nothing against 1..60. */
+static void old_epoch(void)
+{
+    /* The leader's side: what it answers. */
+    static struct drv ld;
+    memset(&ld, 0, sizeof ld);
+    fill(&ld, 1001, 1010, 4, 1);
+    ld.start = 1001;
+    struct repl_epoch lh[2] = {{.epoch = 3, .start = 900}, {.epoch = 4, .start = 950}};
+    struct repl_config lc = config(0, &ld);
+    struct repl_durable ldu = {.rid = 11, .fence = 4, .floor = 1010, .log_start = 1001, .log_end = 1010, .hist = lh,
+                               .nhist = 2};
+    struct repl *l = repl_open(&lc, &ldu);
+    CHECK(l && !repl_failed(l), "the leader did not open");
+    struct repl_msg m = meta_msg(0, 5, 0, 0x1, 0);
+    repl_recv(l, &m);
+    drain(l, &ld, NULL);
+    repl_synced(l, repl_written(l));
+    drain(l, &ld, NULL);
+    CHECK(repl_is_leader(l), "not leader");
+    struct repl_msg q = {.type = REPL_M_QUERY, .from = 1, .to = 0, .epoch = 5, .leader = -1, .last_epoch = 1,
+                         .written = 60, .end = 1};
+    repl_recv(l, &q);
+    drain(l, &ld, NULL);
+    const struct repl_action *s = find_act(&ld, REPL_A_SEND, REPL_M_ANSWER);
+    CHECK(s && s->msg.last_epoch == 0 && s->msg.written == 899,
+          "the leader answered epoch %" PRIu64 " to %" PRIu64 ", not that its history begins at 900",
+          s ? s->msg.last_epoch : 0, s ? s->msg.written : 0);
+    struct repl_msg an = s->msg;
+
+    /* The replica's side: it follows, keeps its log, and acknowledges only what is applied. */
+    static struct drv fd;
+    struct repl *f = follower(&fd, 60, 50, 1, 0);
+    CHECK(f && !repl_failed(f), "the replica did not open");
+    m = meta_msg(1, 5, 0, 0x1, 0);
+    repl_recv(f, &m);
+    drain(f, &fd, NULL);
+    s = find_act(&fd, REPL_A_SEND, REPL_M_QUERY);
+    CHECK(s && s->msg.last_epoch == 1 && s->msg.written == 60, "no question to the leader of epoch 5");
+    an.end = s->msg.end;
+    repl_recv(f, &an);
+    drain(f, &fd, NULL);
+    CHECK(!repl_failed(f), "the replica failed on the answer of a leader whose history begins above its log");
+    CHECK(repl_written(f) == 60 && !find_act(&fd, REPL_A_TRUNCATE, 0), "it cut records nobody compared (to %" PRIu64 ")",
+          repl_written(f));
+    s = find_act(&fd, REPL_A_SEND, REPL_M_ACK);
+    CHECK(s && s->msg.written == 50 && s->msg.durable == 50 && s->msg.resync,
+          "it acknowledged %" PRIu64 " as the leader's (applied: 50)", s ? s->msg.written : 0);
+    struct repl_msg k = s->msg;
+
+    /* An empty append at the applied end (the driver's probe of a full replica) carries a commit point far above: the
+     * tail 51..60 must not be applied on the strength of it. */
+    struct repl_msg hb = {.type = REPL_M_APPEND, .from = 0, .to = 1, .epoch = 5, .leader = 0, .prev_pos = 50,
+                          .prev_epoch = 1, .commit = 1010};
+    repl_recv(f, &hb);
+    drain(f, &fd, NULL);
+    CHECK(!repl_failed(f) && repl_applied(f) == 50, "an empty append made the unverified tail good: applied %" PRIu64,
+          repl_applied(f));
+    s = find_act(&fd, REPL_A_SEND, REPL_M_ACK);
+    CHECK(s && s->msg.written == 50 && s->msg.resync, "no ACK of 50 for the empty append");
+
+    /* The leader's log no longer has 51: its notice makes the replica ask for the snapshot, wanted at the leader's
+     * commit point. */
+    repl_recv(l, &k);
+    drain(l, &ld, NULL);
+    s = find_act(&ld, REPL_A_SEND, REPL_M_SNAPSHOT);
+    CHECK(s && s->msg.to == 1, "no snapshot notice for the replica");
+    struct repl_msg sn = s->msg;
+    repl_recv(f, &sn);
+    drain(f, &fd, NULL);
+    CHECK(find_act(&fd, REPL_A_SNAPSHOT, 0) && repl_snapshot_wanted(f, 1010), "the replica asked for no snapshot");
+
+    /* A leader that sends 51 although its history begins above it has a hole there: never taken on trust. */
+    struct repl_rec rec = {.pos = 51, .epoch = 1, .n = 1};
+    hb.nrec = 1;
+    hb.rec = &rec;
+    repl_recv(f, &hb);
+    drain(f, &fd, &hb);
+    CHECK(repl_failed(f), "a record below the leader's history was taken");
+    repl_free(f);
+
+    /* The leader's history begins at 41, inside this log: 41..60 are of an epoch it replaced. With 30 applied the
+     * replica cuts to 40, asks again and stands at 30; with 50 applied that is damage, and it fails. */
+    for (int k2 = 0; k2 < 2; k2++) {
+        f = follower(&fd, 60, k2 ? 50 : 30, 1, 0);
+        CHECK(f && !repl_failed(f), "the replica did not open (%d)", k2);
+        an = (struct repl_msg){.type = REPL_M_ANSWER, .from = 0, .to = 1, .epoch = 3, .leader = 0, .last_epoch = 0,
+                               .written = 40, .prev_epoch = 1, .prev_pos = 60, .end = 1};
+        repl_recv(f, &an);
+        drain(f, &fd, NULL);
+        if (k2) {
+            CHECK(repl_failed(f), "applied records of an epoch the leader replaced were kept");
+        } else {
+            CHECK(!repl_failed(f) && repl_written(f) == 40, "the cut went to %" PRIu64 ", not 40", repl_written(f));
+            an.prev_pos = 40;
+            an.end = 2;
+            repl_recv(f, &an);
+            drain(f, &fd, NULL);
+            s = find_act(&fd, REPL_A_SEND, REPL_M_ACK);
+            CHECK(!repl_failed(f) && repl_written(f) == 40 && s && s->msg.written == 30, "it does not stand at 30");
+        }
+        repl_free(f);
+    }
+
+    /* The same with everything applied, 1..60 and 1..899: an empty append at the end names no epoch, since the leader's
+     * history begins above it. At 60 the snapshot follows; at 899 the leader's own first record does. */
+    for (int k2 = 0; k2 < 2; k2++) {
+        const uint64_t end = k2 ? 899 : 60;
+        f = follower(&fd, end, end, 1, 0);
+        CHECK(f && !repl_failed(f), "the replica did not open (all applied, %" PRIu64 ")", end);
+        an = (struct repl_msg){.type = REPL_M_ANSWER, .from = 0, .to = 1, .epoch = 3, .leader = 0, .last_epoch = 0,
+                               .written = 899, .prev_epoch = 1, .prev_pos = end, .end = 1};
+        repl_recv(f, &an);
+        drain(f, &fd, NULL);
+        hb = (struct repl_msg){.type = REPL_M_APPEND, .from = 0, .to = 1, .epoch = 3, .leader = 0, .prev_pos = end,
+                               .commit = 899};
+        repl_recv(f, &hb);
+        drain(f, &fd, NULL);
+        CHECK(!repl_failed(f), "an empty append at the applied end %" PRIu64 " stopped the replica", end);
+        s = find_act(&fd, REPL_A_SEND, REPL_M_ACK);
+        CHECK(s && s->msg.written == end && s->msg.durable == end && s->msg.resync, "no ACK of %" PRIu64, end);
+        if (k2) {
+            rec = (struct repl_rec){.pos = 900, .epoch = 3, .n = 1};
+            hb.nrec = 1;
+            hb.rec = &rec;
+            repl_recv(f, &hb);
+            drain(f, &fd, &hb);
+            CHECK(!repl_failed(f) && repl_written(f) == 900, "the leader's first record was not taken: written %" PRIu64,
+                  repl_written(f));
+            /* now it stands above its applied end on this leader's word: an append there that names no epoch is a
+             * leader that lost a part of its history, and never taken on trust */
+            hb = (struct repl_msg){.type = REPL_M_APPEND, .from = 0, .to = 1, .epoch = 3, .leader = 0, .prev_pos = 900,
+                                   .commit = 899};
+            repl_recv(f, &hb);
+            drain(f, &fd, NULL);
+            CHECK(repl_failed(f), "an append at 900 that names no epoch was taken");
+        }
+        repl_free(f);
+    }
+    repl_free(l);
 }
 
 static void sync_cut(void)
@@ -2045,6 +2318,53 @@ static void idle_deadline(void)
     repl_free(rf);
 }
 
+/* A conversion lowers the volume's min_isr with no new ISR version and no new set version. Three copies, min_isr 3; one
+ * leaves the ISR: the write that was under way is committed by the other two but not answered, and the next one is
+ * refused. With min_isr 2 the answer goes at once, with no other event to wait for (MUT(73): it waited), and writes are
+ * taken. Back at 3, they are refused again. */
+static void min_change(void)
+{
+    static struct drv d;
+    memset(&d, 0, sizeof d);
+    d.start = 1;
+    struct repl_config c = config(0, &d);
+    c.min_isr = 3;
+    struct repl_durable du = {.rid = 11, .log_start = 1};
+    struct repl *r = repl_open(&c, &du);
+    CHECK(r != NULL, "open");
+    CHECK(repl_min_isr(r) == 3, "min_isr %d at the open", repl_min_isr(r));
+    struct repl_msg m = meta_msg(0, 2, 0, 0x7, 0);
+    repl_recv(r, &m);
+    drain(r, &d, NULL);
+    repl_synced(r, repl_written(r)); /* EPOCH at 1 */
+    drain(r, &d, NULL);
+    uint64_t pos = 0;
+    CHECK(repl_write(r, 1, &pos) == REPL_OK && pos == 2, "write at %" PRIu64, pos);
+    drain(r, &d, NULL);
+    repl_synced(r, repl_written(r));
+    struct repl_msg k = ack_msg(1, 0, 2, 22, 1, 0);
+    repl_recv(r, &k);
+    m = meta_msg(0, 2, 0, 0x3, 0); /* node 2 left */
+    m.meta.isr_version = 8;
+    d.nact = 0;
+    repl_recv(r, &m);
+    drain(r, &d, NULL);
+    CHECK(repl_commit(r) == 2, "commit %" PRIu64 " with both members' logs at 2", repl_commit(r));
+    CHECK(!find_act(&d, REPL_A_REPLY, 0), "answered with an ISR of 2 and min_isr 3");
+    CHECK(repl_can_write(r) == REPL_E_ISR, "a write taken with an ISR of 2 and min_isr 3");
+    d.nact = 0;
+    repl_set_min_isr(r, 2);
+    drain(r, &d, NULL);
+    const struct repl_action *a = find_act(&d, REPL_A_REPLY, 0);
+    CHECK(a && a->pos == 2 && a->status == REPL_OK, "the held write is not answered at min_isr 2");
+    CHECK(repl_can_write(r) == REPL_OK, "a write refused with an ISR of 2 and min_isr 2");
+    repl_set_min_isr(r, 3);
+    CHECK(repl_can_write(r) == REPL_E_ISR, "a write taken with min_isr back at 3");
+    repl_set_min_isr(r, 0);
+    CHECK(repl_min_isr(r) == 1, "min_isr 0 is %d, not 1", repl_min_isr(r));
+    repl_free(r);
+}
+
 /* R10 (r10-unsettle): ACK carries r->applied in commit, and repl_applied_floor tracks the minimum applied position
  * across ALL log replicas (0 while any peer is unheard, resets on rid change or reconfig adding a peer). */
 static void applied_floor(void)
@@ -2153,6 +2473,79 @@ static void applied_floor(void)
     repl_free(rf);
 }
 
+static void promote_epoch_pick(void)
+{
+    /* CR-5: promote picks by (last_epoch, durable) rather than durable alone (an older-epoch tail must never beat
+     * a newer epoch's committed prefix), and repl_commit_epoch tracks the epoch of r->commit. */
+    struct repl_vmeta vm = {.epoch = 2, .isr_version = 1, .leader = 1, .isr = 0x3, .rid = {11, 22, 0}};
+    struct repl_fence_reply fr[2] = {
+        {.node = 0, .durable = 65, .last_epoch = 1, .rid = 11}, /* stale long tail of epoch 1 */
+        {.node = 1, .durable = 15, .last_epoch = 2, .rid = 22}, /* newer epoch 2 with shorter position */
+    };
+    int rc = repl_meta_promote(&vm, 2, 1, 0x3, fr, 2);
+    CHECK(rc == REPL_OK && vm.leader == 1 && vm.epoch == 3,
+          "promote must prefer higher last_epoch (2, 15) over longer old-epoch tail (1, 65): rc=%d leader=%d",
+          rc, vm.leader);
+    static struct drv d;
+    struct repl_config c;
+    struct repl *r = join_leader(&d, &c);
+    CHECK(r && repl_is_leader(r), "join_leader failed");
+    CHECK(repl_commit(r) == 101 && repl_commit_epoch(r) == 2,
+          "repl_commit_epoch at EPOCH(2) marker 101: got %" PRIu64 " (commit %" PRIu64 ")",
+          repl_commit_epoch(r), repl_commit(r));
+    repl_free(r);
+}
+
+static void stalled_leader_no_drop(void)
+{
+    /* A leader whose own WAL sync is stalled (written > durable) must never evict a heartbeating follower caught up
+     * to r->durable; once the leader's own durable advances past the follower, the lagging follower is evicted. */
+    static struct drv d;
+    memset(&d, 0, sizeof d);
+    fill(&d, 1, 100, 1, 1);
+    struct repl_epoch h[1] = {{.epoch = 1, .start = 1}};
+    struct repl_config c = config(0, &d);
+    c.isr_lag_ticks = 50;
+    c.idle_heartbeat_ticks = 20;
+    struct repl_durable du = {.rid = 11, .fence = 1, .floor = 100, .log_end = 100, .hist = h, .nhist = 1};
+    struct repl *r = repl_open(&c, &du);
+    struct repl_msg m = meta_msg(0, 2, 0, 0x3, 0);
+    repl_recv(r, &m);
+    drain(r, &d, NULL);
+    repl_synced(r, repl_written(r)); /* EPOCH marker at 101 durable */
+    drain(r, &d, NULL);
+    CHECK(repl_is_leader(r), "stalled_leader: not leader");
+    struct repl_msg k1 = {.type = REPL_M_ACK, .from = 1, .to = 0, .epoch = 2, .leader = -1, .durable = 101,
+                          .written = 101, .rid = 22, .resync = 1};
+    repl_recv(r, &k1);
+    drain(r, &d, NULL);
+    /* Admit position 102 on the leader, but stall its own sync so durable stays at 101. */
+    uint64_t pos = 0;
+    CHECK(repl_write(r, 1, &pos) == REPL_OK && pos == 102, "stalled_leader: write 102 failed");
+    drain(r, &d, NULL);
+    CHECK(repl_written(r) == 102 && repl_durable_end(r) == 101, "stalled_leader: unexpected ends");
+    k1.resync = 0;
+    const struct repl_action *q = NULL;
+    for (int t = 1; t <= 3 * (int)c.isr_lag_ticks && !q; t++) {
+        repl_recv(r, &k1); /* follower keeps heartbeating at match=101 == leader's durable */
+        repl_tick(r);
+        drain(r, &d, NULL);
+        q = find_act(&d, REPL_A_SEND, REPL_M_ISR_REQ);
+    }
+    CHECK(!q, "stalled leader evicted healthy follower caught up to leader's durable end");
+    /* Once the leader's own sync completes (durable=102), a follower still stuck at 101 is dropped. */
+    repl_synced(r, 102);
+    drain(r, &d, NULL);
+    for (int t = 1; t <= 2 * (int)c.isr_lag_ticks && !q; t++) {
+        repl_recv(r, &k1);
+        repl_tick(r);
+        drain(r, &d, NULL);
+        q = find_act(&d, REPL_A_SEND, REPL_M_ISR_REQ);
+    }
+    CHECK(q && q->msg.meta.isr == 0x1, "follower lagging leader's durable end was not evicted");
+    repl_free(r);
+}
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_repl", 1200);
@@ -2185,7 +2578,11 @@ int main(int argc, char **argv)
     open_damage();
     follower_damage();
     below_start();
+    old_epoch();
+    log_as_new();
     open_hold();
+    promote_unstaged();
+    ack_accepted();
     cut_applied();
     sync_cut();
     promote();
@@ -2214,6 +2611,9 @@ int main(int argc, char **argv)
     debug_trunc();
     idle_deadline();
     applied_floor();
+    min_change();
+    promote_epoch_pick();
+    stalled_leader_no_drop();
     if (failures) {
         fprintf(stderr, "test_repl: %d scenario(s) failed\n", failures);
         return 1;

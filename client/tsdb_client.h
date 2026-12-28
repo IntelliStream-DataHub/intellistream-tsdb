@@ -252,6 +252,15 @@ int tsdbc_query_spread_group(tsdbc *c, tsdb_sid series, int64_t start, int64_t e
                              const tsdb_query_opts *opts, tsdb_spread_bucket **out, size_t *nout);
 int tsdbc_query_spread_bounds(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, const int64_t *bounds,
                               size_t n, const tsdb_query_opts *opts, tsdb_spread_bucket **out, size_t *nout);
+/* The first and the last value of every bucket after its aggregates, as tsdb_query_first_last, _group and _bounds
+ * (tsdb.h); a group in a time zone other than UTC is turned into bounds here. These, tsdbc_query_resample and a filter
+ * in tsdb_query_opts need a server of protocol 18: an older one gets nothing and the call is TSDB_ERR_INVALID. */
+int tsdbc_query_first_last(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, int64_t interval_ms,
+                           const tsdb_query_opts *opts, tsdb_first_last_bucket **out, size_t *nout);
+int tsdbc_query_first_last_group(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, const tsdb_group *group,
+                                 const tsdb_query_opts *opts, tsdb_first_last_bucket **out, size_t *nout);
+int tsdbc_query_first_last_bounds(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, const int64_t *bounds,
+                                  size_t n, const tsdb_query_opts *opts, tsdb_first_last_bucket **out, size_t *nout);
 /* Time-weighted averages, as tsdb_query_twa, _twa_group and _twa_bounds (tsdb.h);
  * a group in a time zone other than UTC is turned into bounds here. */
 int tsdbc_query_twa(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, int64_t interval_ms,
@@ -308,6 +317,9 @@ int tsdbc_query_lttb(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, size
 /* Newest first or cut to a limit, as tsdb_query_lttb_ex. */
 int tsdbc_query_lttb_ex(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, size_t threshold,
                         const tsdb_query_opts *opts, tsdb_values_fn fn, void *ctx);
+/* Values on a regular grid, as tsdb_query_resample. */
+int tsdbc_query_resample(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, int64_t step_ms,
+                         const tsdb_resample_opts *opts, tsdb_values_fn fn, void *ctx);
 int tsdbc_state(tsdbc *c, tsdb_sid series, const char *name, uint32_t *code);
 int tsdbc_state_lookup(tsdbc *c, tsdb_sid series, const char *name, uint32_t *code);
 int tsdbc_state_name(tsdbc *c, tsdb_sid series, uint32_t code, char *buf, size_t len);
@@ -391,6 +403,25 @@ int tsdbc_query_multi(tsdbc *c, const tsdb_multi_query *q, const tsdb_sid *serie
 int tsdbc_query_multi_collect(tsdbc *c, const tsdb_multi_query *q, const tsdb_sid *series, size_t n,
                               const tsdb_multi_opts *mo, tsdb_series_result **out);
 void tsdbc_series_results_free(tsdb_series_result *r, size_t n);
+
+/* The change feed (tsdb_feed_open in tsdb.h has the rules, the selection and the cursors; opts->accept must be NULL).
+ * Calls fn for each event as it is written on the server, for as long as the stream lasts; what *ev points at holds until
+ * fn returns. fn returning nonzero ends it (CANCEL; the connection stays usable) and the call returns TSDB_ERR_STOPPED. Beside
+ * the kinds of tsdb_feed_next it gets TSDB_FEED_POS: at the start, about once a second while the server writes and at
+ * least every 5 s when nothing does, so fn can store a position, or stop, in a quiet database too.
+ *
+ * To lose nothing and see nothing twice: store the position together with what the events did, and give it as a cursor
+ * the next time. {feed_id, event, check, volume} of any event is one (events of a large insert below its group_last go on
+ * inside it), and so is a POS. The call returns the status that ended the stream: an I/O error when the connection was
+ * lost (connect again and go on from the last position; the client never does so by itself), TSDB_ERR_UNAVAILABLE when the
+ * server stops, TSDB_ERR_NOMEM when it serves --feed-streams streams already, the last volume's END status
+ * (TSDB_ERR_INVALID: no feed), TSDB_ERR_DENIED when opts->ids names a series the user may not read; events of
+ * others are left out. Needs protocol 18 (TSDB_ERR_INVALID below) and a connection of its own; a tsdbc_set_timeout
+ * must be well above 5 s. */
+typedef int (*tsdbc_feed_fn)(void *ctx, const tsdb_feed_event *ev);
+int tsdbc_feed(tsdbc *c, const tsdb_feed_opts *opts, tsdbc_feed_fn fn, void *ctx);
+/* The feed of every volume, into out[0 .. cap): *n is how many the database has. Protocol 18. */
+int tsdbc_feed_info(tsdbc *c, tsdb_feed_info *out, uint32_t *volumes, size_t cap, size_t *n);
 
 /* The newest value of each series, as tsdb_latest (tsdb.h; out[i] for ids[i], n up to 1 << 20, opts NULL: no bound,
  * the newest non-null value). Needs a server that speaks protocol 14: against an older one the call fails with
@@ -512,6 +543,7 @@ typedef struct tsdbc_agg_request {
     size_t nbounds;
     int newest_first;
     size_t limit;
+    tsdb_value_filter filter;   /* zeroed: every value */
 } tsdbc_agg_request;
 
 typedef struct tsdbc_downsample_request {
@@ -522,6 +554,7 @@ typedef struct tsdbc_downsample_request {
     size_t max_points;          /* LTTB target point count (at least 3) */
     int newest_first;
     size_t limit;
+    tsdb_value_filter filter;   /* zeroed: every value */
 } tsdbc_downsample_request;
 
 typedef struct tsdbc_points_request {
@@ -531,6 +564,7 @@ typedef struct tsdbc_points_request {
     int all_time;
     int newest_first;
     size_t limit;
+    tsdb_value_filter filter;   /* zeroed: every value */
 } tsdbc_points_request;
 
 static inline int tsdbc_time_weighted_average(tsdbc *c, const tsdbc_twa_request *req, tsdb_twa_bucket **out,
@@ -564,6 +598,7 @@ static inline int tsdbc_aggregate(tsdbc *c, const tsdbc_agg_request *req, tsdb_b
     memset(&opts, 0, sizeof opts);
     opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
     opts.limit = req->limit;
+    opts.filter = req->filter;
     if (req->bounds)
         return tsdbc_query_bounds(c, req->series, s, e, req->bounds, req->nbounds, &opts, out, nout);
     if (req->calendar)
@@ -581,11 +616,31 @@ static inline int tsdbc_spread(tsdbc *c, const tsdbc_agg_request *req, tsdb_spre
     memset(&opts, 0, sizeof opts);
     opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
     opts.limit = req->limit;
+    opts.filter = req->filter;
     if (req->bounds)
         return tsdbc_query_spread_bounds(c, req->series, s, e, req->bounds, req->nbounds, &opts, out, nout);
     if (req->calendar)
         return tsdbc_query_spread_group(c, req->series, s, e, req->calendar, &opts, out, nout);
     return tsdbc_query_spread(c, req->series, s, e, req->every_ms, &opts, out, nout);
+}
+
+/* Every bucket with its first and last value: candles, and the change of a meter */
+static inline int tsdbc_first_last(tsdbc *c, const tsdbc_agg_request *req, tsdb_first_last_bucket **out, size_t *nout)
+{
+    if (!req)
+        return TSDB_ERR_INVALID;
+    int64_t s = req->all_time ? INT64_MIN : req->start_ms;
+    int64_t e = req->all_time ? INT64_MAX : req->end_ms;
+    tsdb_query_opts opts;
+    memset(&opts, 0, sizeof opts);
+    opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
+    opts.limit = req->limit;
+    opts.filter = req->filter;
+    if (req->bounds)
+        return tsdbc_query_first_last_bounds(c, req->series, s, e, req->bounds, req->nbounds, &opts, out, nout);
+    if (req->calendar)
+        return tsdbc_query_first_last_group(c, req->series, s, e, req->calendar, &opts, out, nout);
+    return tsdbc_query_first_last(c, req->series, s, e, req->every_ms, &opts, out, nout);
 }
 
 static inline int tsdbc_downsample(tsdbc *c, const tsdbc_downsample_request *req, tsdb_values_fn fn, void *ctx)
@@ -598,6 +653,7 @@ static inline int tsdbc_downsample(tsdbc *c, const tsdbc_downsample_request *req
     memset(&opts, 0, sizeof opts);
     opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
     opts.limit = req->limit;
+    opts.filter = req->filter;
     return tsdbc_query_lttb_ex(c, req->series, s, e, req->max_points, &opts, fn, ctx);
 }
 
@@ -611,6 +667,7 @@ static inline int tsdbc_read_points(tsdbc *c, const tsdbc_points_request *req, t
     memset(&opts, 0, sizeof opts);
     opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
     opts.limit = req->limit;
+    opts.filter = req->filter;
     return tsdbc_query_points_ex(c, req->series, s, e, &opts, out);
 }
 

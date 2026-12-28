@@ -21,7 +21,7 @@
                     "benchmarks.html", "cli.html", "clients.html", "cluster.html",
                     "compression.html", "concepts.html", "index.html", "install.html",
                     "mcp.html", "monitoring.html", "operations.html", "quickstart.html",
-                    "server.html", "sql.html", "users.html"
+                    "server.html", "sql.html", "testing.html", "users.html"
                 ]
             }
         ]

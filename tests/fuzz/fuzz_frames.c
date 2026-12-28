@@ -216,7 +216,8 @@ static void db_start(void)
     o.fsync = 0;
     o.merge_threads = 0;
     o.query_threads = 1;
-    o.wal_sync_ms = -1;
+    o.wal_sync_ms = 1000; /* a log, for the change feed: FEED_SUBSCRIBE finds events, and ends at the first wait */
+    feed_idle_rounds = 1;
     o.partition_ms = 3600000;
     o.granule_rows = 64;
     /* The tenants of STATS_TENANTS: the series' names start with "f", "i" or "st" (tn_init once per process: its
@@ -236,6 +237,10 @@ static void db_start(void)
     o.ntenants = tn_count_;
     if (tsdb_open(d, &o, &db) != 0) {
         fprintf(stderr, "fuzz_frames: cannot open %s\n", d);
+        exit(2);
+    }
+    if (tsdb_feed_enable(db, NULL) != 0) {
+        fprintf(stderr, "fuzz_frames: no change feed\n");
         exit(2);
     }
     static const char *names[] = {"f32", "f64", "i64", "bool", "state"};
@@ -335,7 +340,14 @@ static bool feed(conn *c, const uint8_t *p, size_t n, uint32_t *seq)
         c->q_head = r->next;
         if (!c->q_head)
             c->q_tail = NULL;
-        c->q_bytes -= REQ_COST(r);
+        c->q_bytes -= PIPE_COST(r);
+        if (cancelable(r->op)) { /* it leaves the list that a CANCEL looks through too, or the next parse() writes to it */
+            c->mq_head = r->mnext;
+            if (!c->mq_head)
+                c->mq_tail = NULL;
+            r->mnext = NULL;
+            c->q_multi--;
+        }
         atomic_store(&c->cancel_running, r->cancelled); /* as dispatch() does: a CANCEL that came first */
         uint8_t op = r->op;
         r->id = *seq;
@@ -931,6 +943,42 @@ static int cmd_seeds(const char *dir)
     SEED("query-lttb", TSDB_OP_QUERY_LTTB, (psid(&p, 0), p64(&p, 0), p64(&p, 1000000), p64(&p, 10)));
     SEED("query-lttb-ex", TSDB_OP_QUERY_LTTB,
          (psid(&p, 0), p64(&p, 0), p64(&p, 1000000), p64(&p, 10), p8(&p, 1), p64(&p, 4)));
+    /* protocol 18: a filter record (kind 1: two doubles, 2: two int64), first and last, the resampler */
+    SEED("query-values-filter", TSDB_OP_QUERY_VALUES,
+         (psid(&p, 1), p64(&p, 0), p64(&p, 1000000), p8(&p, 0), p64(&p, 0), p8(&p, 1), p64(&p, 0),
+          p64(&p, 0x4059000000000000ll)));
+    SEED("query-lttb-filter", TSDB_OP_QUERY_LTTB,
+         (psid(&p, 2), p64(&p, 0), p64(&p, 1000000), p64(&p, 10), p8(&p, 0), p64(&p, 0), p8(&p, 2), p64(&p, -5),
+          p64(&p, 500)));
+    SEED("query-bounds-first-last-filter", TSDB_OP_QUERY_BOUNDS, ({
+             psid(&p, 0);
+             p64(&p, 0);
+             p64(&p, 1000000);
+             p8(&p, 1);
+             p64(&p, 1);
+             p32(&p, 2);
+             p64(&p, 0);
+             p64(&p, 50000);
+             p8(&p, TSDB_QFIELDS_FIRST_LAST | TSDB_QFIELDS_FILTER);
+             p8(&p, 1);
+             p64(&p, 0);
+             p64(&p, 0x4059000000000000ll);
+         }));
+    for (int method = 0; method < 5; method++) {
+        char name[64];
+        snprintf(name, sizeof name, "query-resample-%d", method);
+        SEED(name, TSDB_OP_QUERY_RESAMPLE,
+             (psid(&p, method % 3), p64(&p, 0), p64(&p, 1000000), p64(&p, 7000), p8(&p, (uint8_t)method),
+              p8(&p, method & 1), p8(&p, 0), p8(&p, 0), p64(&p, method == 2 ? 60000 : 0), p64(&p, 0)));
+    }
+    /* the change feed: u32 flags, volumes, ids, selectors, cursors, 0, then the lists */
+    SEED("feed-subscribe", TSDB_OP_FEED_SUBSCRIBE,
+         (p32(&p, 0), p32(&p, 0), p32(&p, 0), p32(&p, 0), p32(&p, 0), p32(&p, 0)));
+    SEED("feed-subscribe-lists", TSDB_OP_FEED_SUBSCRIBE,
+         (p32(&p, 1), p32(&p, 1), p32(&p, 1), p32(&p, 2), p32(&p, 1), p32(&p, 0), p64(&p, 1), p64(&p, 1), p32(&p, 0),
+          p32(&p, 0), psid(&p, 0), p32(&p, 0), p8(&p, 1), p8(&p, 0), pstr16(&p, "f"), p8(&p, 3), p8(&p, 0),
+          pstr16(&p, "*/x[a")));
+    SEED("feed-info", TSDB_OP_FEED_INFO, ((void)0));
     for (int form = 0; form < 3; form++) {
         char name[64];
         snprintf(name, sizeof name, "query-twa-%d", form);

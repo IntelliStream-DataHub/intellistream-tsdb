@@ -60,13 +60,14 @@ make jepsen               # fault injection: kill -9, simulated power loss, paus
                           # end of make jepsen counts the reruns. jepsen-selftest requires each planted nemesis to end in that failure
                           # with its check named (tests/jepsen/expect.sh), the honest ones to end valid
 make jepsen-cluster       # 5 tsdbd (a proxy of the harness in front of every peer port) under kill, partition, pause, midcommit
-                          # (crash points: server/crashpt.h, TSDB_CRASH_AT=name[:n] -> _exit(99)) and power (crashfs), workloads meta
+                          # (crash points: server/crashpt.h, TSDB_CRASH_AT=name[:n][@file|@!file] -> _exit(99): `@` once the file exists,
+                          # `@!` the crash takes the file away, one crash however many servers are armed) and power (crashfs), workloads meta
                           # and kv-local (a cluster volume of 1 replica per node), and users (every tsdbd requires a login, an admin thread
                           # changes users, passwords and grants, every node is probed with logins and reads: an acknowledged change must hold
                           # on every member; tests/jepsen/cluster_users.h, what it does not cover: docs/tasks/users-stale-answers.md; --auth runs the other
                           # workloads with a login too), and kv-via (kv's volume of 3 replicas with every client on a random member, so
                           # the operations are forwarded; check 6 read-your-writes on the connection of an acknowledged write, and the
-                          # nemesis fwdstall: a non-leader holds its forwards for 2 s, check 7 "old frame": no write held that long may
+                          # nemesis fwdstall: a non-leader holds its forwards for 1.8 s, check 7 "old frame": no write held that long may
                           # be acknowledged; JEPSEN_VIA_NEMESES, default fwdstall, runs it as an extra loop; the selftest plants fwdoldframe and
                           # TSDB_REPLICA_READS=1 with no mutant; kv-via costs one more run of JEPSEN_SECONDS per nemesis and backend
                           # on top of kv, which already roams and forwards: JEPSEN_CLUSTER_WORKLOADS leaves it out);
@@ -158,6 +159,7 @@ make dist-test            # the tarball's own test suite, at every CPU level (TS
 make dist-check-almalinux10   # that suite in an AlmaLinux 10 container (Podman)
 make dist-check-sandybridge   # TSDB_CPU=v2, and under qemu-x86_64 -cpu Westmere/SandyBridge if installed
 make meta-soak            # the metadata simulator (tests/test_meta.c) over META_SOAK_SEEDS=5000 seeds of 30 virtual s
+                          # on META_SOAK_JOBS (nproc) processes (tests/meta_soak.sh, which counts that every seed ran)
 make place-soak           # the placement/timer/balancer simulator (tests/sim_place.c over real server/place.c, pout.c,
                           # balance.c) over PLACE_SEEDS=10000 seeds plus mutants (`tests/sim_place.sh mttdl` prints the MTTDL table)
 make place-mutants        # planted bugs in server/place.c, pout.c and balance.c via tests/sim_place.sh (standard + --classes)
@@ -174,6 +176,10 @@ make test-pulsar-faults   # the Pulsar sink under kill -9 of tsdbd and of the si
                           # (podman, mvn, java and the Pulsar image; about 20 min; a weekly-gate step when runnable)
 tools/weekly-gate.sh      # the whole weekly gate (every test group under asan/tsan, jepsen, every *-mutants target, soaks, rdma,
                           # fuzz, pulsar) as detached fleet jobs; --list, --dry-run, --summary PREFIX, --list-excluded;
+                          # --detach starts it in the background and returns at once with its name (refused, exit 3, while another
+                          # full run is alive or, where the jobs run on this machine, when it has too little room); a name that has
+                          # results of an earlier run is refused too, detached or not: they would count for the new run; a cluster
+                          # lane in which no cell ran is NOT FINISHED, never a pass;
                           # tools/cluster-gate.sh is its cluster part (every lane of make jepsen-cluster, the selftests, upgrade,
                           # an RDMA lane on a host tagged ib); tests/test_gate_lists.sh (make test) requires a new mutants
                           # target, mutant script, selftest, soak or nemesis to be in the gate or its exclusion list with a
@@ -184,10 +190,16 @@ tools/weekly-gate.sh      # the whole weekly gate (every test group under asan/t
                           # --summary red (--allow-skip accepts skips), reruns are counted; --local runs 2 jobs at once
                           # (WG_LOCAL_JOBS, CG_LOCAL_JOBS). tools/release-gates.sh refuses a host with no
                           # ACTIVE InfiniBand/RoCE port (the release set holds rdma-qperr runs)
+tools/gate-report.py NAME # one full run in one page: GREEN, RED or still running, and EVERY job or cluster cell that did not pass
+                          # with its kind (violation, sanitizer, hang, crash, survivor, skipped ...), its seed and the lines that say
+                          # what failed; --wait SECONDS, --running, --explain LOG (the same reading of any one log). It excuses
+                          # nothing and has no option to: exit 0 green, 1 red, 10 still running, 2 no such run. The cheap model that
+                          # runs the gate (the skill full-test-run) hands this on as it is. tests/test_gate_rules.sh tests it
 make hooks                # once per clone: the commit-msg hook (no session links, sign-off last)
 make integration-tests    # tsdbd + CLI + C/Rust/Python/Java clients end to end, uring and epoll (~2 min, same tools);
                           # INTEG_ARGS="--only matrix,follower --io epoll"; logs in build/integ/logs/;
                           # make integration-mutants (mutate.py: 23 planted bugs, ~40 min, CI weekly) checks it has teeth;
+                          # `mutate.py --check` (in `make test`, milliseconds) that each planted bug still finds its text;
                           # run.py --auth off,on (default both): matrix and cli also as users with grants, cross-tenant reads fail;
                           # make integration-selftest tests the harness itself (seconds)
 make crash-tools          # build/log-writes-replay, build/crash-workload, build/libnofsync.so (tests/crash/; build as user
@@ -269,16 +281,22 @@ cgroup, so `nice` does not keep your work out of its way.
 - `src/part.c`: part files, the writer, atomic commits (intent files). `src/gindex.c`: the packed granule
   index (`gix_encode`, `gix_parse`; the readers `gx_*` and `gx_load` are inline in `internal.h`).
 - `src/insert.c`: sorting and writing batches. `src/memtable.c`: WAL and memtable. Nothing that holds `buf_lock` may
-  touch a large block of fresh memory (the series array is a lazily touched mapping, `mt_s_grow`, intentionally left
-  on 4 KiB pages without `MADV_HUGEPAGE` so sparse high-id writes never blow up RSS by 512x), and big buffers freed on
+  touch a large block of fresh memory (the series array is a lazily touched mapping, `mt_s_grow`, kept on 4 KiB
+  pages with `MADV_NOHUGEPAGE` so sparse high-id writes never blow up RSS by 512x, which merely not asking for huge pages
+  did not do where the kernel's setting is `always`, the default of RHEL and AlmaLinux), and big buffers freed on
   the flush path go through `tsdb_free_big` / `tsdb_zap_slices_pg` (`src/compat.h`, 2 MiB interior-aligned
   `MADV_DONTNEED` slices so THPs are zapped without splitting PMDs): a `munmap`
-  or a memset of tens of MB stalls every append and lookup for ms (`tests/test_flush_tail.c`). `src/fno.c`: the `FNO` file (the
-  durable bound of the WAL's log numbers). `src/replfile.c`: a replica directory's REPL file (rid, open generation and its
+  or a memset of tens of MB stalls every append and lookup for ms (`tests/test_flush_tail.c`). `src/ondisk.c`: what an open does to a file before it relies on it (Durability, below). `src/fno.c`: the `FNO` file (the
+  durable bound of the WAL's log numbers, and the floors of the block and segment numbers in file names). `src/replfile.c`: a replica directory's REPL file (rid, open generation and its
   nonce (format 2), fence, `led`, epoch history, log start, commit floor; FNO's two-slot scheme; a load with one bad slot is "unsure": the
   open generation skips a belt and the caller takes fence, `led` and log start from the metadata group, never from the
   surviving slot (the `unsure` flag is stored by the next save and cleared only by one with `led` = `fence`: a restart does not make the older
-  slot's values trusted); `tests/test_replfile.c`, `fuzz_repl`). tsdbd's volume manager keeps its replicas' open generation and
+  slot's values trusted). A slot holds 247 epochs (`REPLFILE_MAX_HIST`); a history with more is stored without its newest,
+  which their own segments name (`epoch << 40`), so the log is removed only up to `replfile_hist_end` (a full slot means a
+  history that may be cut short, so entries the log no longer needs go while the slot would be full: `hist_first`), and
+  `replfile_history` puts the two together at an open, leaving out an entry of REPL's that begins beyond the log's end
+  (saved before the epoch's first record was synced: a power cut in between kept the volume closed). `tests/test_replfile.c`
+  (mutants `histbeyond histoldest histend histfull` among them), `fuzz_repl`). tsdbd's volume manager keeps its replicas' open generation and
   nonce in it: `server/cvolfs.c` (make `v<N>`: META, REPL, FNO in `v<N>.tmp`, renamed; load, check and raise REPL at every
   open; R13 `r13-cvolfs` E48/E51/D14: `cvolfs_prepare_disks`/`cvolfs_pick_disk` place a new `v<N>` on the UP fast disk
   with fewest replicas weighted by 1h WAL bytes/s below `young_move_pct` (`nvme` before `ssd`; `log_on_hdd` allows `hdd`
@@ -289,7 +307,10 @@ cgroup, so `nice` does not keep your work out of its way.
   save refuse the volume with a line naming the path; `tests/test_cvolfs.c`: power loss at every step under crashfs on
   primary and second disk, mutants `nosync nodirsync nononce trustunsure tornstale samerid removenodirsync cvolfirstdisk
   cvoldupok`, also settable as `TSDB_CVOL_MUTANT` in tsdbd for `test_cluster volumes` and `test_cluster twodisks`;
-  `make cvolfs-mutants`), `server/cvol.c` the manager thread above it.
+  `make cvolfs-mutants`), `server/cvol.c` the manager thread above it, which opens and closes volumes one after the other;
+  the records of the volumes that are open go to their drivers on a second thread (`feed_main`; `cluster_vol_rec.push`
+  orders the two, `mv_note_rec` and `repld_update` drop an older one), never on the manager's, whose opens can take
+  minutes (`test_cluster openfeed`, `TSDB_CVOL_MUTANT=feedbymgr` in `make repld-mutants`).
   Replica set changes (R4, r4-setchg; design-cluster.md 8.3): `server/rset.c` applies a new `set_version` in the driver
   on the volume thread (`rset_change` keeps a newer record, `rset_apply` drains the core, `repl_reconfig` with `old_of`
   by node AND rid, so a reset member is new; the driver's cursors move with their members; a newer record that came
@@ -299,8 +320,15 @@ cgroup, so `nice` does not keep your work out of its way.
   `stale-<rid>`, or `lost-<rid>` after a reset this server saw; a missing v<N> with a recorded open is refused naming
   `tsdb cluster replica reset`), `server/cvolset_mgr.c` (the push's RESET and UNNAMED, the start sweep),
   `server/cset.c` (REPLICA_RESET on the Raft leader, refused for the leader and ISR members; the `setop_file` test hook
-  for ADD/REMOVE). Tests: `test_cluster addreplica setnext addswitch removereplica removeindex removedown setstale
-  setchurn resetlost`, `test_cvolfs` setpower; `make rset-mutants` (tests/rset_mutants.sh). `TSDB_REPLD_TEST=keepall` keeps every
+  for ADD/REMOVE). A volume that the records no longer name is forgotten by the manager only under `M.op` and never while
+  a snapshot's install has it (`MV_INSTALL`): the install would still put its v<N> in place, with nobody left to remove it
+  (`test_cluster removeinst`, `TSDB_CVOL_MUTANT=removeinst` in `make repld-mutants`, hook `TSDB_REPLD_TEST=snapinstdelay=MS`).
+  It is asked about in every round of the manager for as long as the pushes leave it out and the metadata copy does not
+  show the removal (kept), never marked as seen to: the answer changes with the copy, and a second removal needs no push
+  that names the volume before it (`removeagain`, mutant `unnamedonce`, hook `TSDB_CVOL_TEST=mgr_hold_file=1`, which holds
+  the manager's thread while `<dir>/push_hold` or `gone_hold` exists).
+  Tests: `test_cluster addreplica setnext addswitch removereplica removeindex removedown setstale
+  setchurn resetlost setcutoff voterreplay`, `test_cvolfs` setpower; `make rset-mutants` (tests/rset_mutants.sh). `TSDB_REPLD_TEST=keepall` keeps every
   leader segment, for the tests that fill a learner from the log (a fresh learner otherwise gets a snapshot, below).
   `src/marker.c`, `src/marker.h`: the marker payloads (one encoder and
   decoder; `MK_COLD` = 11, `MK_GC` = 12, `MK_DIGEST` = 13, `MK_UNSETTLE` = 14, `MK_DROP_OBJ` = 15 = `MK_TYPE_LAST`;
@@ -334,6 +362,19 @@ cgroup, so `nice` does not keep your work out of its way.
   that answers are bit-identical at every count).
 - `src/multi.c`: `tsdb_query_multi`, many series in one call from one cut of every volume (`cur_cuts`), delivered
   in index order; series ahead of the head run under a memory budget (`cur_budget`) or are deferred to their turn.
+- `src/vfilter.c`: the value filter of `tsdb_query_opts` (a granule is skipped, taken from its statistics or decoded, by
+  its min and max; the filter runs after last-write-wins, so a replaced value never comes back). `src/resample.c`:
+  `tsdb_query_resample`. TWA and resampling take no filter. Both answer through `fp_nearest`, the filter's comparisons too
+  (a host with denormals-are-zero would take a subnormal value for 0). First and last per bucket are in `src/query.c`
+  (`agg_first_last`, `agg_fl`). Rows of one timestamp in a series that keeps them have one order everywhere: the part's
+  newest block, then the granule the run began at (`mem_run.at`, `src.at`), then their order in it (`src_before`,
+  `cmp_src_first`); a granule cut by a tombstone keeps its place. A filter that no query takes is refused where there are no rows too
+  (`query_filter_ok`). A host callback may query again, this database or another: `host_enter`/`host_leave` put the
+  call's cuts and route aside around every one (`src/multi.c` `give`, `src/resample.c`), and a new callback needs them.
+  `tests/test_qfeatures.c` compares all of it with models over what `tsdb_query_values` returns (mutants `rsgap
+  rsdup rsnobefore rscuts vfreplaced vfround vfnan flstats flprio noplace unknown flushmode emptyok`),
+  `tests/test_server_qf.c` and `tests/test_cli_qfeatures.sh` the server and the CLI. First and last come from the index entry (`GF_*` fields of format 13) unless it cannot hold
+  the value exactly (int64 from 2^53 on, states, NaN, a null end): then that granule is decoded.
 - `src/codec*.c`: codecs; `src/simd.c`: dispatched aggregation kernels.
   `src/levels.h`: the functions compiled once per CPU level in `make dist`;
   `src/cpu.c`: picks the level at startup and dispatches to it.
@@ -395,8 +436,11 @@ cgroup, so `nice` does not keep your work out of its way.
   mutants `stripelive`, `convskip`, `retireclear`, `livestale`, `reencskip`); Raft-leader conversion driver
   `server/credund.c` (`credund_admin` for `CLUSTER_OP_VOLUME_REDUNDANCY = 26`, `credund_duty`, crash points
   `conv-grow`/`conv-record`/`conv-drop`, E38 `cluster_versions_mixed()` pause hook, `test_cluster redund`,
-  `make redund-mutants`: `dropearly`, `shrinkfirst`); R13 (`r13-meta`): per-member registered disks (`META_DISKS_MAX = 64`:
-  `store_id`, `nvme`/`ssd`/`hdd`, `log`/`chunk`, size, sync_us, `UP`/`DOWN`/`OUT`/`DESTROYED`), declared `role`
+  `make redund-mutants`: `dropearly`, `shrinkfirst`; a conversion changes `min_isr` with no new ISR, epoch or set version:
+  the driver hands it to the running core of every member, `repl_set_min_isr`, `test_cluster minisrconv`, mutant
+  `minisrkept`, `test_repl` `min_change`; a server's stop during a step: `conv_stop`, `test_cluster convstop`, mutant
+  `convstop` via `TSDB_CHUNKPEER_MUTANT` in `make redund-mutants`); R13 (`r13-meta`): per-member registered disks
+  (`META_DISKS_MAX = 64`: `store_id`, `nvme`/`ssd`/`hdd`, `log`/`chunk`, size, sync_us, `UP`/`DOWN`/`OUT`/`DESTROYED`), declared `role`
   (`both`/`compute`/`storage`) and computed `capability`, ops `STORE_ADD`/`STORE_CLASS`/`STORE_STATE`/`MEMBER_ROLE`,
   R12/R13/R9 settings (`META_SETTINGS_WORDS = 39`: `scrub_days`, `scrub_mb_s`, `scrub_out_count`, `log_on_hdd`,
   `young_warn_pct`, `young_move_pct`, `disk_stall_s`, `balance`), `cluster_member_disks()`; R14 (`r14-settings`, D25):
@@ -434,6 +478,12 @@ cgroup, so `nice` does not keep your work out of its way.
   `repl_reconfig` (drain its actions first, `REPL_E_PENDING`; hand it only records of its set version), every message
   carries the set version (`repl_set_version`, others dropped and counted) and the ACK the replay start
   (`repl_replay_start`, D17); `repl_leave` and `repl_meta_promote_to` for moves (design-cluster.md 8.3, R4);
+  a QUERY of an epoch older than the leader's whole history (it begins where a snapshot that filled the leader began) is
+  answered with epoch 0 and the position before that history begins, never "ends at 0": the replica cuts what it has
+  above there, keeps the rest unjudged (`verified` = `applied`, which no APPEND raises, an empty one included), and its
+  ACK of the applied end brings the snapshot (design-cluster.md 8.2; test_repl `old_epoch`, mutants 68 to 71, 70
+  caught there only; the simulator cuts its histories as an install does (`hist_from`) and sends the driver's empty
+  append, `driver_probe`);
   `tests/test_repl.c`, `tests/sim_repl.c` (`make sim-repl-mutants`, `make sim-repl-soak`); replwire `RW_VERSION` 3, cluster
   version (`PL_CL_VERSION`) 11 (11: columnar WAL records in APPEND; 10 brought this): every driver message
   (replication messages, FETCH, a bulk file's meta) ends its
@@ -465,7 +515,16 @@ cgroup, so `nice` does not keep your work out of its way.
   RLIMIT_MEMLOCK), one RC queue pair per link connection with its own receive ring (data and control slots), SEND/RECV
   only, credits (a SEND never finds no posted receive; 4 to 255 control slots, fewer storm), WRITTEN = posted, completions on the completion channel's fd in
   the link's poll, the drain (error state, a marker, then destroy) before any slot goes back; `plr_ep_encode/decode` are
-  the numbers the upgrade exchanges over the TCP link. Every verb goes through `struct plr_ops`: `server/plrdma_dl.c`
+  the numbers the upgrade exchanges over the TCP link. The pool is divided by the links to come (design-rdma.md §4
+  "Shares"): `cluster.c`'s `copy_publish` tells it the number of other members (`peerlink_rdma_expect`, two links per
+  member and kind, both ends dial; one member's worth kept spare), a connection gets the window it asks for only while the
+  missing links' shares stay free, else its share, else 2 + ctl + 2 slots, and open connections above a new, smaller share
+  shrink in place: a read data slot is not posted again and its credit not returned (`retire_rx`), the send ring loses its
+  tail once nothing in flight lies there (`shrink_tx`; every send is signalled meanwhile). A slot leaves a connection only
+  there or after the drain. Without shares the links that come up last (LOG, BULK) are refused for good. A link that did
+  not get onto RDMA says so through `rdma_say` (the first line of a reason at once, then once a minute with a count), and
+  the dialer's pause between attempts goes back to its minimum only after a connection that came up.
+  Every verb goes through `struct plr_ops`: `server/plrdma_dl.c`
   fills it by dlopen of libibverbs (`NO_RDMA=1` leaves it out), `tests/plr_fake.h` is a fake fabric that checks
   ownership and flushes a failed queue pair asynchronously, as an HCA does. A connection whose queue pair failed
   writes one byte on its TCP anchor before closing it (`rd_close`): the dialer counts only failures, a bare EOF is a
@@ -480,11 +539,12 @@ cgroup, so `nice` does not keep your work out of its way.
   COMMIT's files to a non-ISR replica only while its link is up (`test_cluster shipdown`, mutant `shipdead`).
   `tests/test_plrdma.c` (mutants `writtencqe
   noctl ctlstorm pausectl nodrain unsigearly nocredit splitoff room crown norecvmark norearm anchorbyte nofailbyte
-  failbytealways closenoeof nolook errasexit gonoeof gonobyte noheadroom`;
+  failbytealways closenoeof nolook errasexit gonoeof gonobyte noheadroom noshare noshrink shrinkcredit shrinklive
+  oldquarter eagerredial sayall`;
   `--verbs-listen`/`--verbs-dial` run two hosts on real InfiniBand with `rnr_retry` 0, the numbers of design-rdma.md §3.6).
   `server/stagepool.[ch]`: the follower's stage workers of `repld.c`, one bounded pool per disk (a hung disk fills only
   its own; a full pool refuses the file and never stages it on the link thread; `tests/test_stagepool.c`, mutant
-  `onepool nosignal drainactive nobytes nogive noexpire noclear`, `make stagepool-mutants`).
+  `onepool nosignal drainactive nobytes nogive noexpire noclear activeunlocked`, `make stagepool-mutants`).
   tsdbd's client RDMA path (`RDMA_UPGRADE`, `rdma_activate`, `rdma_run`) is tested on the fake fabric by
   `build/tsdbd-rdmafake` (tsdbd with `-DTSDB_TEST_RDMAFAKE`, `tests/tsdbd_rdmafake.h`: a client thread of the same
   process) and `tests/test_rdma_server.sh` (part of `test-net`; the run under `make asan` is what finds a connection
@@ -511,8 +571,28 @@ cgroup, so `nice` does not keep your work out of its way.
   over the bulk link; commit point; promotion of the record's leader); a leader's WAL record stays below
   `jr_rec_max_rows` so that it fits one peer frame; its index of record starts (`idx_*`, rec_find) is sorted and is
   rebuilt whole by `core_build` (a deposed writer's engine writes what it admitted until demote closes it: an entry
-  kept from that window stopped the volume at the cut of its uncommitted tail; `test_cluster deposetail`). `TSDB_REPLD_MUTANT` and `TSDB_REPLD_TEST` are its test hooks, `TSDB_REPLD_TRACE=1` logs the core's and the cursors' state every 2 s
-  (`make repld-mutants`); `test_cluster replicate|replindet|replfail` its end-to-end tests. `server/fwd.[ch]`: the forwarding links' transport (S2-2), a peerlink of its own on every member with link kinds
+  kept from that window stopped the volume at the cut of its uncommitted tail; `test_cluster deposetail`); `idx_push`
+  returns `TSDB_ERR_NOMEM` on allocation failure and `index_log` propagates `replica_read`/`wal_rec_hdr` I/O, OOM, and
+  corruption errors, failing/refusing the volume rather than leaving an index hole (`test_cluster idxoom`, knobs
+  `idxoom` and `idxreadfail`, mutants `idxoomignore` and `idxreadignore`). Promotion cuts any undurable tail (`r->durable < r->written`,
+  covering unstaged `COMMIT` and `COLD` markers) in `lead()` before writing `EPOCH`, `replica_epoch_begin` refuses a
+  held log, and `do_sync` never fetches from self (`test_cluster promoteunstaged`, `test_repl promote_unstaged`, mutants
+  `promotekeepunstaged`, `MUT(74)`, `epochunstaged`); a failure arriving during `tsdb_cvol_replace` deposes and quiesces
+  the new writer instead of entering `M_WRITER` (`test_cluster promotefail`, knob `promoteswaphold`, mutant
+  `promotefailedwriter`); `handle` updates `rv->peer[]` only after `repl_last_ack_accepted()` and resets per-epoch peer
+  state on promotion and demotion (`test_cluster ackstale`, mutant `ackstalepeer`). A deposed
+  leader's core follows a newer epoch before its driver demotes, so whatever sends records outside the core (`op_bytes`,
+  `catch_up`) asks `may_append_locked` first: `repl_epoch()` is another leader's epoch then. A receiver refuses an APPEND of
+  its record's epoch from anyone but the record's leader (`msg_refused`; `test_cluster lateappend`, knobs `lateappend`,
+  `oldsender`, `TSDB_CLUSTER_TEST hold_recs_file`, mutants `stampdeposed appendanyleader`). The epoch history
+  in memory (`rv->hist`, under `rv->mu`) has every epoch of the log, however many; a floor handed to the engine goes through
+  `floor_told` (`test_cluster manyepochs`, knob `histcap=N`: how many epochs REPL stores, mutant `histdrop`). `TSDB_REPLD_MUTANT` and `TSDB_REPLD_TEST` are its test hooks, `TSDB_REPLD_TRACE=1` logs the core's and the cursors' state every 2 s
+  (`make repld-mutants`); `test_cluster replicate|replindet|replfail` its end-to-end tests. Five knobs of TSDB_REPLD_TEST
+  hold a situation for as long as a file of that name is in the server's directory, so that a scenario never depends on
+  how fast the machine is: `steadysend`, `steadycommit` (a learner's ACKs stop one short of the commit point until it is
+  held for the learner; `rejoinsteady`), `fetchhold` (no FETCH goes out; `replicate`), `demotehold` (a deposed writer's
+  engine stays open, 60 s at most; `ecgc`), `promotehold` (a new leader is held before its reopen as the writer, 60 s at
+  most; `leadlate`). A new knob that needs a moment to last works this way. `server/fwd.[ch]`: the forwarding links' transport (S2-2), a peerlink of its own on every member with link kinds
   FWD (3) and FWDQ (4) to every other member (`server/fwd_cluster.c` keeps them to the metadata copy's members), per frame
   NEVER_WRITTEN (no byte reached the socket: `plink_sendv` tracked) or WRITTEN, replies only from the connection the frame
   went on, CREDIT for streamed query replies (a chunk beyond it ends the connection); `test_peerlink kinds|toobig|written|wbcut|fwdstall|fwd|fwdgrow|fwdredial|fwdslow|fwdstream|fwdover`
@@ -542,20 +622,48 @@ cgroup, so `nice` does not keep your work out of its way.
   transfer ids increase across Raft leaders and every VOLCMD of a transfer carries one; `make transfer-mutants`
   (tests/transfer_mutants.sh), `test_cluster transfer|transferslow|transferhold|transferstale|transfermarkers|transferkill|
   transferraftkill|balance|balancetwo|balancecut` (hooks: TSDB_REPLD_TEST `admithold`, TSDB_CLUSTER_TEST `drop_fence_file`,
-  `lose_ready_file`; `TR_TRANSFERS` the count of `transfer`, TR_DEBUG=1 its slow writes). Replica moves (R4, r4-move; design-cluster.md 3.2
+  `lose_ready_file`; `TR_TRANSFERS` the count of `transfer`, TR_DEBUG=1 its slow writes; `transferadmit` is caught by
+  `transferlag`, from how far the log grew while the leader drained). Replica moves (R4, r4-move; design-cluster.md 3.2
   "as built"): `server/cmove.c` on the Raft leader (`tsdb cluster volume move PEER V --log --from A --to B [--cancel]`:
   ADD of B with `replaces` A, wait for B in the ISR noting `min_isr`, a transfer first when A leads, DROP_MEMBER to the
   volume leader (`rset.c` -> `repl_leave(core, A, min_isr)`), REMOVE of A; resumed from the record by a new Raft leader;
   STATUS's `moves` counters and lines; crash points `move-added`, `move-shrunk`; TSDB_CLUSTER_MUTANT `moveshrinkfirst
-  movenoreplaces moveremovebeforeshrink moveleaderfirst movenominisr`, `make move-mutants` (tests/move_mutants.sh);
-  `test_cluster move|movelag|moveleader|moverep0|moveraft|movekill|moveold`, which follow every record of the volume
-  through `vol_trace` and require the ISR without A never smaller than before B joined; hook TSDB_CMOVE_TEST
-  `hold_shrink=PATH`); jepsen-cluster's `churn` nemesis moves kvr's replicas at random (the same ISR check over every node's voltrace when it runs alone). Users are the metadata group's: `tsdb cluster user ...`, logins on every member
+  movenoreplaces moveremovebeforeshrink moveleaderfirst movenominisr movekeepleave movekeepcancel movekeeplost movelastgood transferuponly healuponly moveoutlost movecancelsmall movetargetfixed movetransferkeepleave movecancelkeepleave movetransferdamaged healpickout moveresetkeepleave`, `make move-mutants` (tests/move_mutants.sh);
+  `test_cluster move|movelag|moveleader|moverep0|moveraft|movekill|movecancel|moveforget|movecanceldead|movecancelfault|movethirddead|movethirdfault|movelastgood|movelastmin|movelastdrain|movecanceldrain|movelastout|movedrainmin|movedrainthird|moveoutmin|movecancelmin|movecancelforce|moveresumeleave|moveresume1|movecancelleave|moveresetleave|moveleadflap|moveprefflap|moveold`, which follow every record of the volume
+  through `vol_trace` and require the ISR without A never smaller than before B joined; hooks TSDB_CMOVE_TEST
+  `hold_remove=PATH`, `hold_shrink=PATH`; a cancel lives in its Raft leader's memory only, so one that resumes a move tells the volume
+  leader every second that nobody leaves until B is in the ISR; it is dropped, and the move finishes, when A is OUT and only B is in
+  the ISR; no step takes a good copy out of the volume or the lead from it while the copies that stay are damaged, unheard or failed (`keep_out`,
+  asked up to the REMOVE itself, D-43): counting ISR members is never enough; what a good copy is, a server being drained included, has one
+  rule for `cmove.c`, `ctransfer.c` and `cheal.c`, `cl_copy_good` and `ctr_may_lead`: two rules are a wait for ever, `movelastdrain movedrainmin`); jepsen-cluster's `churn` nemesis moves kvr's replicas at random (the same ISR check over every node's voltrace when it runs alone). Users are the metadata group's: `tsdb cluster user ...`, logins on every member
   (Login and rights, below; docs/cluster-preview.md "Logins"). `tests/test_meta.c`: the state machine and a simulator of it under real Raft cores (`make meta-soak`
   for thousands of seeds; `make meta-mutants` plants bugs in meta.c and requires test_meta (its unit tests or the simulator's checker) to catch each);
   `tests/test_cluster.c`: tsdbd end to end (init, node add, leader killed, restart, witness, flags, retired, stalled
   disk, power loss under crashfs; `lease` and `hungloop` the leases and the serving loop's stamp, whose mutants
-  `make lease-mutants` plants; `forcestale`: a Raft leader answers `volume force-leader` with CLUSTER_ERR_STATE, "try
+  `make lease-mutants` plants; `silentlead`: a leader that is heard and names no such volume in its report
+  (killed, back within the node timeout, its volume not open yet) counts as resigned after `ABSENT_HOLD_NS`, 10 s, as
+  one that reports itself a follower does after 3 s (`leader_deposed`; `cutstuck`); `ownlease`, `staleraft`: the Raft
+  leader gives itself a lease on the terms of everyone else's (`promo_holds_lease(C.id)` in `heartbeat`, after its own
+  report); `openspin`: a leader elected while it was DOWN (back, its other volumes still opening, nobody else in the
+  ISR) is not elected again at every round (`down_elected`), nor for another ISR member that is up and still opening the
+  volume, whose report names it but has no log start (`report_open`, `openspin2`), be its copy DAMAGED or not: the saved
+  damage is loaded at the start and reported before the open, so DAMAGED never means "open" (`openspin3`, mutant
+  `damagedopen`; a report has the log's bounds for OK and DAMAGED); `downlease`: DOWN is no proof that a
+  lease is over
+  (`promo_step` waits for `promote_safe_ns`: a heartbeat before DOWN is applied gets a new one); `oldfault`: a report of
+  a failed copy replaces a leader at once, without that wait, so it must be fresh and of the record's epoch
+  (`vol_reports_fault`; `C.heard` outlives a Raft leadership); `openlease`: a
+  promotion keeps the lease from the old leader, one lease for all its volumes, only once another member answered the
+  fence (`promo_candidate` in `promo_holds_lease`: with nobody to promote, a server that opens the only copy of one
+  volume goes on serving the others); `grantlate`: a promotion whose grant is proposed has no time limit, since the grant may
+  commit however late: it ends when the entry is applied or with the Raft term (`promo.index`, `promote_duty`), and
+  holds the old leader's lease back till then (`transfergrant` for a transfer); `leaseterm`: a Raft leader gives no lease before
+  it has applied an entry of its own term (`lease_to_give`); `leadlate`, `faultback`: a read lease counts for a volume only if
+  the heartbeat that earned it, or an earlier one of the same leadership, said that this server leads it
+  (`repld_led_report`, `cluster_lease_covers`; ask `cvol_why`, `cvol_led_leased` or `cvol_lead_leased` about a cluster volume, never
+  `cluster_lease_valid` alone), and a promotion for a failed copy waits for the lease of an old leader that reports it leads
+  again (`promo_leads_again`), and for every lease while the Raft leader is newer than one lease (`promo_fault_passes`,
+  `faultraft`: its predecessor may have given one after the last report that it heard itself); `forcestale`: a Raft leader answers `volume force-leader` with CLUSTER_ERR_STATE, "try
   again", until it has applied an entry of its term, its record being behind its log till then, made with
   `TSDB_CLUSTER_TEST hold_apply_file`: no batch applied while `<state-dir>/holdapply` exists). The metadata state (NODE, IDENT,
   `raft/`, snapshot, `copy`, `retired`) lives in `--state-dir` on a local file system; log syncs and snapshot writes run on a disk worker thread (`dw_*`), never on
@@ -689,9 +797,13 @@ cgroup, so `nice` does not keep your work out of its way.
   copy), the leader commits `MK_GC_RELEASE` (`CP_RELEASE_GC`), issues guarded `CS_OP_DEL_REL` (verifying `caught_up`,
   whole state, exact `set_ver`, and server-side `rel_guard` before every delete), and commits `MK_GC_RELEASE_DONE`.
   `tests/test_ecgc.c` (mutants `gcunlinkfirst gcunrefleak gcnohold sweeplive sweepinflight sweepforeign unlistednoop
-  noretrytimer gcuncommitted gcnamedorphan gcsuspendignored holdatretire gcreplicanoop releasenomark`), `test_cluster ecgc`,
-  `test_cluster ecwhole`, `make ecgc-mutants` (`gcsuspendignored gcreplicanoop`), and `make whole-mutants`
-  (`wholeearly releasenomark readfromfilling`).
+  noretrytimer gcuncommitted gcnamedorphan gcsuspendignored holdatretire gcreplicanoop releasenomark
+  gcnogiveup`), `test_cluster ecgc`, `test_cluster ecwhole`, `make ecgc-mutants` (`gcsuspendignored gcreplicanoop`, and
+  the loop `ecdepose` below), and `make whole-mutants` (`wholeearly releasenomark readfromfilling`). A close of the engine
+  waits for the clean-up's round (`ecgc_eng_stop`), and a deposed leader closes before it is a replica again: so
+  `ecgcmk_work` runs with `cur_abandon` = the engine's `give_up`, which `ecgcmk_stop` raises, and a call to a stripe
+  member that is dead or hangs ends within 50 ms (it held the reopen for up to 30 s; `test_cluster ecdepose` reads the
+  time from the old leader's log line, `test_ecgc` `stop_midcall_case`).
 - `src/snapshot.[ch]` (R4 D3, D4; design-cluster.md 5.2-5.3, 8.1): the make side of a leader's snapshot. `snap_make`
   takes the cut P (the commit point) under `flush_lock` then `publish_lock` with no I/O (the part list, the memtables'
   segments and S, RSTATE, the COMMIT markers' files), releases both, hard links every part before it reads any (by its
@@ -748,14 +860,26 @@ cgroup, so `nice` does not keep your work out of its way.
   before it says GO. `snapinst_run.c` takes the volume from the manager (`cvol_install`: RECOVERING, driver stopped, engine
   closed), reads the old REPL as `keep` only then, runs `snap_install`, and the manager opens the volume as a new record
   (new open generation, REPLICA_OPEN waited for); P at or below the stopped driver's log end, or an epoch below the fence,
-  is "stale and not installed", checked before and after the close. `snapinst_leftovers` runs `snap_leftovers` at
-  `cvolfs_prepare`. Crash points `snap-received`, `snap-swapped`, `snap-halfswap`; STATUS `snap.*` and the metrics
+  is "stale and not installed", checked before and after the close. A replica that stopped as DIVERGED (or a failed
+  step-down) has its log replaced whole, by a copy that is as new as that log (`repl_log_as_new`: last epoch, then end;
+  `log_end_of`, `repld_end_refuses`, one rule for the manifest, the check before the close and the one after it; for a
+  refused-at-open copy with no driver, `replica_disk_log_end` / `snapinst_disk_end` scan on-disk `REPL` + WAL segments
+  with the same rule, `test_cluster snaprefusedack`, mutant `snaprefusedold`): it asks at once,
+  still in the ISR, and the leader counts on what it acknowledged under the same rid (`test_cluster divergeack`); it asks
+  with the record's epoch, never the one its driver stopped in, and by the newest record, never the set it stopped with
+  (`rset_newest`, `test_cluster divergeset`). A replica that is stopped or was refused at its open, and is fenced above
+  the epoch of its leader (a promotion that was given up), asks for no copy, which could not be installed: it sends the
+  REFUSE that a running core would (`fenced_above`, `rd_tell_fence`; `test_cluster divergefence refusedfence`), and the
+  leader steps down. A leader below `min_isr` can make a
+  snapshot too, cut at its commit point (its writers' answers wait elsewhere, `leader_answer`; `test_cluster
+  divergeheld`). `snapinst_leftovers` runs `snap_leftovers` at `cvolfs_prepare`. Crash points `snap-received`, `snap-swapped`, `snap-halfswap`; STATUS `snap.*` and the metrics
   `tsdb_snapshot_*` (docs/metrics.md). Tests: `test_cluster snapxfer snaplarge snapnospace snapbusy snapsrckill snaplost
-  snapstall snapcatch snapkill snappower snapfence snapdiverged addsnap keepcap`, `test_cvolfs`; mutants through
+  snapstall snapcatch snapkill snappower snapfence snapdiverged divergeack divergeheld divergeset divergefence refusedfence
+  snaprefusedack addsnap keepcap`, `test_cvolfs`; mutants through
   `make repld-mutants` (`snapnoverify snapsamelink snapnospacecheck snapsrcpromoting snapnosrcmax snapsharedmax
   snapnodonebits snapmakedown snapnowaitdone snapnostale snapnostall snapnosrcdown snapstalekeep snapinstallstale
   snapservebeforeopen snapkeepdiverged snapsetnodefer snapclosekeep snapdropafter snapnoendafter snapnofence
-  snapdivlogend snapnoleftovers`; each pinned to its FAIL line in `tests/repld_mutants.sh`). Not built: the receive-side
+  snapdivlogend snapdivold snapdeadepoch snapnoheld snapstopnostall snapsetfrozen snapnoleftovers`; each pinned to its FAIL line in `tests/repld_mutants.sh`). Not built: the receive-side
   rate limit, reuse of files the receiver holds (D4). An EC volume's `.ec` parts travel with their PPOS
   records (snap-ec, `src/snapshot.[ch]` above).
 - `server/repld_int.h` (r4-iface): the replication driver's structs (`rvol`, `rpeer`, `item`, `G`) and the few helpers
@@ -764,7 +888,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `server/cluster_int.h`: what `ctransfer.c`, `cmove.c`, `cset.c`, `cnode.c` and `cheal.c` (the Raft leader's side) need of `cluster.c` (`cl_*`:
   the clock, this node, the leader's peer, a proposal and its reply, the duty hooks, reported volume health) and the entry points `cluster.c` calls;
   all of it runs on the cluster thread only (`cheal.c` uses a private leaf lock only to hand its blocked-volume snapshot to the metrics collector).
-  `server/cheal.c` (R12, r12-heal; PLAN.md D8): automatic healing of `CL_HEALTH_DAMAGED` replicas on the Raft leader (`cheal_duty`: planned transfer via `ctransfer.c` for a DAMAGED leader to a healthy non-DAMAGED ISR member, `REPLICA_RESET` for a DAMAGED non-leader non-ISR replica while healthy non-DAMAGED ISR `>= min_isr`, one rebuild at a time, 10 min per-volume cooldown with exponential failure/recurrence backoff up to 1 h, `tsdb_cluster_auto_resets_total{why}` and `tsdb_cluster_heal_blocked{volume,why}` via `creport.h`; `TSDB_CLUSTER_TEST` `heal_off=1`, `heal_cooldown_ms=N`; `TSDB_CLUSTER_MUTANT` `healleader`, `healbelowmin`, `healrepeat`; `test_cluster scrubheal`, `make heal-mutants`). R4's wire pieces: admin ops 10 to 12
+  `server/cheal.c` (R12, r12-heal; PLAN.md D8): automatic healing of `CL_HEALTH_DAMAGED` replicas on the Raft leader (`cheal_duty`: planned transfer via `ctransfer.c` for a DAMAGED leader to a healthy non-DAMAGED ISR member, `REPLICA_RESET` for a DAMAGED non-leader non-ISR replica while healthy non-DAMAGED ISR `>= min_isr`, one rebuild at a time, 10 min per-volume cooldown with exponential failure/recurrence backoff up to 1 h, `tsdb_cluster_auto_resets_total{why}` and `tsdb_cluster_heal_blocked{volume,why}` via `creport.h`; `TSDB_CLUSTER_TEST` `heal_off=1`, `heal_cooldown_ms=N`; `TSDB_CLUSTER_MUTANT` `healleader`, `healbelowmin`, `healrepeat`, `healskipmove`; `test_cluster scrubheal movedamaged`, `make heal-mutants`). R4's wire pieces: admin ops 10 to 12
   (`CLUSTER_OP_VOLUME_TRANSFER`, `_VOLUME_MOVE`, `_REPLICA_RESET` in `cluster.h`), the Raft leader's command to a volume's member
   (`F_VOLCMD`, `CL_VOLCMD_*`) and the member's READY, link kind 5, peer protocol 7 for these, 8 now.
 - `src/coldops.h`, `src/coldops_dir.c` (R8, E22): the cold ops of one volume (put, open/read, delete, list, owner,
@@ -789,11 +913,16 @@ cgroup, so `nice` does not keep your work out of its way.
   most once per `coarse_s` from the newest `.ec` record's settle time; `eager` (jepsen) after a merge round or above
   1 MiB, 30 a minute; a failed key (a full store too) waits an hour, a key refused for now (`ecpolicy_transient`:
   UNAVAILABLE, deposed, fenced) 5 s doubling to 5 min (`ecpolicy_settle_refused`), said in the log with the key and the
-  code up to the cap (`test_settle --case backoff`, mutant `backoffhour`); a cluster settle asks the driver whether the
+  code up to the cap (`test_settle --case backoff`, mutant `backoffhour`), and a re-encode by the same rules on a list of
+  its own (`ecpolicy_reencode_refused`, the waits start over after a success; `--case rebackoff`, mutants `reencodehour
+  reencodenoforget`: with the hour for any refusal, a key settled again and again beside a member that had been away for
+  seconds went to 205 `.ec` parts in 15 minutes); a cluster settle asks the driver whether the
   volume would admit its COLD marker before any put (`eng_leader_admits`, `jr_ops.admit_probe`: below min_isr no
   orphans; `test_eccold --case down`, mutant `noadmitprobe`). `tests/test_settle.c` (mutants `ecrankdown settlenocheck
   settletwopass settlebusy coarsewhole`; the failure paths' handoffs `gcskip* gccommitted gcdouble` (gcpaths), `gcearly
-  nullnosync syncfailgo` (gcpower, crashfs), `nohaltstop` (halt)); `tests/test_settle_oracle.c` against an unsettled
+  nullnosync syncfailgo` (gcpower, crashfs), `nohaltstop` (halt), `putnogiveup` (putstop: `settle_put_as` runs the put,
+  and only the put, with `cur_abandon` = the engine's `give_up`, raised by `ecsettle_eng_stop`)); `tests/test_settle_oracle.c`
+  against an unsettled
   twin (`tests/oracle_mutants.sh`: a mutant counts as caught only by its own line).
 - `src/tiers.[ch]`, `src/tier.[ch]`, `src/tierctl.[ch]`, `src/tiersalv.[ch]`, `src/tier_health.c`, `src/tierfill.[ch]`,
   `src/tierscrub.[ch]`, `src/ecpart.[ch]`, `src/eccache.[ch]`, `src/ecswap.[ch]`, `src/ecskip.h`, `src/eckeep.[ch]`
@@ -885,7 +1014,8 @@ cgroup, so `nice` does not keep your work out of its way.
   parts via `ec_swap_salvage_at` (`ecgc_retire_locked_at` gated on all replicas applying past `MK_DROP_OBJ`, logging a
   warning when a dropped part shadowed lower blocks), and `ec_salvage_apply` applies committed `MK_DROP_OBJ` on
   followers and replay. Crash point `CP_SALVAGE_AFTER_MARKER` (`salvage-after-marker`); `CLUSTER_OP_VOLUME_SALVAGE = 27`
-  (`tsdb cluster volume salvage`); `test_cluster salvage`, `make salvage-mutants` (`salvageheard`, `salvagenotlost`).
+  (`tsdb cluster volume salvage`); `test_cluster salvage`, `make salvage-mutants` (`salvageheard`, `salvagenotlost`,
+  `salvagestop`).
 - `server/creport.[ch]` (R14 `r14-report`, `r14-progress`; §14.4, D22, D23): cluster heartbeat-section registry
   (`creport_section` / `creport_sec_encode_all` / `creport_sec_decode_into`) and cluster Prometheus metrics registry
   (`creport_metric_collector`, rendering immutable snapshots off cluster locks in `server/metrics.c`, exporting 55
@@ -935,8 +1065,12 @@ cgroup, so `nice` does not keep your work out of its way.
   stable and reads answer `UNAVAILABLE`), listens once a member, follows the
   members (`chunksrv_keep_peers` stops those that left); EC cluster volumes are production in 0.11.0 (no `--ec-experimental`
   flag). `TSDB_CHUNKSRV_TEST` is its test hook for `test_cluster chunksrv`. `tests/test_chunksrv.c` (mutants
-  `chunknofence chunkselfraise putokearly nocellcheck storeforeign nometacheck sumsonly noreqcheck noopmatch norespcheck`),
-  `test_peerlink chunk`, fuzz-replframe mode 9. Open: a store that hangs (not fails) in
+  `chunknofence chunkselfraise putokearly nocellcheck storeforeign nometacheck sumsonly noreqcheck noopmatch norespcheck
+  nogiveup listnograce`; in tsdbd `TSDB_CHUNKSRV_MUTANT`), `test_peerlink chunk`, fuzz-replframe mode 9. The client side:
+  a call or a remote put gives up once its thread's abandon flag is up (`call_over`: `cur_abandon`, looked at every 50 ms,
+  since nobody signals it), and READ, SUMS, EPOCH, LIST, DEL and DEL_REL (`op_fails_fast`) wait for a dead link only a
+  short grace counted from the drop (`CS_READ_DOWN_MS`), never their whole timeout; a new op whose caller must not hang on
+  one dead member belongs there. Open: a store that hangs (not fails) in
   fdatasync holds the backend's fence mutex and stalls every request (R13's health domains).
 - `src/chunkmove.[ch]` (R13 `r13-lmove`; E50, §15.3, D18): local chunk moves between two stores of one backend
   (`chunk_move(be, id, from, to, opts)`): raises the volume's fence on `to` first (refuses `CHUNK_ERR_EPOCH_UNSURE`),
@@ -967,7 +1101,8 @@ cgroup, so `nice` does not keep your work out of its way.
   disagreement (`tsdb_disk_class_mismatch`), binds unbound disks (`disk_bind`), and exports metrics. `disks_creport_register()`
   registers `HBS_DISKS` (`creport` section 12) in `cluster_start()` for all members including witnesses. The Raft leader
   proposes `STORE_ADD` for unknown `UP` store ids and `MEMBER_ROLE` on role change.
-  `test_cluster disks`, `make disks-mutants` (`TSDB_DISKS_MUTANT`: `nodevcheck classsilent missingasnew`).
+  `test_cluster disks`, `make disks-mutants` (`TSDB_DISKS_MUTANT`: `nodevcheck classsilent missingasnew
+  syncrefuses`).
   R13 `r13-fault` (E57, `docs/design-cluster-data.md` §15.6, `PLAN.md` D16): `disk_probe_*` runs one `health.c`
   `O_DIRECT` probe domain per present `--disk` (`down_ms` tracks `disk_stall_s` via `tsdb_health_set_down_ms`,
   `probe_hold_locked`/`probe_users` drain active probe callers before `disk_probe_stop` closes `probe_h`); a `DOWN`
@@ -996,7 +1131,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `tsdb_disk_bytes{store,class,use}`, `tsdb_disk_size_bytes{store,class}`, `tsdb_volume_full{volume}`, local
   `disk.<id>.*` / `vol.<N>.early_releases` / `vol.<N>.merges_held` and Raft leader `cluster.disks.<class>.*` in STATUS.
   Tests: `test_chunksrv` (`test_fill_mark`), `test_cluster diskfill`, `make diskfill-mutants`
-  (`TSDB_DISKS_MUTANT`: `fullall fullmergeon fullnorelease`).
+  (`TSDB_DISKS_MUTANT`: `waldecimal fullall fullmergeon fullnorelease`).
   R13 `r13-dev` (E12, E27, E54, `docs/design-cluster-data.md` §5.5, §15.6, `PLAN.md` D6/D19): per-disk `DOWN`/`OUT`
   timers on the Raft leader (`server/cluster.c` `propose_disks`, respecting `hold_until_ms`, mass-OUT guard,
   `failstop_out_s`, `rebuild_after_s`, and immediate `OUT` on `HBS_DISK_DF_DAMAGED` from `r12-chunk` daily damage >
@@ -1046,8 +1181,9 @@ cgroup, so `nice` does not keep your work out of its way.
   `CHUNK_ST_DOWN` erasure unless B reported the object filled for `(pos, set_ver)`; `eccache_reopen_vol` and filled-table
   purge run on stripe transitions), `CS_OP_DEL_REL` with server-side `cp_rel_guard`, and `CP_WHOLE_PROPOSED` /
   `CP_RELEASE_GC`. `tests/test_chunkpeer.c`
-  (mutants `ownepoch nosumcmp staleraise delbeforegc sticky unsuredown hedgeall noavoid hedgecorrupt readfromfilling`),
-  `tests/test_sfill.c` (mutants `fillnocheck fillfewerk fillsurvivortrust wholeearly`), `test_cluster ecbasic|ec16|ecwhole`,
+  (mutants `ownepoch nosumcmp staleraise delbeforegc sticky unsuredown hedgeall noavoid hedgecorrupt readfromfilling
+  putnoflag`: a put's pool threads take over the settle's abandon flag and give it back), `tests/test_sfill.c`
+  (mutants `fillnocheck fillfewerk fillsurvivortrust wholeearly`), `test_cluster ecbasic|ec16|ecwhole`,
   `make chunkpeer-mutants` (`ownepoch staleraise`), and `make whole-mutants` (`wholeearly releasenomark readfromfilling`).
 - `src/ecdiverge.[ch]` (R8 r8i; D8, D23, E26): durable `DIVERGED` file in the volume directory (48-byte offset-bound
   xxh64 records, torn tail cut after `tail_confirm`, damage fails open, `fdatasync` + `eng_sync_dir` on first record
@@ -1078,7 +1214,14 @@ cgroup, so `nice` does not keep your work out of its way.
   `SE_REMOTES="user@hostA:3 user@hostB:8:tag"` in its config.sh that bgrun.sh picks a free slot from, `make test-se-fleet`;
   copy it to `~/.claude/skills/` to use it in other projects); `skills/jepsen-review/` is the adversarial
   review of durability, recovery and failover code in the Jepsen style (claims, faults, histories, a checker,
-  evidence); `skills/job-watchdog/` (with `agents/job-watchdog.md` and `subagent-economy/scripts/watchdog.sh`) checks the detached jobs hourly for ones that died or hang, stops a hung one by its own process group, fixes harness causes and reruns it; `agents/iso-waiter.md` waits on detached runs. Personal settings go in the ignored
+  evidence); `skills/job-watchdog/` (with `agents/job-watchdog.md` and `subagent-economy/scripts/watchdog.sh`) checks the detached jobs hourly for ones that died or hang, stops a hung one by its own process group, fixes harness causes and reruns it; `agents/iso-waiter.md` waits on detached runs.
+  A full test run and its failures: `skills/full-test-run/` (with `agents/gate-runner.md`) starts, follows and reports the weekly
+  gate on Haiku: the scripts judge (`tools/gate-report.py`), and that agent may report a failure but never call one harmless or
+  leave one out. `skills/debug-test-run/` sorts the failures of a red run into groups with one cause; `skills/debug-test-failure/`
+  (a check that failed, a surviving mutant, a build), `skills/debug-crash/` (crash, sanitizer report, hang) and
+  `skills/debug-jepsen/` (a violation, or a run that said INCONCLUSIVE three times) find the cause of one, on Opus, and end with
+  one of four verdicts and the proof `debug-test-run/PROOF.md` asks for: made to happen at will, and gone with the change. Each
+  runs as an agent of its own (`context: fork`) and hands over a patch; it never commits. Personal settings go in the ignored
   `.claude/settings.local.json`. `.githooks/commit-msg`: the commit rules for everyone (`make hooks`).
 - `.github/workflows/release.yml`: a pushed tag `vX.Y.Z` (or Actions -> release -> Run workflow with an existing tag)
   builds the tarball from exactly the tag (`.github/scripts/release-build.sh`: make dist, dist-test,
@@ -1101,10 +1244,10 @@ cgroup, so `nice` does not keep your work out of its way.
   (`--tier`) and `storage.tier.cache` in R15.
 - `src/compat_triple.h`, `server/statever.h`, `server/cupgrade.[ch]`, `server/cprepare.[ch]`, `tools/check-compat.sh`
   (`tests/data/compat.txt`, `tests/test_statever.c`, `tests/test_check_compat.sh`; P1): folded compat triple
-  `(FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION)` (`13 14 14`, `tsdbd --compat`), `HELLO` v12 + `F_HELLO_REJECT`,
+  `(FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION)` (`13 15 15`, `tsdbd --compat`), `HELLO` v12 + `F_HELLO_REJECT`,
   `HBS_BUILD` (section `13`), `CLUSTER_VERSION` (`META_LEVEL` via `upgrade finish`), `tsdb_cluster_builds_mixed_seconds`,
   resumable `node prepare` Raft-leader duty (margin and voter-majority check, re-checked for READY with `prepared_unsafe` in `UPGRADE_STATUS` byte 3, hold, leadership/Raft hand-off, `balance.c` exclusion; mutants `preparenoquorum`, `make prepare-mutants`), `META_OP_COMPAT` (`upgrade finish` records the triple every member runs after an in-place window: the recorded triple changes by nothing else, and the op clears any prepare; `tests/upgrade/inplace.sh`, peer and level+peer builds; `make upgrade-window-mutants`: `finishnounheard finishnocompat`),
-  read-only per-server state-file version preflight (`STATEVER_WINDOW_MSG`), and `tests/data/meta-snap-v14.bin`.
+  read-only per-server state-file version preflight (`STATEVER_WINDOW_MSG`), and `tests/data/meta-snap-v15.bin`.
 - `src/bkcut.[ch]`, `src/bkstore.[ch]`, `src/bkrenc.[ch]`, `server/bkcopy.[ch]`, `server/cbackup.[ch]`,
   `server/restore.[ch]`, `tools/bkexport.[ch]` (`tests/test_bkcut.c`, `tests/test_bkstore.c`, `tests/test_bkexport.c`,
   `tests/test_cbackup.c`: the Raft leader's side alone, the cluster around it faked; `tests/test_netimport.sh`; P2/P3): hard-linked cuts at commit point `P` (`CUT`), `BACKUP_PIN` + `ecgc_set_pinned_cb`
@@ -1141,16 +1284,30 @@ cgroup, so `nice` does not keep your work out of its way.
   forward clock jump raised `soak_clock_ceiling_ms` to), the `arch` series (no retention, written once) is read back whole
   and is what the restore comparison compares, and `TSDBD_TEST_DROP_INSERTS=N` (tsdbd drops acknowledged insert frames of 16
   rows or more) must fail it; the soak refuses to run with faults unless power and slow are eligible (`--crashfs`,
-  `--outagefs`; soak.sh passes them). The rows check reads below the worker's `tick_floor`, requires only rows above the
+  `--outagefs`; soak.sh passes them);
+  a scheduled operation that came due 3 s before the end or earlier gets its first turn even past the end (they share one
+  thread; `tests/test_soakops.sh` 1b). The rows check reads below the worker's `tick_floor`, requires only rows above the
   retention cutoff of the end of the read, keeps a ring for the whole retention window and fails when a volume's check
   read no window; the soak's RSS check runs under crashfs too, whose directory-operation records are an arena compacted by
   `compact_dops` (its comment argues which records a power loss can still need: a durable rename only where an operation
   that is not durable, or a truncation not yet synced, lies behind it; `tests/test_crashfs.c` `manyops-rss`, and
   `differential`: random sequences must leave the same tree with compaction at every operation and with none, mutants
   `dropdir dropfile nochain droptsave droplive` via `CRASHFS_MUTANT`; TSDB_CRASHFS_SEQS=N for a longer run), its file
-  records are reused, and a full table aborts the process loudly; the `rebuild` fault's refused volume is excused
-  for its member and volume only (`rebuild_excuse_*`); a member held down 10 minutes or more must be OUT and then UP.
-  Soak mutants: `leakseries`, `lostwrite`, `noretention`, `nowindow`, honest `slowwrite`, `slowread`, `smallring`, `onlyrebuild`.
+  records are reused, and a full table aborts the process loudly. The shim hooks glibc's fortified names too (`__openat_2`,
+  `__open_2`, `__read_chk`, `__pread_chk`: what Ubuntu's compiler, `_FORTIFY_SOURCE` by default, calls for an open with
+  flags known only at run time); without them CLOCK, LOSSY and TIERS were outside every power loss and EIO on such a
+  machine, and inside them on AlmaLinux (`test_crashfs` `fortified`, mutant `nofort`; outagefs has them as well): a new
+  hook needs its fortified twin. The `rebuild` fault's refused volume is excused for its member and volume only
+  (`rebuild_excuse_*`), and its round is void, counted beside the rebuilt ones, when the metadata record no longer
+  names the replica the round took (the cluster moves replicas by itself after a server was OUT); a member held down
+  10 minutes or more must be OUT and then UP. The drift check (`soak_check_csv_internal`, `--soak-check-csv`) compares
+  only samples of one server with the same roles (the last column of `resources.csv`: volumes held, volumes led, the
+  metadata group's lead, counted from the first time in a life on), gives runs below 300 s 8 MiB, 32 descriptors and
+  40 threads or 10%, whichever is more, and where the machine's transparent huge pages are `always` the soak's servers
+  run without them. The rows check requires nothing within 2.2 s of the retention cutoff: a new leader's retention clock
+  may run 2 s ahead (`RET_CLOCK_FAILOVER_MARGIN_MS`). Soak mutants: `leakseries` (tsdbd loses 4 MB a second,
+  `TSDBD_TEST_LEAK_KB_S`), `lostwrite`, `noretention`, `nowindow`, honest `slowwrite`, `slowread`, `smallring`,
+  `onlyrebuild`, `rebuildmoved` (its first rebuild round loses the replica to a move).
 - `tools/`: CLI and benchmarks. `tests/`: tests; `tests/jepsen/`: the
   fault-injection harness and the `crashfs` LD_PRELOAD power-loss simulator.
 
@@ -1158,7 +1315,8 @@ cgroup, so `nice` does not keep your work out of its way.
 
 - **Last write wins.** Among parts, a higher block number is newer; memtables
   are newer than every part. Block numbers are assigned, files renamed and parts
-  listed in one step under `publish_lock` (`parts_publish`, `mt_flush`).
+  listed in one step under `publish_lock` (`parts_publish`, `mt_flush`), the
+  numbers from `block_take` and nowhere else.
   Allocating a block number anywhere else lets a merge span a part that is
   still in flight and resurrect older values. Because memtable rows rank above
   parts, a large insert, replace or delete registers its keys (`lw_fence`: a
@@ -1219,6 +1377,13 @@ cgroup, so `nice` does not keep your work out of its way.
   by this open or not (final names seen at open may be in the page cache only), and before it unlinks the intent:
   unsynced directory operations reach the disk in any order, and an unlink kept with a rename lost leaves the insert
   half there (`tests/test_intents.c`, crashfs with `CRASHFS_TEAR`; mutant `unlinkfirst`).
+  **Another process may have the same pid** (always 1 in a container), and `tmp_<pid>_<counter>` and
+  `txn_<pid>_<counter>` count from 0 in each. So an open syncs the directory once it has removed the old temporaries and
+  intents and before it names anything (the end of `load_parts`), and the roll-forward never renames a temporary over a
+  final name that is there: that intent has published its part, and the temporary is another process's. The recoveries of a
+  settle, a re-encode, a cold apply and an unsettle (`foreign_tmp`, src/ecswap.c) look at the `retired_` name as well. A
+  lookup of a recovery that fails is never "not there", and a leftover that cannot be removed fails the open, unless it is a
+  directory (mutants `noopensync`, `eioasgone`; `overwrite` in `test_intents` and `test_ecswap`).
   **Drops are atomic too** (`drop_retire_parts_locked`, part.c "atomic drops"): `tsdb_drop_before`, the TTL drop of the
   merge thread (one intent per pass) and a replica's DROP write a drop intent (`tsdb-drop 1 <n>`, the part names, under
   a `txn_` name) and sync it and the directory before the first `retired_` rename, unlink it only after the directory
@@ -1243,6 +1408,35 @@ cgroup, so `nice` does not keep your work out of its way.
   directory; a rename after fsync of the directory. In sync mode
   (`wal_sync_ms = 0`) a memtable row is visible to queries only once the WAL is
   synced up to it (`mt_collect` with `visible`).
+  **What a start finds is not durable because it can be read** (`src/ondisk.[ch]`): a process killed before its sync
+  left dirty pages, one that stopped on a failed sync left clean ones that no later sync writes or reports. Every file
+  that a writer's or a replica's open, or tsdbd's own start, reads and relies on goes through `ondisk_file` first
+  (fdatasync, then `posix_fadvise(DONTNEED)`, then the caller reads), every directory whose names it relies on through
+  `ondisk_dir` or `ondisk_parent`; a failure is `TSDB_ERR_IO` with a line naming the file and fails the open. Only one
+  failure does not: a `--disk` that this server knows and whose directory cannot be synced at the start is that disk's
+  fault alone (E57): its store is DOWN, one line, and tsdbd starts (`disks_prepare`; the engine root's disk and a disk
+  never used before still refuse; `test_cluster disks`, mutant `syncrefuses`). A two-slot file (FNO, CLOCK, FEEDSLOTS,
+  REPL, EPOCH) needs the drop most: a newest slot that only the cache has sends the next store over the last good one.
+  An intent's directory is synced before the first rename (`intents_recover`), or a power loss keeps some renames and
+  loses the intent. `wal_tail_true` (memtable.c) does it for the segments a replica or a feed keeps, and stores the
+  cached valid prefix anew when the disk differs (a hole before records that did get through is damage to every
+  loader). `ID` must also be whole (`id_read`): cut short with no volume in VOLUMES it is a first open that died and
+  is written again, with volumes it is `TSDB_ERR_CORRUPT` (every volume's `ROOT_ID` is a copy). Exempt: read-only
+  opens and followers and `fsync = 0` (they sync nothing, TIERS and the tier's poll of it included), what is always
+  stored anew before it is relied on (a plain writer's WAL, replayed into parts; MANIFEST; SCRUB cursors; `tmp_*`),
+  and `src/raft`, which has the rule itself (`settle()` in raft_log.c; cluster.c syncs its directories). **A new file
+  that an open relies on needs the helper, a case in `tests/test_ondisk.c` (three lives under crashfs: one killed at,
+  or failing in, the sync; one that builds on what it finds; one after the power loss) and a label of its own, FILE or
+  FILE@WHERE, for every call, in the `skip:` mutant list** (`TSDB_ONDISK_MUTANT=nosync|nodrop|nowalanew|skip:SITE`:
+  two calls under one label hide each other); a backup worker follows it on its
+  target (`src/bkstore.c`, sites `*target`: what a killed worker left there; `test_bkstore` case power); `test_cvolfs`
+  has `v<N>`'s name (`skip:parent@vN`), `test_cluster killpower` the metadata log's. crashfs carries what is unsynced from one process to the next with
+  `CRASHFS_STATE=FILE` (`CRASHFS_MODE=kill`, and `eio` that goes on lying), and to one that writes and dies beside a
+  running one with `crashfs_give` / `crashfs_take` (a case marked `beside`); its header lists what a real page cache
+  does and it does not. Limits: **a directory after a failed fsync** (nothing drops its names from the cache, and a
+  later fsync can return 0 over names that are not on the disk; fail-stop and the file system's journal are all there
+  is); and an append of more than a page in SERIES, CLASSES and the like whose sync failed after some pages got
+  through opens as damage, as after a power loss in the middle of it.
 - **Fail-stop** ("fsyncgate"). A failed write or sync whose data an
   acknowledgement may already rely on (the WAL, a directory fsync after names
   became visible, MANIFEST, SERIES, STATES) calls `eng_fail`: after it
@@ -1272,7 +1466,58 @@ cgroup, so `nice` does not keep your work out of its way.
   memtable in `flushing` for a retry, and the next `mt_flush` must still flush
   the active memtable after it, or a large insert lands under older memtable
   rows. Parts already listed are never discarded after a failure
-  (`db_add_parts` cannot fail). `test_failstop` and `jepsen --nemesis eio`.
+  (`db_add_parts` cannot fail). `test_failstop` and `jepsen --nemesis eio` (which files may fail and leave the server
+  running: `eio_fails_call_only` in jepsen.c: `tmp_*`, `txn_*` and `CLOCK`).
+- **After a leader's marker there is no plain error** (`leader_marked`, src/replica.c). Once the marker of an operation is
+  committed every replica carries it out, whatever the leader does. A leader whose own step then fails (the publish of a
+  large insert, delete or replace, a drop's retire, the record or table of RETENTION or CLASSES) fails its engine and
+  answers `TSDB_ERR_INDETERMINATE` (tsdbd closes the connection), never NOMEM, IO or ABANDONED, which say "nothing
+  happened": a leader that went on answers otherwise than its replicas, and its next RETENTION or CLASSES record names an
+  offset where they have something else (they stop as CORRUPT). A function that stops the engine itself (SERIES, STATES
+  and LOSSY do, on a failed write) turns its IO into INDETERMINATE with `leader_outcome`. So whatever can fail for want
+  of memory or a descriptor comes BEFORE the marker (`ret_open_locked`, `cls_open_locked`, `append_locked`'s buffer),
+  where a failure is a plain refusal. A MANIFEST that could not be built for want of memory after the change is durable
+  and in force is no failure of the change (`manifest_publish_done`: 0; followers see it with the next one).
+  `lead_pos`, the marker's position kept for the publish on the same thread, belongs to one operation: `jr_intent`
+  clears it, or a delete that matches no part records another volume's position as `done` and a later replica skips
+  COMMITs silently. The same holds when `leader_drop`'s `mt_flush_held` fails after `MK_DROP` is logged (`fno != 0`, e.g.
+  `tmp_` part ENOSPC/EIO where `mt_flush_do_inner` still syncs and ships the marker) or when `leader_commit` / `jr_cold_ex`'s
+  WAL `fdatasync` fails after `jr_ops.bytes` handed the marker to replicas: unless deposed, the leader fail-stops via
+  `leader_marked` and returns `TSDB_ERR_INDETERMINATE` (never raw `TSDB_ERR_IO`, so `tsdbd` closes the connection; `test_cluster writerfailcommit`).
+  `leader_rs_kept` and `lk_unlink_upto` never advance `RSTATE.kept` or unlink a segment past an unpublished `COMMIT`/`COLD`
+  marker (`!keep && fno > rs->done` in `db->lf`), draining deferred segments in `jr_commit`/`jr_cold_commit`;
+  `replica_open_log` refuses (`TSDB_ERR_CORRUPT`) an `RSTATE.kept` that skips an unapplied `COMMIT`/`COLD` marker
+  (`case_kept_unpub_commit`, `TEST_REPLICA_KEPT_ONLY=1`, mutants `leaderkeptunpub ropenskipcm`).
+  The same holds for a call over several cluster volumes (`insert_slots`): once one volume has its
+  rows, a refusal of the next that means "send it again" (UNAVAILABLE, READONLY) is INDETERMINATE. `test_replica`
+  `case_leader_marked`, `case_lead_pos_left` (`TEST_REPLICA_MARKED=1` alone; mutants `leadposleft markedgoeson markedrc
+  preparelate manifestrc dropflushrc commitsyncrc`; hook `eng_test_fails`), `test_cvol` `test_split` (mutant `splitrefused`).
+- **Below `min_isr` a leader works on and holds its answers** (`src/memtable.c`; design-cluster.md 5.1). Two points: the
+  commit point (`lead_commit`: what the whole ISR holds) drives everything in the engine, as on every replica (visible
+  rows, flushes, dictionary records, drops, a snapshot's cut); the answer point (`lead_ack`) is how far a client may be
+  told "done", and stays behind while the ISR is short (`eng_leader_commit_held`; `eng_leader_commit` moves both), or
+  while the record names another leader or epoch than the core's, whose ISR says nothing about this log
+  (`may_answer_locked`; `test_cluster forceheld`, mutant `heldanyleader`), or while a member of that ISR lacks the held
+  position (`force-leader` adds its replica in a record of the old epoch, before the promotion: `forcedown`,
+  `forceback`, mutants `heldanymember heldnorecheck`; looked at again in every round of `vol_main`, for an ACK brings no record, but
+  never before the core has the driver's record: mutant `heldearly`). A call
+  that saw its records committed notes the position (`leader_owe`) and passes its result through `leader_answer` as its
+  LAST step (an inline test of `db->jr`: every one-row insert of a plain engine passes it), **with no engine lock held**:
+  the ISR may come back only through a snapshot, whose cut and barrier take `flush_lock` and every dictionary's lock, so a
+  wait under one of them stops the volume for good. A new operation that appends a marker for a client needs both
+  (`leader_outcome` does the second for the dictionaries); an idempotent write keeps its session locked until it is
+  answered, and one whose session record says "done" is answered by `leader_seen`, never "done" below `min_isr`.
+  A write that finds nothing to change and logs nothing (a delete of no rows without a session, a lossy setting that is
+  there already) is answered by `leader_unlogged`, asked after the look at the data: like a read, only under a lease that
+  counts for the volume (`jr_ops.read_probe`), since no replica vouches for it (`test_cluster leadlate`).
+  `jr_markers` notes by itself; `jr_markers_append` / `jr_markers_wait` do not, because their callers work in the
+  background, but for a salvage, whose operator is told "dropped" or "restored" (`salv_answer` in src/ecsalvage.c).
+  Whatever a server's stop joins before `repld_stop` must not wait for either point by itself: nothing moves them once
+  the cluster thread is gone (`repld_end_waits`, called by `cvol_stop` while a salvage runs and by `conv_stop` for a
+  conversion's step).
+  `test_replica` `case_leader_answers` (`TEST_REPLICA_ANSWERS=1` alone; every kind of operation; mutants `onepoint
+  answerheld batchanswer seenheld unloggedok`), `test_eccold --case salvage` (mutant `salvageanswer`), `test_cluster minisr`,
+  `divergeheld`, `salvage` (step 11: the stop; mutant `salvagestop`).
 - **Volumes** are added only by an operator (`tsdb <dir> volume add`, `tsdb_volume_add[_dir]`) or by embedded
   `tsdb_series_at` with `create_volumes` (tsdbd and the CLI set it to 0: a client naming an unknown path gets
   `TSDB_ERR_NOTFOUND`, and no directory or file is made). Every add checks the path (`path_valid`: absolute, no
@@ -1294,7 +1539,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `TSDB_ERR_NOTFOUND` for lookups). A 32-bit variable, `%u`, Java `int`, Rust `as u32` or Python `"I"` that holds an
   id is a bug that tests with ids above 2^32 find; row files of the benchmarks keep a u32 series NUMBER that indexes
   the bench's table of ids, never an id. Ids are never reused and mean nothing in another database (export and
-  import name series, not ids). `tsdb_abi_version` (3 in 0.9.0 and 0.9.1, 7 in 0.10.0: 4 and 6 the statistics, 5 the latest table, 7 `tsdb_latest_stats`) changes when the C structs or signatures the bindings use change.
+  import name series, not ids). `tsdb_abi_version` (3 in 0.9.0 and 0.9.1, 7 in 0.10.0: 4 and 6 the statistics, 5 the latest table, 7 `tsdb_latest_stats`; 9 in 0.13.0, 10 on main: the value filter, first and last, resampling, the feed's reader) changes when the C structs or signatures the bindings use change.
 - **Log numbers (`fno`) never go back.** Every WAL record (format 9: a 32-byte header with `fno` and `commit_ms`) takes
   numbers (rows: one per row; a marker: `span`), assigned in `wal_buffer` under `buf_lock`. They must never be
   handed out twice across opens, whatever was removed in between (a segment after its flush, a part by retention,
@@ -1316,6 +1561,38 @@ cgroup, so `nice` does not keep your work out of its way.
   across two; the limit; `requires=`; mutations: numbers restarting from parts, the bound from MANIFEST, a segment
   unlinked before `FNO` holds its end, a marker replayed as rows). The jepsen rot nemesis leaves `FNO` alone: no
   workload there sees a number handed out twice.
+- **A number in a file name is used once**, whatever a drop removed before a restart (`src/fno.c`). The names
+  `p<key>_<block>_<block>_<level>.part` and `wal_<seq>.log` outlive their files in others' memory: a follower holds the
+  dropped part open under it, the report after an outage asks whether "that part" is there, a settle's recovery takes
+  `settled_<name>` for its own rename. Up to 0.13.0 an open counted both numbers from the files it found, so they went
+  back. Now each slot of `FNO` carries a floor for both, in the same disk sector behind the 32 bytes that 0.13.0 reads:
+  - Blocks: `block_take`, under `publish_lock`, stores the floor 4096 ahead (`FNO_BLOCK_LEAD`), so one `fdatasync` serves
+    that many parts and a crash leaves a gap; a writer's clean close stores the exact number.
+  - Segments: `fno_require`'s second number, in the store that comes before a segment goes anyway; exact. A replica's
+    segments are numbered by its leader and are never recorded or taken from there.
+  - An open that begins above what `FNO` says stores that at once (`fno_open_floors`): what told it (a file's name, a
+    damaged slot, the engine before a reopen) need not be there the next time. It runs once nothing can refuse the open any
+    more. For a directory that 0.13.0 wrote last (it zeroes the floors it does not know) `load_parts` also counts the numbers
+    in the names of `retired_*` and `settled_*` files and of the change feed's links, and `wal_open_numbers` what a drop's
+    marker in the feed tells: before the replay, whose parts must lie above it (`drop_redo`).
+  - Until `fno_open_floors` has run the engine is not `fno_ready`: no number is handed out, no close writes `FNO`, and
+    `graveyard_purge` removes nothing. So an open that is refused, or cut, leaves the next one everything it needs to find
+    out the same: the names of the old files, and a damaged slot (by which a feed knows that it needs a new `feed_id`).
+  - One damaged slot: blocks and log numbers skip 2^40, segments 1024 (`FNO_SEQ_BELT`), counted from the highest number
+    that anything on the disk names. 1024 is enough only while the slots are not further apart, so an open leaves the floors
+    in both, not further apart than those skips (`slot_behind`): where one slot alone has them (0.13.0 wrote the other),
+    `fno_open_floors` stores at once, over the slot without them, unless the log numbers of the two lie further apart than
+    that skip (then over the other, and again); where one is far behind (an outage took the storage back) it stores again.
+  - A store after one that failed is refused under `fno_lock` (`eng_check`): the thread that waited for the lock would
+    otherwise sync again, get a 0 that proves nothing, and remove a segment or name a part.
+  - No number reaches `FNO_BOUND_MAX` (segments: `FNO_SEQ_MAX`, above those of a cluster's last epoch): the store that
+    would record it fails the engine, and a file name with a number beyond it is not counted.
+  - `eng_reopen` hands the old engine's numbers to the new one (`open_min_block`, `wal_seq_min`): the storage may have lost
+    the newest `FNO` too.
+  `tests/test_names.c` (every case above, followers, the outage report, power lost at every step with each unsynced
+  directory operation undone alone; mutants `noload noblock offone closeseq noseq nobelt nonames nomarker markeralone
+  noreopen behind noopen oneslot farslot keepnewest onecopy afterfail earlypurge`; `test_feedstore` and `test_replica --mutant earlyready`).
+  `eng_test_no_floors` gives the old numbering, for the rules that must hold on directories of older releases.
 - **Retained segments** (change feed, `docs/design-cdc.md` 2.2, 2.6, 2.13; `src/feed.h`). With a feed on (a `FEED` file and
   `requires=feed` in META; both are made by `tsdb DIR feed enable` or `tsdb_feed_enable`, root volume first, FEEDSLOTS between)
   a WAL segment the engine is done with is renamed `fwal_<seq>.log` (flush, open, close) instead of unlinked; with it off
@@ -1329,6 +1606,38 @@ cgroup, so `nice` does not keep your work out of its way.
   root's state (`feed_open_reconcile`); disable removes FEED first. The renewal of `feed_id` (torn FNO at open, `feed new-id`)
   writes the new FEED before FNO is raised. Tests: `tests/test_feedstore.c`, `tests/test_cli_feed.sh`, `jepsen --feed`
   with `tests/jepsen/feedcheck.c`.
+- **The change feed's log and reader** (docs/design-cdc.md "F2 to F7 as built", docs/feed.md; `src/feedlog.[ch]`,
+  `src/feedread.c`). With the feed on, everything that changes what a reader sees has a marker in the WAL, at the place
+  of its effect. A direct commit: links `f<L>_<part>`, the intent (v6, a `feed` line; the commit point), the renames
+  and their directory fsync, then the COMMIT marker synced under `publish_lock` inside the write's fence, then the
+  intent's unlink; so no part is listed (merged, dropped) before its event is durable. `drop_before` and
+  `set_retention` log their marker first under `flush_lock` and are redone at the open. **A replayed segment is sealed
+  (`fwal_`) only after what its markers ask for is redone** (`feed_replay_pending`, `wal_open_retire`): the open looks
+  at `wal_` segments only (mutant `sealfirst`). A new operation that changes rows needs a marker or a line in
+  feedlog.c's list of what makes no event. An event's number is a function of its record, never of the reader's selection:
+  stored positions depend on it. The reader delivers only below `wal_durable`, compares the floor after it opened the
+  next segment, and takes no lock a writer waits for while it reads. The cleaner removes a commit's links before its segment.
+  **A feed that starts at now** takes `flush_lock` and `publish_lock` for the moment it reads the number (`feed_now`): a
+  direct commit holds `publish_lock` from before its marker until its parts are listed, a drop and a retention change
+  `flush_lock` until they are done, so nothing is behind the position that queries do not show yet (mutant `nowearly`).
+  Each volume's position stands from `tsdb_feed_open` on, and a volume that a reader's cursors do not name begins at its first event
+  or ends with FEED_GONE, never silently at now (`unknownnow`; `latefirst`: but one that holds none of the ids asked for
+  does start at now). A cursor's check stands from the open on, also while its volume is away (`novcheck`). The turn passes
+  at the end of each record (`turn`, `hog`).
+  **A segment of markers alone** (large writes only) is sealed by the flusher once a minute, or when the cleaner asks
+  (`wal_seal_markers`, `feed_seal_want`), else no limit reaches it (`noseal`); retained_bytes counts the parts that only the
+  feed's links hold. A record-less segment is unlinked (`keepempty`). **A re-log** (`wal_relog`, a reopen after an outage)
+  loses the markers, so the volume gets a new `feed_id` (`relogsame`); `feedlog` goes from META before the first segment is
+  replaced, else a crash after that leaves a log without its commits' markers under the old `feed_id` (`reloglate`).
+  `requires=feedlog` says the log has all this; a volume with `feed` alone gets a new `feed_id`. tsdbd serves a stream on
+  a parked worker (`worker_waits`), checks the rights of every record (`feed_accept`), and a client never resends
+  FEED_SUBSCRIBE. Once a login ended, no position and no event may follow (what it was refused is behind them: `latepos`),
+  the first positions included (`earlypos`).
+  FEED_INFO answers from the cleaner's index, never from a directory: one on storage that hangs would hold a worker
+  (`test_unavailable`). No feed on cluster volumes, followers and read-only handles. Tests: `tests/test_feed.c`
+  (`TSDB_FEED_ONLY=events|positions|edges|selection|upgrade|copy|volumes|bounds|empty|failed|live|power|cleaner`, crashfs at
+  every step, 28 mutants), `tests/test_server_feed.c` (`TSDBD_FEED_MUTANT` `norights staleauth nocap nocancel nopark latepos
+  nofirstpos nomidpos posgroup earlypos`, and `nomem` and `slowopen`, faults that the test plants itself; `TSDBD_TEST_FEED_POS_MS`).
 - **Crash recovery** relies on each part's `wal_seq`: a WAL segment is replayed
   only into partitions without a part from that segment: a replicated leader keeps its flushed
   segments for the replicas (`eng_leader_keep`): one goes only once its last position is at or below min(the driver's
@@ -1340,6 +1649,24 @@ cgroup, so `nice` does not keep your work out of its way.
   The files of the committed COMMIT markers in kept segments stay with them on every member as `keep_<pos>_<key>.part`
   (a replica's apply and open rename the stage_ file; a leader serves them from its attach, by position, never by name
   alone; `test_replica keepfiles`, mutant `replicadropsfiles`).
+  **A replica stages a file under its name in the marker** (`stage_<xxh64 of the name>.part`), so two markers that name
+  their files alike share one staged file. A COMMIT's names are its leadership's own: `p<partition>_<commit_tag>_<n>_0.part`,
+  the tag drawn at random by `eng_leader_attach` (it was the pid, which a container has again after every restart, with `n`
+  from 0). A COLD's are block numbers of the leader's directory and can repeat at the next leader, older logs hold pid
+  names, and two COLDs of one leader name the very same file when both carry a late part (Y) along unchanged (a settle,
+  then a re-encode under the same Y). So whoever forgets a marker leaves a staged file that another one still needs
+  (`stage_other_needs`): a cut, an apply and the open's `open_keep_done` (these two make keep_ a second link, never a rename,
+  then), and the leader's `leader_links_drop`. Without that a position acknowledged on the strength of the file is gone
+  with it, or the replica stops at the second marker. A stager records its file (`stage_record`) only where the name
+  still is that file, looked at under the same hold of `rp->mu`: a cut takes `rp->mu`, not `stage_mu`; and before it
+  replaces a file its record goes (`stage_forget`), or a marker that arrives meanwhile is acknowledged for the old one. On
+  the leader a COLD's names are pending (`leader_links_pend`) from before its links are made until its marker is noted, so
+  the drop of an earlier marker's segment leaves them; whether a link is still used and its unlink are one hold of
+  `links_mu`; a link that is this very file already is never made anew (`leader_link_make`). A marker in the log without its
+  link stops every snapshot while its segment is kept. `test_replica` `case_commit_names`, `case_stage_shared`,
+  `case_stage_cut_race`, `case_stage_stale`, `test_ecapply` `sharedy`, mutants `namepid`, `cutshared`, `stageunseen`,
+  `stagestale`, `applyshared`, `openshared`, `dropshared`, `droppending`, `relink`,
+  `pendlate`.
   Kept segments (a leader's flushed ones, a promoted replica's, and a replica's flushed ones at or below its saved
   floor, `kept_save` by the applier under `apply_mu`, never `rp->mu`) are named in RSTATE (`kept`, saved before a drop
   can take their rows out of parts): a writer's open neither replays nor removes a segment at or below it, a replica's
@@ -1349,6 +1676,15 @@ cgroup, so `nice` does not keep your work out of its way.
   only once the commit floor the driver saved covers its end (`lrq`, `leader_replay_floor`): the same directory
   reopened as a replica at that floor replays it (`test_replica` LR and PL, mutants `replayleadnofloor replayopennone
   replayopennofloor`).
+  **Whether a COMMIT's parts got their names is asked at the open and nowhere else.** Up to 0.13.0 an open counted on from
+  the highest listed block, so a publish that a crash cut short left its numbers to whatever was published next; `FNO`'s
+  floor ends that, but not at the first open of a directory that such a release wrote. RSTATE's `doing` (a COMMIT's
+  position, first block and number of parts, saved before its parts are named, by a leader and a replica alike) is
+  therefore settled by the open itself (`rs_settle_doing`, src/replica.c): after the parts are listed and before anything
+  can publish, the directory synced (at the end of `load_parts`) before `done` is saved. Never ask later, in the replay, whether "that block is listed":
+  a flushed segment's part had taken it, and the replica passed an acknowledged large write it did not have
+  (`test_replica` case BR, `TEST_REPLICA_BLOCK_ONLY=1`; mutants `doingnosave doingnoclear doingnodirsync
+  doingfirst`).
 - **Opt-in error-bounded lossy compression** (`src/quant.[ch]`, `src/lossy.[ch]`, `docs/design-lossy.md`,
   `docs/lossy-compression.md`). Every standard series creation API/CLI/client method defaults to 100% lossless
   (`TSDB_LOSSY_NONE`) and never creates `LOSSY` or writes `requires=lossy` into `META`; when `has_lossy` is false,
@@ -1441,12 +1777,22 @@ cgroup, so `nice` does not keep your work out of its way.
   exactly REPLICA_ADD, REPLICA_REMOVE and REPLICA_RESET and by nothing else; every replication message carries it and a
   receiver drops (and counts) another version's (a FENCE excepted); the driver adopts a new version only on the volume's
   thread, with the core's actions drained (`REPL_E_PENDING`), remapping its per-index state by node AND rid in the same
-  step, and hands the core only records of the core's own version (`repl_dropped_meta`); a leader whose change removes a
+  step, and hands the core only records of the core's own version (`repl_dropped_meta`); a leader that hears of a later
+  epoch and a set change in one record (it was cut off) steps down before the set change, which its core would refuse
+  (`test_cluster setcutoff`, mutant `setnodepose`); a leader whose change removes a
   member of its record's ISR commits nothing until it adopts the new record. A removed or reset member's directory is
   set aside by rename (`.removed-<rid>`, `.stale-<rid>`, `.lost-<rid>`) with a root fsync before anything relies on it;
   a `v<N>` the record does not name is never opened, and one that is missing while the group recorded an open of it is
   refused, never made again by itself. One move per volume; a move's shrink never takes the ISR below the size it had
   before the new member joined (`repl_leave`, `min_isr`).
+  **"Not named" is a removal only in a state that is not older than one handed out before** (`hand_out`, `server/cluster.c`):
+  a member made a voter while it runs starts its Raft core and builds `C.sm` again from the snapshot or from nothing, batch
+  by batch, and a state from before a replica was placed here names it nowhere, so the manager deleted a `v<N>` that the group
+  counted (Specular MC-8). Whatever leaves the cluster thread (the published copy, the volume watch; the settings watch
+  takes the published copy's; the users watch has the same rule of its own, `users_push`) compares (`restore_gen`,
+  `applied`) with the newest it gave out, and waits; only a restore goes back. A new consumer of `C.sm` in another thread
+  needs `hand_out` or the published copy. `test_cluster voterreplay` (hook `push_every_apply=1`), mutants `copyrebuild
+  volrebuild bothrebuild` in `make rset-mutants`.
 - **Cluster failure handling, stripe rebuilds, and backpressure (R9)** (`server/meta.c`, `server/pout.c`, `server/place.c`,
   `server/sfill.c`, `server/sreconcile.c`, `server/repld.c`, `server/tsdbd.c`, `src/ecgcmk.c`, `server/chunksrv.c`):
   - **Every chunk delete is a committed `MK_GC`, releases included** (E14, D12): partial fills on a displaced
@@ -1533,7 +1879,13 @@ cgroup, so `nice` does not keep your work out of its way.
     passed and the swap stands (a drop after it retires only the `.ec` parts), and a missing source then proves nothing;
     nothing renamed with every tmp and source present rolls forward, with one missing rolls back; damage (a sealed
     intent that breaks the name rules, an `.ec` under no name while its source is still `.part`, a source under
-    `retired_` and not `settled_` although the swap renamed, a lookup error that is not ENOENT) fails the open with the intent kept. The directory is synced before the intent is unlinked, as every
+    `retired_` and not `settled_` although the swap renamed, a lookup error that is not ENOENT) fails the open with the intent kept.
+    So no `settled_<P>.part` may exist when a swap that renames `P.part` writes its intent (an unsettle that a crash cut
+    short, or a block number that a release up to 0.13.0 used twice, left one, perhaps under a name that only a later merge
+    makes): after a drop of `P` and a power cut the next open would take it for the swap's own rename and bring the dropped
+    rows back, or fail. `ecswap_settled_clear_locked` removes it and syncs the directory first, in the settle, the re-encode
+    and a replica's cold apply (`test_settle --case oldsettled` and `reencode`, `test_ecapply --case recover`; mutants
+    `oldsettled`, `oldnosync`). The directory is synced before the intent is unlinked, as every
     rolled-forward intent now is (`tests/test_intents.c`). On a cluster EC volume (R8) `ecapply_swap_pre` sets
     `*logged` (so a refusal from there on fails the engine and never hands objects to `r7-gc` or the caller: mutant
     `swaploggedgc`), records `PPOS` for every `.ec` name at `Z` (`src/ppos.h`, never after the renames: mutants
@@ -1566,7 +1918,8 @@ cgroup, so `nice` does not keep your work out of its way.
     the down mask changes or goes stale), writes `k'+m-1` positions, records `positions`, verifies every written position
     is UP in the current epoch right before `MK_COLD` (`TSDB_ECCOLD_TEST=pause_pre_marker=PATH` test hook), and notifies
     `sreconcile_note_missing` after `lw_leave`. `tests/test_eccold.c` (mutants
-    `cutnogate cutnowait ttlsettling cutnorotate fencekeyonly stripewaitfenced pposswapnone pposswapafter jrbarge degtwo degnoupcheck degnopositions`), `test_cluster ecdegraded`, `make degsettle-mutants`.
+    `cutnogate cutnowait ttlsettling cutnorotate fencekeyonly stripewaitfenced pposswapnone pposswapafter jrbarge degtwo degnoupcheck degnopositions
+    noadmitprobe salvageanswer`), `test_cluster ecdegraded`, `make degsettle-mutants`.
   - **Startup and return chunk reconciliation** (R9, r9-reconcile; `server/sreconcile.[ch]`, `server/sfill.[ch]`,
     `server/chunksrv.[ch]` `CS_OP_GCPENDING` (op 9) / `CS_OP_RECONCILE` (op 10), `server/chunkpeer_cluster.c`;
     design-cluster-data.md §5.2, E10, E14, E27, E28; D14, D15): on every member start and return (`DOWN -> UP`,
@@ -1595,6 +1948,26 @@ cgroup, so `nice` does not keep your work out of its way.
     partial fills on the displaced replacement are released only via committed `MK_GC_RELEASE` once the returned holder
     reaches `WHOLE`. For an unjoined log move whose returning replica is UP, healthy, and covered by retained segments
     (`log_start <= 1 || log_end >= log_start`), `place_return` emits `PLACE_PROP_MOVE_CANCEL` (`cmove_cancel_auto`).
+    A server that dies for good while it fills a copy (Specular's D-16, D-17): a move's target goes OUT like any other
+    server, `place_cancel_gone` then cancels the move (target OUT or DESTROYED, not in the ISR; an operator's move too),
+    and a learner that moves in for nobody (`replica reset`) counts as a move only while its server is in the cluster
+    and its copy has not failed for `failstop_out_s` (`rep_filling`; D-42: `test_cluster resetfault`, mutant `faultlearner`
+    in `test_place`), else the volume stayed a copy short for ever (`test_cluster gonetarget`; mutants `targetkept` in
+    `test_pout`, `deadtarget deadlearner` in `test_place`, the first two in `sim_place` as well, all three in
+    `make return-mutants`). A move whose new copy has been LOCAL_FAULT for `failstop_out_s` is cancelled the same way
+    (D-37; mutant `faulttarget`, `test_cluster movefault`), the Raft leader remembers the pair (volume, server) in `g_bads`
+    (`cmove.c`, not in the record; rules in `place.c` `place_bad_*`, `place_in.bads`; D-41: another server while there is one,
+    else again after a pause that doubles; a new caller that picks a log target by itself must ask `place_bad_rank`;
+    `test_cluster badserver`, mutants `badagain balancebad`), and a DAMAGED one is reset by `cheal.c` and the move goes on
+    with the new copy (mutant `healskipmove`, `test_cluster movedamaged`). A third copy that is lost while the move
+    waits to shrink the ISR (D-18): lost for good, `cmove.c`'s `shrink_min` does not wait for it (never below the
+    volume's `min_isr`, but for a cancel that gives up a damaged or lost copy; mutants `movekeeplost movecancelsmall`); damaged and out of the ISR, `cheal.c` resets it once the copy that moves
+    in has joined (mutant `healwaitsmove`, `test_cluster movethirddamaged`). Never let the repair of a copy wait for a
+    move that waits for that copy. A cancel gives way by the same `copy_lost` of the old copy (`movecancelfault`):
+    judged apart, the shrink would drop the good new copy for the lost old one. A move that waits because the copies
+    that would stay are damaged gives the order to take the damaged one out of the ISR itself (`wait_with_out`): the volume
+    leader's own removal (`damaged_leader_sync_locked`) stands back while a move runs, and `cheal.c` resets only a
+    copy out of the ISR.
     `tests/test_place.c` (`--mutant takebackwhole`), `tests/sim_place.c` / `tests/sim_place.sh` (`takebackwhole
     partialdelnow`), `test_cluster ecbackduring ecbackafterwhole logbackduring`, and `make return-mutants`
     (`takebackwhole partialdelnow`).
@@ -1653,7 +2026,10 @@ cgroup, so `nice` does not keep your work out of its way.
     `settled_` files in an unarmed `digest_<key>_<z>` job file, `ecdigest_apply` arms it (`ECDJ_ARMED`, superseding
     earlier unarmed jobs of the key below `z` as `ECDJ_SUPERSEDED`), and `eckeep`'s thread verifies granule checksums
     and digests: a match writes `ECDJ_MATCHED` before release at `settle_keep_s` (unlink + `eng_sync_dir`, job file
-    removed after its last copy). For **D25 rot** (`ECKEEP_ROT`: logged, `eckeep_copies_lost++`, `.ec` served, released
+    removed after its last copy). Whoever writes a job file calls `ecdigest_jobs_ready` first, with no engine lock held
+    (`cold_apply` before `publish_lock`, the leader's prebind): the one listing of the directory's jobs removes every
+    `digest_*.tmp` as a crash's rest, and run beside a write it took that write's file and failed the engine
+    (`test_ecapply --case jobsweep`, mutant `digestnotready`). For **D25 rot** (`ECKEEP_ROT`: logged, `eckeep_copies_lost++`, `.ec` served, released
     at deadline), leader/single-server byte-digest checks (`digest_part`) trigger it when the chunk object matches its
     record while the kept `settled_` copy fails its checksums, whereas replica `MK_DIGEST` jobs (`ecdigest_job_check`)
     verify the retired copies' checksums against `MK_DIGEST` without re-reading the chunk object (failing checksums or a
@@ -1676,7 +2052,9 @@ cgroup, so `nice` does not keep your work out of its way.
     `unsettlenodecodecheck`, `unsettlerank`), `tests/test_ecdigest.c` (mutants `digestbytes digestnotomb
     digestnoretention digestbelowtrue digestnots digestfreezerows digestlocalbelow`), `test_ecapply --case digest|digestpower`
     (mutants `digestnocompare digestanyz digestnosupersede digestnocrcwalk digestrotmatches digestnojobremove
-    digestjobnosync`), `test_keep` (mutants `divergemem clearcluster releasenosync rotdiverges`).
+    digestjobnosync keepnoclock`), `test_keep` (mutants `divergemem clearcluster releasenosync rotdiverges`). A copy's
+    deadline is counted through `keep_until` (`src/eckeep.c`), never from `eng_now_ms` directly: jobs load, and the
+    digest thread runs, before `ret_clock_init` has set a replica's clock.
   - **Chunks are deleted at the last reference.** A retired `.ec` keeps its `retired_` name until every chunk of its
     object is gone, and nothing is deleted while any `.ec` part of the object is open (`part_open_ec` -> `ecgc_hold`,
     `part_unref` -> `ecgc_last_unref`, O(1) holds in the tier keyed by part pointer and `(volume, oid)`). On a single
@@ -1744,12 +2122,14 @@ cgroup, so `nice` does not keep your work out of its way.
     while `cvol_vol_has_lost_ec` (cached on `parts_gen`/`applied`/`stripe_version`) holds and resumes after salvage;
     `eccache_set_corrupt_hook` + `agg_worker`/`multi.c` cold-error propagation cover `sched.c` helpers. Crash point
     `salvage-after-marker` (`CP_SALVAGE_AFTER_MARKER`); tests `test_cluster salvage` (in `CLUSTER_SCEN_4`) and
-    `make salvage-mutants` (`salvageheard` via `TSDB_CLUSTER_MUTANT`, `salvagenotlost` via `TSDB_SALVAGE_MUTANT`).
+    `make salvage-mutants` (`salvageheard` via `TSDB_CLUSTER_MUTANT`, `salvagenotlost` via `TSDB_SALVAGE_MUTANT`,
+    `salvagestop` via `TSDB_CVOL_MUTANT`).
     Answers do not change (`tests/test_settle_oracle.c`).
 - **NFS followers.** MANIFEST is rewritten in place with a checksum, never
   renamed. Replaced parts are renamed to `retired_*` and deleted after
   `obsolete_part_lifetime_s`, never unlinked at once: a follower on another
-  host may still have them mapped.
+  host may still have them mapped. A follower knows a part by its name and a
+  segment by its number, so neither is ever used again (`FNO`'s floors).
 - **The granule index** is read in place from the part's mapping: readers use `gx_count`, `gx_ts`,
   `gx_series`, `gx_load(p, i, GW_*, &g)` (only the groups they need) or `granule_read_at`, never a
   `struct granule` array on disk (that 192-byte struct is the decoded form; there is no `p->g`). A new
@@ -1797,8 +2177,9 @@ cgroup, so `nice` does not keep your work out of its way.
   a merge's copied entries (`pw_copy_load`, `tsdb_optimize` merges on the caller's thread), the latest table's build on
   the opening thread (`latest_build`), a series' class decisions from its rate (`decide_fresh_ex`, `cls_flush_guard`,
   `cls_observe` in `src/classes.c`), the bucket, spread, TWA and LTTB queries (`eng_query_group`, `eng_query_spread`,
-  `eng_query_twa`, `eng_query_lttb`; the bounds forms and `tsdb_query_multi` reach them; LTTB's host callback runs in
-  the host's mode again). Each entry sets the mode itself, on whatever thread runs it: that is what the tests prove.
+  `eng_query_twa`, `eng_query_lttb`, `eng_query_first_last`, `eng_query_resample`; the bounds forms and
+  `tsdb_query_multi` reach them; the host callback of LTTB and of resampling runs in the host's mode again), and the value
+  filter's comparisons in every query that takes one (`src/vfilter.c`, `src_no_match`). Each entry sets the mode itself, on whatever thread runs it: that is what the tests prove.
   Every engine thread under `src/` starts at the defaults (`tsdb_thread_create`, `tsdb_thread_create_attr` in
   `src/compat.h`; never a bare `pthread_create`; the vendored `src/rawcs/` keeps its own two: scrub and collector
   pacing, no stored or answered value): the scheduler's helper jobs (`agg_worker`, `dense_worker`, `twa_worker`) and
@@ -1876,19 +2257,52 @@ cgroup, so `nice` does not keep your work out of its way.
   and refuses a quiesced volume with `TSDB_ERR_UNAVAILABLE`; `tsdb_volume_quiesce`, `_idle` (waits for refs to reach
   0, with no deadline when asked: a call stuck in NFS cannot be interrupted), `_reopen`, `_resume`. A reopen halts the
   old engine (`eng_halt`: joins the flusher and merges, no flush), checks what is on disk against what it remembers
-  (`tsdb_volume_report`: WAL tail by checksum through a fresh `O_DIRECT` read, then a re-log of the memtable into a new
-  segment when it does not match; SERIES and STATES repaired from memory; parts gone and not merged into others are
+  (`tsdb_volume_report`: WAL tail by checksum through a fresh `O_DIRECT` read, then a re-log of the memtables into their own
+  segments when it does not match, below; SERIES and STATES repaired from memory; parts gone and not merged into others are
   `lost_parts`, as is a RETENTION or CLASSES shorter than the engine's, `lost_log_bytes`; a merge the storage took back
   counts as lost too; the volume is left quiesced, DIVERGED, until `tsdb_volume_resume`, and tsdbd keeps it so until a
   restart), opens a new engine on a dup of
   the old lock fd (the flock is never released) and swaps it under the wrlock; the old engine is retired, never
   freed with its name strings (`kept_names`). Never retry the failed fsync of the old fds: only a reopen that replays
   from disk is trusted. The re-log writes rows up to `wal_durable` in sync mode (rows past it were never acknowledged)
-  and every memtable row with `wal_sync_ms > 0` (acknowledged by contract). A request parked on a stuck volume is
+  and every memtable row with `wal_sync_ms > 0` (acknowledged by contract). **A row is in one segment only, at every
+  moment** (`wal_relog`): each memtable's segment is written again under its own number into `wal_<seq>.relog`, and
+  SESSIONS (the idempotent writes, whose records go with the old segments) into `SESSIONS.relog`; all of it and the
+  directory is synced, and then **`RELOG`**, a list of them, gets its name: the one commit point. Before it the old
+  files are the log (an open removes the new ones), after it the new ones are: each is renamed over the old one, the
+  directory synced, `RELOG` unlinked, the directory synced again. A writer's open finishes a `RELOG` before it reads
+  SESSIONS or any segment (`wal_relog_finish`, which syncs the directory first: the name it found may be in the page
+  cache only); it checks every file of the set before the first gets its name, and damage fails the open with nothing
+  changed. The next attempt of the same process never needs the last one's files: it writes all of them again from
+  memory (always, once one attempt has: `relogging`), each under a `.relog.tmp` name until it is whole and synced, so
+  that a `RELOG` that stands lists whole files at every moment. Never rows in a further segment beside the old ones,
+  which a power cut between the two steps replays both (a counter then counts twice, a series with several rows per
+  time holds them twice; so it was up to 0.13.0), and never SESSIONS on its own: before the rows it calls a write
+  applied whose row is gone, after them a resent one is applied twice. The number stays because of the parts: a flush
+  that failed after its renames is skipped by the replay only through its segment's number. The records keep to the
+  segment's range of `fno`, a marker (`MK_NOW`) ends it, so the numbers never go back; a follower compares the first
+  record of a segment it has read from (`tail_segment_fd`) and reads on in a replaced one only after the next
+  MANIFEST, or at once when it has shown no row of it (one whose start cannot be read is an error, never "unchanged";
+  another inode is another file, whatever it begins with). SERIES and STATES are repaired before (rows of an id that
+  no file names do not open); SESSIONS is added to the one on the disk (a reopen that failed may have replayed a write
+  that was refused here), which is `SESSIONS.relog` where an NFS rename over SESSIONS ended halfway. A Linux NFS
+  client replaces a file it has open in two requests (to `.nfsXXXX`, then the rename): the engine closes its own
+  descriptor first, and `RELOG` covers a crash in between. With the feed on, a reopen that failed after its replay has
+  renamed the segments: the `fwal_` name goes, or it stays for ever. A segment without a row starts with a marker at
+  its first number, from where the open looks for the links of commits that are gone. A leader refuses a re-log; a
+  replica has none to write (`wal_enabled` is off). **A halted engine never comes back and never flushes**
+  (`eng_halt`, `halted`, `eng_hands_off`): a reopen that failed may have replayed its rows into parts, so
+  `tsdb_volume_resume` refuses it and `tsdb_close` writes what only the memory holds into the log
+  (`volume_save_last`), or returns an error. `tests/test_relog.c`: a power loss at every step of a reopen
+  (`--no-cuts`: all but that), mutants `newseg nosync nodirsync noendsync noend readon headguess standstill nofinish
+  keepopen latedicts sealforget refused nosess oldsess sessfirst keepfwal nofirst direct cached dropbad sessbad
+  sessgone once sameino haltflush haltnosave haltresume`. A request
+  parked on a stuck volume is
   abandoned through `tsdb_set_abandon_flag` (a thread-local pointer set by the request's thread): `mem_insert` checks it
   before the WAL append (after the fence wait), `parts_publish` and `delete.c` check it under `publish_lock` before
   `parts_commit` (never inside `parts_commit`: a flush carries other writers' acknowledged rows); a helper thread that
-  one day publishes must be given the flag explicitly. `tests/jepsen/outagefs.c` (`liboutagefs.so`, stacks with
+  one day publishes must be given the flag explicitly. The same flag ends the waits of the engine's own workers at a stop
+  (the clean-up's round and a settle's put, above). `tests/jepsen/outagefs.c` (`liboutagefs.so`, stacks with
   crashfs) is the fault shim; `test_outage` and jepsen's `outage` nemesis use it. mmap page faults are not gated by
   the shim. Not built yet: mountinfo discovery, parking and BUSY, a per-volume bounded queue, SIGTERM with a stuck call,
   metrics, the volumes cache, parallel open.
@@ -1969,7 +2383,7 @@ cgroup, so `nice` does not keep your work out of its way.
     `tsdbd`'s static huge-page reserve) with opt-in static HugeTLB via `TSDBC_RDMA_HUGETLB=1` (and the same `reg_mr`
     fallback). Both keep `mmap_bytes` alongside `bytes` so `munmap(base, mmap_bytes)` always passes a 2 MiB-aligned
     length for `MAP_HUGETLB` (otherwise `munmap` fails with `EINVAL`).
-- **Lock order:** (a leader of a replicated volume, `db->jr`: `jr_serial` first, held by a large write from `lw_enter` to `lw_leave` and by `eng_drop_before` across its marker and retire, so marker order is effect order; it is a ticket lock (`jr_serial_lock`, taken in arrival order: a plain mutex let a thread writing back to back starve the settle's gate and the other large writers for tens of seconds, `test_eccold ticket|turns`, mutant `jrbarge`; `lw_leave` lets go of it by `lw_enter`'s decision, `lw_fence.serial`, never by `db->jr` again, which `eng_leader_attach` sets while the engine runs: a turn never let go of, or let go of twice, stops every later large write, drop and settle of the volume, `test_eccold jrpair`; TSan's lock-order checks do not see it); that drop also holds `flush_lock` under `jr_serial` across its marker, flush and retire, so no flush lists rows written after the marker before the retire; a replica's `apply_mu` (one applier) is outermost of the replica's own locks, then `stage_mu`, then its `mu`, which the applier lets go of across a COMMIT's flush and staging and a CLASS marker's purge, and checks `cut_gen` after) `flush_lock` > `cls_rw` > `class_lock` > the WAL writer role > `publish_lock` >
+- **Lock order:** (a leader of a replicated volume, `db->jr`: `jr_serial` first, held by a large write from `lw_enter` to `lw_leave` and by `eng_drop_before` across its marker and retire, so marker order is effect order; it is a ticket lock (`jr_serial_lock`, taken in arrival order: a plain mutex let a thread writing back to back starve the settle's gate and the other large writers for tens of seconds, `test_eccold ticket|turns`, mutant `jrbarge`; `lw_leave` lets go of it by `lw_enter`'s decision, `lw_fence.serial`, never by `db->jr` again, which `eng_leader_attach` sets while the engine runs: a turn never let go of, or let go of twice, stops every later large write, drop and settle of the volume, `test_eccold jrpair`; TSan's lock-order checks do not see it); that drop also holds `flush_lock` under `jr_serial` across its marker, flush and retire, so no flush lists rows written after the marker before the retire; a replica's `apply_mu` (one applier) is outermost of the replica's own locks, then `stage_mu`, then its `mu`, which the applier lets go of across a COMMIT's flush and staging and a CLASS marker's purge, and checks `cut_gen` after) `feed_rw` (`src/feedlog.h`: read by a large write from before its fence and by a retention change, written by a drop with the feed on, an enable, a disable and a `new-id`) > `flush_lock` > `cls_rw` > `class_lock` > `publish_lock` > the WAL writer role (a direct commit takes it there, `feed_commit_log`: whoever holds the role never takes `publish_lock`; `wal_off` belongs to the role, not to `buf_lock`) and, beside it,
   `manifest_lock` > `db->lock` > `buf_lock` > `dir_sync_lock` > `fail_lock`;
   R8 additions: a leader's settle (`src/eccold.c`, `src/settle.h`, `src/settle.c`) takes `jr_serial` (from `lw_enter`)
   > `flush_lock` > `cls_rw` (when rotating a memtable) > `lead_mu` (`eng_leader_wait`) > the WAL writer role and
@@ -2017,6 +2431,8 @@ cgroup, so `nice` does not keep your work out of its way.
   across an engine call (the thread lets go of it around a settle), and `eng_halt`/`eng_close` wait on its cv with no
   engine lock held; no engine lock is held across a single-server settle's encode or put, a chunk delete, a cache fill or a digest read (they
   run on the settle thread, the gc worker, the digest thread or the reader's own thread, with the part pinned by a reference; a cluster leader's settle holds `jr_serial` only from the gate `lw_enter` through the swap).
+  The feed readers' `w_mu` (`src/feedread.c`) is a leaf, and so is `feed_lock`. A seal (`wal_seal_markers`) takes
+  `flush_lock` > `publish_lock` > the WAL writer role.
   A leader's snapshot (`src/snapshot.c`) adds no edge: its cut takes `flush_lock` > `publish_lock` (and inside them
   `db->lock`, `buf_lock`, `lead_mu` briefly), and after releasing them its barrier takes each dictionary's `append_lock`,
   `ret_lock` and `class_lock` one at a time, alone, under no other engine lock.
@@ -2041,7 +2457,9 @@ cgroup, so `nice` does not keep your work out of its way.
   waits there with no other lock, `lt_end` takes `pmu` under `latest_rw`) and the warmer's hint mutex are leaves. A leader's
   `lead_mu` (its commit point, `eng_leader_wait`; src/memtable.c) is a leaf: `eng_fail` takes it last to wake the
   waiters; a wait for the commit point may hold `flush_lock`, `cls_rw` or `jr_serial`, because the commit point moves on
-  positions already appended and needs no engine lock. A driver's `jr_ops.admit` runs under `buf_lock`, so `buf_lock` >
+  positions already appended and needs no engine lock (a wait for the answer point, `leader_answer`, holds none). A
+  leader's `links_mu` (the links of its markers' files,
+  src/replica.c) comes below every other lock and above `lead_mu` only; it is held across unlinks. A driver's `jr_ops.admit` runs under `buf_lock`, so `buf_lock` >
   the driver's core mutex > `lead_mu`, `fail_lock` (under its mutex the driver may call `eng_leader_commit`,
   `eng_leader_depose`, `eng_fail`, which take only those; `eng_leader_depose` takes no `buf_lock`: admit may call it).
   A small write waiting for a large write's publish (the fence's cv, on `buf_lock`) holds no other lock and has
@@ -2162,8 +2580,11 @@ cgroup, so `nice` does not keep your work out of its way.
   UNAVAILABLE after `retry_after` and follow MOVED within a time budget (`tsdbc_set_retry`, 30 s by default), and
   connect to a list of nodes; tsdbd sends UNAVAILABLE and MOVED (PARTIAL and DROPPED are still unused).
   14 QUERY_LATEST (39). 15 statistics (STATS_SERIES 46, STATS_TENANTS 47; docs/design-stats.md 5; `server/tenants.[ch]`:
-  tsdbd's tenant list and per-caller counters; floor still 12). The change feed is planned as 16.
-  All four clients speak 15 and no call is gated on a version below the floor;
+  tsdbd's tenant list and per-caller counters; floor still 12). 16 is the floor since 0.12; 17 lossy series and summaries. 18 (unreleased, floor 16): the filter
+  record, FIRST_LAST and FILTER bits, QUERY_RESAMPLE (69), and the change feed's FEED_SUBSCRIBE (40) and FEED_INFO (41); 42 to
+  45 are kept for its slots. A client sends a form of 18 only to a server that said 18 and answers `TSDB_ERR_INVALID`
+  itself otherwise; servers forward them to each other, so 18 raised the peer protocol too (`PL_CL_VERSION` 15).
+  All four clients speak 18 and no call is gated on a version below the floor;
   the embedded bindings (Rust `tsdb_embedded::Db`, Python `tsdb_embedded.Db`, Java `EmbeddedDb`) have the
   same operations, and their tests compare them with tsdbd's answers.
 
@@ -2193,6 +2614,9 @@ cgroup, so `nice` does not keep your work out of its way.
   (tests/check_atomic_words.py: readelf over the DWARF of tsdbd, tsdb, test_tier and test_cluster, every struct and
   union of every unit, and of every other test binary, the structs of its own tests/ units; in `make test`) names any
   that breaks it; a byte array named `pad...` and a union's `..._word_` are padding.
+- **An object that includes `src/internal.h` names it in its Makefile rule** (`make check-header-deps`,
+  tests/check_header_deps.py, in `make test`): tsdbd's objects did not, and an incremental build after a change of
+  `struct eng` linked old layouts with new ones: settled parts read as damaged, volumes reopened without end.
 - Match the surrounding code: 4-space indent, lines up to about 120
   characters, `snake_case`, errors as negative `TSDB_ERR_*` codes.
 - Comments say why, not what; file headers describe the design of the file.
@@ -2201,10 +2625,22 @@ cgroup, so `nice` does not keep your work out of its way.
   (the 60 s flapping rule, `--send-timeout`, a client's retry budget), a state that is only promised to come is a
   condition wait with a generous bound, never a tuned number. The watchdog (`tests/watchdog.h`) has a fixed deadline
   (`TH_WATCHDOG_SCALE` gives a CI job more). A red run on an overloaded machine is investigated; CI runs the timing-heavy
-  groups with fewer jobs at once. The jepsen nemesis is judged (`nemesis_check` in
+  groups with fewer jobs at once. A cost that must not depend on the input is checked as a ratio of CPU times in one build
+  (`test_users` `globs_linear`), never in milliseconds. The record of a new cluster volume names a leader before
+  anyone leads, and a follower that opens the volume more than a second late moves the lead once, as designed: a
+  `test_cluster` scenario that names the leader once, or relies on server 0 leading, takes the record from `await_led`
+  (it waits until someone leads and hands a lead that moved back to the preferred leader; for the setup of a volume
+  only, never after a failover of the scenario's own). `TC_SLOW_OPEN_MS=1500 build/test_cluster DIR NAME...` makes every
+  server but the first that late and shows the scenarios that do not. A failing one prints the end of every server's log.
+  A replica answers reads there (`TSDB_REPLICA_READS=1`) and may lack rows acknowledged milliseconds before: count rows
+  on the leader, or set `strict_reads`. Many network tests at once can fill the kernel's connection tracking
+  table of a machine with a firewall (`nf_conntrack: table full` in dmesg): connections on localhost then go unanswered for
+  tens of seconds; `jepsen_cluster` prints how many packets the kernel dropped during its run (`th_conntrack_drops`), as a
+  pointer and never as an excuse. The jepsen nemesis is judged (`nemesis_check` in
   `tests/jepsen/jepsen.c`, right after the run, before the final state and the history check) from the faults it issued, each
   with its time (a kill, an EIO the shim logged in its mark file, a plug the shim logged in its pull file, a pause...):
-  a floor from the time a server was listening (at least a third of an honest rate, never below 3), one in each third of
+  a floor from the time a server was listening (at least a third of an honest rate, never below 3; the 60 s for which tsdbd
+  holds a flapping domain down are not the outage nemesis's to fill: `nem_held_ns`), one in each third of
   the run, and from a watcher thread that polls the server pid every 50 ms on its own clock: no server dead for more than
   250 ms, the final stretch up to the end of the run included; and no time idle inside its fault step. A failed
   check of that kind is INCONCLUSIVE (exit 3), never a violation: a machine that stalls a thread makes an honest run fail

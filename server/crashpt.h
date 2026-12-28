@@ -7,10 +7,15 @@
  *
  * is armed by the environment, read once per process: TSDB_CRASH_AT=name[:n] ends the process with status 99 (the
  * exit_group system call, nothing run on the way out: crashpt.c) at the n-th time that point is passed (default 1),
- * after one line on stderr ("tsdbd: crash point NAME (hit N): exiting with status 99") that the harness counts. TSDB_CRASH_AT=name[:n]@path counts the passes only once the file `path`
- * exists (one stat per pass of the armed point until it does): a harness arms a process at its start and triggers the
- * point later, without the restart that would cost a replicated volume's leader its leadership (jepsen-cluster's last
- * fault on the leader of its replicated volume). 99 is crashfs's power loss too and no signal's (a SIGSEGV is a bug, and
+ * after one line on stderr ("tsdbd: crash point NAME (hit N): exiting with status 99") that the harness counts.
+ * TSDB_CRASH_AT=name[:n]@path counts the passes only once the file `path` exists (one stat per pass of the armed point
+ * until it does): a harness arms a process at its start and triggers the point later, without the restart that would cost
+ * a replicated volume's leader its leadership (jepsen-cluster's last fault on the leader of its replicated volume).
+ * With name[:n]@!path the process takes the file away as it ends there, and one that finds it gone goes on: one crash
+ * however many servers are armed. Without the "!" the harness removes the file when it sees the first server gone, and
+ * that can be too late: a tsdbd that ended is reaped only once the kernel has taken its memory and queue pairs apart, and
+ * by then the next leader may be elected and at the same point (test_cluster redund: two of five voters ended at
+ * conv-grow, and one was started again). 99 is crashfs's power loss too and no signal's (a SIGSEGV is a bug, and
  * jepsen tells the two apart). An unknown name ends the process with status 2 at the first crash_point(): a typo in a
  * harness must not pass as a point that never fired.
  *

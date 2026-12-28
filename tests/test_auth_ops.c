@@ -71,12 +71,15 @@ static const spec specs[] = {
     {TSDB_OP_QUERY_RAW, K_SERIES, N_R, BY_ID, 0},
     {TSDB_OP_QUERY_VALUES, K_SERIES, N_R, BY_ID, 0},
     {TSDB_OP_QUERY_LTTB, K_SERIES, N_R, BY_ID, 0},
+    {TSDB_OP_QUERY_RESAMPLE, K_SERIES, N_R, BY_ID, 0},
     {TSDB_OP_QUERY_BUCKETS, K_SERIES, N_R, BY_ID, 0},
     {TSDB_OP_QUERY_BOUNDS, K_SERIES, N_R, BY_ID, 0},
     {TSDB_OP_QUERY_TWA, K_SERIES, N_R, BY_ID, 0},
     {TSDB_OP_QUERY_MULTI, K_SERIES, N_R, BY_ID, 0},
     {TSDB_OP_QUERY_LATEST, K_SERIES, N_R, BY_ID, 0}, /* the record's status: the frame's own is 0 */
     {TSDB_OP_STATS_SERIES, K_SERIES, N_R, BY_ID, 0}, /* the record's status: the frame's own is 0 */
+    {TSDB_OP_FEED_SUBSCRIBE, K_LOGIN, 0, BY_NONE, 0}, /* no feed here: its END. Rights per series: test_server_feed */
+    {TSDB_OP_FEED_INFO, K_LOGIN, 0, BY_NONE, 0},
     {TSDB_OP_STATS_TENANTS, K_LOGIN, 0, BY_NONE, 0}, /* every tenant the user may see: rows carry the rights */
     {TSDB_OP_DELETE_RANGE, K_SERIES, N_D, BY_ID, 0},
     {TSDB_OP_SET_RETENTION, K_SERIES, N_RET, BY_ID, 0},
@@ -192,6 +195,8 @@ static size_t build(const spec *s, tsdb_sid id, const char *name, uint8_t *b)
         put64(b + 8, id); put64(b + 16, t0); memcpy(b + 24, &one, 4); return 28;
     case TSDB_OP_QUERY_RAW: case TSDB_OP_QUERY_VALUES: case TSDB_OP_DELETE_RANGE:
         put64(b, id); put64(b + 8, t0); put64(b + 16, t1); return 24;
+    case TSDB_OP_QUERY_RESAMPLE: put64(b, id); put64(b + 8, t0); put64(b + 16, t1); put64(b + 24, 100);
+        return TSDB_RESAMPLE_LEN;
     case TSDB_OP_QUERY_LTTB: put64(b, id); put64(b + 8, t0); put64(b + 16, t1); put64(b + 24, 3); return 32;
     case TSDB_OP_QUERY_BUCKETS: /* interval 0: one bucket; unit 0, count 0, order 0, limit 0, no zone */
         put64(b, id); put64(b + 8, t0); put64(b + 16, t1); return 48;
@@ -210,6 +215,7 @@ static size_t build(const spec *s, tsdb_sid id, const char *name, uint8_t *b)
     case TSDB_OP_QUERY_LATEST: /* one id, no bound: u8 flags, u8 0, u16 threads, u32 n, i64 end, the id */
         put32(b + 4, 1); put64(b + 8, (uint64_t)INT64_MAX); put64(b + 16, id); return 24;
     case TSDB_OP_STATS_SERIES: put32(b, 1); put64(b + 8, id); return 16; /* u32 n, u32 flags, the id */
+    case TSDB_OP_FEED_SUBSCRIBE: return TSDB_FEED_WIRE_HEADER; /* every volume, every series, from now */
     case TSDB_OP_STATS_TENANTS: return 16; /* flags 0, k 0, n 0, cursor 0: every tenant the user may see */
     default: return 0; /* no payload: LAST_STATS, WHOAMI, TOPOLOGY, STATUS, COMMIT, FLUSH, OPTIMIZE, STATS, USER_LIST */
     }

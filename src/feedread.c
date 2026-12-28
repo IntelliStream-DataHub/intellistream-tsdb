@@ -1,0 +1,1121 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/*
+ * The change feed's reader (step F3, docs/design-cdc.md "F2 to F7 as built"): tsdb_feed_open, _next, _position, _close.
+ *
+ * One feed_vol per volume walks the volume's log, segment by segment (wal_<seq> while the engine needs it, fwal_<seq>
+ * after), with pread and a buffer of its own; it takes no lock a writer waits for. A record is delivered once
+ * wal_durable has passed it: what a crash could still take back is never shown.
+ *
+ * Events and their numbers are a function of the record alone, never of the reader or its selection, so a position that
+ * one reader stored means the same to every other:
+ *  - rows: the rows of one series in one record, in their order there, cut after each 8192. The event's number is that of
+ *    its last row, and the record's events come in the order of their numbers.
+ *  - a COMMIT marker takes one number per event: its range first (delete, replace), then each granule of its files in
+ *    order. The rows come from the commit's links (feedlog.c), every granule checked.
+ *  - DROP, RETENTION: the marker's number. Other markers take their numbers and make no event.
+ *
+ * A position (feed_id, event, check) is resumed by finding the record that holds `event`. The history is another one
+ * (FEED_RESET) when the feed_id differs, the number lies beyond the durable end, or the record found there has another
+ * hash than `check`, or is missing altogether. Below the cleaner's floor it is FEED_GONE; at the floor nothing after it was removed.
+ *
+ * The end of a segment: a segment is complete once a later one holds a durable record, since a flush writes and syncs
+ * the old segment's rest before it lets anything into the durable part of the new one. So when no record follows here,
+ * the next segment with a durable record is looked up first, then this one is read once more, and only then left. A
+ * segment that ends in anything but a record is CORRUPT. Between two segments numbers may be missing for good reasons (an
+ * open that skipped ahead), so a hole itself proves nothing: the floor, which is raised before a segment is unlinked, is
+ * compared with the position after the next segment has been opened.
+ *
+ * Waiting: wal_durable_set wakes the waiters of the process through one condition variable, and only when there are any.
+ */
+#include "internal.h"
+#include "feedlog.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define EV_ROWS 8192
+#define RD_PIECE ((size_t)256 << 10)
+#define WAIT_SLICE_MS 1000 /* a waiter looks again at least this often: a volume added, a feed turned off, a reopen */
+#define SKIP_BYTES ((size_t)16 << 20) /* log read without an event before next looks at its deadline and the other volumes */
+
+int feedread_test_mutant;
+void (*feedread_test_hook)(void);
+
+/* ---------------------------------------------------------------- waiting */
+
+static pthread_mutex_t w_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t w_cv;
+static pthread_once_t w_once = PTHREAD_ONCE_INIT;
+static uint64_t w_gen; /* w_mu */
+static atomic_int w_waiters;
+
+static void w_init(void) { tsdb_cond_init_mono(&w_cv); }
+
+void feed_read_wake(void)
+{
+    if (atomic_load(&w_waiters) == 0) /* seq_cst, after the store of wal_durable: see feed_wait_begin */
+        return;
+    pthread_once(&w_once, w_init);
+    pthread_mutex_lock(&w_mu);
+    w_gen++;
+    pthread_cond_broadcast(&w_cv);
+    pthread_mutex_unlock(&w_mu);
+}
+
+/* Counted as a waiter before its last look at wal_durable, so either that look or the wake's sees the other. */
+static uint64_t wait_begin(void)
+{
+    pthread_once(&w_once, w_init);
+    atomic_fetch_add(&w_waiters, 1);
+    pthread_mutex_lock(&w_mu);
+    uint64_t g = w_gen;
+    pthread_mutex_unlock(&w_mu);
+    return g;
+}
+
+static void wait_end(uint64_t gen, int64_t until_ms, bool wait)
+{
+    if (wait) {
+        struct timespec ts = {until_ms / 1000, (until_ms % 1000) * 1000000};
+        pthread_mutex_lock(&w_mu);
+        while (w_gen == gen && eng_mono_ms() < until_ms)
+            pthread_cond_timedwait(&w_cv, &w_mu, &ts);
+        pthread_mutex_unlock(&w_mu);
+    }
+    atomic_fetch_sub(&w_waiters, 1);
+}
+
+/* ------------------------------------------------------------- the reader */
+
+struct rows_ev {
+    uint32_t series;
+    uint32_t n, at;     /* its rows: [at, at + n) of the gathered arrays */
+    uint64_t event;
+};
+
+/* where a volume without a cursor starts */
+enum { START_NOW, START_OLDEST /* that is still kept */, START_FIRST /* GONE when anything was removed */ };
+
+typedef struct feed_vol {
+    uint32_t volume;
+    uint8_t start;
+    bool started, ended;
+    int status;
+    uint64_t feed_id;
+    uint64_t pos;       /* everything up to here has been returned or was not selected */
+    uint32_t check;
+    bool locating;      /* the record that holds pos has not been met yet */
+    bool found;         /* ...it was */
+    uint32_t want_check; /* what the cursor said its hash is; 0: nothing */
+    /* the segment: buf holds [off, off + have) of it; the next record begins at off + rd */
+    int fd;
+    uint64_t seq, off;
+    uint8_t *buf;
+    size_t cap, have, rd;
+    /* the record whose events are being returned */
+    enum { IN_NONE, IN_ROWS, IN_COMMIT } in;
+    bool served;        /* an event of it was returned */
+    uint64_t rec_first, rec_last;
+    uint32_t rec_check;
+    int64_t commit_ms;
+    struct rows_ev *ev;
+    size_t nev, evi, capev;
+    /* a commit: its marker copied, the file being read */
+    uint8_t *mbuf;
+    mk m;
+    size_t mpos;        /* mk_file_next's */
+    uint64_t k;         /* events passed */
+    bool range_done;
+    part *p;
+    uint32_t gi;
+    uint8_t *sel;       /* per local id: 0 not asked, 1 no, 2 yes */
+    size_t nsel;
+} feed_vol;
+
+struct tsdb_feed {
+    tsdb *t;
+    tsdb_sid *ids;
+    size_t nids;
+    tsdb_feed_selector *sels;
+    size_t nsels;
+    bool all_volumes, from_oldest;
+    int (*accept)(void *, tsdb_sid, const char *);
+    void *actx;
+    feed_vol *v;
+    size_t nv, turn; /* turn < nv: the volume being served */
+    int last_status;
+    /* the rows of the current record: they belong to v[turn] until its record is done, so turn moves only then,
+     * whatever volumes are added meanwhile */
+    int64_t *ts;
+    uint8_t *vals;
+    uint32_t *chunk;    /* per row of a record: its event */
+    size_t cap_rows;
+    uint8_t *valid;     /* the current event's bitmap */
+    size_t cap_valid;
+    codec_ctx *cc;      /* taken from an engine per call */
+};
+
+static int cmp_sid(const void *a, const void *b)
+{
+    tsdb_sid x = *(const tsdb_sid *)a, y = *(const tsdb_sid *)b;
+    return x < y ? -1 : x > y;
+}
+
+static int cmp_rows_ev(const void *a, const void *b)
+{
+    const struct rows_ev *x = a, *y = b;
+    return x->event < y->event ? -1 : x->event > y->event;
+}
+
+/* Whether the feed delivers series s. The selection is matched once per series; `accept` is asked every time, because its
+ * answer may change (a right that was revoked must hold for the very next record). */
+static bool wanted(tsdb_feed *f, feed_vol *v, eng *db, uint32_t s)
+{
+    if (s >= v->nsel) {
+        size_t n = MAX((size_t)eng_series_count(db), (size_t)s + 1);
+        uint8_t *x = realloc(v->sel, n);
+        if (x) { /* else asked every time */
+            memset(x + v->nsel, 0, n - v->nsel);
+            v->sel = x;
+            v->nsel = n;
+        }
+    }
+    if (s < v->nsel && (v->sel[s] == 1 || (v->sel[s] == 2 && !f->accept)))
+        return v->sel[s] == 2;
+    tsdb_sid id = TSDB_SID(v->volume, s);
+    const char *name = eng_series_name(db, s);
+    bool y = (f->nids == 0 && f->nsels == 0) || (s < v->nsel && v->sel[s] == 2);
+    if (!y && f->nids)
+        y = bsearch(&id, f->ids, f->nids, sizeof id, cmp_sid) != NULL;
+    for (size_t i = 0; !y && name && i < f->nsels; i++)
+        y = lossy_sel_matches(f->sels[i].kind, f->sels[i].pattern, strlen(f->sels[i].pattern), name, strlen(name));
+    if (s < v->nsel)
+        v->sel[s] = y ? 2 : 1;
+    return y && (!f->accept || f->accept(f->actx, id, name ? name : "") != 0);
+}
+
+static void vol_seg_close(feed_vol *v)
+{
+    if (v->fd >= 0)
+        close(v->fd);
+    v->fd = -1;
+    v->off = v->have = v->rd = 0;
+}
+
+static void vol_free(feed_vol *v)
+{
+    vol_seg_close(v);
+    if (v->p)
+        part_unref(v->p);
+    free(v->buf);
+    free(v->ev);
+    free(v->mbuf);
+    free(v->sel);
+    memset(v, 0, sizeof *v);
+    v->fd = -1;
+}
+
+/* ---------------------------------------------------------------- the log */
+
+static int seg_open(eng *db, uint64_t seq)
+{
+    char name[64];
+    for (int i = 0; i < 4; i++) { /* a flush may rename it between two tries */
+        if (i & 1)
+            fwal_name(name, sizeof name, seq);
+        else
+            wal_name(name, sizeof name, seq);
+        int fd = openat(db->dirfd, name, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0 || errno != ENOENT)
+            return fd;
+    }
+    return -1;
+}
+
+static ssize_t pread_all(int fd, void *b, size_t n, uint64_t off)
+{
+    size_t have = 0;
+    while (have < n) {
+        ssize_t r = pread(fd, (uint8_t *)b + have, n - have, (off_t)(off + have));
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0)
+            return -1;
+        if (r == 0)
+            break;
+        have += (size_t)r;
+    }
+    return (ssize_t)have;
+}
+
+/* The first number of a segment: 0 with *first 0 when it holds no record yet. */
+static int seg_first(eng *db, uint64_t seq, uint64_t *first)
+{
+    uint8_t h[WAL_HDR];
+    *first = 0;
+    int fd = seg_open(db, seq);
+    if (fd < 0)
+        return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+    ssize_t r = pread_all(fd, h, sizeof h, 0);
+    close(fd);
+    if (r < 0)
+        return TSDB_ERR_IO;
+    if (r == (ssize_t)sizeof h && wal_head_valid(h, seq, 0))
+        memcpy(first, h + 16, 8);
+    return 0;
+}
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* The segments above `above`, ascending. */
+static int seg_list(eng *db, uint64_t above, uint64_t **out, size_t *n)
+{
+    *out = NULL;
+    *n = 0;
+    size_t cap = 0;
+    DIR *d = dir_open_own(db->dirfd);
+    if (!d)
+        return TSDB_ERR_IO;
+    struct dirent *e;
+    int rc = 0;
+    for (errno = 0; rc == 0 && (e = readdir(d)); errno = 0) {
+        bool fw = fwal_file_name(e->d_name);
+        if (!fw && !wal_file_name(e->d_name))
+            continue;
+        uint64_t s = strtoull(e->d_name + (fw ? 5 : 4), NULL, 16);
+        if (s <= above)
+            continue;
+        if (*n == cap) {
+            uint64_t *x = realloc(*out, (cap = cap ? cap * 2 : 64) * sizeof *x);
+            if (!x) {
+                rc = TSDB_ERR_NOMEM;
+                break;
+            }
+            *out = x;
+        }
+        (*out)[(*n)++] = s;
+    }
+    if (rc == 0 && errno)
+        rc = TSDB_ERR_IO;
+    closedir(d);
+    if (*n)
+        qsort(*out, *n, sizeof **out, cmp_u64);
+    size_t w = 0; /* a rename while the directory was read can show a segment under both names */
+    for (size_t i = 0; i < *n; i++)
+        if (w == 0 || (*out)[w - 1] != (*out)[i])
+            (*out)[w++] = (*out)[i];
+    *n = w;
+    return rc;
+}
+
+/* The next record: its length with *r (pointing into v->buf), 0 when no valid one is there (yet), or an error. */
+static int64_t rec_next(feed_vol *v, wal_rec *r)
+{
+    for (bool fresh = false;;) {
+        const uint8_t *p = v->buf + v->rd;
+        size_t avail = v->have - v->rd, need = WAL_HDR;
+        uint64_t at = v->off + v->rd;
+        if (avail >= WAL_HDR) {
+            need = wal_head_valid(p, v->seq, at) ? wal_rec_size(p) : 0;
+            if (need && need <= avail) {
+                size_t len = wal_record(p, avail, v->seq, at, r);
+                if (len)
+                    return (int64_t)len;
+                need = 0;
+            }
+        }
+        if (need == 0) { /* not a record: read before it was written whole? */
+            if (fresh)
+                return 0;
+            need = WAL_HDR;
+            v->have = v->rd;
+            avail = 0;
+        }
+        /* room for the record at the front, and as much more as fits */
+        if (avail)
+            memmove(v->buf, v->buf + v->rd, avail);
+        v->off = at;
+        v->rd = 0;
+        v->have = avail;
+        size_t cap = MAX(need, RD_PIECE);
+        if (cap > v->cap) {
+            uint8_t *b = realloc(v->buf, cap);
+            if (!b)
+                return TSDB_ERR_NOMEM;
+            v->buf = b;
+            v->cap = cap;
+        }
+        ssize_t got = pread_all(v->fd, v->buf + avail, v->cap - avail, v->off + avail);
+        if (got < 0)
+            return TSDB_ERR_IO;
+        if (got == 0) /* the file ends here */
+            return 0;
+        fresh = fresh || avail == 0;
+        v->have += (size_t)got;
+    }
+}
+
+static void floor_get(eng *db, uint64_t *id, uint64_t *event, uint32_t *check)
+{
+    pthread_mutex_lock(&db->feed_lock);
+    *id = db->feed.feed_id;
+    *event = db->feed_floor_event;
+    *check = db->feed_floor_check;
+    pthread_mutex_unlock(&db->feed_lock);
+}
+
+/* The segment to begin with: the last whose first number is at or below pos, else the first with a record. 1: found (or
+ * it has just been removed: look again), 0: no segment holds a record. */
+static int seg_locate(eng *db, feed_vol *v)
+{
+    uint64_t *s, best = 0;
+    size_t n;
+    int rc = seg_list(db, 0, &s, &n);
+    size_t lo = 0, hi = n; /* the answer is at or after the last probe that was at or below pos */
+    while (rc == 0 && lo < hi) {
+        size_t mid = lo + (hi - lo) / 2, m = mid;
+        uint64_t first = 0;
+        while (m < hi && first == 0) { /* empty segments, and those the cleaner has just removed, say nothing */
+            rc = seg_first(db, s[m], &first);
+            if (rc == TSDB_ERR_NOTFOUND)
+                rc = 0;
+            if (rc)
+                break;
+            if (first == 0)
+                m++;
+        }
+        if (rc)
+            break;
+        if (first && first <= v->pos) {
+            best = s[m];
+            lo = m + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    for (size_t i = 0; rc == 0 && best == 0 && i < n; i++) {
+        uint64_t first = 0;
+        rc = seg_first(db, s[i], &first);
+        if (rc == TSDB_ERR_NOTFOUND)
+            rc = 0;
+        if (first)
+            best = s[i];
+    }
+    free(s);
+    if (rc)
+        return rc;
+    if (!best)
+        return 0;
+    vol_seg_close(v);
+    v->fd = seg_open(db, best);
+    if (v->fd < 0)
+        return errno == ENOENT ? 1 : TSDB_ERR_IO; /* the floor says so, or the next look finds others */
+    v->seq = best;
+    return 1;
+}
+
+/* No record follows in this segment. 1: go on (the next segment, or this one had one more record after all), 0: this is
+ * the end of what is durable. */
+static int seg_advance(eng *db, feed_vol *v)
+{
+    uint64_t durable;
+    uint64_t *s, next = 0;
+    size_t n;
+    if (feedread_test_hook)
+        feedread_test_hook();
+    durable = atomic_load(&db->wal_durable);
+    int rc = seg_list(db, v->seq, &s, &n);
+    for (size_t i = 0; rc == 0 && next == 0 && i < n; i++) {
+        uint64_t first = 0;
+        rc = seg_first(db, s[i], &first);
+        if (rc == TSDB_ERR_NOTFOUND)
+            rc = 0;
+        if (first && first <= durable)
+            next = s[i];
+    }
+    free(s);
+    if (rc || !next)
+        return rc;
+    wal_rec r;
+    int64_t len = rec_next(v, &r); /* complete now */
+    if (len < 0)
+        return (int)len;
+    if (len > 0 && feedread_test_mutant != FR_MUT_NO_REREAD)
+        return 1;
+    struct stat st;
+    if (fstat(v->fd, &st) != 0)
+        return TSDB_ERR_IO;
+    if ((uint64_t)st.st_size != v->off + v->rd) {
+        fprintf(stderr, "tsdb: %s: the change feed finds no valid record at offset %" PRIu64 " of segment %016" PRIx64
+                        " (%" PRIu64 " bytes): the log is damaged\n", db->dir, v->off + v->rd, v->seq,
+                (uint64_t)st.st_size);
+        return TSDB_ERR_CORRUPT;
+    }
+    int fd = seg_open(db, next);
+    if (fd < 0)
+        return errno == ENOENT ? 1 : TSDB_ERR_IO;
+    vol_seg_close(v);
+    v->fd = fd;
+    v->seq = next;
+    return 1;
+}
+
+/* ------------------------------------------------------- a record's events */
+
+static int rows_room(tsdb_feed *f, size_t n)
+{
+    if (n <= f->cap_rows)
+        return 0;
+    free(f->ts);
+    free(f->vals);
+    free(f->chunk);
+    n = MAX(n, (size_t)EV_ROWS);
+    f->ts = malloc(n * 8);
+    f->vals = malloc(n * 8);
+    f->chunk = malloc(n * 4);
+    f->cap_rows = f->ts && f->vals && f->chunk ? n : 0;
+    return f->cap_rows ? 0 : TSDB_ERR_NOMEM;
+}
+
+/* The events of a rows record: rows gathered per series and piece. All of the record's rows stand in f's arrays, so no
+ * other volume may be read before the record is done. */
+static int rows_begin(tsdb_feed *f, feed_vol *v, eng *db, const wal_rec *r)
+{
+    wal_col_rows cr = {0};
+    const bool col = r->kind == WAL_KIND_COL;
+    size_t n = col ? 0 : r->n;
+    int rc = 0;
+    if (col) {
+        if ((rc = wal_col_decode(r->payload, r->n, NULL, &cr)) != 0)
+            return rc;
+        n = cr.nrows;
+    }
+    uint32_t nser = eng_series_count(db);
+    /* open addressing: series -> its open piece */
+    size_t hcap = 64;
+    while (hcap < 2 * n && hcap < 2 * (size_t)nser)
+        hcap *= 2;
+    uint32_t *h = NULL;
+    v->nev = v->evi = 0;
+    if ((rc = rows_room(f, n)) != 0 || !(h = calloc(hcap, sizeof *h))) {
+        rc = TSDB_ERR_NOMEM;
+        goto out;
+    }
+    for (size_t i = 0; i < n; i++) {
+        uint32_t s;
+        if (col)
+            s = cr.ids ? cr.ids[i] : cr.cs;
+        else
+            memcpy(&s, r->payload + i * WAL_ROW, 4);
+        if (s >= nser) {
+            fprintf(stderr, "tsdb: %s: the change feed's log names series %" PRIu32 ", but SERIES has only %" PRIu32 "\n",
+                    db->dir, s, nser);
+            rc = TSDB_ERR_CORRUPT;
+            goto out;
+        }
+        size_t at = (s * 0x9e3779b1u) & (hcap - 1);
+        while (h[at] && v->ev[h[at] - 1].series != s)
+            at = (at + 1) & (hcap - 1);
+        if (!h[at] || v->ev[h[at] - 1].n == EV_ROWS) {
+            if (v->nev == v->capev) {
+                size_t c = v->capev ? v->capev * 2 : 64;
+                struct rows_ev *x = realloc(v->ev, c * sizeof *x);
+                if (!x) {
+                    rc = TSDB_ERR_NOMEM;
+                    goto out;
+                }
+                v->ev = x;
+                v->capev = c;
+            }
+            v->ev[v->nev++] = (struct rows_ev){.series = s};
+            h[at] = (uint32_t)v->nev;
+        }
+        struct rows_ev *e = &v->ev[h[at] - 1];
+        e->n++;
+        e->event = r->fno + i;
+        f->chunk[i] = h[at] - 1;
+    }
+    uint32_t sum = 0;
+    for (size_t k = 0; k < v->nev; k++) {
+        v->ev[k].at = sum;
+        sum += v->ev[k].n;
+        v->ev[k].n = 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        struct rows_ev *e = &v->ev[f->chunk[i]];
+        uint32_t s;
+        int64_t ts;
+        uint64_t slot;
+        if (col) {
+            ts = cr.ts[i];
+            slot = slot_get(cr.vals, cr.w, i);
+        } else {
+            wal_row(r->payload + i * WAL_ROW, &s, &ts, &slot);
+        }
+        size_t w = type_width(eng_series_type(db, e->series));
+        f->ts[e->at + e->n] = ts;
+        slot_put(f->vals + (size_t)e->at * 8, w, e->n, slot);
+        e->n++;
+    }
+    /* by number: the pieces were made in the order of their first rows */
+    for (size_t i = 1; i < v->nev; i++)
+        if (v->ev[i].event < v->ev[i - 1].event) {
+            qsort(v->ev, v->nev, sizeof *v->ev, cmp_rows_ev);
+            break;
+        }
+    v->in = IN_ROWS;
+out:
+    free(h);
+    if (col)
+        wal_col_rows_free(&cr);
+    return rc;
+}
+
+static int commit_begin(feed_vol *v, eng *db, const wal_rec *r)
+{
+    free(v->mbuf);
+    if (!(v->mbuf = malloc(r->n)))
+        return TSDB_ERR_NOMEM;
+    memcpy(v->mbuf, r->payload, r->n);
+    if (mk_decode(v->mbuf, r->n, &v->m) != 0 || v->m.type != MK_COMMIT) {
+        fprintf(stderr, "tsdb: %s: the change feed cannot read the marker of event %" PRIu64 "\n", db->dir, r->fno);
+        return TSDB_ERR_CORRUPT;
+    }
+    v->mpos = 0;
+    v->k = 0;
+    v->range_done = v->m.u.commit.op == MK_OP_INSERT;
+    v->in = IN_COMMIT;
+    return 0;
+}
+
+static void ev_init(feed_vol *v, eng *db, tsdb_feed_event *ev, int kind, uint32_t s, uint64_t event)
+{
+    *ev = (tsdb_feed_event){.kind = kind, .volume = v->volume, .check = v->rec_check, .feed_id = v->feed_id, .event = event,
+                            .group_last = event, .commit_ms = v->commit_ms, .series = TSDB_SID_NONE};
+    if (s != UINT32_MAX) {
+        ev->series = TSDB_SID(v->volume, s);
+        ev->name = eng_series_name(db, s);
+        ev->series_flags = (uint32_t)eng_series_flags(db, s);
+    }
+}
+
+/* Slots of the engine to a column as every call has it: a bool in one byte (in place), nulls in a bitmap. 1 or NOMEM. */
+static int ev_values(tsdb_feed *f, tsdb_feed_event *ev, uint8_t *slots)
+{
+    const size_t w = type_width(ev->value_type), n = ev->n;
+    const uint64_t null = type_null(ev->value_type);
+    bool any = false;
+    for (size_t i = 0; i < n && !any; i++)
+        any = slot_get(slots, w, i) == null;
+    if (any) {
+        if (f->cap_valid < (n + 7) / 8) {
+            free(f->valid);
+            f->cap_valid = (n + 7) / 8 + 1024;
+            if (!(f->valid = malloc(f->cap_valid))) {
+                f->cap_valid = 0;
+                return TSDB_ERR_NOMEM;
+            }
+        }
+        memset(f->valid, 0, (n + 7) / 8);
+        for (size_t i = 0; i < n; i++)
+            f->valid[i / 8] |= (uint8_t)((slot_get(slots, w, i) != null) << (i & 7));
+    }
+    if (ev->value_type == TSDB_BOOL)
+        for (size_t i = 0; i < n; i++)
+            slots[i] = (uint8_t)slot_get(slots, w, i);
+    ev->values = (tsdb_values){(tsdb_type)ev->value_type, slots, any ? f->valid : NULL};
+    return 1;
+}
+
+/* The next event of the commit: 1, 0 when it has no more, or an error. */
+static int commit_next(tsdb_feed *f, feed_vol *v, eng *db, tsdb_feed_event *ev)
+{
+    const mk_commit *c = &v->m.u.commit;
+    if (!v->range_done) {
+        v->range_done = true;
+        uint64_t e = v->rec_first + v->k++;
+        if (e > v->pos && c->series < eng_series_count(db) && wanted(f, v, db, c->series)) {
+            ev_init(v, db, ev, TSDB_FEED_DELETE, c->series, e);
+            ev->origin = c->op == MK_OP_REPLACE ? TSDB_FEED_ORIGIN_REPLACE : TSDB_FEED_ORIGIN_DELETE;
+            ev->start = c->lo;
+            ev->end = c->hi;
+            ev->group_last = v->rec_last;
+            return 1;
+        }
+    }
+    for (;;) {
+        if (!v->p) {
+            mk_file mf;
+            if (!mk_file_next(c, &v->mpos, &mf)) {
+                if (v->rec_first + v->k - 1 != v->rec_last) {
+                    fprintf(stderr, "tsdb: %s: the files of the commit at event %" PRIu64 " hold %" PRIu64
+                                    " events, its marker says %" PRIu64 "\n", db->dir, v->rec_first, v->k,
+                            v->rec_last - v->rec_first + 1);
+                    return TSDB_ERR_CORRUPT;
+                }
+                return 0;
+            }
+            char link[MK_NAME_MAX + 1];
+            const char *name;
+            snprintf(link, sizeof link, "%.*s", (int)mf.name_len, mf.name);
+            if (!feed_link_file(link, NULL, &name))
+                return TSDB_ERR_CORRUPT;
+            int rc = part_open_as(db->dirfd, link, name, true, &v->p);
+            if (rc == 0 && v->p->index_hash != mf.header_check)
+                rc = TSDB_ERR_CORRUPT;
+            if (rc) {
+                /* the cleaner raises its floor before it removes a link */
+                uint64_t id, fl;
+                uint32_t fc;
+                floor_get(db, &id, &fl, &fc);
+                if (rc == TSDB_ERR_NOTFOUND && fl >= v->rec_last)
+                    return TSDB_ERR_FEED_GONE;
+                fprintf(stderr, "tsdb: %s: the change feed cannot read %s: %s\n", db->dir, link, tsdb_strerror(rc));
+                return rc == TSDB_ERR_NOTFOUND ? TSDB_ERR_CORRUPT : rc;
+            }
+            v->gi = 0;
+        }
+        for (; v->gi < v->p->ng; ) {
+            uint32_t gi = v->gi++, s = gx_series(v->p, gi);
+            uint64_t e = v->rec_first + v->k++;
+            if (e <= v->pos || s >= eng_series_count(db) || !wanted(f, v, db, s))
+                continue;
+            int type = eng_series_type(db, s), rc = rows_room(f, EV_ROWS);
+            granule g;
+            if (rc == 0 && gx_count(v->p, gi) > f->cap_rows)
+                rc = rows_room(f, gx_count(v->p, gi));
+            if (rc == 0)
+                rc = granule_read_at(f->cc, v->p, gi, type, f->ts, f->vals, f->cap_rows, true, &g);
+            if (rc)
+                return rc;
+            ev_init(v, db, ev, TSDB_FEED_ROWS, s, e);
+            ev->origin = c->op == MK_OP_REPLACE ? TSDB_FEED_ORIGIN_REPLACE : TSDB_FEED_ORIGIN_BULK;
+            ev->group_last = v->rec_last;
+            ev->value_type = type;
+            ev->n = g.count;
+            ev->ts = f->ts;
+            return ev_values(f, ev, f->vals);
+        }
+        part_unref(v->p);
+        v->p = NULL;
+    }
+}
+
+/* The newest event that queries already show. A commit is in the log before its parts are listed, a drop and a new limit
+ * before they are carried out; the first holds publish_lock from one to the other, the others flush_lock (feedlog.c). A
+ * reader that started behind such an event would neither get it nor find it in a copy it makes next. */
+static uint64_t feed_now(eng *db)
+{
+    if (feedread_test_mutant == FR_MUT_NOW_EARLY)
+        return atomic_load(&db->wal_durable);
+    pthread_mutex_lock(&db->flush_lock);
+    pthread_mutex_lock(&db->publish_lock);
+    uint64_t now = atomic_load(&db->wal_durable);
+    pthread_mutex_unlock(&db->publish_lock);
+    pthread_mutex_unlock(&db->flush_lock);
+    return now;
+}
+
+/* Where the volume begins, as far as it is not said by a cursor: at the open, so that its position can be stored before
+ * its first event (feed_id stays 0 when the feed is off or the volume cannot be reached: vol_step ends it). */
+static void vol_resolve(feed_vol *v, eng *db)
+{
+    if (v->feed_id == 0 && atomic_load(&db->feed_on)) {
+        uint64_t fl;
+        uint32_t fc;
+        floor_get(db, &v->feed_id, &fl, &fc);
+        v->pos = v->start == START_NOW ? MAX(feed_now(db), fl) : v->start == START_OLDEST ? fl : 0;
+        v->check = v->want_check = v->start == START_OLDEST ? fc : 0;
+    }
+}
+
+/* One step of a volume: 1 an event, 0 nothing durable is left, 2 progress without an event, 3 the record of the last
+ * event is done, or an error, which ends the volume. */
+static int vol_step(tsdb_feed *f, feed_vol *v, eng *db, tsdb_feed_event *ev)
+{
+    uint64_t id, fl;
+    uint32_t fc;
+    if (!atomic_load(&db->feed_on) || db->opt.read_only || eng_jr(db) || db->rp)
+        return TSDB_ERR_INVALID;
+    floor_get(db, &id, &fl, &fc);
+    if (!v->started) {
+        if (v->feed_id == 0)
+            vol_resolve(v, db);
+        v->started = v->locating = true;
+    }
+    if (v->feed_id != id && feedread_test_mutant != FR_MUT_NO_ID)
+        return TSDB_ERR_FEED_RESET;
+    size_t skipped = 0;
+    for (;;) {
+        while (v->in == IN_ROWS && v->evi < v->nev) {
+            struct rows_ev *e = &v->ev[v->evi++];
+            if (e->event <= v->pos || !wanted(f, v, db, e->series))
+                continue;
+            ev_init(v, db, ev, TSDB_FEED_ROWS, e->series, e->event);
+            ev->value_type = eng_series_type(db, e->series);
+            ev->n = e->n;
+            ev->ts = f->ts + e->at;
+            v->pos = e->event;
+            v->check = v->rec_check;
+            return ev_values(f, ev, f->vals + (size_t)e->at * 8);
+        }
+        if (v->in == IN_COMMIT) {
+            int rc = commit_next(f, v, db, ev);
+            if (rc < 0)
+                return rc;
+            if (rc == 1) {
+                v->pos = ev->event;
+                v->check = v->rec_check;
+                return 1;
+            }
+        }
+        if (v->in != IN_NONE) {
+            v->in = IN_NONE;
+            v->pos = v->rec_last;
+            v->check = v->rec_check;
+            const bool served = v->served;
+            v->served = false;
+            if (served && feedread_test_mutant != FR_MUT_HOG)
+                return 3;
+            if (skipped > SKIP_BYTES)
+                return 2;
+        }
+        /* read before the floor is looked at: a segment that is open here cannot go away under the reader */
+        uint64_t durable = atomic_load(&db->wal_durable);
+        floor_get(db, &id, &fl, &fc);
+        if (v->pos < fl && feedread_test_mutant != FR_MUT_NO_FLOOR)
+            return TSDB_ERR_FEED_GONE;
+        if (v->pos > MAX(durable, fl))
+            return TSDB_ERR_FEED_RESET;
+        if (v->locating && v->pos == fl && v->want_check && fc && v->want_check != fc)
+            return TSDB_ERR_FEED_RESET;
+        if (!v->locating && v->pos >= durable)
+            return 0;
+        if (v->fd < 0) {
+            int rc = seg_locate(db, v);
+            if (rc < 0)
+                return rc;
+            if (rc == 0) { /* stays `locating`: what is found later may begin below pos */
+                if (v->want_check && v->pos != fl)
+                    return TSDB_ERR_FEED_RESET;
+                v->want_check = 0;
+                return 0;
+            }
+            if (v->fd < 0)
+                continue;
+        }
+        wal_rec r;
+        int64_t len = rec_next(v, &r);
+        if (len < 0)
+            return (int)len;
+        uint64_t last = len ? r.fno + r.span - 1 : 0;
+        if (len == 0 || (last > durable && feedread_test_mutant != FR_MUT_NOT_DURABLE)) {
+            int rc = len == 0 ? seg_advance(db, v) : 0;
+            if (rc < 0)
+                return rc;
+            if (rc == 1)
+                continue;
+            if (v->locating) {
+                if (!v->found && v->want_check && v->pos != fl)
+                    return TSDB_ERR_FEED_RESET;
+                v->locating = false;
+            }
+            return eng_check(db) ? TSDB_ERR_IO : 0; /* a failed engine makes nothing durable any more */
+        }
+        uint32_t check = load32(v->buf + v->rd + 8); /* the low half of the record's hash */
+        if (v->locating) {
+            if (last < v->pos) {
+                v->rd += (size_t)len;
+                continue;
+            }
+            if (r.fno <= v->pos) { /* the record that holds the position */
+                if (v->want_check && v->want_check != check && feedread_test_mutant != FR_MUT_NO_CHECK)
+                    return TSDB_ERR_FEED_RESET;
+                v->found = true;
+                v->check = check;
+            } else if (!v->found && v->want_check && v->pos != fl) {
+                return TSDB_ERR_FEED_RESET;
+            }
+            if (r.fno <= v->pos && last == v->pos) {
+                v->rd += (size_t)len;
+                v->locating = false;
+                continue;
+            }
+            v->locating = false;
+        } else if (last <= v->pos) { /* numbers that go back would lose events quietly */
+            fprintf(stderr, "tsdb: %s: the change feed's log goes back from event %" PRIu64 " to %" PRIu64 "\n", db->dir,
+                    v->pos, last);
+            return TSDB_ERR_CORRUPT;
+        }
+        v->rec_first = r.fno;
+        v->rec_last = last;
+        v->rec_check = check;
+        v->commit_ms = r.commit_ms;
+        int rc = 0;
+        if (wal_rec_is_rows(&r)) {
+            rc = rows_begin(f, v, db, &r);
+        } else if (r.mtype == MK_COMMIT) {
+            rc = commit_begin(v, db, &r);
+        } else {
+            mk m;
+            v->nev = v->evi = 0;
+            v->in = IN_ROWS; /* one with nothing in it: passed at the next turn of the loop */
+            if (r.mtype == MK_DROP || r.mtype == MK_RETENTION) {
+                if (mk_decode(r.payload, r.n, &m) != 0)
+                    return TSDB_ERR_CORRUPT;
+                v->rd += (size_t)len;
+                bool all = r.mtype == MK_DROP || m.u.retention.series == RET_ALL_SERIES;
+                if (!all && (m.u.retention.series >= eng_series_count(db) || !wanted(f, v, db, m.u.retention.series)))
+                    continue;
+                ev_init(v, db, ev, r.mtype == MK_DROP ? TSDB_FEED_DROP : TSDB_FEED_RETENTION,
+                        all ? UINT32_MAX : m.u.retention.series, last);
+                if (r.mtype == MK_DROP)
+                    ev->end = m.u.drop.dropped_before;
+                else
+                    ev->limit_ms = m.u.retention.limit_ms;
+                v->pos = last;
+                v->check = check;
+                return 1;
+            }
+        }
+        if (rc)
+            return rc;
+        v->rd += (size_t)len;
+        skipped += (size_t)len;
+    }
+}
+
+/* ------------------------------------------------------------ the handle */
+
+static int vol_add(tsdb_feed *f, uint32_t volume, const tsdb_feed_cursor *c, uint8_t start)
+{
+    feed_vol *x = realloc(f->v, (f->nv + 1) * sizeof *x);
+    if (!x)
+        return TSDB_ERR_NOMEM;
+    f->v = x;
+    f->v[f->nv] = (feed_vol){.volume = volume, .start = start, .fd = -1};
+    if (c) {
+        f->v[f->nv].feed_id = c->feed_id;
+        f->v[f->nv].pos = c->event;
+        f->v[f->nv].want_check = c->check;
+        if (feedread_test_mutant != FR_MUT_NO_VCHECK)
+            f->v[f->nv].check = c->check; /* here: a volume that is away now still has the position it was given */
+    }
+    eng *db = feed_volume_ref(f->t, volume);
+    if (db) {
+        vol_resolve(&f->v[f->nv], db);
+        feed_volume_unref(&db);
+    }
+    f->nv++;
+    return 0;
+}
+
+/* Whether the feed can want anything of `volume`: one that asks for ids alone, none of them there, does not. */
+static bool vol_asked(const tsdb_feed *f, uint32_t volume)
+{
+    if (f->nsels || !f->nids)
+        return true;
+    for (size_t k = 0; k < f->nids; k++)
+        if (TSDB_SID_VOLUME(f->ids[k]) == volume)
+            return true;
+    return false;
+}
+
+int tsdb_feed_open(tsdb *t, const tsdb_feed_opts *o, tsdb_feed **out)
+{
+    static const tsdb_feed_opts none;
+    if (!t || !out)
+        return TSDB_ERR_INVALID;
+    *out = NULL;
+    if (!o)
+        o = &none;
+    if ((o->flags & ~(uint32_t)TSDB_FEED_FROM_OLDEST) || (o->nids && !o->ids) || (o->nselectors && !o->selectors) ||
+        (o->ncursors && !o->cursors) || !o->volumes != !o->nvolumes)
+        return TSDB_ERR_INVALID;
+    uint32_t nvol = tsdb_volume_count(t);
+    for (size_t i = 0; i < o->nselectors; i++)
+        if (o->selectors[i].kind > TSDB_FEED_SEL_GLOB ||
+            (o->selectors[i].kind != TSDB_FEED_SEL_ALL && !o->selectors[i].pattern))
+            return TSDB_ERR_INVALID;
+    for (size_t i = 0; i < o->ncursors; i++) {
+        bool in = !o->volumes && o->cursors[i].volume < nvol;
+        for (size_t k = 0; !in && o->volumes && k < o->nvolumes; k++)
+            in = o->volumes[k] == o->cursors[i].volume;
+        for (size_t k = 0; in && k < i; k++)
+            in = o->cursors[k].volume != o->cursors[i].volume;
+        if (!in || o->cursors[i].feed_id == 0)
+            return TSDB_ERR_INVALID;
+    }
+    for (size_t i = 0; o->volumes && i < o->nvolumes; i++) {
+        if (o->volumes[i] >= nvol)
+            return TSDB_ERR_NOTFOUND;
+        for (size_t k = 0; k < i; k++)
+            if (o->volumes[k] == o->volumes[i])
+                return TSDB_ERR_INVALID;
+    }
+    tsdb_feed *f = calloc(1, sizeof *f);
+    if (!f)
+        return TSDB_ERR_NOMEM;
+    f->t = t;
+    f->all_volumes = !o->volumes;
+    f->from_oldest = o->flags & TSDB_FEED_FROM_OLDEST;
+    f->accept = o->accept;
+    f->actx = o->accept_ctx;
+    int rc = 0;
+    if (o->nids) {
+        if (!(f->ids = malloc(o->nids * sizeof *f->ids)))
+            rc = TSDB_ERR_NOMEM;
+        else {
+            memcpy(f->ids, o->ids, o->nids * sizeof *f->ids);
+            qsort(f->ids, f->nids = o->nids, sizeof *f->ids, cmp_sid);
+        }
+    }
+    if (rc == 0 && o->nselectors && !(f->sels = calloc(o->nselectors, sizeof *f->sels)))
+        rc = TSDB_ERR_NOMEM;
+    for (size_t i = 0; rc == 0 && i < o->nselectors; i++) {
+        const char *p = o->selectors[i].kind == TSDB_FEED_SEL_ALL ? "" : o->selectors[i].pattern;
+        f->sels[i].kind = o->selectors[i].kind;
+        if (!(f->sels[i].pattern = strdup(p)))
+            rc = TSDB_ERR_NOMEM;
+        else
+            f->nsels++;
+    }
+    size_t n = o->volumes ? o->nvolumes : nvol;
+    for (size_t i = 0; rc == 0 && i < n; i++) {
+        uint32_t vol = o->volumes ? o->volumes[i] : (uint32_t)i;
+        const tsdb_feed_cursor *c = NULL;
+        for (size_t k = 0; k < o->ncursors; k++)
+            if (o->cursors[k].volume == vol)
+                c = &o->cursors[k];
+        /* A reader that has positions, but none of this volume, has not seen it: "now" would leave out what was written
+         * to it while the reader was away. */
+        rc = vol_add(f, vol, c, f->from_oldest ? START_OLDEST
+                                : o->ncursors && vol_asked(f, vol) && feedread_test_mutant != FR_MUT_UNKNOWN_NOW
+                                    ? START_FIRST : START_NOW);
+    }
+    if (rc) {
+        tsdb_feed_close(f);
+        return rc;
+    }
+    *out = f;
+    return 0;
+}
+
+/* never f->turn % f->nv of a running count: a volume added in the middle of a record would move the turn to another one,
+ * whose record would overwrite the rows still to be delivered */
+static void feed_turn(tsdb_feed *f) { f->turn = f->turn + 1 < f->nv ? f->turn + 1 : 0; }
+
+int tsdb_feed_next(tsdb_feed *f, int timeout_ms, tsdb_feed_event *ev)
+{
+    const int64_t deadline = timeout_ms < 0 ? INT64_MAX : eng_mono_ms() + timeout_ms;
+    for (;;) {
+        uint64_t gen = wait_begin();
+        if (f->all_volumes)
+            for (uint32_t n = tsdb_volume_count(f->t); f->nv < n;) {
+                /* its first writes were made before anyone could look */
+                const bool first = vol_asked(f, (uint32_t)f->nv) || feedread_test_mutant == FR_MUT_LATE_FIRST;
+                int rc = vol_add(f, (uint32_t)f->nv, NULL,
+                                 f->from_oldest ? START_OLDEST : first ? START_FIRST : START_NOW);
+                if (rc) {
+                    wait_end(gen, 0, false);
+                    return rc;
+                }
+                if (feedread_test_mutant == FR_MUT_TURN)
+                    f->turn = f->nv - 1;
+            }
+        bool progress = false, alive = false;
+        for (size_t i = 0, steps = f->nv; i < steps; i++) {
+            feed_vol *v = &f->v[f->turn];
+            if (v->ended) {
+                feed_turn(f);
+                continue;
+            }
+            eng *db = feed_volume_ref(f->t, v->volume);
+            int rc = TSDB_ERR_UNAVAILABLE;
+            if (db) {
+                f->cc = cc_get(db);
+                rc = f->cc ? vol_step(f, v, db, ev) : TSDB_ERR_NOMEM;
+                if (f->cc)
+                    cc_put(db, f->cc);
+                feed_volume_unref(&db);
+            }
+            if (rc == 1) {
+                /* the same volume goes on until its record is done: the record's rows stand in f's arrays */
+                if (v->in == IN_NONE)
+                    feed_turn(f);
+                else
+                    v->served = true;
+                wait_end(gen, 0, false);
+                return 0;
+            }
+            feed_turn(f);
+            if (rc < 0) {
+                /* in the middle of a large write: the reader has not got all of it (a rows record's events stand alone) */
+                const bool cut = v->in == IN_COMMIT && v->pos >= v->rec_first && v->pos < v->rec_last &&
+                                 feedread_test_mutant != FR_MUT_END_GROUP;
+                *ev = (tsdb_feed_event){.kind = TSDB_FEED_END, .status = rc, .volume = v->volume, .feed_id = v->feed_id,
+                                        .event = v->pos, .group_last = cut ? v->rec_last : v->pos, .check = v->check,
+                                        .series = TSDB_SID_NONE};
+                uint32_t vol = v->volume;
+                vol_free(v);
+                v->volume = vol;
+                v->ended = true;
+                f->last_status = rc;
+                wait_end(gen, 0, false);
+                return 0;
+            }
+            alive = true;
+            progress |= rc >= 2;
+            /* The record of the last call is done, and the others come before this volume's next one: one that is written
+             * faster than it is read would keep them waiting for ever. If they have nothing, it is asked again. */
+            steps += rc == 3;
+        }
+        int64_t now = eng_mono_ms();
+        const bool over = now >= deadline;
+        wait_end(gen, MIN(deadline, now + WAIT_SLICE_MS), !progress && !over && alive);
+        if (!alive)
+            return f->last_status ? f->last_status : TSDB_ERR_STOPPED;
+        if (over)
+            return TSDB_ERR_STOPPED;
+    }
+}
+
+size_t tsdb_feed_position(tsdb_feed *f, tsdb_feed_cursor *cur, size_t cap)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < f->nv && n < cap; i++) {
+        const feed_vol *v = &f->v[i];
+        if (!v->ended && v->feed_id)
+            cur[n++] = (tsdb_feed_cursor){.feed_id = v->feed_id, .event = v->pos, .check = v->check, .volume = v->volume};
+    }
+    return n;
+}
+
+void tsdb_feed_close(tsdb_feed *f)
+{
+    if (!f)
+        return;
+    for (size_t i = 0; i < f->nv; i++)
+        vol_free(&f->v[i]);
+    for (size_t i = 0; i < f->nsels; i++)
+        free((char *)f->sels[i].pattern);
+    free(f->sels);
+    free(f->ids);
+    free(f->v);
+    free(f->ts);
+    free(f->valid);
+    free(f->vals);
+    free(f->chunk);
+    free(f);
+}
