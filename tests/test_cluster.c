@@ -17015,6 +17015,8 @@ static void lateappend_run(int old)
         die("la is at epoch %" PRIu64 ", not %" PRIu64 ": a failover hid what was to be seen", now.epoch, v.epoch);
     if (old && !log_has(E, "from a member that does not lead its epoch"))
         die("server %d never refused the deposed leader's APPEND: this run proves nothing", E);
+    /* L was dropped from the ISR during promotion; let it truncate its stale record and catch up before stopping */
+    await_isr(S, "la", 3, 30000, "every replica back in the ISR before the clean stop");
     stop_all();
     uint64_t wantr[REP_NAMES] = {2, 0, 0, 0};
     rep_same(wantr, "after a clean stop");
