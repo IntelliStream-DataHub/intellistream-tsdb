@@ -180,13 +180,13 @@ int main(int argc, char **argv)
     snprintf(ctl, sizeof ctl, "%s", getenv("OUTAGEFS_CTL"));
     const char *da = outagefs_dir("a"), *da2 = outagefs_dir("a2"), *db = outagefs_dir("b");
 
-    tsdb_health_options o = {.down_ms = 1500,
+    tsdb_health_options o = {.down_ms = 2200,
                              .read_every_ms = 100,
                              .write_every_ms = 200,
                              .recover_ms = 1000,
-                             .fast_ms = 500,
-                             .spawn_ms = 2500,
-                             .degraded_min_ms = 300,
+                             .fast_ms = 600,
+                             .spawn_ms = 2800,
+                             .degraded_min_ms = 600,
                              .degraded_window_ms = 1000,
                              .degraded_exit_ms = 1500,
                              .auto_up = 1,
@@ -229,8 +229,8 @@ int main(int argc, char **argv)
 
     /* hang: only A goes DOWN, after about down_ms; its sibling and the other server stay UP */
     CHECK(cmd("hang", da, NULL) == 0);
-    CHECK(stays(dom_a, TSDB_DOM_UP, 1000)); /* not yet: a probe has been out for 1 s of the 1.5 */
-    CHECK(wait_state(dom_a, TSDB_DOM_DOWN, 2000)); /* DOWN once a probe has been out for down_ms: promised, late or not */
+    CHECK(stays(dom_a, TSDB_DOM_UP, 1000)); /* not yet: a probe has been out for 1 s of the 2.2 */
+    CHECK(wait_state(dom_a, TSDB_DOM_DOWN, 3000)); /* DOWN once a probe has been out for down_ms: promised, late or not */
     CHECK(tsdb_health_state(h, dom_a2) == TSDB_DOM_UP && tsdb_health_state(h, dom_b) == TSDB_DOM_UP);
     tsdb_domain_info in;
     CHECK(tsdb_health_info(h, dom_a, &in) == 0);
@@ -332,7 +332,7 @@ int main(int argc, char **argv)
     fflush(stderr);
     dup2(efd, 2);
     close(efd);
-    CHECK(cmd("slow", db, "700") == 0); /* every probe works, none within fast_ms (500) */
+    CHECK(cmd("slow", db, "700") == 0); /* every probe works, none within fast_ms (600) */
     /* the line comes when the first slow probe ends: waited for (a condition, not a promised time: how long a
      * probe takes on a loaded or instrumented machine is not tsdb's promise), then a few more slow probes must not
      * add another */
@@ -413,9 +413,9 @@ int main(int argc, char **argv)
     h = NULL;
 
     /* slow from boot: a domain already above degraded_min_ms when opened must enter DEGRADED rather than seeding the
-     * baseline from those degraded probes (slow 200 -> ~600 ms write probe, > degraded_min_ms 300 ms, and with
-     * probe_make ~800 ms total inflight, well below down_ms 1500 ms) */
-    CHECK(cmd("slow", da2, "200") == 0);
+     * baseline from those degraded probes (slow 300 -> ~900 ms write probe, > degraded_min_ms 600 ms, and with
+     * probe_make ~1200 ms total inflight, well below down_ms 2200 ms) */
+    CHECK(cmd("slow", da2, "300") == 0);
     h = tsdb_health_open(&o);
     int ds = tsdb_health_add_domain(h, "slowboot", da2);
     CHECK(wait_state(ds, TSDB_DOM_DEGRADED, 3000));

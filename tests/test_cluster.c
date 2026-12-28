@@ -23086,7 +23086,9 @@ static void scen_ecadd(void)
     }
     for (int i = 0; i < 6; i++)
         start(i);
+    init_balance_off = 1;
     init_cluster(0, 600);
+    init_balance_off = 0;
     for (int i = 1; i < 6; i++)
         node_add(0, i);
     unsigned want = 5;
