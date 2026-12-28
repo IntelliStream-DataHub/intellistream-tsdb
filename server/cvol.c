@@ -574,6 +574,7 @@ static void open_engine(const struct cluster_vol_rec *r, struct mvol *m)
         m->refused_since_ns = rc == TSDB_ERR_CORRUPT ? cvol_mono_ns() : 0;
     }
     pthread_mutex_unlock(&M.mu);
+    cluster_beat_soon(); /* publish CL_HEALTH_OK (clearing stale CL_HEALTH_RECOVERING) or LOCAL_FAULT at once */
     if (rc == 0) {
         disk_usage_kick();
         say("volume %" PRIu32 " (%s): open as the %s, generation %" PRIu64, r->number, r->name,

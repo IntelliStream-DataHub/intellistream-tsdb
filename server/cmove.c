@@ -176,7 +176,7 @@ struct mv {
     int seen; /* the record has shown the move (b with `replaces` a and rid): only then does its absence end it */
     const char *why;    /* the transfer's last reason not to start, said once */
     char wait[320];     /* why the move waits with the old copy in place (keep_out, STATUS); "": it does not */
-    uint64_t t0, sent_ns;
+    uint64_t t0, sent_ns, other_wait_ns;
     uint32_t good_node; /* the last node whose copy was to leave and said that it is good, and when (copy_needed) */
     uint64_t good_ns;
 };
@@ -456,7 +456,7 @@ static void wait_with_out(const struct meta_volume *v, struct mv *m, uint32_t ou
     drop_member(v, bad, bad ? (v->min_isr ? v->min_isr : 1) : 0);
 }
 
-static void wait_over(struct mv *m) { m->said_wait = W_NONE, m->wait[0] = 0; }
+static void wait_over(struct mv *m) { m->said_wait = W_NONE, m->wait[0] = 0, m->other_wait_ns = 0; }
 
 /* The transfer away from `out`: to rep[0] when that is neither side of the move, else to the other side of the move (b
  * for a move, a for a cancel), which takes or keeps rep[0]'s slot, else to any other member. Before that, to a good copy,
@@ -588,6 +588,29 @@ static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
             m->step = ST_TRANSFER;
             if (cl_promo_running(v->number) || ctr_running(v->number) || !due(m, now))
                 return;
+            /* When transferring off rep[0] (or cancelling back to it), the replacement copy may have just installed
+             * a snapshot and joined the ISR a few ms before its post-open CL_HEALTH_OK heartbeat clears a stale
+             * CL_HEALTH_RECOVERING (or absent/old-rid) report. Wait briefly (bounded) so transfer_target does not
+             * misplace lead onto a non-preferred replica; never waits on DAMAGED or LOCAL_FAULT. */
+            uint32_t other = out == m->a ? m->b : m->a;
+            const struct meta_replica *ro = meta_replica(v, other);
+            if ((v->rep[0].node == out || v->rep[0].node == other) && ro && meta_volume_in_isr(v, other) &&
+                member_up(other, now) && ctr_may_lead(other, now) && !copy_good(v, other, now)) {
+                uint64_t orid = 0;
+                int oh = cl_vol_health(other, v->number, now, &orid);
+                int pending = oh < 0 || oh == CL_HEALTH_RECOVERING ||
+                              (oh == CL_HEALTH_OK && orid && ro->rid && orid != ro->rid);
+                if (pending) {
+                    if (!m->other_wait_ns)
+                        m->other_wait_ns = now;
+                    uint64_t wait_lim = (uint64_t)cl_meta()->set.heartbeat_ms * 3 * MS;
+                    if (wait_lim < STEP_NS)
+                        wait_lim = STEP_NS;
+                    if (since(now, m->other_wait_ns) < wait_lim)
+                        return;
+                }
+            }
+            m->other_wait_ns = 0;
             uint32_t to = transfer_target(v, m, out, now);
             if (!to && m->cancel && node_out(m->a)) { /* a may still run, but its server leads nothing any more */
                 cancel_dropped(v, m, "the old copy's server is out of the cluster and can not lead the volume again");
@@ -615,6 +638,7 @@ static void step(const struct meta_volume *v, struct mv *m, uint64_t now)
             m->why = no;
             return;
         }
+        m->other_wait_ns = 0;
         m->step = ST_SHRINK;
         if (!due(m, now) || shrink_held())
             return;

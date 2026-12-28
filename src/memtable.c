@@ -41,6 +41,9 @@
 #include "ondisk.h"
 #include "ppos.h"
 #include "summary.h"
+#ifdef TSDB_TEST_HOOKS
+#include "wal_io_shm.h"
+#endif
 
 #include <dirent.h>
 #include <errno.h>
@@ -1914,6 +1917,41 @@ void eng_set_io_observer(eng_io_obs_fn fn)
  * the caller holds the writer role and has not woken anyone yet. */
 void (*wal_test_sync_hook)(eng *db);
 
+#ifdef TSDB_TEST_HOOKS
+static struct tsdb_wal_io_shm *g_wal_io_shm;
+static pthread_once_t g_wal_io_shm_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_wal_io_shm_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void wal_io_shm_init(void)
+{
+    const char *p = getenv("TSDB_TEST_WAL_IO_FILE");
+    if (!p || !*p)
+        return;
+    int fd = open(p, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(struct tsdb_wal_io_shm)) {
+        void *m = mmap(NULL, sizeof(struct tsdb_wal_io_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m != MAP_FAILED) {
+            struct tsdb_wal_io_shm *shm = m;
+            atomic_store_explicit(&shm->pid, (int64_t)getpid(), memory_order_relaxed);
+            atomic_store_explicit(&shm->inflight_start_ns, 0, memory_order_relaxed);
+            atomic_store_explicit(&shm->count, 0, memory_order_relaxed);
+            atomic_store_explicit(&shm->magic, TSDB_WAL_IO_SHM_MAGIC, memory_order_release);
+            g_wal_io_shm = shm;
+        }
+    }
+    close(fd);
+}
+
+static struct tsdb_wal_io_shm *wal_io_shm_get(void)
+{
+    pthread_once(&g_wal_io_shm_once, wal_io_shm_init);
+    return g_wal_io_shm;
+}
+#endif
+
 /* `last`: the last position in buf (a leader's bytes callback gets it; the first is in the first record's header). */
 static int wal_write_sync(eng *db, int fd, uint64_t seq, uint64_t *off, uint8_t *buf, size_t len, uint64_t last)
 {
@@ -1922,6 +1960,14 @@ static int wal_write_sync(eng *db, int fd, uint64_t seq, uint64_t *off, uint8_t 
     size_t last_pos = 0;
     uint64_t last_hash = 0;
     wal_seal(buf, len, seq, *off, eng_wall_ms(), &last_pos, &last_hash);
+#ifdef TSDB_TEST_HOOKS
+    struct tsdb_wal_io_shm *wshm = wal_io_shm_get();
+    int64_t wshm_t0 = 0;
+    if (wshm) {
+        wshm_t0 = eng_mono_ns();
+        atomic_store_explicit(&wshm->inflight_start_ns, wshm_t0, memory_order_release);
+    }
+#endif
     eng_io_obs_fn io_obs = atomic_load_explicit(&eng_io_obs, memory_order_acquire);
     int io_tok = -1;
     int64_t wt0 = 0;
@@ -1931,6 +1977,10 @@ static int wal_write_sync(eng *db, int fd, uint64_t seq, uint64_t *off, uint8_t 
     }
     if (write_full(fd, buf, len) != 0) {
         int werr = errno;
+#ifdef TSDB_TEST_HOOKS
+        if (wshm)
+            atomic_store_explicit(&wshm->inflight_start_ns, 0, memory_order_release);
+#endif
         if (io_obs)
             io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
         eng_fail(db, "WAL write", werr);
@@ -1963,6 +2013,10 @@ static int wal_write_sync(eng *db, int fd, uint64_t seq, uint64_t *off, uint8_t 
             sync_tok = io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_BEGIN, 0, 0);
         if (tsdb_fdatasync(fd) != 0) {
             int serr = errno;
+#ifdef TSDB_TEST_HOOKS
+            if (wshm)
+                atomic_store_explicit(&wshm->inflight_start_ns, 0, memory_order_release);
+#endif
             if (io_obs)
                 io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, sync_tok);
             eng_fail(db, "WAL fdatasync", serr);
@@ -1979,6 +2033,20 @@ static int wal_write_sync(eng *db, int fd, uint64_t seq, uint64_t *off, uint8_t 
         }
         atomic_fetch_add_explicit(&db->st_wal_syncs, 1, memory_order_relaxed);
     }
+#ifdef TSDB_TEST_HOOKS
+    if (wshm && wshm_t0 > 0) {
+        int64_t wshm_t1 = eng_mono_ns();
+        if (wshm_t1 < wshm_t0)
+            wshm_t1 = wshm_t0;
+        pthread_mutex_lock(&g_wal_io_shm_mu);
+        uint64_t idx = atomic_load_explicit(&wshm->count, memory_order_relaxed);
+        atomic_store_explicit(&wshm->spans[idx % TSDB_WAL_IO_SHM_CAP].s, wshm_t0, memory_order_relaxed);
+        atomic_store_explicit(&wshm->spans[idx % TSDB_WAL_IO_SHM_CAP].e, wshm_t1, memory_order_relaxed);
+        atomic_store_explicit(&wshm->count, idx + 1, memory_order_release);
+        atomic_store_explicit(&wshm->inflight_start_ns, 0, memory_order_release);
+        pthread_mutex_unlock(&g_wal_io_shm_mu);
+    }
+#endif
     if (bytes && eng_test_mutant == MUT_LEADER_BYTES_AFTER_SYNC) /* planted: shipped only after the sync */
         jr->bytes(jr->ctx, db, seq, *off, buf, len, first, last);
     atomic_fetch_add_explicit(&db->st_wal_bytes, len, memory_order_relaxed);
@@ -3550,6 +3618,9 @@ void *walsync_main(void *arg)
 {
     eng *db = arg;
     tsdb_thread_name("tsdb-walsync");
+#ifdef TSDB_TEST_HOOKS
+    (void)wal_io_shm_get();
+#endif
     pthread_mutex_lock(&db->buf_lock);
     while (!db->flusher_stop) {
         int64_t sync_due = db->last_wal_sync_ms + db->opt.wal_sync_ms; /* the clock starts at the open (db.c) */

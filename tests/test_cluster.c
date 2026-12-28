@@ -766,6 +766,8 @@ static void peer_of(int i, char *out, size_t n) { snprintf(out, n, "127.0.0.1:%d
  * repeat. A server i that refuses the connection is a failure as before. */
 static int admin(int i, int op, const void *req, size_t rl, int follow, uint8_t **reply, size_t *len)
 {
+    if (i < 0 || i >= N)
+        die("admin op %d: invalid server index %d (no leader?)", op, i);
     char target[META_ADDR_MAX + 1], err[1024];
     peer_of(i, target, sizeof target);
     for (int hop = 0;; hop++) {
@@ -1128,6 +1130,18 @@ static int leader_of(int i)
     int l = leader_index(&v);
     view_free(&v);
     return l;
+}
+
+/* Waits until server i names a live Raft leader (returns its server index); dies after WAIT_MS. */
+static int await_leader_of(int i)
+{
+    for (uint64_t t0 = now_ms();; usleep(50000)) {
+        int l = leader_of(i);
+        if (l >= 0)
+            return l;
+        if (now_ms() - t0 > WAIT_MS)
+            die("server %d: no Raft leader within %d ms", i, WAIT_MS);
+    }
 }
 
 /* ------------------------------------------------------------------ raw links (the relay, long frames) */
@@ -42447,6 +42461,14 @@ static void scen_ecbackafterwhole(void)
     if (V < 0)
         die("ecbackafterwhole: could not pick victim holder");
 
+    /* V holds one chunk per listed object whose geometry covers vpos (E7: a small split part has k' < 4 and may leave
+     * high positions out). */
+    int nvp = ecb_ec_parts_for_pos(L, num, vpos, NULL);
+    int v_bef = ecw_count_vol_chunks(sdirs[V], num);
+    if (nvp < 1 || v_bef != nvp)
+        die("ecbackafterwhole: victim srv %d (pos %" PRIu32 ") holds %d chunks before stop, want %d (of %d .ec parts)",
+            V, vpos, v_bef, nvp, nec);
+
     /* Kill V -> V goes META_OUT -> wait for S to take vpos AND reach META_STRIPE_WHOLE. */
     stop(V, SIGKILL);
     struct state_want out_w = {ids[V], META_OUT, 1};
@@ -42461,8 +42483,9 @@ static void scen_ecbackafterwhole(void)
                 e2.stripe[vpos], e2.stripe_pos[vpos].state);
     }
     uint64_t whole_ver = e2.stripe_version;
-    if (ecw_count_vol_chunks(sdirs[S], num) != nec)
-        die("ecbackafterwhole: S holds %d chunks at WHOLE (expected %d)", ecw_count_vol_chunks(sdirs[S], num), nec);
+    if (ecw_count_vol_chunks(sdirs[S], num) != nvp)
+        die("ecbackafterwhole: S holds %d chunks at WHOLE (expected %d of %d .ec parts)",
+            ecw_count_vol_chunks(sdirs[S], num), nvp, nec);
 
     /* Bring V back UP -> pos MUST stay on S (WHOLE, stripe_version unchanged -> kills takebackwhole!), and V's old
      * chunks MUST be released to 0 by committed MK_GC_RELEASE. */
@@ -42490,8 +42513,8 @@ static void scen_ecbackafterwhole(void)
         e2.stripe_version != whole_ver)
         die("ecbackafterwhole: pos %" PRIu32 " moved after release (holder=%" PRIu32 " state=%u ver=%" PRIu64 ")",
             vpos, e2.stripe[vpos], e2.stripe_pos[vpos].state, e2.stripe_version);
-    if (ecw_count_vol_chunks(sdirs[S], num) != nec)
-        die("ecbackafterwhole: S lost chunks (%d != %d)", ecw_count_vol_chunks(sdirs[S], num), nec);
+    if (ecw_count_vol_chunks(sdirs[S], num) != nvp)
+        die("ecbackafterwhole: S lost chunks (%d != %d)", ecw_count_vol_chunks(sdirs[S], num), nvp);
 
     uint64_t expect_rows = (uint64_t)INIT_DAYS * 2u * ECW_ROWS;
     for (int s = 0; s < ECW_SERIES; s++) {
@@ -42508,7 +42531,7 @@ static void scen_ecbackafterwhole(void)
     stop_all();
     printf("  ecbackafterwhole: 4+2 on 7 -> V (srv %d, pos %" PRIu32 ") returned after S (srv %d) reached WHOLE; "
            "pos stayed on S at stripe_version %" PRIu64 ", V's %d old chunks released to 0 via MK_GC, oracle matched\n",
-           V, vpos, S, whole_ver, nec);
+           V, vpos, S, whole_ver, nvp);
 #endif
 }
 
@@ -45786,7 +45809,7 @@ static void posbal_write_one(const char *vname, tsdb_sid sid, int64_t ts, float 
     for (uint64_t w0 = now_ms();; usleep(50000)) {
         struct meta_volume mv;
         int ml = leader_of(0);
-        if (vol_rec(ml, vname, &mv) && mv.leader) {
+        if (ml >= 0 && vol_rec(ml, vname, &mv) && mv.leader) {
             int vl = server_of(mv.leader);
             if (vl >= 0) {
                 tsdbc *c = client(vl);
@@ -45846,7 +45869,7 @@ static void scen_posbalance(void)
     int written[NWATCH] = {0};
     for (int w = 0; w < NWATCH; w++) {
         struct meta_volume mv;
-        if (!vol_rec(leader_of(0), vnames[w], &mv) || !mv.leader)
+        if (!vol_rec(await_leader_of(0), vnames[w], &mv) || !mv.leader)
             die("posbalance-log: lost vol_rec for %s", vnames[w]);
         int vl = server_of(mv.leader);
         tsdbc *c = client(vl);
@@ -45874,8 +45897,11 @@ static void scen_posbalance(void)
     int rcnt[6] = {0}, lcnt[6] = {0};
     int live_sent = 0;
     for (uint64_t t0 = now_ms(); now_ms() - t0 < 120000; usleep(150000)) {
+        int ml = leader_of(0);
+        if (ml < 0)
+            continue;
         struct view vw;
-        view(leader_of(0), &vw);
+        view(ml, &vw);
         int infl = posbal_count_log_inflight(&vw.m);
         if (infl > 3)
             die("posbalance-log: %d log moves in flight exceeds 5%% concurrent cap of 3 (72 positions)", infl);
@@ -45932,7 +45958,7 @@ static void scen_posbalance(void)
     /* Verify every pre- and mid-balance write is intact (0 lost writes). */
     for (int w = 0; w < NWATCH; w++) {
         struct meta_volume mv;
-        if (!vol_rec(leader_of(0), vnames[w], &mv) || !mv.leader)
+        if (!vol_rec(await_leader_of(0), vnames[w], &mv) || !mv.leader)
             die("posbalance-log: lost vol_rec for %s after balance", vnames[w]);
         tsdbc *c = client(server_of(mv.leader));
         tsdb_points pts = {0};
@@ -46076,19 +46102,22 @@ static void scen_posbalance(void)
         int n6_whole = 0;
         for (uint64_t t0 = now_ms();; usleep(150000)) {
             int got = 0, filling = 0;
-            const char *ecnames[2] = {"pbe0", "pbe1"};
-            for (int v = 0; v < 2; v++) {
-                struct meta_volume mv;
-                if (!vol_rec(leader_of(0), ecnames[v], &mv))
-                    continue;
-                for (uint32_t p = 0; p < mv.nstripe; p++) {
-                    if (mv.stripe_pos[p].state == META_STRIPE_FILLING)
-                        filling++;
-                    if (mv.stripe[p] == ids[6] && mv.stripe_pos[p].state == META_STRIPE_WHOLE)
-                        got++;
+            int ml = leader_of(0);
+            if (ml >= 0) {
+                const char *ecnames[2] = {"pbe0", "pbe1"};
+                for (int v = 0; v < 2; v++) {
+                    struct meta_volume mv;
+                    if (!vol_rec(ml, ecnames[v], &mv))
+                        continue;
+                    for (uint32_t p = 0; p < mv.nstripe; p++) {
+                        if (mv.stripe_pos[p].state == META_STRIPE_FILLING)
+                            filling++;
+                        if (mv.stripe[p] == ids[6] && mv.stripe_pos[p].state == META_STRIPE_WHOLE)
+                            got++;
+                    }
                 }
             }
-            if (got >= 1 && filling == 0) {
+            if (ml >= 0 && got >= 1 && filling == 0) {
                 n6_whole = got;
                 break;
             }
@@ -46115,8 +46144,9 @@ static void scen_posbalance(void)
             die("posbalance-ec: node 6 balance pace bytes = %" PRId64 " (expected > 0)", pbal_in);
 
         /* Verify bit-exact reads on both EC volumes against twin pbt0. */
-        if (!vol_rec(leader_of(0), "pbe0", &ev0) || !vol_rec(leader_of(0), "pbe1", &ev1) ||
-            !vol_rec(leader_of(0), "pbt0", &tv0))
+        int ec_ml = await_leader_of(0);
+        if (!vol_rec(ec_ml, "pbe0", &ev0) || !vol_rec(ec_ml, "pbe1", &ev1) ||
+            !vol_rec(ec_ml, "pbt0", &tv0))
             die("posbalance-ec: lost vol_rec after balance");
         c0 = client(server_of(ev0.leader));
         c1 = client(server_of(ev1.leader));
@@ -46188,13 +46218,13 @@ static void scen_posbalance(void)
     if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "settings updated"))
         die("posbalance-cap: settings set balance=on failed:\n%s", out);
 
-    int ml = leader_of(0);
+    int ml = await_leader_of(0);
     await_log(ml, "25% automatic cap", 15000,
               "posbalance-cap: Raft leader did not log 25% automatic cap stop (balanceunbounded?)");
     for (int k = 0; k < 15; k++) {
         usleep(200000);
         struct view vw;
-        view(leader_of(0), &vw);
+        view(await_leader_of(0), &vw);
         int infl = posbal_count_log_inflight(&vw.m);
         int new_holds = 0;
         for (uint32_t vi = 0; vi < vw.m.nvolumes; vi++) {
@@ -46224,8 +46254,11 @@ static void scen_posbalance(void)
     int cap_converged = 0;
     int crcnt[5] = {0};
     for (uint64_t t0 = now_ms(); now_ms() - t0 < 90000; usleep(150000)) {
+        int cap_ml = leader_of(0);
+        if (cap_ml < 0)
+            continue;
         struct view vw;
-        view(leader_of(0), &vw);
+        view(cap_ml, &vw);
         int infl = posbal_count_log_inflight(&vw.m);
         if (infl > 1)
             die("posbalance-cap: %d moves in flight exceeds 5%% cap of 1 (24 positions)", infl);
@@ -46342,7 +46375,7 @@ static void scen_posbalance(void)
         snprintf(args, sizeof args, "cluster settings set %s balance=on --secret-file %s", p0, secret_path);
         if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "settings updated"))
             die("posbalance-cap-ec: settings set balance=on failed:\n%s", out);
-        await_log(leader_of(0), "25% automatic cap", 15000,
+        await_log(await_leader_of(0), "25% automatic cap", 15000,
                   "posbalance-cap-ec: Raft leader did not log 25% automatic cap stop");
 
         /* Run `balance --apply` ONCE: must keep running across STRIPE_WHOLE until all 3 stripe moves finish. */
@@ -46354,8 +46387,11 @@ static void scen_posbalance(void)
         int ec_cap_ok = 0;
         int scnt[5] = {0};
         for (uint64_t t0 = now_ms(); now_ms() - t0 < 120000; usleep(150000)) {
+            int ec_cap_ml = leader_of(0);
+            if (ec_cap_ml < 0)
+                continue;
             struct view vw;
-            view(leader_of(0), &vw);
+            view(ec_cap_ml, &vw);
             int infl = posbal_count_log_inflight(&vw.m);
             int sfill_n = 0;
             memset(scnt, 0, sizeof scnt);

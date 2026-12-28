@@ -193,6 +193,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #ifdef __linux__
 #include <sched.h>
 #include <sys/prctl.h>
@@ -205,6 +206,7 @@
 
 #include "../../src/health_rules.h"
 #include "../../src/tiers.h"
+#include "../../src/wal_io_shm.h"
 #ifdef TSDB_EC
 #include "../../src/eccache.h"
 #include "../../src/tier.h"
@@ -390,6 +392,9 @@ static int hang_problems;           /* power: a server that did not die within P
 static char markpath[PATH_MAX]; /* eio: crashfs writes the path of the file it failed here */
 static char pullpath[PATH_MAX]; /* power: crashfs appends a line here for each power loss a SIGUSR2 asked for */
 static char cutpath[PATH_MAX];  /* power: crashfs appends "<pid> <start_ns> <end_ns> [<e_prev_ns> <nspans> <s:e>...]" per power loss */
+static char waliopath[PATH_MAX]; /* kill + wal_sync_ms: shared-memory WAL I/O trace read after SIGKILL reap */
+static struct tsdb_wal_io_shm *walio_shm;
+static int walio_fd = -1;
 static char slogpath[PATH_MAX]; /* the stderr of the server's latest start */
 static int wal_sync_ms;         /* --wal-sync-ms N: passed to tsdbd; periodic WAL sync durability window */
 static atomic_bool wal_small_only; /* hold back large writes/deletes/replaces before a cut so mt_flush does not mask periodic sync */
@@ -1128,12 +1133,12 @@ __attribute__((noreturn)) static void bail(int code)
     exit(code);
 }
 
-static void record_cut_span(pid_t pid, int64_t start_ns, int64_t cut_ns, int64_t dead_ns)
+static void record_cut_rec(const power_cut *rec)
 {
-    if (pid <= 0)
+    if (!rec || rec->pid <= 0)
         return;
     pthread_mutex_lock(&cut_mu);
-    if (nreaped_cuts > 0 && reaped_cuts[nreaped_cuts - 1].pid == pid) {
+    if (nreaped_cuts > 0 && reaped_cuts[nreaped_cuts - 1].pid == rec->pid) {
         pthread_mutex_unlock(&cut_mu);
         return;
     }
@@ -1148,9 +1153,47 @@ static void record_cut_span(pid_t pid, int64_t start_ns, int64_t cut_ns, int64_t
         reaped_cuts = na;
         cap_reaped_cuts = ncap;
     }
-    reaped_cuts[nreaped_cuts++] =
-        (power_cut){.pid = pid, .start_ns = start_ns, .cut_ns = cut_ns, .dead_ns = dead_ns};
+    reaped_cuts[nreaped_cuts++] = *rec;
     pthread_mutex_unlock(&cut_mu);
+}
+
+static void record_cut_span(pid_t pid, int64_t start_ns, int64_t cut_ns, int64_t dead_ns)
+{
+    power_cut rec = {.pid = pid, .start_ns = start_ns, .cut_ns = cut_ns, .dead_ns = dead_ns};
+    record_cut_rec(&rec);
+}
+
+static void record_kill_cut(pid_t pid, int64_t sig_ns, int64_t dead_ns)
+{
+    _Static_assert(TSDB_WAL_IO_SHM_CAP > CUT_WAL_SPANS_MAX,
+                   "ring headroom prevents reading slot count % CAP if SIGKILL lands mid-write");
+    power_cut rec = {.pid = pid, .start_ns = sig_ns, .cut_ns = sig_ns, .dead_ns = dead_ns};
+    if (walio_shm && atomic_load_explicit(&walio_shm->magic, memory_order_acquire) == TSDB_WAL_IO_SHM_MAGIC &&
+        atomic_load_explicit(&walio_shm->pid, memory_order_relaxed) == (int64_t)pid) {
+        rec.has_wal_io = true;
+        uint64_t cnt = atomic_load_explicit(&walio_shm->count, memory_order_acquire);
+        int64_t inf = atomic_load_explicit(&walio_shm->inflight_start_ns, memory_order_acquire);
+        if (cnt > 0 && inf > 0 &&
+            inf <= atomic_load_explicit(&walio_shm->spans[(cnt - 1) % TSDB_WAL_IO_SHM_CAP].s, memory_order_relaxed))
+            inf = 0; /* SIGKILL landed between count++ and inflight_start_ns = 0: span already committed */
+        uint32_t cap = CUT_WAL_SPANS_MAX - (inf > 0 && inf < sig_ns ? 1u : 0u);
+        uint64_t avail = cnt < TSDB_WAL_IO_SHM_CAP ? cnt : TSDB_WAL_IO_SHM_CAP;
+        uint64_t take = avail < cap ? avail : cap;
+        uint64_t first = cnt - take;
+        for (uint64_t i = first; i < cnt && rec.nspans < cap; i++) {
+            int64_t s0 = atomic_load_explicit(&walio_shm->spans[i % TSDB_WAL_IO_SHM_CAP].s, memory_order_relaxed);
+            int64_t e0 = atomic_load_explicit(&walio_shm->spans[i % TSDB_WAL_IO_SHM_CAP].e, memory_order_relaxed);
+            if (s0 > 0 && e0 > s0)
+                rec.spans[rec.nspans++] = (wal_span){.s = s0, .e = e0};
+        }
+        if (cnt >= 2)
+            rec.e_prev_ns =
+                atomic_load_explicit(&walio_shm->spans[(cnt - 2) % TSDB_WAL_IO_SHM_CAP].e, memory_order_relaxed);
+        if (inf > 0 && inf < sig_ns && rec.nspans < CUT_WAL_SPANS_MAX)
+            rec.spans[rec.nspans++] = (wal_span){.s = inf, .e = sig_ns};
+        memset(walio_shm, 0, sizeof *walio_shm);
+    }
+    record_cut_rec(&rec);
 }
 
 static void record_power_death(pid_t pid, int64_t dead_ns) { record_cut_span(pid, dead_ns, dead_ns, dead_ns); }
@@ -1298,6 +1341,8 @@ static void start_server_run(bool faulty)
             struct stat lsb;
             slog_from = (md || rot || outage || tier_n || getenv("JEPSEN_KEEP")) && !getenv("JEPSEN_VERBOSE") && stat(slogpath, &lsb) == 0 ? (long)lsb.st_size : 0;
         }
+        if (walio_shm)
+            memset(walio_shm, 0, sizeof *walio_shm);
         pid_t pid = fork();
         if (pid == 0) {
             if (outage && faulty && outagefs_lib) { /* the shim: the nemesis takes a volume's directory away */
@@ -1358,6 +1403,8 @@ static void start_server_run(bool faulty)
             /* thresholds of seconds, not tens of them: an outage of a few seconds is one. fast=2000 (below down): a
              * write probe slower than fast_ms starts the 60 s of a flapping domain over, and on a loaded 4-CPU machine
              * probes of 400 to 1400 ms happen with no fault (the 10-seed runs, 6 of 20 failed at fast=400) */
+            if (waliopath[0])
+                setenv("TSDB_TEST_WAL_IO_FILE", waliopath, 1);
             if (outage)
                 setenv("TSDBD_TEST_HEALTH", "down=2500,read=200,write=500,recover=1500,fast=2000,spawn=60000", 1);
             if (tier_nem)
@@ -1732,7 +1779,7 @@ static bool kill_and_restart(int sig, bool faulty)
         died = stop_server_st(sig, &st) && WIFSIGNALED(st) && WTERMSIG(st) == sig;
         int64_t dead_ns = now_ns();
         if (died && sig == SIGKILL && wal_sync_ms > 0)
-            record_cut_span(old, sig_ns, sig_ns, dead_ns);
+            record_kill_cut(old, sig_ns, dead_ns);
         start_server(faulty);
     }
     atomic_fetch_sub(&nem_inprog, 1);
@@ -4890,10 +4937,10 @@ static bool nem_time_up(void) { return atomic_load(&stop) || atomic_load(&nem_st
 
 static int wal_sync_slack_ms(bool has_wal_io)
 {
-    /* Under crashfs (has_wal_io), time spent inside WAL write/fdatasync/close calls (including contention on
-     * crashfs's global lock behind concurrent part/dir fsyncs) is subtracted via the cut's recorded WAL I/O spans
-     * and writes older than e_prev_ns are checked with zero slack, so 150 ms covers CPU scheduling jitter only.
-     * Without crashfs (kill), raw wall-clock age includes any real fdatasync stall so keep a 300 ms floor. */
+    /* When WAL I/O spans are recorded (power under crashfs or kill via TSDB_TEST_WAL_IO_FILE), time spent inside
+     * WAL write/fdatasync/close calls is subtracted via the cut's recorded WAL I/O spans and writes older than
+     * e_prev_ns are checked with zero slack, so 150 ms covers CPU scheduling jitter only. Without WAL I/O tracing
+     * (e.g. TSDB_TEST_HOOKS=0 under kill), raw wall-clock age includes any real fdatasync stall so keep a 300 ms floor. */
     int lo = has_wal_io ? 150 : 300;
     int hi = has_wal_io ? 250 : 350;
     int s = wal_sync_ms / 2;
@@ -4958,7 +5005,10 @@ static void *nemesis_thread(void *arg)
              * out from under walsync_main's periodic sync timer right before the cut lands. Keep at least the
              * periodic loss window (wal_sync_ms + slack_ms) plus 200 ms of quiet small-only writes so a late sync
              * is always exposed past the window. */
-            int slack_ms = wal_sync_slack_ms(!strcmp(nemesis, "power") && crashfs != NULL);
+            bool use_wal_io = (!strcmp(nemesis, "power") && crashfs != NULL) ||
+                              (walio_shm != NULL &&
+                               atomic_load_explicit(&walio_shm->magic, memory_order_acquire) == TSDB_WAL_IO_SHM_MAGIC);
+            int slack_ms = wal_sync_slack_ms(use_wal_io);
             useconds_t min_quiet_us = (useconds_t)(wal_sync_ms + slack_ms + 200) * 1000u;
             useconds_t quiet_us = total_us / 2;
             if (quiet_us < min_quiet_us)
@@ -6124,7 +6174,11 @@ static int check(const uint32_t *final)
     uint64_t durable_before_cut = 0, window_acked = 0;
     if (wal_sync_ms > 0) {
         load_cuts(&cuts, &ncuts);
-        slack_ms = wal_sync_slack_ms(!strcmp(nemesis, "power") && crashfs != NULL);
+        bool any_wal_io = !strcmp(nemesis, "power") && crashfs != NULL;
+        for (size_t i = 0; !any_wal_io && i < ncuts; i++)
+            if (cuts[i].has_wal_io)
+                any_wal_io = true;
+        slack_ms = wal_sync_slack_ms(any_wal_io);
         int64_t io_win_ns = (int64_t)(wal_sync_ms + wal_sync_slack_ms(true)) * 1000000LL;
         int64_t raw_win_ns = (int64_t)(wal_sync_ms + wal_sync_slack_ms(false)) * 1000000LL;
         for (uint32_t w = 1; w < nw; w++) {
@@ -8071,6 +8125,27 @@ int main(int argc, char **argv)
     snprintf(pullpath, sizeof pullpath, "%s.pulls", dir);
     snprintf(cutpath, sizeof cutpath, "%s.cuts", dir);
     unlink(cutpath);
+    if (wal_sync_ms > 0 && !strcmp(nemesis, "kill")) {
+        snprintf(waliopath, sizeof waliopath, "%s.walio", dir);
+        walio_fd = open(waliopath, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (walio_fd >= 0) {
+            if (ftruncate(walio_fd, (off_t)sizeof *walio_shm) == 0) {
+                void *m = mmap(NULL, sizeof *walio_shm, PROT_READ | PROT_WRITE, MAP_SHARED, walio_fd, 0);
+                if (m != MAP_FAILED) {
+                    walio_shm = m;
+                    memset(walio_shm, 0, sizeof *walio_shm);
+                }
+            }
+            if (!walio_shm) {
+                close(walio_fd);
+                walio_fd = -1;
+                unlink(waliopath);
+                waliopath[0] = 0;
+            }
+        } else {
+            waliopath[0] = 0;
+        }
+    }
     snprintf(exitmark, sizeof exitmark, "%s.cut", dir);
     if (md || rot)
         snprintf(slogpath, sizeof slogpath, "%s.e%d.server.log", dir, epoch);
@@ -8378,6 +8453,16 @@ int main(int argc, char **argv)
     unlink(pullpath);
     if (!v || !getenv("JEPSEN_KEEP"))
         unlink(cutpath);
+    if (walio_shm) {
+        munmap(walio_shm, sizeof *walio_shm);
+        walio_shm = NULL;
+    }
+    if (walio_fd >= 0) {
+        close(walio_fd);
+        walio_fd = -1;
+    }
+    if (waliopath[0])
+        unlink(waliopath);
     {
         glob_t g; /* exitmark.<pid> of servers that were stopped, not read */
         char pat[PATH_MAX + 8];

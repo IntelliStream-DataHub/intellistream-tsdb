@@ -265,6 +265,7 @@ $(B)/%.o: src/%.c src/internal.h src/quant.h src/lossy.h src/busguard.h src/scru
 # simd.c includes its kernels twice each (SSE and AVX, AVX and AVX2)
 $(B)/simd.o: src/simd_avx.inc src/simd_sse.inc
 $(B)/health.o: src/health_rules.h
+$(B)/memtable.o: src/wal_io_shm.h
 # Its lanes start at zero (arrays of 16 and 32 doubles): GCC's generic tuning (the dist build) clears 33 to 8192
 # known bytes with `rep stosq`, whose startup (some 30 cycles) was a third of a short run's fold (fold-bench --rows
 # 32, sse kernels); -march=native picks vector stores itself. Vector stores up to 512 bytes, memset beyond.
@@ -2572,7 +2573,7 @@ $(B)/outage_server: tests/outage_server.c tests/harness.h tests/outagefs_ctl.h t
 $(B)/test_health: tests/test_health.c tests/outagefs_ctl.h src/health_rules.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
 
-$(B)/jepsen: tests/jepsen/jepsen.c tests/jepsen/feedcheck.c tests/jepsen/outage_judge.h tests/jepsen/lossy_workload.h tests/harness.h src/internal.h src/feed.h src/health_rules.h src/tiers.h src/tier.h src/tierctl.h src/eccache.h $(CLIB) $(LIB)
+$(B)/jepsen: tests/jepsen/jepsen.c tests/jepsen/feedcheck.c tests/jepsen/outage_judge.h tests/jepsen/lossy_workload.h tests/harness.h src/internal.h src/feed.h src/health_rules.h src/tiers.h src/tier.h src/tierctl.h src/eccache.h src/wal_io_shm.h $(CLIB) $(LIB)
 	$(CC) $(CFLAGS) -Iclient -o $@ tests/jepsen/jepsen.c tests/jepsen/feedcheck.c $(CLIB) $(LIB) $(LDLIBS)
 
 # Jepsen-style fault injection: crashes, simulated power loss, I/O errors and pauses while

@@ -87,6 +87,7 @@ FORBIDDEN_STRINGS=(
     TSDB_TEST_NET_RETRY_BUDGET_MS
     TSDB_LOSSY_MUTANT
     bumpearly
+    TSDB_TEST_WAL_IO_FILE
 )
 
 FORBIDDEN_SYMS='^_?(crashpt_slow|crashpt_state|crash_point_names)$'
