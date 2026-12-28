@@ -1465,6 +1465,87 @@ static void test_older_server(void)
     fake_version = TSDB_PROTOCOL_VERSION;
 }
 
+static int feed_corrupt_cb(void *ctx, const tsdb_feed_event *ev)
+{
+    (void)ev;
+    (*(int *)ctx)++;
+    return 0;
+}
+
+static void feed_bad_type_server(int fd)
+{
+    uint8_t body[1024], op;
+    uint32_t id;
+    size_t n;
+    if (!read_req(fd, &id, &op, body, sizeof body, &n) || op != TSDB_OP_FEED_SUBSCRIBE)
+        return;
+    /* 1. Name series 1 */
+    uint8_t sframe[TSDB_FEED_WIRE_EVENT + 2] = {0};
+    sframe[0] = TSDB_FEED_WIRE_SERIES;
+    uint64_t sid = TSDB_SID(0, 1);
+    memcpy(sframe + 48, &sid, 8);
+    memcpy(sframe + TSDB_FEED_WIRE_EVENT, "s1", 2);
+    reply(fd, id, 0, sframe, sizeof sframe);
+    /* 2. ROWS frame whose header declares FLOAT64 while chunk declares BOOL (9-byte payload) */
+    uint8_t rframe[TSDB_FEED_WIRE_EVENT + 8 + 8 + 1] = {0};
+    rframe[0] = TSDB_FEED_ROWS;
+    rframe[2] = TSDB_FLOAT64;
+    uint64_t fid = 1, evn = 1;
+    memcpy(rframe + 16, &fid, 8);
+    memcpy(rframe + 24, &evn, 8);
+    memcpy(rframe + 32, &evn, 8);
+    memcpy(rframe + 48, &sid, 8);
+    uint8_t *ch = rframe + TSDB_FEED_WIRE_EVENT;
+    ch[1] = TSDB_BOOL;
+    uint32_t rows = 1;
+    memcpy(ch + 4, &rows, 4);
+    reply(fd, id, 0, rframe, sizeof rframe);
+}
+
+static void feed_bad_delete_server(int fd)
+{
+    uint8_t body[1024], op;
+    uint32_t id;
+    size_t n;
+    if (!read_req(fd, &id, &op, body, sizeof body, &n) || op != TSDB_OP_FEED_SUBSCRIBE)
+        return;
+    /* DELETE frame with series == TSDB_SID_NONE (0) */
+    uint8_t dframe[TSDB_FEED_WIRE_EVENT + 16] = {0};
+    dframe[0] = TSDB_FEED_DELETE;
+    uint64_t fid = 1, evn = 1;
+    int64_t hi = 1000;
+    memcpy(dframe + 16, &fid, 8);
+    memcpy(dframe + 24, &evn, 8);
+    memcpy(dframe + 32, &evn, 8);
+    memcpy(dframe + TSDB_FEED_WIRE_EVENT + 8, &hi, 8);
+    reply(fd, id, 0, dframe, sizeof dframe);
+}
+
+static void test_feed_corrupt_frames(void)
+{
+    struct fake f;
+    tsdbc *c = NULL;
+    int seen = 0;
+    tsdb_sid id = 0;
+    const tsdb_feed_opts fo = {0};
+
+    fake_start(&f, feed_bad_type_server);
+    CHECK(tsdbc_connect("127.0.0.1", f.port, &c) == 0);
+    CHECK(tsdbc_feed(c, &fo, feed_corrupt_cb, &seen) == TSDB_ERR_CORRUPT);
+    CHECK(seen == 0);
+    CHECK(tsdbc_series(c, "x", 1, &id) == TSDB_ERR_IO);
+    tsdbc_close(c);
+    fake_stop(&f);
+
+    fake_start(&f, feed_bad_delete_server);
+    CHECK(tsdbc_connect("127.0.0.1", f.port, &c) == 0);
+    CHECK(tsdbc_feed(c, &fo, feed_corrupt_cb, &seen) == TSDB_ERR_CORRUPT);
+    CHECK(seen == 0);
+    CHECK(tsdbc_series(c, "x", 1, &id) == TSDB_ERR_IO);
+    tsdbc_close(c);
+    fake_stop(&f);
+}
+
 int main(void)
 {
     th_watchdog("test_client", 1200);
@@ -1492,6 +1573,7 @@ int main(void)
 #endif
     test_keepalive_args();
     test_older_server();
+    test_feed_corrupt_frames();
     if (failures) {
         fprintf(stderr, "test_client: %d failures\n", failures);
         return 1;

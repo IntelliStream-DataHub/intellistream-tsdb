@@ -4297,6 +4297,8 @@ public final class TsdbClient implements AutoCloseable {
             want = left;
         }
         case 2 -> {
+            if (series == 0)
+                throw lost(Status.ERR_CORRUPT, "feed delete without a series");
             k = FeedEvent.Kind.DELETE;
             want = 16;
         }

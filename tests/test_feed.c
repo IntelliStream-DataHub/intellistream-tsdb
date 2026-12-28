@@ -22,6 +22,7 @@
  *    be named by a marker, and what a consumer had read before the loss must still be there, the same.
  *  - cleaner: the same for a cleaner that removes segments and links.
  *  - upgrade: a feed of 0.13.0 (requires=feed alone) begins anew at the first writer's open.
+ *  - security: tsdb_feed_open validation bounds, rec_next oversized-header fstat guard, and seg_links corrupt/oversized fwal preservation.
  *
  *   build/test_feed [DIR]; build/test_feed --mutant NAME [DIR] must fail
  */
@@ -1788,6 +1789,137 @@ static void test_upgrade(void)
     printf("  upgrade: a feed of 0.13.0 begins anew, once\n");
 }
 
+/* ------------------------------------------------------------- security */
+
+static void make_wal_hdr(uint8_t h[WAL_HDR], uint32_t word, uint64_t seq, uint64_t off)
+{
+    memset(h, 0, WAL_HDR);
+    uint64_t hash = 0x123456789abcdef0ull;
+    store32(h, word);
+    memcpy(h + 8, &hash, 8);
+    uint8_t t[12];
+    store32(t, word);
+    memcpy(t + 4, &hash, 8);
+    store32(h + 4, (uint32_t)xxh64(t, sizeof t, seq * 0x9e3779b97f4a7c15ull ^ off));
+}
+
+/* Regression tests for pre-0.14.0 boundary fixes: tsdb_feed_open validation order/caps,
+ * rec_next oversized-header fstat guard, and seg_links corrupt/oversized fwal preservation. */
+static void test_security_bounds(void)
+{
+    char dir[PATH_MAX], vdir[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s/sec-open", S);
+    snprintf(vdir, sizeof vdir, "%s/sec-open-v1", S);
+    tsdb_sid id[NSER], far = 0;
+    tsdb_options o = opts(0);
+    tsdb *db = with_volume(dir, vdir, &o, id, &far);
+    tsdb_feed *f = NULL;
+    tsdb_feed_cursor c3[3] = {
+        {.feed_id = 1, .volume = 0},
+        {.feed_id = 1, .volume = 1},
+        {.feed_id = 1, .volume = 2},
+    };
+    uint32_t v0 = 0, vbad = 99;
+    CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.cursors = c3, .ncursors = 3}, &f) == TSDB_ERR_INVALID);
+    CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.volumes = &v0, .nvolumes = 1, .cursors = c3, .ncursors = 2}, &f) ==
+          TSDB_ERR_INVALID);
+    CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.volumes = &vbad, .nvolumes = 1, .cursors = c3, .ncursors = 2}, &f) ==
+          TSDB_ERR_NOTFOUND);
+    CHECK(tsdb_close(db) == 0);
+
+    /* rec_next: a valid-header-check WAL_KIND_ROWS header claiming ~5 GiB past EOF must not realloc 5 GiB */
+    snprintf(dir, sizeof dir, "%s/sec-rec", S);
+    db = make(dir, id, NULL, 0);
+    CHECK(put(db, id[0], 0, 0, 5, 1) == 0 && tsdb_flush(db) == 0);
+    eng *g = feed_volume_ref(db, 0);
+    uint64_t seq0 = 0;
+    pthread_mutex_lock(&g->feed_lock);
+    CHECK(g->nfidx == 1);
+    if (g->nfidx >= 1)
+        seq0 = g->fidx[0].seq;
+    pthread_mutex_unlock(&g->feed_lock);
+    char name[64], seg[PATH_MAX + 64];
+    fwal_name(name, sizeof name, seq0);
+    snprintf(seg, sizeof seg, "%s/%s", dir, name);
+    int fd = open(seg, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        struct stat st;
+        CHECK(fstat(fd, &st) == 0);
+        uint8_t bad_hdr[WAL_HDR];
+        make_wal_hdr(bad_hdr, ((uint32_t)WAL_KIND_ROWS << 28) | 0x0fffffffu, seq0, (uint64_t)st.st_size);
+        CHECK(write(fd, bad_hdr, sizeof bad_hdr) == (ssize_t)sizeof bad_hdr);
+        close(fd);
+    }
+    tsdb_feed_event e;
+    CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.flags = TSDB_FEED_FROM_OLDEST}, &f) == 0);
+    CHECK(tsdb_feed_next(f, 0, &e) == 0 && e.kind == TSDB_FEED_ROWS && e.n == 5);
+    CHECK(tsdb_feed_next(f, 0, &e) == TSDB_ERR_STOPPED);
+    CHECK(put(db, id[0], 0, 10, 15, 2) == 0);
+    CHECK(tsdb_feed_next(f, 0, &e) == 0 && e.kind == TSDB_FEED_END && e.status == TSDB_ERR_CORRUPT);
+    tsdb_feed_close(f);
+    feed_volume_unref(&g);
+    CHECK(tsdb_close(db) == 0);
+
+    /* seg_links: zeroed header (mode 0, max_bytes) and oversized WAL_KIND_ROWS header (mode 1, full_disk)
+     * must fail with CORRUPT without allocating gigabytes or unlinking the segment / its hard link. */
+    lifetime_s = 0;
+    for (int mode = 0; mode < 2; mode++) {
+        snprintf(dir, sizeof dir, "%s/sec-clean-%d", S, mode);
+        feed_link_scan_ms = 10;
+        db = make(dir, id, NULL, 0);
+        CHECK(put(db, id[0], 0, 0, 200, 1) == 0 && put(db, id[1], 0, 0, 1, 1) == 0 && tsdb_flush(db) == 0);
+        CHECK(tsdb_optimize(db) == 0);
+        CHECK(put(db, id[1], 0, 5, 6, 2) == 0 && tsdb_flush(db) == 0);
+        CHECK(files_named(dir, is_fwal, INT64_MAX) == 2 && links_on_disk(dir) == 1);
+        g = feed_volume_ref(db, 0);
+        bool known = false;
+        for (int i = 0; i < 200; i++) {
+            wake_cleaner(db, 0);
+            pthread_mutex_lock(&g->feed_lock);
+            known = g->nfidx == 2 && g->fidx[0].known;
+            seq0 = g->nfidx >= 1 ? g->fidx[0].seq : 0;
+            pthread_mutex_unlock(&g->feed_lock);
+            if (known)
+                break;
+            usleep(10000);
+        }
+        CHECK(known);
+        fwal_name(name, sizeof name, seq0);
+        snprintf(seg, sizeof seg, "%s/%s", dir, name);
+        fd = open(seg, O_WRONLY);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            uint8_t bad_hdr[WAL_HDR];
+            if (mode == 0)
+                memset(bad_hdr, 0, sizeof bad_hdr);
+            else
+                make_wal_hdr(bad_hdr, ((uint32_t)WAL_KIND_ROWS << 28) | 0x0fffffffu, seq0, 0);
+            CHECK(pwrite(fd, bad_hdr, sizeof bad_hdr, 0) == (ssize_t)sizeof bad_hdr);
+            close(fd);
+        }
+        if (mode == 0) {
+            pthread_mutex_lock(&g->feed_lock);
+            g->feed.max_bytes = 1;
+            pthread_mutex_unlock(&g->feed_lock);
+        } else {
+            __atomic_store_n(&full_disk, 1, __ATOMIC_RELAXED);
+        }
+        for (int i = 0; i < 20; i++) {
+            wake_cleaner(db, 0);
+            usleep(10000);
+        }
+        __atomic_store_n(&full_disk, 0, __ATOMIC_RELAXED);
+        CHECK(files_named(dir, is_fwal, INT64_MAX) == 2);
+        CHECK(links_on_disk(dir) == 1);
+        feed_volume_unref(&g);
+        CHECK(tsdb_close(db) == 0);
+    }
+    feed_link_scan_ms = 60000;
+    lifetime_s = 480;
+    printf("  security: feed_open bounds, oversized WAL header, corrupt seg_links preserved\n");
+}
+
 /* ------------------------------------------------------------------ main */
 
 static bool plant(const char *m)
@@ -1856,6 +1988,7 @@ int main(int argc, char **argv)
     RUN("edges", test_edges());
     RUN("selection", test_selection());
     RUN("upgrade", test_upgrade());
+    RUN("security", test_security_bounds());
     RUN("copy", test_copy());
     RUN("volumes", test_volumes());
     RUN("bounds", test_bounds());

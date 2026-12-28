@@ -327,7 +327,10 @@ static int64_t rec_next(feed_vol *v, wal_rec *r)
         size_t avail = v->have - v->rd, need = WAL_HDR;
         uint64_t at = v->off + v->rd;
         if (avail >= WAL_HDR) {
-            need = wal_head_valid(p, v->seq, at) ? wal_rec_size(p) : 0;
+            uint32_t kind = load32(p) >> 28;
+            bool ok = (kind == WAL_KIND_ROWS || kind == WAL_KIND_MARKER || kind == WAL_KIND_COL) &&
+                      wal_head_valid(p, v->seq, at);
+            need = ok ? wal_rec_size(p) : 0;
             if (need && need <= avail) {
                 size_t len = wal_record(p, avail, v->seq, at, r);
                 if (len)
@@ -350,6 +353,13 @@ static int64_t rec_next(feed_vol *v, wal_rec *r)
         v->have = avail;
         size_t cap = MAX(need, RD_PIECE);
         if (cap > v->cap) {
+            if (need > RD_PIECE) {
+                struct stat st;
+                if (fstat(v->fd, &st) != 0)
+                    return TSDB_ERR_IO;
+                if (st.st_size < 0 || (uint64_t)st.st_size < at || (uint64_t)st.st_size - at < need)
+                    return 0;
+            }
             uint8_t *b = realloc(v->buf, cap);
             if (!b)
                 return TSDB_ERR_NOMEM;
@@ -691,10 +701,13 @@ static int commit_next(tsdb_feed *f, feed_vol *v, eng *db, tsdb_feed_event *ev)
             uint64_t e = v->rec_first + v->k++;
             if (e <= v->pos || s >= eng_series_count(db) || !wanted(f, v, db, s))
                 continue;
+            uint32_t cnt = gx_count(v->p, gi);
+            if (cnt == 0 || cnt > v->p->grows)
+                return TSDB_ERR_CORRUPT;
             int type = eng_series_type(db, s), rc = rows_room(f, EV_ROWS);
             granule g;
-            if (rc == 0 && gx_count(v->p, gi) > f->cap_rows)
-                rc = rows_room(f, gx_count(v->p, gi));
+            if (rc == 0 && cnt > f->cap_rows)
+                rc = rows_room(f, cnt);
             if (rc == 0)
                 rc = granule_read_at(f->cc, v->p, gi, type, f->ts, f->vals, f->cap_rows, true, &g);
             if (rc)
@@ -948,6 +961,15 @@ int tsdb_feed_open(tsdb *t, const tsdb_feed_opts *o, tsdb_feed **out)
         if (o->selectors[i].kind > TSDB_FEED_SEL_GLOB ||
             (o->selectors[i].kind != TSDB_FEED_SEL_ALL && !o->selectors[i].pattern))
             return TSDB_ERR_INVALID;
+    for (size_t i = 0; o->volumes && i < o->nvolumes; i++) {
+        if (o->volumes[i] >= nvol)
+            return TSDB_ERR_NOTFOUND;
+        for (size_t k = 0; k < i; k++)
+            if (o->volumes[k] == o->volumes[i])
+                return TSDB_ERR_INVALID;
+    }
+    if (o->ncursors > nvol || (o->volumes && o->ncursors > o->nvolumes))
+        return TSDB_ERR_INVALID;
     for (size_t i = 0; i < o->ncursors; i++) {
         bool in = !o->volumes && o->cursors[i].volume < nvol;
         for (size_t k = 0; !in && o->volumes && k < o->nvolumes; k++)
@@ -956,13 +978,6 @@ int tsdb_feed_open(tsdb *t, const tsdb_feed_opts *o, tsdb_feed **out)
             in = o->cursors[k].volume != o->cursors[i].volume;
         if (!in || o->cursors[i].feed_id == 0)
             return TSDB_ERR_INVALID;
-    }
-    for (size_t i = 0; o->volumes && i < o->nvolumes; i++) {
-        if (o->volumes[i] >= nvol)
-            return TSDB_ERR_NOTFOUND;
-        for (size_t k = 0; k < i; k++)
-            if (o->volumes[k] == o->volumes[i])
-                return TSDB_ERR_INVALID;
     }
     tsdb_feed *f = calloc(1, sizeof *f);
     if (!f)

@@ -1539,7 +1539,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `TSDB_ERR_NOTFOUND` for lookups). A 32-bit variable, `%u`, Java `int`, Rust `as u32` or Python `"I"` that holds an
   id is a bug that tests with ids above 2^32 find; row files of the benchmarks keep a u32 series NUMBER that indexes
   the bench's table of ids, never an id. Ids are never reused and mean nothing in another database (export and
-  import name series, not ids). `tsdb_abi_version` (3 in 0.9.0 and 0.9.1, 7 in 0.10.0: 4 and 6 the statistics, 5 the latest table, 7 `tsdb_latest_stats`; 9 in 0.13.0, 10 on main: the value filter, first and last, resampling, the feed's reader) changes when the C structs or signatures the bindings use change.
+  import name series, not ids). `tsdb_abi_version` (3 in 0.9.0 and 0.9.1, 7 in 0.10.0: 4 and 6 the statistics, 5 the latest table, 7 `tsdb_latest_stats`; 9 in 0.13.0, 10 in 0.14.0: the value filter, first and last, resampling, the feed's reader) changes when the C structs or signatures the bindings use change.
 - **Log numbers (`fno`) never go back.** Every WAL record (format 9: a 32-byte header with `fno` and `commit_ms`) takes
   numbers (rows: one per row; a marker: `span`), assigned in `wal_buffer` under `buf_lock`. They must never be
   handed out twice across opens, whatever was removed in between (a segment after its flush, a part by retention,
@@ -2580,7 +2580,7 @@ cgroup, so `nice` does not keep your work out of its way.
   UNAVAILABLE after `retry_after` and follow MOVED within a time budget (`tsdbc_set_retry`, 30 s by default), and
   connect to a list of nodes; tsdbd sends UNAVAILABLE and MOVED (PARTIAL and DROPPED are still unused).
   14 QUERY_LATEST (39). 15 statistics (STATS_SERIES 46, STATS_TENANTS 47; docs/design-stats.md 5; `server/tenants.[ch]`:
-  tsdbd's tenant list and per-caller counters; floor still 12). 16 is the floor since 0.12; 17 lossy series and summaries. 18 (unreleased, floor 16): the filter
+  tsdbd's tenant list and per-caller counters; floor still 12). 16 is the floor since 0.12; 17 lossy series and summaries. 18 (0.14.0, floor 16): the filter
   record, FIRST_LAST and FILTER bits, QUERY_RESAMPLE (69), and the change feed's FEED_SUBSCRIBE (40) and FEED_INFO (41); 42 to
   45 are kept for its slots. A client sends a form of 18 only to a server that said 18 and answers `TSDB_ERR_INVALID`
   itself otherwise; servers forward them to each other, so 18 raised the peer protocol too (`PL_CL_VERSION` 15).

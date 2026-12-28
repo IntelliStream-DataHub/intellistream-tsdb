@@ -230,7 +230,12 @@ impl State {
                 };
                 FeedChange::Rows { origin, ts: &self.ts, values: &self.values }
             }
-            2 => FeedChange::Delete { origin, start: r.i64()?, end: r.i64()? },
+            2 => {
+                if series == 0 {
+                    return Err(bad("delete without a series"));
+                }
+                FeedChange::Delete { origin, start: r.i64()?, end: r.i64()? }
+            }
             3 => FeedChange::Retention { limit_ms: r.i64()? },
             4 => FeedChange::Drop { end: r.i64()? },
             5 => FeedChange::End(Status::from_code(status)),
@@ -283,5 +288,20 @@ mod tests {
         assert!(complete(pos, 0, 9, 9)); // the rest of the group was left out by the selection
         assert!(complete(drop, 0, 10, 10));
         assert!(complete(pos, 0, 10, 10));
+    }
+
+    #[test]
+    fn delete_without_series_is_rejected() {
+        let mut b = vec![2u8, 2, 0, 0];
+        b.extend(0u32.to_le_bytes()); // volume
+        b.extend(0u32.to_le_bytes()); // check
+        b.extend(0i32.to_le_bytes()); // status
+        for v in [7u64, 1, 1, 0, 0] {
+            b.extend(v.to_le_bytes()); // feed_id, event, group_last, commit_ms, series=0
+        }
+        b.extend(0i64.to_le_bytes()); // start
+        b.extend(1000i64.to_le_bytes()); // end
+        let mut st = State::new();
+        assert!(st.decode(&b).is_err());
     }
 }

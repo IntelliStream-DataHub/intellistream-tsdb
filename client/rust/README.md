@@ -394,7 +394,7 @@ embedded `Db` (crate `intellistream-tsdb-embedded`) has all of them, with the sa
 
 ### A regular grid, first and last, and a filter on the value
 
-These need a server newer than 0.13.0 (protocol 18).
+These need a 0.14.0+ server (protocol 18).
 
 ```rust
 use tsdb_client::{Column, QueryOpts, ResampleMethod, ResampleOpts, ValueFilter};

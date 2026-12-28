@@ -250,6 +250,16 @@ static int seg_links(eng *db, uint64_t seq, bool unlink, uint64_t *bytes)
     int fd = openat(db->dirfd, name, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return errno == ENOENT ? 0 : TSDB_ERR_IO;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return TSDB_ERR_IO;
+    }
+    if (st.st_size < 0) {
+        close(fd);
+        return TSDB_ERR_CORRUPT;
+    }
+    uint64_t fsz = (uint64_t)st.st_size;
     size_t cap = WALK_BUF, have = 0;
     uint8_t *buf = malloc(cap);
     uint64_t off = 0; /* of buf[0] in the file */
@@ -268,8 +278,9 @@ static int seg_links(eng *db, uint64_t seq, bool unlink, uint64_t *bytes)
         while (have - pos >= WAL_HDR) {
             uint32_t w = load32(buf + pos), kind = w >> 28, n = w & 0x0fffffffu;
             size_t len = WAL_HDR + (kind == WAL_KIND_ROWS ? (size_t)n * WAL_ROW : n);
-            if (kind != WAL_KIND_ROWS && kind != WAL_KIND_MARKER && kind != WAL_KIND_COL) {
-                rc = TSDB_ERR_CORRUPT; /* its length is unknown: what follows it cannot be found */
+            if ((kind != WAL_KIND_ROWS && kind != WAL_KIND_MARKER && kind != WAL_KIND_COL) || n == 0 ||
+                !wal_head_valid(buf + pos, seq, off + pos) || off + pos > fsz || len > fsz - (off + pos)) {
+                rc = TSDB_ERR_CORRUPT; /* its length is unknown or past EOF: what follows it cannot be trusted */
                 break;
             }
             if (kind != WAL_KIND_MARKER && len > have - pos) { /* rows: skipped without being read */
@@ -279,12 +290,13 @@ static int seg_links(eng *db, uint64_t seq, bool unlink, uint64_t *bytes)
             }
             if (len > have - pos) {
                 if (len > cap) {
-                    uint8_t *b = realloc(buf, cap = len);
+                    uint8_t *b = realloc(buf, len);
                     if (!b) {
                         rc = TSDB_ERR_NOMEM;
                         break;
                     }
                     buf = b;
+                    cap = len;
                 }
                 break;
             }
@@ -302,7 +314,7 @@ static int seg_links(eng *db, uint64_t seq, bool unlink, uint64_t *bytes)
         off += pos;
         have -= pos;
     }
-    if (rc == 0 && have) /* a sealed segment ends with its last record */
+    if (rc == 0 && (have || off != fsz)) /* a sealed segment ends with its last record */
         rc = TSDB_ERR_CORRUPT;
     if (rc)
         fprintf(stderr, "tsdb: %s: reading the markers of %s: %s: it stays\n", db->dir, name, tsdb_strerror(rc));

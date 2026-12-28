@@ -4,6 +4,7 @@
 
 | version | supported |
 |---|---|
+| 0.14.x | yes: security fixes go into the latest 0.14.x release |
 | 0.13.x | yes: security fixes go into the latest 0.13.x release |
 | 0.12.x | yes: security fixes go into the latest 0.12.x release |
 | 0.11.x | yes: security fixes go into the latest 0.11.x release |

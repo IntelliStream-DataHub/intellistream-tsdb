@@ -212,14 +212,8 @@ have to be unpacked are unpacked in parallel.
 
 More detail: [docs/design.md](docs/design.md).
 
-**Version 0.13.0** ([CHANGELOG.md](CHANGELOG.md)) speaks wire protocol 17 (floor 16: protocol 16 and 17 clients) and writes disk format 13 (compat triple `13 14 14`, embedded C ABI 9; earlier formats, including
-0.12.x's format 11, carry over by export with the release that wrote them and import here; see
-[docs/compatibility.md](docs/compatibility.md)). It adds strictly opt-in lossy compression (quantization, rules, offline `tsdb requantize`, client-side deadband/store-on-change/swinging-door filters, and age-based summary granules — default series remain 100% lossless), building on replicated and erasure-coded cluster volumes with failover, leadership transfers, copy moves and snapshot
-rebuilds ([docs/cluster-preview.md](docs/cluster-preview.md), [docs/design-cluster-data.md](docs/design-cluster-data.md)),
-RDMA peer links ([docs/design-rdma.md](docs/design-rdma.md)), and per-series and per-tenant statistics over the wire
-(`STATS_SERIES` and `STATS_TENANTS`, [docs/design-stats.md](docs/design-stats.md)). The disk format and wire protocol
-may still change in a 0.x release and freeze at 1.0; what that means for your data is in
-[docs/compatibility.md](docs/compatibility.md). `tsdbd --version` and `tsdb --version` print the version.
+**Version 0.14.0** ([CHANGELOG.md](CHANGELOG.md)) speaks wire protocol 18 (floor 16: protocol 16, 17 and 18 clients) and writes disk format 13 (compat triple `13 15 15`, embedded C ABI 10; single-node 0.13.0 databases open directly, while clusters need a maintenance window from 0.13.0's `13 14 14` and earlier disk formats carry over by export/import; see
+[docs/compatibility.md](docs/compatibility.md)). It adds regular-grid resampling (`previous`, `nearest`, `linear`, `pchip`, `akima`), `first`/`last`/`delta`/`ohlc` bucket aggregates, value-range filtering with granule skipping/stats folding, and a readable change feed (`FEED_SUBSCRIBE`/`FEED_INFO`) across all four clients and embedded bindings, alongside startup on-disk durability verification, fair RDMA pool sharing, dedicated periodic WAL sync, and Specular-identified cluster durability and failover fixes — building on opt-in lossy compression, replicated and erasure-coded cluster volumes ([docs/cluster-preview.md](docs/cluster-preview.md), [docs/design-cluster-data.md](docs/design-cluster-data.md)), RDMA peer links ([docs/design-rdma.md](docs/design-rdma.md)), and per-series/per-tenant wire statistics ([docs/design-stats.md](docs/design-stats.md)). The disk format and wire protocol may still change in a 0.x release and freeze at 1.0; what that means for your data is in [docs/compatibility.md](docs/compatibility.md). `tsdbd --version` and `tsdb --version` print the version.
 
 ## Getting started
 

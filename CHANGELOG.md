@@ -6,10 +6,10 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
-## [Unreleased]
+## [0.14.0] - 2026-12-28
 
 Wire protocol **18** (floor still 16) and embedded C ABI **10**. The disk format stays 13 and a 0.13.0 database opens as
-it is. A 0.13.0 server refuses the new requests with `TSDB_ERR_INVALID`, and a new client does not send them to one.
+it is. A 0.13.0 server refuses the new requests with `TSDB_ERR_INVALID`, and a 0.14.0 client does not send them to one.
 
 **Clusters need a maintenance window.** Servers forward client requests to each other (`PL_CL_VERSION` 14 -> 15) and
 the metadata format records the epoch of the last ISR shrink's commit point (`META_SNAP_VERSION` 14 -> 15, `TMEB` ->
@@ -17,7 +17,7 @@ the metadata format records the epoch of the last ISR shrink's commit point (`ME
 (`upgrade check`, `node prepare`, peer `HELLO`, and startup state-file checks name both versions). Because the metadata
 format changed, carry data over by backup/export/import: take a full `tsdb cluster backup` while serving -> stop every
 writer -> take a final `tsdb cluster backup` and `backup verify` -> stop every `tsdbd` -> export the final backup with
-0.13.0's `tsdb` (`tsdb cluster backup export DIR --id ID -o cluster.tsdbdump`) -> install the new version and start
+0.13.0's `tsdb` (`tsdb cluster backup export DIR --id ID -o cluster.tsdbdump`) -> install 0.14.0 and start
 `tsdbd` on new, empty directories (`cluster init`, `node add`, `volume add`, recreate logins/grants) -> `tsdb import
 --server ... cluster.tsdbdump --volume NAME=NAME` -> `tsdb cluster upgrade finish`. Rows acknowledged after the final
 backup's `P` are not carried over (docs/cluster-operations.md, "Format change").

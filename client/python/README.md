@@ -295,7 +295,7 @@ ask for, chosen so the line keeps its shape.
 
 ### A regular grid, first and last, and a filter on the value
 
-These need a server newer than 0.13.0 (protocol 18).
+These need a 0.14.0+ server (protocol 18).
 
 ```python
 # One value every 10 seconds, made from readings that came whenever they came. None where a

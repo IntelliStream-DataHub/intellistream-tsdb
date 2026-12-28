@@ -4561,7 +4561,7 @@ static int feed_event(const uint8_t *b, size_t len, feed_names *names, tsdb_feed
     switch (ev->kind) {
     case TSDB_FEED_ROWS: {
         uint32_t n;
-        if (len < 8 || b[1] > TSDB_COUNTER || !ev->name)
+        if (len < 8 || b[1] > TSDB_COUNTER || ev->value_type != b[1] || !ev->name)
             return TSDB_ERR_CORRUPT;
         memcpy(&n, b + 4, 4);
         size_t aw = tsdb_wire_width(b[1]), valid = (b[2] & TSDB_VALID) ? ((size_t)n + 7) / 8 : 0;
@@ -4574,7 +4574,7 @@ static int feed_event(const uint8_t *b, size_t len, feed_names *names, tsdb_feed
         return 0;
     }
     case TSDB_FEED_DELETE:
-        if (len != 16)
+        if (len != 16 || !ev->name)
             return TSDB_ERR_CORRUPT;
         memcpy(&ev->start, b, 8);
         memcpy(&ev->end, b + 8, 8);
