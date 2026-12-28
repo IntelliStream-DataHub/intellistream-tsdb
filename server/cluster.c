@@ -6982,6 +6982,8 @@ static void put_status(struct buf *b)
 static const char *leader_peer(void)
 {
     uint32_t l = C.r ? raft_get_leader(C.r) : C.hint_leader;
+    if (l && l == C.id && C.padv[0])
+        return C.padv;
     const struct meta_member *m = l ? meta_member(peer_state(), l) : NULL;
     return m ? m->peer : "";
 }

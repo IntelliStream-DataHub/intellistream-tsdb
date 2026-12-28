@@ -871,6 +871,15 @@ static int p_leader_self(const struct view *v, void *a)
            v->m.initialised;
 }
 
+static int p_leader_peer_ready(const struct view *v, void *a)
+{
+    const char *want_peer = a;
+    if (!want_peer || v->st.stale || !p_leader_self(v, NULL))
+        return 0;
+    const struct meta_member *mb = meta_member(&v->m, v->st.self);
+    return mb && mb->state == META_UP && strcmp(mb->peer, want_peer) == 0;
+}
+
 static int p_voters(const struct view *v, void *a)
 {
     return v->st.mode == CLUSTER_MODE_CORE && v->st.role == RAFT_LEADER && voters(v) == *(unsigned *)a &&
@@ -53580,6 +53589,9 @@ static void scen_restore(void)
         meta_init(&mc);
         if (meta_snapshot_decode(&mc, orig_copy, n_copy) != META_OK || !mc.initialised)
             die("Cluster C meta_snapshot_decode(copy) failed (init=%d)", mc.initialised);
+        if (mc.nmembers < 1 || mc.members[0].id != 1)
+            die("Cluster C unexpected member 0 (n=%" PRIu32 ")", mc.nmembers);
+        mc.members[0].incarnation++; /* match restarted server's incarnation so cprepare_duty does not auto-clear */
         mc.prepared_node = 1;
         mc.prepared_until_ms = 9999999999999ULL;
         memcpy(mc.prepared_triple, mc.triple, sizeof mc.prepared_triple);
@@ -53594,8 +53606,8 @@ static void scen_restore(void)
         free(pbuf);
 
         start(6);
-        await_view(6, p_leader_self, NULL, "Cluster C leader (NODE_PREPARE)");
         peer_of(6, c_peer, sizeof c_peer);
+        await_view(6, p_leader_peer_ready, c_peer, "Cluster C leader (NODE_PREPARE)");
         struct view vc;
         view(6, &vc);
         if (vc.m.prepared_node != 1)
@@ -53625,8 +53637,8 @@ static void scen_restore(void)
         snapv_write(c_snap, orig_snap, n_snap);
         snapv_write(c_copy, orig_copy, n_copy);
         start(6);
-        await_view(6, p_leader_self, NULL, "Cluster C leader (clean)");
         peer_of(6, c_peer, sizeof c_peer);
+        await_view(6, p_leader_peer_ready, c_peer, "Cluster C leader (clean)");
     }
 
     /* (c) Restore Cluster A's replicas=3 backup onto 1-node Cluster C using --redundancy replicas=1 override! */
