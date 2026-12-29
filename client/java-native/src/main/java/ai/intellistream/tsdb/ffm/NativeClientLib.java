@@ -77,7 +77,13 @@ public final class NativeClientLib {
             MemoryLayout.paddingLayout(4),
             PTR.withName("rdma_dev"),
             JAVA_INT.withName("rdma_poll_us"),
-            MemoryLayout.paddingLayout(4)).withName("tsdbc_options");
+            JAVA_INT.withName("tls"),
+            PTR.withName("tls_ca"),
+            PTR.withName("tls_cert"),
+            PTR.withName("tls_key"),
+            PTR.withName("tls_sni"),
+            JAVA_INT.withName("tls_min_version"),
+            JAVA_INT.withName("tls_insecure_skip_verify")).withName("tsdbc_options");
 
     /** {@code tsdb_values} from {@code include/tsdb.h}. */
     static final StructLayout VALUES = MemoryLayout.structLayout(

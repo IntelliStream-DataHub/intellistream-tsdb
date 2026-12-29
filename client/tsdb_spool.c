@@ -1108,6 +1108,10 @@ struct tsdbc_spool {
     char *opt_password;
     char *opt_password_file;
     char *opt_rdma_dev;
+    char *opt_tls_ca;
+    char *opt_tls_cert;
+    char *opt_tls_key;
+    char *opt_tls_sni;
     tsdbc_options conn_opts;
 
     uint64_t max_bytes;
@@ -3291,6 +3295,10 @@ static void free_spool_struct(tsdbc_spool *s)
     free(s->opt_user);
     free(s->opt_password_file);
     free(s->opt_rdma_dev);
+    free(s->opt_tls_ca);
+    free(s->opt_tls_cert);
+    free(s->opt_tls_key);
+    free(s->opt_tls_sni);
     free_filters_locked(s);
     free(s->nodes);
     free(s->spool_dir);
@@ -3357,6 +3365,38 @@ int tsdbc_spool_open(const char *nodes, const tsdbc_spool_options *o, tsdbc_spoo
             return TSDB_ERR_NOMEM;
         }
         s->conn_opts.rdma_dev = s->opt_rdma_dev;
+    }
+    if (o->connect.tls_ca) {
+        s->opt_tls_ca = strdup(o->connect.tls_ca);
+        if (!s->opt_tls_ca) {
+            free_spool_struct(s);
+            return TSDB_ERR_NOMEM;
+        }
+        s->conn_opts.tls_ca = s->opt_tls_ca;
+    }
+    if (o->connect.tls_cert) {
+        s->opt_tls_cert = strdup(o->connect.tls_cert);
+        if (!s->opt_tls_cert) {
+            free_spool_struct(s);
+            return TSDB_ERR_NOMEM;
+        }
+        s->conn_opts.tls_cert = s->opt_tls_cert;
+    }
+    if (o->connect.tls_key) {
+        s->opt_tls_key = strdup(o->connect.tls_key);
+        if (!s->opt_tls_key) {
+            free_spool_struct(s);
+            return TSDB_ERR_NOMEM;
+        }
+        s->conn_opts.tls_key = s->opt_tls_key;
+    }
+    if (o->connect.tls_sni) {
+        s->opt_tls_sni = strdup(o->connect.tls_sni);
+        if (!s->opt_tls_sni) {
+            free_spool_struct(s);
+            return TSDB_ERR_NOMEM;
+        }
+        s->conn_opts.tls_sni = s->opt_tls_sni;
     }
 
     s->max_bytes = o->max_bytes ? o->max_bytes : TSDBC_SPOOL_DEFAULT_MAX_BYTES;

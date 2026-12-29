@@ -259,6 +259,13 @@ client.login.password.file = /home/me/.tsdb-password
 | `client.server` | `--server` | string | unset | HOST:PORT of a running tsdbd: `tsdb user VERB ... ` and `tsdb stats series`, `tenants` and `hot` go through it (even without --server) and log in as client.login. |
 | `client.login` | `--login` | string | unset | The user to log in as. |
 | `client.login.password.file` | `--login-password-file` | string | unset | A file with that user's password (mode 600). Passwords are never written in the configuration file itself. |
+| `client.tls` | `--tls` | boolean | false | Use TLS when connecting to a running tsdbd (--server). |
+| `client.tls.ca` | `--tls-ca` | string | unset | CA bundle PEM file for verifying the server certificate (requires client.tls). |
+| `client.tls.cert` | `--tls-cert` | string | unset | Client certificate chain PEM file for mTLS (requires client.tls and client.tls.key). |
+| `client.tls.key` | `--tls-key` | string | unset | Client private key PEM file for mTLS (requires client.tls and client.tls.cert). |
+| `client.tls.sni` | `--tls-sni` | string | unset | Override the TLS SNI and verification hostname (requires client.tls). |
+| `client.tls.min.version` | `--tls-min-version` | 1.2,1.3 | 1.2 | Minimum TLS protocol version for client connections: 1.2 or 1.3. |
+| `client.tls.insecure` | `--tls-insecure` | boolean | false | Disable server certificate and hostname verification (testing only; requires client.tls). |
 | `cluster.secret.file` | `--secret-file` | string | unset | The cluster's shared secret file, for `tsdb cluster`. |
 
 Options with no key:

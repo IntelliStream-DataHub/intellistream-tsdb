@@ -344,7 +344,7 @@ $(B)/test_crypto: tests/test_crypto.c tests/rfc7677.h $(B)/tsdb_crypto.o
 
 # The C client with its test hooks (tests/client_hooks.h), which libtsdbclient.a does not have; linked before
 # $(CLIB), so the archive's own tsdb_client.o is not pulled in.
-$(B)/tsdb_client_hooks.o: client/tsdb_client.c client/tsdb_client.h client/tsdb_filter.h client/tsdb_crypto.h client/tsdb_rdma.h include/tsdb_protocol.h \
+$(B)/tsdb_client_hooks.o: client/tsdb_client.c client/tsdb_client.h client/tsdb_filter.h client/tsdb_crypto.h client/tsdb_rdma.h client/tsdb_tls.h include/tsdb_protocol.h \
                           include/tsdb.h include/tsdb_wire.h | $(B)
 	$(CC) $(CFLAGS) -DTSDBC_TEST_HOOKS -c -o $@ $<
 
@@ -1392,7 +1392,7 @@ INTEG_ARGS ?=
 
 $(INTEG)/itc: tests/integration/c/itc.c client/tsdb_client.h $(B)/libtsdbclient.a
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) -Iclient -o $@ $< $(B)/libtsdbclient.a $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(B)/libtsdbclient.a $(CLIB_LIBS)
 
 integ-rust: check-cargo-locks
 	cd tests/integration/rust && cargo build --release --locked --target-dir $(abspath $(INTEG))/rust
@@ -1424,7 +1424,7 @@ integration-mutants: $(B)/tsdbd $(B)/tsdb $(INTEG)/itc integ-rust integ-python i
 # The same against the binaries of `make dist`: its tsdbd and tsdb, and the C client linked with its libtsdbclient.a.
 integration-tests-dist: dist integ-rust integ-python integ-java
 	$(CC) -O2 -g -std=gnu11 -Iinclude -Iclient -o $(DIST_B)/itc tests/integration/c/itc.c $(DIST_B)/libtsdbclient.a \
-	    $(ZSTD_LIB) -lpthread -lm
+	    $(CLIB_LIBS)
 	python3 tests/integration/run.py --bin-dir $(DIST_B) --itc $(DIST_B)/itc $(INTEG_ARGS)
 
 .PHONY: test-rdma check-rdma-syms check-cargo-locks quant-mutants quant-exhaustive lossy-mutants arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-ci-why check-atomic-words test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-java-native dist-java-native test-mcp test-sql test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar test-pulsar-faults integration-mutants test-gate-lists test-gate-rules
@@ -2052,12 +2052,15 @@ fuzz-frames:
 $(B)/tsdb_filter.o: client/tsdb_filter.c client/tsdb_filter.h include/tsdb.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(B)/tsdb_client.o: client/tsdb_client.c client/tsdb_client.h client/tsdb_filter.h client/tsdb_crypto.h client/tsdb_rdma.h \
+$(B)/tsdb_client.o: client/tsdb_client.c client/tsdb_client.h client/tsdb_filter.h client/tsdb_crypto.h client/tsdb_rdma.h client/tsdb_tls.h \
                     include/tsdb_protocol.h include/tsdb.h include/tsdb_wire.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(B)/tsdb_rdma.o: client/tsdb_rdma.c client/tsdb_rdma.h client/tsdb_crypto.h include/tsdb_protocol.h | $(B)
 	$(CC) $(CFLAGS) $(RDMA_FLAGS) -c -o $@ $<
+
+$(B)/tsdb_tls.o: client/tsdb_tls.c client/tsdb_tls.h include/tsdb.h $(B)/tls.flags | $(B)
+	$(CC) $(CFLAGS) $(TLS_FLAGS) -c -o $@ $<
 
 $(B)/tsdb_pack.o: client/tsdb_pack.c client/tsdb_pack.h include/tsdb_protocol.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -2065,8 +2068,13 @@ $(B)/tsdb_pack.o: client/tsdb_pack.c client/tsdb_pack.h include/tsdb_protocol.h 
 $(B)/tsdb_spool.o: client/tsdb_spool.c client/tsdb_spool.h client/tsdb_client.h client/tsdb_filter.h include/tsdb.h include/tsdb_wire.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-CLIB_OBJ := $(B)/tsdb_filter.o $(B)/tsdb_client.o $(B)/tsdb_rdma.o $(B)/tsdb_pack.o $(B)/tsdb_calendar.o $(B)/tsdb_crypto.o $(B)/tsdb_spool.o
-CLIB_LIBS := $(ZSTD_LIB) -lpthread -lm $(if $(filter 1,$(NO_RDMA)),,-Wl,--push-state,--as-needed -ldl -Wl,--pop-state) $(LINK_EXTRA)
+CLIB_OBJ := $(B)/tsdb_filter.o $(B)/tsdb_client.o $(B)/tsdb_rdma.o $(B)/tsdb_tls.o $(B)/tsdb_pack.o $(B)/tsdb_calendar.o $(B)/tsdb_crypto.o $(B)/tsdb_spool.o
+ifeq ($(UNAME_S),Darwin)
+CLIB_DL :=
+else
+CLIB_DL := $(if $(and $(filter 1,$(NO_RDMA)),$(filter 1,$(NO_TLS))),,-Wl,--push-state,--as-needed -ldl -Wl,--pop-state)
+endif
+CLIB_LIBS := $(ZSTD_LIB) -lpthread -lm $(CLIB_DL) $(LINK_EXTRA)
 
 $(CLIB): $(CLIB_OBJ)
 	$(AR) rcs $@ $^
@@ -2075,7 +2083,7 @@ $(CLIB): $(CLIB_OBJ)
 # Built strictly from the Apache-2.0 client objects (same as libtsdbclient.a), with no liburing or libibverbs linkage.
 ifeq ($(UNAME_S),Darwin)
 $(B)/libtsdbclient.$(SOEXT): $(CLIB_OBJ) tools/libtsdbclient.map
-	nm -gUj $(CLIB_OBJ) | grep -E '^_(tsdbc_|tsdb_filter_)' | grep -vE '^_(tsdbc_rdma_|tsdbc_test_)' | sort -u > $(B)/libtsdbclient.exports
+	nm -gUj $(CLIB_OBJ) | grep -E '^_(tsdbc_|tsdb_filter_)' | grep -vE '^_(tsdbc_rdma_|tsdbc_tls_|tsdbc_test_)' | sort -u > $(B)/libtsdbclient.exports
 	$(CC) $(CFLAGS) -dynamiclib -Wl,-exported_symbols_list,$(B)/libtsdbclient.exports \
 	    -install_name @rpath/libtsdbclient.dylib -o $@ $(CLIB_OBJ) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
 else
@@ -2085,10 +2093,10 @@ $(B)/libtsdbclient.so: $(CLIB_OBJ) tools/libtsdbclient.map
 endif
 
 $(B)/tsdbc-bench: tools/tsdbc-bench.c client/tsdb_client.h tools/common.h tools/datasets.h tools/cbench.h $(CLIB)
-	$(CC) $(CFLAGS) -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(if $(filter 1,$(NO_RDMA)),,-Wl,--push-state,--as-needed -ldl -Wl,--pop-state) $(LINK_EXTRA)
+	$(CC) $(CFLAGS) -o $@ $< $(CLIB) $(CLIB_LIBS)
 
 $(B)/outage-load: tools/outage-load.c client/tsdb_client.h $(CLIB)
-	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(if $(filter 1,$(NO_RDMA)),,-Wl,--push-state,--as-needed -ldl -Wl,--pop-state) $(LINK_EXTRA)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(CLIB_LIBS)
 
 $(B)/type-bench: tools/type-bench.c tools/common.h tools/datasets.h tools/quant_ref.h src/internal.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
@@ -2157,28 +2165,28 @@ $(B)/scale-bench: tools/scale-bench.c client/tsdb_client.h tools/common.h tools/
 	$(CC) $(CFLAGS) -o $@ $< $(CLIB) $(LIB) $(LDLIBS)
 
 $(B)/test_stability: tests/test_stability.c tests/harness.h $(CLIB)
-	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(CLIB_LIBS)
 
 $(B)/test_ports: tests/test_ports.c tests/harness.h $(CLIB)
-	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(CLIB_LIBS)
 
 $(B)/test_client: tests/test_client.c $(CLIB)
-	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(CLIB_LIBS)
 
 $(B)/test_filter: tests/test_filter.c tests/harness.h tests/watchdog.h client/tsdb_filter.h client/tsdb_client.h $(CLIB)
-	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(CLIB_LIBS)
 
 # the spool with its test hooks (tsdbc_test_spool_mutant), linked ahead of $(CLIB) so the archive's tsdb_spool.o is not
 $(B)/tsdb_spool_hooks.o: client/tsdb_spool.c client/tsdb_spool.h client/tsdb_client.h client/tsdb_filter.h include/tsdb.h include/tsdb_wire.h | $(B)
 	$(CC) $(CFLAGS) -DTSDBC_TEST_HOOKS -c -o $@ $<
 
 $(B)/test_spool: tests/test_spool.c tests/harness.h tests/client_hooks.h client/tsdb_spool.h $(B)/tsdb_spool_hooks.o $(CLIB)
-	$(CC) $(CFLAGS) -Iclient -o $@ $< $(B)/tsdb_spool_hooks.o $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(B)/tsdb_spool_hooks.o $(CLIB) $(CLIB_LIBS)
 
 # AUTO and ON against a server that accepts the RDMA upgrade while the queue pair never connects (stubs of the
 # tsdbc_rdma_* calls ahead of $(CLIB): no device needed)
 $(B)/test_client_rdma_fallback: tests/test_client_rdma_fallback.c tests/client_hooks.h client/tsdb_rdma.h include/tsdb_wire.h $(B)/tsdb_client_hooks.o $(CLIB)
-	$(CC) $(CFLAGS) -Iclient -o $@ $< $(B)/tsdb_client_hooks.o $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(B)/tsdb_client_hooks.o $(CLIB) $(CLIB_LIBS)
 
 # the client's cache of opened devices on a fake HCA (includes client/tsdb_rdma.c; no device needed)
 $(B)/test_client_rdma_dev: tests/test_client_rdma_dev.c client/tsdb_rdma.c client/tsdb_rdma.h include/tsdb_wire.h $(B)/tsdb_crypto.o $(B)/rdma.flags
@@ -2186,10 +2194,10 @@ $(B)/test_client_rdma_dev: tests/test_client_rdma_dev.c client/tsdb_rdma.c clien
 
 # a pipelining client over a real RDMA connection to tsdbd (skips without a verbs device; test-rdma)
 $(B)/test_client_rdma: tests/test_client_rdma.c tests/rdma_dev.h tests/harness.h server/plrdma.h $(B)/plrdma.o $(B)/plrdma_dl.o $(CLIB) $(B)/rdma.flags
-	$(CC) $(CFLAGS) $(RDMA_FLAGS) -Iclient -Iserver -Isrc -o $@ $< $(B)/plrdma.o $(B)/plrdma_dl.o $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+	$(CC) $(CFLAGS) $(RDMA_FLAGS) -Iclient -Iserver -Isrc -o $@ $< $(B)/plrdma.o $(B)/plrdma_dl.o $(CLIB) $(CLIB_LIBS)
 
 $(B)/test_wire: tests/test_wire.c include/tsdb_wire.h $(CLIB)
-	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(CLIB_LIBS)
 
 # includes server/tsdbd.c, as fuzz_frames does (epoll only)
 $(B)/test_out_send: tests/test_out_send.c $(TSDBD_SRC) $(B)/tls.o $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
@@ -3432,10 +3440,10 @@ $(B)/embedded-example: examples/embedded.c include/tsdb.h include/tsdb_calendar.
 
 # the client of tests/test_busguard_server.sh: one raw query through tsdbd
 $(B)/busguard-client: tests/busguard_client.c client/tsdb_client.h $(CLIB)
-	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(CLIB_LIBS)
 
 $(B)/client-example: examples/client.c client/tsdb_client.h include/tsdb_calendar.h $(CLIB)
-	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(CLIB_LIBS)
 
 all: $(B)/embedded-example $(B)/client-example
 

@@ -7,6 +7,7 @@
 #include "tsdb_pack.h"
 #include "tsdb_protocol.h"
 #include "tsdb_rdma.h"
+#include "tsdb_tls.h"
 #include "tsdb_wire.h"
 
 #include <errno.h>
@@ -53,6 +54,7 @@ struct tsdbc {
     uint32_t server_version; /* from HELLO; 0 until asked */
     uint16_t hello_flags;    /* TSDB_HELLO_AUTH: the server requires a login */
     bool scram;              /* the server offers SCRAM-SHA-256 */
+    bool scram_plus;         /* the server offers SCRAM-SHA-256-PLUS */
     ZSTD_CCtx *zc;
     uint8_t *raw, *zbuf;
     size_t raw_cap, zbuf_cap;
@@ -94,6 +96,9 @@ struct tsdbc {
     char *rdma_dev;
     tsdbc_rdma *rdma;
     bool rdma_fell_back;     /* AUTO: the upgrade was accepted but the queue pair did not connect; this socket is spent */
+    int tls_on, tls_min_version, tls_insecure;
+    char *tls_ca, *tls_cert, *tls_key, *tls_sni;
+    tsdbc_tls *tls;
     /* tsdbc_latest_by_name: names already resolved to ids (an id never changes meaning, so it is never stale) */
     struct name_ent {
         char *name;
@@ -212,10 +217,64 @@ static int open_socket(const char *host, int port, int connect_ms)
 
 static __thread const uint8_t *spool_session_override;
 
+static int validate_tls_opts(const char *host, const tsdbc_options *o)
+{
+    if (!o->tls) {
+        if (o->tls_ca || o->tls_cert || o->tls_key || o->tls_sni || o->tls_min_version || o->tls_insecure_skip_verify) {
+            fprintf(stderr, "tsdbc: TLS options require tls = 1\n");
+            return TSDB_ERR_INVALID;
+        }
+        return 0;
+    }
+    if ((o->tls_cert != NULL) != (o->tls_key != NULL)) {
+        fprintf(stderr, "tsdbc: tls_cert and tls_key must be given together\n");
+        return TSDB_ERR_INVALID;
+    }
+    if ((o->tls_ca && !o->tls_ca[0]) || (o->tls_cert && !o->tls_cert[0]) || (o->tls_key && !o->tls_key[0]) ||
+        (o->tls_sni && !o->tls_sni[0])) {
+        fprintf(stderr, "tsdbc: TLS path/SNI option must not be empty\n");
+        return TSDB_ERR_INVALID;
+    }
+    if (!o->tls_insecure_skip_verify && (!host || !host[0]) && (!o->tls_sni || !o->tls_sni[0])) {
+        fprintf(stderr, "tsdbc: host or tls_sni is required when TLS verification is enabled\n");
+        return TSDB_ERR_INVALID;
+    }
+    if (o->tls_min_version != TSDBC_TLS_MIN_1_2 && o->tls_min_version != TSDBC_TLS_MIN_1_3) {
+        fprintf(stderr, "tsdbc: invalid tls_min_version %d\n", o->tls_min_version);
+        return TSDB_ERR_INVALID;
+    }
+    if (o->rdma == TSDBC_RDMA_ON) {
+        fprintf(stderr, "tsdbc: RDMA cannot be required with TLS enabled\n");
+        return TSDB_ERR_INVALID;
+    }
+    return 0;
+}
+
+static int start_tls(tsdbc *c, const char *host)
+{
+    if (!c->tls_on)
+        return 0;
+    tsdbc_tls_cfg cfg = {
+        .ca = c->tls_ca,
+        .cert = c->tls_cert,
+        .key = c->tls_key,
+        .sni = c->tls_sni,
+        .min_version = c->tls_min_version,
+        .insecure_skip_verify = c->tls_insecure,
+    };
+    char err[256] = {0};
+    int rc = tsdbc_tls_connect(c->fd, host, &cfg, &c->tls, err, sizeof err);
+    if (rc != 0)
+        fprintf(stderr, "tsdbc: %s\n", err[0] ? err : tsdbc_strerror(rc));
+    return rc;
+}
+
 int tsdbc_connect_opts(const char *host, int port, const tsdbc_options *o, tsdbc **out)
 {
     *out = NULL;
     if (o->user && (o->password ? !password_ok(o->password) : !o->password_file))
+        return TSDB_ERR_INVALID;
+    if (validate_tls_opts(host, o) != 0)
         return TSDB_ERR_INVALID;
     int connect_ms = o->connect_ms == 0 ? TSDBC_CONNECT_TIMEOUT_MS : o->connect_ms < 0 ? 0 : o->connect_ms;
     int fd = open_socket(host, port, connect_ms);
@@ -235,6 +294,9 @@ int tsdbc_connect_opts(const char *host, int port, const tsdbc_options *o, tsdbc
     c->require_auth = o->require_auth;
     c->rdma_mode = o->rdma;
     c->rdma_poll_us = o->rdma_poll_us;
+    c->tls_on = o->tls ? 1 : 0;
+    c->tls_min_version = o->tls_min_version;
+    c->tls_insecure = o->tls_insecure_skip_verify ? 1 : 0;
     if (spool_session_override) {
         memcpy(c->session, spool_session_override, TSDB_SESSION_LEN);
     } else {
@@ -252,24 +314,34 @@ int tsdbc_connect_opts(const char *host, int port, const tsdbc_options *o, tsdbc
     }
     if ((o->user && !(c->user = strdup(o->user))) || (o->password && !(c->password = strdup(o->password))) ||
         (o->password_file && !(c->password_file = strdup(o->password_file))) ||
-        (o->rdma_dev && !(c->rdma_dev = strdup(o->rdma_dev)))) {
+        (o->rdma_dev && !(c->rdma_dev = strdup(o->rdma_dev))) ||
+        (o->tls_ca && !(c->tls_ca = strdup(o->tls_ca))) ||
+        (o->tls_cert && !(c->tls_cert = strdup(o->tls_cert))) ||
+        (o->tls_key && !(c->tls_key = strdup(o->tls_key))) ||
+        (o->tls_sni && !(c->tls_sni = strdup(o->tls_sni)))) {
         tsdbc_close(c);
         return TSDB_ERR_NOMEM;
     }
     /* Best effort, as in the other clients: a socket without the probe options still works. */
     tsdbc_set_keepalive(c, TSDBC_KEEPALIVE_IDLE_S, TSDBC_KEEPALIVE_INTERVAL_S, TSDBC_KEEPALIVE_COUNT);
-    /* HELLO and the login now, within the connect timeout: an older server is refused before any request reaches
+    /* TLS, HELLO and the login now, within the connect timeout: an older server is refused before any request reaches
      * it, and one that cannot prove it holds the user's verifier before anything is sent to it */
     struct timeval tv = {connect_ms / 1000, (connect_ms % 1000) * 1000}, none = {0, 0};
-    if (connect_ms > 0)
+    if (connect_ms > 0) {
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    int rc = check_server_version(c);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    }
+    int rc = start_tls(c, host);
+    if (rc == 0)
+        rc = check_server_version(c);
     if (rc == 0)
         rc = login(c, o);
     if (rc == 0)
         rc = maybe_upgrade_rdma(c, connect_ms);
-    if (connect_ms > 0)
+    if (connect_ms > 0) {
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &none, sizeof none);
+    }
     if (rc) {
         bool fell_back = c->rdma_fell_back;
         tsdbc_close(c);
@@ -291,6 +363,7 @@ int tsdbc_connect_opts(const char *host, int port, const tsdbc_options *o, tsdbc
 }
 
 int tsdbc_is_rdma(const tsdbc *c) { return c && c->rdma != NULL; }
+int tsdbc_is_tls(const tsdbc *c) { return c && c->tls != NULL; }
 
 const char *tsdbc_strerror(int err)
 {
@@ -330,6 +403,10 @@ void tsdbc_close(tsdbc *c)
         tsdbc_rdma_close(c->rdma);
         c->rdma = NULL;
     }
+    if (c->tls) {
+        tsdbc_tls_close(c->tls);
+        c->tls = NULL;
+    }
     close(c->fd);
     for (size_t i = 0; i < c->qlen; i++)
         if (c->q[c->qhead + i].p != c->kbuf)
@@ -346,6 +423,10 @@ void tsdbc_close(tsdbc *c)
     }
     free(c->password_file);
     free(c->rdma_dev);
+    free(c->tls_ca);
+    free(c->tls_cert);
+    free(c->tls_key);
+    free(c->tls_sni);
     for (size_t i = 0; i < c->nc_cap; i++)
         free(c->nc[i].name);
     free(c->nc);
@@ -365,6 +446,15 @@ static int send_iov(tsdbc *c, struct iovec *iov, int n)
         return TSDB_ERR_IO;
     if (c->rdma) {
         ssize_t w = tsdbc_rdma_writev(c->rdma, iov, n, c->fd, c->timeout_ms);
+        if (w < 0) {
+            c->broken = true;
+            return TSDB_ERR_IO;
+        }
+        c->sent += (uint64_t)w;
+        return 0;
+    }
+    if (c->tls) {
+        ssize_t w = tsdbc_tls_writev(c->tls, iov, n);
         if (w < 0) {
             c->broken = true;
             return TSDB_ERR_IO;
@@ -576,7 +666,8 @@ static int read_exact(tsdbc *c, void *dst, size_t n)
         if (c->roff == c->rlen) {
             if (n >= c->rcap - 3) { /* large bodies straight into place */
                 ssize_t r = c->rdma ? tsdbc_rdma_read(c->rdma, o, n, c->fd, c->timeout_ms)
-                                    : recv(c->fd, o, n, 0);
+                            : c->tls ? tsdbc_tls_read(c->tls, o, n)
+                                     : recv(c->fd, o, n, 0);
                 if (r <= 0) {
                     if (r < 0 && errno == EINTR)
                         continue;
@@ -589,7 +680,8 @@ static int read_exact(tsdbc *c, void *dst, size_t n)
             }
             /* Read at offset 3 so a 13-byte reply header places the body at offset 16 (8-byte aligned for zero-copy). */
             ssize_t r = c->rdma ? tsdbc_rdma_read(c->rdma, c->rbuf + 3, c->rcap - 3, c->fd, c->timeout_ms)
-                                : recv(c->fd, c->rbuf + 3, c->rcap - 3, 0);
+                        : c->tls ? tsdbc_tls_read(c->tls, c->rbuf + 3, c->rcap - 3)
+                                 : recv(c->fd, c->rbuf + 3, c->rcap - 3, 0);
             if (r <= 0) {
                 if (r < 0 && errno == EINTR)
                     continue;
@@ -872,7 +964,7 @@ int64_t tsdbc_test_rdma_retry_ms; /* tests/test_client_rdma_fallback.c: a short 
 
 static int maybe_upgrade_rdma(tsdbc *c, int timeout_ms)
 {
-    if (c->rdma_mode == TSDBC_RDMA_OFF)
+    if (c->rdma_mode == TSDBC_RDMA_OFF || c->tls != NULL)
         return 0;
     if (c->rdma_mode == TSDBC_RDMA_AUTO && mono_ms() < __atomic_load_n(&g_rdma_off_until, __ATOMIC_RELAXED))
         return 0; /* the fabric failed a moment ago: TCP, without paying the probe's timeout again */
@@ -932,20 +1024,26 @@ static int maybe_upgrade_rdma(tsdbc *c, int timeout_ms)
     return 0;
 }
 
-static int handshake(tsdbc *c, int connect_ms)
+static int handshake(tsdbc *c, const char *host, int connect_ms)
 {
     tsdbc_options o = {.user = c->user, .password = c->password, .password_file = c->password_file,
                        .require_auth = c->require_auth};
     struct timeval tv = {connect_ms / 1000, (connect_ms % 1000) * 1000}, none = {0, 0};
-    if (connect_ms > 0)
+    if (connect_ms > 0) {
         setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    int rc = check_server_version(c);
+        setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    }
+    int rc = start_tls(c, host);
+    if (rc == 0)
+        rc = check_server_version(c);
     if (rc == 0)
         rc = login(c, &o);
     if (rc == 0)
         rc = maybe_upgrade_rdma(c, connect_ms);
-    if (connect_ms > 0)
+    if (connect_ms > 0) {
         setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
+        setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &none, sizeof none);
+    }
     return rc;
 }
 
@@ -965,8 +1063,10 @@ static int reconnect_once(tsdbc *c, const char *host, int port, int64_t deadline
         return TSDB_ERR_IO;
     int old = c->fd;
     tsdbc_rdma *old_rdma = c->rdma;
+    tsdbc_tls *old_tls = c->tls;
     c->fd = fd;
     c->rdma = NULL;
+    c->tls = NULL;
     size_t pending = c->pending;
     uint32_t next = c->next_id, expect = c->expect;
     c->pending = 0;
@@ -975,6 +1075,7 @@ static int reconnect_once(tsdbc *c, const char *host, int port, int64_t deadline
     c->server_version = 0;
     c->hello_flags = 0;
     c->scram = false;
+    c->scram_plus = false;
     c->expect = c->next_id; /* the handshake's own ids: the server only echoes them */
     /* the handshake's calls trim the queue of requests kept (everything before c->expect): hide it meanwhile */
     struct sent *kq = c->q;
@@ -982,7 +1083,7 @@ static int reconnect_once(tsdbc *c, const char *host, int port, int64_t deadline
     c->q = NULL;
     c->qhead = c->qlen = c->qcap = c->qbytes = 0;
     tsdbc_set_keepalive(c, TSDBC_KEEPALIVE_IDLE_S, TSDBC_KEEPALIVE_INTERVAL_S, TSDBC_KEEPALIVE_COUNT);
-    int rc = handshake(c, connect_ms);
+    int rc = handshake(c, host, connect_ms);
     free(c->q);
     c->q = kq;
     c->qhead = khead;
@@ -996,15 +1097,22 @@ static int reconnect_once(tsdbc *c, const char *host, int port, int64_t deadline
             tsdbc_rdma_close(c->rdma);
             c->rdma = NULL;
         }
+        if (c->tls) {
+            tsdbc_tls_close(c->tls);
+            c->tls = NULL;
+        }
         close(fd);
         c->fd = old;
         c->rdma = old_rdma;
+        c->tls = old_tls;
         c->broken = false;
         c->expect = expect;
         return rc;
     }
     if (old_rdma)
         tsdbc_rdma_close(old_rdma);
+    if (old_tls)
+        tsdbc_tls_close(old_tls);
     close(old);
     if (c->timeout_ms > 0)
         tsdbc_set_timeout(c, c->timeout_ms);
@@ -2102,9 +2210,12 @@ static uint32_t server_version(tsdbc *c)
             }
             memcpy(&c->hello_flags, b + 4, 2);
             memcpy(&nm, b + 6, 2);
-            for (uint16_t i = 0; i < nm && at < n && at + 1 + b[at] <= n; i++, at += 1 + b[at])
+            for (uint16_t i = 0; i < nm && at < n && at + 1 + b[at] <= n; i++, at += 1 + b[at]) {
                 c->scram |= b[at] == strlen(TSDB_SCRAM_SHA256) &&
                             memcmp(b + at + 1, TSDB_SCRAM_SHA256, strlen(TSDB_SCRAM_SHA256)) == 0;
+                c->scram_plus |= b[at] == strlen(TSDB_SCRAM_SHA256_PLUS) &&
+                                 memcmp(b + at + 1, TSDB_SCRAM_SHA256_PLUS, strlen(TSDB_SCRAM_SHA256_PLUS)) == 0;
+            }
         }
         c->server_version = theirs;
     }
@@ -2244,13 +2355,30 @@ static const char *reply_msg(const uint8_t *b, size_t n, size_t *len)
     return (const char *)b + 2;
 }
 
-/* SCRAM-SHA-256 (RFC 5802, RFC 7677) as the client: the user in n=, no channel binding ("n,,"). The server's
- * signature is checked before the connect returns: a server without this user's verifier cannot pass. */
+/* SCRAM-SHA-256 / SCRAM-SHA-256-PLUS (RFC 5802, RFC 7677, RFC 5929) as the client: when running over TLS with
+ * channel-binding data and the server advertises SCRAM-SHA-256-PLUS, binds the login to tls-server-end-point
+ * ("p=tls-server-end-point,,"); on TLS without PLUS sends "y,," for downgrade detection; on plaintext sends "n,,".
+ * The server's signature is checked before the connect returns: a server without this user's verifier cannot pass. */
 static int scram(tsdbc *c, const char *user, const char *pw)
 {
     size_t ul = strlen(user), pwl = strlen(pw);
     if (!ul || ul > 255 || strpbrk(user, ",="))
         return TSDB_ERR_INVALID; /* user names never hold these (USER_NAME_MAX is far below 255) */
+    const uint8_t *cb = NULL;
+    size_t cb_len = c->tls ? tsdbc_tls_channel_binding(c->tls, &cb) : 0;
+    const char *mech, *gs2;
+    bool use_plus = false;
+    if (c->scram_plus && cb_len > 0) {
+        mech = TSDB_SCRAM_SHA256_PLUS;
+        gs2 = "p=tls-server-end-point,,";
+        use_plus = true;
+    } else if (c->scram) {
+        mech = TSDB_SCRAM_SHA256;
+        gs2 = cb_len > 0 ? "y,," : "n,,";
+    } else {
+        return TSDB_ERR_AUTH;
+    }
+    size_t gs2_len = strlen(gs2);
     char cn[64];
 #ifdef TSDBC_TEST_HOOKS
     if (tsdbc_test_nonce) {
@@ -2264,13 +2392,13 @@ static int scram(tsdbc *c, const char *user, const char *pw)
         tsdb_base64_encode(r, sizeof r, cn);
     }
     size_t cnl = strlen(cn);
-    /* AUTH_START: u8 len, mechanism, u16 len, "n,," client-first-message-bare */
-    char first[5 + 255 + 3 + sizeof cn];
-    int fl = snprintf(first, sizeof first, "n,,n=%s,r=%s", user, cn);
-    uint8_t start[1 + 13 + 2 + sizeof first];
-    size_t ml = strlen(TSDB_SCRAM_SHA256);
+    /* AUTH_START: u8 len, mechanism, u16 len, gs2-header client-first-message-bare */
+    char first[32 + 255 + 5 + sizeof cn];
+    int fl = snprintf(first, sizeof first, "%sn=%s,r=%s", gs2, user, cn);
+    uint8_t start[1 + 24 + 2 + sizeof first];
+    size_t ml = strlen(mech);
     start[0] = (uint8_t)ml;
-    memcpy(start + 1, TSDB_SCRAM_SHA256, ml);
+    memcpy(start + 1, mech, ml);
     uint16_t fl16 = (uint16_t)fl;
     memcpy(start + 1 + ml, &fl16, 2);
     memcpy(start + 3 + ml, first, (size_t)fl);
@@ -2306,20 +2434,35 @@ static int scram(tsdbc *c, const char *user, const char *pw)
             return TSDB_ERR_AUTH;
     uint8_t ck[32], sk[32], stored[32], sig[32], proof[32], ssig[32];
     scram_keys_cached(user, pw, pwl, salt, salt_len, (uint32_t)it, ck, sk);
+    /* cbind-input = gs2-header || channel-binding-data (empty if not PLUS) */
+    uint8_t c_raw[32 + 64];
+    size_t c_raw_len = gs2_len + (use_plus ? cb_len : 0);
+    if (c_raw_len > sizeof c_raw) {
+        tsdb_wipe(ck, sizeof ck);
+        tsdb_wipe(sk, sizeof sk);
+        return TSDB_ERR_AUTH;
+    }
+    memcpy(c_raw, gs2, gs2_len);
+    if (use_plus)
+        memcpy(c_raw + gs2_len, cb, cb_len);
+    char c_b64[tsdb_base64_len(sizeof c_raw) + 1];
+    tsdb_base64_encode(c_raw, c_raw_len, c_b64);
     /* AuthMessage = client-first-message-bare "," server-first-message "," client-final-message-without-proof */
-    char final[400 + tsdb_base64_len(32)];
-    int wl = snprintf(final, sizeof final, "c=biws,r=%s", nonce);
-    size_t am_len = (size_t)fl - 3 + 1 + sl + 1 + (size_t)wl;
+    char final[sizeof c_b64 + 400 + tsdb_base64_len(32)];
+    int wl = snprintf(final, sizeof final, "c=%s,r=%s", c_b64, nonce);
+    size_t bare_len = (size_t)fl - gs2_len;
+    size_t am_len = bare_len + 1 + sl + 1 + (size_t)wl;
     char *am = malloc(am_len);
     if (!am) {
         tsdb_wipe(ck, sizeof ck);
+        tsdb_wipe(sk, sizeof sk);
         return TSDB_ERR_NOMEM;
     }
-    memcpy(am, first + 3, (size_t)fl - 3);
-    am[fl - 3] = ',';
-    memcpy(am + fl - 2, server_first, sl);
-    am[fl - 2 + sl] = ',';
-    memcpy(am + fl - 1 + sl, final, (size_t)wl);
+    memcpy(am, first + gs2_len, bare_len);
+    am[bare_len] = ',';
+    memcpy(am + bare_len + 1, server_first, sl);
+    am[bare_len + 1 + sl] = ',';
+    memcpy(am + bare_len + 2 + sl, final, (size_t)wl);
     tsdb_sha256_buf(ck, 32, stored);
     tsdb_hmac_sha256(stored, 32, am, am_len, sig);
     for (int k = 0; k < 32; k++)
@@ -2363,7 +2506,7 @@ static int login(tsdbc *c, const tsdbc_options *o)
         fprintf(stderr, "tsdbc: tsdbd requires a login: give a user and a password\n");
         return TSDB_ERR_AUTH;
     }
-    if (!c->scram)
+    if (!c->scram && !(c->scram_plus && c->tls))
         return TSDB_ERR_AUTH; /* no mechanism this client speaks */
     char buf[TSDBC_PASSWORD_MAX + 1];
     const char *pw = o->password;

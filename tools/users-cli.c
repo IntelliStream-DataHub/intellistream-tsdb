@@ -244,6 +244,121 @@ static int ensure_dir(const char *dir)
     return rc;
 }
 
+/* Client TLS configuration extracted from argv/config by cli_tls_strip() for online CLI subcommands. */
+static struct {
+    int enabled;
+    const char *ca;
+    const char *cert;
+    const char *key;
+    const char *sni;
+    int min_version;
+    int insecure;
+} cli_tls;
+
+int cli_tls_strip(int *argc, char **argv, int start)
+{
+    memset(&cli_tls, 0, sizeof cli_tls);
+    int have_min = 0;
+    int w = start;
+    int stop = 0;
+    for (int i = start; i < *argc; i++) {
+        const char *a = argv[i];
+        if (stop) {
+            argv[w++] = argv[i];
+            continue;
+        }
+        if (strcmp(a, "--") == 0) {
+            stop = 1;
+            argv[w++] = argv[i];
+            continue;
+        }
+        if (strcmp(a, "--tls") == 0 || strcmp(a, "--tls=true") == 0) {
+            cli_tls.enabled = 1;
+        } else if (strcmp(a, "--tls=false") == 0) {
+            cli_tls.enabled = 0;
+        } else if (strcmp(a, "--tls-insecure") == 0 || strcmp(a, "--tls-insecure=true") == 0) {
+            cli_tls.insecure = 1;
+        } else if (strcmp(a, "--tls-insecure=false") == 0) {
+            cli_tls.insecure = 0;
+        } else if (strcmp(a, "--tls-ca") == 0) {
+            if (i + 1 >= *argc || !argv[i + 1][0]) {
+                fprintf(stderr, "tsdb: --tls-ca requires a file path\n");
+                return 2;
+            }
+            cli_tls.ca = argv[++i];
+        } else if (strncmp(a, "--tls-ca=", 9) == 0) {
+            if (!a[9]) {
+                fprintf(stderr, "tsdb: --tls-ca requires a file path\n");
+                return 2;
+            }
+            cli_tls.ca = a + 9;
+        } else if (strcmp(a, "--tls-cert") == 0) {
+            if (i + 1 >= *argc || !argv[i + 1][0]) {
+                fprintf(stderr, "tsdb: --tls-cert requires a file path\n");
+                return 2;
+            }
+            cli_tls.cert = argv[++i];
+        } else if (strncmp(a, "--tls-cert=", 11) == 0) {
+            if (!a[11]) {
+                fprintf(stderr, "tsdb: --tls-cert requires a file path\n");
+                return 2;
+            }
+            cli_tls.cert = a + 11;
+        } else if (strcmp(a, "--tls-key") == 0) {
+            if (i + 1 >= *argc || !argv[i + 1][0]) {
+                fprintf(stderr, "tsdb: --tls-key requires a file path\n");
+                return 2;
+            }
+            cli_tls.key = argv[++i];
+        } else if (strncmp(a, "--tls-key=", 10) == 0) {
+            if (!a[10]) {
+                fprintf(stderr, "tsdb: --tls-key requires a file path\n");
+                return 2;
+            }
+            cli_tls.key = a + 10;
+        } else if (strcmp(a, "--tls-sni") == 0) {
+            if (i + 1 >= *argc || !argv[i + 1][0]) {
+                fprintf(stderr, "tsdb: --tls-sni requires a hostname\n");
+                return 2;
+            }
+            cli_tls.sni = argv[++i];
+        } else if (strncmp(a, "--tls-sni=", 10) == 0) {
+            if (!a[10]) {
+                fprintf(stderr, "tsdb: --tls-sni requires a hostname\n");
+                return 2;
+            }
+            cli_tls.sni = a + 10;
+        } else if (strcmp(a, "--tls-min-version") == 0 || strncmp(a, "--tls-min-version=", 18) == 0) {
+            const char *v = a[17] == '=' ? a + 18 : (i + 1 < *argc ? argv[++i] : NULL);
+            if (!v || (strcmp(v, "1.2") != 0 && strcmp(v, "1.3") != 0)) {
+                fprintf(stderr, "tsdb: --tls-min-version must be 1.2 or 1.3\n");
+                return 2;
+            }
+            cli_tls.min_version = strcmp(v, "1.3") == 0 ? TSDBC_TLS_MIN_1_3 : TSDBC_TLS_MIN_1_2;
+            have_min = 1;
+        } else if (strncmp(a, "--tls=", 6) == 0 || strncmp(a, "--tls-", 6) == 0) {
+            fprintf(stderr, "tsdb: unrecognized or invalid TLS option: %s\n", a);
+            return 2;
+        } else {
+            argv[w++] = argv[i];
+        }
+    }
+    argv[w] = NULL;
+    *argc = w;
+    if (!cli_tls.enabled) {
+        if (cli_tls.ca || cli_tls.cert || cli_tls.key || cli_tls.sni || have_min || cli_tls.insecure) {
+            fprintf(stderr, "tsdb: --tls-* options require --tls\n");
+            return 2;
+        }
+        return 0;
+    }
+    if ((cli_tls.cert != NULL) != (cli_tls.key != NULL)) {
+        fprintf(stderr, "tsdb: --tls-cert and --tls-key must be given together\n");
+        return 2;
+    }
+    return 0;
+}
+
 /* Connect to a running tsdbd at "HOST:PORT" and log in as `login` (NULL: no login, for a server started with
  * --no-auth). The password comes from the file, TSDB_LOGIN_PASSWORD or the prompt, never from argv. Prints the
  * reason and returns the status the command should exit with (2: bad address, 1: refused) on failure. */
@@ -267,7 +382,18 @@ int cli_connect(const char *server, const char *login, const char *login_pwfile,
     memset(lpw, 0, sizeof lpw);
     if (login && get_password_from(login_pwfile, "TSDB_LOGIN_PASSWORD", login, false, lpw) != 0)
         return 1;
-    tsdbc_options o = {.user = login, .password = login ? lpw : NULL, .require_auth = login ? 1 : 0};
+    tsdbc_options o = {
+        .user = login,
+        .password = login ? lpw : NULL,
+        .require_auth = login ? 1 : 0,
+        .tls = cli_tls.enabled,
+        .tls_ca = cli_tls.ca,
+        .tls_cert = cli_tls.cert,
+        .tls_key = cli_tls.key,
+        .tls_sni = cli_tls.sni,
+        .tls_min_version = cli_tls.min_version,
+        .tls_insecure_skip_verify = cli_tls.insecure,
+    };
     int rc = tsdbc_connect_opts(host, (int)port, &o, out);
     tsdb_wipe(lpw, sizeof lpw);
     if (rc) {

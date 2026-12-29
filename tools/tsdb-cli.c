@@ -352,6 +352,8 @@ static void usage(void)
             "  import --check [FILE]              verify an export stream without writing anything\n"
             "  import --server HOST:PORT[,...] [--login USER --password-file F] FILE [--volume OLD=NAME]...\n"
             "         [--skip-existing|--merge]   import an export stream into a running tsdbd or cluster\n"
+            "  online options (--server):         --tls [--tls-ca FILE] [--tls-cert FILE --tls-key FILE]\n"
+            "                                     [--tls-sni HOST] [--tls-min-version 1.2|1.3] [--tls-insecure]\n"
             "  query <series> <start> <end> [raw|count|sum|min|max|avg|all] [group] [--tz ZONE]\n"
             "        also range, stddev_pop, stddev_samp, var_pop, var_samp (stddev, var: the _pop ones)\n"
             "        first, last, delta (last - first), ohlc (first, max, min, last)\n"
@@ -470,6 +472,7 @@ static void usage(void)
 int user_main(const char *dir, int argc, char **argv); /* tools/users-cli.c */
 int cluster_cli(int argc, char **argv);                /* tools/cluster-cli.c */
 int cli_connect(const char *server, const char *login, const char *login_pwfile, tsdbc **out); /* users-cli.c */
+int cli_tls_strip(int *argc, char **argv, int start);                                          /* users-cli.c */
 
 static void die(const char *what, int rc)
 {
@@ -2716,7 +2719,7 @@ static int lossy_online(const char *server, const char *login, const char *pwfil
 
 /* Configuration file (docs/config.md): the settings of the commands that talk to a server, so that a login and a
  * cluster secret need not be typed each time. `tsdb user ... --server`, `tsdb stats ... --server`, `tsdb cluster`,
- * and explicit `--server` invocations of `import`, `create`, `lossy`, `query`, and `latest` read it; the commands
+ * and explicit `--server` invocations of `import`, `create`, `lossy`, `summarize`, `query`, and `latest` read it; the commands
  * on a directory take nothing from it. `tsdb --config FILE` names it, `--no-config` reads none, otherwise
  * $XDG_CONFIG_HOME/tsdb/tsdb.properties, ~/.config/tsdb/tsdb.properties or /etc/tsdb/tsdb.properties, the first that
  * exists. The command line wins: an option that is on it is not taken from the file. */
@@ -2726,6 +2729,15 @@ static const struct cfg_key cli_keys[] = {
     {"client.login", "login", CFG_STR, 0, NULL, "", "The user to log in as."},
     {"client.login.password.file", "login-password-file", CFG_STR, 0, NULL, "",
      "A file with that user's password (mode 600). Passwords are never written in the configuration file itself."},
+    {"client.tls", "tls", CFG_BOOL, 0, NULL, "false", "Use TLS when connecting to a running tsdbd (--server)."},
+    {"client.tls.ca", "tls-ca", CFG_STR, 0, NULL, "", "CA bundle PEM file for verifying the server certificate (requires client.tls)."},
+    {"client.tls.cert", "tls-cert", CFG_STR, 0, NULL, "", "Client certificate chain PEM file for mTLS (requires client.tls and client.tls.key)."},
+    {"client.tls.key", "tls-key", CFG_STR, 0, NULL, "", "Client private key PEM file for mTLS (requires client.tls and client.tls.cert)."},
+    {"client.tls.sni", "tls-sni", CFG_STR, 0, NULL, "", "Override the TLS SNI and verification hostname (requires client.tls)."},
+    {"client.tls.min.version", "tls-min-version", CFG_ENUM, 0, "1.2|1.3", "1.2",
+     "Minimum TLS protocol version for client connections: 1.2 or 1.3."},
+    {"client.tls.insecure", "tls-insecure", CFG_BOOL, 0, NULL, "false",
+     "Disable server certificate and hostname verification (testing only; requires client.tls)."},
     {"cluster.secret.file", "secret-file", CFG_STR, 0, NULL, "", "The cluster's shared secret file, for `tsdb cluster`."},
     {NULL, "config", CFG_STR, 0, NULL, "", "Names the file itself (the first argument: `tsdb --config FILE ...`)."},
     {NULL, "no-config", CFG_STR, 0, NULL, "", "Reads no file."},
@@ -2785,8 +2797,19 @@ static int is_user_verb(const char *v)
 }
 
 /* argv with the options of the file that match prefix added at the end; *argc is the new count. */
-static char **cli_with_cfg(const struct cfg *c, int *argc, char **argv, const char *prefix)
+static char **cli_with_cfg(struct cfg *c, int *argc, char **argv, const char *prefix)
 {
+    if (prefix && strcmp(prefix, "client.") == 0) {
+        const char *tv = NULL;
+        for (size_t i = 0; i < CLI_NKEYS; i++) {
+            if (cli_keys[i].key && strcmp(cli_keys[i].key, "client.tls") == 0 &&
+                cfg_on_cmdline(*argc, argv, &cli_keys[i], &tv) && tv && strcmp(tv, "false") == 0) {
+                char dropped[256];
+                cfg_drop(c, "client.tls.", NULL, dropped, sizeof dropped);
+                break;
+            }
+        }
+    }
     size_t n;
     char **a = cfg_args(c, *argc, argv, prefix, &n);
     char **nv = a ? malloc((size_t)(*argc + 1 + (int)n) * sizeof *nv) : NULL;
@@ -4467,6 +4490,8 @@ int main(int argc, char **argv)
         if (online) {
             if (have_cfg)
                 argv = cli_with_cfg(&cfg, &argc, argv, "client.");
+            if (cli_tls_strip(&argc, argv, 2) != 0)
+                return 2;
             return user_main(NULL, argc - 2, argv + 2);
         }
     }
@@ -4485,6 +4510,8 @@ int main(int argc, char **argv)
         if (online) {
             if (have_cfg)
                 argv = cli_with_cfg(&cfg, &argc, argv, "client.");
+            if (cli_tls_strip(&argc, argv, 3) != 0)
+                return 2;
             const char *server = NULL, *login = NULL, *pwfile = NULL;
             char **rest = malloc((size_t)argc * sizeof *rest);
             int nr = 0;
@@ -4584,6 +4611,8 @@ int main(int argc, char **argv)
                     argv[argc = w] = NULL;
                 }
             }
+            if (cli_tls_strip(&argc, argv, 2) != 0)
+                return 2;
             const char *server = NULL, *login = NULL, *pwfile = NULL;
             char **rest = malloc((size_t)argc * sizeof *rest);
             int nr = 0;

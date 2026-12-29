@@ -13,6 +13,11 @@
         tsdbc_rdma_create;
         tsdbc_rdma_read;
         tsdbc_rdma_writev;
+        tsdbc_tls_channel_binding;
+        tsdbc_tls_close;
+        tsdbc_tls_connect;
+        tsdbc_tls_read;
+        tsdbc_tls_writev;
         tsdbc_test_*;
         *;
 };

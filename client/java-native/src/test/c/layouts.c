@@ -21,6 +21,13 @@ int main(void)
     F(tsdbc_options, rdma);
     F(tsdbc_options, rdma_dev);
     F(tsdbc_options, rdma_poll_us);
+    F(tsdbc_options, tls);
+    F(tsdbc_options, tls_ca);
+    F(tsdbc_options, tls_cert);
+    F(tsdbc_options, tls_key);
+    F(tsdbc_options, tls_sni);
+    F(tsdbc_options, tls_min_version);
+    F(tsdbc_options, tls_insecure_skip_verify);
 
     S(tsdb_values);
     F(tsdb_values, type);

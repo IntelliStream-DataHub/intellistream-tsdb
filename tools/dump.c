@@ -1266,6 +1266,13 @@ typedef struct importer {
     const char *server;     /* HOST:PORT[,HOST:PORT...] */
     const char *login;      /* --login USER */
     const char *pwfile;     /* --password-file F */
+    int tls;
+    const char *tls_ca;
+    const char *tls_cert;
+    const char *tls_key;
+    const char *tls_sni;
+    int tls_min_version;
+    int tls_insecure;
     char login_pw[TSDBC_PASSWORD_MAX + 1];
     bool has_login_pw;
     bool is_cluster;        /* target server has no root volume (vol 0) */
@@ -1960,6 +1967,13 @@ static int net_connect(importer *im)
         .password = im->has_login_pw ? im->login_pw : NULL,
         .connect_ms = 5000,
         .require_auth = im->login ? 1 : 0,
+        .tls = im->tls,
+        .tls_ca = im->tls_ca,
+        .tls_cert = im->tls_cert,
+        .tls_key = im->tls_key,
+        .tls_sni = im->tls_sni,
+        .tls_min_version = im->tls_min_version,
+        .tls_insecure_skip_verify = im->tls_insecure,
     };
     int rc = tsdbc_connect_nodes(im->server, &co, &im->cli);
     if (rc == 0)
@@ -3527,6 +3541,8 @@ static int import_run(const char *dir, int argc, char **argv, FILE **csv, import
     const char *in_name = NULL;
     bool check = false, verify = true, dump_opts = false, batch_rows_set = false;
     const char *server = NULL, *login = NULL, *pwfile = NULL;
+    int tls_on = 0, tls_min = 0, tls_have_min = 0, tls_insecure = 0;
+    const char *tls_ca = NULL, *tls_cert = NULL, *tls_key = NULL, *tls_sni = NULL;
     im->maps = calloc((size_t)argc + 1, sizeof *im->maps);
     im->roots = calloc((size_t)argc + 1, sizeof *im->roots);
     const char **raw_vols = calloc((size_t)argc + 1, sizeof *raw_vols);
@@ -3576,6 +3592,39 @@ static int import_run(const char *dir, int argc, char **argv, FILE **csv, import
             fprintf(stderr, "tsdb: a password is never taken from the command line (ps shows it to every user):\n"
                             "      use --password-file FILE, TSDB_LOGIN_PASSWORD or the prompt\n");
             return 2;
+        } else if (strcmp(a, "--tls") == 0 || strcmp(a, "--tls=true") == 0) {
+            tls_on = 1;
+        } else if (strcmp(a, "--tls=false") == 0) {
+            tls_on = 0;
+        } else if (strcmp(a, "--tls-insecure") == 0 || strcmp(a, "--tls-insecure=true") == 0) {
+            tls_insecure = 1;
+        } else if (strcmp(a, "--tls-insecure=false") == 0) {
+            tls_insecure = 0;
+        } else if (strcmp(a, "--tls-ca") == 0 && v && *v) {
+            tls_ca = argv[++i];
+        } else if (strncmp(a, "--tls-ca=", 9) == 0 && a[9]) {
+            tls_ca = a + 9;
+        } else if (strcmp(a, "--tls-cert") == 0 && v && *v) {
+            tls_cert = argv[++i];
+        } else if (strncmp(a, "--tls-cert=", 11) == 0 && a[11]) {
+            tls_cert = a + 11;
+        } else if (strcmp(a, "--tls-key") == 0 && v && *v) {
+            tls_key = argv[++i];
+        } else if (strncmp(a, "--tls-key=", 10) == 0 && a[10]) {
+            tls_key = a + 10;
+        } else if (strcmp(a, "--tls-sni") == 0 && v && *v) {
+            tls_sni = argv[++i];
+        } else if (strncmp(a, "--tls-sni=", 10) == 0 && a[10]) {
+            tls_sni = a + 10;
+        } else if (strcmp(a, "--tls-min-version") == 0 || strncmp(a, "--tls-min-version=", 18) == 0) {
+            const char *mv = a[17] == '=' ? a + 18 : (v ? argv[++i] : NULL);
+            if (!mv || (strcmp(mv, "1.2") != 0 && strcmp(mv, "1.3") != 0)) {
+                free(raw_vols);
+                fprintf(stderr, "tsdb: import: --tls-min-version must be 1.2 or 1.3\n");
+                return 2;
+            }
+            tls_min = strcmp(mv, "1.3") == 0 ? 1 : 0;
+            tls_have_min = 1;
         } else if (strcmp(a, "--volume") == 0 && v) {
             raw_vols[nraw_vols++] = argv[++i];
         } else if (strcmp(a, "--volume-root") == 0 && v && add_map(im->roots, &im->nroots, v, true))
@@ -3602,9 +3651,19 @@ static int import_run(const char *dir, int argc, char **argv, FILE **csv, import
         fprintf(stderr, "tsdb: import: --password-file requires --login USER\n");
         return 2;
     }
-    if (!server && (login || pwfile)) {
+    if (!server && (login || pwfile || tls_on || tls_ca || tls_cert || tls_key || tls_sni || tls_have_min || tls_insecure)) {
         free(raw_vols);
-        fprintf(stderr, "tsdb: import: --login requires --server HOST:PORT\n");
+        fprintf(stderr, "tsdb: import: --login and --tls options require --server HOST:PORT\n");
+        return 2;
+    }
+    if (!tls_on && (tls_ca || tls_cert || tls_key || tls_sni || tls_have_min || tls_insecure)) {
+        free(raw_vols);
+        fprintf(stderr, "tsdb: import: --tls-* options require --tls\n");
+        return 2;
+    }
+    if (tls_on && (tls_cert != NULL) != (tls_key != NULL)) {
+        free(raw_vols);
+        fprintf(stderr, "tsdb: import: --tls-cert and --tls-key must be given together\n");
         return 2;
     }
     if (server) {
@@ -3648,6 +3707,13 @@ static int import_run(const char *dir, int argc, char **argv, FILE **csv, import
             im->batch_rows = NET_BATCH_ROWS;
         im->server = server;
         im->login = login;
+        im->tls = tls_on;
+        im->tls_ca = tls_ca;
+        im->tls_cert = tls_cert;
+        im->tls_key = tls_key;
+        im->tls_sni = tls_sni;
+        im->tls_min_version = tls_min;
+        im->tls_insecure = tls_insecure;
         im->pwfile = pwfile;
 #ifdef TSDB_TEST_HOOKS
         const char *mut = getenv("TSDB_TEST_NETIMP_MUTANT");
@@ -3656,6 +3722,7 @@ static int import_run(const char *dir, int argc, char **argv, FILE **csv, import
 #endif
 #else
         (void)batch_rows_set;
+        (void)tls_min;
         free(raw_vols);
         return 2;
 #endif

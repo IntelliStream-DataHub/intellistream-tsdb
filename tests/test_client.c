@@ -1546,10 +1546,49 @@ static void test_feed_corrupt_frames(void)
     fake_stop(&f);
 }
 
+static void test_tls_options(void)
+{
+    CHECK(tsdbc_is_tls(NULL) == 0);
+    tsdbc *c = NULL;
+    /* TLS sub-options without tls = 1 are refused before dialing. */
+    tsdbc_options o = {.tls_ca = "/nonexistent/ca.pem"};
+    CHECK(tsdbc_connect_opts("127.0.0.1", 1, &o, &c) == TSDB_ERR_INVALID && c == NULL);
+    o = (tsdbc_options){.tls_insecure_skip_verify = 1};
+    CHECK(tsdbc_connect_opts("127.0.0.1", 1, &o, &c) == TSDB_ERR_INVALID && c == NULL);
+    o = (tsdbc_options){.tls_min_version = TSDBC_TLS_MIN_1_3};
+    CHECK(tsdbc_connect_opts("127.0.0.1", 1, &o, &c) == TSDB_ERR_INVALID && c == NULL);
+    /* Cert and key must be paired. */
+    o = (tsdbc_options){.tls = 1, .tls_cert = "/nonexistent/c.pem"};
+    CHECK(tsdbc_connect_opts("127.0.0.1", 1, &o, &c) == TSDB_ERR_INVALID && c == NULL);
+    o = (tsdbc_options){.tls = 1, .tls_key = "/nonexistent/c.key"};
+    CHECK(tsdbc_connect_opts("127.0.0.1", 1, &o, &c) == TSDB_ERR_INVALID && c == NULL);
+    /* Empty strings are invalid. */
+    o = (tsdbc_options){.tls = 1, .tls_ca = ""};
+    CHECK(tsdbc_connect_opts("127.0.0.1", 1, &o, &c) == TSDB_ERR_INVALID && c == NULL);
+    o = (tsdbc_options){.tls = 1, .tls_sni = ""};
+    CHECK(tsdbc_connect_opts("127.0.0.1", 1, &o, &c) == TSDB_ERR_INVALID && c == NULL);
+    /* Invalid min_version, NULL/empty host without tls_sni, and TLS + required RDMA are refused. */
+    o = (tsdbc_options){.tls = 1, .tls_min_version = 2};
+    CHECK(tsdbc_connect_opts("127.0.0.1", 1, &o, &c) == TSDB_ERR_INVALID && c == NULL);
+    o = (tsdbc_options){.tls = 1};
+    CHECK(tsdbc_connect_opts(NULL, 1, &o, &c) == TSDB_ERR_INVALID && c == NULL);
+    CHECK(tsdbc_connect_opts("", 1, &o, &c) == TSDB_ERR_INVALID && c == NULL);
+    o = (tsdbc_options){.tls = 1, .rdma = TSDBC_RDMA_ON};
+    CHECK(tsdbc_connect_opts("127.0.0.1", 1, &o, &c) == TSDB_ERR_INVALID && c == NULL);
+    /* Live plaintext connection reports tsdbc_is_tls == 0. */
+    struct fake f;
+    fake_start(&f, feed_bad_type_server);
+    CHECK(tsdbc_connect("127.0.0.1", f.port, &c) == 0 && c != NULL);
+    CHECK(tsdbc_is_tls(c) == 0);
+    tsdbc_close(c);
+    fake_stop(&f);
+}
+
 int main(void)
 {
     th_watchdog("test_client", 1200);
     test_readable_api_wrappers();
+    test_tls_options();
     test_pack_bit_exact();
     test_pack_varint_swar_edges();
     test_pack_wide_ids();

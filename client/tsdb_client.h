@@ -56,6 +56,7 @@ int tsdbc_connect_timeout(const char *host, int port, int connect_ms, tsdbc **ou
  * so is a user with neither password nor password_file. */
 #define TSDBC_PASSWORD_MAX 1023
 enum { TSDBC_RDMA_OFF = 0, TSDBC_RDMA_AUTO = 1, TSDBC_RDMA_ON = 2 };
+enum { TSDBC_TLS_MIN_1_2 = 0, TSDBC_TLS_MIN_1_3 = 1 };
 
 typedef struct tsdbc_options {
     const char *user;          /* NULL: no login (a tsdbd with --no-auth) */
@@ -76,12 +77,21 @@ typedef struct tsdbc_options {
     const char *rdma_dev;      /* NULL: first active InfiniBand port; else "DEV" or "DEV:PORT" */
     int rdma_poll_us;          /* busy-poll CQ duration in us before blocking (0: default 25 us; < 0: disable;
                                   overridden by TSDBC_RDMA_POLL_US env var, clamped to 0..1000 us) */
+    int tls;                   /* nonzero: wrap the connection in TLS (disables RDMA; use SCRAM-SHA-256-PLUS when offered) */
+    const char *tls_ca;        /* NULL: system default CA store; else PEM CA bundle path */
+    const char *tls_cert;      /* client certificate chain PEM path for mTLS (requires tls_key) */
+    const char *tls_key;       /* client private key PEM path for mTLS (requires tls_cert) */
+    const char *tls_sni;       /* NULL: verify and send SNI for the connect host; else override hostname/IP */
+    int tls_min_version;       /* TSDBC_TLS_MIN_1_2 (0, default) or TSDBC_TLS_MIN_1_3 (1) */
+    int tls_insecure_skip_verify; /* nonzero: disable server certificate and hostname verification (testing only) */
 } tsdbc_options;
 /* With credentials, a server that does not ask for a login (--no-auth) is used without one unless require_auth. */
 int tsdbc_connect_opts(const char *host, int port, const tsdbc_options *o, tsdbc **out);
 int tsdbc_connect_auth(const char *host, int port, const char *user, const char *password, tsdbc **out);
 /* Nonzero if the connection is currently running over RDMA verbs. */
 int tsdbc_is_rdma(const tsdbc *c);
+/* Nonzero if the connection is currently running over TLS. */
+int tsdbc_is_tls(const tsdbc *c);
 
 /* Users and grants (tsdbd's USERS, managed over the wire by a superuser or a user with admin on a selector; a
  * tsdbd with --no-auth refuses these with TSDB_ERR_DENIED: use `tsdb <dir> user` there). Flags: TSDB_USER_SUPERUSER.

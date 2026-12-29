@@ -85,10 +85,20 @@ expect_exit 2 "metrics tls without metrics-port" "$B/tsdbd" --no-config --dir "$
 expect_exit 2 "metrics tls require without ca" "$B/tsdbd" --no-config --dir "$dir/bad" --metrics-port auto --metrics-tls-cert "$dir/pki/server.crt" --metrics-tls-key "$dir/pki/server.key" --metrics-tls-client-auth require --check-config
 expect_exit 2 "metrics tls ca without client-auth" "$B/tsdbd" --no-config --dir "$dir/bad" --metrics-port auto --metrics-tls-cert "$dir/pki/server.crt" --metrics-tls-key "$dir/pki/server.key" --metrics-tls-ca "$dir/pki/ca.crt" --check-config
 expect_exit 1 "encrypted private key" "$B/tsdbd" --no-config --dir "$dir/bad" --tls-cert "$dir/pki/server.crt" --tls-key "$dir/pki/server-enc.key" --no-auth </dev/null
+expect_exit 2 "cli tls-ca without tls" "$B/tsdb" --no-config user whoami --server 127.0.0.1:1 --login admin --tls-ca "$dir/pki/ca.crt"
+expect_exit 2 "cli tls-cert without key" "$B/tsdb" --no-config user whoami --server 127.0.0.1:1 --login admin --tls --tls-cert "$dir/pki/client.crt"
+expect_exit 2 "cli bad tls-min-version" "$B/tsdb" --no-config user whoami --server 127.0.0.1:1 --login admin --tls --tls-min-version 1.1
+expect_exit 2 "cli bad --tls=1" "$B/tsdb" --no-config create --server 127.0.0.1:1 --login admin --tls=1 foo
+expect_exit 2 "cli unknown --tls-foo" "$B/tsdb" --no-config query --server 127.0.0.1:1 --login admin --tls-foo bar 0 1
+expect_exit 2 "cli import tls without server" "$B/tsdb" --no-config "$dir/db" import --tls /dev/null
 
-# Prepare database with a superuser for SCRAM-SHA-256-PLUS tests.
-mkdir -p "$dir/db"
+# Prepare database with a superuser for SCRAM-SHA-256-PLUS tests, and a small export dump for TLS import.
+mkdir -p "$dir/db" "$dir/imp-src"
 TSDB_PASSWORD=s3cret-pass "$B/tsdb" "$dir/db" user add admin --superuser >/dev/null
+printf 's3cret-pass\n' > "$dir/admin.pw"
+chmod 600 "$dir/admin.pw"
+printf '1000\t12.5\n2000\t25.0\n' | "$B/tsdb" "$dir/imp-src" insert tls.imported >/dev/null
+"$B/tsdb" "$dir/imp-src" export -o "$dir/imp.dump" >/dev/null 2>&1
 
 for io_mode in uring epoll; do
     if [ "$io_mode" = uring ] && [ "${IO:-}" = epoll ]; then
@@ -435,6 +445,70 @@ r2 = https_req("/metrics")
 assert "tsdb_metrics_scrapes_total 2\n" in r2, f"expected 2 scrapes in:\n{r2[-400:]}"
 print(f"test_tls ({io_mode}, metrics HTTPS/mTLS): PASS")
 PY
+
+    # C client (libtsdbclient) + tsdb CLI over TLS / mTLS / SNI / SCRAM-SHA-256-PLUS
+    # Negative checks: missing client cert, rogue client cert, untrusted CA, wrong SNI
+    expect_exit 1 "cli mTLS missing client cert ($io_mode)" \
+        env TSDB_LOGIN_PASSWORD=s3cret-pass "$B/tsdb" --no-config user whoami --server "127.0.0.1:$port" --login admin \
+        --tls --tls-ca "$dir/pki/ca.crt"
+    expect_exit 1 "cli mTLS rogue client cert ($io_mode)" \
+        env TSDB_LOGIN_PASSWORD=s3cret-pass "$B/tsdb" --no-config user whoami --server "127.0.0.1:$port" --login admin \
+        --tls --tls-ca "$dir/pki/ca.crt" --tls-cert "$dir/pki/rogue-client.crt" --tls-key "$dir/pki/rogue-client.key"
+    expect_exit 1 "cli mTLS untrusted CA ($io_mode)" \
+        env TSDB_LOGIN_PASSWORD=s3cret-pass "$B/tsdb" --no-config user whoami --server "127.0.0.1:$port" --login admin \
+        --tls --tls-ca "$dir/pki/rogue-ca.crt" --tls-cert "$dir/pki/client.crt" --tls-key "$dir/pki/client.key"
+    expect_exit 1 "cli mTLS wrong SNI ($io_mode)" \
+        env TSDB_LOGIN_PASSWORD=s3cret-pass "$B/tsdb" --no-config user whoami --server "127.0.0.1:$port" --login admin \
+        --tls --tls-ca "$dir/pki/ca.crt" --tls-cert "$dir/pki/client.crt" --tls-key "$dir/pki/client.key" --tls-sni wrong.example
+
+    # Valid mTLS via IP SAN (127.0.0.1) + SCRAM-SHA-256-PLUS
+    who=$(TSDB_LOGIN_PASSWORD=s3cret-pass "$B/tsdb" --no-config user whoami --server "127.0.0.1:$port" --login admin \
+        --tls --tls-ca "$dir/pki/ca.crt" --tls-cert "$dir/pki/client.crt" --tls-key "$dir/pki/client.key")
+    echo "$who" | grep -q '^admin[[:space:]]superuser$' || { echo "FAIL: cli whoami over mTLS ($io_mode): $who"; exit 1; }
+
+    # Valid mTLS + exact SNI (db1.tsdb.local) + create
+    TSDB_LOGIN_PASSWORD=s3cret-pass "$B/tsdb" --no-config create --server "127.0.0.1:$port" --login admin \
+        --tls --tls-ca "$dir/pki/ca.crt" --tls-cert "$dir/pki/client.crt" --tls-key "$dir/pki/client.key" \
+        --tls-sni db1.tsdb.local "cli.tls.$io_mode" >/dev/null
+
+    # Valid mTLS + wildcard SNI (*.wc.tsdb.local) + TLS 1.3 + multi-record query (2000 rows)
+    qrows=$(TSDB_LOGIN_PASSWORD=s3cret-pass "$B/tsdb" --no-config query --server "127.0.0.1:$port" --login admin \
+        --tls --tls-ca "$dir/pki/ca.crt" --tls-cert "$dir/pki/client.crt" --tls-key "$dir/pki/client.key" \
+        --tls-sni beta.wc.tsdb.local --tls-min-version 1.3 "tls.metric.$io_mode" 0 100000 | wc -l)
+    [ "$qrows" -eq 2000 ] || { echo "FAIL: cli query over mTLS+SNI+TLS1.3 ($io_mode): got $qrows rows, expected 2000"; exit 1; }
+
+    # Valid mTLS with --tls-insecure (bypasses server CA/hostname mismatch while still authenticating client cert + SCRAM-PLUS)
+    who_insec=$(TSDB_LOGIN_PASSWORD=s3cret-pass "$B/tsdb" --no-config user whoami --server "127.0.0.1:$port" --login admin \
+        --tls --tls-insecure --tls-cert "$dir/pki/client.crt" --tls-key "$dir/pki/client.key" --tls-sni wrong.example)
+    echo "$who_insec" | grep -q '^admin[[:space:]]superuser$' || { echo "FAIL: cli --tls-insecure ($io_mode): $who_insec"; exit 1; }
+
+    # Valid mTLS via tsdb.properties config file (client.tls.*) + --check-config
+    cat > "$dir/cli.properties" <<EOF
+client.server = 127.0.0.1:$port
+client.login = admin
+client.login.password.file = $dir/admin.pw
+client.tls = true
+client.tls.ca = $dir/pki/ca.crt
+client.tls.cert = $dir/pki/client.crt
+client.tls.key = $dir/pki/client.key
+client.tls.sni = db1.tsdb.local
+client.tls.min.version = 1.3
+EOF
+    chmod 600 "$dir/cli.properties"
+    "$B/tsdb" --config "$dir/cli.properties" --check-config | grep -q 'client.tls = true' || { echo "FAIL: cli --check-config"; exit 1; }
+    who_cfg=$("$B/tsdb" --config "$dir/cli.properties" user whoami)
+    echo "$who_cfg" | grep -q '^admin[[:space:]]superuser$' || { echo "FAIL: cli config-file mTLS ($io_mode): $who_cfg"; exit 1; }
+
+    # Valid mTLS via tsdb import --server + verify imported rows via tsdb latest --server
+    TSDB_LOGIN_PASSWORD=s3cret-pass "$B/tsdb" --no-config import --server "127.0.0.1:$port" --login admin --merge \
+        --tls --tls-ca "$dir/pki/ca.crt" --tls-cert "$dir/pki/client.crt" --tls-key "$dir/pki/client.key" \
+        "$dir/imp.dump" >/dev/null
+    lat=$(TSDB_LOGIN_PASSWORD=s3cret-pass "$B/tsdb" --no-config latest --server "127.0.0.1:$port" --login admin \
+        --tls --tls-ca "$dir/pki/ca.crt" --tls-cert "$dir/pki/client.crt" --tls-key "$dir/pki/client.key" \
+        tls.imported)
+    echo "$lat" | grep -qE '^tls\.imported[[:space:]]+1970-01-01 00:00:02\.000[[:space:]]+25$' || \
+        { echo "FAIL: cli import+latest over mTLS ($io_mode): unexpected latest output: $lat"; exit 1; }
+    echo "test_tls ($io_mode, libtsdbclient + tsdb CLI mTLS/SNI/SCRAM-PLUS): PASS"
     stop_pid "$pid"
 done
 
@@ -489,6 +563,228 @@ with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
     assert st == 0, f"plaintext y,, finish failed: {st}"
 print("test_tls (plain y,,): PASS")
 PY
+
+# Verify --tls=false on the command line cleanly overrides client.tls = true + client.tls.* in tsdb.properties
+cat > "$dir/cli-override.properties" <<EOF
+client.server = 127.0.0.1:$port
+client.login = admin
+client.login.password.file = $dir/admin.pw
+client.tls = true
+client.tls.ca = $dir/pki/ca.crt
+client.tls.cert = $dir/pki/client.crt
+client.tls.key = $dir/pki/client.key
+EOF
+chmod 600 "$dir/cli-override.properties"
+who_plain=$("$B/tsdb" --config "$dir/cli-override.properties" user whoami --tls=false)
+echo "$who_plain" | grep -q '^admin[[:space:]]superuser$' || { echo "FAIL: cli --tls=false override: $who_plain"; exit 1; }
+echo "test_tls (cli --tls=false config override): PASS"
 stop_pid "$pid"
+
+# Verify libtsdbclient ACTUALLY negotiates SCRAM-SHA-256-PLUS with exact tls-server-end-point channel binding
+# when offered, and sends RFC 5802 §6 "y,," downgrade-detection when PLUS is NOT offered over TLS.
+python3 - "$B/tsdb" "$dir/pki" <<'PY'
+import base64, hashlib, hmac, os, socket, ssl, struct, subprocess, sys, threading
+
+tsdb_bin, pki = sys.argv[1], sys.argv[2]
+
+def recv_exact(s, n):
+    buf = bytearray()
+    while len(buf) < n:
+        c = s.recv(n - len(buf))
+        if not c:
+            raise EOFError("short read")
+        buf.extend(c)
+    return bytes(buf)
+
+def recv_req(s):
+    flen, rid, op = struct.unpack("<IIB", recv_exact(s, 9))
+    return rid, op, recv_exact(s, flen - 5)
+
+def send_rep(s, rid, st, body=b""):
+    s.sendall(struct.pack("<IIBi", 9 + len(body), rid, 0, st) + body)
+
+# Compute expected SHA-256 DER digest of server.crt (signed with ecdsa-with-SHA256).
+pem = open(f"{pki}/server.crt", "r").read()
+der = ssl.PEM_cert_to_DER_cert(pem)
+exp_cb = hashlib.sha256(der).digest()
+
+def run_case(offer_plus):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(f"{pki}/server.crt", f"{pki}/server.key")
+    ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ls.settimeout(10.0)
+    ls.bind(("127.0.0.1", 0))
+    ls.listen(4)
+    port = ls.getsockname()[1]
+    seen = {}
+    err = []
+
+    def serve():
+        try:
+            raw, _ = ls.accept()
+            with ctx.wrap_socket(raw, server_side=True) as s:
+                # 1. HELLO
+                rid, op, _ = recv_req(s)
+                assert op == 1, f"expected HELLO (1), got {op}"
+                mechs = [b"SCRAM-SHA-256-PLUS", b"SCRAM-SHA-256"] if offer_plus else [b"SCRAM-SHA-256"]
+                mbytes = b"".join(struct.pack("<B", len(m)) + m for m in mechs)
+                send_rep(s, rid, 0, struct.pack("<IHH", 18, 1, len(mechs)) + mbytes)
+                # 2. AUTH_START
+                rid, op, body = recv_req(s)
+                assert op == 29, f"expected AUTH_START (29), got {op}"
+                ml = body[0]
+                mech = body[1:1+ml].decode("ascii")
+                cl = struct.unpack_from("<H", body, 1 + ml)[0]
+                cfirst = body[3+ml:3+ml+cl].decode("utf-8")
+                seen["mech"] = mech
+                seen["cfirst"] = cfirst
+                # Compute valid SCRAM server-first + verify client-final c=
+                salt = b"0123456789abcdef"
+                iters = 4096
+                gs2 = "p=tls-server-end-point,," if offer_plus else "y,,"
+                assert cfirst.startswith(gs2), f"unexpected gs2 in {cfirst!r}"
+                bare = cfirst[len(gs2):]
+                cnonce = bare.split(",r=", 1)[1]
+                snonce = cnonce + "srvnonce"
+                sf = f"r={snonce},s={base64.b64encode(salt).decode('ascii')},i={iters}".encode("ascii")
+                send_rep(s, rid, 0, struct.pack("<H", len(sf)) + sf)
+                # 3. AUTH_CONTINUE
+                rid, op, body = recv_req(s)
+                assert op == 30, f"expected AUTH_CONTINUE (30), got {op}"
+                fl = struct.unpack_from("<H", body, 0)[0]
+                cfin = body[2:2+fl].decode("ascii")
+                seen["cfin"] = cfin
+                exp_c_raw = gs2.encode("ascii") + (exp_cb if offer_plus else b"")
+                exp_c = "c=" + base64.b64encode(exp_c_raw).decode("ascii") + f",r={snonce},"
+                assert cfin.startswith(exp_c), f"c= mismatch: got {cfin!r}, expected prefix {exp_c!r}"
+                # Reply with valid ServerSignature so the client completes login cleanly
+                wo = cfin.rsplit(",p=", 1)[0]
+                am = f"{bare},{sf.decode('ascii')},{wo}".encode("utf-8")
+                salted = hashlib.pbkdf2_hmac("sha256", b"s3cret-pass", salt, iters, dklen=32)
+                sk = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
+                sv = ("v=" + base64.b64encode(hmac.new(sk, am, hashlib.sha256).digest()).decode("ascii")).encode("ascii")
+                send_rep(s, rid, 0, struct.pack("<H", len(sv)) + sv)
+                # 4. WHOAMI (op 31) -> reply with superuser admin
+                rid, op, _ = recv_req(s)
+                assert op == 31, f"expected WHOAMI (31), got {op}"
+                name = b"admin"
+                send_rep(s, rid, 0, struct.pack("<H", len(name)) + name + struct.pack("<BI", 1, 0))
+        except Exception as e:
+            err.append(e)
+        finally:
+            ls.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    env = dict(os.environ, TSDB_LOGIN_PASSWORD="s3cret-pass")
+    p = subprocess.run(
+        [tsdb_bin, "--no-config", "user", "whoami", "--server", f"127.0.0.1:{port}",
+         "--login", "admin", "--tls", "--tls-ca", f"{pki}/ca.crt"],
+        env=env, capture_output=True, text=True, timeout=10,
+    )
+    t.join(timeout=10)
+    assert not err, f"fake server error (offer_plus={offer_plus}): {err[0]}"
+    assert p.returncode == 0, f"cli failed (offer_plus={offer_plus}): {p.stderr}"
+    want_mech = "SCRAM-SHA-256-PLUS" if offer_plus else "SCRAM-SHA-256"
+    assert seen["mech"] == want_mech, f"expected mech {want_mech}, got {seen['mech']}"
+
+run_case(True)
+run_case(False)
+
+# Test MOVED reconnect over TLS: server 1 returns TSDB_ERR_MOVED (-12) pointing to server 2,
+# which authenticates via SCRAM-SHA-256-PLUS over a new TLS connection and answers WHOAMI.
+def run_moved_tls():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(f"{pki}/server.crt", f"{pki}/server.key")
+    ls1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ls2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    for ls in (ls1, ls2):
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.settimeout(10.0)
+        ls.bind(("127.0.0.1", 0))
+        ls.listen(4)
+    p1, p2 = ls1.getsockname()[1], ls2.getsockname()[1]
+    err = []
+    hits = [0, 0]
+
+    def do_scram(s):
+        rid, op, _ = recv_req(s)
+        assert op == 1
+        mechs = [b"SCRAM-SHA-256-PLUS", b"SCRAM-SHA-256"]
+        mbytes = b"".join(struct.pack("<B", len(m)) + m for m in mechs)
+        send_rep(s, rid, 0, struct.pack("<IHH", 18, 1, len(mechs)) + mbytes)
+        rid, op, body = recv_req(s)
+        assert op == 29
+        ml = body[0]
+        assert body[1:1+ml] == b"SCRAM-SHA-256-PLUS"
+        cl = struct.unpack_from("<H", body, 1 + ml)[0]
+        cfirst = body[3+ml:3+ml+cl].decode("utf-8")
+        gs2 = "p=tls-server-end-point,,"
+        bare = cfirst[len(gs2):]
+        cnonce = bare.split(",r=", 1)[1]
+        snonce = cnonce + "s2"
+        salt = b"fedcba9876543210"
+        sf = f"r={snonce},s={base64.b64encode(salt).decode('ascii')},i=4096".encode("ascii")
+        send_rep(s, rid, 0, struct.pack("<H", len(sf)) + sf)
+        rid, op, body = recv_req(s)
+        assert op == 30
+        fl = struct.unpack_from("<H", body, 0)[0]
+        cfin = body[2:2+fl].decode("ascii")
+        wo = cfin.rsplit(",p=", 1)[0]
+        am = f"{bare},{sf.decode('ascii')},{wo}".encode("utf-8")
+        salted = hashlib.pbkdf2_hmac("sha256", b"s3cret-pass", salt, 4096, dklen=32)
+        sk = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
+        sv = ("v=" + base64.b64encode(hmac.new(sk, am, hashlib.sha256).digest()).decode("ascii")).encode("ascii")
+        send_rep(s, rid, 0, struct.pack("<H", len(sv)) + sv)
+
+    def serve1():
+        try:
+            raw, _ = ls1.accept()
+            with ctx.wrap_socket(raw, server_side=True) as s:
+                do_scram(s)
+                rid, op, _ = recv_req(s)
+                assert op == 31
+                hits[0] += 1
+                # Wire MOVED (-10) body: u16 cnt=1, {u16 vol=0, u32 epoch=1, u8 flags=0, u32 node_id=2, u16 alen, addr}
+                addr = f"127.0.0.1:{p2}".encode("ascii")
+                mbody = struct.pack("<HHIBIH", 1, 0, 1, 0, 2, len(addr)) + addr
+                send_rep(s, rid, -10, mbody)
+        except Exception as e:
+            err.append(("s1", e))
+        finally:
+            ls1.close()
+
+    def serve2():
+        try:
+            raw, _ = ls2.accept()
+            with ctx.wrap_socket(raw, server_side=True) as s:
+                do_scram(s)
+                rid, op, _ = recv_req(s)
+                assert op == 31
+                hits[1] += 1
+                name = b"admin"
+                send_rep(s, rid, 0, struct.pack("<H", len(name)) + name + struct.pack("<BI", 1, 0))
+        except Exception as e:
+            err.append(("s2", e))
+        finally:
+            ls2.close()
+
+    t1 = threading.Thread(target=serve1, daemon=True)
+    t2 = threading.Thread(target=serve2, daemon=True)
+    t1.start(); t2.start()
+    env = dict(os.environ, TSDB_LOGIN_PASSWORD="s3cret-pass")
+    p = subprocess.run(
+        [tsdb_bin, "--no-config", "user", "whoami", "--server", f"127.0.0.1:{p1}",
+         "--login", "admin", "--tls", "--tls-ca", f"{pki}/ca.crt"],
+        env=env, capture_output=True, text=True, timeout=10,
+    )
+    t1.join(timeout=10); t2.join(timeout=10)
+    assert not err, f"moved tls error: {err}"
+    assert p.returncode == 0 and hits == [1, 1], f"moved tls failed: rc={p.returncode} hits={hits} err={p.stderr}"
+
+run_moved_tls()
+print("test_tls (C client SCRAM-SHA-256-PLUS + y,, downgrade + MOVED TLS reconnect): PASS")
+PY
 
 echo "test_tls: ALL PASSED"
