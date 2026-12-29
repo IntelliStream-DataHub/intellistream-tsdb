@@ -16,6 +16,7 @@
 #include "tierctl.h"
 #include "settle.h"
 #include "feedslot.h"
+#include "shlock.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -935,6 +936,11 @@ static int meta_load_or_create(eng *db, bool read_only)
                                 "opened only by the tsdbd that holds it (--cluster), never alone or as a volume\n");
                 return TSDB_ERR_INVALID;
             }
+            if ((feats & META_REQ_NFSHA) && !read_only && !meta_nfsha_open_allowed()) {
+                fprintf(stderr, "tsdb: META requires the feature \"nfs-ha\": the directory is a shared-mode volume's, "
+                                "opened for writing only by a shared-mode cluster tsdbd holding its OFD lock\n");
+                return TSDB_ERR_INVALID;
+            }
         }
         if (pms <= 0 || grows == 0 || grows > MAX_GRANULE_ROWS || classes < 0 || classes > 1)
             return TSDB_ERR_CORRUPT;
@@ -1488,7 +1494,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     /* A new database's own name, before anything goes into it: made here, or by a process that died before this (no META) */
     if (!ro && db->opt.fsync && (made || faccessat(db->dirfd, META_FILE, F_OK, 0) != 0) && (rc = ondisk_parent(dir, "parent")) != 0)
         goto fail;
-    if (!ro) {
+    if (!ro && !meta_nfsha_open_allowed()) {
         if (adopt_lockfd >= 0) {
             /* a reopen of this directory by the process that holds its lock (eng_reopen_lockfd): the same open
              * file description, so the lock is never released between the old engine and the new one */
@@ -1513,6 +1519,13 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     }
     if ((rc = meta_load_or_create(db, ro)) != 0 || (rc = tier_engine_attach(db)) != 0) /* R7: after META */
         goto fail;
+    /* Shared NFS mode (MUST-FIX 5): set db->shlock BEFORE series/lossy/wal_open so WAL segment creation and
+     * replay flushes during open immediately take OFD locks and record ledger commits. */
+    if (!ro) {
+        struct shlock_grant *shg_early = meta_nfsha_open_grant_get();
+        if (shg_early)
+            atomic_store_explicit(&db->shlock, shg_early, memory_order_release);
+    }
     if (replica && !db->replica_req) {
         /* a replica cuts its log to the leader's and skips what its links say: on a directory that was never made for
          * one (cvolfs writes requires=replica into a cluster volume's META) that would rewrite a stranger's data */
@@ -1663,6 +1676,12 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         goto fail;
     if (!ro && db->tier && (rc = ecgc_open_sweep(db)) != 0) /* R7 (D6): orphan chunks, before any thread starts */
         goto fail;
+    /* Shared NFS mode (F1, M15): attach grant and OFD-lock engine open fds BEFORE starting any background threads! */
+    if (!ro) {
+        struct shlock_grant *shg = meta_nfsha_open_grant_get();
+        if (shg && (rc = eng_shlock_attach(db, shg)) != 0)
+            goto fail;
+    }
     if (!ro && db->opt.merge_threads > 0) {
         db->mergers = calloc((size_t)db->opt.merge_threads, sizeof *db->mergers);
         for (int i = 0; db->mergers && i < db->opt.merge_threads; i++)

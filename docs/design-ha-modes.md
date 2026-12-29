@@ -1,7 +1,14 @@
 # tsdb HA modes: shared NFS storage and the shared-nothing cluster
 
-Status: partly implemented on main (metadata group, replicated mode R1–R4, and erasure coding R5–R8 are on main; shared
-mode N0, N2–N8 remains unbuilt). Design written on branch `ha-modes` on 2026-11-06 from main at ea89968, with the metadata
+Status: implemented on main for metadata group, replicated mode (R1–R4), erasure coding (R5–R10), N1 storage-domain
+outage handling (NFS/NFSv4 mountinfo auto-discovery, bounded SIGTERM shutdown, Prometheus metrics), and the shared NFS
+mode (`--mode shared`) control plane, OFD locking on `LOCK` and engine open fds, F4/F5/M16/M17/M18 fencing/read-barrier/ack-gate/abort-rule/self-claim,
+`CLAIM`, `volumes.cache`, HA manager (`server/shvol.c`), and `tsdb cluster` CLI verbs (`volume add --shared`, `volume move`,
+`volume relocate`, `volume ack-divergence`, `domain maint`, `domain rolled-back`, `adopt`). Remaining hardware-gated /
+post-1.0 shared-mode items: N0 live NFSv4.2+RDMA hardware probe on production NFS servers (prerequisite before enabling
+`failover=lease` in production), full epoch-named file ledger replay of uncommitted tmp parts, dictionary reservation
+blocks with `LOST` padding (M12), and `jepsen-ha` NFS fault-injection runs (N7/N8).
+Design written on branch `ha-modes` on 2026-11-06 from main at ea89968, with the metadata
 group of cluster step 1 (branch `cluster-s1`, 35e1456 and ede84e5) in view; revised the same day after two reviews
 (fencing and control plane; sharing, cost and operations; what changed is listed under "Review of 2026-11-06" at the
 end), and again after two verification passes (NFS fencing and durability; control plane and operations, read against

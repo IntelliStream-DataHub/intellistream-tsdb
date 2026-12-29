@@ -724,6 +724,63 @@ static void render(sb *b)
             sb_add(b, "\"} %d\n", cfg.vol_diverged(i) ? 1 : 0);
         }
     }
+    if (cfg.storage_domains) {
+        metrics_storage_domain *sd = calloc(METRICS_STORAGE_DOMAINS_MAX, sizeof *sd);
+        if (sd) {
+            size_t nsd = cfg.storage_domains(sd, METRICS_STORAGE_DOMAINS_MAX);
+            if (nsd > 0) {
+                family(b, "tsdb_storage_domain_state", "gauge",
+                       "Storage domain health state (0=UP, 1=DEGRADED, 2=DOWN, 3=RECOVERING).");
+                for (size_t i = 0; i < nsd; i++) {
+                    sb_add(b, "tsdb_storage_domain_state{domain=\"");
+                    sb_label(b, sd[i].name);
+                    sb_add(b, "\"} %d\n", sd[i].state);
+                }
+                family(b, "tsdb_storage_domain_full", "gauge",
+                       "1 when the storage domain write probe hit ENOSPC/EDQUOT.");
+                for (size_t i = 0; i < nsd; i++) {
+                    sb_add(b, "tsdb_storage_domain_full{domain=\"");
+                    sb_label(b, sd[i].name);
+                    sb_add(b, "\"} %d\n", sd[i].full ? 1 : 0);
+                }
+                family(b, "tsdb_storage_domain_probes_total", "counter",
+                       "Storage domain health probes completed, by result.");
+                for (size_t i = 0; i < nsd; i++) {
+                    sb_add(b, "tsdb_storage_domain_probes_total{domain=\"");
+                    sb_label(b, sd[i].name);
+                    sb_add(b, "\",result=\"ok\"} %llu\n", (unsigned long long)sd[i].probes_ok);
+                    sb_add(b, "tsdb_storage_domain_probes_total{domain=\"");
+                    sb_label(b, sd[i].name);
+                    sb_add(b, "\",result=\"error\"} %llu\n", (unsigned long long)sd[i].probes_err);
+                }
+                family(b, "tsdb_storage_domain_outages_total", "counter",
+                       "Number of DOWN outages observed on the storage domain.");
+                for (size_t i = 0; i < nsd; i++) {
+                    sb_add(b, "tsdb_storage_domain_outages_total{domain=\"");
+                    sb_label(b, sd[i].name);
+                    sb_add(b, "\"} %llu\n", (unsigned long long)sd[i].outages);
+                }
+                family(b, "tsdb_storage_domain_probe_latency_seconds", "gauge",
+                       "Last probe latency on the storage domain, by operation.");
+                for (size_t i = 0; i < nsd; i++) {
+                    sb_add(b, "tsdb_storage_domain_probe_latency_seconds{domain=\"");
+                    sb_label(b, sd[i].name);
+                    sb_add(b, "\",op=\"read\"} %.6f\n", (double)sd[i].read_ms / 1000.0);
+                    sb_add(b, "tsdb_storage_domain_probe_latency_seconds{domain=\"");
+                    sb_label(b, sd[i].name);
+                    sb_add(b, "\",op=\"write\"} %.6f\n", (double)sd[i].write_ms / 1000.0);
+                }
+                family(b, "tsdb_storage_domain_stuck_seconds", "gauge",
+                       "Age of the oldest in-flight probe on the storage domain (0 when idle).");
+                for (size_t i = 0; i < nsd; i++) {
+                    sb_add(b, "tsdb_storage_domain_stuck_seconds{domain=\"");
+                    sb_label(b, sd[i].name);
+                    sb_add(b, "\"} %.6f\n", (double)sd[i].stuck_ms / 1000.0);
+                }
+            }
+            free(sd);
+        }
+    }
     /* the latest table (QUERY_LATEST): per volume; all 0 for a volume without a table */
     tsdb_latest_stats *ls = calloc(nv ? nv : 1, sizeof *ls);
     if (ls) {

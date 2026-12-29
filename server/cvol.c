@@ -86,6 +86,7 @@
 #include "chunksrv.h"
 #include "cvol.h"
 #include "cvolfs.h"
+#include "shvol.h"
 #include "disks.h"
 #include "repld.h"
 #include "restore.h"
@@ -1127,6 +1128,8 @@ static void on_report(void *arg, struct cluster_report *out)
     }
     out->nunreach = repld_unreachable(out->unreach, CLUSTER_REPORT_UNREACH, M.unreach_ms);
     out->nisr = repld_isr_requests(out->isr, CLUSTER_REPORT_ISR);
+    if (shvol_active())
+        shvol_fill_report(out);
 }
 
 /* What this server is to volume v: *known 0 when the manager has no such volume, else *open whether it is open. Returns 1
@@ -1172,14 +1175,26 @@ static int why_not(uint32_t v, int write)
     return leased || (write && cluster_lease_valid()) ? -1 : TSDB_WHY_UNREACHABLE; /* §7.1 */
 }
 
-int cvol_why(uint32_t v) { return why_not(v, 0); }
+int cvol_why(uint32_t v)
+{
+    if (shvol_active())
+        return shvol_why(v);
+    return why_not(v, 0);
+}
 
-int cvol_why_write(uint32_t v) { return why_not(v, 1); }
+int cvol_why_write(uint32_t v)
+{
+    if (shvol_active())
+        return shvol_why_write(v);
+    return why_not(v, 1);
+}
 
 int cvol_replica_reads(void) { return M.replica_reads; }
 
 int cvol_lead(uint32_t v, uint64_t *epoch)
 {
+    if (shvol_active())
+        return shvol_lead(v, epoch);
     int known, open, leased;
     uint64_t e = 0;
     int led = M.active && vol_lead(v, &known, &open, &e, &leased);
@@ -1192,6 +1207,8 @@ int cvol_led(uint32_t v) { return cvol_lead(v, NULL); }
 
 int cvol_lead_leased(uint32_t v, uint64_t *epoch)
 {
+    if (shvol_active())
+        return shvol_lead(v, epoch);
     int known, open, leased = 0;
     uint64_t e = 0;
     int led = M.active && vol_lead(v, &known, &open, &e, &leased);
@@ -1221,6 +1238,8 @@ int cvol_active(void) { return M.active; }
 
 int cvol_synced(void)
 {
+    if (shvol_active())
+        return 1;
     pthread_mutex_lock(&M.mu);
     int s = M.synced;
     pthread_mutex_unlock(&M.mu);

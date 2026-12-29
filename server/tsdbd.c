@@ -151,6 +151,7 @@ static inline void tsdbd_cpu_relax(void) {}
 #endif
 #include "fwdreq.h"
 #include "cvol.h"
+#include "shvol.h"
 #include "repld.h"
 #include "scrubd.h"
 #include "snapinst.h"
@@ -1127,7 +1128,60 @@ static void vol_health(size_t v, uint8_t *health, uint8_t *reason, int64_t *sinc
 /* The metrics thread's view of vol_diverged (no I/O, any thread). */
 static int metrics_vol_diverged(uint32_t v)
 {
-    return vol_diverged(v, NULL);
+    return vol_diverged(v, NULL) || shvol_diverged(v);
+}
+
+/* Shared-mode domain health bridge for server/shvol.c (reads dom.health without blocking). */
+static int tsdbd_shvol_dom_health(const char *path, char *dom_name, size_t cap)
+{
+    if (dom_name && cap)
+        dom_name[0] = '\0';
+    int d = dom_match_path(path);
+    if (d < 0 && path && path[0] == '/')
+        d = dom_ensure_nfs_domain(path);
+    if (d < 0 || !dom.health)
+        return CL_DOM_OK;
+    if (dom_name && cap)
+        snprintf(dom_name, cap, "%s", dom.prefix[d]);
+    tsdb_domain_info di;
+    if (tsdb_health_info(dom.health, d, &di) != 0)
+        return CL_DOM_OK;
+    if (di.state == TSDB_DOM_DOWN)
+        return CL_DOM_FAULT;
+    if (di.state == TSDB_DOM_DEGRADED || di.state == TSDB_DOM_RECOVERING)
+        return CL_DOM_SLOW;
+    return CL_DOM_OK;
+}
+
+static void tsdbd_shvol_ack_div(uint32_t v)
+{
+    shvol_ack_divergence(v);
+    dom_clear_diverged(v);
+}
+
+/* Storage domain metrics snapshot (N1; metrics thread, zero storage I/O). */
+static size_t tsdbd_storage_domain_metrics(metrics_storage_domain *out, size_t cap)
+{
+    if (!dom.health || dom.ndoms == 0 || !out || cap == 0)
+        return 0;
+    size_t n = 0;
+    for (int d = 0; d < dom.ndoms && n < cap; d++) {
+        tsdb_domain_info di;
+        if (tsdb_health_info(dom.health, d, &di) != 0)
+            continue;
+        memset(&out[n], 0, sizeof out[n]);
+        snprintf(out[n].name, sizeof out[n].name, "%s", di.name ? di.name : dom.prefix[d]);
+        out[n].state = di.state;
+        out[n].full = di.full;
+        out[n].probes_ok = di.probes_ok;
+        out[n].probes_err = di.probes_err;
+        out[n].outages = di.outage_id;
+        out[n].read_ms = di.read_ms;
+        out[n].write_ms = di.write_ms;
+        out[n].stuck_ms = di.stuck_ms;
+        n++;
+    }
+    return n;
 }
 
 /* Single-server tier metrics snapshot (R15 r15-full; metrics thread, zero storage I/O). */
@@ -4512,10 +4566,17 @@ static int cvol_lease_refuse_ids(const tsdb_sid *ids, size_t n)
             unav_vol = (uint16_t)TSDB_SID_VOLUME(id); /* as in handle() (test_cluster lease, phase b; staleread) */
             return TSDB_ERR_UNAVAILABLE;
         }
+        /* MUST-FIX 3: multi-series reads (QUERY_MULTI, QUERY_LATEST) enforce M16/M24 read barrier per volume. */
+        if (shvol_active() && shvol_read_barrier(last) != 0) {
+            unav_vol = (uint16_t)last;
+            return TSDB_ERR_UNAVAILABLE;
+        }
         if (ns < sizeof seen / sizeof seen[0])
             seen[ns++] = (uint16_t)last;
     }
-    if (!lguard.on) { /* whatever `lease` was above, as in handle() */
+    /* Shared-mode read linearizability rests on shvol_read_barrier(), NOT the Raft metadata read lease:
+     * never arm lguard in shared mode so QUERY_MULTI / QUERY_LATEST keep working during Raft quorum loss! */
+    if (!shvol_active() && !lguard.on) { /* whatever `lease` was above, as in handle() */
         lguard = (__typeof__(lguard)){.on = true, .led = led, .gen = gen, .tok = tok, .vol = TSDB_VOL_ANY, .ids = ids,
                                       .n = n};
         read_stall();
@@ -5244,6 +5305,19 @@ static void handle_in(req *r)
         reply_error(c, r->id, r->op, TSDB_ERR_UNAVAILABLE); /* a write to a cluster volume this server does not lead */
         return;
     }
+    /* M18: on a reserved-epoch self-claim awaiting VOLUME_SELF commit, refuse series/state creation, deletes,
+     * retention, and lossy/summary metadata mutations (allow read-only SERIES/STATE lookups where create == 0). */
+    if (unav_vol != TSDB_VOL_ANY && shvol_active() && shvol_self_claimed(unav_vol) &&
+        ((r->op == TSDB_OP_SERIES && len >= 1 && p[0] != 0) || r->op == TSDB_OP_SERIES_CREATE ||
+         r->op == TSDB_OP_SERIES_CREATE_LOSSY || (r->op == TSDB_OP_STATE && len >= 9 && p[8] != 0) ||
+         r->op == TSDB_OP_DELETE_RANGE || r->op == TSDB_OP_REPLACE_RANGE || r->op == TSDB_OP_SET_RETENTION ||
+         r->op == TSDB_OP_SET_RETENTION_ALL || r->op == TSDB_OP_SET_RETENTION_MULTI ||
+         r->op == TSDB_OP_SERIES_LOSSY_SET || r->op == TSDB_OP_LOSSY_RULE_ADD || r->op == TSDB_OP_LOSSY_RULE_DROP ||
+         r->op == TSDB_OP_SERIES_SUMMARY_SET || r->op == TSDB_OP_SUMMARY_RULE_ADD ||
+         r->op == TSDB_OP_SUMMARY_RULE_DROP)) {
+        reply_error(c, r->id, r->op, TSDB_ERR_UNAVAILABLE);
+        return;
+    }
     if (unav_vol != TSDB_VOL_ANY && unav_write && cvol_active() && repld_isr_short(unav_vol)) {
         reply_error(c, r->id, r->op, TSDB_ERR_UNAVAILABLE); /* min_isr: refused before anything is written (D9) */
         return;
@@ -5285,7 +5359,12 @@ static void handle_in(req *r)
         }
         /* A write that passed is committed by its replicas. A read is guarded whatever `lease` was above: cvol_why may
          * have found one that began since, and with the generation read before it the read is refused (it was not). */
-        if (rd) {
+        if (rd && shvol_active()) {
+            if (shvol_read_barrier(unav_vol) != 0) {
+                reply_error(c, r->id, r->op, TSDB_ERR_UNAVAILABLE);
+                return;
+            }
+        } else if (rd) {
             lguard = (__typeof__(lguard)){.on = true, .led = led, .gen = gen, .tok = tok, .vol = unav_vol};
             read_stall();
         }
@@ -5566,6 +5645,8 @@ static void handle_op(req *r)
             rc = TSDB_ERR_NOMEM;
         else if (!p[0])
             rc = tsdb_series_lookup(db, name, &id);
+        else if (shvol_active() && path_volume(path) != TSDB_VOL_ANY && shvol_self_claimed(path_volume(path)))
+            rc = TSDB_ERR_UNAVAILABLE;
         else
             rc = tsdb_series_at(db, name, path && *path ? path : NULL, &id);
         if (rc == TSDB_ERR_NOTFOUND && path && *path && cvol_active() && !cvol_synced())
@@ -5671,7 +5752,9 @@ static void handle_op(req *r)
         char *path = pn ? strndup((const char *)p + 6 + n, pn) : NULL;
         tsdb_sid id = 0;
         rc = !name || (pn && !path) ? TSDB_ERR_NOMEM
-                                    : tsdb_series_create_ex(db, name, (tsdb_type)p[0], path, (uint32_t)p[1], &id);
+             : (shvol_active() && path_volume(path) != TSDB_VOL_ANY && shvol_self_claimed(path_volume(path)))
+                 ? TSDB_ERR_UNAVAILABLE
+                 : tsdb_series_create_ex(db, name, (tsdb_type)p[0], path, (uint32_t)p[1], &id);
         if (rc == TSDB_ERR_NOTFOUND && path && *path && cvol_active() && !cvol_synced())
             rc = TSDB_ERR_UNAVAILABLE; /* a volume the metadata copy has not shown this server yet (RECOVERING) */
         if (rc == TSDB_ERR_UNAVAILABLE || rc == TSDB_ERR_READONLY) { /* READONLY: a replica's, sent as UNAVAILABLE */
@@ -6169,7 +6252,7 @@ static void handle_op(req *r)
             uint32_t owner = 0;
             int vrc = 0;
             if (!route_away(v, false, &owner)) {
-                if (cvol_why_write(v) >= 0 || repld_isr_short(v)) {
+                if (cvol_why_write(v) >= 0 || repld_isr_short(v) || (shvol_active() && shvol_self_claimed(v))) {
                     vrc = TSDB_ERR_UNAVAILABLE;
                 } else {
                     vrc = cvol_set_retention_all(db, v, limit);
@@ -6212,6 +6295,18 @@ static void handle_op(req *r)
             break;
         if ((rc = cvol_refuse_ids_ex(ids, n, false, true)) != 0)
             break;
+        if (shvol_active()) {
+            for (uint32_t i = 0; i < n; i++) {
+                uint32_t v = (uint32_t)TSDB_SID_VOLUME(ids[i]);
+                if (v < TSDB_VOL_ANY && shvol_self_claimed(v)) {
+                    unav_vol = (uint16_t)v;
+                    rc = TSDB_ERR_UNAVAILABLE;
+                    break;
+                }
+            }
+            if (rc != 0)
+                break;
+        }
         rc = tsdb_set_retention_multi(db, ids, n, limit);
         break;
     }
@@ -6268,8 +6363,9 @@ static void handle_op(req *r)
         char *name = strndup((const char *)p + 4, n);
         char *path = pn ? strndup((const char *)p + 6 + n, pn) : NULL;
         tsdb_sid id = 0;
-        rc = !name || (pn && !path)
-                 ? TSDB_ERR_NOMEM
+        rc = !name || (pn && !path) ? TSDB_ERR_NOMEM
+             : (shvol_active() && path_volume(path) != TSDB_VOL_ANY && shvol_self_claimed(path_volume(path)))
+                 ? TSDB_ERR_UNAVAILABLE
                  : tsdb_series_create_lossy_history(db, name, (tsdb_type)p[0], path, (uint32_t)p[1], hist, nhist, &id);
         if (rc == TSDB_ERR_NOTFOUND && path && *path && cvol_active() && !cvol_synced())
             rc = TSDB_ERR_UNAVAILABLE;
@@ -6341,6 +6437,18 @@ static void handle_op(req *r)
             break;
         if ((rc = cvol_refuse_ids_ex(ids, n, false, true)) != 0)
             break;
+        if (shvol_active()) {
+            for (uint32_t i = 0; i < n; i++) {
+                uint32_t v = (uint32_t)TSDB_SID_VOLUME(ids[i]);
+                if (v < TSDB_VOL_ANY && shvol_self_claimed(v)) {
+                    unav_vol = (uint16_t)v;
+                    rc = TSDB_ERR_UNAVAILABLE;
+                    break;
+                }
+            }
+            if (rc != 0)
+                break;
+        }
         /* Pre-allocate reply and PARTIAL buffers before mutating anything so OOM can never mask TSDB_ERR_PARTIAL. */
         size_t bsz = ((size_t)n + 7) / 8;
         size_t pbuf_cap = 2 + 4 + bsz + 2;
@@ -13739,6 +13847,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                           .cluster_snap = cluster_on ? creport_snap_take : NULL,
                           .cluster_snap_free = cluster_on ? creport_snap_free : NULL,
                           .tier = (!cluster_on && dom.tier) ? tsdbd_tier_metrics : NULL,
+                          .storage_domains = tsdbd_storage_domain_metrics,
                           .tls = g_metrics_tls};
         if (metrics_ui && mfd >= 0 && cluster_on && (has_compute || has_coord)) {
             struct cluster_ui_cfg ucfg = {.start_time = time(NULL),
@@ -13948,7 +14057,9 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         eccache_set_corrupt_hook(on_ec_corrupt);
         ecgc_set_pinned_cb(tsdbd_volume_backup_pinned, NULL);
         cvol_set_storage_only(storage_only);
-        if (cvol_start(db, dir) != 0 || cluster_start(&cc) != 0 ||
+        cluster_set_shared_ack_div_fn(tsdbd_shvol_ack_div);
+        if (cvol_start(db, dir) != 0 || shvol_start(db, state_dir, rb_off, tsdbd_shvol_dom_health) != 0 ||
+            cluster_start(&cc) != 0 ||
             (!storage_only && (fwd_start() != 0 || fwd_cluster_start(fwd_on_event, NULL) != 0))) {
             atomic_store(&stopping, 1);
             if (lfd >= 0) {
@@ -13966,6 +14077,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             cluster_stop();
             creport_reset();
             chunkpeer_cluster_stop();
+            shvol_stop();
             cvol_stop();
             ecgc_set_pinned_cb(NULL, NULL);
             peerlink_set_rdma(NULL);
@@ -14002,6 +14114,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             scrubd_stop();
             cluster_stop();
             fwd_cluster_stop();
+            shvol_stop();
             cvol_stop();
             return 1;
         }
@@ -14019,6 +14132,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             scrubd_stop();
             cluster_stop();
             fwd_cluster_stop();
+            shvol_stop();
             cvol_stop();
             return 1;
         }
@@ -14029,6 +14143,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             scrubd_stop();
             cluster_stop();
             fwd_cluster_stop();
+            shvol_stop();
             cvol_stop();
             return 1;
         }
@@ -14045,6 +14160,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             scrubd_stop();
             cluster_stop();
             fwd_cluster_stop();
+            shvol_stop();
             cvol_stop();
             return 1;
         }
@@ -14057,6 +14173,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             scrubd_stop();
             cluster_stop();
             fwd_cluster_stop();
+            shvol_stop();
             cvol_stop();
             return 1;
         }
@@ -14070,6 +14187,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             scrubd_stop();
             cluster_stop();
             fwd_cluster_stop();
+            shvol_stop();
             cvol_stop();
             return 1;
         }
@@ -14211,6 +14329,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         chunksrv_cluster_stop(); /* likewise for the chunk links; freed below */
         disks_stop(); /* release disk locks and unregister HBS_DISKS / disk metrics */
         chunkpeer_cluster_stop(); /* its installer thread names the chunk server: before that is freed */
+        shvol_stop(); /* release shared-mode OFD locks cleanly after cluster thread stops */
         cvol_stop(); /* after the cluster thread: no push or report reaches it any more */
         ecgc_set_pinned_cb(NULL, NULL); /* clear backup-pin hook after all cluster volumes closed */
     }

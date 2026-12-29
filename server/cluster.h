@@ -133,6 +133,12 @@ enum cluster_admin_op {
     /* abort the running backup on the Raft leader (META_OP_BACKUP_ABORT: pins cleared, no last_backup_* change);
      * no body; the reply body is a line of text. META_ERR_STATE when no backup runs. */
     CLUSTER_OP_BACKUP_ABORT = 35,
+    /* Shared NFS mode (docs/design-ha-modes.md §5.4–§8, N2–N7) */
+    CLUSTER_OP_VOLUME_ADD_SHARED = 36,     /* name, ncandidates, path, export, fstype, group -> u32 number */
+    CLUSTER_OP_DOMAIN_STATE = 37,          /* domain name, u8 state (META_DOM_*) -> text */
+    CLUSTER_OP_VOLUME_RELOCATE = 38,       /* u32 volume, export -> text */
+    CLUSTER_OP_VOLUME_ACK_DIVERGENCE = 39, /* u32 volume -> text */
+    CLUSTER_OP_VOLUME_MOVE_SHARED = 40,    /* u32 volume, u32 target, u32 dead_old (0=planned), who -> text */
 };
 /* CLUSTER_OP_VOLUME_MOVE's flags; FORCE goes with CANCEL: the ISR may fall below min_isr for it */
 enum { CLUSTER_MOVE_LOG = 1, CLUSTER_MOVE_CANCEL = 2, CLUSTER_MOVE_FORCE = 4 };
@@ -322,6 +328,13 @@ enum {
     CL_VMSG_BACKUP_PIN = 4,    /* P3: volume leader took cut at P (durable), requests BACKUP_PIN for backup_id (epoch) */
     CL_VMSG_BACKUP_RESULT = 5, /* P3: volume backup finished for backup_id (epoch): start=rc, rid=copied, last_epoch=skipped */
     CL_VMSG_RESTORE_DONE = 6,  /* P3: rep[0] finished restore_install_vol */
+    /* Shared NFS mode member -> Raft leader proposals (docs/design-ha-modes.md §5.4–§5.5) */
+    CL_VMSG_SH_SELF = 7,          /* VOLUME_SELF(volume, from, epoch) */
+    CL_VMSG_SH_CLAIM_REFUSED = 8, /* CLAIM_REFUSED(volume, epoch, highest_seen=last_epoch) */
+    CL_VMSG_SH_CLAIM_FAILED = 9,  /* CLAIM_FAILED(volume, epoch, reason=rid) */
+    CL_VMSG_SH_RESERVE = 10,      /* VOLUME_RESERVE(volume, epoch, series=durable, states=last_epoch) */
+    CL_VMSG_SH_DROP = 11,         /* VOLUME_DROP(volume, epoch, wm_gen=durable, dropped_before=last_epoch) */
+    CL_VMSG_SH_ACK_DIV = 12,      /* Raft leader -> candidate: clear DIVERGED on volume (per-volume ack-divergence) */
 };
 struct cluster_vmsg {
     uint8_t kind;
@@ -438,6 +451,33 @@ struct cluster_vol_rec {
  * the lists are of states that never go back (as the copy below). */
 typedef void (*cluster_vol_watch_fn)(void *arg, uint32_t self, const struct cluster_vol_rec *v, uint32_t n);
 void cluster_set_volume_watch(cluster_vol_watch_fn fn, void *arg);
+
+/* Shared NFS mode volume record pushed to server/shvol.c whenever the metadata copy moves (including from the
+ * persisted stale copy on startup for M18 reserved-epoch self-claim). */
+struct cluster_shared_vol_rec {
+    uint32_t number;
+    char name[META_NAME_MAX];
+    uint8_t uuid[16];
+    struct meta_storage st;
+    uint32_t leader;
+    uint64_t epoch;
+    uint64_t highest_seen;
+    uint32_t series_reserved, states_reserved;
+    uint64_t wm_gen;
+    int64_t dropped_before;
+    struct meta_positions pos;
+    uint8_t dom_state; /* enum meta_domain_state */
+    uint32_t lease_s;
+    uint8_t read_barrier;
+    uint8_t failover;
+    uint64_t applied;
+    uint8_t copy_stale;
+};
+typedef void (*cluster_shared_watch_fn)(void *arg, uint32_t self, const struct cluster_shared_vol_rec *v, uint32_t n);
+void cluster_set_shared_watch(cluster_shared_watch_fn fn, void *arg);
+/* Optional callback invoked when CLUSTER_OP_VOLUME_ACK_DIVERGENCE succeeds (clears local in-memory diverged state). */
+void cluster_set_shared_ack_div_fn(void (*fn)(uint32_t vol));
+int cluster_shared_mode(void);
 
 /* R14 (D25): settings watch called on the cluster thread once settings are initialised and on every settings_version
  * change (must not block). Safe to register before or after cluster_start(). Returns 0, or -1 if table is full. */
@@ -965,5 +1005,18 @@ size_t cluster_settings_encode(const struct meta_settings *s, int mode, uint8_t 
 /* The SETTINGS body: u64 expected_version + META_SETTINGS_WORDS u32 (8 + 4 * META_SETTINGS_WORDS bytes). */
 size_t cluster_settings_set_encode(uint64_t expected_version, const struct meta_settings *s, uint8_t *out);
 int cluster_settings_set_decode(const uint8_t *p, size_t n, uint64_t *expected_version, struct meta_settings *s);
+
+/* Shared NFS mode admin op encoders (CLUSTER_OP_VOLUME_ADD_SHARED .. CLUSTER_OP_VOLUME_MOVE_SHARED). */
+size_t cluster_volume_add_shared_encode(const char *name, uint32_t ncandidates, const char *path, const char *exp,
+                                        const char *fstype, const char *group, uint8_t *out, size_t cap);
+/* Same as above with explicit requested volume number (0 = auto-assign; non-zero for `tsdb cluster adopt`). */
+size_t cluster_volume_add_shared_encode_num(const char *name, uint32_t ncandidates, const char *path, const char *exp,
+                                            const char *fstype, const char *group, uint32_t want_num, uint8_t *out,
+                                            size_t cap);
+size_t cluster_domain_state_encode(const char *domain, uint8_t state, uint8_t *out, size_t cap);
+size_t cluster_volume_relocate_encode(uint32_t volume, const char *exp, uint8_t *out, size_t cap);
+size_t cluster_volume_ack_div_encode(uint32_t volume, uint8_t *out);
+size_t cluster_volume_move_shared_encode(uint32_t volume, uint32_t target, uint32_t dead_old, const char *who,
+                                         uint8_t *out, size_t cap);
 
 #endif

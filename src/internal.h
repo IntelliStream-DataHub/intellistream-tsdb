@@ -2113,6 +2113,7 @@ int jr_session(struct eng *db, const uint8_t session[16], uint64_t seq);
  * the parts. rs_kept_seq: wal_open reads that bound (0 without RSTATE): it neither replays nor removes those segments
  * (a drop after their flush took their rows out of parts) and puts them on db->lk. */
 void jr_commit(struct eng *db, enum jr_kind kind, const void *arg);
+void shlock_jr_commit_hook(struct eng *db, enum jr_kind kind, const void *arg);
 int jr_precommit(struct eng *db, size_t n);
 /* rs_settle_doing: the open, after it listed the parts and before anything can take a block number: a COMMIT that a crash
  * left as `doing` in RSTATE becomes done or not done, on disk (replica.c). Nothing to do without RSTATE. */
@@ -2821,6 +2822,7 @@ struct eng {
     size_t nflushing;
     bool wal_enabled;
     struct replica *rp; /* an engine opened as a replica (replica.c): the log arrives verbatim, rows apply at the commit point */
+    _Atomic(struct shlock_grant *) shlock; /* shared NFS mode grant attached by server/shvol.c (non-owning) */
     const struct jr_ops *jr;   /* the replicated backend of a leader (jr_intent): eng_leader_attach, read with eng_jr */
     uint64_t commit_tag;       /* with jr: a number drawn at random at the attach, in the name of every COMMIT file of this
                                 * leadership (jr_stage_prepare): a replica stages a file under its name, so the names of
@@ -3322,7 +3324,10 @@ void eng_halt(eng *db);
  * src/volumes.c). Without a WAL no open can have taken the rows, so they are flushed as ever. */
 static inline bool eng_hands_off(const eng *db)
 {
-    return db->retiring || (atomic_load(&db->halted) && db->wal_enabled && eng_test_mutant != MUT_HALT_FLUSH);
+    return db->retiring ||
+           (atomic_load(&db->halted) &&
+            (db->wal_enabled || atomic_load_explicit(&db->shlock, memory_order_acquire) != NULL) &&
+            eng_test_mutant != MUT_HALT_FLUSH);
 }
 /* A new engine for the directory of `old` (halted, closed afterwards by eng_retire) that takes over its lock.
  * `check(neu, arg)`, when given, runs on the opened engine before its merge and flush threads start: the only moment

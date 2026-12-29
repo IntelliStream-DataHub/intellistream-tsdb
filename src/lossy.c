@@ -47,6 +47,7 @@
 #include "ecskip.h"
 #include "feed.h"
 #include "lossy.h"
+#include "shlock.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -2591,6 +2592,13 @@ static int lossy_ensure_file_locked(eng *db, bool need_filter)
     int fd = openat(db->dirfd, LOSSY_FILE, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0)
         return TSDB_ERR_IO;
+    if (atomic_load_explicit(&db->shlock, memory_order_acquire) != NULL) {
+        int lrc = shlock_ofd_lock_fd(fd);
+        if (lrc != 0) {
+            close(fd);
+            return lrc;
+        }
+    }
     if (db->opt.fsync && eng_sync_dir(db, "create LOSSY") != 0) {
         close(fd);
         db->lossy.broken = true;
@@ -4898,6 +4906,10 @@ static int lossy_requant_update_locked(eng *db, const requant_lossy_upd *upd, si
     if (rc == 0) {
         int nfd = openat(db->dirfd, LOSSY_FILE, O_RDWR | O_CLOEXEC);
         if (nfd < 0) {
+            db->lossy.broken = true;
+            rc = TSDB_ERR_IO;
+        } else if (atomic_load_explicit(&db->shlock, memory_order_acquire) != NULL && shlock_ofd_lock_fd(nfd) != 0) {
+            close(nfd);
             db->lossy.broken = true;
             rc = TSDB_ERR_IO;
         } else {

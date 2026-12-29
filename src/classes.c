@@ -52,6 +52,7 @@
  * sees it) is partitioned like before, with that class's length.
  */
 #include "internal.h"
+#include "shlock.h"
 #include "ondisk.h"
 #include "ecpart.h"
 #include "fpmode.h"
@@ -491,6 +492,13 @@ static int cls_open_locked(eng *db)
     int fd = openat(db->dirfd, CLS_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0)
         return TSDB_ERR_IO;
+    if (atomic_load_explicit(&db->shlock, memory_order_acquire) != NULL) {
+        int lrc = shlock_ofd_lock_fd(fd);
+        if (lrc != 0) {
+            close(fd);
+            return lrc;
+        }
+    }
     db->cls_fd = fd;
     if (!existed && db->opt.fsync)
         return eng_sync_dir(db, "fsync of the directory after creating CLASSES");

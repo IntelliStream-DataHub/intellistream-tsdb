@@ -38,6 +38,7 @@
  * wal_sync_lock only guards the wal_writing flag.
  */
 #include "internal.h"
+#include "shlock.h"
 #include "ondisk.h"
 #include "ppos.h"
 #include "summary.h"
@@ -1121,6 +1122,15 @@ int wal_open_segment(eng *db, uint64_t seq, int *fd)
     *fd = openat(db->dirfd, name, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (*fd < 0)
         return TSDB_ERR_IO;
+    /* F1 (shared NFS mode): acquire OFD write lock on every new WAL segment fd before writing. */
+    struct shlock_grant *shg = atomic_load_explicit(&db->shlock, memory_order_acquire);
+    if (shg) {
+        if (atomic_load_explicit(&shg->fenced, memory_order_acquire) || shlock_ofd_lock_fd(*fd) != 0) {
+            close(*fd);
+            *fd = -1;
+            return TSDB_ERR_IO;
+        }
+    }
     /* the segment must exist after a crash before rows in it are acknowledged */
     if (eng_sync_dir(db, "fsync of the directory after creating a WAL segment") != 0) {
         close(*fd);
@@ -1979,6 +1989,16 @@ static int wal_write_sync(eng *db, int fd, uint64_t seq, uint64_t *off, uint8_t 
         io_tok = io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_BEGIN, 0, 0);
         wt0 = eng_mono_ns();
     }
+    struct shlock_grant *shg = atomic_load_explicit(&db->shlock, memory_order_acquire);
+    uint64_t sh_fg = 0;
+    uint64_t sh_send = shg ? shlock_begin_fenced_io(shg, &sh_fg) : 0;
+    if (shg && atomic_load_explicit(&shg->fenced, memory_order_acquire)) {
+        shlock_abort_fenced_io(shg);
+        if (io_obs)
+            io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
+        eng_fail(db, "shared-mode WAL write fenced", EIO);
+        return TSDB_ERR_IO;
+    }
     if (write_full(fd, buf, len) != 0) {
         int werr = errno;
 #ifdef TSDB_TEST_HOOKS
@@ -1987,6 +2007,10 @@ static int wal_write_sync(eng *db, int fd, uint64_t seq, uint64_t *off, uint8_t 
 #endif
         if (io_obs)
             io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
+        if (shg) {
+            shlock_abort_fenced_io(shg);
+            shlock_abandon(shg);
+        }
         eng_fail(db, "WAL write", werr);
         return TSDB_ERR_IO;
     }
@@ -2023,7 +2047,18 @@ static int wal_write_sync(eng *db, int fd, uint64_t seq, uint64_t *off, uint8_t 
 #endif
             if (io_obs)
                 io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, sync_tok);
+            if (shg) {
+                shlock_abort_fenced_io(shg);
+                shlock_abandon(shg);
+            }
             eng_fail(db, "WAL fdatasync", serr);
+            return TSDB_ERR_IO;
+        }
+        if (shg && !shlock_end_fenced_io(shg, sh_send, sh_fg)) {
+            if (io_obs)
+                io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, sync_tok);
+            shlock_abandon(shg);
+            eng_fail(db, "shared-mode ack gate failed", EIO);
             return TSDB_ERR_IO;
         }
         if (obs || io_obs) {
@@ -2036,6 +2071,8 @@ static int wal_write_sync(eng *db, int fd, uint64_t seq, uint64_t *off, uint8_t 
             }
         }
         atomic_fetch_add_explicit(&db->st_wal_syncs, 1, memory_order_relaxed);
+    } else if (shg) {
+        shlock_abort_fenced_io(shg);
     }
 #ifdef TSDB_TEST_HOOKS
     if (wshm && wshm_t0 > 0) {

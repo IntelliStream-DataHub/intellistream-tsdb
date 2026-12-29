@@ -113,6 +113,7 @@
 
 #include "cbackup.h"
 #include "clockinfo.h"
+#include "../src/shlock.h"
 #include "common/crc32c.h"
 #include "crashpt.h"
 #include "credund.h"
@@ -2845,6 +2846,17 @@ void cluster_set_reporter(cluster_report_fn fn, void *arg)
 
 static cluster_vol_watch_fn g_vwatch;
 static void *g_vwatch_arg;
+static cluster_shared_watch_fn g_shwatch;
+static void *g_shwatch_arg;
+static uint64_t g_shwatch_applied = UINT64_MAX;
+static int g_shwatch_pushed_stale;
+static uint64_t g_sh_last_grant_ns[CLUSTER_REPORT_VOLS];
+static uint32_t g_sh_last_grant_vol[CLUSTER_REPORT_VOLS];
+static uint32_t g_sh_nlast_grant;
+static uint64_t g_sh_fault_since_ns[CLUSTER_REPORT_VOLS];
+static uint32_t g_sh_fault_vol[CLUSTER_REPORT_VOLS];
+static uint32_t g_sh_nfault_vol;
+static void (*g_sh_ack_div_fn)(uint32_t vol);
 /* where data links go, one peerlink per kind (cluster_set_peerlink_kind; [PL_KIND_META] stays NULL) */
 static _Atomic(struct peerlink *) g_pl_a[CLUSTER_PL_KINDS];
 
@@ -3840,6 +3852,22 @@ void cluster_set_volume_watch(cluster_vol_watch_fn fn, void *arg)
 {
     g_vwatch = fn;
     g_vwatch_arg = arg;
+}
+
+void cluster_set_shared_watch(cluster_shared_watch_fn fn, void *arg)
+{
+    g_shwatch = fn;
+    g_shwatch_arg = arg;
+}
+
+void cluster_set_shared_ack_div_fn(void (*fn)(uint32_t vol))
+{
+    g_sh_ack_div_fn = fn;
+}
+
+int cluster_shared_mode(void)
+{
+    return C.sm.mode == META_MODE_SHARED || C.img_shared;
 }
 
 /* ---- users (S2-1). The watch's fn and arg change together under uw_mu, which the cluster thread holds across a call
@@ -7071,6 +7099,89 @@ size_t cluster_volume_add_ec_encode(const char *name, uint32_t replicas, uint8_t
     return n + 2;
 }
 
+static size_t sh_put_str(uint8_t *out, size_t off, size_t cap, const char *s)
+{
+    size_t n = s ? strlen(s) : 0;
+    if (off + 2 + n > cap || n > 65535)
+        return 0;
+    out[off] = (uint8_t)n;
+    out[off + 1] = (uint8_t)(n >> 8);
+    if (n)
+        memcpy(out + off + 2, s, n);
+    return off + 2 + n;
+}
+
+size_t cluster_volume_add_shared_encode_num(const char *name, uint32_t ncandidates, const char *path, const char *exp,
+                                            const char *fstype, const char *group, uint32_t want_num, uint8_t *out,
+                                            size_t cap)
+{
+    size_t o = sh_put_str(out, 0, cap, name);
+    if (!o || o + 4 > cap)
+        return 0;
+    for (int j = 0; j < 4; j++)
+        out[o + j] = (uint8_t)(ncandidates >> (8 * j));
+    o += 4;
+    if (!(o = sh_put_str(out, o, cap, path)))
+        return 0;
+    if (!(o = sh_put_str(out, o, cap, exp ? exp : "")))
+        return 0;
+    if (!(o = sh_put_str(out, o, cap, (fstype && fstype[0]) ? fstype : "nfs4")))
+        return 0;
+    if (!(o = sh_put_str(out, o, cap, group ? group : "")))
+        return 0;
+    if (want_num) {
+        if (o + 4 > cap)
+            return 0;
+        for (int j = 0; j < 4; j++)
+            out[o + j] = (uint8_t)(want_num >> (8 * j));
+        o += 4;
+    }
+    return o;
+}
+
+size_t cluster_volume_add_shared_encode(const char *name, uint32_t ncandidates, const char *path, const char *exp,
+                                        const char *fstype, const char *group, uint8_t *out, size_t cap)
+{
+    return cluster_volume_add_shared_encode_num(name, ncandidates, path, exp, fstype, group, 0, out, cap);
+}
+
+size_t cluster_domain_state_encode(const char *domain, uint8_t state, uint8_t *out, size_t cap)
+{
+    size_t o = sh_put_str(out, 0, cap, domain);
+    if (!o || o + 1 > cap)
+        return 0;
+    out[o++] = state;
+    return o;
+}
+
+size_t cluster_volume_relocate_encode(uint32_t volume, const char *exp, uint8_t *out, size_t cap)
+{
+    if (cap < 6)
+        return 0;
+    for (int j = 0; j < 4; j++)
+        out[j] = (uint8_t)(volume >> (8 * j));
+    return sh_put_str(out, 4, cap, exp ? exp : "");
+}
+
+size_t cluster_volume_ack_div_encode(uint32_t volume, uint8_t *out)
+{
+    for (int j = 0; j < 4; j++)
+        out[j] = (uint8_t)(volume >> (8 * j));
+    return 4;
+}
+
+size_t cluster_volume_move_shared_encode(uint32_t volume, uint32_t target, uint32_t dead_old, const char *who,
+                                         uint8_t *out, size_t cap)
+{
+    if (cap < 14)
+        return 0;
+    const uint32_t v[3] = {volume, target, dead_old};
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 4; j++)
+            out[4 * i + j] = (uint8_t)(v[i] >> (8 * j));
+    return sh_put_str(out, 12, cap, who ? who : "");
+}
+
 size_t cluster_volume_force_encode(uint32_t volume, uint32_t node, uint8_t *out)
 {
     for (int j = 0; j < 4; j++) {
@@ -7804,6 +7915,291 @@ static void admin_volume_add(struct conn *c, uint32_t reqid, struct rd *r, int e
     C.pend_volume = a.number + 1;
     propose(&e, c->serial, reqid, 0);
     C.pend_volume = 0;
+}
+
+static void admin_volume_add_shared(struct conn *c, uint32_t reqid, struct rd *r)
+{
+    struct meta_volume_add a = {0};
+    getstr(r, a.name, sizeof a.name);
+    uint32_t n = get32(r);
+    getstr(r, a.st.path, sizeof a.st.path);
+    getstr(r, a.st.export, sizeof a.st.export);
+    getstr(r, a.st.fstype, sizeof a.st.fstype);
+    getstr(r, a.st.group, sizeof a.st.group);
+    uint32_t want_num = 0;
+    if (!r->bad && r->off < r->len)
+        want_num = get32(r);
+    if (!r->bad && r->off != r->len)
+        r->bad = 1;
+    if (r->bad || !a.name[0] || !text_ok_cl(a.name) || a.st.path[0] != '/') {
+        admin_reply(c->serial, reqid, META_ERR_INVALID, NULL, 0);
+        return;
+    }
+    /* MUST-FIX 6: validate every meta_apply condition BEFORE mutating disk (shlock_prepare_vol_dir)! */
+    if (!a.st.export[0]) {
+        const char *msg = "shared volume requires --export SERVER:/EXPORT";
+        admin_reply(c->serial, reqid, META_ERR_INVALID, msg, strlen(msg));
+        return;
+    }
+    if (!C.r || raft_get_role(C.r) != RAFT_LEADER || !C.sm.initialised) {
+        const char *lp = leader_peer();
+        admin_reply(c->serial, reqid, C.sm.initialised || C.have_node ? CLUSTER_ERR_NOTLEADER : CLUSTER_ERR_STATE, lp,
+                    strlen(lp));
+        return;
+    }
+    if (C.sm.mode != META_MODE_SHARED) {
+        const char *msg = "deployment is not in shared mode (use --mode shared at cluster init)";
+        admin_reply(c->serial, reqid, META_ERR_INVALID, msg, strlen(msg));
+        return;
+    }
+    if (!n)
+        n = C.sm.set.replication;
+    if (n < 1 || n > META_REPLICAS_MAX) {
+        admin_reply(c->serial, reqid, META_ERR_INVALID, NULL, 0);
+        return;
+    }
+    if (!a.st.fstype[0])
+        snprintf(a.st.fstype, sizeof a.st.fstype, "nfs4");
+    for (uint32_t i = 0; i < C.sm.nvolumes; i++) {
+        if (!strcmp(C.sm.volumes[i].name, a.name) ||
+            (C.sm.volumes[i].kind == META_VOL_SHARED && !strcmp(C.sm.volumes[i].st.path, a.st.path)) ||
+            (want_num && C.sm.volumes[i].number == want_num)) {
+            admin_reply(c->serial, reqid, META_ERR_EXISTS, NULL, 0);
+            return;
+        }
+    }
+    a.number = want_num ? want_num : (C.sm.next_volume ? C.sm.next_volume : 1);
+    if (a.number == 0 || a.number > META_VOLUME_MAX) {
+        admin_reply(c->serial, reqid, META_ERR_RANGE, NULL, 0);
+        return;
+    }
+    if (cl_place_volume(n, iso_now_ns(), a.nodes) != 0) {
+        say("shared volume add %s: fewer than %" PRIu32 " live members take volumes", a.name, n);
+        admin_reply(c->serial, reqid, CLUSTER_ERR_FEW, NULL, 0);
+        return;
+    }
+    a.n = n;
+    a.kind = META_VOL_SHARED;
+    a.min_isr = 1;
+    tsdb_random(a.uuid, sizeof a.uuid);
+    /* Shared volumes keep rid[i] == 0 (meta.c invariant). Directory preparation (META + FNO + LOCK) runs on
+     * the candidate compute node's shvol_main worker thread (never on the Raft event loop, so witness leaders
+     * work and NFS hangs never stall Raft). */
+    struct meta_entry e;
+    meta_entry_init(&e);
+    meta_op_volume_add(&e, &a);
+    C.pend_volume = a.number + 1;
+    propose(&e, c->serial, reqid, 0);
+    C.pend_volume = 0;
+}
+
+static void admin_domain_state(struct conn *c, uint32_t reqid, struct rd *r)
+{
+    char dname[META_DOMAIN_MAX];
+    getstr(r, dname, sizeof dname);
+    uint8_t st = get8(r);
+    if (!r->bad && r->off != r->len)
+        r->bad = 1;
+    if (r->bad || !dname[0] || st > META_DOM_ROLLED_BACK) {
+        admin_reply(c->serial, reqid, META_ERR_INVALID, NULL, 0);
+        return;
+    }
+    if (!cl_leading()) {
+        const char *lp = leader_peer();
+        admin_reply(c->serial, reqid, C.sm.initialised || C.have_node ? CLUSTER_ERR_NOTLEADER : CLUSTER_ERR_STATE, lp,
+                    strlen(lp));
+        return;
+    }
+    struct meta_entry e;
+    meta_entry_init(&e);
+    meta_op_domain_state(&e, dname, (int)st);
+    const char *st_s = st == META_DOM_MAINTENANCE ? "maintenance" : st == META_DOM_ROLLED_BACK ? "rolled-back" : "normal";
+    char msg[256];
+    snprintf(msg, sizeof msg, "domain %s state set to %s\n", dname, st_s);
+    free(C.pend_text);
+    C.pend_text = strdup(msg);
+    if (propose(&e, c->serial, reqid, 0) != ISO_OK) {
+        free(C.pend_text);
+        C.pend_text = NULL;
+    }
+}
+
+static void admin_volume_relocate(struct conn *c, uint32_t reqid, struct rd *r)
+{
+    uint32_t vol = get32(r);
+    char exp[META_PATH_MAX];
+    getstr(r, exp, sizeof exp);
+    if (!r->bad && r->off != r->len)
+        r->bad = 1;
+    if (r->bad || !exp[0]) {
+        admin_reply(c->serial, reqid, META_ERR_INVALID, NULL, 0);
+        return;
+    }
+    if (!cl_leading()) {
+        const char *lp = leader_peer();
+        admin_reply(c->serial, reqid, C.sm.initialised || C.have_node ? CLUSTER_ERR_NOTLEADER : CLUSTER_ERR_STATE, lp,
+                    strlen(lp));
+        return;
+    }
+    const struct meta_volume *v = meta_volume(&C.sm, vol);
+    if (!v || v->kind != META_VOL_SHARED) {
+        admin_reply(c->serial, reqid, v ? META_ERR_INVALID : META_ERR_NOTFOUND, NULL, 0);
+        return;
+    }
+    struct meta_entry e;
+    meta_entry_init(&e);
+    meta_op_volume_relocate(&e, vol, v->epoch, exp);
+    char msg[256];
+    snprintf(msg, sizeof msg, "volume %" PRIu32 " relocated export to %s\n", vol, exp);
+    free(C.pend_text);
+    C.pend_text = strdup(msg);
+    if (propose(&e, c->serial, reqid, 0) != ISO_OK) {
+        free(C.pend_text);
+        C.pend_text = NULL;
+    }
+}
+
+static void vmsg_send(const struct cluster_vmsg *m, uint32_t to);
+
+static void admin_volume_ack_divergence(struct conn *c, uint32_t reqid, struct rd *r)
+{
+    uint32_t vol = get32(r);
+    if (!r->bad && r->off != r->len)
+        r->bad = 1;
+    if (r->bad) {
+        admin_reply(c->serial, reqid, META_ERR_INVALID, NULL, 0);
+        return;
+    }
+    if (!cl_leading()) {
+        const char *lp = leader_peer();
+        admin_reply(c->serial, reqid, C.sm.initialised || C.have_node ? CLUSTER_ERR_NOTLEADER : CLUSTER_ERR_STATE, lp,
+                    strlen(lp));
+        return;
+    }
+    const struct meta_volume *v = meta_volume(&C.sm, vol);
+    if (!v || v->kind != META_VOL_SHARED) {
+        admin_reply(c->serial, reqid, v ? META_ERR_INVALID : META_ERR_NOTFOUND, NULL, 0);
+        return;
+    }
+    /* MUST-FIX 7: broadcast per-volume CL_VMSG_SH_ACK_DIV to EVERY candidate of volume `vol`
+     * (including non-Raft-leader volume owners!) so ONLY volume `vol` clears its DIVERGED flag. */
+    struct cluster_vmsg am = {.kind = CL_VMSG_SH_ACK_DIV, .volume = vol, .epoch = v->epoch};
+    for (uint32_t k = 0; k < v->nrep; k++)
+        vmsg_send(&am, v->rep[k].node);
+    /* Reset domain metadata from ROLLED_BACK -> NORMAL only if no other volume in that domain
+     * is still reporting LOCAL_FAULT; per-volume shvol_ack_divergence is what clears each volume's flag. */
+    const char *dkey = v->st.group[0] ? v->st.group : v->st.path;
+    const struct meta_domain *md = meta_domain(&C.sm, dkey);
+    if (md && md->state == META_DOM_ROLLED_BACK) {
+        int others_diverged = 0;
+        for (uint32_t i = 0; i < C.sm.nvolumes; i++) {
+            const struct meta_volume *ov = &C.sm.volumes[i];
+            if (ov->kind != META_VOL_SHARED || ov->number == vol)
+                continue;
+            const char *okey = ov->st.group[0] ? ov->st.group : ov->st.path;
+            if (strcmp(okey, dkey) != 0)
+                continue;
+            const struct heard *oh = heard_get(ov->leader);
+            if (oh) {
+                for (uint32_t j = 0; j < oh->nvols; j++) {
+                    if (oh->vols[j].v.volume == ov->number && oh->vols[j].v.health == CL_HEALTH_LOCAL_FAULT)
+                        others_diverged = 1;
+                }
+            }
+        }
+        if (!others_diverged) {
+            struct meta_entry e;
+            meta_entry_init(&e);
+            meta_op_domain_state(&e, dkey, META_DOM_NORMAL);
+            char msg[512];
+            snprintf(msg, sizeof msg, "volume %" PRIu32 " divergence acknowledged (domain %s reset to normal)\n", vol,
+                     dkey);
+            free(C.pend_text);
+            C.pend_text = strdup(msg);
+            if (propose(&e, c->serial, reqid, 0) != ISO_OK) {
+                free(C.pend_text);
+                C.pend_text = NULL;
+            }
+            return;
+        }
+    }
+    char msg[128];
+    int ml = snprintf(msg, sizeof msg, "volume %" PRIu32 " divergence acknowledged\n", vol);
+    admin_reply(c->serial, reqid, 0, msg, (size_t)ml);
+}
+
+static void admin_volume_move_shared(struct conn *c, uint32_t reqid, struct rd *r)
+{
+    uint32_t vol = get32(r);
+    uint32_t target = get32(r);
+    uint32_t dead_old = get32(r);
+    char who[META_NAME_MAX];
+    getstr(r, who, sizeof who);
+    if (!r->bad && r->off != r->len)
+        r->bad = 1;
+    if (r->bad || !target) {
+        admin_reply(c->serial, reqid, META_ERR_INVALID, NULL, 0);
+        return;
+    }
+    if (!cl_leading()) {
+        const char *lp = leader_peer();
+        admin_reply(c->serial, reqid, C.sm.initialised || C.have_node ? CLUSTER_ERR_NOTLEADER : CLUSTER_ERR_STATE, lp,
+                    strlen(lp));
+        return;
+    }
+    const struct meta_volume *v = meta_volume(&C.sm, vol);
+    if (!v || v->kind != META_VOL_SHARED) {
+        admin_reply(c->serial, reqid, v ? META_ERR_INVALID : META_ERR_NOTFOUND, NULL, 0);
+        return;
+    }
+    if (dead_old && dead_old != v->leader) {
+        char msg[160];
+        int ml = snprintf(msg, sizeof msg, "volume %" PRIu32 " is owned by node %" PRIu32 ", not %" PRIu32, vol,
+                          v->leader, dead_old);
+        admin_reply(c->serial, reqid, META_ERR_STALE, msg, (size_t)ml);
+        return;
+    }
+    if (!meta_replica(v, target)) {
+        const char *msg = "target node is not a candidate of this shared volume";
+        admin_reply(c->serial, reqid, META_ERR_INVALID, msg, strlen(msg));
+        return;
+    }
+    struct meta_grant g = {0};
+    g.number = vol;
+    g.epoch = v->epoch;
+    g.isr_version = v->isr_version;
+    uint64_t next_ep = (target == v->leader) ? v->epoch + 1 : v->epoch + 2;
+    if (v->highest_seen >= next_ep)
+        next_ep = v->highest_seen + 1;
+    if (next_ep + 1 >= META_EPOCH_LIMIT) {
+        admin_reply(c->serial, reqid, META_ERR_RANGE, NULL, 0);
+        return;
+    }
+    g.new_epoch = next_ep;
+    g.leader = target;
+    g.pos = v->pos;
+    if (dead_old) {
+        g.reason = META_GR_UNHEARD;
+        g.att.kind = META_ATT_OPERATOR;
+        snprintf(g.att.who, sizeof g.att.who, "%s", who[0] ? who : "operator");
+        struct timespec wts;
+        clock_gettime(CLOCK_REALTIME, &wts);
+        g.att.ms = (uint64_t)wts.tv_sec * 1000ULL + (uint64_t)wts.tv_nsec / 1000000ULL;
+    } else {
+        g.reason = META_GR_PLANNED;
+    }
+    struct meta_entry e;
+    meta_entry_init(&e);
+    meta_op_volume_leader(&e, &g);
+    char msg[192];
+    snprintf(msg, sizeof msg, "volume %" PRIu32 " granted to node %" PRIu32 " at epoch %" PRIu64 "%s\n", vol, target,
+             next_ep, dead_old ? " (operator attested)" : " (planned handoff)");
+    free(C.pend_text);
+    C.pend_text = strdup(msg);
+    if (propose(&e, c->serial, reqid, 0) != ISO_OK) {
+        free(C.pend_text);
+        C.pend_text = NULL;
+    }
 }
 
 /* ---- users (S2-1): USER_PUT, USER_DEL through the Raft leader, answered after commit with the members still below
@@ -9023,6 +9419,11 @@ static void on_admin(struct conn *c, struct rd *r)
     case CLUSTER_OP_RESTORE: r4_admin(c, reqid, r, restore_admin); break;
     case CLUSTER_OP_BACKUP_ABORT: r4_admin(c, reqid, r, cbackup_admin_abort); break;
     case CLUSTER_OP_RESTORE_STATUS: r4_admin(c, reqid, r, restore_status_admin); break;
+    case CLUSTER_OP_VOLUME_ADD_SHARED: admin_volume_add_shared(c, reqid, r); break;
+    case CLUSTER_OP_DOMAIN_STATE: admin_domain_state(c, reqid, r); break;
+    case CLUSTER_OP_VOLUME_RELOCATE: admin_volume_relocate(c, reqid, r); break;
+    case CLUSTER_OP_VOLUME_ACK_DIVERGENCE: admin_volume_ack_divergence(c, reqid, r); break;
+    case CLUSTER_OP_VOLUME_MOVE_SHARED: admin_volume_move_shared(c, reqid, r); break;
     case CLUSTER_OP_STATUS: {
         struct buf b = {0};
         put_status(&b);
@@ -10653,6 +11054,246 @@ static void manage_voters(uint64_t now)
     }
 }
 
+/* Pushes shared volume records to server/shvol.c whenever the metadata copy moves.
+ * Unlike replicated mode, shared mode ALSO pushes from a persisted stale copy on startup so an owner
+ * can perform an M18 reserved-epoch (E+1) self-claim while quorum is away. */
+static void shared_watch_duty(void)
+{
+    if (!g_shwatch)
+        return;
+    /* MUST-FIX 5: read view_state() (includes persisted meta/copy in C.cpy for restarted Raft voters when
+     * quorum is unavailable) and treat copy_stale || cpy_ahead() || no-Raft-leader as stale for M18 self-claim. */
+    const struct meta_state *st = view_state();
+    if (!st || !st->initialised || st->mode != META_MODE_SHARED)
+        return;
+    int stale = (C.copy_stale || cpy_ahead() || (C.r && raft_get_leader(C.r) == 0)) ? 1 : 0;
+    if (st->applied == g_shwatch_applied && stale == g_shwatch_pushed_stale)
+        return;
+    g_shwatch_applied = st->applied;
+    g_shwatch_pushed_stale = stale;
+
+    static struct cluster_shared_vol_rec recs[CLUSTER_REPORT_VOLS];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < st->nvolumes && n < CLUSTER_REPORT_VOLS; i++) {
+        const struct meta_volume *v = &st->volumes[i];
+        if (v->kind != META_VOL_SHARED)
+            continue;
+        int is_cand = 0;
+        for (uint32_t k = 0; k < v->nrep; k++) {
+            if (v->rep[k].node == C.id) {
+                is_cand = 1;
+                break;
+            }
+        }
+        if (!is_cand)
+            continue;
+        struct cluster_shared_vol_rec *r = &recs[n++];
+        memset(r, 0, sizeof *r);
+        r->number = v->number;
+        snprintf(r->name, sizeof r->name, "%s", v->name);
+        memcpy(r->uuid, v->uuid, 16);
+        r->st = v->st;
+        r->leader = v->leader;
+        r->epoch = v->epoch;
+        r->highest_seen = v->highest_seen;
+        r->series_reserved = v->series_reserved;
+        r->states_reserved = v->states_reserved;
+        r->wm_gen = v->wm_gen;
+        r->dropped_before = v->dropped_before;
+        r->pos = v->pos;
+        const char *dkey = v->st.group[0] ? v->st.group : v->st.path;
+        const struct meta_domain *md = meta_domain(st, dkey);
+        r->dom_state = md ? md->state : META_DOM_NORMAL;
+        r->lease_s = st->set.lease_s ? st->set.lease_s : 10;
+        r->read_barrier = st->set.read_barrier;
+        r->failover = st->set.failover;
+        r->applied = st->applied;
+        r->copy_stale = (uint8_t)stale;
+    }
+    g_shwatch(g_shwatch_arg, C.id, recs, n);
+}
+
+/* Prefix-aware domain match: true if reported domain `rep` equals `dkey`, equals `path`, or is a mount prefix of `path`. */
+static int sh_dom_matches(const char *rep, const char *dkey, const char *path)
+{
+    if (!rep || !rep[0])
+        return 0;
+    if (dkey && dkey[0] && strcmp(rep, dkey) == 0)
+        return 1;
+    if (!path || !path[0])
+        return 0;
+    size_t n = strlen(rep);
+    return strncmp(path, rep, n) == 0 && (path[n] == '\0' || path[n] == '/' || n == 1);
+}
+
+static int sh_member_dom_fault(uint32_t node_id, uint32_t vol_num, const char *dkey, const char *path)
+{
+    const struct heard *h = heard_get(node_id);
+    if (!h)
+        return 0;
+    for (uint32_t j = 0; j < h->nvols; j++) {
+        if (h->vols[j].v.volume == vol_num && h->vols[j].v.health == CL_HEALTH_DOMAIN_FAULT)
+            return 1;
+    }
+    for (uint32_t d = 0; d < h->ndoms; d++) {
+        if (sh_dom_matches(h->doms[d].name, dkey, path) && h->doms[d].state == CL_DOM_FAULT)
+            return 1;
+    }
+    return 0;
+}
+
+/* Raft-leader shared-mode failover proposer (docs/design-ha-modes.md §5.5, M6, M13, M22). */
+static void shared_failover_duty(uint64_t now)
+{
+    if (!cl_leading() || C.sm.mode != META_MODE_SHARED)
+        return;
+    uint64_t lease_ns = (uint64_t)(C.sm.set.lease_s ? C.sm.set.lease_s : 10) * 1000ULL * MS;
+    uint64_t local_fault_ns = 10000ULL * MS; /* M6: 10 s sustained local fault before moving */
+#ifdef TSDB_TEST_HOOKS
+    const char *lf_env = getenv("TSDB_TEST_LOCAL_FAULT_MS");
+    if (lf_env && atoi(lf_env) > 0)
+        local_fault_ns = (uint64_t)atoi(lf_env) * MS;
+#endif
+    uint32_t proposed_this_tick = 0;
+
+    for (uint32_t i = 0; i < C.sm.nvolumes && proposed_this_tick < 4; i++) {
+        const struct meta_volume *v = &C.sm.volumes[i];
+        if (v->kind != META_VOL_SHARED)
+            continue;
+        int recent = 0;
+        for (uint32_t j = 0; j < g_sh_nlast_grant; j++) {
+            if (g_sh_last_grant_vol[j] == v->number && since(now, g_sh_last_grant_ns[j]) < 500 * MS) {
+                recent = 1;
+                break;
+            }
+        }
+        if (recent)
+            continue;
+
+        const char *dkey = v->st.group[0] ? v->st.group : v->st.path;
+        const struct meta_domain *md = meta_domain(&C.sm, dkey);
+        int in_maint = md && md->state == META_DOM_MAINTENANCE;
+
+        /* Track M6 sustained local domain fault timer for this volume. */
+        int owner_fault = sh_member_dom_fault(v->leader, v->number, dkey, v->st.path);
+        uint64_t *fsince = NULL;
+        for (uint32_t j = 0; j < g_sh_nfault_vol; j++) {
+            if (g_sh_fault_vol[j] == v->number) {
+                fsince = &g_sh_fault_since_ns[j];
+                break;
+            }
+        }
+        if (!fsince && owner_fault && g_sh_nfault_vol < CLUSTER_REPORT_VOLS) {
+            g_sh_fault_vol[g_sh_nfault_vol] = v->number;
+            g_sh_fault_since_ns[g_sh_nfault_vol] = now;
+            fsince = &g_sh_fault_since_ns[g_sh_nfault_vol++];
+        } else if (fsince) {
+            if (!owner_fault)
+                *fsince = 0;
+            else if (*fsince == 0)
+                *fsince = now;
+        }
+
+        uint8_t reason = META_GR_NONE;
+        int same_ok = 0;
+        const struct meta_replica *lrep = meta_replica(v, v->leader);
+        if (v->highest_seen >= v->epoch) {
+            reason = META_GR_REFUSED;
+            same_ok = 1;
+        } else if (lrep && lrep->claim_blocked && C.sm.set.failover == META_FAILOVER_LEASE) {
+            /* MUST-FIX 4 & SHOULD-FIX 2: only auto-grant under failover=lease; skip if only 1 candidate. */
+            if (v->nrep > 1)
+                reason = META_GR_CLAIMANT;
+        } else if (!in_maint && C.sm.set.failover == META_FAILOVER_LEASE) {
+            uint64_t lh = heard_ns(v->leader, now);
+            const struct meta_member *lm = meta_member(&C.sm, v->leader);
+            if (!lm || lm->state == META_OUT || lm->state == META_DESTROYED ||
+                (lh == 0 && since(now, C.leader_since) >= lease_ns) ||
+                (lh > 0 && since(now, lh) >= lease_ns)) {
+                reason = META_GR_UNHEARD;
+            } else if (owner_fault && fsince && *fsince > 0 && since(now, *fsince) >= local_fault_ns) {
+                reason = META_GR_DOMAIN;
+            }
+        }
+        if (reason == META_GR_NONE)
+            continue;
+
+        uint32_t pick = 0;
+        for (int pass = 0; pass < 2 && !pick; pass++) {
+            for (uint32_t k = 0; k < v->nrep; k++) {
+                uint32_t cid = v->rep[k].node;
+                if (!same_ok && cid == v->leader)
+                    continue;
+                if (pass == 0 && v->rep[k].claim_blocked)
+                    continue;
+                const struct meta_member *cm = meta_member(&C.sm, cid);
+                if (!cm || cm->state != META_UP)
+                    continue;
+                if (cid != C.id && !heard_fresh(cid, now))
+                    continue;
+                if (sh_member_dom_fault(cid, v->number, dkey, v->st.path))
+                    continue;
+                pick = cid;
+                break;
+            }
+        }
+        if (!pick)
+            continue;
+
+        uint64_t next_ep = (pick == v->leader) ? v->epoch + 1 : v->epoch + 2;
+        if (v->highest_seen >= next_ep)
+            next_ep = v->highest_seen + 1;
+        if (next_ep + 1 >= META_EPOCH_LIMIT)
+            continue;
+
+        struct meta_grant g = {0};
+        g.number = v->number;
+        g.epoch = v->epoch;
+        g.isr_version = v->isr_version;
+        g.new_epoch = next_ep;
+        g.reason = reason;
+        g.leader = pick;
+        g.pos = v->pos;
+        const struct heard *oh = heard_get(v->leader);
+        if (oh) {
+            for (uint32_t j = 0; j < oh->nvols; j++) {
+                if (oh->vols[j].v.volume == v->number) {
+                    if (oh->vols[j].v.wal_seg > g.pos.wal_seg ||
+                        (oh->vols[j].v.wal_seg == g.pos.wal_seg && oh->vols[j].v.wal_off > g.pos.wal_off)) {
+                        g.pos.wal_seg = oh->vols[j].v.wal_seg;
+                        g.pos.wal_off = oh->vols[j].v.wal_off;
+                    }
+                    if (oh->vols[j].v.series_len > g.pos.series_len)
+                        g.pos.series_len = oh->vols[j].v.series_len;
+                    if (oh->vols[j].v.states_len > g.pos.states_len)
+                        g.pos.states_len = oh->vols[j].v.states_len;
+                    break;
+                }
+            }
+        }
+        struct meta_entry e;
+        meta_entry_init(&e);
+        meta_op_volume_leader(&e, &g);
+        if (propose(&e, 0, 0, 0) == ISO_OK) {
+            say("shared failover: volume %" PRIu32 " granted to node %" PRIu32 " at epoch %" PRIu64 " (reason %u)",
+                v->number, pick, next_ep, (unsigned)reason);
+            int updated = 0;
+            for (uint32_t j = 0; j < g_sh_nlast_grant; j++) {
+                if (g_sh_last_grant_vol[j] == v->number) {
+                    g_sh_last_grant_ns[j] = now;
+                    updated = 1;
+                    break;
+                }
+            }
+            if (!updated && g_sh_nlast_grant < CLUSTER_REPORT_VOLS) {
+                g_sh_last_grant_vol[g_sh_nlast_grant] = v->number;
+                g_sh_last_grant_ns[g_sh_nlast_grant++] = now;
+            }
+            proposed_this_tick++;
+        }
+    }
+}
+
 /* Pushes this server's replicated volume records to the volume manager whenever the metadata copy moved. */
 static void vol_watch_duty(void)
 {
@@ -11661,6 +12302,11 @@ static struct promo *promo_find(uint32_t vol)
 
 static void volmsg_in(uint32_t from, const struct cluster_vmsg *m)
 {
+    if (m->kind == CL_VMSG_SH_ACK_DIV) {
+        if (g_sh_ack_div_fn)
+            g_sh_ack_div_fn(m->volume);
+        return;
+    }
     if (!C.r || raft_get_role(C.r) != RAFT_LEADER)
         return;
     if (m->kind == CL_VMSG_READY) {
@@ -11674,6 +12320,36 @@ static void volmsg_in(uint32_t from, const struct cluster_vmsg *m)
     }
     if (m->kind == CL_VMSG_RESTORE_DONE) {
         restore_on_vmsg(from, m);
+        return;
+    }
+    if (m->kind >= CL_VMSG_SH_SELF && m->kind <= CL_VMSG_SH_DROP) {
+        if (!cl_leading() || C.sm.mode != META_MODE_SHARED)
+            return;
+        const struct meta_volume *v = meta_volume(&C.sm, m->volume);
+        if (!v || v->kind != META_VOL_SHARED)
+            return;
+        struct meta_entry e;
+        meta_entry_init(&e);
+        if (m->kind == CL_VMSG_SH_SELF) {
+            if (v->leader == from && v->epoch + 1 == m->epoch)
+                meta_op_volume_self(&e, m->volume, from, m->epoch);
+        } else if (m->kind == CL_VMSG_SH_CLAIM_REFUSED) {
+            if (v->epoch == m->epoch && m->last_epoch > v->highest_seen)
+                meta_op_claim_refused(&e, m->volume, m->epoch, m->last_epoch);
+        } else if (m->kind == CL_VMSG_SH_CLAIM_FAILED) {
+            if (v->epoch == m->epoch)
+                meta_op_claim_failed(&e, m->volume, m->epoch, (uint8_t)m->rid);
+        } else if (m->kind == CL_VMSG_SH_RESERVE) {
+            if (v->leader == from && v->epoch == m->epoch)
+                meta_op_volume_reserve(&e, m->volume, m->epoch, (uint32_t)m->durable, (uint32_t)m->last_epoch, &v->pos);
+        } else if (m->kind == CL_VMSG_SH_DROP) {
+            if (v->leader == from && v->epoch == m->epoch)
+                meta_op_volume_drop(&e, m->volume, m->epoch, m->durable, (int64_t)m->last_epoch);
+        }
+        if (e.nops > 0)
+            (void)propose(&e, 0, 0, 0);
+        else
+            meta_entry_free(&e);
         return;
     }
     if (m->kind == CL_VMSG_RESIGN) {
@@ -13344,6 +14020,7 @@ static void leader_duties(uint64_t now)
     refresh_disk_usage_totals();
     propose_isr(now);
     promote_duty(now);
+    shared_failover_duty(now);
     ctr_duty(now); /* R4: transfers, moves (cluster_int.h; each checks cl_leading itself) */
     cmove_duty(now);
     credund_duty(now); /* R10 (r10-driver): redundancy conversion state machine */
@@ -13541,8 +14218,10 @@ static void *cluster_main(void *arg)
         if (C.sm.applied != C.uw_seen &&
             (C.push_every_apply || atomic_load_explicit(&g_uw_want, memory_order_relaxed) > C.uw_at))
             users_push();
-        if (C.push_every_apply) /* tests: the 100 ms duty falls into this pass, wherever a replay stands */
+        if (C.push_every_apply) { /* tests: the 100 ms duty falls into this pass, wherever a replay stands */
             vol_watch_duty();
+            shared_watch_duty();
+        }
         if (atomic_exchange_explicit(&C.gasp_req, 0, memory_order_acq_rel))
             send_failstop_beat(now);
         if (C.gasp_wait_ns && now >= C.gasp_wait_deadline)
@@ -13559,6 +14238,7 @@ static void *cluster_main(void *arg)
             leader_duties(now);
             watch_duty(now);
             vol_watch_duty();
+            shared_watch_duty();
             settings_watch_duty();
             users_duty(now);
             seeds_refresh(now);
@@ -13753,6 +14433,10 @@ int cluster_start(const struct cluster_cfg *cfg)
     C.no_vote = cfg->no_vote != 0;
     C.loop_gated = cfg->loop_gated != 0;
     C.rb_off = cfg->read_barrier_off != 0;
+    g_shwatch_applied = UINT64_MAX;
+    g_shwatch_pushed_stale = -1;
+    g_sh_nlast_grant = 0;
+    g_sh_nfault_vol = 0;
     C.peer_tls_srv = cfg->peer_tls_srv;
     C.peer_tls_cli = cfg->peer_tls_cli;
     if (cfg->peer_tls_cli)

@@ -73,6 +73,7 @@
 
 #include "internal.h"
 #include "ondisk.h"
+#include "shlock.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -884,6 +885,13 @@ static int ret_open_locked(eng *db)
     int fd = openat(db->dirfd, RET_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0)
         return TSDB_ERR_IO;
+    if (atomic_load_explicit(&db->shlock, memory_order_acquire) != NULL) {
+        int lrc = shlock_ofd_lock_fd(fd);
+        if (lrc != 0) {
+            close(fd);
+            return lrc;
+        }
+    }
     db->ret_fd = fd;
     /* The file's name must be durable before a record in it is acknowledged. The directory is shared with every
      * other group-committed fsync of the engine, and the kernel reports a failed one once: a raw fsync here could

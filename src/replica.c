@@ -4975,7 +4975,8 @@ int jr_precommit(eng *db, size_t n)
 
 void jr_commit(eng *db, enum jr_kind kind, const void *arg)
 {
-    (void)arg;
+    if (atomic_load_explicit(&db->shlock, memory_order_acquire) != NULL)
+        shlock_jr_commit_hook(db, kind, arg);
     struct rstate *rs = db->lrs;
     if (kind != JR_COMMIT || !eng_jr(db) || !rs || !lead_pos)
         return;

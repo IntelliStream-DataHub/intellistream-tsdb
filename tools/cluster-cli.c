@@ -220,10 +220,10 @@ static const char cl_help[] =
     "    --voter-replace-s S     a voter down this long is replaced by another member [600]\n"
     "    --voters N              the most voters the group has (an even number counts as one less) [5]\n"
     "    --volumes-per-server N  volumes led per server at init [16] (stored, not acted on yet)\n"
-    "    --mode replicated|shared    shared-nothing copies, or shared (NFS) volumes [replicated] (shared: not built)\n"
-    "    --failover lease|attested|bmc   how a dead owner is replaced in shared mode [lease] (shared: not built)\n"
-    "    --read-barrier on|off   owners answer reads only behind a fenced write [on] (stored, not acted on yet)\n"
-    "    --lease-s S             the lease of a shared volume [10] (stored, not acted on yet)\n"
+    "    --mode replicated|shared    shared-nothing copies, or shared (NFS) volumes [replicated]\n"
+    "    --failover lease|attested|bmc   how a dead owner is replaced in shared mode [lease]\n"
+    "    --read-barrier on|off   owners answer reads only behind a fenced write [on]\n"
+    "    --lease-s S             the lease of a shared volume [10]\n"
     "    --lease-ms MS           a replicated volume's leader read lease [2000]\n"
     "    --drift-ppm N           the clock drift every lease allows for [500]\n"
     "    --unanswered-ms MS      a copy kept in sync without answering a promotion is dropped after this [1000]\n"
@@ -3102,9 +3102,14 @@ struct cl_ctx {
     /* volume add */
     uint32_t replicas;
     uint32_t ec_k, ec_m;
+    const char *sh_path;
+    const char *sh_export;
+    const char *sh_fstype;
+    const char *sh_group;
 
     /* volume move / volume redundancy / node hold / node drain / node replace */
-    uint32_t mv_from, mv_to, mv_flags, mv_pos;
+    uint32_t mv_from, mv_to, mv_flags, mv_pos, mv_dead;
+    const char *mv_who;
     int have_pos;
     uint32_t red_flags;
     uint32_t hold_for_s, hold_flags, drain_flags, repl_flags;
@@ -3352,9 +3357,29 @@ static int parse_flag_volume_add(struct cl_ctx *ctx, int argc, char **argv, int 
     int i = *idx;
     if (i + 1 >= argc)
         return 0;
-    if (!strcmp(argv[i], "--replicas")) {
+    if (!strcmp(argv[i], "--replicas") || !strcmp(argv[i], "--candidates")) {
         if (num(argv[i], argv[i + 1], &ctx->replicas) != 0)
             return -1;
+        *idx = i + 1;
+        return 1;
+    }
+    if (!strcmp(argv[i], "--shared")) {
+        ctx->sh_path = argv[i + 1];
+        *idx = i + 1;
+        return 1;
+    }
+    if (!strcmp(argv[i], "--export")) {
+        ctx->sh_export = argv[i + 1];
+        *idx = i + 1;
+        return 1;
+    }
+    if (!strcmp(argv[i], "--fstype")) {
+        ctx->sh_fstype = argv[i + 1];
+        *idx = i + 1;
+        return 1;
+    }
+    if (!strcmp(argv[i], "--group")) {
+        ctx->sh_group = argv[i + 1];
         *idx = i + 1;
         return 1;
     }
@@ -3418,9 +3443,15 @@ static int parse_flag_volume_move(struct cl_ctx *ctx, int argc, char **argv, int
         *idx = i + 1;
         return 1;
     }
-    if ((!strcmp(argv[i], "--from") || !strcmp(argv[i], "--to")) && i + 1 < argc) {
-        if (num(argv[i], argv[i + 1], !strcmp(argv[i], "--from") ? &ctx->mv_from : &ctx->mv_to) != 0)
+    if ((!strcmp(argv[i], "--from") || !strcmp(argv[i], "--to") || !strcmp(argv[i], "--dead")) && i + 1 < argc) {
+        uint32_t *dst = !strcmp(argv[i], "--from") ? &ctx->mv_from : !strcmp(argv[i], "--to") ? &ctx->mv_to : &ctx->mv_dead;
+        if (num(argv[i], argv[i + 1], dst) != 0)
             return -1;
+        *idx = i + 1;
+        return 1;
+    }
+    if (!strcmp(argv[i], "--who") && i + 1 < argc) {
+        ctx->mv_who = argv[i + 1];
         *idx = i + 1;
         return 1;
     }
@@ -3644,13 +3675,30 @@ static int enc_node_replace(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t
 
 static int enc_volume_add(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
 {
-    (void)cap;
     ctx->peer = ctx->pos[0];
     const char *vname = ctx->pos[1];
     size_t n = strlen(vname);
     if (n == 0 || n >= META_NAME_MAX) {
         fprintf(stderr, "tsdb cluster: %s: a volume name is 1 to %d bytes\n", vname, META_NAME_MAX - 1);
         return 2;
+    }
+    if (ctx->sh_path) {
+        if (ctx->ec_k) {
+            fprintf(stderr, "tsdb cluster volume add: --shared cannot be combined with --redundancy ec=...\n");
+            return 2;
+        }
+        if (ctx->sh_path[0] != '/') {
+            fprintf(stderr, "tsdb cluster volume add: --shared path must be absolute\n");
+            return 2;
+        }
+        ctx->op = CLUSTER_OP_VOLUME_ADD_SHARED;
+        *req_len = cluster_volume_add_shared_encode(vname, ctx->replicas, ctx->sh_path, ctx->sh_export, ctx->sh_fstype,
+                                                    ctx->sh_group, req, cap);
+        if (*req_len == 0) {
+            fprintf(stderr, "tsdb cluster volume add: shared storage parameters too long\n");
+            return 2;
+        }
+        return 0;
     }
     ctx->op = ctx->ec_k ? CLUSTER_OP_VOLUME_ADD_EC : CLUSTER_OP_VOLUME_ADD;
     *req_len = ctx->ec_k ? cluster_volume_add_ec_encode(vname, ctx->replicas, (uint8_t)ctx->ec_k, (uint8_t)ctx->ec_m, req)
@@ -3859,11 +3907,27 @@ static int enc_vol_node(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *re
 
 static int enc_volume_move(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
 {
-    (void)cap;
     ctx->peer = ctx->pos[0];
     uint32_t vol = 0;
     if (num("VOLUME", ctx->pos[1], &vol) != 0)
         return 2;
+    /* SHOULD-FIX 4: allow both `volume move PEER VOL NODE [--dead OLD]` AND `volume move PEER VOL --to NODE`
+     * (without --log/--from/--pos) for shared-mode planned/attested moves. */
+    if (ctx->mv_dead ||
+        ((ctx->npos == 3 || ctx->mv_to) && !ctx->have_pos && !ctx->mv_flags && !ctx->mv_from)) {
+        uint32_t target = ctx->mv_to;
+        if (!target && ctx->npos == 3 && num("NODE", ctx->pos[2], &target) != 0)
+            return 2;
+        if (!target) {
+            fprintf(stderr, "tsdb cluster volume move: target NODE is required\n");
+            return 2;
+        }
+        ctx->op = CLUSTER_OP_VOLUME_MOVE_SHARED;
+        *req_len = cluster_volume_move_shared_encode(vol, target, ctx->mv_dead, ctx->mv_who, req, cap);
+        if (*req_len == 0)
+            return 2;
+        return 0;
+    }
     if (ctx->have_pos) {
         if (ctx->mv_flags || ctx->mv_from || !ctx->mv_to) {
             fprintf(stderr, "tsdb cluster volume move --pos: --pos P and --to NODE are required (no --log/--from)\n");
@@ -3882,6 +3946,165 @@ static int enc_volume_move(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t 
         return 2;
     }
     *req_len = cluster_volume_move_encode(vol, ctx->mv_from, ctx->mv_to, ctx->mv_flags, req);
+    return 0;
+}
+
+static int enc_domain_maint(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    ctx->peer = ctx->pos[0];
+    const char *dom = ctx->pos[1];
+    const char *mode = ctx->pos[2];
+    uint8_t st;
+    if (!strcmp(mode, "on"))
+        st = META_DOM_MAINTENANCE;
+    else if (!strcmp(mode, "off"))
+        st = META_DOM_NORMAL;
+    else {
+        fprintf(stderr, "tsdb cluster domain maint: expected 'on' or 'off', got '%s'\n", mode);
+        return 2;
+    }
+    *req_len = cluster_domain_state_encode(dom, st, req, cap);
+    return *req_len ? 0 : 2;
+}
+
+static int enc_domain_rolled_back(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    ctx->peer = ctx->pos[0];
+    *req_len = cluster_domain_state_encode(ctx->pos[1], META_DOM_ROLLED_BACK, req, cap);
+    return *req_len ? 0 : 2;
+}
+
+static int enc_volume_relocate(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    ctx->peer = ctx->pos[0];
+    uint32_t vol = 0;
+    if (num("VOLUME", ctx->pos[1], &vol) != 0)
+        return 2;
+    *req_len = cluster_volume_relocate_encode(vol, ctx->pos[2], req, cap);
+    return *req_len ? 0 : 2;
+}
+
+static int enc_volume_ack_div(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    (void)cap;
+    ctx->peer = ctx->pos[0];
+    uint32_t vol = 0;
+    if (num("VOLUME", ctx->pos[1], &vol) != 0)
+        return 2;
+    *req_len = cluster_volume_ack_div_encode(vol, req);
+    return 0;
+}
+
+static int enc_adopt(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    (void)req;
+    (void)cap;
+    (void)req_len;
+    const char *peer = ctx->pos[0];
+    const char *root = ctx->pos[1];
+    char vfile[4096];
+    snprintf(vfile, sizeof vfile, "%s/VOLUMES", root);
+    FILE *f = fopen(vfile, "r");
+    if (!f) {
+        fprintf(stderr, "tsdb cluster adopt: cannot open %s: %s\n", vfile, strerror(errno));
+        return 1;
+    }
+    char sfile[4096];
+    snprintf(sfile, sizeof sfile, "%s/SERIES", root);
+    struct stat sst;
+    if (stat(sfile, &sst) == 0 && sst.st_size > 0) {
+        fprintf(stderr, "tsdb cluster adopt: %s holds root series; migrate volume 0 first before adopting\n", root);
+        fclose(f);
+        return 1;
+    }
+    char line[4096];
+    int adopted = 0;
+    uint32_t line_idx = 0;
+    while (fgets(line, sizeof line, f)) {
+        size_t ll = strlen(line);
+        while (ll && (line[ll - 1] == '\n' || line[ll - 1] == '\r'))
+            line[--ll] = '\0';
+        if (!ll)
+            continue;
+        /* MUST-FIX 6: real VOLUMES format is "%08x %s\n" (src/volumes.c:1030), space-delimited;
+         * also tolerate tab-delimited lines. Volume 1 is the first entry in VOLUMES (volume 0 is root). */
+        char *sep = strchr(line, ' ');
+        if (!sep)
+            sep = strchr(line, '\t');
+        if (!sep || sep[1] != '/')
+            continue;
+        line_idx++;
+        const char *vpath = sep + 1;
+        /* Read volume=N from <vpath>/META if present so series IDs stay valid; fallback to line_idx. */
+        uint32_t want_num = line_idx;
+        char mpath[4096];
+        snprintf(mpath, sizeof mpath, "%s/META", vpath);
+        FILE *mf = fopen(mpath, "r");
+        if (mf) {
+            char ml[256];
+            while (fgets(ml, sizeof ml, mf)) {
+                if (strncmp(ml, "volume=", 7) == 0) {
+                    unsigned long mv = strtoul(ml + 7, NULL, 10);
+                    if (mv > 0 && mv <= META_VOLUME_MAX)
+                        want_num = (uint32_t)mv;
+                }
+            }
+            fclose(mf);
+        }
+        const char *base = strrchr(vpath, '/');
+        const char *vname = (base && base[1]) ? base + 1 : "vol";
+        char exp_buf[META_PATH_MAX];
+        if (ctx->sh_export && ctx->sh_export[0])
+            snprintf(exp_buf, sizeof exp_buf, "%s", ctx->sh_export);
+        else
+            snprintf(exp_buf, sizeof exp_buf, "adopted:%s", vpath);
+        uint8_t body[2048];
+        size_t blen = cluster_volume_add_shared_encode_num(vname, ctx->replicas, vpath, exp_buf,
+                                                           ctx->sh_fstype ? ctx->sh_fstype : "nfs4",
+                                                           ctx->sh_group ? ctx->sh_group : "", want_num, body,
+                                                           sizeof body);
+        if (!blen)
+            continue;
+        char err[512];
+        int rc = 0;
+        uint8_t *rep = NULL;
+        size_t rlen = 0;
+        char cur[META_ADDR_MAX + 1];
+        snprintf(cur, sizeof cur, "%s", peer);
+        for (int tries = 0; tries < 3; tries++) {
+            int arc = cluster_admin(cur, ctx->secret, ctx->slen, CLUSTER_OP_VOLUME_ADD_SHARED, body, blen, 30000, &rc,
+                                    &rep, &rlen, err, sizeof err);
+            if (arc != 0) {
+                fprintf(stderr, "tsdb cluster adopt: %s: %s\n", vpath, err);
+                fclose(f);
+                return 1;
+            }
+            if (rc == CLUSTER_ERR_NOTLEADER && rlen > 0 && rlen < sizeof cur) {
+                memcpy(cur, rep, rlen);
+                cur[rlen] = '\0';
+                free(rep);
+                rep = NULL;
+                continue;
+            }
+            break;
+        }
+        if (rc != 0) {
+            fprintf(stderr, "tsdb cluster adopt: %s: %s%s%.*s\n", vpath, cluster_strerror(rc), rlen ? ": " : "",
+                    (int)rlen, rep ? (const char *)rep : "");
+            free(rep);
+            fclose(f);
+            return 1;
+        }
+        uint32_t vnum = 0;
+        if (rlen >= 4)
+            vnum = (uint32_t)rep[0] | ((uint32_t)rep[1] << 8) | ((uint32_t)rep[2] << 16) | ((uint32_t)rep[3] << 24);
+        free(rep);
+        printf("adopted volume %u (%s) at %s\n", vnum, vname, vpath);
+        adopted++;
+    }
+    fclose(f);
+    if (adopted == 0)
+        printf("no volumes listed in %s\n", vfile);
     return 0;
 }
 
@@ -7490,8 +7713,28 @@ static const struct cl_verb cl_verbs[] = {
      * so 90 s covers the longest setting (30 s would be too short). */
     {{"volume", "transfer", NULL}, 2, 3, 3, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_VOLUME_TRANSFER, 90000, NULL, enc_vol_node,
      prt_text_reply, help_volume_transfer},
-    {{"volume", "move", NULL}, 2, 2, 2, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_VOLUME_MOVE, 30000, parse_flag_volume_move,
+    {{"volume", "move", NULL}, 2, 2, 3, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_VOLUME_MOVE, 30000, parse_flag_volume_move,
      enc_volume_move, prt_text_reply, help_volume_move},
+    {{"volume", "relocate", NULL}, 2, 3, 3, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_VOLUME_RELOCATE, 30000, NULL,
+     enc_volume_relocate, prt_text_reply,
+     "Usage: tsdb cluster volume relocate PEER VOLUME EXPORT --secret-file FILE\n"
+     "Update the NFS export record of shared-mode volume VOLUME.\n"},
+    {{"volume", "ack-divergence", NULL}, 2, 2, 2, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_VOLUME_ACK_DIVERGENCE, 30000, NULL,
+     enc_volume_ack_div, prt_text_reply,
+     "Usage: tsdb cluster volume ack-divergence PEER VOLUME --secret-file FILE\n"
+     "Acknowledge and clear DIVERGED state on shared-mode volume VOLUME.\n"},
+    {{"domain", "maint", NULL}, 2, 3, 3, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_DOMAIN_STATE, 30000, NULL, enc_domain_maint,
+     prt_text_reply,
+     "Usage: tsdb cluster domain maint PEER DOMAIN on|off --secret-file FILE\n"
+     "Toggle MAINTENANCE mode on shared-mode storage domain DOMAIN.\n"},
+    {{"domain", "rolled-back", NULL}, 2, 2, 2, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_DOMAIN_STATE, 30000, NULL,
+     enc_domain_rolled_back, prt_text_reply,
+     "Usage: tsdb cluster domain rolled-back PEER DOMAIN --secret-file FILE\n"
+     "Mark shared-mode storage domain DOMAIN as rolled back (sets its volumes DIVERGED).\n"},
+    {{"adopt", NULL, NULL}, 1, 2, 2, CL_VF_LOCAL | CL_VF_SECRET_IN_ENCODE, 0, 30000, parse_flag_volume_add, enc_adopt,
+     NULL,
+     "Usage: tsdb cluster adopt PEER ROOT [--candidates N] --secret-file FILE\n"
+     "Adopt volumes listed in ROOT/VOLUMES into a shared-mode cluster.\n"},
     {{"volume", "redundancy", NULL}, 2, 2, 3, CL_VF_PRINT_ERR_BODY | CL_VF_SECRET_IN_ENCODE,
      CLUSTER_OP_VOLUME_REDUNDANCY, 30000, parse_flag_volume_redundancy, enc_volume_redundancy, prt_text_reply,
      help_volume_redundancy},
@@ -7690,7 +7933,7 @@ static int cluster_cli_run(int argc, char **argv)
     for (int i = arg_start; i < argc; i++) {
         if (i == skip_idx)
             continue;
-        if (!(v->flags & CL_VF_LOCAL) && !strcmp(argv[i], "--secret-file")) {
+        if ((!(v->flags & CL_VF_LOCAL) || (v->flags & CL_VF_SECRET_IN_ENCODE)) && !strcmp(argv[i], "--secret-file")) {
             if (i + 1 >= argc)
                 return cl_usage();
             ctx.secret_file = argv[++i];
@@ -7713,8 +7956,22 @@ static int cluster_cli_run(int argc, char **argv)
     if (ctx.npos < v->min_args || (v->max_args >= 0 && ctx.npos > v->max_args))
         return cl_usage();
 
-    if (v->flags & CL_VF_LOCAL)
+    if (v->flags & CL_VF_LOCAL) {
+        if (v->flags & CL_VF_SECRET_IN_ENCODE) {
+            if (!ctx.secret_file) {
+                fprintf(stderr, "tsdb cluster: --secret-file is required (the cluster's secret, as tsdbd's "
+                                "--cluster-secret-file)\n");
+                return 2;
+            }
+            char serr[1024];
+            if (cluster_read_secret(ctx.secret_file, ctx.secret, sizeof ctx.secret, &ctx.slen, serr, sizeof serr) !=
+                0) {
+                fprintf(stderr, "tsdb cluster: %s\n", serr);
+                return 1;
+            }
+        }
         return v->encode(&ctx, NULL, 0, NULL);
+    }
 
     if (!ctx.secret_file) {
         fprintf(stderr, "tsdb cluster: --secret-file is required (the cluster's secret, as tsdbd's "

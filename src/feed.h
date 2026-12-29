@@ -85,6 +85,7 @@ enum {
     META_REQ_LOSSY = 32,
     META_REQ_LOSSYFILTER = 64,
     META_REQ_FEEDLOG = 128,
+    META_REQ_NFSHA = 256,
 };
 /* "feedlog" (F2, feedlog.c): the feed's log holds direct commits, drops and retention changes too, and an insert's
  * intent may be version 6, which 0.13.0 would take for a torn one and roll back. Written and removed together with
@@ -111,6 +112,13 @@ size_t meta_requires_write(unsigned feats, const char *unknown, char *out, size_
  * open is refused (TSDB_ERR_INVALID) with a line naming the word. */
 void meta_cluster_open_allow(bool on);
 bool meta_cluster_open_allowed(void);
+/* Shared NFS mode leave to open a requires=nfs-ha directory after shlock already holds F_OFD_SETLK on LOCK,
+ * plus optional grant handed to eng_open_sched so eng_shlock_attach runs before any background thread starts. */
+struct shlock_grant;
+void meta_nfsha_open_allow(bool on);
+bool meta_nfsha_open_allowed(void);
+void meta_nfsha_open_grant(struct shlock_grant *g);
+struct shlock_grant *meta_nfsha_open_grant_get(void);
 
 /* The files. Each returns 0 or a TSDB_ERR_*; NOTFOUND: no file; CORRUPT: a file that does not check. */
 int feed_cfg_read(int dirfd, feed_cfg *c);

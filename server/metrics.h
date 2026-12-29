@@ -126,6 +126,16 @@ typedef struct metrics_tier {
     uint8_t *vol_full; /* malloc'ed by cfg.tier callback (length nvols), freed by metrics.c */
 } metrics_tier;
 
+/* storage domain health metrics (N1, docs/ha.md §15.2; omitted when no storage domains are configured) */
+#define METRICS_STORAGE_DOMAINS_MAX 64
+typedef struct metrics_storage_domain {
+    char name[256];
+    int state; /* TSDB_DOM_UP=0, DEGRADED=1, DOWN=2, RECOVERING=3 */
+    bool full;
+    uint64_t probes_ok, probes_err, outages;
+    int64_t read_ms, write_ms, stuck_ms;
+} metrics_storage_domain;
+
 struct creport_snap;
 struct tsdb_tls_ctx;
 
@@ -159,6 +169,8 @@ typedef struct metrics_cfg {
     void (*cluster_snap_free)(struct creport_snap *snap);
     /* single-server tier metrics (R15 r15-full); NULL when no tier is configured (standalone output unchanged) */
     bool (*tier)(metrics_tier *out);
+    /* storage domain health snapshot (N1, server/domains.h); NULL or returns 0 when no domains configured */
+    size_t (*storage_domains)(metrics_storage_domain *out, size_t cap);
     /* single-page cluster & disk health UI (--metrics-ui; gateway cluster nodes only; NULL: disabled -> 404) */
     const char *ui_html;
     size_t ui_html_len;

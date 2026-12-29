@@ -706,6 +706,18 @@ static __thread bool cluster_open_ok;
 void meta_cluster_open_allow(bool on) { cluster_open_ok = on; }
 bool meta_cluster_open_allowed(void) { return cluster_open_ok; }
 
+static __thread bool nfsha_open_ok;
+static __thread struct shlock_grant *nfsha_open_g;
+void meta_nfsha_open_allow(bool on)
+{
+    nfsha_open_ok = on;
+    if (!on)
+        nfsha_open_g = NULL;
+}
+bool meta_nfsha_open_allowed(void) { return nfsha_open_ok; }
+void meta_nfsha_open_grant(struct shlock_grant *g) { nfsha_open_g = g; }
+struct shlock_grant *meta_nfsha_open_grant_get(void) { return nfsha_open_g; }
+
 void meta_requires_parse(const char *txt, unsigned *feats, char *unknown, size_t cap)
 {
     if (feats)
@@ -729,6 +741,7 @@ void meta_requires_parse(const char *txt, unsigned *feats, char *unknown, size_t
                            : wl == 5 && strncmp(w, "lossy", 5) == 0        ? META_REQ_LOSSY
                            : wl == 11 && strncmp(w, "lossyfilter", 11) == 0 ? META_REQ_LOSSYFILTER
                            : wl == 7 && strncmp(w, "feedlog", 7) == 0       ? META_REQ_FEEDLOG
+                           : wl == 6 && strncmp(w, "nfs-ha", 6) == 0        ? META_REQ_NFSHA
                                                                             : 0;
             if (bit) {
                 if (feats)
@@ -748,7 +761,7 @@ void meta_requires_parse(const char *txt, unsigned *feats, char *unknown, size_t
 static const struct { unsigned bit; const char *w; } meta_req_words[] = {
     {META_REQ_FEED, "feed"},   {META_REQ_CLUSTER, "cluster"}, {META_REQ_REPLICA, "replica"},
     {META_REQ_TIER, "tier"},   {META_REQ_EC, "ec"},           {META_REQ_LOSSY, "lossy"},
-    {META_REQ_LOSSYFILTER, "lossyfilter"}, {META_REQ_FEEDLOG, "feedlog"}};
+    {META_REQ_LOSSYFILTER, "lossyfilter"}, {META_REQ_FEEDLOG, "feedlog"}, {META_REQ_NFSHA, "nfs-ha"}};
 
 size_t meta_requires_write(unsigned feats, const char *unknown, char *out, size_t cap)
 {

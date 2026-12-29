@@ -26,6 +26,8 @@
 #ifndef TSDBD_DOMAINS_H
 #define TSDBD_DOMAINS_H
 
+#include "../src/shlock.h"
+
 #define DOM_CAP 4            /* requests inside one domain volume at a time */
 #define DOM_VOL_LIMIT 65536u /* covers all volume numbers 0..65535 (META_VOLUME_MAX = 65534) */
 #define DOM_CHUNK_SHIFT 8u
@@ -53,12 +55,12 @@ typedef struct dom_disk_state {
 
 static struct {
     tsdb *db;
-    tsdb_health *health;
+    _Atomic(tsdb_health *) health;
     struct tier *tier; /* refcounted active single-server tier (for --health-domain store mapping and STATUS) */
     int nstores;
     int store_dom[DOM_MAX_STORES]; /* domain index covering tier store i, or -1 */
     char prefix[DOM_MAX][PATH_MAX];
-    int ndoms;
+    union { atomic_int ndoms; uint64_t ndoms_word_; };
     atomic_bool nonup[DOM_MAX];
     _Atomic(dom_vol *) chunks[DOM_VOL_CHUNKS]; /* 2-level lazily allocated chunk table: O(1) lock-free reads, stable ptrs */
     pthread_mutex_t mu; /* guards inflight and counted of every volume and any_*; a leaf */
@@ -121,6 +123,16 @@ static inline bool dom_vol_recovering(size_t v)
 {
     dom_vol *dv = dom_vol_get(v);
     return dv && atomic_load(&dv->recovering);
+}
+
+/* Clears the in-memory outage-reopen diverged flag on volume v (for operator ack-divergence). */
+static void dom_clear_diverged(size_t v)
+{
+    dom_vol *dv = dom_vol_get(v);
+    if (dv) {
+        atomic_store(&dv->diverged, false);
+        atomic_store(&dv->div_logged, 0);
+    }
 }
 
 /* The one answer to "is volume v DIVERGED" (r8i, D8): the engine's durable flag (the DIVERGED file, src/ecdiverge.h:
@@ -584,10 +596,14 @@ static void dom_on_change(void *ctx, int d, int old_state, int new_state)
         }
     }
     if (new_state == TSDB_DOM_DOWN) {
-        size_t n = tsdb_volume_count(dom.db);
-        for (size_t v = 1; v < n && v < DOM_VOL_LIMIT; v++)
-            if (dom_of(v) == d)
-                dom_recover(v); /* quiesces at once; the thread waits for RECOVERING */
+        /* MUST-FIX 5: in cluster/shared mode, shvol_main owns M17 FENCED -> cold reopen at E+1;
+         * never spawn single-server dom_recover_main threads that collide with shvol/cvol! */
+        if (!cvol_active() && !shvol_active()) {
+            size_t n = tsdb_volume_count(dom.db);
+            for (size_t v = 1; v < n && v < DOM_VOL_LIMIT; v++)
+                if (dom_of(v) == d)
+                    dom_recover(v); /* quiesces at once; the thread waits for RECOVERING */
+        }
         /* R15 D8: a --health-domain over a tier store drives the store DOWN without quiescing any volume. */
         int ns = 0;
         struct tier *t = dom_tier_ref(&ns);
@@ -635,13 +651,20 @@ static void dom_test_options(tsdb_health_options *o)
 #endif
 }
 
-/* Registers the prefixes and starts the monitor. Returns 0, or -1 with a message. */
+static int dom_discover_nfs_mount(const char *path, const char *mountinfo_path, char *out, size_t outcap)
+{
+    return shlock_discover_nfs_mount(path, mountinfo_path, out, outcap);
+}
+
+/* Registers the prefixes (plus auto-discovered NFS mounts for non-root volumes) and starts the monitor.
+ * Returns 0, or -1 with a message. */
 static int dom_init(tsdb *db, char *const *prefixes, int n, void (*waits)(int))
 {
     dom.db = db;
     dom.waits = waits;
     dom.tier = NULL;
     dom.nstores = 0;
+    dom.ndoms = 0;
     for (size_t c = 0; c < DOM_VOL_CHUNKS; c++) {
         dom_vol *ch = atomic_load_explicit(&dom.chunks[c], memory_order_acquire);
         if (ch) {
@@ -663,8 +686,6 @@ static int dom_init(tsdb *db, char *const *prefixes, int n, void (*waits)(int))
         int ns = tier_store_count(t);
         dom.nstores = ns > DOM_MAX_STORES ? DOM_MAX_STORES : ns;
     }
-    if (n == 0)
-        return 0;
     if (n > DOM_MAX) {
         fprintf(stderr, "tsdbd: at most %d --health-domain\n", DOM_MAX);
         tier_put(dom.tier);
@@ -672,6 +693,42 @@ static int dom_init(tsdb *db, char *const *prefixes, int n, void (*waits)(int))
         dom.nstores = 0;
         return -1;
     }
+    /* Resolve explicit prefixes first. */
+    for (int i = 0; i < n; i++) {
+        char *rp = realpath(prefixes[i], NULL);
+        if (!rp) {
+            fprintf(stderr, "tsdbd: --health-domain %s: %s\n", prefixes[i], strerror(errno));
+            tier_put(dom.tier);
+            dom.tier = NULL;
+            dom.nstores = 0;
+            dom.ndoms = 0;
+            return -1;
+        }
+        snprintf(dom.prefix[i], sizeof dom.prefix[i], "%s", rp);
+        free(rp);
+        dom.ndoms = i + 1;
+    }
+    /* Auto-discover NFS/NFSv4 mountpoints for non-root volumes not covered by explicit --health-domain flags. */
+    size_t nv = db ? tsdb_volume_count(db) : 0;
+    for (size_t v = 1; v < nv && dom.ndoms < DOM_MAX; v++) {
+        const char *vp = tsdb_volume_path(db, (uint32_t)v);
+        if (!vp || dom_match_path(vp) >= 0)
+            continue;
+        char mpt[PATH_MAX];
+        if (dom_discover_nfs_mount(vp, NULL, mpt, sizeof mpt)) {
+            int dup = 0;
+            for (int i = 0; i < dom.ndoms; i++)
+                if (strcmp(dom.prefix[i], mpt) == 0)
+                    dup = 1;
+            if (!dup) {
+                snprintf(dom.prefix[dom.ndoms], sizeof dom.prefix[dom.ndoms], "%s", mpt);
+                fprintf(stderr, "tsdbd: auto-discovered NFS storage domain %s (volume %zu)\n", mpt, v);
+                dom.ndoms++;
+            }
+        }
+    }
+    if (dom.ndoms == 0)
+        return 0;
     tsdb_health_options o;
     memset(&o, 0, sizeof o);
     o.on_change = dom_on_change;
@@ -682,20 +739,8 @@ static int dom_init(tsdb *db, char *const *prefixes, int n, void (*waits)(int))
         tier_put(dom.tier);
         dom.tier = NULL;
         dom.nstores = 0;
+        dom.ndoms = 0;
         return -1;
-    }
-    for (int i = 0; i < n; i++) {
-        char *rp = realpath(prefixes[i], NULL);
-        if (!rp) {
-            fprintf(stderr, "tsdbd: --health-domain %s: %s\n", prefixes[i], strerror(errno));
-            tier_put(dom.tier);
-            dom.tier = NULL;
-            dom.nstores = 0;
-            return -1;
-        }
-        snprintf(dom.prefix[i], sizeof dom.prefix[i], "%s", rp);
-        free(rp);
-        dom.ndoms = i + 1; /* before add_domain: a state change may call back at once */
     }
     /* Map tier stores before starting domain probes so the very first DOWN callback already sees store_dom[].
      * realpath() runs once at startup (consistent with tier_open, which already opened the stores). */
@@ -708,19 +753,81 @@ static int dom_init(tsdb *db, char *const *prefixes, int n, void (*waits)(int))
             dom.store_dom[s] = dom_match_path(rp);
         }
     }
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < dom.ndoms; i++) {
         if (tsdb_health_add_domain(dom.health, dom.prefix[i], dom.prefix[i]) != i) {
-            fprintf(stderr, "tsdbd: --health-domain %s: cannot probe it\n", prefixes[i]);
+            fprintf(stderr, "tsdbd: --health-domain %s: cannot probe it\n", dom.prefix[i]);
+            tsdb_health_close(dom.health);
+            dom.health = NULL;
             tier_put(dom.tier);
             dom.tier = NULL;
             dom.nstores = 0;
+            dom.ndoms = 0;
             return -1;
         }
     }
-    size_t nv = tsdb_volume_count(db);
     for (size_t v = 1; v < nv; v++)
         dom_of(v); /* decide now, while every path can be read */
     return 0;
+}
+
+/* Dynamically auto-discover and register an NFS/NFSv4 mountpoint for a shared cluster volume path
+ * that was added after dom_init() ran (MUST-FIX 5). Returns domain index >= 0 or -1. */
+static int dom_ensure_nfs_domain(const char *path)
+{
+    if (!path || path[0] != '/')
+        return -1;
+    int existing = dom_match_path(path);
+    if (existing >= 0)
+        return existing;
+    char mpt[PATH_MAX];
+    if (!dom_discover_nfs_mount(path, NULL, mpt, sizeof mpt))
+        return -1;
+    pthread_mutex_lock(&dom.mu);
+    existing = dom_match_path(path);
+    if (existing >= 0) {
+        pthread_mutex_unlock(&dom.mu);
+        return existing;
+    }
+    if (dom.ndoms >= DOM_MAX) {
+        pthread_mutex_unlock(&dom.mu);
+        return -1;
+    }
+    if (!dom.health) {
+        tsdb_health_options o;
+        memset(&o, 0, sizeof o);
+        o.on_change = dom_on_change;
+        dom_test_options(&o);
+        dom.health = tsdb_health_open(&o);
+        if (!dom.health) {
+            pthread_mutex_unlock(&dom.mu);
+            return -1;
+        }
+    }
+    int idx = atomic_load_explicit(&dom.ndoms, memory_order_relaxed);
+    snprintf(dom.prefix[idx], sizeof dom.prefix[idx], "%s", mpt);
+    /* Publish ndoms BEFORE starting the probe thread so an immediate dom_on_change() never sees d >= dom.ndoms. */
+    atomic_store_explicit(&dom.ndoms, idx + 1, memory_order_release);
+    if (tsdb_health_add_domain(dom.health, dom.prefix[idx], dom.prefix[idx]) != idx) {
+        atomic_store_explicit(&dom.ndoms, idx, memory_order_release);
+        dom.prefix[idx][0] = '\0';
+        pthread_mutex_unlock(&dom.mu);
+        fprintf(stderr, "tsdbd: auto-discovered NFS domain %s: cannot probe it\n", mpt);
+        return -1;
+    }
+    /* Reset any cached dv->dom == -1 back to -2 so volumes opened before this domain was registered re-match. */
+    for (size_t c = 0; c < DOM_VOL_CHUNKS; c++) {
+        dom_vol *ch = atomic_load_explicit(&dom.chunks[c], memory_order_acquire);
+        if (!ch)
+            continue;
+        for (size_t i = 0; i < DOM_CHUNK_SIZE; i++) {
+            int expected = -1;
+            (void)atomic_compare_exchange_strong_explicit(&ch[i].dom, &expected, -2, memory_order_release,
+                                                          memory_order_relaxed);
+        }
+    }
+    pthread_mutex_unlock(&dom.mu);
+    fprintf(stderr, "tsdbd: auto-discovered NFS storage domain %s (shared volume)\n", mpt);
+    return idx;
 }
 
 /* One look at every volume (the failwatch thread, every 20 ms). Starts the recovery of an engine that failed in a
@@ -750,6 +857,8 @@ static int dom_failwatch(char *msg, size_t msglen)
                 disk_probe_now_store(sid);
             continue; /* a cluster volume: its driver quiesces it and reports it failed, the server goes on (D13) */
         }
+        if (v > 0 && shvol_active())
+            continue; /* shared-mode volume failure is handled by shvol_main (M17 FENCED -> cold reopen at E+1) */
         if (dom_of(v) < 0)
             return 1;
         dom_vol *dv = dom_vol_get(v);
@@ -767,13 +876,20 @@ static int dom_failwatch(char *msg, size_t msglen)
 static void dom_shutdown(void)
 {
     atomic_store(&dom.stop, true);
-    for (int i = 0; i < 600 && atomic_load(&dom.threads) > 0; i++)
+    /* If any storage domain is non-UP, a recovery thread may be stuck inside an uninterruptible NFS syscall:
+     * bound the SIGTERM wait to 2 s instead of 30 s so shutdown completes cleanly. */
+    int max_wait = dom_any_nonup() ? 40 : 600;
+    for (int i = 0; i < max_wait && atomic_load(&dom.threads) > 0; i++)
         dom_sleep_ms(50); /* a reopen stuck on a hung server is left: the process ends anyway */
     pthread_mutex_lock(&dom.mu);
     struct tier *t = dom.tier;
     dom.tier = NULL;
     dom.nstores = 0;
     pthread_mutex_unlock(&dom.mu);
+    if (shvol_was_detached()) {
+        tier_put(t);
+        return; /* detached shvol_main may still call tsdb_health_state while exiting; avoid UAF */
+    }
     for (int d = 0; d < dom.ndoms; d++)
         if (tsdb_health_state(dom.health, d) != TSDB_DOM_UP) {
             tier_put(t);
