@@ -225,8 +225,7 @@ fn multi_is_the_single_calls() {
     }
 }
 
-/// A server of version 17 that answers HELLO and nothing else: a call that sent it anything would hang or fail
-/// differently.
+/// A server below the 1.0 protocol floor (19) is refused at connect and never gets any request after HELLO.
 #[test]
 fn an_older_server_gets_none_of_it() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -239,31 +238,13 @@ fn an_older_server_gets_none_of_it() {
         r.extend_from_slice(&b[4..8]);
         r.push(0);
         r.extend_from_slice(&0i32.to_le_bytes());
-        r.extend_from_slice(&17u32.to_le_bytes());
+        r.extend_from_slice(&18u32.to_le_bytes());
         r.extend_from_slice(&[0; 4]);
         s.write_all(&r).unwrap();
         let mut rest = Vec::new();
         s.read_to_end(&mut rest).unwrap();
         rest
     });
-    let mut c = Client::connect(&addr).unwrap();
-    let (id, m) = (1 << 32, MultiOpts::default());
-    let f = QueryOpts::asc().filter(ValueFilter::at_least(1.0));
-    let oslo = Group::new(Unit::Day).timezone("Europe/Oslo");
-    invalid(c.query_points(id, .., f));
-    invalid(c.query_rows(id, .., f));
-    invalid(c.query_lttb(id, .., 10, f));
-    invalid(c.query_agg_ex(id, .., 0, f));
-    invalid(c.query_group(id, .., Some(&oslo), f));
-    invalid(c.query_bounds(id, .., &[1], f));
-    invalid(c.query_first_last(id, .., 0, QueryOpts::asc()));
-    invalid(c.query_first_last_group(id, .., Some(&oslo), QueryOpts::asc()));
-    invalid(c.query_first_last_bounds(id, .., &[1], QueryOpts::asc()));
-    invalid(c.query_resample(id, 0..10, 1, ResampleOpts::default()));
-    invalid(c.query_rows_multi(&[id], .., f, m));
-    invalid(c.query_buckets_multi(&[id], .., Buckets::Group(&oslo), f, m));
-    invalid(c.query_first_last_multi(&[id], .., Buckets::One, QueryOpts::asc(), m));
-    invalid(c.query_resample_multi(&[id], 0..10, 1, ResampleOpts::default(), m));
-    drop(c);
+    assert!(matches!(Client::connect(&addr), Err(Error::Protocol(_))));
     assert!(h.join().unwrap().is_empty(), "something was sent to the older server");
 }

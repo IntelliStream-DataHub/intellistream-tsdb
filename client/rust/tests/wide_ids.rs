@@ -88,11 +88,11 @@ fn u32_at(p: &[u8], at: usize) -> u32 {
 }
 
 #[test]
-fn a_server_older_than_16_is_refused_at_connect() {
-    for version in [15, 12, 11, 10, 7, 3, 1, 0] {
+fn a_server_older_than_19_is_refused_at_connect() {
+    for version in [18, 17, 16, 15, 12, 11, 10, 7, 3, 1, 0] {
         let (addr, h) = fake_server(version);
         let Err(e) = Client::connect(addr) else { panic!("protocol {version} must be refused") };
-        let want = format!("tsdbd speaks protocol {version}; this client needs 16: upgrade the server");
+        let want = format!("tsdbd speaks protocol {version}; this client needs 19: upgrade the server");
         assert!(matches!(&e, Error::Protocol(m) if *m == want), "{e:?}");
         assert!(e.to_string().contains(&want));
         assert_eq!(e.code(), -3);
@@ -102,19 +102,19 @@ fn a_server_older_than_16_is_refused_at_connect() {
         assert_eq!(&hello[..4], &tsdb_client::PROTOCOL_VERSION.to_le_bytes()); // the client said PROTOCOL_VERSION + 16-byte session
         assert!(seen.is_empty(), "nothing but HELLO was sent");
     }
-    // a newer server is fine: the client speaks what it knows
-    let (addr, h) = fake_server(16);
+    // a server at the 1.0 floor (19) is fine
+    let (addr, h) = fake_server(19);
     let mut c = Client::connect(addr).unwrap();
-    assert_eq!(c.protocol_version().unwrap(), 16);
+    assert_eq!(c.protocol_version().unwrap(), 19);
     drop(c);
     h.join().unwrap();
 }
 
 #[test]
-fn a_server_older_than_16_is_refused_for_a_stream_too() {
-    let (addr, h) = fake_server(15);
+fn a_server_older_than_19_is_refused_for_a_stream_too() {
+    let (addr, h) = fake_server(18);
     let s = TcpStream::connect(addr).unwrap();
-    assert!(matches!(Client::from_stream(s), Err(Error::Protocol(m)) if m.contains("needs 16")));
+    assert!(matches!(Client::from_stream(s), Err(Error::Protocol(m)) if m.contains("needs 19")));
     h.join().unwrap();
 }
 

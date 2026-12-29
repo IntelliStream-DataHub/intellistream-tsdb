@@ -44,7 +44,7 @@ in <a href="#install">1. Get the client</a> below.</p></div>
 <div class="table-wrap"><table>
 <thead><tr><th scope="col">Language</th><th scope="col">Artifact / library</th><th scope="col">Runtime</th><th scope="col">Transport / mode</th><th scope="col">License</th></tr></thead>
 <tbody>
-<tr><td>C</td><td><code>libtsdbclient.a</code> / <code>.so</code></td><td>C11</td><td>Plaintext TCP, RDMA verbs</td><td>Apache-2.0</td></tr>
+<tr><td>C</td><td><code>libtsdbclient.a</code> / <code>.so</code></td><td>C11</td><td>TCP, TLS 1.2/1.3 (mTLS/SNI), RDMA verbs</td><td>Apache-2.0</td></tr>
 <tr><td>C (embedded)</td><td><code>libtsdb.a</code> / <code>.so</code></td><td>C11</td><td>In-process engine</td><td>AGPL-3.0-only</td></tr>
 <tr><td>Rust</td><td><code>intellistream-tsdb-client</code> (<code>tsdb_client</code>)</td><td>Rust 1.88+</td><td>TCP, TLS 1.2/1.3 (mTLS/SNI)</td><td>Apache-2.0</td></tr>
 <tr><td>Rust (embedded)</td><td><code>intellistream-tsdb-embedded</code> (<code>tsdb_embedded</code>)</td><td>Rust 1.88+</td><td>In-process engine</td><td>AGPL-3.0-only</td></tr>
@@ -96,7 +96,7 @@ cc -O2 -Iinclude app.c build/libtsdb.a -lzstd -lpthread -lm -o app</code></pre>
 # Network client (Apache-2.0; import `tsdb_client`) from a local checkout:
 intellistream-tsdb-client = { path = "../tsdb/client/rust" }
 # Or directly from GitHub:
-# intellistream-tsdb-client = { git = "https://github.com/IntelliStream-DataHub/intellistream-tsdb", tag = "v0.14.0" }
+# intellistream-tsdb-client = { git = "https://github.com/IntelliStream-DataHub/intellistream-tsdb", tag = "v1.0.0-rc.1" }
 
 # Optional embedded engine (AGPL-3.0-only; import `tsdb_embedded`):
 # intellistream-tsdb-embedded = { path = "../tsdb/client/rust-embedded" }</code></pre>
@@ -138,7 +138,7 @@ for <code>tsdb-client-native</code> with lowest latency and RDMA verbs):</p>
 <pre><code class="language-xml" data-src="client/java/README.md#Quick start">&lt;dependency&gt;
   &lt;groupId&gt;ai.intellistream&lt;/groupId&gt;
   &lt;artifactId&gt;tsdb-client&lt;/artifactId&gt;
-  &lt;version&gt;0.14.0&lt;/version&gt;
+  &lt;version&gt;1.0.0&lt;/version&gt;
 &lt;/dependency&gt;</code></pre>
 </div>
 </div>
@@ -428,7 +428,7 @@ public final class Example {
 <p class="code-source">client/java/src/main/java/ai/intellistream/tsdb/example/Example.java. Build and run it:</p>
 <pre><code class="language-sh" data-block="2" data-src="client/java/README.md#Quick start">cd client/java
 mvn -q package -DskipTests
-java -cp target/tsdb-client-0.14.0.jar \
+java -cp target/tsdb-client-1.0.0.jar \
   ai.intellistream.tsdb.example.Example 127.0.0.1 7070 admin /tmp/tsdb-demo/password</code></pre>
 </div>
 </div>
@@ -581,7 +581,7 @@ with tsdb_embedded.Db("/tmp/tsdb-embedded") as db:
 switches between the two by changing one line.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="java">
-<p>The embedded Java library is <code>ai.intellistream:tsdb-embedded:0.14.0</code> (AGPL-3.0-only) in
+<p>The embedded Java library is <code>ai.intellistream:tsdb-embedded:1.0.0</code> (AGPL-3.0-only) in
 <code>client/java-embedded</code>. It needs Java 22 or newer and calls <code>libtsdb.so</code> through the Panama FFM
 API. Install it locally into <code>~/.m2</code> after building <code>libtsdb.so</code> (<code>make build/libtsdb.so</code>,
 then <code>mvn -f client/java/pom.xml install -DskipTests</code> and
@@ -611,10 +611,10 @@ compression directly to C with reusable per-connection off-heap scratch buffers 
 <tr><td><code>ai.intellistream:tsdb-client-native</code><br><small>(<code>client/java-native</code>)</small></td><td>Java 22+ (FFM)</td><td><code>libtsdbclient.so</code> (bundled)</td><td>Plaintext TCP, RDMA verbs</td><td>Apache-2.0</td><td>Lowest network latency, RDMA verbs, trusted networks</td></tr>
 <tr><td><code>ai.intellistream:tsdb-embedded</code><br><small>(<code>client/java-embedded</code>)</small></td><td>Java 22+ (FFM)</td><td><code>libtsdb.so</code> (bundled)</td><td>In-process (no server)</td><td>AGPL-3.0-only</td><td>Embedded single-process storage without <code>tsdbd</code></td></tr>
 </tbody></table></div>
-<div class="note"><p><strong>TLS note:</strong> <code>libtsdbclient.so</code> currently supports plaintext TCP and RDMA
-verbs only. Passing a non-null <code>TlsOptions</code> to <code>NativeConnectOptions.tls(...)</code> fails
-<code>connect</code> with <code>Status.ERR_INVALID</code> rather than silently downgrading to cleartext. Use
-<code>tsdb-client</code> when TLS 1.2/1.3 is required.</p></div>
+<div class="note"><p><strong>TLS note:</strong> The Java FFM binding (<code>tsdb-client-native</code>) currently
+exposes plaintext TCP and RDMA verbs only. Passing a non-null <code>TlsOptions</code> to
+<code>NativeConnectOptions.tls(...)</code> fails <code>connect</code> with <code>Status.ERR_INVALID</code> rather
+than silently downgrading to cleartext. Use <code>tsdb-client</code> when TLS 1.2/1.3 is required from Java.</p></div>
 
 <h3 id="java-native-install">Install locally and Maven dependency</h3>
 <p>Because <code>tsdb-client-native</code> is not yet published to Maven Central, install it (along with
@@ -635,7 +635,7 @@ transitively for the shared value types):</p>
 <pre><code class="language-xml" data-src="client/java-native/README.md#Install locally from source">&lt;dependency&gt;
   &lt;groupId&gt;ai.intellistream&lt;/groupId&gt;
   &lt;artifactId&gt;tsdb-client-native&lt;/artifactId&gt;
-  &lt;version&gt;0.14.0&lt;/version&gt;
+  &lt;version&gt;1.0.0&lt;/version&gt;
 &lt;/dependency&gt;</code></pre>
 
 <h3 id="java-native-runtime">JVM flag, library loading, <code>libzstd</code>, and RDMA</h3>
@@ -696,7 +696,7 @@ import java.util.List;
  *
  * &lt;pre&gt;{@code
  * java --enable-native-access=ALL-UNNAMED \
- *   -cp target/tsdb-client-native-0.14.0.jar \
+ *   -cp target/tsdb-client-native-1.0.0.jar \
  *   ai.intellistream.tsdb.ffm.example.NativeExample [host] [port] [user] [password-file]
  * }&lt;/pre&gt;
  */
@@ -793,7 +793,7 @@ public final class NativeExample {
 <p class="code-source">client/java-native/src/main/java/ai/intellistream/tsdb/ffm/example/NativeExample.java. After
 building <code>tsdb-client-native</code>, run it with:</p>
 <pre><code class="language-sh" data-src="client/java-native/README.md#Quick start">java --enable-native-access=ALL-UNNAMED \
-  -cp client/java-native/target/tsdb-client-native-0.14.0.jar \
+  -cp client/java-native/target/tsdb-client-native-1.0.0.jar \
   ai.intellistream.tsdb.ffm.example.NativeExample 127.0.0.1 7070 admin /tmp/tsdb-demo/password</code></pre>
 <p>To compare pure-Java <code>TsdbClient</code> against FFM <code>NativeTsdbClient</code> on your own machine (TCP or
 RDMA), run <code>ai.intellistream.tsdb.ffm.bench.NativeVsJavaBench</code> from

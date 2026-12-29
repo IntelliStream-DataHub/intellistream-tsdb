@@ -297,11 +297,12 @@ class FeedTest {
     @Test
     void anOlderServerIsNotAsked() throws Exception {
         try (ServerSocket l = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-            CompletableFuture<Integer> n = fake(l, 17, 0);
-            try (TsdbClient c = TsdbClient.connect("127.0.0.1", l.getLocalPort())) {
-                assertEquals(Status.ERR_INVALID, status(() -> c.feed(FeedOptions.defaults(), e -> true)));
-                assertEquals(Status.ERR_INVALID, status(c::feedInfo));
-            }
+            CompletableFuture<Integer> n = fake(l, 18, 0);
+            assertEquals(Status.ERR_INVALID, status(() -> {
+                try (TsdbClient ignored = TsdbClient.connect("127.0.0.1", l.getLocalPort())) {
+                    // unreachable: 1.0 protocol floor is 19
+                }
+            }));
             assertEquals(0, n.get(30, TimeUnit.SECONDS));
         }
     }
@@ -371,7 +372,7 @@ class FeedTest {
     @Test
     void aSubscriptionIsNeverSentAgain() throws Exception {
         try (ServerSocket l = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-            CompletableFuture<Integer> n = fake(l, 18, Status.ERR_UNAVAILABLE);
+            CompletableFuture<Integer> n = fake(l, Protocol.VERSION, Status.ERR_UNAVAILABLE);
             try (TsdbClient c = TsdbClient.connect("127.0.0.1", l.getLocalPort())) {
                 c.setRetry(Duration.ofSeconds(5));
                 assertEquals(Status.ERR_UNAVAILABLE, status(() -> c.feed(FeedOptions.defaults(), e -> true)));

@@ -6,19 +6,20 @@ protocol** (what tsdbd and its clients say to each other). Both have a version n
 
 | | where | now |
 |---|---|---|
-| release version | the file `VERSION`, `tsdb.h` (`TSDB_VERSION`), `tsdbd --version`, `tsdb --version` | 0.14.0 |
-| disk format version (`disk`) | `FORMAT_VERSION` in `src/internal.h`, in the `META` and `MANIFEST` files | 13 (0.12.x wrote 11, 0.11.0 wrote 10, 0.10.x wrote 9, 0.9.0 and 0.9.1 wrote 8) |
-| metadata snapshot version (`meta`) | `META_SNAP_VERSION` in `server/meta.h`, in cluster snapshots and `meta.snap` | 15 (0.13.0: 14) |
-| peer protocol version (`peer`) | `PL_CL_VERSION` in `server/peerlink.h` (covers client ops too, via forwarding) | 15 (0.13.0: 14) |
-| wire protocol version | `TSDB_PROTOCOL_VERSION` in `include/tsdb_protocol.h`, answered to `HELLO` | 18 (0.13.0: 17) |
-| oldest protocol spoken (the floor) | `TSDB_PROTOCOL_MIN` in `include/tsdb_protocol.h` | 16 |
-| embedded C ABI version | `TSDB_ABI_VERSION` in `include/tsdb.h`, `tsdb_abi_version()` | 10 (0.13.0: 9) |
-| compat triple (`disk meta peer`) | `src/compat_triple.h`, `tsdbd --compat`, `tsdb --compat` | `13 15 15` (0.13.0: `13 14 14`; `level 1`) |
+| release version | the file `VERSION`, `tsdb.h` (`TSDB_VERSION`), `tsdbd --version`, `tsdb --version` | 1.0.0 (`v1.0.0-rc.1`) |
+| disk format version (`disk`) | `FORMAT_VERSION` in `src/internal.h`, in the `META` and `MANIFEST` files | 13 (frozen for 1.x; 0.12.x wrote 11, 0.11.0 wrote 10, 0.10.x wrote 9, 0.9.x wrote 8) |
+| metadata snapshot version (`meta`) | `META_SNAP_VERSION` in `server/meta.h`, in cluster snapshots and `meta.snap` | 15 (frozen for 1.0.x; 0.13.0: 14) |
+| peer protocol version (`peer`) | `PL_CL_VERSION` in `server/peerlink.h` (covers client ops too, via forwarding) | 16 (0.14.0: 15, 0.13.0: 14) |
+| wire protocol version | `TSDB_PROTOCOL_VERSION` in `include/tsdb_protocol.h`, answered to `HELLO` | 19 (0.14.0: 18, 0.13.0: 17) |
+| oldest protocol spoken (the floor) | `TSDB_PROTOCOL_MIN` in `include/tsdb_protocol.h` | 19 (frozen at 1.0; 0.12.x–0.14.0: 16) |
+| embedded C ABI version | `TSDB_ABI_VERSION` in `include/tsdb.h`, `tsdb_abi_version()` | 10 (unchanged from 0.14.0; 0.13.0: 9) |
+| compat triple (`disk meta peer`) | `src/compat_triple.h`, `tsdbd --compat`, `tsdb --compat` | `13 15 16` (0.14.0: `13 15 15`; 0.13.0: `13 14 14`; `level 1`) |
 
 **What each release reads and speaks:**
 
 | release | reads disk format | wire protocol (floor) | embedded C ABI | clients it talks to |
 |---|---|---|---|---|
+| 1.0.0 | 13 | 19 (19) | 10 | protocol 19+ clients (1.x floor frozen at 19) |
 | 0.14.0 | 13 | 18 (16) | 10 | protocol 16, 17 and 18 clients |
 | 0.13.0 | 13 (export/import from 0.12.x) | 17 (16) | 9 | protocol 16 and 17 clients |
 | 0.12.x | 11 | 16 (16) | 8 | protocol 16 only |
@@ -27,6 +28,13 @@ protocol** (what tsdbd and its clients say to each other). Both have a version n
 | 0.10.0 | 9 (a format-8 database after `tsdb <dir> upgrade`, below) | 14 (12) | 7 | clients and servers of protocol 12, 13 and 14 |
 | 0.9.1 | 8 | 12 (12) | 3 | protocol 12 only |
 | 0.9.0 | 8 | 12 (12) | 3 | protocol 12 only |
+
+**1.0.0 (`v1.0.0-rc.1`):** freezes disk format `13`, wire protocol `19` (floor `19`, adding durable change-feed slots
+and `TOPOLOGY` redundancy margins), metadata snapshot `15`, peer protocol `16`, compat triple `13 15 16`, and embedded
+C ABI `10`. Single-node `0.13.0` and `0.14.0` databases open directly; upgrade clients alongside `tsdbd` since the
+1.0 floor refuses protocol `< 19`. A **cluster** upgrades from `0.14.0` (`13 15 15`) to `1.0.0` (`13 15 16`) via the
+maintenance window of [cluster-operations.md](cluster-operations.md#format-change); within `1.0.x` (same triple
+`13 15 16`), clusters support rolling upgrades one server at a time.
 
 **0.14.0:** protocol 18 adds resampling, first and last values, the value filter and the change feed's
 two ops; everything of 17 is as it was. A 0.14.0 client sends none of these to an older server and answers
@@ -55,32 +63,32 @@ a format-10 database by 0.10.x and 0.9.x. A binary built for ABI 3 (an embedded
 program) must be rebuilt: the Rust and Java bindings check `tsdb_abi_version()` against the one they were written for and refuse a mismatch
 (Python goes through the Rust crate). Use the same release on the server and its clients all the same.
 
-Cluster compatibility and rolling upgrades (0.14.0): a cluster (`tsdbd --cluster`, `tsdb cluster ...`) runs replicated
-(`--replicas`) and erasure-coded (`--redundancy ec=K+M`) volumes with failover, leadership transfers, copy moves, and
-snapshot rebuilds ([cluster-preview.md](cluster-preview.md), [design-cluster-data.md](design-cluster-data.md)). Every
-build carries a **compat triple** (`format`, `meta`, `peer`, defined in `src/compat_triple.h` as `FORMAT_VERSION`,
-`META_SNAP_VERSION`, `PL_CL_VERSION` = `13 15 15` in 0.14.0; printed by `tsdbd --compat` and `tsdb --compat` as
-`compat 13 15 15 level 1 build ...` and checked against component macros by `tools/check-compat.sh` /
+Cluster compatibility and rolling upgrades (1.0.0): a cluster (`tsdbd --cluster`, `tsdb cluster ...`) runs replicated
+(`--replicas`), erasure-coded (`--redundancy ec=K+M`), or shared NFS (`--mode shared`) volumes with failover,
+leadership transfers, copy moves, and snapshot rebuilds ([cluster-preview.md](cluster-preview.md),
+[design-cluster-data.md](design-cluster-data.md), [design-ha-modes.md](design-ha-modes.md)). Every build carries a
+**compat triple** (`format`, `meta`, `peer`, defined in `src/compat_triple.h` as `FORMAT_VERSION`,
+`META_SNAP_VERSION`, `PL_CL_VERSION` = `13 15 16` in 1.0.0; printed by `tsdbd --compat` and `tsdb --compat` as
+`compat 13 15 16 level 1 build ...` and checked against component macros by `tools/check-compat.sh` /
 `tests/data/compat.txt`). Client protocol changes fold into `peer` because forwarding carries client ops across peers.
 
-- **Rolling upgrades within `0.14.x` (same compat triple `13 15 15`):** two builds with the exact same compat triple
+- **Rolling upgrades within `1.0.x` (same compat triple `13 15 16`):** two builds with the exact same compat triple
   interoperate in one cluster. Operators verify with `tsdb cluster upgrade check PEER --to FILE --secret-file F`,
   upgrade servers one at a time via `tsdb cluster node prepare PEER N --to FILE --secret-file F` (keeping margin
   `>= 1` in both tiers and moving volume/Raft leaderships off `N` first), and raise the committed cluster version
   (`META_LEVEL`) last with `tsdb cluster upgrade finish`. Until `upgrade finish`, servers may roll back to the earlier
   build of the same triple.
-- **Maintenance window (`0.13.0` -> `0.14.0`, or whenever any triple member moves):** `0.14.0` keeps `FORMAT_VERSION`
-  at `13` and moves `META_SNAP_VERSION` from `14` to `15` and `PL_CL_VERSION` from `14` to `15` (wire protocol `18` with
-  floor `16`; embedded C ABI `9 -> 10`). Before 1.0, `FORMAT_VERSION`, `META_SNAP_VERSION`, and `PL_CL_VERSION` may still
-  change in a minor release. Builds whose triples differ refuse each other at `HELLO` (`F_HELLO_REJECT`, logging both
-  triples), at `upgrade check` / `node prepare` (before holding or moving anything), and at startup when opening
-  per-server state files (`NODE`, `DISK`, `REPL`, `FNO`, chunk `META`/`EPOCH`, Raft snapshot/log) naming both versions
-  and the CHANGELOG's window procedure (`tsdb cluster backup` while serving -> stop every writer -> final
-  `tsdb cluster backup` + `backup verify` -> stop all `tsdbd` -> export the final backup with `0.13.0`'s `tsdb` via
-  `tsdb cluster backup export DIR --id ID -o cluster.tsdbdump` -> install `0.14.0` and start `tsdbd` on new, empty
-  directories -> `cluster init` / `node add` / `volume add` and recreate logins/grants -> `tsdb import --server HOST:PORT --login USER --password-file F cluster.tsdbdump --volume NAME=NAME`
+- **Maintenance window (`0.14.0` -> `1.0.0`, or whenever any triple member moves):** `1.0.0` keeps `FORMAT_VERSION`
+  at `13` and `META_SNAP_VERSION` at `15`, and moves `PL_CL_VERSION` from `15` to `16` (wire protocol `19` with
+  floor `19`; embedded C ABI stays `10`). Builds whose triples differ refuse each other at `HELLO` (`F_HELLO_REJECT`,
+  logging both triples), at `upgrade check` / `node prepare` (before holding or moving anything), and at startup when
+  opening per-server state files (`NODE`, `DISK`, `REPL`, `FNO`, chunk `META`/`EPOCH`, Raft snapshot/log) naming both
+  versions and the CHANGELOG's window procedure (`tsdb cluster backup` while serving -> stop every writer -> final
+  `tsdb cluster backup` + `backup verify` -> stop all `tsdbd` -> export the final backup with `0.14.0`'s `tsdb` via
+  `tsdb cluster backup export DIR --id ID -o cluster-014.tsdbdump` -> install `1.0.0` and start `tsdbd` on new, empty
+  directories -> `cluster init` / `node add` / `volume add` and recreate logins/grants -> `tsdb import --server HOST:PORT --login USER --password-file F cluster-014.tsdbdump --volume NAME=NAME`
   -> `tsdb cluster upgrade finish`; rows acknowledged after the final backup's `P` are not carried over; see
-  [cluster-operations.md](cluster-operations.md#format-change)). No mixed-triple cluster is supported before 1.0.
+  [cluster-operations.md](cluster-operations.md#format-change)).
 
 The change feed is off until `tsdb <dir> feed enable`; with it on, `META` says `requires=feed,feedlog` and a binary without
 those features refuses the directory.
@@ -165,9 +173,9 @@ volume path, for example, changes both). So:
 - **Not versioned at all in 0.x:** the log lines, the CLI's output text (except the data columns of
   `query`) and the benchmark tools.
 
-## What 1.0 will promise
+## What 1.0 promises
 
-At 1.0 the format and the protocol freeze. From then on:
+At 1.0 the format (`13`) and the wire protocol floor (`19`) freeze. From `1.0.0` on:
 
 - **A 1.x release reads the databases of every earlier 1.x release** (and of 1.0), and keeps them
   readable. A change that needs a new format is either backwards compatible (new files or records that old

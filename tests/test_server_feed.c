@@ -311,13 +311,9 @@ static void test_requests(void)
     CHECK(raw_reply(fd, rest, sizeof rest, &nr) == TSDB_ERR_AUTH);
     close(fd);
     fd = raw_connect();
-    uint32_t v = 17;
-    CHECK(raw_login(fd, "root", "rootpw") == 0); /* says 18 itself */
+    uint32_t v = TSDB_PROTOCOL_MIN - 1;
+    CHECK(raw_login(fd, "root", "rootpw") == 0);
     raw_send(fd, 1, TSDB_OP_HELLO, &v, 4);
-    CHECK(raw_reply(fd, rest, sizeof rest, &nr) == 0);
-    raw_send(fd, 7, TSDB_OP_FEED_SUBSCRIBE, p, 24);
-    CHECK(raw_reply(fd, rest, sizeof rest, &nr) == TSDB_ERR_INVALID);
-    raw_send(fd, 8, TSDB_OP_FEED_INFO, NULL, 0);
     CHECK(raw_reply(fd, rest, sizeof rest, &nr) == TSDB_ERR_INVALID);
     close(fd);
 }
@@ -571,7 +567,7 @@ static void test_two_volumes(const char *scratch)
     int fd = raw_connect();
     uint8_t p[24] = {TSDB_FEED_FROM_OLDEST}, rest[256];
     size_t nr;
-    raw_send(fd, 1, TSDB_OP_HELLO, &(uint32_t){18}, 4); /* raw_hello wants a server with login */
+    raw_send(fd, 1, TSDB_OP_HELLO, &(uint32_t){TSDB_PROTOCOL_VERSION}, 4); /* raw_hello wants a server with login */
     CHECK(raw_reply(fd, rest, sizeof rest, &nr) == 0);
     raw_send(fd, 7, TSDB_OP_FEED_SUBSCRIBE, p, 24);
     uint32_t seen = 0;

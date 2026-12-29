@@ -11,6 +11,17 @@ series store underneath; tsdb does not duplicate it.
 
 ## Done
 
+- 1.0.0-rc.1 (2026-12-29, CHANGELOG.md): 1.0 format & protocol freeze (disk format `13`, wire protocol `19` with floor
+  `19`, metadata snapshot `15`, peer protocol `16`, compat triple `13 15 16`, embedded C ABI `10`): full end-to-end TLS
+  1.2/1.3 & mTLS across HTTP `/metrics` & `--metrics-ui`, C client/`tsdbc_spool`/`tsdb` CLI, and
+  cluster peer port (`cluster.peer.tls.*`); complete Change Feed stack (F4 durable slots ops 42–45 with retention
+  pinning across C/Rust/Python/Java, F5 read-only NFS follower `FEEDPOS` reading, F8 Jepsen `feed` workload, H2
+  replicated/EC cluster feed mode, F9 Apache Pulsar `TsdbSource` + mirror `TsdbSink` + `Event.avsc`); R8-2 `TOPOLOGY`
+  per-volume redundancy margins; R15 single-server tier C API (`tsdb_tier_set` / `tsdb_tier_status`); N1 NFS storage
+  domain mountinfo auto-discovery, domain Prometheus metrics, and bounded SIGTERM shutdown; shared NFS HA mode
+  (`--mode shared`: `F_OFD_SETLK` fencing, epoch-fenced ledger/manifests, M16 read barrier, planned handoff, automatic
+  lease failover, domain maint/rollback/ack-divergence, standalone DB adoption, M17 cold reopen, M18 quorumless `E+1`
+  self-claim); and [VALUE_PROPOSITION.md](../VALUE_PROPOSITION.md).
 - 0.14.0 (2026-12-28, CHANGELOG.md): regular-grid resampling (`tsdb_query_resample`, `QUERY_RESAMPLE` op 69: previous,
   nearest, linear, PCHIP, Akima with `max_gap_ms`), first and last value per bucket (`tsdb_query_first_last`, CLI
   `first`/`last`/`delta`/`ohlc`), value filters (`tsdb_query_opts.filter`, CLI `--min`/`--max`/`--equals` with granule
@@ -126,33 +137,22 @@ otherwise:
   versions 1.x reads), the portable tarball checked on AlmaLinux 10; export and import for 0.9.x format changes
   (docs/release.md, docs/compatibility.md).
 - The release benchmarks: the full comparison (bench/dbcmp) and the internal numbers on a quiet machine (done: bench/dbcmp/results/0.9.0.md, README).
-- Not done: VALUE_PROPOSITION.md for decision makers, written from the full comparison: storage cost compared to the most
-  popular systems (InfluxDB first, per the DB-Engines ranking), servers needed, and the honest limits (one writer
-  per database until failover; results to confirm with a pilot on the customer's data). A skeleton is on the branch
-  `release-docs`, not on main.
+- Done in 1.0.0-rc.1: [VALUE_PROPOSITION.md](../VALUE_PROPOSITION.md) for decision makers, grounded in published
+  benchmark comparisons (`bench/dbcmp/results/0.11.0.md` & `0.9.0.md`), server/storage efficiency, honest scope limits,
+  and a pilot checklist.
 
-## Next
+## Next (Post-1.0)
 
-What remains on the road to 1.0. The format and the protocol freeze at 1.0, so what changes them goes before it:
+The 1.0.0 on-disk format (`13`) and wire protocol floor (`19`) are frozen in `1.0.0-rc.1`. Remaining post-1.0 items:
 
-1. What is left of the change feed (docs/design-cdc.md): slots (F4), NFS followers (F5), the Jepsen workload (F8), the
-   Pulsar source (F9) and the HA modes (H1, H2). Reading it over the wire and in all clients is done (protocol 18,
-   docs/feed.md).
-2. Shared mode (`--mode shared`, docs/ha.md, docs/design-ha-modes.md steps N0, N2–N8) and what 0.9.1 left of NFS
-   outage handling (docs/ha.md section 15): discovery of domains from mounts, parked requests with a deadline, a bounded
-   queue per volume, and SIGTERM while a call is stuck.
-3. Remaining cluster/storage follow-ups: R8-2 `TOPOLOGY` margins and C library `tsdb_tier_set`/`tsdb_tier_status`
-   (device classes R13, cluster reporting/salvage R14, single-server local tiers R15, `node drain`/`out`,
-   `restore-data`, `--adopt`, P2 upgrade lanes, P3 `volume salvage --from-backup`, and RDMA `rd-cm`/`rd-rxe`/`rd-hw`
-   are built).
-4. Remaining TLS coverage: C client (`libtsdbclient` / `tsdb` CLI), metrics port, and peer port (client-port TLS
-   1.2/1.3, mTLS, SNI, and `SCRAM-SHA-256-PLUS` are implemented in `tsdbd` and the Rust, Python, and Java clients).
-5. The comparison of the CPU unpack kernels on the machines the user measures on (Zen 4 and Zen 5 at v4, with the
-   AVX2 kernel switched on by `-DTSDB_UNPACK_AVX2` and `build/decode-bench`; VBMI and BMI2 variants, see the tasks in
-   docs/tasks): it waits for those measurements, and it needs no format change.
-6. Before 1.0: ~~the format-8 part headers that an upgraded database keeps until merges rewrite them are refused~~
-   (done in `0.13.0`: `tsdb_upgrade()` and the 24-byte format-8 reader were removed), anything from field use that
-   changes the format or the protocol, and the VALUE_PROPOSITION.md above.
+1. **Production hardware qualification of `--mode shared` (N0):** run the N0 NFSv4.1/4.2 lock-revocation probe and
+   cluster soak on real enterprise NFS appliances; add BMC fencing (`--failover bmc`) and O6 per-volume bounded
+   parking queues where needed.
+2. **Site replication:** asynchronous, resumable thin-link replication between edge sites and a central site
+   (`docs/design-site-replication.md`).
+3. **Wire & event-loop optimizations (backwards-compatible with protocol 19+):** codec-compressed inserts for slow WAN
+   links, jittered-clock timestamp encoder improvements, batched `tsdbd` worker wakes / multishot `io_uring` receive,
+   and Zen 4 / Zen 5 / AVX-512VBMI unpack kernel comparisons on target hardware (`build/decode-bench`).
 
 After 1.0: the rows of the next table.
 
@@ -160,8 +160,8 @@ After 1.0: the rows of the next table.
 
 | feature | notes |
 |---|---|
-| Shared-storage failover with one writer per volume | designed in docs/ha.md (NFS outage handling: first step done in 0.9.1; shared mode is Next above; replicated-volume failover is in 0.11.0) |
-| TLS | client-port TLS 1.2/1.3, mTLS, SNI, and `SCRAM-SHA-256-PLUS` channel binding are implemented in `tsdbd` and the Rust, Python, and Java clients; C client, peer port, and metrics port TLS remain to do |
+| Shared-storage failover with one writer per volume | implemented in `1.0.0-rc.1` (`--mode shared`, `docs/design-ha-modes.md`, `src/shlock.[ch]`, `server/shvol.[ch]`); production use requires N0 NFSv4 hardware verification on target filers; BMC fencing (`--failover bmc`) remains post-1.0 |
+| TLS | completed in `1.0.0-rc.1`: TLS 1.2/1.3, mTLS, SNI, and `SCRAM-SHA-256-PLUS` across client port, cluster peer port, HTTP `/metrics` & UI port, and C (`libtsdbclient`/`tsdb` CLI), Rust, Python, and pure-Java `tsdb-client` SDKs |
 | Client-side offline write queue (disk spool) | implemented on 2026-12-06. Opt-in store-and-forward buffered writer (`tsdbc_spool` in C `client/tsdb_spool.{c,h}`, `tsdb_client::Spool` in Rust, `tsdb_client.Spool` in Python, `TsdbSpool` in Java): writes append without blocking to a bounded in-memory ring and spill in FIFO order to a shared, interoperable CRC32C-framed, ZSTD-compressed local disk spool directory (delta-of-delta timestamps + XOR/delta byte-plane values + ZSTD on both single-series and multi-series ring spill batches; `spool_dir`, `max_bytes`, configurable `DropOldest` or `Block` policy, advisory `spool.lock`, atomic `cursor.spool`, corrupt-tail truncation on recovery), then coalesce and drain in order on reconnect (safe under tsdb's last-write-wins semantics, clearing and re-resolving series names on every fresh connection without relying on stale session state). Purely client-side: no on-disk engine format or wire protocol change |
 | Store on change (opt-in, per series) | implemented in `0.13.0` (Phase E, `docs/design-lossy.md`): declared `deadband` (with `band = 0` for store-on-change) and `swingdoor` filters with `max_gap_ms` across C, Rust, Python, Java, and the Pulsar sink; server stores filter declarations in `LOSSY` (`requires=lossyfilter`), evaluates A3 time-span bounds, and warns on TWA |
 | Interpolation at query time (resampling to a finer or regular grid) | done in `0.14.0` (protocol 18): `tsdb_query_resample`, previous, nearest, linear, PCHIP and Akima, in all clients, the CLI and the embedded bindings (docs/design.md "Values on a regular grid"). Akima looks at three readings on each side, not two as first planned |

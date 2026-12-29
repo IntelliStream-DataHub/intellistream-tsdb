@@ -415,38 +415,16 @@ class V018QueriesTest {
         };
     }
 
-    /** A server of version 17 would take the new bytes for damage: it must get none of them. */
+    /** A server below the 1.0 protocol floor (19) is refused at connect and never gets any request after HELLO. */
     @Test
     void anOlderServerIsNotAsked() throws Exception {
-        ValueFilter hot = ValueFilter.atLeast(1);
-        long id = 1L << 32;
-        Group oslo = Group.of(Unit.DAY).in("Europe/Oslo");
-        MultiOptions mo = MultiOptions.defaults();
-        long[] ids = {id};
-        long[] bounds = {0};
-        /* the fake server answers HELLO and nothing else: a request sent to it would wait and time out */
-        try (CompressionTest.FakeServer s = new CompressionTest.FakeServer(17);
-             TsdbClient c = TsdbClient.connect("127.0.0.1", s.port())) {
-            QueryOptions q = ALL.filter(hot);
-            invalid(() -> c.queryPoints(id, 0, 1, q));
-            invalid(() -> c.queryRaw(id, 0, 1, q, (t, v, n) -> true));
-            invalid(() -> c.queryValues(id, 0, 1, q));
-            invalid(() -> c.queryLttb(id, 0, 1, 3, q));
-            invalid(() -> c.queryAgg(id, 0, 1, 0, q));
-            invalid(() -> c.queryGroup(id, 0, 1, oslo, q));
-            invalid(() -> c.queryBounds(id, 0, 1, bounds, q));
-            invalid(() -> c.querySpread(id, 0, 1, 0, q));
-            invalid(() -> c.querySpreadGroup(id, 0, 1, oslo, q));
-            invalid(() -> c.queryFirstLast(id, 0, 1, 0, ALL));
-            invalid(() -> c.queryFirstLastGroup(id, 0, 1, oslo, ALL));
-            invalid(() -> c.queryFirstLastBounds(id, 0, 1, bounds, ALL));
-            invalid(() -> c.queryResample(id, 0, 1, 1, ResampleOptions.previous()));
-            invalid(() -> c.queryValuesMulti(ids, 0, 1, q, mo));
-            invalid(() -> c.queryLttbMulti(ids, 0, 1, 3, q, mo));
-            invalid(() -> c.queryBucketsMulti(ids, 0, 1, Buckets.group(oslo), q, mo));
-            invalid(() -> c.queryFirstLastMulti(ids, 0, 1, Buckets.group(oslo), ALL, mo));
-            invalid(() -> c.queryResampleMulti(ids, 0, 1, 1, ResampleOptions.previous(), mo));
-            assertTrue(c.isOpen());
+        try (CompressionTest.FakeServer s = new CompressionTest.FakeServer(18)) {
+            invalid(() -> {
+                try (TsdbClient ignored = TsdbClient.connect("127.0.0.1", s.port())) {
+                    // unreachable
+                }
+            });
+            assertEquals(List.of((int) Protocol.OP_HELLO), s.ops());
         }
     }
 

@@ -1408,61 +1408,21 @@ static int old_feed(void *ctx, const tsdb_feed_event *ev)
     return 1;
 }
 
-/* What version 18 added is never sent to a server of version 17. The caller gets INVALID, and the connection goes on. */
+/* A server below TSDB_PROTOCOL_MIN (19 in 1.0.0) is refused at connect without sending any request after HELLO. */
 static void test_older_server(void)
 {
     struct fake f;
-    fake_version = 17;
+    fake_version = TSDB_PROTOCOL_MIN - 1;
     fake_start(&f, old_server);
-    tsdbc *c;
-    CHECK(tsdbc_connect("127.0.0.1", f.port, &c) == 0);
-    const tsdb_sid s = TSDB_SID(0, 1);
-    const int64_t bounds[2] = {0, 1000};
-    const tsdb_group day = {TSDB_DAY, 1, NULL};
-    const tsdb_query_opts plain = {0}, filt = {.filter = {.kind = TSDB_FILTER_FLOAT, .min = 1, .max = 2}};
-    const tsdb_resample_opts ro = {.method = TSDB_RESAMPLE_LINEAR};
-    tsdb_bucket *b = NULL;
-    tsdb_spread_bucket *sb = NULL;
-    tsdb_first_last_bucket *fb = NULL;
-    size_t n = 0;
-#define OLD(call) CHECK((call) == TSDB_ERR_INVALID)
-    OLD(tsdbc_query_first_last(c, s, 0, 1000, 10, &plain, &fb, &n));
-    OLD(tsdbc_query_first_last_group(c, s, 0, 1000, &day, &plain, &fb, &n));
-    OLD(tsdbc_query_first_last_bounds(c, s, 0, 1000, bounds, 2, &plain, &fb, &n));
-    OLD(tsdbc_query_resample(c, s, 0, 1000, 10, &ro, old_values, NULL));
-    OLD(tsdbc_query_raw_ex(c, s, 0, 1000, &filt, old_raw, NULL));
-    OLD(tsdbc_query_values(c, s, 0, 1000, &filt, old_values, NULL));
-    OLD(tsdbc_query_lttb_ex(c, s, 0, 1000, 10, &filt, old_values, NULL));
-    OLD(tsdbc_query_agg_ex(c, s, 0, 1000, 10, &filt, &b, &n));
-    OLD(tsdbc_query_group(c, s, 0, 1000, &day, &filt, &b, &n));
-    OLD(tsdbc_query_bounds(c, s, 0, 1000, bounds, 2, &filt, &b, &n));
-    OLD(tsdbc_query_spread(c, s, 0, 1000, 10, &filt, &sb, &n));
-    static const tsdb_multi_kind kinds[] = {TSDB_MULTI_FIRST_LAST, TSDB_MULTI_RESAMPLE, TSDB_MULTI_BUCKETS};
-    for (size_t i = 0; i < 3; i++) {
-        tsdb_multi_query q = {.kind = kinds[i], .start = 0, .end = 1000, .interval_ms = 10, .resample = ro};
-        if (kinds[i] == TSDB_MULTI_BUCKETS)
-            q.opts = filt;
-        OLD(tsdbc_query_multi(c, &q, &s, 1, NULL, old_multi, NULL));
-        /* local days: the client would first ask, in a form this server knows, where the rows are */
-        const tsdb_group oslo = {TSDB_DAY, 1, "Europe/Oslo"};
-        q.interval_ms = 0;
-        q.group = &oslo;
-        if (kinds[i] != TSDB_MULTI_RESAMPLE)
-            OLD(tsdbc_query_multi(c, &q, &s, 1, NULL, old_multi, NULL));
-    }
-    const tsdb_feed_opts fo = {0};
-    OLD(tsdbc_feed(c, &fo, old_feed, NULL));
-    tsdb_feed_info fi;
-    uint32_t vol;
-    OLD(tsdbc_feed_info(c, &fi, &vol, 1, &n));
-#undef OLD
+    tsdbc *c = NULL;
+    CHECK(tsdbc_connect("127.0.0.1", f.port, &c) == TSDB_ERR_INVALID && c == NULL);
     CHECK(old_asked == 0);
-    b = NULL;
-    CHECK(tsdbc_query_agg_ex(c, s, 0, 1000, 10, &plain, &b, &n) == 0 && old_asked == 1); /* a form it knows goes out */
-    free(b);
-    tsdbc_close(c);
     fake_stop(&f);
     fake_version = TSDB_PROTOCOL_VERSION;
+    (void)old_raw;
+    (void)old_values;
+    (void)old_multi;
+    (void)old_feed;
 }
 
 static int feed_corrupt_cb(void *ctx, const tsdb_feed_event *ev)

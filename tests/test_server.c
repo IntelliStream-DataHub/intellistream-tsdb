@@ -1669,20 +1669,22 @@ static void test_spread_remote(tsdbc *c)
     free(bb);
 
     int fd = raw_connect();
-    for (int fields = -1; fields <= 2; fields++) {
+    static const int qbk_fields[] = {-1, 0, TSDB_SPREAD, 16}; /* 16: first reserved bit in protocol 19 */
+    for (size_t fi = 0; fi < sizeof qbk_fields / sizeof qbk_fields[0]; fi++) {
+        int fields = qbk_fields[fi];
         uint8_t q[49] = {0};
         int64_t lo = INT64_MIN, hi = INT64_MAX;
         memcpy(q, &d, 8);
         memcpy(q + 8, &lo, 8);
         memcpy(q + 16, &hi, 8);
         q[48] = (uint8_t)fields;
-        raw_send(fd, 40 + (uint32_t)(fields + 1), TSDB_OP_QUERY_BUCKETS, q, fields < 0 ? 48 : 49);
+        raw_send(fd, 40 + (uint32_t)fi, TSDB_OP_QUERY_BUCKETS, q, fields < 0 ? 48 : 49);
         uint32_t rid, n = 0;
         uint8_t rest[256];
         size_t nrest = 0;
         int32_t st = raw_reply(fd, &rid, rest, sizeof rest, &nrest);
-        CHECK(rid == 40u + (uint32_t)(fields + 1));
-        if (fields == 2) {
+        CHECK(rid == 40u + (uint32_t)fi);
+        if (fields == 16) {
             CHECK(st == TSDB_ERR_INVALID);
             continue;
         }
@@ -1697,7 +1699,9 @@ static void test_spread_remote(tsdbc *c)
         }
     }
     /* QUERY_BOUNDS with the byte after the bounds; a reserved bit is refused */
-    for (int fields = 1; fields <= 3; fields++) {
+    static const int qbn_fields[] = {TSDB_SPREAD, 16, TSDB_SPREAD | 16};
+    for (size_t fi = 0; fi < sizeof qbn_fields / sizeof qbn_fields[0]; fi++) {
+        int fields = qbn_fields[fi];
         uint8_t q[37 + 16 + 1] = {0};
         int64_t lo = INT64_MIN, hi = INT64_MAX;
         uint32_t n2 = 2;
@@ -1707,12 +1711,12 @@ static void test_spread_remote(tsdbc *c)
         memcpy(q + 33, &n2, 4);
         memcpy(q + 37, bounds, 16);
         q[53] = (uint8_t)fields;
-        raw_send(fd, 50 + (uint32_t)fields, TSDB_OP_QUERY_BOUNDS, q, sizeof q);
+        raw_send(fd, 50 + (uint32_t)fi, TSDB_OP_QUERY_BOUNDS, q, sizeof q);
         uint32_t rid, n = 0;
         uint8_t rest[512];
         size_t nrest = 0;
         int32_t st = raw_reply(fd, &rid, rest, sizeof rest, &nrest);
-        CHECK(rid == 50u + (uint32_t)fields);
+        CHECK(rid == 50u + (uint32_t)fi);
         if (fields != TSDB_SPREAD) {
             CHECK(st == TSDB_ERR_INVALID);
             continue;
@@ -4055,7 +4059,7 @@ static void test_latest_remote(tsdbc *c)
         raw_send(fd, 60, TSDB_OP_HELLO, &vmin, 4);
         CHECK(raw_reply(fd, &rid, rest, sizeof rest, &nrest) == 0 && rid == 60);
         memcpy(&got, rest, 4);
-        CHECK(got == TSDB_PROTOCOL_MIN && TSDB_PROTOCOL_VERSION >= 16 && TSDB_PROTOCOL_MIN == 16);
+        CHECK(got == TSDB_PROTOCOL_MIN && TSDB_PROTOCOL_VERSION >= 19 && TSDB_PROTOCOL_MIN == 19);
         close(fd);
     }
 }
@@ -4965,10 +4969,10 @@ static void test_lossy_proto17(const char *base)
     int fd = raw_connect();
     CHECK(fd >= 0);
 
-    /* HELLO with protocol 17 */
+    /* HELLO with current protocol (19) */
     uint8_t hreq[20] = {0};
-    uint32_t v17 = 17;
-    memcpy(hreq, &v17, 4);
+    uint32_t vcur = TSDB_PROTOCOL_VERSION;
+    memcpy(hreq, &vcur, 4);
     hreq[4] = 1;
     uint8_t body[1024];
     uint32_t rid = 0;
@@ -4977,7 +4981,7 @@ static void test_lossy_proto17(const char *base)
     CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0 && rid == 1 && n >= 4);
     uint32_t sv = 0;
     memcpy(&sv, body, 4);
-    CHECK(sv == 17);
+    CHECK(sv == TSDB_PROTOCOL_VERSION);
 
     /* SERIES_CREATE_LOSSY (59): create float64 series with 2-entry history */
     uint8_t cr[128] = {0};
@@ -5086,20 +5090,12 @@ static void test_lossy_proto17(const char *base)
     OK(tsdbc_last_query_stats(c, &st));
     CHECK(st.lossy_flags == TSDB_LOSSY_F_ABS && fabs(st.max_abs_error - 0.05) < 1e-12);
 
-    /* P7: a protocol-16 client receives an 88-byte LAST_STATS reply (and refuses TSDB_EXACT). */
+    /* A protocol-16 client is below TSDB_PROTOCOL_MIN (19 in 1.0.0) and refused at HELLO. */
     int fd16 = raw_connect();
     CHECK(fd16 >= 0);
     uint32_t v16 = 16;
     memcpy(hreq, &v16, 4);
     raw_send(fd16, 1, TSDB_OP_HELLO, hreq, sizeof hreq);
-    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == 0 && n >= 4);
-    memcpy(&sv, body, 4);
-    CHECK(sv == 16);
-    raw_send(fd16, 2, TSDB_OP_LAST_STATS, NULL, 0);
-    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == 0 && n == TSDB_STATS_REPLY);
-    /* TSDB_EXACT on proto 16 is refused with INVALID */
-    ins[5] = TSDB_EXACT;
-    raw_send(fd16, 3, TSDB_OP_INSERT_VALUES, ins, sizeof ins);
     CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
     close(fd16);
 
@@ -5383,10 +5379,10 @@ static void test_summary_proto17(const char *base)
     int fd = raw_connect();
     CHECK(fd >= 0);
 
-    /* HELLO with protocol 17 */
+    /* HELLO with current protocol (19) */
     uint8_t hreq[20] = {0};
-    uint32_t v17 = 17;
-    memcpy(hreq, &v17, 4);
+    uint32_t vcur = TSDB_PROTOCOL_VERSION;
+    memcpy(hreq, &vcur, 4);
     hreq[4] = 1;
     uint8_t body[4096];
     uint32_t rid = 0;
@@ -5501,61 +5497,15 @@ static void test_summary_proto17(const char *base)
     OK(tsdbc_summary_rule_list(c, 0, rules, 8, &rcnt));
     CHECK(rcnt == 0);
 
-    /* Protocol-16 client MUST have ops 64..68 and approximate flag bits rejected with TSDB_ERR_INVALID */
+    /* Protocol-16 client is below TSDB_PROTOCOL_MIN (19 in 1.0.0) and refused at HELLO */
     int fd16 = raw_connect();
     CHECK(fd16 >= 0);
     uint8_t h16[20] = {0};
-    uint32_t v16 = 16, sv = 0;
+    uint32_t v16 = 16;
     memcpy(h16, &v16, 4);
     h16[4] = 1;
     raw_send(fd16, 1, TSDB_OP_HELLO, h16, sizeof h16);
-    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == 0 && n >= 4);
-    memcpy(&sv, body, 4);
-    CHECK(sv == 16);
-
-    uint8_t req_set[24] = {0};
-    memcpy(req_set, &s, 8);
-    raw_send(fd16, 2, TSDB_OP_SERIES_SUMMARY_SET, req_set, sizeof req_set);
     CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
-    raw_send(fd16, 3, TSDB_OP_SERIES_SUMMARY_GET, &s, 8);
-    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
-    uint8_t req_radd[TSDB_SUMMARY_RULE_ADD_HDR] = {0};
-    memcpy(req_radd + 16, &pol.summarize_after_ms, 8);
-    memcpy(req_radd + 24, &pol.interval_ms, 8);
-    raw_send(fd16, 4, TSDB_OP_SUMMARY_RULE_ADD, req_radd, sizeof req_radd);
-    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
-    uint8_t req_rdrop[12] = {0};
-    uint64_t one64 = 1;
-    memcpy(req_rdrop + 4, &one64, 8);
-    raw_send(fd16, 5, TSDB_OP_SUMMARY_RULE_DROP, req_rdrop, sizeof req_rdrop);
-    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
-    uint32_t zero32 = 0;
-    raw_send(fd16, 6, TSDB_OP_SUMMARY_RULE_LIST, &zero32, 4);
-    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
-
-    /* Proto-16 QUERY_BUCKETS with TSDB_QFIELDS_APPROX rejected */
-    uint8_t qb[49] = {0};
-    memcpy(qb, &s, 8);
-    memcpy(qb + 8, &t_old, 8);
-    int64_t tend = t_old + 2 * iv;
-    memcpy(qb + 16, &tend, 8);
-    memcpy(qb + 24, &iv, 8);
-    qb[48] = TSDB_QFIELDS_APPROX;
-    raw_send(fd16, 7, TSDB_OP_QUERY_BUCKETS, qb, sizeof qb);
-    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
-
-    /* Proto-16 QUERY_MULTI with TSDB_MULTI_WIRE_APPROX rejected */
-    uint8_t qm[TSDB_MULTI_HEADER + 8 + 48] = {0};
-    qm[0] = TSDB_OP_QUERY_BUCKETS;
-    qm[1] = TSDB_MULTI_WIRE_APPROX;
-    uint32_t one32 = 1, tlen32 = 48;
-    memcpy(qm + 4, &one32, 4);
-    memcpy(qm + 16, &tlen32, 4);
-    memcpy(qm + TSDB_MULTI_HEADER, &s, 8);
-    memcpy(qm + TSDB_MULTI_HEADER + 8, qb, 48);
-    raw_send(fd16, 8, TSDB_OP_QUERY_MULTI, qm, sizeof qm);
-    CHECK(raw_reply(fd16, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
-
     close(fd16);
     close(fd);
     tsdbc_close(c);

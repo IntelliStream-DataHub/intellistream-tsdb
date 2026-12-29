@@ -34,14 +34,13 @@ erasure-coded (<code>ec=4+2</code>, <code>8+2</code>, <code>8+4</code>, <code>16
 failover and rebuilds, cluster-wide RBAC, optional InfiniBand/RoCE RDMA, and a built-in
 <a href="monitoring.html">monitoring web dashboard</a>.</p>
 
-<div class="note"><p><strong>Pre-1.0 status (0.14.0):</strong> Cluster mode is feature-complete for replicated and
-erasure-coded deployments &mdash; including automatic failover, margin-paced rebuilds, online backups,
-replicated <code>(session, seq)</code> retry idempotency, opt-in lossy compression and age-based summaries, and
-fault-injection verification. There is <strong>no data migration support before <code>1.0</code></strong>: on-disk
-formats and protocols are intentionally free to break across <code>0.x</code> minor releases while converging on a
-stable, high-performance <code>1.0</code> format. Rolling binary upgrades apply only to compatible patch builds
-sharing the same compat triple (<code>13 15 15</code> in <code>0.14.x</code>); moving from <code>0.13.0</code>
-(<code>13 14 14</code>) requires a <a href="operations.html#upgrade-014">maintenance window</a>.</p></div>
+<div class="note"><p><strong>1.0.0-rc.1 freeze:</strong> Cluster mode freezes disk format <strong>13</strong>, metadata
+snapshot <strong>15</strong>, and peer protocol <strong>16</strong> (compat triple
+<strong><code>13 15 16</code></strong>) for the <code>1.0.x</code> line &mdash; including automatic failover,
+margin-paced rebuilds, online backups, peer-port mTLS, replicated/EC change feeds, shared-NFS HA mode
+(<code>--mode shared</code>), and fault-injection verification. Rolling binary upgrades apply across builds sharing
+the same compat triple (<code>13 15 16</code> in <code>1.0.x</code>); moving a cluster from <code>0.14.0</code>
+(<code>13 15 15</code>) requires a <a href="operations.html#upgrade-100">maintenance window</a>.</p></div>
 
 <h2 id="concepts">How a cluster is organized</h2>
 <p>Every node in a cluster starts with <code>--cluster</code> and an explicit <code>--role</code> describing what
@@ -249,8 +248,8 @@ rm -rf /tmp/tsdb-cluster</code></pre>
 <h2 id="step8">Step 8: Erasure coding, backups, and rolling upgrades</h2>
 <p>As your cluster grows, the same CLI manages erasure-coded volumes (<code>ec=4+2</code> / <code>raidz2</code> and
 wider), online deduplicated physical backups, and zero-downtime rolling upgrades across compatible
-<code>0.14.x</code> builds (<code>0.13.0</code> &rarr; <code>0.14.0</code> uses a
-<a href="operations.html#upgrade-014">maintenance window</a>):</p>
+<code>1.0.x</code> builds (<code>0.14.0</code> &rarr; <code>1.0.0</code> uses a
+<a href="operations.html#upgrade-100">maintenance window</a>):</p>
 <pre><code class="language-sh" data-src="docs/cluster-guide.md#Step 8: Erasure coding, backups, and rolling upgrades"># Erasure-coded cluster (ec=4+2 / raidz2: tolerates 2 simultaneous node or disk losses, ~0.51x settled size)
 tsdb cluster create --secret-file /etc/tsdb/cluster.secret \
   --superuser admin --password-file /etc/tsdb/admin.pw \
@@ -262,7 +261,7 @@ tsdb cluster create --secret-file /etc/tsdb/cluster.secret \
 tsdb cluster backup 192.0.2.11:7071 --to /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
 tsdb cluster backup verify /mnt/backup/tsdb
 
-# Rolling upgrade within 0.14.x (same compat triple 13 15 15), one node at a time
+# Rolling upgrade within 1.0.x (same compat triple 13 15 16), one node at a time
 tsdb cluster upgrade check 192.0.2.11:7071 --to /usr/local/bin/tsdbd --secret-file /etc/tsdb/cluster.secret
 tsdb cluster node prepare 192.0.2.11:7071 1 --to /usr/local/bin/tsdbd --secret-file /etc/tsdb/cluster.secret
 # ... restart node 1 with the new binary, repeat for each node, then finish:

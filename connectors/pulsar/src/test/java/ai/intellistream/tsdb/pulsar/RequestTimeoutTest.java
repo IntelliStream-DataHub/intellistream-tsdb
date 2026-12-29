@@ -87,7 +87,7 @@ class RequestTimeoutTest {
     }
 
     /**
-     * Reads the HELLO a client sends at connect and answers protocol 12 without login (u32 len, u32 id, u8 op,
+     * Reads the HELLO a client sends at connect and answers protocol 19 without login (u32 len, u32 id, u8 op,
      * i32 status, u32 version, u16 flags 0, u16 no mechanisms), as a tsdbd with --no-auth does.
      */
     private static void answerHello(Socket s) throws IOException {
@@ -97,7 +97,7 @@ class RequestTimeoutTest {
         int len = h.getInt(0), id = h.getInt(4);
         in.readFully(new byte[len - 5]);
         s.getOutputStream().write(java.nio.ByteBuffer.allocate(21).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                .putInt(17).putInt(id).put((byte) 0).putInt(0).putInt(16).putShort((short) 0).putShort((short) 0)
+                .putInt(17).putInt(id).put((byte) 0).putInt(0).putInt(19).putShort((short) 0).putShort((short) 0)
                 .array());
     }
 

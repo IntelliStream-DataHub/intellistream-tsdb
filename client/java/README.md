@@ -42,7 +42,7 @@ Start Java with `--enable-native-access=ALL-UNNAMED` so that it allows the calls
    ```sh
    cd client/java
    mvn -q package -DskipTests
-   java -cp target/tsdb-client-0.14.0.jar \
+   java -cp target/tsdb-client-1.0.0.jar \
      ai.intellistream.tsdb.example.Example 127.0.0.1 7070 admin /tmp/tsdb-demo/password
    ```
 
@@ -53,7 +53,7 @@ Start Java with `--enable-native-access=ALL-UNNAMED` so that it allows the calls
    <dependency>
      <groupId>ai.intellistream</groupId>
      <artifactId>tsdb-client</artifactId>
-     <version>0.14.0</version>
+     <version>1.0.0</version>
    </dependency>
    ```
 
@@ -237,8 +237,8 @@ refuses these calls.
 
 Series ids are 64-bit numbers in a `long`, handed out by the database: the volume in the high half, so every id is
 at least 2^32 and positive. Look them up by name and keep them in a `long`, never an `int`; do not count on them
-being 0, 1, 2 and so on. The client speaks protocol 15 (servers down to protocol 12 work too) and
-`TsdbClient.connect` fails with `Status.ERR_INVALID` ("upgrade the server") when the server answers a version below 12.
+being 0, 1, 2 and so on. The client speaks protocol 19 (floor 19) and
+`TsdbClient.connect` fails with `Status.ERR_INVALID` ("upgrade the server") when the server answers a version below 19.
 
 A series has a name and a value type. `series` gets a series of 32-bit floats, and creates it if it is missing.
 `seriesCreate` lets you choose another type (see [Value types and nulls](#value-types-and-nulls)).
@@ -561,7 +561,7 @@ one or more connections, and prints rows per second and bytes per row.
 ../../build/tsdb-bench --export /tmp/x.rb --series 10 --points 100000
 ../../build/tsdbd --dir /tmp/bench-db --port 7070 &
 mvn -q package -DskipTests
-java --enable-native-access=ALL-UNNAMED -cp target/tsdb-client-0.14.0.jar \
+java --enable-native-access=ALL-UNNAMED -cp target/tsdb-client-1.0.0.jar \
     ai.intellistream.tsdb.bench.InsertBench /tmp/x.rb --port 7070 --conns 4 --compression -1
 ```
 

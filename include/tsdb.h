@@ -29,12 +29,12 @@
 extern "C" {
 #endif
 
-/* The release version, also in the file VERSION; `make check-version` makes sure they agree. 0.x may still
- * change the on-disk format and the wire protocol; 1.0 freezes them (docs/compatibility.md). */
-#define TSDB_VERSION_MAJOR 0
-#define TSDB_VERSION_MINOR 14
+/* The release version, also in the file VERSION; `make check-version` makes sure they agree. 1.0 freezes
+ * the on-disk format and the wire protocol (docs/compatibility.md). */
+#define TSDB_VERSION_MAJOR 1
+#define TSDB_VERSION_MINOR 0
 #define TSDB_VERSION_PATCH 0
-#define TSDB_VERSION "0.14.0"
+#define TSDB_VERSION "1.0.0"
 
 /* The version of the library that is linked in, "MAJOR.MINOR.PATCH" (the macros above are the version the
  * header was written for). */

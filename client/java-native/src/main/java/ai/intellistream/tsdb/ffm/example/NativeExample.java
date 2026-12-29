@@ -20,7 +20,7 @@ import java.util.List;
  *
  * <pre>{@code
  * java --enable-native-access=ALL-UNNAMED \
- *   -cp target/tsdb-client-native-0.14.0.jar \
+ *   -cp target/tsdb-client-native-1.0.0.jar \
  *   ai.intellistream.tsdb.ffm.example.NativeExample [host] [port] [user] [password-file]
  * }</pre>
  */

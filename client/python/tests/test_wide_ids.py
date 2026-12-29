@@ -64,13 +64,13 @@ def requests(level, call):
     return seen
 
 
-@pytest.mark.parametrize("version", [15, 12, 11, 10, 7, 3, 1, 0])
-def test_a_server_older_than_16_is_refused_at_connect(version):
+@pytest.mark.parametrize("version", [18, 16, 15, 12, 11, 10, 7, 3, 1, 0])
+def test_a_server_older_than_19_is_refused_at_connect(version):
     port, hello, seen, th = fake_server(version)
     with pytest.raises(TsdbError) as e:
         Client(port=port)
     assert e.value.code == -3
-    assert f"tsdbd speaks protocol {version}; this client needs 16: upgrade the server" in str(e.value)
+    assert f"tsdbd speaks protocol {version}; this client needs 19: upgrade the server" in str(e.value)
     th.join(5)
     assert len(hello) == 1 and hello[0][:4] == struct.pack("<I", tsdb_client.PROTOCOL_VERSION) and seen == []
 

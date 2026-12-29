@@ -59301,7 +59301,10 @@ struct cfeed_bg {
     uint32_t vol;
     int rc;
     int end_status;
-    _Atomic int started;
+    union {
+        _Atomic int started;
+        uint64_t started_word_;
+    };
 };
 
 static int cfeed_bg_cb(void *ctx, const tsdb_feed_event *ev)

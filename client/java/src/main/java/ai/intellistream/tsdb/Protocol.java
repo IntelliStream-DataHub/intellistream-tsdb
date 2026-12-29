@@ -7,7 +7,7 @@ final class Protocol {
      * TSDB_EXACT and 128-byte LAST_STATS (P7); 18 a filter on the value, first and last per bucket, QUERY_RESAMPLE;
      * 19 durable change-feed slots (ops 42..45, FEED_SUBSCRIBE slot_len) and TOPOLOGY per-volume redundancy margins. */
     static final int VERSION = 19;
-    static final int MIN_VERSION = 16;     /* the oldest server the client connects to */
+    static final int MIN_VERSION = 19;     /* the oldest server the client connects to (1.0.0 protocol floor) */
     static final int DEFAULT_PORT = 7070;
     static final int MAX_FRAME = 256 << 20;
     static final int HEADER = 9;           /* u32 length, u32 id, u8 op */

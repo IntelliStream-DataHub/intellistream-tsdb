@@ -52,10 +52,11 @@ the same data;</li>
 <dd>Link <code>libtsdb.a</code> into a C program, or use the embedded mode of the Rust, Python or Java clients. The
 database is a directory on disk. There is no server and no network.</dd>
 <dt>As a server, tsdbd</dt>
-<dd>Run <code>tsdbd</code> and talk to it over TCP (with optional TLS 1.2/1.3 from Rust, Python, and pure-Java
-<code>tsdb-client</code>, or RDMA verbs from C and
+<dd>Run <code>tsdbd</code> and talk to it over TCP (with optional TLS 1.2/1.3 and mTLS from C/<code>tsdb</code> CLI,
+Rust, Python, and pure-Java <code>tsdb-client</code>, or RDMA verbs from C and
 <a href="clients.html#java-native">Java 22+ native FFM (<code>tsdb-client-native</code>)</a>) from C, Rust, Python or
-Java. One server answers many clients at once, or run a replicated / erasure-coded <a href="cluster.html">cluster</a>.</dd>
+Java. One server answers many clients at once, or run a replicated, erasure-coded, or shared-NFS
+<a href="cluster.html">cluster</a>.</dd>
 <dt>Over SQL or MCP (v0.12.0)</dt>
 <dd>Run <a href="sql.html"><code>tsdb-sql</code></a> (Apache DataFusion + <code>pgwire</code>) to query and insert with
 <code>psql</code> or any PostgreSQL driver, or <a href="mcp.html"><code>tsdb-mcp</code></a> to expose time series data
@@ -67,13 +68,13 @@ safely to AI assistants over stdio or HTTP/SSE.</dd>
 <li>The core storage engine is purpose-built for time series rather than general relational OLTP. When you want SQL
 queries, joins, or <code>psql</code> / BI tool access on top of your series, run the companion
 <a href="sql.html"><code>tsdb-sql</code></a> server.</li>
-<li>Client connections support SCRAM-SHA-256 logins, RBAC grants, and optional TLS 1.2/1.3 with mTLS/SNI (Rust, Python,
-and pure-Java <code>tsdb-client</code>; the C client, CLI, and <code>tsdb-client-native</code> are plaintext TCP /
-RDMA only). Cluster peer and metrics ports remain intended for a trusted
-network. See <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a>.</li>
-<li>It is still pre-1.0. Until 1.0, a new 0.x minor version may change the disk or cluster format and require moving
-data with <a href="operations.html#backup">export and import</a> (see
-<a href="operations.html#upgrade-014">upgrading from 0.13.0 to 0.14.0</a>).</li>
+<li>Client, cluster peer, and HTTP <code>/metrics</code> &amp; UI ports all support TLS 1.2/1.3 with mTLS, alongside
+SCRAM-SHA-256 / <code>SCRAM-SHA-256-PLUS</code> logins and RBAC grants (C/<code>tsdb</code> CLI, Rust, Python, and
+pure-Java <code>tsdb-client</code>; Java FFM <code>tsdb-client-native</code> is plaintext TCP / RDMA only). See
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a>.</li>
+<li><code>1.0.0-rc.1</code> freezes disk format <strong>13</strong>, wire protocol <strong>19</strong> (floor
+<strong>19</strong>), and cluster compat triple <strong><code>13 15 16</code></strong> for the 1.x line (see
+<a href="operations.html#upgrade-100">upgrading from 0.14.0 to 1.0.0</a>).</li>
 </ul>
 
 <h2 id="features">What it can do</h2>

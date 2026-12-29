@@ -412,7 +412,7 @@
 #include <stdint.h>
 
 #define TSDB_PROTOCOL_VERSION 19
-#define TSDB_PROTOCOL_MIN 16 /* v0.12.0 breaking protocol (SERIES_CREATE flags, TSDB_COUNTER, TSDB_IDEMP); v17 adds lossy */
+#define TSDB_PROTOCOL_MIN 19 /* v1.0.0 frozen wire protocol floor (durable change-feed slots + TOPOLOGY margins) */
 #define TSDB_DEFAULT_PORT 7070
 #define TSDB_MAX_FRAME (256u << 20)
 #define TSDB_FRAME_HEADER 9 /* length + id + op */

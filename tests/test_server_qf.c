@@ -472,13 +472,22 @@ static void test_frames(void)
     static const uint8_t ops[] = {TSDB_OP_QUERY_RAW, TSDB_OP_QUERY_VALUES, TSDB_OP_QUERY_LTTB, TSDB_OP_QUERY_BUCKETS,
                                   TSDB_OP_QUERY_BOUNDS, TSDB_OP_QUERY_RESAMPLE};
     uint8_t q[256], m[512];
-    int old = raw_connect(17), now = raw_connect(18);
+    /* A client below TSDB_PROTOCOL_MIN (19 in 1.0.0) is refused at HELLO */
+    {
+        int old = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(old >= 0 && connect(old, (struct sockaddr *)&a, sizeof a) == 0);
+        uint32_t v17 = 17;
+        CHECK(raw_status(old, TSDB_OP_HELLO, &v17, 4) == TSDB_ERR_INVALID);
+        close(old);
+    }
+    int now = raw_connect(TSDB_PROTOCOL_VERSION);
     for (size_t i = 0; i < sizeof ops; i++) {
         bool fields = ops[i] == TSDB_OP_QUERY_BUCKETS || ops[i] == TSDB_OP_QUERY_BOUNDS;
         bool resample = ops[i] == TSDB_OP_QUERY_RESAMPLE;
         size_t n = put_request(q, ops[i], TSDB_QFIELDS_FILTER, 1);
         CHECK(raw_status(now, ops[i], q, n) == 0);
-        CHECK(raw_status(old, ops[i], q, n) == TSDB_ERR_INVALID);
         CHECK(raw_status(now, ops[i], q, n - 1) == TSDB_ERR_INVALID); /* cut short, and a byte more */
         CHECK(raw_status(now, ops[i], q, n + 1) == TSDB_ERR_INVALID);
         /* the same as the template of a QUERY_MULTI of one series */
@@ -491,11 +500,9 @@ static void test_frames(void)
         memcpy(m + 32, q, n);
         uint64_t any = TSDB_MANY_SERIES;
         memcpy(m + 32, &any, 8);
-        int mf = raw_connect(18), mo = raw_connect(17); /* the END frame stays unread: a connection each */
+        int mf = raw_connect(TSDB_PROTOCOL_VERSION); /* the END frame stays unread: a connection each */
         CHECK(raw_status(mf, TSDB_OP_QUERY_MULTI, m, 32 + n) == (ops[i] == TSDB_OP_QUERY_RAW ? TSDB_ERR_INVALID : 0));
-        CHECK(raw_status(mo, TSDB_OP_QUERY_MULTI, m, 32 + n) == TSDB_ERR_INVALID);
         close(mf);
-        close(mo);
         if (resample) {
             q[34] = 2; /* a reserved flag, a reserved byte, a method that does not exist */
             CHECK(raw_status(now, ops[i], q, n) == TSDB_ERR_INVALID);
@@ -517,15 +524,11 @@ static void test_frames(void)
         CHECK(raw_status(now, ops[i], q, n) == TSDB_ERR_INVALID);
         n = put_request(q, ops[i], TSDB_QFIELDS_FIRST_LAST, 0);
         CHECK(raw_status(now, ops[i], q, n) == 0);
-        CHECK(raw_status(old, ops[i], q, n) == TSDB_ERR_INVALID);
         n = put_request(q, ops[i], TSDB_QFIELDS_FIRST_LAST | TSDB_SPREAD, 0);
         CHECK(raw_status(now, ops[i], q, n) == TSDB_ERR_INVALID);
         n = put_request(q, ops[i], 16, 0);
         CHECK(raw_status(now, ops[i], q, n) == TSDB_ERR_INVALID);
-        n = put_request(q, ops[i], TSDB_SPREAD, 0); /* what older versions have goes on */
-        CHECK(raw_status(old, ops[i], q, n) == 0);
     }
-    close(old);
     close(now);
 }
 

@@ -335,7 +335,7 @@ fn feed_reconnects_before_and_never_during() {
     assert!(matches!(r, Err(Error::Io(_))), "{r:?}");
 }
 
-/// A server that says it speaks version 17 must not get either op.
+/// A server below the 1.0 protocol floor (19) is refused at connect and never gets a feed op.
 #[test]
 fn an_older_server_is_not_asked() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -348,18 +348,15 @@ fn an_older_server_is_not_asked() {
         r.extend_from_slice(&b[4..8]);
         r.push(0);
         r.extend_from_slice(&0i32.to_le_bytes());
-        r.extend_from_slice(&17u32.to_le_bytes());
+        r.extend_from_slice(&18u32.to_le_bytes());
         r.extend_from_slice(&[0; 4]);
         s.write_all(&r).unwrap();
         let mut rest = Vec::new();
         s.read_to_end(&mut rest).unwrap();
         rest
     });
-    let mut c = Client::connect(&*addr).unwrap();
-    let r = c.feed(&FeedOpts::default(), |_| ControlFlow::Continue(()));
-    assert!(matches!(r, Err(Error::Server(Status::Invalid))), "{r:?}");
-    assert!(matches!(c.feed_info(), Err(Error::Server(Status::Invalid))));
-    drop(c);
+    let r = Client::connect(&*addr);
+    assert!(matches!(r, Err(Error::Protocol(_))), "{r:?}");
     assert_eq!(srv.join().unwrap(), Vec::<u8>::new());
 }
 

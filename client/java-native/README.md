@@ -12,9 +12,10 @@ It shares all public value types (`Points`, `Column`, `Bucket`, `Group`, `Latest
 
 **Licence: Apache-2.0** (both `tsdb-client-native` and `libtsdbclient.so`). Neither contains the AGPL storage engine.
 
-> **TLS note:** `libtsdbclient.so` currently supports plaintext TCP and RDMA verbs only. Passing a non-null
-> `TlsOptions` to `NativeConnectOptions.tls(...)` fails `connect` with `Status.ERR_INVALID` rather than silently
-> downgrading to cleartext. Use the pure-Java `tsdb-client` (`client/java`) when TLS 1.2/1.3 is required.
+> **TLS note:** The Java FFM binding (`tsdb-client-native`) currently exposes plaintext TCP and RDMA verbs only
+> (passing a non-null `TlsOptions` to `NativeConnectOptions.tls(...)` fails `connect` with `Status.ERR_INVALID`
+> rather than silently downgrading to cleartext). Use the pure-Java `tsdb-client` (`client/java`) when TLS 1.2/1.3
+> is required from Java.
 
 ## Install locally from source
 
@@ -43,7 +44,7 @@ Then add the dependency to your `pom.xml` (`tsdb-client` is pulled transitively)
 <dependency>
   <groupId>ai.intellistream</groupId>
   <artifactId>tsdb-client-native</artifactId>
-  <version>0.14.0</version>
+  <version>1.0.0</version>
 </dependency>
 ```
 
@@ -54,7 +55,7 @@ Run the bundled example (`src/main/java/ai/intellistream/tsdb/ffm/example/Native
 
 ```sh
 java --enable-native-access=ALL-UNNAMED \
-  -cp client/java-native/target/tsdb-client-native-0.14.0.jar \
+  -cp client/java-native/target/tsdb-client-native-1.0.0.jar \
   ai.intellistream.tsdb.ffm.example.NativeExample 127.0.0.1 7070 admin /tmp/tsdb-demo/password
 ```
 

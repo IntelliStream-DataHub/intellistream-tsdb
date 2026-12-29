@@ -6,6 +6,84 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
+## [1.0.0-rc.1] - 2026-12-29
+
+First release candidate for **tsdb 1.0.0**, freezing **disk format 13**, **wire protocol 19 (floor 19)**, **metadata
+snapshot 15**, **peer protocol 16**, **compat triple `13 15 16`**, and **embedded C ABI 10** for the 1.x release line.
+Single-node `0.14.0` databases open directly; upgrade clients alongside `tsdbd` because the 1.0 wire protocol floor is
+now **19** (`0.14.0` protocol-18 clients are refused at `HELLO` with `TSDB_ERR_INVALID`).
+
+**Clusters need a maintenance window (`0.14.0` -> `1.0.0-rc.1`).** Peer protocol advances from `15` to `16`
+(`PL_CL_VERSION` `15 -> 16` for forwarded protocol-19 client ops, durable feed slots, `TOPOLOGY` margins, and
+shared-mode cluster RPCs), raising the compat triple from `13 15 15` to **`13 15 16`**, so rolling upgrades from
+`0.14.0` are refused (`upgrade check`, `node prepare`, peer `HELLO`, and startup state-file checks name both triples).
+Carry data over in a maintenance window ([docs/cluster-operations.md#format-change](docs/cluster-operations.md#format-change)):
+take a full `tsdb cluster backup` while serving on `0.14.0` -> stop every writer -> take a final `tsdb cluster backup`
+and `backup verify` -> stop every `tsdbd` -> export the final backup with `0.14.0`'s `tsdb`
+(`tsdb cluster backup export DIR --id ID -o cluster-014.tsdbdump`) -> install `1.0.0-rc.1` and start `tsdbd` on new,
+empty directories (`cluster init`, `node add`, `volume add`, recreate logins/grants) ->
+`tsdb import --server ... cluster-014.tsdbdump --volume NAME=NAME` -> `tsdb cluster upgrade finish`. Rows acknowledged
+after the final backup's `P` are not carried over. Within `1.0.x` (`13 15 16`), clusters support rolling upgrades one
+server at a time.
+
+### Added
+
+- **Full end-to-end TLS 1.2/1.3 & mTLS coverage:**
+  - HTTP `/metrics` & `--metrics-ui` TLS/mTLS (`--metrics-tls-cert`, `--metrics-tls-key`, `--metrics-tls-ca`,
+    `--metrics-tls-client-auth`).
+  - C client (`libtsdbclient`), `tsdbc_spool`, and `tsdb` CLI TLS 1.2/1.3, mTLS, and
+    `SCRAM-SHA-256-PLUS` channel binding.
+  - Cluster peer-port mTLS (`--peer-tls-cert`, `--peer-tls-key`, `--peer-tls-ca`, `--peer-tls-min-version` /
+    `cluster.peer.tls.*`) across Raft, heartbeats, replication, forwarding, and `tsdb cluster` admin CLI commands.
+- **Complete Change Feed (F4, F5, F8, F9, H2):**
+  - **Durable server-side slots (F4, Protocol 19 ops 42–45):** `FEED_ADVANCE`, `FEED_SLOT_CREATE`, `FEED_SLOT_DROP`,
+    `FEED_SLOT_LIST`, and `FEED_SUBSCRIBE` slot resume with server-side retention pinning (`FSLOTS`),
+    `TSDB_FEED_SLOT_RESET`, and `TSDB_FEED_SLOT_FROM_OLDEST` across C, Rust, Python, and Java clients.
+  - **Read-only NFS follower feed reading (F5):** durable `FEEDPOS` markers enable read-only NFS followers to stream
+    committed change-feed events safely.
+  - **Replicated & EC cluster feed mode (H2):** change feed streaming and slot coordination on replicated and
+    erasure-coded cluster volumes.
+  - **Apache Pulsar `TsdbSource` & mirror `TsdbSink` (F9):** Avro `Event.avsc` schema, resumable durable-slot
+    `TsdbSource`, and mirror-mode `TsdbSink`.
+  - **Jepsen `feed` workload (F8):** fault-injection testing of change-feed delivery, ordering, and slot durability.
+- **R8-2 `TOPOLOGY` per-volume redundancy margins (Protocol 19):** `TOPOLOGY` replies carry `young_margin`,
+  `settled_margin`, `settled_tier`, and `margin_flags` across C, Rust, Python, and Java clients.
+- **R15 single-server tier C API:** `tsdb_tier_set` and `tsdb_tier_status` in `include/tsdb.h` / `libtsdb` for live
+  single-server erasure-coded local tier configuration and status inspection.
+- **N1 NFS storage domain polish & shared NFS HA mode (`--mode shared`, `docs/design-ha-modes.md`):**
+  - Automatic NFS/NFSv4 mountpoint discovery from `/proc/self/mountinfo` (including octal space unescaping and nested
+    longest-prefix matching), per-domain Prometheus metrics (`tsdb_storage_domain_*`), and bounded SIGTERM shutdown on
+    hung storage domains.
+  - `--mode shared` cluster mode (`src/shlock.[ch]`, `server/shvol.[ch]`): `F_OFD_SETLK` fencing across `<vol>/LOCK`
+    and engine append-only fds (`SERIES`, `STATES`, `CLASSES`, `RETENTION`, `FNO`, `LOSSY`, `WAL`), dual alternating
+    owner slots, dual 256 MiB sparse checksummed ledger regions, epoch-named `MANIFEST.<E>`, `CLAIM` back-channel,
+    local `volumes.cache` (M4), G2 epoch refusal, rollback detection, M16 read barrier & F4 ack-gate continuity, M24
+    clock gate fallback, planned handoff (`volume move`), automatic lease failover, `domain maint`/`rolled-back`,
+    per-volume `volume ack-divergence`, `volume relocate`, `tsdb cluster adopt`, M17 cold reopen, and M18 quorumless
+    reserved-epoch (`E+1`) self-claim.
+- **Value proposition document:** [VALUE_PROPOSITION.md](VALUE_PROPOSITION.md) summarizing published benchmark results,
+  storage/server efficiency, 1.0 capabilities, honest limits, and a customer pilot checklist.
+
+### Changed
+
+- **1.0.0 protocol floor freeze:** `TSDB_PROTOCOL_MIN` raised from `16` to `19` across `tsdbd`, C, Rust, Python, and
+  Java clients. `1.x` releases will maintain backwards compatibility with protocol `19+` and disk format `13`.
+- All package manifests, headers, lockfiles, and documentation updated to `1.0.0`.
+
+### Fixed
+
+- Hardened change-feed slot/stream edge cases, CI workflow checks, and shared-mode fencing/teardown lifecycles
+  (halt-poison-then-unlock L1(a) ordering, off-Raft volume directory preparation, quorumless `QUERY_MULTI`/`QUERY_LATEST`
+  read barriers, and M18 mutation gating).
+
+### Known limitations
+
+- **Shared NFS mode (`--mode shared`) requires N0 hardware validation** against the target NFSv4.1/4.2 server and
+  kernel version before production use to confirm server-side OFD lock revocation (`NFS_LOCK_LOST` / `EIO`) under
+  partitions and pauses (`docs/design-ha-modes.md`).
+- **BMC fencing (`--failover bmc`)** and multi-site thin-link asynchronous replication (`docs/design-site-replication.md`)
+  remain post-1.0 items.
+
 ## [0.14.0] - 2026-12-28
 
 Wire protocol **18** (floor still 16) and embedded C ABI **10**. The disk format stays 13 and a 0.13.0 database opens as

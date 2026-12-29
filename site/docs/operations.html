@@ -258,6 +258,39 @@ build/tsdb /data/sensors-new import /backup/sensors.tsdbdump --create-volumes \
 <p>Then point tsdbd at the new directory, check your queries, and only then delete the old database and its volume
 directories.</p>
 
+<h3 id="upgrade-100">Upgrading from 0.14.0 to 1.0.0</h3>
+<p><code>1.0.0</code> freezes disk format <strong>13</strong> &mdash; so standalone <code>0.14.0</code> databases open
+directly without an export/import &mdash; while moving the cluster compat triple from
+<code>13 15 15</code> &rarr; <strong><code>13 15 16</code></strong> (<code>level 1</code>) and freezing the wire
+protocol at <strong>19</strong> (floor <strong>19</strong>; upgrade clients alongside <code>tsdbd</code>). Embedded C
+ABI stays at <strong>10</strong>. Cluster rolling upgrades across the triple mismatch are refused, so plan a short
+maintenance window; within <code>1.0.x</code>, clusters support zero-downtime rolling upgrades.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Deployment"><button type="button" role="tab" data-key="single">Single node</button><button type="button" role="tab" data-key="cluster">Cluster</button></div>
+<div class="tabpanel" role="tabpanel" data-key="single"><pre><code class="language-sh" data-src="docs/site-examples.md#Upgrading from 0.14.0 to 1.0.0"># Single-node (disk format stays 13; opens 0.14.0 directories directly; protocol floor is 19):
+# 1. Stop tsdbd (and any read-only followers), install 1.0.0
+# 2. Start the 1.0.0 tsdbd on /data/sensors and upgrade clients to 1.0.0 (protocol 19)
+# 3. Restart any read-only followers on 1.0.0
+tsdbd --dir /data/sensors</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="cluster"><pre><code class="language-sh" data-block="2" data-src="docs/site-examples.md#Upgrading from 0.14.0 to 1.0.0"># Cluster maintenance window (rolling upgrades across 13 15 15 -&gt; 13 15 16 are refused):
+# 1. Take an online backup while serving with 0.14.0
+tsdb-0.14 cluster backup 192.0.2.11:7071 --to /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
+
+# 2. Stop every writer, take the final backup, and verify it
+#    (rows acknowledged after this final backup's position P are not carried over)
+tsdb-0.14 cluster backup 192.0.2.11:7071 --to /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
+tsdb-0.14 cluster backup verify /mnt/backup/tsdb
+
+# 3. Stop all tsdbd nodes, then export the final backup using 0.14.0's tsdb
+tsdb-0.14 cluster backup export /mnt/backup/tsdb --id FINAL_BACKUP_ID -o cluster-014.tsdbdump
+
+# 4. Install 1.0.0, start tsdbd on new empty directories, initialize the cluster/volumes/logins
+#    (tsdb cluster init, node add, volume add, user add, grant), then import and finish:
+tsdb import --server 192.0.2.11:7070 --login admin --password-file /etc/tsdb/admin.pw \
+    cluster-014.tsdbdump --volume sensors=sensors
+tsdb cluster upgrade finish 192.0.2.11:7071 --secret-file /etc/tsdb/cluster.secret</code></pre></div>
+</div>
+
 <h3 id="upgrade-014">Upgrading from 0.13.0 to 0.14.0</h3>
 <p><code>0.14.0</code> keeps disk format <strong>13</strong> &mdash; so standalone <code>0.13.0</code> databases open
 directly without an export/import &mdash; while moving the cluster compat triple from
