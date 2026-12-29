@@ -6,7 +6,7 @@
  *   jepsen --dir DIR [--nemesis kill|power|pause|eio|misdirect|rot|outage|settle-steps|store-eio|store-stuck|
  *                               store-lost|salvage|fill|single-copy|none] [--seconds 20]
  *          [--clients 8] [--seed N] [--crashfs build/libcrashfs.so] [--outagefs build/liboutagefs.so]
- *          [--workload kv|classes|lossy] [--verify-checksums] [--auth] [--feed] [--tier N] [--reencode]
+ *          [--workload kv|classes|lossy|feed] [--verify-checksums] [--auth] [--feed] [--tier N] [--reencode]
  *
  * Tier (--tier N; R7/R15, docs/design-cluster-data.md 10.2, §15.9): the database lives in DIR/db with N store
  * directories in DIR/tier/s0..s(N-1) configured via `tsdb DIR/db tier add` (`TIERS`), with timing overrides in
@@ -285,6 +285,7 @@ static uint64_t seed = 1;
 static tsdb_sid ids[MAX_SERIES];
 static bool classes;                /* --workload classes */
 static bool lossy_wl;               /* --workload lossy */
+static bool feed_wl;                /* --workload feed (docs/design-cdc.md §6.3, F8) */
 static bool auth;                   /* --auth: the servers require a login, the clients log in as KV_USER */
 static bool feed;                   /* --feed: the change feed is on (retained WAL segments), checked offline */
 static int feed_checks;             /* directories checked offline */
@@ -556,7 +557,8 @@ static bool proc_stopped(pid_t pid)
  * are relied upon by what was acknowledged: the server has to stop. */
 static bool eio_fails_call_only(const char *base)
 {
-    return !strncmp(base, "tmp_", 4) || !strncmp(base, "txn_", 4) || !strcmp(base, "CLOCK");
+    return !strncmp(base, "tmp_", 4) || !strncmp(base, "txn_", 4) || !strcmp(base, "CLOCK") ||
+           !strcmp(base, "FEEDPOS");
 }
 static int failstops, eio_problems;
 static int lives_faulty, lives_clean, lives_died_starting; /* servers started under the nemesis, by kind */
@@ -1339,7 +1341,7 @@ static void start_server_run(bool faulty)
         th_follow_me(follow, sizeof follow);
         { /* the log of an epoch is appended to (misdirect, rot, outage, keep): this server's lines begin where the file ends now */
             struct stat lsb;
-            slog_from = (md || rot || outage || tier_n || getenv("JEPSEN_KEEP")) && !getenv("JEPSEN_VERBOSE") && stat(slogpath, &lsb) == 0 ? (long)lsb.st_size : 0;
+            slog_from = (md || rot || outage || tier_n || feed_wl || getenv("JEPSEN_KEEP")) && !getenv("JEPSEN_VERBOSE") && stat(slogpath, &lsb) == 0 ? (long)lsb.st_size : 0;
         }
         if (walio_shm)
             memset(walio_shm, 0, sizeof *walio_shm);
@@ -1411,8 +1413,8 @@ static void start_server_run(bool faulty)
                 setenv("TSDB_TEST_TIER_HEALTH", "stall_ms=1000,every_ms=200,ok_need=2,fast_ms=500", 1);
             if (!getenv("JEPSEN_VERBOSE")) { /* kept for a server that does not come up */
                 bool keep = getenv("JEPSEN_KEEP") != NULL;
-                int lfd = open(slogpath, O_WRONLY | O_CREAT | (md || rot || outage || keep || tier_n ? O_APPEND : O_TRUNC),
-                               0644); /* the tier: tier_check counts the settle lines of every server of the run */
+                int lfd = open(slogpath, O_WRONLY | O_CREAT | (md || rot || outage || keep || tier_n || feed_wl ? O_APPEND : O_TRUNC),
+                               0644); /* the tier/feed: keep lines across restarts for settle/FNO-tear checks */
                 if (lfd < 0)
                     lfd = open("/dev/null", O_WRONLY);
                 else if (keep) { /* JEPSEN_KEEP: every server's log, each headed by when it started */
@@ -1442,7 +1444,7 @@ static void start_server_run(bool faulty)
                 av[ac++] = "--granule-rows", av[ac++] = CL_STR(CL_GRANULE_ROWS);
                 av[ac++] = "--merge-idle-s", av[ac++] = "1";
                 av[ac++] = "--flush-interval-ms", av[ac++] = "500";
-            } else if (tier_reencode) {
+            } else if (tier_reencode || feed_wl) {
                 av[ac++] = "--merge-idle-s", av[ac++] = "1";
                 av[ac++] = "--flush-interval-ms", av[ac++] = "500";
             }
@@ -5059,6 +5061,7 @@ static void *nemesis_thread(void *arg)
                     usleep((useconds_t)atoi(mm + 14) * 1000);
                 if (!strncmp(mm, "powerspinstep:", 14)) /* the same, spinning */
                     spin_ms(atoi(mm + 14));
+                int64_t sig_ns = now_ns();
                 signal_pid(pid, SIGUSR2);
                 if (!strncmp(mm, "pullspin:", 9)) /* spins after the plug, as the server dies, before it looks for the death: idle time of the step */
                     spin_ms(atoi(mm + 9));
@@ -5083,6 +5086,8 @@ static void *nemesis_thread(void *arg)
                         poke_server(pid); /* the clients are gone: no traffic brings the file operation the power loss waits for */
                 }
                 atomic_fetch_sub(&nem_inprog, 1);
+                if (gone && !server_faulty && WIFSIGNALED(st) && WTERMSIG(st) == SIGUSR2)
+                    record_cut_span(pid, sig_ns, sig_ns, now_ns()); /* clean fallback server has no crashfs cut line */
                 waited += now_ns() - w0;
                 if (gone && WIFEXITED(st) && WEXITSTATUS(st) == 99 && pull_logged(pid)) /* counted when the shim says the signal reached it and the server lost power (its exit 99), stamped when it was asked */
                     nem_fault_span(issued, now_ns());
@@ -5255,10 +5260,10 @@ static void *nemesis_thread(void *arg)
                         eio_problems++;
                         fprintf(stderr, "  after EIO on %s, a file of a store, the server stopped: only the store is "
                                 "to fail\n", failed);
-                    } else if (!ours && !strcmp(base, "CLOCK")) {
+                    } else if (!ours && (!strcmp(base, "CLOCK") || !strcmp(base, "FEEDPOS"))) {
                         eio_problems++;
-                        fprintf(stderr, "  after EIO on %s the server stopped: a failed store of CLOCK is to be logged and tried "
-                                "again, never a fail-stop\n", failed);
+                        fprintf(stderr, "  after EIO on %s the server stopped: a failed store of %s is to be logged and tried "
+                                "again, never a fail-stop\n", failed, base);
                     }
                 } else {
                     /* a file of a store: the store fails (no more puts and deletes, no more settles in this
@@ -5603,6 +5608,7 @@ static bool older_seen(uint32_t w1, uint32_t w2)
  * searched in a sorted copy made the first time it is asked (the checker is one thread), so a final state of thousands of
  * keys against a replace of thousands is not thousands of times thousands. */
 static uint32_t **skeys; /* per write id, NULL until sorted; only for writes of more than WROTE_LINEAR keys */
+static uint32_t skeys_nw;
 #define WROTE_LINEAR 16
 static int cmp_u32(const void *a, const void *b)
 {
@@ -6117,6 +6123,7 @@ static int check(const uint32_t *final)
         dead_at[w] = INT64_MAX;
     }
     skeys = calloc(nw, sizeof *skeys);
+    skeys_nw = nw;
     dcnt = calloc(koff[nseries] + 1, sizeof *dcnt);
     size_t ndel = 0;
     for (uint32_t w = 1; w < nw; w++)
@@ -6665,17 +6672,22 @@ static int check(const uint32_t *final)
     free(dead_at);
     free(cuttable);
     cuttable = NULL;
-    free(may_lose);
-    may_lose = NULL;
+    if (!feed_wl) {
+        free(may_lose);
+        may_lose = NULL;
+    }
     free(cut_at);
     cut_at = NULL;
     free(reaped_cuts);
     reaped_cuts = NULL;
     nreaped_cuts = cap_reaped_cuts = 0;
-    for (uint32_t w = 0; skeys && w < nw; w++)
-        free(skeys[w]);
-    free(skeys);
-    skeys = NULL;
+    if (!feed_wl) {
+        for (uint32_t w = 0; skeys && w < nw; w++)
+            free(skeys[w]);
+        free(skeys);
+        skeys = NULL;
+        skeys_nw = 0;
+    }
     free(dcnt);
     free(dlist);
     free(lb);
@@ -7557,6 +7569,7 @@ static int make_volumes(void)
 }
 
 #include "lossy_workload.h"
+#include "feed_workload.h"
 
 static int create_series(int from, int to)
 {
@@ -7985,10 +7998,13 @@ int main(int argc, char **argv)
         case 's': seed = strtoull(optarg, NULL, 10); break;
         case 'f': crashfs = optarg; break;
         case 'w':
-            if (strcmp(optarg, "kv") && strcmp(optarg, "classes") && strcmp(optarg, "lossy"))
+            if (strcmp(optarg, "kv") && strcmp(optarg, "classes") && strcmp(optarg, "lossy") && strcmp(optarg, "feed"))
                 return 2;
             classes = !strcmp(optarg, "classes");
             lossy_wl = !strcmp(optarg, "lossy");
+            feed_wl = !strcmp(optarg, "feed");
+            if (feed_wl)
+                feed = true;
             break;
         case 'V': verify = true; break;
         case 'A': auth = true; break;
@@ -8054,6 +8070,7 @@ int main(int argc, char **argv)
                       (tier_nem && (tier_legacy || classes || lossy_wl)) || (tier_reencode && (!tier_n || tier_nem));
     if (!dir || (shim && !outage && !tier_nem && !crashfs) || (need_outagefs && !outagefs_lib) ||
         (lossy_wl && (nclients < 2 || auth)) ||
+        (feed_wl && (outage || md || rot || tier_n || settle_steps)) ||
         (outage && (classes || lossy_wl || auth)) || ((md || rot) && (classes || lossy_wl)) || bad_tier_n ||
         (settle_steps && !tier_n) || wal_sync_ms < 0 ||
         (wal_sync_ms > 0 &&
@@ -8061,8 +8078,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: jepsen --dir DIR [--nemesis kill|power|pause|eio|misdirect|rot|outage|settle-steps|\n"
                         "                                   store-eio|store-stuck|store-lost|salvage|fill|single-copy|none]\n"
                         "              [--seconds S] [--clients N] [--seed N] [--crashfs build/libcrashfs.so]\n"
-                        "              [--workload kv|classes|lossy] [--verify-checksums]   (misdirect and rot: workload kv)\n"
-                        "              [--wal-sync-ms MS]   (periodic WAL sync: workload kv under power, kill or none)\n"
+                        "              [--workload kv|classes|lossy|feed] [--verify-checksums]   (misdirect and rot: workload kv)\n"
+                        "              [--wal-sync-ms MS]   (periodic WAL sync: workload kv or feed under power, kill or none)\n"
                         "              [--auth] [--feed] [--tier N] [--reencode]   (N stores, >= 3 or 1 for single-copy; not with outage,\n"
                         "              misdirect, rot or --verify-checksums; settle-steps and --reencode need --tier)\n"
                         "              [--outagefs build/liboutagefs.so]   (required for outage, store-eio, store-stuck, fill)\n");
@@ -8192,6 +8209,8 @@ int main(int argc, char **argv)
     JP_PHASE("setup: creating the series");
     if (create_series(0, early))
         return 2;
+    if (feed_wl && fwl_setup())
+        return 2;
     if (shim) { /* from here on, file operations may lose power or fail */
         pthread_mutex_lock(&server_lock);
         stop_server(SIGTERM);
@@ -8213,6 +8232,8 @@ int main(int argc, char **argv)
     JP_PHASE("running (clients and the nemesis)");
     for (int i = 0; i < nclients; i++)
         pthread_create(&th[i], NULL, lossy_wl ? lwl_client : client, (void *)(intptr_t)i);
+    if (feed_wl)
+        fwl_start();
     nem_clock = true;
     nem_t0_ns = now_ns();
     if (pthread_create(&watch_th, NULL, watcher, NULL) == 0)
@@ -8270,6 +8291,10 @@ int main(int argc, char **argv)
     JP_PHASE("stopped: joining the clients");
     for (int i = 0; i < nclients; i++)
         join_bounded(th[i], "a client", req_deadline_s + 30);
+    if (feed_wl) {
+        JP_PHASE("stopped: joining the feed consumers");
+        fwl_join();
+    }
     JP_PHASE("stopped: joining the follower reader");
     if (fport)
         join_bounded(fr, "the follower reader", req_deadline_s + 30);
@@ -8322,6 +8347,8 @@ int main(int argc, char **argv)
         start_server(false);
     if (!damaged && (lossy_wl ? lwl_take_snap(lsnap1) : final_state(final)) != 0)
         damaged = true;
+    if (!damaged && feed_wl)
+        fwl_drain_all();
     if (!damaged) {
         stop_server(SIGTERM);
         start_server(false);
@@ -8398,6 +8425,22 @@ int main(int argc, char **argv)
         if (stray_rows)
             VIOLATION("%d rows at timestamps no write used in the final reads\n", stray_rows);
         v = check(damaged ? NULL : final); /* counts the follower's violations too */
+        if (feed_wl) {
+            if (damaged) {
+                VIOLATION("feed: database damaged or unreadable at final check\n");
+                v++;
+            } else {
+                v += fwl_check(final, fnull);
+            }
+            free(may_lose);
+            may_lose = NULL;
+            for (uint32_t w = 0; skeys && w < skeys_nw; w++)
+                free(skeys[w]);
+            free(skeys);
+            skeys = NULL;
+            skeys_nw = 0;
+            fwl_free();
+        }
     }
     if (latest_on && !lossy_wl) {
         printf("latest: %u null writes ok, %d answers checked, %d final answers checked, %d answers wrong\n", nulls_ok,

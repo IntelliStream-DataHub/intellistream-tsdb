@@ -71,7 +71,7 @@ HARNESS_TARGETS="soak-selftest soakops-selftest alert-selftest runbook-selftest 
  jepsen-cluster-sanitized jepsen-selftest jepsen-cluster-selftest jepsen-backup-selftest sim-repl-soak place-soak
  sim-place-soak-classes meta-soak"
 JEPSEN_NEMESES_COVERED="kill power pause eio misdirect rot outage settle-steps store-eio store-stuck store-lost salvage fill single-copy"
-JEPSEN_WORKLOADS_COVERED="kv classes lossy"
+JEPSEN_WORKLOADS_COVERED="kv classes lossy feed"
 # left out of the weekly gate on purpose (name|reason); the test requires a reason for every one
 EXCLUDED_LIST="
 nemesis:none|jepsen.c's none is the control run without faults, used inside the selftests

@@ -147,6 +147,20 @@ jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEP
 jepsen-run|--seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done &&
 jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --feed --nemesis eio
 jepsen-run|--seconds $(call jsec,20) --crashfs $(B)/libcrashfs.so &&
+jepsen-run|echo "== tsdbd --io $$io, workload feed (F8 change-feed consumers and slots)" &&
+jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload feed --nemesis kill
+jepsen-run|--seconds $(call jsec,20) &&
+jepsen-run|for seed in $(JEPSEN_SEEDS); do
+jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload feed --nemesis power
+jepsen-run|--seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done &&
+jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload feed --nemesis pause
+jepsen-run|--seconds $(call jsec,20) &&
+jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload feed --nemesis eio
+jepsen-run|--seconds $(call jsec,20) --crashfs $(B)/libcrashfs.so &&
+jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload feed --auth --nemesis kill
+jepsen-run|--seconds $(call jsec,20) &&
+jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload feed --wal-sync-ms 50 --nemesis power
+jepsen-run|--seconds $(call jsec,20) --seed 1 --crashfs $(B)/libcrashfs.so &&
 jepsen-run|echo "== tsdbd --io $$io, workload lossy" &&
 jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload lossy --nemesis kill
 jepsen-run|--seconds $(call jsec,20) &&
