@@ -149,6 +149,39 @@ final class Native {
             JAVA_LONG.withName("retained_bytes"),
             JAVA_LONG.withName("last_event")).withName("tsdb_feed_info");
 
+    static final StructLayout FEED_SLOT_SPEC = MemoryLayout.structLayout(
+            PTR.withName("name"),
+            PTR.withName("owner"),
+            PTR.withName("volumes"),
+            SIZE_T.withName("nvolumes"),
+            JAVA_LONG.withName("max_age_s"),
+            JAVA_LONG.withName("max_bytes")).withName("tsdb_feed_slot_spec");
+
+    static final StructLayout FEED_SLOT_VOL_INFO = MemoryLayout.structLayout(
+            JAVA_INT.withName("volume"),
+            JAVA_INT.withName("state"),
+            JAVA_INT.withName("inv_reason"),
+            JAVA_INT.withName("check"),
+            JAVA_LONG.withName("feed_id"),
+            JAVA_LONG.withName("event"),
+            JAVA_LONG.withName("lag_events"),
+            JAVA_LONG.withName("lag_ms"),
+            JAVA_LONG.withName("held_bytes")).withName("tsdb_feed_slot_vol_info");
+
+    static final StructLayout FEED_SLOT_INFO = MemoryLayout.structLayout(
+            MemoryLayout.sequenceLayout(129, JAVA_BYTE).withName("name"),
+            MemoryLayout.sequenceLayout(129, JAVA_BYTE).withName("owner"),
+            MemoryLayout.paddingLayout(6),
+            JAVA_LONG.withName("slot_id"),
+            JAVA_INT.withName("state"),
+            JAVA_INT.withName("flags"),
+            JAVA_INT.withName("inv_reason"),
+            JAVA_INT.withName("reserved"),
+            JAVA_LONG.withName("max_age_s"),
+            JAVA_LONG.withName("max_bytes"),
+            PTR.withName("vols"),
+            SIZE_T.withName("nvols")).withName("tsdb_feed_slot_info");
+
     static final StructLayout FEED_CURSOR = MemoryLayout.structLayout(
             JAVA_LONG.withName("feed_id"),
             JAVA_LONG.withName("event"),
@@ -688,9 +721,17 @@ final class Native {
     static final MethodHandle FEED_DISABLE = fn("tsdb_feed_disable", i(PTR));
     static final MethodHandle FEED_INFO_GET = fn("tsdb_feed_info_get", i(PTR, JAVA_INT, PTR));
     static final MethodHandle FEED_OPEN = fn("tsdb_feed_open", i(PTR, PTR, PTR));
+    static final MethodHandle FEED_OPEN_SLOT = fn("tsdb_feed_open_slot", i(PTR, PTR, PTR, PTR));
+    static final MethodHandle FEED_SLOT_CREATE = fn("tsdb_feed_slot_create", i(PTR, PTR, JAVA_INT, PTR, SIZE_T, PTR));
+    static final MethodHandle FEED_SLOT_ADVANCE = fn("tsdb_feed_slot_advance", i(PTR, PTR, PTR, SIZE_T, JAVA_INT));
+    static final MethodHandle FEED_SLOT_DROP = fn("tsdb_feed_slot_drop", i(PTR, PTR));
+    static final MethodHandle FEED_SLOT_LIST = fn("tsdb_feed_slot_list", i(PTR, PTR, PTR));
+    static final MethodHandle FEED_SLOT_LIST_FREE = fn("tsdb_feed_slot_list_free",
+            FunctionDescriptor.ofVoid(PTR, SIZE_T));
     static final MethodHandle FEED_NEXT = fn("tsdb_feed_next", i(PTR, JAVA_INT, PTR));
     static final MethodHandle FEED_POSITION = fn("tsdb_feed_position",
             FunctionDescriptor.of(SIZE_T, PTR, PTR, SIZE_T));
+    static final MethodHandle FEED_VOLUME_FLAGS = fn("tsdb_feed_volume_flags", i(PTR, JAVA_INT));
     static final MethodHandle FEED_CLOSE = fn("tsdb_feed_close", FunctionDescriptor.ofVoid(PTR));
 
     static final MethodHandle DELETE_RANGE = fn("tsdb_delete_range", i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG));

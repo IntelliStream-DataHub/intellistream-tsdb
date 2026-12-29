@@ -107,11 +107,17 @@ pub use cluster::{
 };
 pub use database::Database;
 pub use error::{Error, Result, Status, strerror};
-pub use feed::{FeedChange, FeedCursor, FeedEvent, FeedInfo, FeedOpts, FeedOrigin};
+pub use feed::{
+    FEED_END_SLOT_INVALID, FEED_END_SLOT_MISSING, FEED_EV_SLOT_RESYNCING, FEED_SLOT_ACTIVE, FEED_SLOT_ALL_VOLUMES,
+    FEED_SLOT_INV_AGE, FEED_SLOT_INV_BYTES, FEED_SLOT_INV_FREE, FEED_SLOT_INV_NONE, FEED_SLOT_INVALID, FEED_SLOT_RESET,
+    FEED_SLOT_RESYNCED, FEED_SLOT_RESYNCING, FeedChange, FeedCursor, FeedEvent, FeedInfo, FeedOpts, FeedOrigin,
+    FeedSlotInfo, FeedSlotSpec, FeedSlotVolInfo,
+};
 pub use filter::{FilterConfig, FilterStats, SeriesFilter};
 pub use fluent::{AggregateQuery, DownsampleQuery, PointsQuery, SpreadQuery, TimeWeightedAverageQuery};
 pub use ha::{
-    DEFAULT_RETRY_BUDGET, ErrorInfo, MOVED_HANDOFF, Moved, PartialVol, TopoNode, TopoVol, Topology, Unavailable,
+    DEFAULT_RETRY_BUDGET, ErrorInfo, MOVED_HANDOFF, Moved, PartialVol, TOPO_TIER_CORRUPT, TOPO_TIER_LOST,
+    TOPO_TIER_NONE, TOPO_TIER_OK, TOPO_TIER_UNAVAILABLE, TOPO_YOUNG_NA, TopoNode, TopoVol, Topology, Unavailable,
     VOL_ANY, WHY_LOST, WHY_TOO_MANY_PARTS,
 };
 pub use keepalive::KeepAlive;

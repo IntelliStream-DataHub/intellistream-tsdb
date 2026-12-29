@@ -22,6 +22,16 @@ use crate::{column_to_py, series_column, ts_to_py};
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct FeedCursor(pub tc::FeedCursor);
 
+impl FeedCursor {
+    pub fn from_inner(c: tc::FeedCursor) -> Self {
+        Self(c)
+    }
+
+    pub fn into_inner(self) -> tc::FeedCursor {
+        self.0
+    }
+}
+
 #[pymethods]
 impl FeedCursor {
     #[new]
@@ -111,6 +121,9 @@ pub struct FeedEvent {
     /// series are deltas that add up. Those two must be applied once.
     #[pyo3(get)]
     series_flags: u32,
+    /// Protocol 19 durable slot event flags (`FEED_END_SLOT_INVALID`, `FEED_END_SLOT_MISSING`, `FEED_EV_SLOT_RESYNCING`).
+    #[pyo3(get)]
+    slot_flags: u32,
     /// "rows": the series' value type; else None.
     #[pyo3(get)]
     value_type: Option<&'static str>,
@@ -162,6 +175,7 @@ impl FeedEvent {
             series: ev.series,
             name: ev.name.to_owned(),
             series_flags: ev.series_flags,
+            slot_flags: ev.slot_flags,
             value_type: None,
             ts: None,
             values: None,
@@ -308,6 +322,39 @@ pub fn info_list<'py>(py: Python<'py>, v: &[tc::FeedInfo]) -> PyResult<Bound<'py
         d.set_item("max_bytes", i.max_bytes)?;
         d.set_item("retained_segments", i.retained_segments)?;
         d.set_item("retained_bytes", i.retained_bytes)?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+/// feed_slot_list() as Python data: a dict per slot.
+pub fn slot_list<'py>(py: Python<'py>, v: &[tc::FeedSlotInfo]) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(py);
+    for s in v {
+        let d = PyDict::new(py);
+        d.set_item("name", &s.name)?;
+        d.set_item("owner", &s.owner)?;
+        d.set_item("slot_id", s.slot_id)?;
+        d.set_item("state", s.state)?;
+        d.set_item("flags", s.flags)?;
+        d.set_item("inv_reason", s.inv_reason)?;
+        d.set_item("max_age_s", s.max_age_s)?;
+        d.set_item("max_bytes", s.max_bytes)?;
+        let vols = PyList::empty(py);
+        for vi in &s.volumes {
+            let vd = PyDict::new(py);
+            vd.set_item("volume", vi.volume)?;
+            vd.set_item("state", vi.state)?;
+            vd.set_item("inv_reason", vi.inv_reason)?;
+            vd.set_item("check", vi.check)?;
+            vd.set_item("feed_id", vi.feed_id)?;
+            vd.set_item("event", vi.event)?;
+            vd.set_item("lag_events", vi.lag_events)?;
+            vd.set_item("lag_ms", vi.lag_ms)?;
+            vd.set_item("held_bytes", vi.held_bytes)?;
+            vols.append(vd)?;
+        }
+        d.set_item("volumes", vols)?;
         out.append(d)?;
     }
     Ok(out)

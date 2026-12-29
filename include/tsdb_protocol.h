@@ -379,13 +379,38 @@
  *   FEED_INFO (41)              (nothing) -> u32 n, u32 0, n x TSDB_FEED_INFO_REC = 72 bytes: u32 volume, u32 on, u64 feed_id,
  *                               u64 floor_event, u64 last_event, u32 retention_s, u32 min_free_pct, u64 max_bytes,
  *                               u64 retained_segments, u64 retained_bytes, u64 0. Any user who logged in.
+ *
+ * Version 19: durable change-feed slots (F4) and TOPOLOGY per-volume redundancy margins (R8-2). TSDB_PROTOCOL_MIN
+ *   stays 16 during pre-1.0 development: a client sends the forms below only to a server whose HELLO says 19 or more.
+ *   TOPOLOGY (48)               on connections whose HELLO negotiated >= 19, each volume entry carries a 6-byte margin
+ *                               trailer (TSDB_TOPO_MARGIN_TRAILER) immediately after `path`:
+ *                                 i16 young_margin (ISR size - 1; 0 when TSDB_TOPO_YOUNG_NA),
+ *                                 i16 settled_margin (present stripe positions - k; 0 when settled_tier == NONE),
+ *                                 u8 settled_tier (TSDB_TOPO_TIER_NONE=0, OK=1, UNAVAILABLE=2, CORRUPT=3, LOST=4),
+ *                                 u8 margin_flags (TSDB_TOPO_YOUNG_NA=1: shared or standalone volume).
+ *                               Connections on protocol < 19 receive the exact v13..v18 layout without the trailer.
+ *   FEED_SUBSCRIBE (40)         offset 20 of the 24-byte header (u32 0 in v18) becomes u16 slot_len, u16 0 on proto >= 19;
+ *                               when slot_len > 0 (<= 128), `slot_len` UTF-8 bytes of slot name follow the selectors.
+ *                               In TSDB_FEED_WIRE_EVENT byte 1 (origin), bits 0..3 hold origin and bits 4..7 hold
+ *                               ev->reserved flags (TSDB_FEED_END_SLOT_INVALID=1, MISSING=2, EV_SLOT_RESYNCING=4).
+ *   FEED_ADVANCE (42)           u32 flags (0 or TSDB_FEED_SLOT_RESYNCED=1), u16 name_len, u16 0, u32 ncursors, u32 0,
+ *                               name[name_len] zero-padded to 8 bytes, ncursors x TSDB_FEED_WIRE_CURSOR -> (nothing).
+ *   FEED_SLOT_CREATE (43)       u32 flags (TSDB_FEED_SLOT_RESET=1, ALL_VOLUMES=2), u16 name_len, u16 owner_len, u32 nvolumes, u32 0,
+ *                               i64 max_age_s, u64 max_bytes, name[name_len], owner[owner_len] zero-padded to 8 bytes,
+ *                               nvolumes x u32 volume -> u32 ncursors, u32 0, ncursors x TSDB_FEED_WIRE_CURSOR.
+ *   FEED_SLOT_DROP (44)         u16 name_len, u16 0, name[name_len] -> (nothing).
+ *   FEED_SLOT_LIST (45)         (nothing) -> u32 nslots, u32 0, nslots x {u64 slot_id, u32 state, u32 flags,
+ *                               u32 inv_reason, u32 nvols, i64 max_age_s, u64 max_bytes, u16 name_len, u16 owner_len,
+ *                               u32 0, name[name_len], owner[owner_len] zero-padded to 8 bytes, nvols x {u32 volume,
+ *                               u32 state, u32 inv_reason, u32 check, u64 feed_id, u64 event, u64 lag_events,
+ *                               u64 lag_ms, u64 held_bytes}}.
  */
 #ifndef TSDB_PROTOCOL_H
 #define TSDB_PROTOCOL_H
 
 #include <stdint.h>
 
-#define TSDB_PROTOCOL_VERSION 18
+#define TSDB_PROTOCOL_VERSION 19
 #define TSDB_PROTOCOL_MIN 16 /* v0.12.0 breaking protocol (SERIES_CREATE flags, TSDB_COUNTER, TSDB_IDEMP); v17 adds lossy */
 #define TSDB_DEFAULT_PORT 7070
 #define TSDB_MAX_FRAME (256u << 20)
@@ -436,6 +461,10 @@
     X(QUERY_LATEST, 39, query_latest)                      \
     X(FEED_SUBSCRIBE, 40, feed_subscribe)                  \
     X(FEED_INFO, 41, feed_info)                            \
+    X(FEED_ADVANCE, 42, feed_advance)                      \
+    X(FEED_SLOT_CREATE, 43, feed_slot_create)              \
+    X(FEED_SLOT_DROP, 44, feed_slot_drop)                  \
+    X(FEED_SLOT_LIST, 45, feed_slot_list)                  \
     X(STATS_SERIES, 46, stats_series)                      \
     X(STATS_TENANTS, 47, stats_tenants)                    \
     X(TOPOLOGY, 48, topology)                              \
@@ -514,6 +543,15 @@ enum { TSDB_ROLE_NONE = 0, TSDB_ROLE_OWNER = 1, TSDB_ROLE_STANDBY = 2, TSDB_ROLE
 #define TSDB_BUDGET_MS 30000        /* the default time budget of a client retrying UNAVAILABLE and MOVED */
 #define TSDB_TOPOLOGY_MAX_NODES 4096u
 #define TSDB_TOPOLOGY_MAX_VOLS 65535u
+#define TSDB_TOPO_MARGIN_TRAILER 6u /* v19: i16 young_margin, i16 settled_margin, u8 settled_tier, u8 margin_flags */
+#define TSDB_TOPO_YOUNG_NA 1u       /* v19 margin_flags: young_margin does not apply (shared or standalone volume) */
+enum {
+    TSDB_TOPO_TIER_NONE = 0,
+    TSDB_TOPO_TIER_OK = 1,
+    TSDB_TOPO_TIER_UNAVAILABLE = 2,
+    TSDB_TOPO_TIER_CORRUPT = 3,
+    TSDB_TOPO_TIER_LOST = 4
+};
 #define TSDB_ADDR_MAX 255u          /* the longest address in a body */
 
 #define TSDB_BUCKET_ROW 64 /* bytes per bucket in a QUERY_BUCKETS reply */
@@ -528,6 +566,11 @@ enum { TSDB_ROLE_NONE = 0, TSDB_ROLE_OWNER = 1, TSDB_ROLE_STANDBY = 2, TSDB_ROLE
 #define TSDB_FEED_WIRE_CURSOR 24
 #define TSDB_FEED_WIRE_EVENT 56  /* bytes of an event before what its kind adds */
 #define TSDB_FEED_INFO_REC 72
+#define TSDB_FEED_ADVANCE_HEADER 16     /* v19: u32 flags, u16 name_len, u16 0, u32 ncursors, u32 0 */
+#define TSDB_FEED_SLOT_CREATE_HEADER 32 /* v19: u32 flags, u16 name_len, u16 owner_len, u32 nvols, u32 0, i64 age, u64 bytes */
+#define TSDB_FEED_SLOT_DROP_HEADER 4    /* v19: u16 name_len, u16 0 */
+#define TSDB_FEED_SLOT_LIST_HDR 48      /* v19: fixed header per slot in FEED_SLOT_LIST reply */
+#define TSDB_FEED_SLOT_VOL_REC 56       /* v19: per-volume record in FEED_SLOT_LIST reply */
 #define TSDB_FEED_WIRE_SERIES 6  /* event kinds of the wire beside tsdb_feed_event's */
 #define TSDB_FEED_WIRE_POS 8
 #define TSDB_FEED_MAX_IDS (1u << 20)

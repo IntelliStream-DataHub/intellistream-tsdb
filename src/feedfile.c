@@ -13,6 +13,7 @@
  * long before that point.
  */
 #include "internal.h"
+#include "feedslot.h"
 #include "ondisk.h"
 
 #include <dirent.h>
@@ -205,7 +206,7 @@ int feed_cfg_write(const feed_dir *d, const feed_cfg *c)
 
 /* -------------------------------------------------------------- FEEDSLOTS */
 
-static void fs_fill(uint8_t *page, const fslots *s)
+static void fs_fill(uint8_t *page, const fslots *s, const uint8_t *body)
 {
     memset(page, 0, FS_PAGE);
     uint64_t magic = FSLOTS_MAGIC;
@@ -216,6 +217,8 @@ static void fs_fill(uint8_t *page, const fslots *s)
     memcpy(page + 32, &s->ckpt_fno, 8);
     memcpy(page + 40, &s->floor_check, 4);
     memcpy(page + 44, &s->body_len, 4);
+    if (s->body_len && body)
+        memcpy(page + FS_HDR, body, s->body_len);
     uint64_t h = xxh64(page + FS_HDR, s->body_len, xxh64(page, 56, 0));
     memcpy(page + 56, &h, 8);
 }
@@ -256,16 +259,28 @@ static int fs_pick(const uint8_t *img, size_t n, fslots *best, int *which, bool 
     return 0;
 }
 
-int fslots_read(int dirfd, fslots *s)
+int fslots_read_full(int dirfd, fslots *s, uint8_t *body_out, size_t body_cap)
 {
     uint8_t *b;
     size_t n;
     int rc = read_whole(dirfd, FEEDSLOTS_FILE, &b, &n);
     if (rc)
         return rc;
-    rc = fs_pick(b, n, s, NULL, NULL);
+    int which = 0;
+    rc = fs_pick(b, n, s, &which, NULL);
+    if (rc == 0 && s->body_len > 0 && body_out) {
+        if (s->body_len > body_cap)
+            rc = TSDB_ERR_NOMEM;
+        else
+            memcpy(body_out, b + (size_t)which * FS_PAGE + FS_HDR, s->body_len);
+    }
     free(b);
     return rc;
+}
+
+int fslots_read(int dirfd, fslots *s)
+{
+    return fslots_read_full(dirfd, s, NULL, 0);
 }
 
 /* Makes FEEDSLOTS at its full size: both halves valid, the anchor (gen 1) and a copy (gen 0). */
@@ -275,9 +290,9 @@ static int fslots_make(const feed_dir *d, uint64_t floor_event, uint64_t ret_fed
     if (!img)
         return TSDB_ERR_NOMEM;
     fslots s = {.gen = 1, .floor_event = floor_event, .ret_fed = ret_fed, .ckpt_fno = floor_event};
-    fs_fill(img, &s);
+    fs_fill(img, &s, NULL);
     s.gen = 0;
-    fs_fill(img + FS_PAGE, &s);
+    fs_fill(img + FS_PAGE, &s, NULL);
     int rc = put_file(d, FEEDSLOTS_FILE ".tmp", FEEDSLOTS_FILE, img, 2 * FS_PAGE);
     free(img);
     return rc;
@@ -326,6 +341,16 @@ int fslots_open(struct eng *db)
                         "`tsdb DIR feed disable` after moving it away)\n", db->dir);
         return TSDB_ERR_CORRUPT;
     }
+    if (s.body_len > 0) {
+        int lrc = feedslot_eng_load_body(db, img + (size_t)which * FS_PAGE + FS_HDR, s.body_len, s.ckpt_fno);
+        if (lrc != 0) {
+            close(fd);
+            fprintf(stderr, "tsdb: %s/FEEDSLOTS slot table is damaged: the open fails\n", db->dir);
+            return lrc;
+        }
+    } else {
+        feedslot_eng_free(db);
+    }
     db->fs_fd = fd;
     db->fs_anchor = which;
     db->fs_gen = s.gen;
@@ -340,7 +365,17 @@ int fslots_open(struct eng *db)
 
 void fslots_close(struct eng *db)
 {
+    if (db->fs_fd >= 0 && !db->opt.read_only && !eng_hands_off(db) && atomic_load(&db->feed_on) && eng_check(db) == 0) {
+        pthread_mutex_lock(&db->feed_lock);
+        bool dirty = feedslot_eng_dirty_locked(db);
+        uint64_t fl = db->feed_floor_event;
+        uint32_t fc = db->feed_floor_check;
+        pthread_mutex_unlock(&db->feed_lock);
+        if (dirty)
+            (void)fslots_checkpoint(db, fl, fc, true);
+    }
     feed_pos_close(db);
+    feedslot_eng_free(db);
     if (db->fs_fd >= 0)
         close(db->fs_fd);
     db->fs_fd = -1;
@@ -544,24 +579,42 @@ int feed_pos_read(int dirfd, feed_pos_rec *out)
     return 0;
 }
 
-/* A checkpoint with a higher floor: scratch half, fdatasync, then it is the anchor. Never writes the anchor. A failed
- * write or fdatasync is fail-stop: a retried fdatasync proves nothing. The caller is the one cleaner thread. */
-int fslots_set_floor(struct eng *db, uint64_t floor_event, uint32_t floor_check)
+/* A checkpoint of floor + slot table: scratch half, fdatasync, then it is the anchor. Never writes the anchor.
+ * A failed write or fdatasync is fail-stop: a retried fdatasync proves nothing. Caller is the cleaner or close/open. */
+int fslots_checkpoint(struct eng *db, uint64_t floor_event, uint32_t floor_check, bool force)
 {
     if (db->fs_fd < 0)
         return TSDB_ERR_INVALID;
+    pthread_mutex_lock(&db->feed_ckpt_lock);
     pthread_mutex_lock(&db->feed_lock);
     uint64_t cur = db->feed_floor_event;
+    uint32_t cur_chk = db->feed_floor_check;
+    bool slot_dirty = feedslot_eng_dirty_locked(db);
+    if (floor_event <= cur && !slot_dirty && !force) {
+        pthread_mutex_unlock(&db->feed_lock);
+        pthread_mutex_unlock(&db->feed_ckpt_lock);
+        return 0;
+    }
+    uint64_t new_fl = floor_event > cur ? floor_event : cur;
+    uint32_t new_fc = floor_event > cur ? floor_check : cur_chk;
+    uint8_t body[FS_PAGE - FS_HDR];
+    uint32_t body_len = 0;
+    uint64_t ckpt = db->fs_ckpt_fno;
+    int erc = feedslot_eng_encode_locked(db, body, sizeof body, &body_len, &ckpt);
     pthread_mutex_unlock(&db->feed_lock);
-    if (floor_event <= cur)
-        return 0; /* the floor never goes down */
+    if (erc) {
+        pthread_mutex_unlock(&db->feed_ckpt_lock);
+        return erc;
+    }
     int rc = eng_check(db);
-    if (rc)
+    if (rc) {
+        pthread_mutex_unlock(&db->feed_ckpt_lock);
         return rc;
+    }
     uint8_t page[FS_PAGE];
-    fslots s = {.gen = db->fs_gen + 1, .floor_event = floor_event, .ret_fed = db->fs_ret_fed,
-                .ckpt_fno = db->fs_ckpt_fno, .floor_check = floor_check};
-    fs_fill(page, &s);
+    fslots s = {.gen = db->fs_gen + 1, .floor_event = new_fl, .ret_fed = db->fs_ret_fed,
+                .ckpt_fno = ckpt, .floor_check = new_fc, .body_len = body_len};
+    fs_fill(page, &s, body_len ? body : NULL);
     int scratch = 1 - db->fs_anchor;
     errno = 0;
     ssize_t w = pwrite(db->fs_fd, page, FS_PAGE, (off_t)scratch * FS_PAGE);
@@ -570,15 +623,24 @@ int fslots_set_floor(struct eng *db, uint64_t floor_event, uint32_t floor_check)
         err = errno ? errno : EIO;
     if (err) {
         eng_fail(db, "FEEDSLOTS write", err);
+        pthread_mutex_unlock(&db->feed_ckpt_lock);
         return TSDB_ERR_IO;
     }
     db->fs_anchor = scratch;
     db->fs_gen = s.gen;
+    db->fs_ckpt_fno = ckpt;
     pthread_mutex_lock(&db->feed_lock);
-    db->feed_floor_event = floor_event;
-    db->feed_floor_check = floor_check;
+    db->feed_floor_event = new_fl;
+    db->feed_floor_check = new_fc;
+    feedslot_eng_mark_clean_locked(db, ckpt);
     pthread_mutex_unlock(&db->feed_lock);
+    pthread_mutex_unlock(&db->feed_ckpt_lock);
     return 0;
+}
+
+int fslots_set_floor(struct eng *db, uint64_t floor_event, uint32_t floor_check)
+{
+    return fslots_checkpoint(db, floor_event, floor_check, false);
 }
 
 /* ------------------------------------------------------------ META's word */

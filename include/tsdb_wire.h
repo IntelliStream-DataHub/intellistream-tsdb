@@ -321,6 +321,11 @@ typedef struct tsdb_topo_vol {
     uint16_t addr_len;
     const char *path;
     uint16_t path_len;
+    /* Protocol >= 19 margin trailer (0 / TSDB_TOPO_YOUNG_NA when decoded from protocol < 19): */
+    int16_t young_margin;
+    int16_t settled_margin;
+    uint8_t settled_tier; /* TSDB_TOPO_TIER_* */
+    uint8_t margin_flags; /* TSDB_TOPO_YOUNG_NA */
 } tsdb_topo_vol;
 
 /* The request: an empty payload is since_gen 0. */
@@ -360,11 +365,12 @@ static inline size_t tsdb_wire_put_topo_node(uint8_t *out, size_t cap, const tsd
     return need;
 }
 
-static inline size_t tsdb_wire_put_topo_vol(uint8_t *out, size_t cap, const tsdb_topo_vol *v)
+static inline size_t tsdb_wire_put_topo_vol_v(uint8_t *out, size_t cap, const tsdb_topo_vol *v, uint32_t proto)
 {
     if (v->addr_len > TSDB_ADDR_MAX || v->path_len > 4096)
         return 0;
-    size_t need = 28 + (size_t)v->addr_len + 2 + v->path_len;
+    size_t extra = proto >= 19 ? TSDB_TOPO_MARGIN_TRAILER : 0;
+    size_t need = 28 + (size_t)v->addr_len + 2 + v->path_len + extra;
     if (need <= cap) {
         tsdb_wire_wr16(out, v->vol);
         out[2] = v->role;
@@ -384,8 +390,20 @@ static inline size_t tsdb_wire_put_topo_vol(uint8_t *out, size_t cap, const tsdb
         tsdb_wire_wr16(q, v->path_len);
         if (v->path_len)
             memcpy(q + 2, v->path, v->path_len);
+        if (extra) {
+            uint8_t *m = q + 2 + v->path_len;
+            tsdb_wire_wr16(m, (uint16_t)v->young_margin);
+            tsdb_wire_wr16(m + 2, (uint16_t)v->settled_margin);
+            m[4] = v->settled_tier;
+            m[5] = v->margin_flags;
+        }
     }
     return need;
+}
+
+static inline size_t tsdb_wire_put_topo_vol(uint8_t *out, size_t cap, const tsdb_topo_vol *v)
+{
+    return tsdb_wire_put_topo_vol_v(out, cap, v, 13);
 }
 
 /* The u32 count of volumes sits between the nodes and the volumes. */
@@ -402,9 +420,10 @@ typedef struct tsdb_topo_it {
     uint64_t gen;
     uint32_t nn, nv; /* nodes and volumes the body says it holds (nv is known once the nodes are read) */
     uint32_t node_i, vol_i;
+    uint32_t proto; /* 0 or <19: v13..18 format; >=19: includes 6-byte margin trailer */
 } tsdb_topo_it;
 
-static inline int tsdb_wire_topo_open(tsdb_topo_it *it, const uint8_t *p, size_t len)
+static inline int tsdb_wire_topo_open_v(tsdb_topo_it *it, const uint8_t *p, size_t len, uint32_t proto)
 {
     if (len < 12)
         return TSDB_ERR_INVALID;
@@ -417,7 +436,13 @@ static inline int tsdb_wire_topo_open(tsdb_topo_it *it, const uint8_t *p, size_t
     it->at = 12;
     it->nv = 0;
     it->node_i = it->vol_i = 0;
+    it->proto = proto;
     return 0;
+}
+
+static inline int tsdb_wire_topo_open(tsdb_topo_it *it, const uint8_t *p, size_t len)
+{
+    return tsdb_wire_topo_open_v(it, p, len, 13);
 }
 
 /* The next node: 1, or 0 when the nodes are done (the volume count is read then), or TSDB_ERR_INVALID. */
@@ -464,7 +489,8 @@ static inline int tsdb_wire_topo_vol(tsdb_topo_it *it, tsdb_topo_vol *v)
     if (al > TSDB_ADDR_MAX || rest < (size_t)al + 2)
         return TSDB_ERR_INVALID;
     unsigned pl = tsdb_wire_rd16(q + 28 + al);
-    if (pl > 4096 || rest - al - 2 < pl)
+    size_t extra = it->proto >= 19 ? TSDB_TOPO_MARGIN_TRAILER : 0;
+    if (pl > 4096 || rest - al - 2 < (size_t)pl + extra)
         return TSDB_ERR_INVALID;
     v->vol = tsdb_wire_rd16(q);
     v->role = q[2];
@@ -479,7 +505,19 @@ static inline int tsdb_wire_topo_vol(tsdb_topo_it *it, tsdb_topo_vol *v)
     v->addr_len = (uint16_t)al;
     v->path = (const char *)q + 30 + al;
     v->path_len = (uint16_t)pl;
-    it->at += 30 + (size_t)al + pl;
+    if (extra) {
+        const uint8_t *m = q + 30 + al + pl;
+        v->young_margin = (int16_t)tsdb_wire_rd16(m);
+        v->settled_margin = (int16_t)tsdb_wire_rd16(m + 2);
+        v->settled_tier = m[4];
+        v->margin_flags = m[5];
+    } else {
+        v->young_margin = 0;
+        v->settled_margin = 0;
+        v->settled_tier = TSDB_TOPO_TIER_NONE;
+        v->margin_flags = TSDB_TOPO_YOUNG_NA;
+    }
+    it->at += 30 + (size_t)al + pl + extra;
     it->vol_i++;
     return 1;
 }

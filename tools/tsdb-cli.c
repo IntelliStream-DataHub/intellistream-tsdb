@@ -429,6 +429,10 @@ static void usage(void)
             "  feed disable                       stop keeping them and remove the kept segments\n"
             "  feed info                          per volume: on or off, feed id, limits, floor, kept segments\n"
             "  feed new-id                        a new feed id for every volume (after restoring a backup)\n"
+            "  feed slot add|reset NAME [--owner U] [--max-age AGE] [--max-bytes N] [--volume V]... [--reset]\n"
+            "  feed slot drop NAME                remove a durable change-feed slot\n"
+            "  feed slot list                     list durable change-feed slots and their per-volume lag\n"
+            "  feed slot advance NAME VOL:FEED_ID:EVENT:CHECK [--resynced]\n"
             "  stats                              rows, parts, size, compression ratio, where the bytes go\n"
             "  stats series NAME...               rows, bytes, parts and range of each series\n"
             "  stats tenants [PREFIX...] [--volumes] [--tenants FILE]\n"
@@ -1790,7 +1794,140 @@ static bool parse_bytes(const char *s, uint64_t *out)
     return true;
 }
 
-/* tsdb DIR feed enable|disable|info|new-id (src/feed.h): the writer open the verb needs fails with
+static const char *slot_state_name(uint32_t st)
+{
+    switch (st) {
+    case TSDB_FEED_SLOT_ACTIVE: return "active";
+    case TSDB_FEED_SLOT_RESYNCING: return "resyncing";
+    case TSDB_FEED_SLOT_INVALID: return "invalid";
+    case TSDB_FEED_SLOT_CREATING: return "creating";
+    default: return "unknown";
+    }
+}
+
+static const char *slot_inv_name(uint32_t r)
+{
+    switch (r) {
+    case TSDB_FEED_SLOT_INV_AGE: return "age";
+    case TSDB_FEED_SLOT_INV_BYTES: return "bytes";
+    case TSDB_FEED_SLOT_INV_FREE: return "free";
+    default: return "none";
+    }
+}
+
+static int cmd_feed_slot(tsdb *db, int argc, char **argv)
+{
+    if (argc < 1)
+        usage();
+    const char *sub = argv[0];
+    int rc;
+    if (strcmp(sub, "list") == 0 && argc == 1) {
+        tsdb_feed_slot_info *list = NULL;
+        size_t n = 0;
+        if ((rc = tsdb_feed_slot_list(db, &list, &n)) != 0)
+            die("feed slot list", rc);
+        for (size_t i = 0; i < n; i++) {
+            const tsdb_feed_slot_info *s = &list[i];
+            printf("%s\tid=%" PRIu64 "\towner=%s\tstate=%s", s->name, s->slot_id, s->owner[0] ? s->owner : "-",
+                   slot_state_name(s->state));
+            if (s->state == TSDB_FEED_SLOT_INVALID)
+                printf("(%s)", slot_inv_name(s->inv_reason));
+            printf("\tmax_age=%" PRId64 "s\tmax_bytes=%" PRIu64 "\tvols=%s\n", s->max_age_s, s->max_bytes,
+                   (s->flags & TSDB_FEED_SLOT_ALL_VOLUMES) ? "all" : "explicit");
+            for (size_t k = 0; k < s->nvols; k++) {
+                const tsdb_feed_slot_vol_info *v = &s->vols[k];
+                printf("  vol=%u\tstate=%s", v->volume, slot_state_name(v->state));
+                if (v->state == TSDB_FEED_SLOT_INVALID)
+                    printf("(%s)", slot_inv_name(v->inv_reason));
+                printf("\tfeed_id=%016" PRIx64 "\tevent=%" PRIu64 "\tcheck=%08x\tlag=%" PRIu64
+                       " (%.3fs)\theld=%" PRIu64 "\n",
+                       v->feed_id, v->event, v->check, v->lag_events, (double)v->lag_ms / 1000.0, v->held_bytes);
+            }
+        }
+        tsdb_feed_slot_list_free(list, n);
+        return 0;
+    }
+    if ((strcmp(sub, "add") == 0 || strcmp(sub, "reset") == 0) && argc >= 2) {
+        tsdb_feed_slot_spec sp = {.name = argv[1]};
+        uint32_t flags = strcmp(sub, "reset") == 0 ? TSDB_FEED_SLOT_RESET : 0;
+        uint32_t vols[256];
+        size_t nvols = 0;
+        for (int i = 2; i < argc; i++) {
+            int64_t ms;
+            if (strcmp(argv[i], "--owner") == 0 && i + 1 < argc) {
+                sp.owner = argv[++i];
+            } else if (strcmp(argv[i], "--max-age") == 0 && i + 1 < argc) {
+                if (!parse_interval(argv[++i], &ms) || ms < 1000)
+                    usage();
+                sp.max_age_s = ms / 1000;
+            } else if (strcmp(argv[i], "--max-bytes") == 0 && i + 1 < argc) {
+                if (!parse_bytes(argv[++i], &sp.max_bytes))
+                    usage();
+            } else if (strcmp(argv[i], "--volume") == 0 && i + 1 < argc) {
+                if (nvols >= 256)
+                    usage();
+                const char *vs = argv[++i];
+                char *end = NULL;
+                errno = 0;
+                unsigned long vv = strtoul(vs, &end, 10);
+                if (!vs[0] || !end || *end || errno == ERANGE || vv > UINT32_MAX)
+                    usage();
+                vols[nvols++] = (uint32_t)vv;
+            } else if (strcmp(argv[i], "--reset") == 0) {
+                flags |= TSDB_FEED_SLOT_RESET;
+            } else {
+                usage();
+            }
+        }
+        if (nvols > 0) {
+            sp.volumes = vols;
+            sp.nvolumes = nvols;
+        } else {
+            flags |= TSDB_FEED_SLOT_ALL_VOLUMES;
+        }
+        tsdb_feed_cursor start[64];
+        size_t nout = 0;
+        if ((rc = tsdb_feed_slot_create(db, &sp, flags, start, 64, &nout)) != 0)
+            die("feed slot add", rc);
+        for (size_t i = 0; i < nout && i < 64; i++)
+            printf("vol=%u\tfeed_id=%016" PRIx64 "\tevent=%" PRIu64 "\tcheck=%08x\n", start[i].volume, start[i].feed_id,
+                   start[i].event, start[i].check);
+        return 0;
+    }
+    if (strcmp(sub, "drop") == 0 && argc == 2) {
+        if ((rc = tsdb_feed_slot_drop(db, argv[1])) != 0)
+            die("feed slot drop", rc);
+        return 0;
+    }
+    if (strcmp(sub, "advance") == 0 && argc >= 3) {
+        const char *name = argv[1];
+        uint32_t flags = 0;
+        tsdb_feed_cursor cur[64];
+        size_t nc = 0;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--resynced") == 0) {
+                flags |= TSDB_FEED_SLOT_RESYNCED;
+            } else if (nc < 64) {
+                unsigned vol = 0, chk = 0;
+                unsigned long long fid = 0, ev = 0;
+                if (sscanf(argv[i], "%u:%llx:%llu:%x", &vol, &fid, &ev, &chk) != 4)
+                    usage();
+                cur[nc++] = (tsdb_feed_cursor){.feed_id = fid, .event = ev, .check = chk, .volume = vol};
+            } else {
+                usage();
+            }
+        }
+        if (nc == 0)
+            usage();
+        if ((rc = tsdb_feed_slot_advance(db, name, cur, nc, flags)) != 0)
+            die("feed slot advance", rc);
+        return 0;
+    }
+    usage();
+    return 1;
+}
+
+/* tsdb DIR feed enable|disable|info|new-id|slot (src/feed.h): the writer open the verb needs fails with
  * TSDB_ERR_LOCKED beside tsdbd, which is the "refused beside a running writer" of design 2.13 */
 static int cmd_feed(tsdb *db, int argc, char **argv)
 {
@@ -1798,6 +1935,8 @@ static int cmd_feed(tsdb *db, int argc, char **argv)
         usage();
     const char *verb = argv[0];
     int rc;
+    if (strcmp(verb, "slot") == 0)
+        return cmd_feed_slot(db, argc - 1, argv + 1);
     if (strcmp(verb, "enable") == 0) {
         tsdb_feed_options fo;
         memset(&fo, 0, sizeof fo);
@@ -4749,7 +4888,8 @@ int main(int argc, char **argv)
                    (strcmp(argv[3], "set") == 0 ||
                     (argc > 4 && strcmp(argv[3], "rule") == 0 &&
                      (strcmp(argv[4], "add") == 0 || strcmp(argv[4], "drop") == 0)))) ||
-                  (strcmp(cmd, "feed") == 0 && argc > 3 && strcmp(argv[3], "info") != 0);
+                  (strcmp(cmd, "feed") == 0 && argc > 3 && strcmp(argv[3], "info") != 0 &&
+                   !(argc >= 5 && strcmp(argv[3], "slot") == 0 && strcmp(argv[4], "list") == 0));
     tsdb_options o;
     tsdb_options_init(&o);
     o.read_only = !writes;

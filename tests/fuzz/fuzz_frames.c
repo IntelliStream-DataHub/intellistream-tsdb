@@ -979,6 +979,15 @@ static int cmd_seeds(const char *dir)
           p32(&p, 0), psid(&p, 0), p32(&p, 0), p8(&p, 1), p8(&p, 0), pstr16(&p, "f"), p8(&p, 3), p8(&p, 0),
           pstr16(&p, "*/x[a")));
     SEED("feed-info", TSDB_OP_FEED_INFO, ((void)0));
+    SEED("feed-slot-create", TSDB_OP_FEED_SLOT_CREATE,
+         (p32(&p, TSDB_FEED_SLOT_ALL_VOLUMES), p16(&p, 4), p16(&p, 0), p32(&p, 0), p32(&p, 0), p64(&p, 3600),
+          p64(&p, 1048576), p8(&p, 'f'), p8(&p, 's'), p8(&p, '0'), p8(&p, '1'), p32(&p, 0)));
+    SEED("feed-slot-list", TSDB_OP_FEED_SLOT_LIST, ((void)0));
+    SEED("feed-advance", TSDB_OP_FEED_ADVANCE,
+         (p32(&p, 0), p16(&p, 4), p16(&p, 0), p32(&p, 1), p32(&p, 0), p8(&p, 'f'), p8(&p, 's'), p8(&p, '0'),
+          p8(&p, '1'), p32(&p, 0), p64(&p, 1), p64(&p, 1), p32(&p, 0), p32(&p, 0)));
+    SEED("feed-slot-drop", TSDB_OP_FEED_SLOT_DROP,
+         (p16(&p, 4), p16(&p, 0), p8(&p, 'f'), p8(&p, 's'), p8(&p, '0'), p8(&p, '1')));
     for (int form = 0; form < 3; form++) {
         char name[64];
         snprintf(name, sizeof name, "query-twa-%d", form);

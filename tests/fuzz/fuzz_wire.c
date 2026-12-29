@@ -87,10 +87,10 @@ static void dropped(const uint8_t *p, size_t len)
     CHECK(w <= len && memcmp(out, p, w) == 0);
 }
 
-static void topology(const uint8_t *p, size_t len)
+static void topology_v(const uint8_t *p, size_t len, uint32_t proto)
 {
     tsdb_topo_it it;
-    if (tsdb_wire_topo_open(&it, p, len) != 0)
+    if (tsdb_wire_topo_open_v(&it, p, len, proto) != 0)
         return;
     tsdb_topo_node n;
     tsdb_topo_vol v;
@@ -110,6 +110,12 @@ static void topology(const uint8_t *p, size_t len)
     }
     if (r == 0)
         CHECK(vols == it.nv && it.at == len);
+}
+
+static void topology(const uint8_t *p, size_t len)
+{
+    topology_v(p, len, 13);
+    topology_v(p, len, 19);
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)

@@ -360,7 +360,7 @@ class TestTlsAndClusterRouting(unittest.TestCase):
                                 p += struct.pack("<IBH", nid, 1, len(ab)) + ab
                             ob = owner.encode()
                             p += struct.pack("<IHBBIBBHqIHH", 1, vol, 1, 0, gen, 0, 0, 0xffff, 0, 2, 0, len(ob)) + ob
-                            p += struct.pack("<H", 0)
+                            p += struct.pack("<HhhBB", 0, 0, 0, 0, 1)
                             send_reply(conn, rid, 0, bytes(p))
                         elif op == 5:  # QUERY_RAW -> MOVED
                             moved_count[0] += 1
@@ -455,7 +455,7 @@ class TestTlsAndClusterRouting(unittest.TestCase):
                         p += struct.pack("<IBH", 1, 1, len(sb)) + sb
                         ob = owner.encode()
                         p += struct.pack("<IHBBIBBHqIHH", 1, 0, 1, 0, ep, 0, 0, 0xffff, 0, 1, 0, len(ob)) + ob
-                        p += struct.pack("<H", 0)
+                        p += struct.pack("<HhhBB", 0, 0, 0, 0, 1)
                         send_reply(conn, rid, 0, bytes(p))
                     else:
                         return

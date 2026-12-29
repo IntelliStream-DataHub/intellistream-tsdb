@@ -102,6 +102,7 @@ impl Feed<'_> {
             series: ev.series,
             name: &self.name,
             series_flags: ev.series_flags,
+            slot_flags: ev.reserved,
             change,
         }))
     }
@@ -236,6 +237,197 @@ impl Db {
         })
     }
 
+    /// Opens a change feed reader resuming from durable slot `slot` (F4).
+    pub fn feed_open_slot(&self, slot: &str, opts: &FeedOpts<'_>) -> Result<Feed<'_>> {
+        let cname = CString::new(slot).map_err(|_| Error::InvalidArgument("slot name contains NUL".into()))?;
+        let (ids, sel_list, volumes) = feed_lists(opts)?;
+        let mut patterns = Vec::with_capacity(sel_list.len());
+        for s in sel_list {
+            let kind = match s {
+                Selector::All => sys::TSDB_FEED_SEL_ALL,
+                Selector::Prefix(_) => sys::TSDB_FEED_SEL_PREFIX,
+                Selector::Name(_) => sys::TSDB_FEED_SEL_NAME,
+                Selector::Glob(_) => sys::TSDB_FEED_SEL_GLOB,
+                _ => return Err(Error::InvalidArgument(format!("selector {s} is of an unknown kind"))),
+            };
+            let text =
+                CString::new(s.text()).map_err(|_| Error::InvalidArgument("a selector contains a NUL byte".into()))?;
+            patterns.push((kind, text));
+        }
+        let selectors: Vec<_> =
+            patterns.iter().map(|(kind, t)| sys::tsdb_feed_selector { kind: *kind, pattern: t.as_ptr() }).collect();
+        let cursors: Vec<_> = opts
+            .cursors
+            .iter()
+            .map(|c| sys::tsdb_feed_cursor { feed_id: c.feed_id, event: c.event, check: c.check, volume: c.volume })
+            .collect();
+        let o = sys::tsdb_feed_opts {
+            ids: ids.as_ptr(),
+            nids: ids.len(),
+            selectors: selectors.as_ptr(),
+            nselectors: selectors.len(),
+            volumes: if volumes.is_empty() { ptr::null() } else { volumes.as_ptr() },
+            nvolumes: volumes.len(),
+            cursors: cursors.as_ptr(),
+            ncursors: cursors.len(),
+            flags: if opts.from_oldest { sys::TSDB_FEED_FROM_OLDEST } else { 0 },
+            accept: None,
+            accept_ctx: ptr::null_mut(),
+        };
+        let mut f = ptr::null_mut();
+        check(unsafe { sys::tsdb_feed_open_slot(self.p(), cname.as_ptr(), &o, &mut f) })?;
+        let f = NonNull::new(f).ok_or_else(|| Error::Protocol("no reader of the change feed".into()))?;
+        Ok(Feed {
+            f,
+            values: Column::empty(ValueType::Float32),
+            name: String::new(),
+            groups: Groups::default(),
+            _db: PhantomData,
+        })
+    }
+
+    /// Creates (or resets with `FEED_SLOT_RESET`) a durable change-feed slot (F4).
+    pub fn feed_slot_create(
+        &self,
+        spec: &tsdb_client::FeedSlotSpec<'_>,
+        mut flags: u32,
+    ) -> Result<Vec<FeedCursor>> {
+        let cname = CString::new(spec.name).map_err(|_| Error::InvalidArgument("slot name contains NUL".into()))?;
+        let cowner = match spec.owner {
+            Some(o) if !o.is_empty() => {
+                Some(CString::new(o).map_err(|_| Error::InvalidArgument("owner contains NUL".into()))?)
+            }
+            _ => None,
+        };
+        let vols = match spec.volumes {
+            Some([]) if (flags & (tsdb_client::FEED_SLOT_ALL_VOLUMES | tsdb_client::FEED_SLOT_RESET)) == 0 => {
+                return Err(Error::InvalidArgument("volumes list must not be empty (None is all volumes)".into()));
+            }
+            Some(v) => v,
+            None => {
+                flags |= tsdb_client::FEED_SLOT_ALL_VOLUMES;
+                &[]
+            }
+        };
+        let cspec = sys::tsdb_feed_slot_spec {
+            name: cname.as_ptr(),
+            owner: cowner.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            volumes: if vols.is_empty() { ptr::null() } else { vols.as_ptr() },
+            nvolumes: vols.len(),
+            max_age_s: spec.max_age_s,
+            max_bytes: spec.max_bytes,
+        };
+        let nvol = unsafe { sys::tsdb_volume_count(self.p()) } as usize;
+        let mut buf = vec![sys::tsdb_feed_cursor::default(); nvol.max(1)];
+        let mut nout = 0usize;
+        check(unsafe { sys::tsdb_feed_slot_create(self.p(), &cspec, flags, buf.as_mut_ptr(), buf.len(), &mut nout) })?;
+        buf.truncate(nout.min(buf.len()));
+        Ok(buf.iter().map(cursor).collect())
+    }
+
+    /// Advances durable change-feed slot `name` on the given cursors (F4).
+    pub fn feed_slot_advance(&self, name: &str, cursors: &[FeedCursor], flags: u32) -> Result<()> {
+        let cname = CString::new(name).map_err(|_| Error::InvalidArgument("slot name contains NUL".into()))?;
+        let raw: Vec<_> = cursors
+            .iter()
+            .map(|c| sys::tsdb_feed_cursor { feed_id: c.feed_id, event: c.event, check: c.check, volume: c.volume })
+            .collect();
+        check(unsafe { sys::tsdb_feed_slot_advance(self.p(), cname.as_ptr(), raw.as_ptr(), raw.len(), flags) })
+    }
+
+    /// Drops durable change-feed slot `name` (F4).
+    pub fn feed_slot_drop(&self, name: &str) -> Result<()> {
+        let cname = CString::new(name).map_err(|_| Error::InvalidArgument("slot name contains NUL".into()))?;
+        check(unsafe { sys::tsdb_feed_slot_drop(self.p(), cname.as_ptr()) })
+    }
+
+    /// Lists all durable change-feed slots (F4).
+    pub fn feed_slot_list(&self) -> Result<Vec<tsdb_client::FeedSlotInfo>> {
+        let mut ptr_list: *mut sys::tsdb_feed_slot_info = ptr::null_mut();
+        let mut n = 0usize;
+        check(unsafe { sys::tsdb_feed_slot_list(self.p(), &mut ptr_list, &mut n) })?;
+        let mut out = Vec::with_capacity(n);
+        if !ptr_list.is_null() && n > 0 {
+            let items = unsafe { std::slice::from_raw_parts(ptr_list, n) };
+            for it in items {
+                let name = unsafe { std::ffi::CStr::from_ptr(it.name.as_ptr()) }.to_string_lossy().into_owned();
+                let owner = unsafe { std::ffi::CStr::from_ptr(it.owner.as_ptr()) }.to_string_lossy().into_owned();
+                let mut volumes = Vec::with_capacity(it.nvols);
+                if !it.vols.is_null() && it.nvols > 0 {
+                    let vs = unsafe { std::slice::from_raw_parts(it.vols, it.nvols) };
+                    for v in vs {
+                        volumes.push(tsdb_client::FeedSlotVolInfo {
+                            volume: v.volume,
+                            state: v.state,
+                            inv_reason: v.inv_reason,
+                            check: v.check,
+                            feed_id: v.feed_id,
+                            event: v.event,
+                            lag_events: v.lag_events,
+                            lag_ms: v.lag_ms,
+                            held_bytes: v.held_bytes,
+                        });
+                    }
+                }
+                out.push(tsdb_client::FeedSlotInfo {
+                    name,
+                    owner,
+                    slot_id: it.slot_id,
+                    state: it.state,
+                    flags: it.flags,
+                    inv_reason: it.inv_reason,
+                    max_age_s: it.max_age_s,
+                    max_bytes: it.max_bytes,
+                    volumes,
+                });
+            }
+            unsafe { sys::tsdb_feed_slot_list_free(ptr_list, n) };
+        }
+        Ok(out)
+    }
+
+    /// Follows the change feed resuming from durable slot `slot` with a callback (F4).
+    pub fn feed_slot<F>(&self, slot: &str, opts: &FeedOpts<'_>, mut f: F) -> Result<()>
+    where
+        F: FnMut(&FeedEvent<'_>) -> ControlFlow<()>,
+    {
+        let mut feed = self.feed_open_slot(slot, opts)?;
+        let mut told: HashMap<u32, FeedCursor> = HashMap::new();
+        let mut quiet = true;
+        loop {
+            for cursor in feed.positions() {
+                if told.insert(cursor.volume, cursor) == Some(cursor) && !quiet {
+                    continue;
+                }
+                let slot_flags = unsafe { sys::tsdb_feed_volume_flags(feed.f.as_ptr(), cursor.volume) };
+                let ev = FeedEvent {
+                    cursor,
+                    group_last: feed.groups.last(cursor.volume, &FeedChange::Position, cursor.event),
+                    commit_ms: 0,
+                    series: 0,
+                    name: "",
+                    series_flags: 0,
+                    slot_flags,
+                    change: FeedChange::Position,
+                };
+                if f(&ev).is_break() {
+                    return Ok(());
+                }
+            }
+            quiet = true;
+            let due = Instant::now() + POSITIONS_EVERY;
+            while let Some(ev) = feed.next(due.saturating_duration_since(Instant::now()))? {
+                quiet = false;
+                if f(&ev).is_break() {
+                    return Ok(());
+                }
+                if Instant::now() >= due {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Follows the change feed with a callback, as [`Client::feed`](tsdb_client::Client::feed): the same events, with
     /// a [`FeedChange::Position`] per volume first of all, and then about once a second for each volume that moved, also
     /// while events keep coming. When nothing came for that second, every volume's comes, so `f` is called at least
@@ -259,6 +451,7 @@ impl Db {
                 if told.insert(cursor.volume, cursor) == Some(cursor) && !quiet {
                     continue;
                 }
+                let slot_flags = unsafe { sys::tsdb_feed_volume_flags(feed.f.as_ptr(), cursor.volume) };
                 let ev = FeedEvent {
                     cursor,
                     group_last: feed.groups.last(cursor.volume, &FeedChange::Position, cursor.event),
@@ -266,6 +459,7 @@ impl Db {
                     series: 0,
                     name: "",
                     series_flags: 0,
+                    slot_flags,
                     change: FeedChange::Position,
                 };
                 if f(&ev).is_break() {

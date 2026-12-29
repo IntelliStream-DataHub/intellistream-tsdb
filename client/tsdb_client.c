@@ -4681,7 +4681,8 @@ static int feed_event(const uint8_t *b, size_t len, feed_names *names, tsdb_feed
 {
     if (len < TSDB_FEED_WIRE_EVENT)
         return TSDB_ERR_CORRUPT;
-    *ev = (tsdb_feed_event){.kind = b[0], .origin = b[1], .value_type = b[2], .series_flags = b[3]};
+    *ev = (tsdb_feed_event){.kind = b[0], .origin = b[1] & 0x0fu, .value_type = b[2], .series_flags = b[3],
+                            .reserved = (uint32_t)((b[1] >> 4) & 0x0fu)};
     memcpy(&ev->volume, b + 4, 4);
     memcpy(&ev->check, b + 8, 4);
     memcpy(&ev->status, b + 12, 4);
@@ -4734,7 +4735,7 @@ static int feed_event(const uint8_t *b, size_t len, feed_names *names, tsdb_feed
     }
 }
 
-int tsdbc_feed(tsdbc *c, const tsdb_feed_opts *o, tsdbc_feed_fn fn, void *ctx)
+int tsdbc_feed_slot(tsdbc *c, const char *slot, const tsdb_feed_opts *o, tsdbc_feed_fn fn, void *ctx)
 {
     static const tsdb_feed_opts none;
     int rc = tsdbc_wait(c);
@@ -4742,6 +4743,12 @@ int tsdbc_feed(tsdbc *c, const tsdb_feed_opts *o, tsdbc_feed_fn fn, void *ctx)
         return rc;
     if (!o)
         o = &none;
+    size_t slot_len = 0;
+    if (slot) {
+        slot_len = strlen(slot);
+        if (slot_len == 0 || slot_len > TSDB_FEED_SLOT_NAME_MAX || server_version(c) < 19)
+            return TSDB_ERR_INVALID;
+    }
     if (!fn || o->accept || server_version(c) < 18 || o->ncursors > TSDB_VOL_ANY || o->nvolumes > TSDB_VOL_ANY ||
         o->nids > TSDB_FEED_MAX_IDS || o->nselectors > TSDB_FEED_MAX_SELECTORS || (o->ncursors && !o->cursors) ||
         (o->nids && !o->ids) || (o->nselectors && !o->selectors) || !o->volumes != !o->nvolumes)
@@ -4757,7 +4764,7 @@ int tsdbc_feed(tsdbc *c, const tsdb_feed_opts *o, tsdbc_feed_fn fn, void *ctx)
             return TSDB_ERR_INVALID;
         sl += 4 + n;
     }
-    uint8_t *lists = malloc(o->nvolumes * 4 + sl + 1);
+    uint8_t *lists = malloc(o->nvolumes * 4 + sl + slot_len + 1);
     if (!lists)
         return TSDB_ERR_NOMEM;
     uint8_t *p = lists;
@@ -4774,7 +4781,12 @@ int tsdbc_feed(tsdbc *c, const tsdb_feed_opts *o, tsdbc_feed_fn fn, void *ctx)
             memcpy(p + 4, t, n);
         p += 4 + n;
     }
-    uint32_t h[6] = {o->flags, (uint32_t)o->nvolumes, (uint32_t)o->nids, (uint32_t)o->nselectors, (uint32_t)o->ncursors, 0};
+    if (slot_len) {
+        memcpy(p, slot, slot_len);
+        p += slot_len;
+    }
+    uint32_t h[6] = {o->flags, (uint32_t)o->nvolumes, (uint32_t)o->nids, (uint32_t)o->nselectors, (uint32_t)o->ncursors,
+                     (uint32_t)slot_len};
     uint32_t id = c->next_id;
     rc = send_req(c, TSDB_OP_FEED_SUBSCRIBE, h, sizeof h, o->cursors, o->ncursors * TSDB_FEED_WIRE_CURSOR, o->ids,
                   o->nids * 8, lists, (size_t)(p - lists));
@@ -4813,6 +4825,11 @@ int tsdbc_feed(tsdbc *c, const tsdb_feed_opts *o, tsdbc_feed_fn fn, void *ctx)
     return rc;
 }
 
+int tsdbc_feed(tsdbc *c, const tsdb_feed_opts *o, tsdbc_feed_fn fn, void *ctx)
+{
+    return tsdbc_feed_slot(c, NULL, o, fn, ctx);
+}
+
 int tsdbc_feed_info(tsdbc *c, tsdb_feed_info *out, uint32_t *volumes, size_t cap, size_t *nout)
 {
     const uint8_t *b;
@@ -4847,6 +4864,204 @@ int tsdbc_feed_info(tsdbc *c, tsdb_feed_info *out, uint32_t *volumes, size_t cap
         memcpy(&o->retained_bytes, r + 56, 8);
     }
     *nout = n;
+    return 0;
+}
+
+static size_t fslot_align8(size_t n) { return (n + 7u) & ~(size_t)7u; }
+
+int tsdbc_feed_advance(tsdbc *c, const char *name, const tsdb_feed_cursor *cursors, size_t n, uint32_t flags)
+{
+    int rc = tsdbc_wait(c);
+    if (rc)
+        return rc;
+    if (server_version(c) < 19 || !name || !cursors || n == 0 || n > TSDB_VOL_ANY ||
+        (flags & ~(uint32_t)TSDB_FEED_SLOT_RESYNCED))
+        return TSDB_ERR_INVALID;
+    size_t nlen = strlen(name);
+    if (nlen == 0 || nlen > TSDB_FEED_SLOT_NAME_MAX)
+        return TSDB_ERR_INVALID;
+    size_t npad = fslot_align8(nlen);
+    uint8_t head[TSDB_FEED_ADVANCE_HEADER + TSDB_FEED_SLOT_NAME_MAX + 8];
+    memset(head, 0, TSDB_FEED_ADVANCE_HEADER + npad);
+    uint16_t nl16 = (uint16_t)nlen;
+    uint32_t nc32 = (uint32_t)n;
+    memcpy(head, &flags, 4);
+    memcpy(head + 4, &nl16, 2);
+    memcpy(head + 8, &nc32, 4);
+    memcpy(head + TSDB_FEED_ADVANCE_HEADER, name, nlen);
+    const uint8_t *b;
+    size_t blen;
+    return call(c, TSDB_OP_FEED_ADVANCE, head, TSDB_FEED_ADVANCE_HEADER + npad, cursors,
+                n * TSDB_FEED_WIRE_CURSOR, &b, &blen);
+}
+
+int tsdbc_feed_slot_create(tsdbc *c, const tsdb_feed_slot_spec *spec, uint32_t flags, tsdb_feed_cursor *start,
+                           size_t cap, size_t *nout)
+{
+    if (nout)
+        *nout = 0;
+    int rc = tsdbc_wait(c);
+    if (rc)
+        return rc;
+    if (server_version(c) < 19 || !spec || !spec->name ||
+        (flags & ~(uint32_t)(TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_RESET)) ||
+        (spec->nvolumes && !spec->volumes) || spec->nvolumes > TSDB_VOL_ANY)
+        return TSDB_ERR_INVALID;
+    size_t nlen = strlen(spec->name);
+    size_t olen = spec->owner ? strlen(spec->owner) : 0;
+    if (nlen == 0 || nlen > TSDB_FEED_SLOT_NAME_MAX || olen > TSDB_FEED_SLOT_NAME_MAX)
+        return TSDB_ERR_INVALID;
+    if (!(flags & (TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_RESET)) && spec->volumes != NULL && spec->nvolumes == 0)
+        return TSDB_ERR_INVALID;
+    if (spec->nvolumes == 0 && !spec->volumes)
+        flags |= TSDB_FEED_SLOT_ALL_VOLUMES;
+    size_t str_pad = fslot_align8(nlen + olen);
+    uint8_t head[TSDB_FEED_SLOT_CREATE_HEADER + 2 * TSDB_FEED_SLOT_NAME_MAX + 8];
+    memset(head, 0, TSDB_FEED_SLOT_CREATE_HEADER + str_pad);
+    uint16_t nl16 = (uint16_t)nlen, ol16 = (uint16_t)olen;
+    uint32_t nv32 = (uint32_t)spec->nvolumes;
+    memcpy(head, &flags, 4);
+    memcpy(head + 4, &nl16, 2);
+    memcpy(head + 6, &ol16, 2);
+    memcpy(head + 8, &nv32, 4);
+    memcpy(head + 16, &spec->max_age_s, 8);
+    memcpy(head + 24, &spec->max_bytes, 8);
+    memcpy(head + TSDB_FEED_SLOT_CREATE_HEADER, spec->name, nlen);
+    if (olen)
+        memcpy(head + TSDB_FEED_SLOT_CREATE_HEADER + nlen, spec->owner, olen);
+    const uint8_t *b;
+    size_t blen;
+    rc = call(c, TSDB_OP_FEED_SLOT_CREATE, head, TSDB_FEED_SLOT_CREATE_HEADER + str_pad, spec->volumes,
+              spec->nvolumes * 4, &b, &blen);
+    if (rc)
+        return rc;
+    uint32_t nc = 0;
+    if (blen < 8 || (memcpy(&nc, b, 4), blen != 8 + (size_t)nc * TSDB_FEED_WIRE_CURSOR))
+        return TSDB_ERR_CORRUPT;
+    if (start)
+        for (uint32_t i = 0; i < nc && i < cap; i++)
+            memcpy(&start[i], b + 8 + (size_t)i * TSDB_FEED_WIRE_CURSOR, TSDB_FEED_WIRE_CURSOR);
+    if (nout)
+        *nout = nc;
+    return 0;
+}
+
+int tsdbc_feed_slot_drop(tsdbc *c, const char *name)
+{
+    int rc = tsdbc_wait(c);
+    if (rc)
+        return rc;
+    if (server_version(c) < 19 || !name)
+        return TSDB_ERR_INVALID;
+    size_t nlen = strlen(name);
+    if (nlen == 0 || nlen > TSDB_FEED_SLOT_NAME_MAX)
+        return TSDB_ERR_INVALID;
+    uint8_t head[TSDB_FEED_SLOT_DROP_HEADER + TSDB_FEED_SLOT_NAME_MAX];
+    memset(head, 0, TSDB_FEED_SLOT_DROP_HEADER);
+    uint16_t nl16 = (uint16_t)nlen;
+    memcpy(head, &nl16, 2);
+    memcpy(head + TSDB_FEED_SLOT_DROP_HEADER, name, nlen);
+    const uint8_t *b;
+    size_t blen;
+    return call(c, TSDB_OP_FEED_SLOT_DROP, head, TSDB_FEED_SLOT_DROP_HEADER + nlen, NULL, 0, &b, &blen);
+}
+
+void tsdbc_feed_slot_list_free(tsdb_feed_slot_info *list, size_t n)
+{
+    if (!list)
+        return;
+    for (size_t i = 0; i < n; i++)
+        free(list[i].vols);
+    free(list);
+}
+
+int tsdbc_feed_slot_list(tsdbc *c, tsdb_feed_slot_info **out, size_t *nout)
+{
+    if (!out || !nout)
+        return TSDB_ERR_INVALID;
+    *out = NULL;
+    *nout = 0;
+    int rc = tsdbc_wait(c);
+    if (rc)
+        return rc;
+    if (server_version(c) < 19)
+        return TSDB_ERR_INVALID;
+    const uint8_t *b;
+    size_t len;
+    if ((rc = call(c, TSDB_OP_FEED_SLOT_LIST, NULL, 0, NULL, 0, &b, &len)) != 0)
+        return rc;
+    if (len < 8)
+        return TSDB_ERR_CORRUPT;
+    uint32_t ns = 0;
+    memcpy(&ns, b, 4);
+    if (ns == 0)
+        return len == 8 ? 0 : TSDB_ERR_CORRUPT;
+    if ((size_t)ns > (len - 8) / TSDB_FEED_SLOT_LIST_HDR)
+        return TSDB_ERR_CORRUPT;
+    tsdb_feed_slot_info *list = calloc(ns, sizeof *list);
+    if (!list)
+        return TSDB_ERR_NOMEM;
+    size_t at = 8;
+    for (uint32_t i = 0; i < ns; i++) {
+        if (len - at < TSDB_FEED_SLOT_LIST_HDR) {
+            tsdbc_feed_slot_list_free(list, ns);
+            return TSDB_ERR_CORRUPT;
+        }
+        const uint8_t *p = b + at;
+        tsdb_feed_slot_info *si = &list[i];
+        uint32_t nv = 0;
+        uint16_t nl = 0, ol = 0;
+        memcpy(&si->slot_id, p, 8);
+        memcpy(&si->state, p + 8, 4);
+        memcpy(&si->flags, p + 12, 4);
+        memcpy(&si->inv_reason, p + 16, 4);
+        memcpy(&nv, p + 20, 4);
+        memcpy(&si->max_age_s, p + 24, 8);
+        memcpy(&si->max_bytes, p + 32, 8);
+        memcpy(&nl, p + 40, 2);
+        memcpy(&ol, p + 42, 2);
+        at += TSDB_FEED_SLOT_LIST_HDR;
+        size_t spad = fslot_align8((size_t)nl + ol);
+        if (nl == 0 || nl > TSDB_FEED_SLOT_NAME_MAX || ol > TSDB_FEED_SLOT_NAME_MAX || nv > TSDB_VOL_ANY ||
+            len - at < spad + (size_t)nv * TSDB_FEED_SLOT_VOL_REC) {
+            tsdbc_feed_slot_list_free(list, ns);
+            return TSDB_ERR_CORRUPT;
+        }
+        memcpy(si->name, b + at, nl);
+        si->name[nl] = 0;
+        if (ol)
+            memcpy(si->owner, b + at + nl, ol);
+        si->owner[ol] = 0;
+        at += spad;
+        if (nv > 0) {
+            si->vols = calloc(nv, sizeof *si->vols);
+            if (!si->vols) {
+                tsdbc_feed_slot_list_free(list, ns);
+                return TSDB_ERR_NOMEM;
+            }
+            si->nvols = nv;
+            for (uint32_t k = 0; k < nv; k++) {
+                const uint8_t *vp = b + at;
+                tsdb_feed_slot_vol_info *vi = &si->vols[k];
+                memcpy(&vi->volume, vp, 4);
+                memcpy(&vi->state, vp + 4, 4);
+                memcpy(&vi->inv_reason, vp + 8, 4);
+                memcpy(&vi->check, vp + 12, 4);
+                memcpy(&vi->feed_id, vp + 16, 8);
+                memcpy(&vi->event, vp + 24, 8);
+                memcpy(&vi->lag_events, vp + 32, 8);
+                memcpy(&vi->lag_ms, vp + 40, 8);
+                memcpy(&vi->held_bytes, vp + 48, 8);
+                at += TSDB_FEED_SLOT_VOL_REC;
+            }
+        }
+    }
+    if (at != len) {
+        tsdbc_feed_slot_list_free(list, ns);
+        return TSDB_ERR_CORRUPT;
+    }
+    *out = list;
+    *nout = ns;
     return 0;
 }
 
@@ -4949,7 +5164,7 @@ int tsdbc_topology(tsdbc *c, tsdbc_topo **out)
     if (rc)
         return rc;
     tsdb_topo_it it;
-    if (tsdb_wire_topo_open(&it, b, n) != 0)
+    if (tsdb_wire_topo_open_v(&it, b, n, tsdbc_server_version(c)) != 0)
         return TSDB_ERR_CORRUPT;
     tsdbc_topo *t = calloc(1, sizeof *t);
     if (!t)
@@ -4989,6 +5204,10 @@ int tsdbc_topology(tsdbc *c, tsdbc_topo **out)
         o->since_ms = v.since_ms;
         o->owner = v.owner;
         o->server = v.server;
+        o->young_margin = v.young_margin;
+        o->settled_margin = v.settled_margin;
+        o->settled_tier = v.settled_tier;
+        o->margin_flags = v.margin_flags;
         copy_addr(o->addr, v.addr, v.addr_len);
         o->path = strndup(v.path, v.path_len);
         if (!o->path) {

@@ -832,6 +832,51 @@ static void render(sb *b)
     sb_add(b, "tsdb_feed_events_total %llu\n", (unsigned long long)tot.feed_events);
     family(b, "tsdb_feed_rows_total", "counter", "Rows in the change feed events sent to subscribers.");
     sb_add(b, "tsdb_feed_rows_total %llu\n", (unsigned long long)tot.feed_rows);
+    if (cfg.db) {
+        tsdb_feed_slot_info *slots = NULL;
+        size_t nslots = 0;
+        if (tsdb_feed_slot_list(cfg.db, &slots, &nslots) == 0 && nslots > 0) {
+            family(b, "tsdb_feed_slot_lag_events", "gauge", "Unread events behind the head for each change-feed slot.");
+            for (size_t i = 0; i < nslots; i++)
+                for (size_t k = 0; k < slots[i].nvols; k++) {
+                    sb_add(b, "tsdb_feed_slot_lag_events{slot=\"");
+                    sb_label(b, slots[i].name);
+                    sb_add(b, "\",volume=\"%u\"} %llu\n", (unsigned)slots[i].vols[k].volume,
+                           (unsigned long long)slots[i].vols[k].lag_events);
+                }
+            family(b, "tsdb_feed_slot_lag_seconds", "gauge", "Age in seconds of each change-feed slot's unread lag.");
+            for (size_t i = 0; i < nslots; i++)
+                for (size_t k = 0; k < slots[i].nvols; k++) {
+                    sb_add(b, "tsdb_feed_slot_lag_seconds{slot=\"");
+                    sb_label(b, slots[i].name);
+                    sb_add(b, "\",volume=\"%u\"} %.3f\n", (unsigned)slots[i].vols[k].volume,
+                           (double)slots[i].vols[k].lag_ms / 1000.0);
+                }
+            family(b, "tsdb_feed_slot_held_bytes", "gauge",
+                   "Retained WAL bytes held past base retention by each change-feed slot.");
+            for (size_t i = 0; i < nslots; i++)
+                for (size_t k = 0; k < slots[i].nvols; k++) {
+                    sb_add(b, "tsdb_feed_slot_held_bytes{slot=\"");
+                    sb_label(b, slots[i].name);
+                    sb_add(b, "\",volume=\"%u\"} %llu\n", (unsigned)slots[i].vols[k].volume,
+                           (unsigned long long)slots[i].vols[k].held_bytes);
+                }
+            family(b, "tsdb_feed_slot_cap_ratio", "gauge",
+                   "Ratio of held bytes or lag age to each change-feed slot's cap.");
+            for (size_t i = 0; i < nslots; i++)
+                for (size_t k = 0; k < slots[i].nvols; k++) {
+                    double rb = slots[i].max_bytes ? (double)slots[i].vols[k].held_bytes / (double)slots[i].max_bytes : 0.0;
+                    double ra = slots[i].max_age_s > 0
+                                    ? ((double)slots[i].vols[k].lag_ms / 1000.0) / (double)slots[i].max_age_s
+                                    : 0.0;
+                    double ratio = rb > ra ? rb : ra;
+                    sb_add(b, "tsdb_feed_slot_cap_ratio{slot=\"");
+                    sb_label(b, slots[i].name);
+                    sb_add(b, "\",volume=\"%u\"} %.6f\n", (unsigned)slots[i].vols[k].volume, ratio);
+                }
+            tsdb_feed_slot_list_free(slots, nslots);
+        }
+    }
     family(b, "tsdb_request_errors_total", "counter", "Replies with an error status, by TSDB_ERR_* code.");
     for (unsigned k = 1; k < NERR; k++)
         if (err_name[k])

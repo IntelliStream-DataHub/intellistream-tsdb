@@ -116,6 +116,7 @@ bool meta_cluster_open_allowed(void);
 int feed_cfg_read(int dirfd, feed_cfg *c);
 int feed_cfg_write(const feed_dir *d, const feed_cfg *c); /* tmp, fsync, rename; the directory fsync is the caller's */
 int fslots_read(int dirfd, fslots *s);                   /* the valid half with the higher gen (info, tests) */
+int fslots_read_full(int dirfd, fslots *s, uint8_t *body_out, size_t body_cap); /* also copies body[0..s->body_len) */
 void feed_cfg_defaults(feed_cfg *c, const feed_opts *o); /* a new feed_id, created_ms now */
 
 /* Enable and disable of one directory, each step with its directory fsync (the order of design-cdc.md 2.13 and the
@@ -139,6 +140,7 @@ int feed_dir_drop_logword(const feed_dir *d);
 int fslots_open(struct eng *db);
 void fslots_close(struct eng *db);
 int fslots_set_floor(struct eng *db, uint64_t floor_event, uint32_t floor_check);
+int fslots_checkpoint(struct eng *db, uint64_t floor_event, uint32_t floor_check, bool force);
 
 /* A retained segment in the cleaner's index (feedclean.c). last/last_ms/last_hash come with the segment when the
  * flush renames it, and are read lazily (header to header, the last record only) for segments found at open. */

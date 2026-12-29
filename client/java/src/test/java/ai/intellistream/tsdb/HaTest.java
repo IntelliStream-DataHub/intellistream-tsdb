@@ -255,6 +255,20 @@ class HaTest {
         vector("topology").get(v);
         for (int k = 0; k < v.length; k++)
             assertEquals(null, Topology.decode(ByteBuffer.wrap(v, 0, k).slice()), "prefix " + k);
+        Topology t19 = Topology.decode(vector("topology-v19"), 19);
+        assertNotNull(t19);
+        assertEquals(2, t19.volumes().get(0).youngMargin());
+        assertEquals(2, t19.volumes().get(0).settledMargin());
+        assertEquals(Topology.TIER_OK, t19.volumes().get(0).settledTier());
+        assertEquals(0, t19.volumes().get(0).marginFlags());
+        assertEquals(0, t19.volumes().get(1).youngMargin());
+        assertEquals(-1, t19.volumes().get(1).settledMargin());
+        assertEquals(Topology.TIER_UNAVAILABLE, t19.volumes().get(1).settledTier());
+        assertEquals(Topology.YOUNG_NA, t19.volumes().get(1).marginFlags());
+        byte[] v19 = new byte[vector("topology-v19").remaining()];
+        vector("topology-v19").get(v19);
+        for (int k = 0; k < v19.length; k++)
+            assertEquals(null, Topology.decode(ByteBuffer.wrap(v19, 0, k).slice(), 19), "v19 prefix " + k);
     }
 
     @Test

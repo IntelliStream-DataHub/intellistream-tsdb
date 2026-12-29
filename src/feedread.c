@@ -29,6 +29,7 @@
  */
 #include "internal.h"
 #include "feedlog.h"
+#include "feedslot.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -154,6 +155,9 @@ typedef struct feed_vol {
     uint32_t gi;
     uint8_t *sel;       /* per local id: 0 not asked, 1 no, 2 yes */
     size_t nsel;
+    int slot_end_status;      /* F4: immediate END status (e.g. FEED_GONE for INVALID/MISSING slot) */
+    uint32_t slot_end_flags;  /* F4: TSDB_FEED_END_SLOT_INVALID | TSDB_FEED_END_SLOT_MISSING */
+    bool slot_resyncing;      /* F4: emit TSDB_FEED_EV_SLOT_RESYNCING in ev->reserved */
 } feed_vol;
 
 struct tsdb_feed {
@@ -163,6 +167,8 @@ struct tsdb_feed {
     tsdb_feed_selector *sels;
     size_t nsels;
     bool all_volumes, from_oldest, has_ro;
+    char slot_name[TSDB_FEED_SLOT_NAME_MAX + 1]; /* F4: non-empty when opened via tsdb_feed_open_slot */
+    uint64_t slot_id;
     int (*accept)(void *, tsdb_sid, const char *);
     void *actx;
     feed_vol *v;
@@ -1001,7 +1007,8 @@ static int commit_begin(feed_vol *v, eng *db, const wal_rec *r)
 static void ev_init(feed_vol *v, eng *db, tsdb_feed_event *ev, int kind, uint32_t s, uint64_t event)
 {
     *ev = (tsdb_feed_event){.kind = kind, .volume = v->volume, .check = v->rec_check, .feed_id = v->feed_id, .event = event,
-                            .group_last = event, .commit_ms = v->commit_ms, .series = TSDB_SID_NONE};
+                            .group_last = event, .commit_ms = v->commit_ms, .series = TSDB_SID_NONE,
+                            .reserved = v->slot_resyncing ? TSDB_FEED_EV_SLOT_RESYNCING : 0u};
     if (s != UINT32_MAX) {
         ev->series = TSDB_SID(v->volume, s);
         ev->name = eng_series_name(db, s);
@@ -1177,6 +1184,8 @@ static void vol_resolve(feed_vol *v, eng *db)
  * event is done, or an error, which ends the volume. */
 static int vol_step(tsdb_feed *f, feed_vol *v, eng *db, tsdb_feed_event *ev)
 {
+    if (v->slot_end_status)
+        return v->slot_end_status;
     uint64_t id, fl;
     uint32_t fc;
     if (eng_jr(db) || db->rp || (!db->opt.read_only && !atomic_load(&db->feed_on)))
@@ -1592,6 +1601,209 @@ int tsdb_feed_open(tsdb *t, const tsdb_feed_opts *o, tsdb_feed **out)
     return 0;
 }
 
+static int vol_add_slot(tsdb_feed *f, uint32_t volume)
+{
+    eng *db = feed_volume_ref(f->t, volume);
+    if (!db)
+        return vol_add(f, volume, NULL, START_FIRST);
+    uint64_t id = 0, fl = 0;
+    uint32_t fc = 0;
+    bool have_id = false;
+    if (db->opt.read_only) {
+        feed_cfg cfg;
+        fslots fs;
+        if (feed_cfg_read(db->dirfd, &cfg) == 0 && fslots_read(db->dirfd, &fs) == 0) {
+            id = cfg.feed_id;
+            fl = fs.floor_event;
+            fc = fs.floor_check;
+            have_id = true;
+        }
+    } else if (atomic_load(&db->feed_on)) {
+        floor_get(db, &id, &fl, &fc);
+        have_id = true;
+    }
+    uint64_t sfid = 0, ev = 0;
+    uint32_t chk = 0;
+    uint8_t state = 0, inv_reason = 0;
+    int lrc = have_id ? feedslot_lookup_vol(db, f->slot_name, f->slot_id, &sfid, &ev, &chk, &state, &inv_reason)
+                      : TSDB_ERR_INVALID;
+    feed_volume_unref(&db);
+    if (!have_id)
+        return vol_add(f, volume, NULL, START_FIRST);
+    if (lrc == TSDB_ERR_NOTFOUND) {
+        int rc = vol_add(f, volume, NULL, START_FIRST);
+        if (rc == 0) {
+            f->v[f->nv - 1].feed_id = id;
+            f->v[f->nv - 1].slot_end_status = TSDB_ERR_FEED_GONE;
+            f->v[f->nv - 1].slot_end_flags = TSDB_FEED_END_SLOT_MISSING;
+        }
+        return rc;
+    }
+    if (lrc != 0)
+        return lrc;
+    if (state == TSDB_FEED_SLOT_INVALID) {
+        int rc = vol_add(f, volume, NULL, START_FIRST);
+        if (rc == 0) {
+            f->v[f->nv - 1].feed_id = sfid ? sfid : id;
+            f->v[f->nv - 1].pos = ev;
+            f->v[f->nv - 1].check = chk;
+            f->v[f->nv - 1].slot_end_status = TSDB_ERR_FEED_GONE;
+            f->v[f->nv - 1].slot_end_flags = TSDB_FEED_END_SLOT_INVALID;
+        }
+        return rc;
+    }
+    uint64_t use_fid = sfid ? sfid : id;
+    int rc;
+    if (ev > 0 || chk != 0 || use_fid != id) {
+        tsdb_feed_cursor cur = {.feed_id = use_fid, .event = ev, .check = chk, .volume = volume};
+        rc = vol_add(f, volume, &cur, START_FIRST);
+    } else {
+        rc = vol_add(f, volume, NULL, START_FIRST);
+    }
+    if (rc == 0 && state == TSDB_FEED_SLOT_RESYNCING)
+        f->v[f->nv - 1].slot_resyncing = true;
+    return rc;
+}
+
+int tsdb_feed_open_slot(tsdb *t, const char *slot, const tsdb_feed_opts *o, tsdb_feed **out)
+{
+    static const tsdb_feed_opts none;
+    if (!slot)
+        return tsdb_feed_open(t, o, out);
+    if (!t || !out)
+        return TSDB_ERR_INVALID;
+    *out = NULL;
+    if (!feedslot_name_valid(slot, strlen(slot)))
+        return TSDB_ERR_INVALID;
+    if (!o)
+        o = &none;
+    if (o->flags || (o->ncursors && !o->cursors) || (o->nids && !o->ids) || (o->nselectors && !o->selectors) ||
+        !o->volumes != !o->nvolumes)
+        return TSDB_ERR_INVALID;
+    for (size_t i = 0; i < o->nselectors; i++)
+        if (o->selectors[i].kind > TSDB_FEED_SEL_GLOB ||
+            (o->selectors[i].kind != TSDB_FEED_SEL_ALL && !o->selectors[i].pattern))
+            return TSDB_ERR_INVALID;
+    fslot_open_info info;
+    int rc = feedslot_lookup_root(t, slot, &info);
+    if (rc != 0)
+        return rc;
+    if (info.state == TSDB_FEED_SLOT_CREATING) {
+        feedslot_open_info_free(&info);
+        return TSDB_ERR_INVALID;
+    }
+    uint32_t nvol = tsdb_volume_count(t);
+    for (size_t i = 0; i < o->ncursors; i++) {
+        uint32_t vol = o->cursors[i].volume;
+        if (vol >= nvol || o->cursors[i].feed_id == 0) {
+            feedslot_open_info_free(&info);
+            return TSDB_ERR_INVALID;
+        }
+        for (size_t j = 0; j < i; j++)
+            if (o->cursors[j].volume == vol) {
+                feedslot_open_info_free(&info);
+                return TSDB_ERR_INVALID;
+            }
+        bool in_sub = false;
+        if (o->nvolumes) {
+            for (size_t k = 0; k < o->nvolumes; k++)
+                if (o->volumes[k] == vol)
+                    in_sub = true;
+        } else if (info.flags & TSDB_FEED_SLOT_ALL_VOLUMES) {
+            in_sub = true;
+        } else {
+            for (size_t k = 0; k < info.nvols; k++)
+                if (info.vols[k] == vol)
+                    in_sub = true;
+        }
+        if (!in_sub) {
+            feedslot_open_info_free(&info);
+            return TSDB_ERR_INVALID;
+        }
+    }
+    if (o->nvolumes) {
+        uint32_t vstack[32];
+        uint32_t *sv = o->nvolumes <= 32 ? vstack : malloc(o->nvolumes * sizeof *sv);
+        if (!sv) {
+            feedslot_open_info_free(&info);
+            return TSDB_ERR_NOMEM;
+        }
+        memcpy(sv, o->volumes, o->nvolumes * sizeof *sv);
+        qsort(sv, o->nvolumes, sizeof *sv, cmp_u32);
+        for (size_t i = 1; rc == 0 && i < o->nvolumes; i++)
+            if (sv[i] == sv[i - 1])
+                rc = TSDB_ERR_INVALID;
+        if (rc == 0 && sv[o->nvolumes - 1] >= nvol)
+            rc = TSDB_ERR_NOTFOUND;
+        if (rc == 0 && !(info.flags & TSDB_FEED_SLOT_ALL_VOLUMES)) {
+            for (size_t i = 0; rc == 0 && i < o->nvolumes; i++) {
+                bool found = false;
+                for (size_t k = 0; k < info.nvols; k++)
+                    if (info.vols[k] == sv[i]) {
+                        found = true;
+                        break;
+                    }
+                if (!found)
+                    rc = TSDB_ERR_INVALID;
+            }
+        }
+        if (sv != vstack)
+            free(sv);
+        if (rc != 0) {
+            feedslot_open_info_free(&info);
+            return rc;
+        }
+    }
+    tsdb_feed *f = calloc(1, sizeof *f);
+    if (!f) {
+        feedslot_open_info_free(&info);
+        return TSDB_ERR_NOMEM;
+    }
+    f->t = t;
+    snprintf(f->slot_name, sizeof f->slot_name, "%s", slot);
+    f->slot_id = info.slot_id;
+    f->all_volumes = !o->volumes && (info.flags & TSDB_FEED_SLOT_ALL_VOLUMES) != 0;
+    f->accept = o->accept;
+    f->actx = o->accept_ctx;
+    if (o->nids) {
+        if (!(f->ids = malloc(o->nids * sizeof *f->ids)))
+            rc = TSDB_ERR_NOMEM;
+        else {
+            memcpy(f->ids, o->ids, o->nids * sizeof *f->ids);
+            qsort(f->ids, f->nids = o->nids, sizeof *f->ids, cmp_sid);
+        }
+    }
+    if (rc == 0 && o->nselectors && !(f->sels = calloc(o->nselectors, sizeof *f->sels)))
+        rc = TSDB_ERR_NOMEM;
+    for (size_t i = 0; rc == 0 && i < o->nselectors; i++) {
+        const char *p = o->selectors[i].kind == TSDB_FEED_SEL_ALL ? "" : o->selectors[i].pattern;
+        f->sels[i].kind = o->selectors[i].kind;
+        if (!(f->sels[i].pattern = strdup(p)))
+            rc = TSDB_ERR_NOMEM;
+        else
+            f->nsels++;
+    }
+    if (rc == 0) {
+        size_t nv = o->volumes ? o->nvolumes : (info.flags & TSDB_FEED_SLOT_ALL_VOLUMES) ? (size_t)nvol : info.nvols;
+        for (size_t i = 0; rc == 0 && i < nv; i++) {
+            uint32_t vol = o->volumes ? o->volumes[i]
+                                      : (info.flags & TSDB_FEED_SLOT_ALL_VOLUMES) ? (uint32_t)i : info.vols[i];
+            const tsdb_feed_cursor *ov = NULL;
+            for (size_t k = 0; k < o->ncursors; k++)
+                if (o->cursors[k].volume == vol)
+                    ov = &o->cursors[k];
+            rc = ov ? vol_add(f, vol, ov, START_FIRST) : vol_add_slot(f, vol);
+        }
+    }
+    feedslot_open_info_free(&info);
+    if (rc) {
+        tsdb_feed_close(f);
+        return rc;
+    }
+    *out = f;
+    return 0;
+}
+
 /* never f->turn % f->nv of a running count: a volume added in the middle of a record would move the turn to another one,
  * whose record would overwrite the rows still to be delivered */
 static void feed_turn(tsdb_feed *f) { f->turn = f->turn + 1 < f->nv ? f->turn + 1 : 0; }
@@ -1603,10 +1815,15 @@ int tsdb_feed_next(tsdb_feed *f, int timeout_ms, tsdb_feed_event *ev)
         uint64_t gen = wait_begin();
         if (f->all_volumes)
             for (uint32_t n = tsdb_volume_count(f->t); f->nv < n;) {
-                /* its first writes were made before anyone could look */
-                const bool first = vol_asked(f, (uint32_t)f->nv) || feedread_test_mutant == FR_MUT_LATE_FIRST;
-                int rc = vol_add(f, (uint32_t)f->nv, NULL,
+                int rc;
+                if (f->slot_name[0]) {
+                    rc = vol_add_slot(f, (uint32_t)f->nv);
+                } else {
+                    /* its first writes were made before anyone could look */
+                    const bool first = vol_asked(f, (uint32_t)f->nv) || feedread_test_mutant == FR_MUT_LATE_FIRST;
+                    rc = vol_add(f, (uint32_t)f->nv, NULL,
                                  f->from_oldest ? START_OLDEST : first ? START_FIRST : START_NOW);
+                }
                 if (rc) {
                     wait_end(gen, 0, false);
                     return rc;
@@ -1641,12 +1858,25 @@ int tsdb_feed_next(tsdb_feed *f, int timeout_ms, tsdb_feed_event *ev)
             }
             feed_turn(f);
             if (rc < 0) {
+                uint32_t end_flags = v->slot_end_flags | (v->slot_resyncing ? TSDB_FEED_EV_SLOT_RESYNCING : 0u);
+                if (rc == TSDB_ERR_FEED_GONE && f->slot_name[0] && !v->slot_end_flags) {
+                    eng *sdb = feed_volume_ref(f->t, v->volume);
+                    if (sdb) {
+                        uint8_t st = 0, inv = 0;
+                        int lrc = feedslot_lookup_vol(sdb, f->slot_name, f->slot_id, NULL, NULL, NULL, &st, &inv);
+                        if (lrc == TSDB_ERR_NOTFOUND)
+                            end_flags |= TSDB_FEED_END_SLOT_MISSING;
+                        else if (lrc == 0 && st == TSDB_FEED_SLOT_INVALID)
+                            end_flags |= TSDB_FEED_END_SLOT_INVALID;
+                        feed_volume_unref(&sdb);
+                    }
+                }
                 /* in the middle of a large write: the reader has not got all of it (a rows record's events stand alone) */
                 const bool cut = v->in == IN_COMMIT && v->pos >= v->rec_first && v->pos < v->rec_last &&
                                  feedread_test_mutant != FR_MUT_END_GROUP;
                 *ev = (tsdb_feed_event){.kind = TSDB_FEED_END, .status = rc, .volume = v->volume, .feed_id = v->feed_id,
                                         .event = v->pos, .group_last = cut ? v->rec_last : v->pos, .check = v->check,
-                                        .series = TSDB_SID_NONE};
+                                        .series = TSDB_SID_NONE, .reserved = end_flags};
                 uint32_t vol = v->volume;
                 vol_free(v);
                 v->volume = vol;
@@ -1685,10 +1915,20 @@ size_t tsdb_feed_position(tsdb_feed *f, tsdb_feed_cursor *cur, size_t cap)
     size_t n = 0;
     for (size_t i = 0; i < f->nv && n < cap; i++) {
         const feed_vol *v = &f->v[i];
-        if (!v->ended && v->feed_id)
+        if (!v->ended && !v->slot_end_status && v->feed_id)
             cur[n++] = (tsdb_feed_cursor){.feed_id = v->feed_id, .event = v->pos, .check = v->check, .volume = v->volume};
     }
     return n;
+}
+
+uint32_t tsdb_feed_volume_flags(const tsdb_feed *f, uint32_t volume)
+{
+    if (!f)
+        return 0;
+    for (size_t i = 0; i < f->nv; i++)
+        if (f->v[i].volume == volume)
+            return f->v[i].slot_resyncing ? TSDB_FEED_EV_SLOT_RESYNCING : 0u;
+    return 0;
 }
 
 void tsdb_feed_close(tsdb_feed *f)

@@ -29,6 +29,7 @@
 #define _GNU_SOURCE
 #include "internal.h"
 #include "feedlog.h"
+#include "feedslot.h"
 #include "tsdb_protocol.h"
 
 #include <dirent.h>
@@ -2228,6 +2229,385 @@ static void test_follower(void)
 
 /* ------------------------------------------------------------------ main */
 
+#include "../src/feedslot.h"
+
+static void test_slots(void)
+{
+    char dir[PATH_MAX], v1dir[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s/slots", S);
+    snprintf(v1dir, sizeof v1dir, "%s/slots_v1", S);
+    tsdb_sid id[NSER];
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.wal_sync_ms = 0;
+    o.flush_interval_ms = 60000;
+    tsdb_feed_options fo = {.retention_s = 3600, .max_bytes = 1, .min_free_pct = 1};
+    tsdb *db = make(dir, id, &fo, 0);
+
+    /* 1. Create slot, verify idempotence and conflict rejection */
+    CHECK(put(db, id[0], 0, 0, 3, 1) == 0);
+    tsdb_feed_slot_spec sp = {
+        .name = "sink-1",
+        .owner = "alice",
+        .max_age_s = 3600,
+        .max_bytes = 64ull << 20,
+    };
+    tsdb_feed_cursor start[4];
+    size_t nstart = 0;
+    CHECK(tsdb_feed_slot_create(db, &sp, TSDB_FEED_SLOT_ALL_VOLUMES, start, 4, &nstart) == 0);
+    CHECK(nstart == 1 && start[0].volume == 0 && start[0].event > 0);
+    /* Identical create is idempotent */
+    size_t nstart2 = 0;
+    CHECK(tsdb_feed_slot_create(db, &sp, TSDB_FEED_SLOT_ALL_VOLUMES, start, 4, &nstart2) == 0);
+    CHECK(nstart2 == 1);
+    /* Conflicting spec without RESET is INVALID */
+    tsdb_feed_slot_spec sp_diff = sp;
+    sp_diff.max_bytes = 128ull << 20;
+    CHECK(tsdb_feed_slot_create(db, &sp_diff, TSDB_FEED_SLOT_ALL_VOLUMES, NULL, 0, NULL) == TSDB_ERR_INVALID);
+
+    /* 2. Write rows, open slot, read, advance, restart and verify durable resume */
+    CHECK(put(db, id[0], 0, 10, 15, 10) == 0);
+    tsdb_feed *f = NULL;
+    CHECK(tsdb_feed_open_slot(db, "sink-1", NULL, &f) == 0);
+    tsdb_feed_event ev;
+    CHECK(tsdb_feed_next(f, 500, &ev) == 0);
+    CHECK(ev.kind == TSDB_FEED_ROWS && ev.n == 5 && ev.ts[0] == 10000 && ev.reserved == 0);
+    tsdb_feed_cursor adv = {.feed_id = ev.feed_id, .event = ev.event, .check = ev.check, .volume = ev.volume};
+    tsdb_feed_close(f);
+
+    /* Bad check -> FEED_RESET */
+    tsdb_feed_cursor bad = adv;
+    bad.check ^= 0x1234u;
+    CHECK(tsdb_feed_slot_advance(db, "sink-1", &bad, 1, 0) == TSDB_ERR_FEED_RESET);
+    /* Good advance + idempotent repeat */
+    CHECK(tsdb_feed_slot_advance(db, "sink-1", &adv, 1, 0) == 0);
+    CHECK(tsdb_feed_slot_advance(db, "sink-1", &adv, 1, 0) == 0);
+
+    /* Close and reopen: coalesced advance flushed before wal_close and checkpointed in FEEDSLOTS */
+    CHECK(tsdb_close(db) == 0);
+    CHECK(tsdb_open(dir, &o, &db) == 0);
+    CHECK(put(db, id[0], 0, 20, 22, 20) == 0);
+
+    CHECK(tsdb_feed_open_slot(db, "sink-1", NULL, &f) == 0);
+    CHECK(tsdb_feed_next(f, 500, &ev) == 0);
+    CHECK(ev.kind == TSDB_FEED_ROWS && ev.n == 2 && ev.ts[0] == 20000);
+    /* No extra events */
+    CHECK(tsdb_feed_next(f, 50, &ev) == TSDB_ERR_STOPPED);
+    tsdb_feed_close(f);
+
+    /* 3. List slots & verify read-only handle reads slots and refuses mutations */
+    tsdb_feed_slot_info *list = NULL;
+    size_t nlist = 0;
+    CHECK(tsdb_feed_slot_list(db, &list, &nlist) == 0);
+    CHECK(nlist == 1 && strcmp(list[0].name, "sink-1") == 0 && strcmp(list[0].owner, "alice") == 0 &&
+          list[0].state == TSDB_FEED_SLOT_ACTIVE && list[0].nvols == 1 && list[0].vols[0].event == adv.event);
+    tsdb_feed_slot_list_free(list, nlist);
+
+    tsdb_options ro = o;
+    ro.read_only = 1;
+    tsdb *rdb = NULL;
+    CHECK(tsdb_open(dir, &ro, &rdb) == 0);
+    CHECK(tsdb_feed_slot_create(rdb, &sp, TSDB_FEED_SLOT_ALL_VOLUMES, NULL, 0, NULL) == TSDB_ERR_READONLY);
+    CHECK(tsdb_feed_slot_advance(rdb, "sink-1", &adv, 1, 0) == TSDB_ERR_READONLY);
+    CHECK(tsdb_feed_slot_drop(rdb, "sink-1") == TSDB_ERR_READONLY);
+    CHECK(tsdb_feed_slot_list(rdb, &list, &nlist) == 0);
+    CHECK(nlist == 1 && strcmp(list[0].name, "sink-1") == 0 && list[0].vols[0].event == adv.event);
+    tsdb_feed_slot_list_free(list, nlist);
+    CHECK(tsdb_feed_open_slot(rdb, "sink-1", NULL, &f) == 0);
+    CHECK(tsdb_feed_next(f, 500, &ev) == 0);
+    CHECK(ev.kind == TSDB_FEED_ROWS && ev.n == 2 && ev.ts[0] == 20000);
+    tsdb_feed_close(f);
+    CHECK(tsdb_close(rdb) == 0);
+
+    /* 4. Multi-volume ALL_VOLUMES seeding: add volume 1, write to it, verify slot reads from event 1 */
+    uint32_t vidx = 0;
+    CHECK(tsdb_volume_add(db, v1dir, &vidx) == 0 && vidx == 1);
+    tsdb_sid v1s = TSDB_SID_NONE;
+    CHECK(tsdb_series_at(db, "v1s0", v1dir, &v1s) == 0);
+    CHECK(put(db, v1s, 0, 30, 34, 30) == 0);
+    CHECK(tsdb_feed_open_slot(db, "sink-1", NULL, &f) == 0);
+    bool got_v0 = false, got_v1 = false;
+    for (int i = 0; i < 10; i++) {
+        int nrc = tsdb_feed_next(f, 200, &ev);
+        if (nrc == TSDB_ERR_STOPPED)
+            break;
+        CHECK(nrc == 0);
+        if (ev.volume == 0 && ev.kind == TSDB_FEED_ROWS && ev.ts[0] == 20000)
+            got_v0 = true;
+        if (ev.volume == 1 && ev.kind == TSDB_FEED_ROWS && ev.ts[0] == 30000 && ev.n == 4)
+            got_v1 = true;
+    }
+    CHECK(got_v0 && got_v1);
+    tsdb_feed_close(f);
+
+    /* 5. Cleaner cap invalidation + RESET + RESYNCED */
+    tsdb_feed_slot_spec cap_sp = {
+        .name = "capped",
+        .owner = "bob",
+        .max_age_s = 3600,
+        .max_bytes = 1, /* 1 byte cap: invalidated once a second segment exists */
+    };
+    CHECK(tsdb_feed_slot_create(db, &cap_sp, TSDB_FEED_SLOT_ALL_VOLUMES, NULL, 0, NULL) == 0);
+    /* Write & flush 3 segments so cleaner runs and invalidates `capped` while `sink-1` keeps holding */
+    for (int k = 0; k < 3; k++) {
+        CHECK(put(db, id[0], 1, k * 50, k * 50 + 50, 100 + k) == 0);
+        CHECK(tsdb_flush(db) == 0);
+    }
+    /* Wait up to 3 s for cleaner pass to invalidate `capped` */
+    bool inv = false;
+    for (int i = 0; i < 60 && !inv; i++) {
+        usleep(50000);
+        CHECK(tsdb_feed_slot_list(db, &list, &nlist) == 0);
+        for (size_t j = 0; j < nlist; j++)
+            if (strcmp(list[j].name, "capped") == 0 && list[j].state == TSDB_FEED_SLOT_INVALID) {
+                CHECK(list[j].inv_reason == TSDB_FEED_SLOT_INV_BYTES);
+                inv = true;
+            }
+        tsdb_feed_slot_list_free(list, nlist);
+    }
+    CHECK(inv);
+    /* Opening invalidated slot emits TSDB_FEED_END with FEED_GONE and SLOT_INVALID */
+    CHECK(tsdb_feed_open_slot(db, "capped", NULL, &f) == 0);
+    bool got_inv_end = false;
+    for (int i = 0; i < 4; i++) {
+        int nrc = tsdb_feed_next(f, 200, &ev);
+        if (nrc != 0)
+            break;
+        if (ev.volume == 0 && ev.kind == TSDB_FEED_END && ev.status == TSDB_ERR_FEED_GONE &&
+            (ev.reserved & TSDB_FEED_END_SLOT_INVALID))
+            got_inv_end = true;
+    }
+    CHECK(got_inv_end);
+    tsdb_feed_close(f);
+
+    /* Reset invalidated slot -> RESYNCING, events carry EV_SLOT_RESYNCING, ADVANCE_RESYNCED -> ACTIVE */
+    cap_sp.max_bytes = 64ull << 20;
+    CHECK(tsdb_feed_slot_create(db, &cap_sp, TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_RESET, NULL, 0, NULL) == 0);
+    CHECK(put(db, id[0], 2, 0, 2, 500) == 0);
+    CHECK(tsdb_feed_open_slot(db, "capped", NULL, &f) == 0);
+    CHECK(tsdb_feed_next(f, 500, &ev) == 0);
+    CHECK(ev.kind == TSDB_FEED_ROWS && ev.volume == 0 && (ev.reserved & TSDB_FEED_EV_SLOT_RESYNCING));
+    tsdb_feed_cursor resync_cur = {.feed_id = ev.feed_id, .event = ev.event, .check = ev.check, .volume = 0};
+    tsdb_feed_close(f);
+    CHECK(tsdb_feed_slot_advance(db, "capped", &resync_cur, 1, TSDB_FEED_SLOT_RESYNCED) == 0);
+    CHECK(tsdb_feed_slot_list(db, &list, &nlist) == 0);
+    bool active_again = false;
+    for (size_t j = 0; j < nlist; j++)
+        if (strcmp(list[j].name, "capped") == 0 && list[j].vols[0].state == TSDB_FEED_SLOT_ACTIVE &&
+            list[j].max_bytes == (64ull << 20))
+            active_again = true;
+    CHECK(active_again);
+    tsdb_feed_slot_list_free(list, nlist);
+
+    /* 6. Explicit volume list leaving out volume 0:
+     *    - must NOT hold volume 0's retention,
+     *    - must NOT get invalidated on volume 0 or stuck in RESYNCING after RESET + RESYNCED,
+     *    - advancing volume 0 on this slot must return TSDB_ERR_NOTFOUND,
+     *    - INT64_MAX max_age_s must be rejected (no signed overflow). */
+    tsdb_feed_slot_spec bad_age = {.name = "bad-age", .max_age_s = INT64_MAX, .max_bytes = 16ull << 20};
+    CHECK(tsdb_feed_slot_create(db, &bad_age, TSDB_FEED_SLOT_ALL_VOLUMES, NULL, 0, NULL) == TSDB_ERR_INVALID);
+
+    uint32_t only_v1 = 1;
+    tsdb_feed_slot_spec v1_sp = {
+        .name = "v1-only",
+        .owner = "carol",
+        .volumes = &only_v1,
+        .nvolumes = 1,
+        .max_age_s = 1, /* 1 s age cap — would invalidate vol 0 if vol 0 were tracked */
+        .max_bytes = 64ull << 20,
+    };
+    tsdb_feed_cursor v1_start[2];
+    size_t nv1_start = 0;
+    CHECK(tsdb_feed_slot_create(db, &v1_sp, 0, v1_start, 2, &nv1_start) == 0 && nv1_start == 1 && v1_start[0].volume == 1);
+    /* Advancing vol 0 on a vol-1-only slot is NOTFOUND */
+    tsdb_feed_cursor v0_probe = {.feed_id = start[0].feed_id, .event = start[0].event, .volume = 0};
+    CHECK(tsdb_feed_slot_advance(db, "v1-only", &v0_probe, 1, 0) == TSDB_ERR_NOTFOUND);
+    /* Write & flush on vol 0, verify vol 0 floor advances (not held by v1-only) and v1-only stays ACTIVE */
+    CHECK(tsdb_feed_slot_drop(db, "sink-1") == 0);
+    CHECK(tsdb_feed_slot_drop(db, "capped") == 0);
+    tsdb_feed_info fi0_before, fi0_after;
+    CHECK(tsdb_feed_info_get(db, 0, &fi0_before) == 0);
+    for (int k = 0; k < 4; k++) {
+        CHECK(put(db, id[0], 3, k * 40, k * 40 + 40, 600 + k) == 0);
+        CHECK(tsdb_flush(db) == 0);
+    }
+    bool v0_trimmed = false;
+    for (int i = 0; i < 60 && !v0_trimmed; i++) {
+        usleep(50000);
+        CHECK(tsdb_feed_info_get(db, 0, &fi0_after) == 0);
+        if (fi0_after.floor_event > fi0_before.floor_event)
+            v0_trimmed = true;
+    }
+    CHECK(v0_trimmed);
+    /* RESET + RESYNCED on v1-only must return to ACTIVE cleanly (root registry not stuck RESYNCING) */
+    CHECK(tsdb_feed_slot_create(db, &v1_sp, TSDB_FEED_SLOT_RESET, v1_start, 2, &nv1_start) == 0 && nv1_start == 1);
+    CHECK(put(db, v1s, 1, 0, 2, 700) == 0);
+    CHECK(tsdb_feed_open_slot(db, "v1-only", NULL, &f) == 0);
+    CHECK(tsdb_feed_next(f, 500, &ev) == 0);
+    CHECK(ev.volume == 1 && ev.kind == TSDB_FEED_ROWS && (ev.reserved & TSDB_FEED_EV_SLOT_RESYNCING));
+    tsdb_feed_cursor v1_adv = {.feed_id = ev.feed_id, .event = ev.event, .check = ev.check, .volume = 1};
+    tsdb_feed_close(f);
+    CHECK(tsdb_feed_slot_advance(db, "v1-only", &v1_adv, 1, TSDB_FEED_SLOT_RESYNCED) == 0);
+    CHECK(tsdb_feed_slot_list(db, &list, &nlist) == 0);
+    CHECK(nlist == 1 && strcmp(list[0].name, "v1-only") == 0 && list[0].state == TSDB_FEED_SLOT_ACTIVE &&
+          list[0].nvols == 1 && list[0].vols[0].volume == 1 && list[0].vols[0].state == TSDB_FEED_SLOT_ACTIVE);
+    tsdb_feed_slot_list_free(list, nlist);
+
+    /* 7. Coalesced advance (pend_event) immediately visible to reopen + idle advance writes no WAL marker */
+    atomic_store(&feed_slot_sync_ms, 60000);
+    CHECK(put(db, v1s, 1, 10, 12, 710) == 0);
+    CHECK(tsdb_feed_open_slot(db, "v1-only", NULL, &f) == 0);
+    CHECK(tsdb_feed_next(f, 500, &ev) == 0 && ev.kind == TSDB_FEED_ROWS && ev.volume == 1);
+    v1_adv = (tsdb_feed_cursor){.feed_id = ev.feed_id, .event = ev.event, .check = ev.check, .volume = 1};
+    tsdb_feed_close(f);
+    CHECK(tsdb_feed_slot_advance(db, "v1-only", &v1_adv, 1, 0) == 0);
+    /* Immediate reopen before 60s sync interval must NOT redeliver the acknowledged event */
+    CHECK(tsdb_feed_open_slot(db, "v1-only", NULL, &f) == 0);
+    CHECK(tsdb_feed_next(f, 50, &ev) == TSDB_ERR_STOPPED);
+    tsdb_feed_close(f);
+    /* Idle advance suppression: advancing to current durable head when no new data events exist writes nothing */
+    atomic_store(&feed_slot_sync_ms, 0);
+    tsdb_feed_info fi1_a, fi1_b;
+    CHECK(tsdb_feed_info_get(db, 1, &fi1_a) == 0);
+    tsdb_feed_cursor idle_c = {.feed_id = fi1_a.feed_id, .event = fi1_a.last_event, .volume = 1};
+    CHECK(tsdb_feed_slot_advance(db, "v1-only", &idle_c, 1, 0) == 0);
+    CHECK(tsdb_feed_info_get(db, 1, &fi1_b) == 0);
+    CHECK(fi1_b.last_event == fi1_a.last_event);
+    atomic_store(&feed_slot_sync_ms, FEED_SLOT_SYNC_DEFAULT_MS);
+
+    /* 8. Concurrent slot mutations vs FEEDSLOTS checkpoints + reopen durability */
+    tsdb_feed_slot_spec s_conc = {.name = "conc-a", .max_age_s = 3600, .max_bytes = 64ull << 20};
+    tsdb_feed_slot_spec s_conc2 = {.name = "conc-b", .max_age_s = 3600, .max_bytes = 64ull << 20};
+    CHECK(tsdb_feed_slot_create(db, &s_conc, TSDB_FEED_SLOT_ALL_VOLUMES, NULL, 0, NULL) == 0);
+    CHECK(tsdb_feed_slot_create(db, &s_conc2, TSDB_FEED_SLOT_ALL_VOLUMES, NULL, 0, NULL) == 0);
+    eng *root_e = feed_volume_ref(db, 0);
+    CHECK(root_e != NULL);
+    tsdb_feed_cursor last_ca = {0}, last_cb = {0};
+    for (int k = 0; k < 20; k++) {
+        CHECK(put(db, id[0], 4, k * 2, k * 2 + 2, 800 + k) == 0);
+        tsdb_feed_info fi;
+        CHECK(tsdb_feed_info_get(db, 0, &fi) == 0);
+        last_ca = (tsdb_feed_cursor){.feed_id = fi.feed_id, .event = fi.last_event, .volume = 0};
+        last_cb = last_ca;
+        atomic_store(&feed_slot_sync_ms, 0);
+        CHECK(tsdb_feed_slot_advance(db, "conc-a", &last_ca, 1, 0) == 0);
+        CHECK(fslots_checkpoint(root_e, 0, 0, true) == 0);
+        CHECK(tsdb_feed_slot_advance(db, "conc-b", &last_cb, 1, 0) == 0);
+    }
+    atomic_store(&feed_slot_sync_ms, FEED_SLOT_SYNC_DEFAULT_MS);
+    feed_volume_unref(&root_e);
+    /* Close and reopen: both conc-a and conc-b must retain their exact durable positions */
+    CHECK(tsdb_close(db) == 0);
+    CHECK(tsdb_open(dir, &o, &db) == 0);
+    CHECK(tsdb_feed_slot_list(db, &list, &nlist) == 0);
+    bool ok_ca = false, ok_cb = false;
+    for (size_t j = 0; j < nlist; j++) {
+        if (strcmp(list[j].name, "conc-a") == 0 && list[j].vols[0].event == last_ca.event)
+            ok_ca = true;
+        if (strcmp(list[j].name, "conc-b") == 0 && list[j].vols[0].event == last_cb.event)
+            ok_cb = true;
+    }
+    CHECK(ok_ca && ok_cb);
+    tsdb_feed_slot_list_free(list, nlist);
+
+    /* 9. F19 feed_id rotation: tsdb_feed_new_id must force existing durable slots to FEED_RESET until RESET,
+     *    and idempotent create before RESET must return the old bound feed_id (not the rotated one). */
+    CHECK(tsdb_feed_new_id(db) == 0);
+    tsdb_feed_cursor idem_cur[2];
+    size_t nidem = 0;
+    CHECK(tsdb_feed_slot_create(db, &s_conc, TSDB_FEED_SLOT_ALL_VOLUMES, idem_cur, 2, &nidem) == 0 && nidem == 2 &&
+          idem_cur[0].feed_id == last_ca.feed_id);
+    CHECK(tsdb_feed_open_slot(db, "conc-a", NULL, &f) == 0);
+    bool got_reset = false;
+    for (int i = 0; i < 4; i++) {
+        int nrc = tsdb_feed_next(f, 200, &ev);
+        if (nrc != 0)
+            break;
+        if (ev.volume == 0 && ev.kind == TSDB_FEED_END && ev.status == TSDB_ERR_FEED_RESET)
+            got_reset = true;
+    }
+    CHECK(got_reset);
+    tsdb_feed_close(f);
+    CHECK(tsdb_feed_slot_advance(db, "conc-a", &last_ca, 1, 0) == TSDB_ERR_FEED_RESET);
+    tsdb_feed_cursor new_start[2];
+    size_t nnew = 0;
+    CHECK(tsdb_feed_slot_create(db, &s_conc, TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_RESET, new_start, 2, &nnew) ==
+              0 &&
+          nnew == 2 && new_start[0].feed_id != last_ca.feed_id);
+    CHECK(tsdb_feed_slot_advance(db, "conc-a", new_start, 2, TSDB_FEED_SLOT_RESYNCED) == 0);
+
+    /* 10. Caught-up slot on idle volume with max_age_s=1 must NOT be falsely invalidated with INV_AGE,
+     *     even across a close/reopen where the tail WAL records are MK_FEED_SLOT markers. */
+    tsdb_feed_slot_spec idle_sp = {.name = "idle-ok", .max_age_s = 1, .max_bytes = 64ull << 20};
+    CHECK(tsdb_feed_slot_create(db, &idle_sp, TSDB_FEED_SLOT_ALL_VOLUMES, NULL, 0, NULL) == 0);
+    CHECK(tsdb_flush(db) == 0);
+    CHECK(tsdb_close(db) == 0);
+    CHECK(tsdb_open(dir, &o, &db) == 0);
+    usleep(1300000);
+    CHECK(tsdb_feed_slot_list(db, &list, &nlist) == 0);
+    bool idle_still_active = false;
+    for (size_t j = 0; j < nlist; j++)
+        if (strcmp(list[j].name, "idle-ok") == 0 && list[j].state == TSDB_FEED_SLOT_ACTIVE &&
+            list[j].vols[0].lag_events == 0 && list[j].vols[0].lag_ms == 0)
+            idle_still_active = true;
+    CHECK(idle_still_active);
+    tsdb_feed_slot_list_free(list, nlist);
+    CHECK(tsdb_feed_slot_drop(db, "idle-ok") == 0);
+
+    /* 11. Free-space pressure (F18/F22): even when all retained segments are inside base retention
+     *     (retention_s=3600, max_bytes=64 MiB), free_pct < min_free_pct must invalidate pinning slots
+     *     with INV_FREE so emergency trimming can reclaim segments. */
+    char pdir[PATH_MAX];
+    snprintf(pdir, sizeof pdir, "%s/slots_pressure", S);
+    tsdb *pdb = NULL;
+    CHECK(tsdb_open(pdir, &o, &pdb) == 0);
+    tsdb_feed_options pfo = {.retention_s = 3600, .max_bytes = 64ull << 20, .min_free_pct = 20};
+    CHECK(tsdb_feed_enable(pdb, &pfo) == 0);
+    tsdb_sid psid = TSDB_SID_NONE;
+    CHECK(tsdb_series(pdb, "p0", &psid) == 0);
+    tsdb_feed_slot_spec psp = {.name = "p-slot", .max_age_s = 3600, .max_bytes = 64ull << 20};
+    CHECK(tsdb_feed_slot_create(pdb, &psp, TSDB_FEED_SLOT_ALL_VOLUMES, NULL, 0, NULL) == 0);
+    for (int k = 0; k < 3; k++) {
+        CHECK(put(pdb, psid, 0, k * 20, k * 20 + 20, 900 + k) == 0);
+        CHECK(tsdb_flush(pdb) == 0);
+    }
+    tsdb_feed_info pfi0, pfi1;
+    CHECK(tsdb_feed_info_get(pdb, 0, &pfi0) == 0);
+    __atomic_store_n(&full_disk, 1, __ATOMIC_RELAXED);
+    bool inv_free = false, trimmed = false;
+    for (int i = 0; i < 60 && !(inv_free && trimmed); i++) {
+        usleep(50000);
+        CHECK(tsdb_feed_slot_list(pdb, &list, &nlist) == 0);
+        for (size_t j = 0; j < nlist; j++)
+            if (strcmp(list[j].name, "p-slot") == 0 && list[j].state == TSDB_FEED_SLOT_INVALID &&
+                list[j].inv_reason == TSDB_FEED_SLOT_INV_FREE)
+                inv_free = true;
+        tsdb_feed_slot_list_free(list, nlist);
+        CHECK(tsdb_feed_info_get(pdb, 0, &pfi1) == 0);
+        if (pfi1.floor_event > pfi0.floor_event)
+            trimmed = true;
+    }
+    __atomic_store_n(&full_disk, 0, __ATOMIC_RELAXED);
+    CHECK(inv_free && trimmed);
+    CHECK(tsdb_close(pdb) == 0);
+
+    /* Reject explicit empty volume list on CREATE and empty cursor list on ADVANCE */
+    uint32_t dummy_vol = 0;
+    tsdb_feed_slot_spec empty_vols = {.name = "bad-empty", .volumes = &dummy_vol, .nvolumes = 0};
+    CHECK(tsdb_feed_slot_create(db, &empty_vols, 0, NULL, 0, NULL) == TSDB_ERR_INVALID);
+    CHECK(tsdb_feed_slot_advance(db, "conc-a", NULL, 0, 0) == TSDB_ERR_INVALID);
+
+    /* Drop remaining slots */
+    CHECK(tsdb_feed_slot_drop(db, "v1-only") == 0);
+    CHECK(tsdb_feed_slot_drop(db, "conc-a") == 0);
+    CHECK(tsdb_feed_slot_drop(db, "conc-b") == 0);
+    CHECK(tsdb_feed_slot_drop(db, "conc-a") == TSDB_ERR_NOTFOUND);
+    CHECK(tsdb_feed_open_slot(db, "conc-a", NULL, &f) == TSDB_ERR_NOTFOUND);
+
+    CHECK(tsdb_close(db) == 0);
+    printf("  slots ok\n");
+}
+
 static bool plant(const char *m)
 {
     static const struct { const char *name; int log, rd; } T[] = {
@@ -2301,6 +2681,7 @@ int main(int argc, char **argv)
     RUN("empty", test_empty());
     RUN("failed", test_failed());
     RUN("follower", test_follower());
+    RUN("slots", test_slots());
     RUN("live", test_live(mutant_name ? 50 : 400));
     if (access(SHIM, R_OK) != 0) {
         printf("test_feed: %s is missing: the power cases are skipped\n", SHIM);

@@ -2710,6 +2710,8 @@ struct eng {
     atomic_uint_fast32_t cold_put_active; /* R10: non-zero while an eccold_settle/reencode put may still write chunks */
     struct ecdiverge *diverge;
     struct ecgcmk *gcmk;
+    pthread_mutex_t feed_slot_write_lock; /* serializes MK_FEED_SLOT WAL append + fslots_tbl apply (outside buf_lock/feed_lock) */
+    pthread_mutex_t feed_ckpt_lock; /* serializes fslots_checkpoint pwrite/fdatasync and fs_gen/fs_anchor/fs_ckpt_fno (outside feed_lock) */
     pthread_mutex_t feed_lock;
     pthread_cond_t feed_cv;
     feed_cfg feed;            /* feed_lock */
@@ -2720,6 +2722,11 @@ struct eng {
     bool fpos_dirty, fpos_busy;            /* feed_lock: pending write / writer in open-pwrite-close */
     uint64_t feed_floor_event; /* feed_lock: the last event removed from the feed */
     uint32_t feed_floor_check;
+    struct fslot_table *fslots_tbl; /* feed_lock: F4 durable slot table (NULL when none) */
+    uint64_t ro_fslots_gen, ro_fslots_fid, ro_fslots_fp_seq, ro_fslots_fp_fno, ro_fslots_fp_off; /* feed_lock: RO slot cache key */
+    uint64_t ro_fslots_data_fno; /* feed_lock: cached highest non-slot fno on RO handle */
+    bool ro_fslots_valid;      /* feed_lock: true when fslots_tbl holds valid RO cache */
+    atomic_uint_fast64_t feed_data_fno; /* newest non-slot-marker fno appended to WAL */
     fseg *fidx;                /* feed_lock: the retained segments, ascending seq */
     size_t nfidx, capfidx;
     pthread_t cleaner;

@@ -379,4 +379,49 @@ class FeedTest {
             assertEquals(1, n.get(30, TimeUnit.SECONDS));
         }
     }
+
+    @Test
+    void durableSlotRoundTrip() throws Exception {
+        Path dir = tmp.resolve("slot-db");
+        TsdbServer.enableFeed(dir);
+        try (TsdbServer srv = TsdbServer.start(dir); TsdbClient w = srv.client(); TsdbClient c = srv.client()) {
+            long s = w.seriesCreate("slot.java", ValueType.FLOAT64);
+            w.insertSeriesValues(s, new long[] {T0}, Column.ofDoubles(1.0));
+
+            List<FeedCursor> start = c.feedSlotCreate(
+                    new FeedSlotSpec("java-slot", null, null, 3600, 16L << 20), FeedSlotSpec.ALL_VOLUMES);
+            assertEquals(1, start.size());
+            List<FeedSlotInfo> list = c.feedSlotList();
+            assertEquals(1, list.size());
+            assertEquals("java-slot", list.get(0).name());
+
+            w.insertSeriesValues(s, new long[] {T0 + 1000}, Column.ofDoubles(2.0));
+            List<FeedEvent> got1 = new ArrayList<>();
+            c.feedSlot("java-slot", FeedOptions.defaults(), ev -> {
+                if (ev.kind() == Kind.ROWS) {
+                    got1.add(ev);
+                    return false;
+                }
+                return true;
+            });
+            assertEquals(1, got1.size());
+            assertEquals(T0 + 1000, got1.get(0).timestamps()[0]);
+            c.feedAdvance("java-slot", List.of(got1.get(0).cursor()), 0);
+
+            w.insertSeriesValues(s, new long[] {T0 + 2000}, Column.ofDoubles(3.0));
+            List<FeedEvent> got2 = new ArrayList<>();
+            c.feedSlot("java-slot", FeedOptions.defaults(), ev -> {
+                if (ev.kind() == Kind.ROWS) {
+                    got2.add(ev);
+                    return false;
+                }
+                return true;
+            });
+            assertEquals(1, got2.size());
+            assertEquals(T0 + 2000, got2.get(0).timestamps()[0]);
+
+            c.feedSlotDrop("java-slot");
+            assertTrue(c.feedSlotList().isEmpty());
+        }
+    }
 }

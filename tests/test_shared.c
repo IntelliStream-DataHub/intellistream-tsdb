@@ -164,7 +164,10 @@ int main(int argc, char **argv)
     CHECK(tsdb_struct_size(TSDB_STRUCT_FEED_EVENT) == sizeof(tsdb_feed_event));
     CHECK(tsdb_struct_size(TSDB_STRUCT_FEED_OPTIONS) == sizeof(tsdb_feed_options));
     CHECK(tsdb_struct_size(TSDB_STRUCT_FEED_INFO) == sizeof(tsdb_feed_info));
-    CHECK(tsdb_struct_size(-1) == 0 && tsdb_struct_size(TSDB_STRUCT_FEED_INFO + 1) == 0);
+    CHECK(tsdb_struct_size(TSDB_STRUCT_FEED_SLOT_SPEC) == sizeof(tsdb_feed_slot_spec));
+    CHECK(tsdb_struct_size(TSDB_STRUCT_FEED_SLOT_VOL_INFO) == sizeof(tsdb_feed_slot_vol_info));
+    CHECK(tsdb_struct_size(TSDB_STRUCT_FEED_SLOT_INFO) == sizeof(tsdb_feed_slot_info));
+    CHECK(tsdb_struct_size(-1) == 0 && tsdb_struct_size(TSDB_STRUCT_FEED_SLOT_INFO + 1) == 0);
 
     tsdb *db;
     OK(tsdb_open(dir, NULL, &db));

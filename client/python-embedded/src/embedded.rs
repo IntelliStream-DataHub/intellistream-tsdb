@@ -1608,7 +1608,7 @@ impl Db {
     ///         after the position were removed already) and ERR_FEED_RESET (the position is
     ///         of another history) both mean: copy the volume again; ERR_INVALID without a
     ///         feed.
-    #[pyo3(signature = (callback, *, series = None, select = None, volumes = None, cursors = None, from_oldest = false, numpy = None))]
+    #[pyo3(signature = (callback, *, series = None, select = None, volumes = None, cursors = None, from_oldest = false, slot = None, numpy = None))]
     #[allow(clippy::too_many_arguments)]
     fn feed(
         &self,
@@ -1619,6 +1619,7 @@ impl Db {
         volumes: Option<Vec<u32>>,
         cursors: Option<Vec<FeedCursor>>,
         from_oldest: bool,
+        slot: Option<String>,
         numpy: Option<bool>,
     ) -> PyResult<()> {
         let mut q = FeedReq::new(callback, series, select, volumes, cursors, from_oldest, numpy)?;
@@ -1626,7 +1627,10 @@ impl Db {
             // counted before the database is borrowed: close() refuses from here on, so it never waits for a feed whose
             // callback may be what calls it
             let _feeding = Feeding::new(&self.feeds);
-            self.with_detached(|d| q.run(|o, f| d.feed(o, f)))
+            self.with_detached(|d| match slot.as_deref() {
+                Some(s) => q.run(|o, f| d.feed_slot(s, o, f)),
+                None => q.run(|o, f| d.feed(o, f)),
+            })
         });
         q.finish(r.map_err(|e| to_pyerr(py, e)))
     }
@@ -1638,6 +1642,48 @@ impl Db {
     fn feed_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let v = self.with(py, te::Db::feed_info)?;
         feed::info_list(py, &v)
+    }
+
+    /// Creates (or with ``reset=True``, resets) a durable change-feed slot (F4).
+    #[pyo3(signature = (name, *, owner = None, volumes = None, max_age_s = 0, max_bytes = 0, reset = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn feed_slot_create(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        owner: Option<&str>,
+        volumes: Option<Vec<u32>>,
+        max_age_s: i64,
+        max_bytes: u64,
+        reset: bool,
+    ) -> PyResult<Vec<FeedCursor>> {
+        if !reset && matches!(volumes.as_deref(), Some([])) {
+            return Err(PyValueError::new_err("volumes must not be empty (None is all volumes)"));
+        }
+        let flags = (if volumes.is_none() { tc::FEED_SLOT_ALL_VOLUMES } else { 0 })
+            | (if reset { tc::FEED_SLOT_RESET } else { 0 });
+        let spec = tc::FeedSlotSpec { name, owner, volumes: volumes.as_deref(), max_age_s, max_bytes };
+        let v = self.with(py, |d| d.feed_slot_create(&spec, flags))?;
+        Ok(v.into_iter().map(FeedCursor::from_inner).collect())
+    }
+
+    /// Advances durable change-feed slot ``name`` on ``cursors`` (F4).
+    #[pyo3(signature = (name, cursors, *, resynced = false))]
+    fn feed_advance(&self, py: Python<'_>, name: &str, cursors: Vec<FeedCursor>, resynced: bool) -> PyResult<()> {
+        let raw: Vec<tc::FeedCursor> = cursors.into_iter().map(FeedCursor::into_inner).collect();
+        let flags = if resynced { tc::FEED_SLOT_RESYNCED } else { 0 };
+        self.with(py, |d| d.feed_slot_advance(name, &raw, flags))
+    }
+
+    /// Drops durable change-feed slot ``name`` (F4).
+    fn feed_slot_drop(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        self.with(py, |d| d.feed_slot_drop(name))
+    }
+
+    /// Lists all durable change-feed slots (F4).
+    fn feed_slot_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let v = self.with(py, te::Db::feed_slot_list)?;
+        feed::slot_list(py, &v)
     }
 
     /// Turns the change feed on for this database, for good: the log of every write is kept,

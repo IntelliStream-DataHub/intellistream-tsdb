@@ -69,7 +69,7 @@ bool mk_type_admitted(uint16_t type, bool ec, bool tier)
 /* the types whose payload this file defines: their span is 1 (COMMIT: its events) */
 static bool defined(uint16_t t)
 {
-    return (t >= MK_COMMIT && t <= MK_EPOCH) || t == MK_CLASS || t == MK_SERIES || t == MK_STATE || t == MK_NOW ||
+    return (t >= MK_COMMIT && t <= MK_FEED_SLOT) || t == MK_CLASS || t == MK_SERIES || t == MK_STATE || t == MK_NOW ||
            t == MK_COLD || t == MK_GC || t == MK_DIGEST || t == MK_UNSETTLE || t == MK_DROP_OBJ || t == MK_SESSION ||
            t == MK_LOSSY;
 }
@@ -143,6 +143,12 @@ static bool name_ok(const char *s, size_t n)
 #define DIGEST_FIXED 56
 #define UNSETTLE_FIXED 16
 #define DROP_OBJ_FIXED 8
+#define FSLOT_FIXED 56
+
+uint32_t mk_fslot_vol_at(const uint8_t *vols, uint32_t i)
+{
+    return load32(vols + (size_t)i * 4);
+}
 
 size_t mk_file_size(const mk_file *f)
 {
@@ -566,6 +572,45 @@ int mk_decode(const uint8_t *p, size_t n, mk *m)
         m->u.epoch.owner_len = ol;
         break;
     }
+    case MK_FEED_SLOT: {
+        if (m->flags || bn < FSLOT_FIXED)
+            return TSDB_ERR_CORRUPT;
+        uint8_t op = b[0], reason = b[1];
+        uint16_t sflags = get16(b + 2), nl = get16(b + 4), ol = get16(b + 6);
+        uint64_t sid = get64(b + 8), ev = get64(b + 16);
+        uint32_t chk = load32(b + 24), nv = load32(b + 28);
+        int64_t age = (int64_t)get64(b + 32);
+        uint64_t mb = get64(b + 40);
+        uint64_t fid = get64(b + 48);
+        if (op < MK_FSLOT_CREATE || op > MK_FSLOT_DROP || (sflags & ~7u) != 0 ||
+            nl == 0 || nl > MK_FSLOT_NAME_MAX || ol > MK_FSLOT_NAME_MAX || sid == 0 ||
+            nv > MK_FSLOT_VOLS_MAX || (op != MK_FSLOT_CREATE && nv != 0) || age < 0 || age > INT64_MAX / 1000LL ||
+            (op == MK_FSLOT_INVALIDATE ? (reason < 1 || reason > 3) : reason != 0))
+            return TSDB_ERR_CORRUPT;
+        size_t str_off = FSLOT_FIXED + (size_t)nv * 4;
+        size_t want_bn = str_off + pad4((size_t)nl + (size_t)ol);
+        if (bn != want_bn || !zeros(b, str_off + nl + ol, bn) ||
+            memchr(b + str_off, 0, nl) != NULL || (ol && memchr(b + str_off + nl, 0, ol) != NULL))
+            return TSDB_ERR_CORRUPT;
+        m->u.fslot = (mk_feed_slot){
+            .op = op,
+            .reason = reason,
+            .sflags = sflags,
+            .name_len = nl,
+            .owner_len = ol,
+            .slot_id = sid,
+            .event = ev,
+            .check = chk,
+            .nvols = nv,
+            .max_age_s = age,
+            .max_bytes = mb,
+            .feed_id = fid,
+            .vols = nv ? b + FSLOT_FIXED : NULL,
+            .name = (const char *)b + str_off,
+            .owner = ol ? (const char *)b + str_off + nl : NULL,
+        };
+        break;
+    }
     case MK_CLASS:
         if (bn != 24)
             return TSDB_ERR_CORRUPT;
@@ -860,6 +905,19 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
             return TSDB_ERR_INVALID;
         bn = 12 + pad4(m->u.epoch.owner_len);
         break;
+    case MK_FEED_SLOT: {
+        const mk_feed_slot *fs = &m->u.fslot;
+        if (m->flags != 0 || fs->op < MK_FSLOT_CREATE || fs->op > MK_FSLOT_DROP || (fs->sflags & ~7u) != 0 ||
+            fs->slot_id == 0 || fs->name_len == 0 || fs->name_len > MK_FSLOT_NAME_MAX || !fs->name ||
+            memchr(fs->name, 0, fs->name_len) != NULL ||
+            fs->owner_len > MK_FSLOT_NAME_MAX || (fs->owner_len && (!fs->owner || memchr(fs->owner, 0, fs->owner_len) != NULL)) ||
+            fs->nvols > MK_FSLOT_VOLS_MAX || (fs->nvols && !fs->vols) || (fs->op != MK_FSLOT_CREATE && fs->nvols != 0) ||
+            fs->max_age_s < 0 || fs->max_age_s > INT64_MAX / 1000LL ||
+            (fs->op == MK_FSLOT_INVALIDATE ? (fs->reason < 1 || fs->reason > 3) : fs->reason != 0))
+            return TSDB_ERR_INVALID;
+        bn = FSLOT_FIXED + (size_t)fs->nvols * 4 + pad4((size_t)fs->name_len + (size_t)fs->owner_len);
+        break;
+    }
     case MK_CLASS:
         if (m->u.cls.cls >= PART_CLASSES)
             return TSDB_ERR_INVALID;
@@ -1046,6 +1104,31 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
         if (m->u.epoch.owner_len)
             memcpy(b + 12, m->u.epoch.owner, m->u.epoch.owner_len);
         break;
+    case MK_FEED_SLOT: {
+        const mk_feed_slot *fs = &m->u.fslot;
+        b[0] = fs->op;
+        b[1] = fs->reason;
+        put16(b + 2, fs->sflags);
+        put16(b + 4, fs->name_len);
+        put16(b + 6, fs->owner_len);
+        put64(b + 8, fs->slot_id);
+        put64(b + 16, fs->event);
+        store32(b + 24, fs->check);
+        store32(b + 28, fs->nvols);
+        put64(b + 32, (uint64_t)fs->max_age_s);
+        put64(b + 40, fs->max_bytes);
+        put64(b + 48, fs->feed_id);
+        size_t pos = FSLOT_FIXED;
+        if (fs->nvols) {
+            memcpy(b + pos, fs->vols, (size_t)fs->nvols * 4);
+            pos += (size_t)fs->nvols * 4;
+        }
+        memcpy(b + pos, fs->name, fs->name_len);
+        pos += fs->name_len;
+        if (fs->owner_len)
+            memcpy(b + pos, fs->owner, fs->owner_len);
+        break;
+    }
     case MK_CLASS:
         memcpy(b, &m->u.cls.series, 4);
         memcpy(b + 4, &m->u.cls.cls, 4);

@@ -4,8 +4,9 @@ package ai.intellistream.tsdb;
 /** Constants of the wire protocol; the authoritative description is {@code include/tsdb_protocol.h}. */
 final class Protocol {
     /* HELLO answers the lower of both versions; 17 adds opt-in lossy compression ops (55..60),
-     * TSDB_EXACT and 128-byte LAST_STATS (P7); 18 a filter on the value, first and last per bucket, QUERY_RESAMPLE. */
-    static final int VERSION = 18;
+     * TSDB_EXACT and 128-byte LAST_STATS (P7); 18 a filter on the value, first and last per bucket, QUERY_RESAMPLE;
+     * 19 durable change-feed slots (ops 42..45, FEED_SUBSCRIBE slot_len) and TOPOLOGY per-volume redundancy margins. */
+    static final int VERSION = 19;
     static final int MIN_VERSION = 16;     /* the oldest server the client connects to */
     static final int DEFAULT_PORT = 7070;
     static final int MAX_FRAME = 256 << 20;
@@ -115,8 +116,14 @@ final class Protocol {
     static final byte OP_QUERY_LATEST = 39;   /* version 14: the newest value of each of many series */
     static final byte OP_FEED_SUBSCRIBE = 40; /* version 18: a stream of event frames until a status other than 0 */
     static final byte OP_FEED_INFO = 41;
+    static final byte OP_FEED_ADVANCE = 42;     /* version 19: advance durable slot */
+    static final byte OP_FEED_SLOT_CREATE = 43; /* version 19: create/reset durable slot */
+    static final byte OP_FEED_SLOT_DROP = 44;   /* version 19: drop durable slot */
+    static final byte OP_FEED_SLOT_LIST = 45;   /* version 19: list durable slots */
     static final int FEED_EVENT = 56;         /* the header of an event frame */
     static final int FEED_INFO_REC = 72;
+    static final int FEED_SLOT_LIST_HDR = 48;
+    static final int FEED_SLOT_VOL_REC = 56;
     static final int FEED_MAX_IDS = 1 << 20;
     static final int FEED_MAX_SELECTORS = 1024;
     static final int FEED_MAX_PATTERN = 1024;

@@ -80,6 +80,10 @@ static const spec specs[] = {
     {TSDB_OP_STATS_SERIES, K_SERIES, N_R, BY_ID, 0}, /* the record's status: the frame's own is 0 */
     {TSDB_OP_FEED_SUBSCRIBE, K_LOGIN, 0, BY_NONE, 0}, /* no feed here: its END. Rights per series: test_server_feed */
     {TSDB_OP_FEED_INFO, K_LOGIN, 0, BY_NONE, 0},
+    {TSDB_OP_FEED_ADVANCE, K_LOGIN, 0, BY_NONE, 0},
+    {TSDB_OP_FEED_SLOT_CREATE, K_LOGIN, 0, BY_NONE, 0},
+    {TSDB_OP_FEED_SLOT_DROP, K_LOGIN, 0, BY_NONE, 0},
+    {TSDB_OP_FEED_SLOT_LIST, K_LOGIN, 0, BY_NONE, 0},
     {TSDB_OP_STATS_TENANTS, K_LOGIN, 0, BY_NONE, 0}, /* every tenant the user may see: rows carry the rights */
     {TSDB_OP_DELETE_RANGE, K_SERIES, N_D, BY_ID, 0},
     {TSDB_OP_SET_RETENTION, K_SERIES, N_RET, BY_ID, 0},
@@ -216,6 +220,13 @@ static size_t build(const spec *s, tsdb_sid id, const char *name, uint8_t *b)
         put32(b + 4, 1); put64(b + 8, (uint64_t)INT64_MAX); put64(b + 16, id); return 24;
     case TSDB_OP_STATS_SERIES: put32(b, 1); put64(b + 8, id); return 16; /* u32 n, u32 flags, the id */
     case TSDB_OP_FEED_SUBSCRIBE: return TSDB_FEED_WIRE_HEADER; /* every volume, every series, from now */
+    case TSDB_OP_FEED_ADVANCE:
+        put16(b + 4, 1); put32(b + 8, 1); b[16] = 's'; return TSDB_FEED_ADVANCE_HEADER + 8 + TSDB_FEED_WIRE_CURSOR;
+    case TSDB_OP_FEED_SLOT_CREATE:
+        put32(b, TSDB_FEED_SLOT_ALL_VOLUMES); put16(b + 4, 1); b[32] = 's'; return TSDB_FEED_SLOT_CREATE_HEADER + 8;
+    case TSDB_OP_FEED_SLOT_DROP:
+        put16(b, 1); b[4] = 's'; return TSDB_FEED_SLOT_DROP_HEADER + 1;
+    case TSDB_OP_FEED_SLOT_LIST: return 0;
     case TSDB_OP_STATS_TENANTS: return 16; /* flags 0, k 0, n 0, cursor 0: every tenant the user may see */
     default: return 0; /* no payload: LAST_STATS, WHOAMI, TOPOLOGY, STATUS, COMMIT, FLUSH, OPTIMIZE, STATS, USER_LIST */
     }
@@ -374,7 +385,16 @@ static void every_op(void)
             case K_ANY: want = 0; break;
             case K_PRE: want = TSDB_ERR_INVALID; break; /* logged in already */
             case K_LOGIN:
-                want = s->op == TSDB_OP_CANCEL ? NOREPLY : s->op == TSDB_OP_RDMA_UPGRADE ? TSDB_ERR_INVALID : 0;
+                if (s->op == TSDB_OP_CANCEL)
+                    want = NOREPLY;
+                else if (s->op == TSDB_OP_RDMA_UPGRADE)
+                    want = TSDB_ERR_INVALID;
+                else if (s->op == TSDB_OP_FEED_SLOT_CREATE)
+                    want = t->super ? TSDB_ERR_INVALID : TSDB_ERR_DENIED;
+                else if (s->op == TSDB_OP_FEED_ADVANCE || s->op == TSDB_OP_FEED_SLOT_DROP)
+                    want = t->super ? TSDB_ERR_NOTFOUND : TSDB_ERR_DENIED;
+                else
+                    want = 0;
                 break;
             case K_SUPER: want = t->super ? 0 : TSDB_ERR_DENIED; break;
             case K_STATS: want = t->stats ? 0 : TSDB_ERR_DENIED; break;

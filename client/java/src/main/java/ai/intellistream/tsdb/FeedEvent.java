@@ -57,13 +57,26 @@ public final class FeedEvent {
         }
     }
 
+    /** Durable slot event flag: volume's slot is invalidated ({@code TSDB_FEED_END_SLOT_INVALID}). */
+    public static final int END_SLOT_INVALID = 1;
+    /** Durable slot event flag: volume lacks the slot ({@code TSDB_FEED_END_SLOT_MISSING}). */
+    public static final int END_SLOT_MISSING = 2;
+    /** Durable slot event flag: slot is resyncing ({@code TSDB_FEED_EV_SLOT_RESYNCING}). */
+    public static final int EV_SLOT_RESYNCING = 4;
+
     private final Kind kind;
     private final Origin origin;
     private final FeedCursor cursor;
     private final long groupLast, commitMs, series, start, end;
     private final String name;
     private final ValuePoints rows;
-    private final int status, seriesFlags;
+    private final int status, seriesFlags, slotFlags;
+
+    /** Backward-compatible 12-argument constructor (slotFlags = 0). */
+    public FeedEvent(Kind kind, Origin origin, FeedCursor cursor, long groupLast, long commitMs, long series,
+                     String name, ValuePoints rows, long start, long end, int status, int seriesFlags) {
+        this(kind, origin, cursor, groupLast, commitMs, series, name, rows, start, end, status, seriesFlags, 0);
+    }
 
     /**
      * An event (for implementations of the API, such as the embedded database).
@@ -80,9 +93,10 @@ public final class FeedEvent {
      * @param end DELETE and DROP: the first time that is left
      * @param status the status of END, else 0
      * @param seriesFlags the flags of the series, 0 without one
+     * @param slotFlags durable slot flags ({@link #END_SLOT_INVALID}, {@link #END_SLOT_MISSING}, {@link #EV_SLOT_RESYNCING})
      */
     public FeedEvent(Kind kind, Origin origin, FeedCursor cursor, long groupLast, long commitMs, long series,
-                     String name, ValuePoints rows, long start, long end, int status, int seriesFlags) {
+                     String name, ValuePoints rows, long start, long end, int status, int seriesFlags, int slotFlags) {
         this.kind = kind;
         this.origin = origin;
         this.cursor = cursor;
@@ -95,6 +109,16 @@ public final class FeedEvent {
         this.end = end;
         this.status = status;
         this.seriesFlags = seriesFlags;
+        this.slotFlags = slotFlags;
+    }
+
+    /**
+     * Durable slot event flags ({@link #END_SLOT_INVALID}, {@link #END_SLOT_MISSING}, {@link #EV_SLOT_RESYNCING}).
+     *
+     * @return the slot flags, 0 for non-slot events
+     */
+    public int slotFlags() {
+        return slotFlags;
     }
 
     /**

@@ -15,6 +15,7 @@
 #include "tier.h"
 #include "tierctl.h"
 #include "settle.h"
+#include "feedslot.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1451,7 +1452,10 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     pthread_mutex_init(&db->dir_sync_lock, NULL);
     pthread_cond_init(&db->dir_sync_cv, NULL);
     db->p2_grp = jr_p2_group_new();
+    pthread_mutex_init(&db->feed_slot_write_lock, NULL);
+    pthread_mutex_init(&db->feed_ckpt_lock, NULL);
     pthread_mutex_init(&db->feed_lock, NULL);
+    atomic_init(&db->feed_data_fno, 0);
     tsdb_cond_init_mono(&db->feed_cv);
     feed_rw_init(db);
     pthread_mutex_init(&db->meta_lock, NULL);
@@ -1614,9 +1618,15 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     }
     if (db->wal_enabled) /* positions are log numbers: what the open found is the durable end (eng_leader_commit) */
         atomic_store_explicit(&db->wal_appended, db->fno_next - 1, memory_order_relaxed),
-            atomic_store(&db->wal_durable, db->fno_next - 1);
-    if (!ro && db->wal_enabled && atomic_load(&db->feed_on))
+            atomic_store(&db->wal_durable, db->fno_next - 1),
+            atomic_store_explicit(&db->feed_data_fno, db->fno_next - 1, memory_order_relaxed);
+    if (!ro && db->wal_enabled && atomic_load(&db->feed_on)) {
         feed_pos_note(db, db->wal_seq, db->wal_off, db->fno_next - 1, true);
+        if ((rc = feedslot_replay_tail(db)) != 0)
+            goto fail;
+        uint64_t dfno = feedslot_last_data_fno(db, db->fno_next - 1);
+        atomic_store_explicit(&db->feed_data_fno, dfno, memory_order_release);
+    }
     if (!ro) {
         if (!db->rp)
             db->wal_flushed = db->wal_seq - 1; /* the replay put every older segment into parts */
@@ -1852,6 +1862,8 @@ int eng_close(eng *db)
     feed_cleaner_stop(db); /* before the final flush and wal_close: it unlinks and syncs the directory */
     const bool hands_off = eng_hands_off(db);
     bool deposed = eng_jr(db) && atomic_load(&db->lead_deposed) && eng_test_mutant != MUT_LEADER_CLOSE_FLUSH;
+    if (!db->opt.read_only && db->active && !hands_off && !deposed && db->wal_enabled && atomic_load(&db->feed_on))
+        feedslot_flush_due(db, true);
     if (!db->opt.read_only && db->active && !hands_off && !deposed)
         rc = eng_flush(db);
     else if (hands_off && !db->retiring)
@@ -1950,6 +1962,8 @@ int eng_close(eng *db)
     jr_p2_group_free(db->p2_grp);
     db->p2_grp = NULL;
     pthread_mutex_destroy(&db->feed_lock);
+    pthread_mutex_destroy(&db->feed_ckpt_lock);
+    pthread_mutex_destroy(&db->feed_slot_write_lock);
     pthread_cond_destroy(&db->feed_cv);
     feed_rw_destroy(db);
     feed_replay_free(db);

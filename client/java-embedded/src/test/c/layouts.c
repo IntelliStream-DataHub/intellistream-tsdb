@@ -121,6 +121,18 @@ int main(void)
     F(tsdb_feed_event, commit_ms); F(tsdb_feed_event, series); F(tsdb_feed_event, name); F(tsdb_feed_event, n);
     F(tsdb_feed_event, ts); F(tsdb_feed_event, values); F(tsdb_feed_event, start); F(tsdb_feed_event, end);
     F(tsdb_feed_event, limit_ms); F(tsdb_feed_event, series_flags); F(tsdb_feed_event, reserved);
+    S(tsdb_feed_slot_spec);
+    F(tsdb_feed_slot_spec, name); F(tsdb_feed_slot_spec, owner); F(tsdb_feed_slot_spec, volumes);
+    F(tsdb_feed_slot_spec, nvolumes); F(tsdb_feed_slot_spec, max_age_s); F(tsdb_feed_slot_spec, max_bytes);
+    S(tsdb_feed_slot_vol_info);
+    F(tsdb_feed_slot_vol_info, volume); F(tsdb_feed_slot_vol_info, state); F(tsdb_feed_slot_vol_info, inv_reason);
+    F(tsdb_feed_slot_vol_info, check); F(tsdb_feed_slot_vol_info, feed_id); F(tsdb_feed_slot_vol_info, event);
+    F(tsdb_feed_slot_vol_info, lag_events); F(tsdb_feed_slot_vol_info, lag_ms); F(tsdb_feed_slot_vol_info, held_bytes);
+    S(tsdb_feed_slot_info);
+    F(tsdb_feed_slot_info, name); F(tsdb_feed_slot_info, owner); F(tsdb_feed_slot_info, slot_id);
+    F(tsdb_feed_slot_info, state); F(tsdb_feed_slot_info, flags); F(tsdb_feed_slot_info, inv_reason);
+    F(tsdb_feed_slot_info, reserved); F(tsdb_feed_slot_info, max_age_s); F(tsdb_feed_slot_info, max_bytes);
+    F(tsdb_feed_slot_info, vols); F(tsdb_feed_slot_info, nvols);
     /* enum and value-type widths the binding assumes */
     printf("enum %zu\n", sizeof(tsdb_type));
     /* the codes it passes: "type.FLOAT64 1" is ValueType.FLOAT64.code(), "unit.DAY 4" Unit.DAY.code(), "order.DESC 1",

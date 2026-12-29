@@ -131,7 +131,8 @@ class LayoutTest {
         out.add(Native.SUMMARY_POLICY);
         out.add(Native.SUMMARY_RULE);
         out.addAll(List.of(Native.FEED_OPTIONS, Native.FEED_INFO, Native.FEED_CURSOR, Native.FEED_SELECTOR,
-                Native.FEED_OPTS, Native.FEED_EVENT));
+                Native.FEED_OPTS, Native.FEED_EVENT, Native.FEED_SLOT_SPEC, Native.FEED_SLOT_VOL_INFO,
+                Native.FEED_SLOT_INFO));
         return out;
     }
 

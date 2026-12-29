@@ -40,7 +40,7 @@ enum mk_type {
     MK_DROP = 2,
     MK_RETENTION = 3,
     MK_EPOCH = 4,
-    MK_FEED_SLOT = 5, /* reserved */
+    MK_FEED_SLOT = 5, /* change feed durable slots (F4) */
     MK_CLASS = 6,     /* reserved: the cluster's kinds */
     MK_SERIES = 7,
     MK_STATE = 8,
@@ -182,6 +182,35 @@ typedef struct mk_epoch {
     uint32_t owner_len;
 } mk_epoch;
 
+/* FEED_SLOT (F4, docs/design-cdc.md §2.7): durable change-feed slot lifecycle and position markers. */
+enum mk_fslot_op {
+    MK_FSLOT_CREATE = 1,
+    MK_FSLOT_READY = 2,
+    MK_FSLOT_ADVANCE = 3,
+    MK_FSLOT_RESET = 4,
+    MK_FSLOT_INVALIDATE = 5,
+    MK_FSLOT_DROP = 6,
+};
+#define MK_FSLOT_NAME_MAX 128u
+#define MK_FSLOT_VOLS_MAX 1024u
+typedef struct mk_feed_slot {
+    uint8_t op;          /* enum mk_fslot_op (1..6) */
+    uint8_t reason;      /* INVALIDATE: 1=age, 2=bytes, 3=free; 0 otherwise */
+    uint16_t sflags;     /* bit 0: RESYNCED, bit 1: ALL_VOLUMES, bit 2: CREATING */
+    uint16_t name_len;   /* 1..MK_FSLOT_NAME_MAX */
+    uint16_t owner_len;  /* 0..MK_FSLOT_NAME_MAX */
+    uint64_t slot_id;    /* monotonic slot number (>= 1) */
+    uint64_t event;      /* durable event position */
+    uint32_t check;      /* record hash check at event */
+    uint32_t nvols;      /* CREATE only: explicit volume list count (0..MK_FSLOT_VOLS_MAX) */
+    int64_t max_age_s;   /* >= 0 */
+    uint64_t max_bytes;
+    uint64_t feed_id;    /* CREATE/RESET: volume feed_id binding (F19); 0 when unused */
+    const uint8_t *vols; /* nvols x u32 little-endian (mk_fslot_vol_at) */
+    const char *name;    /* not NUL terminated */
+    const char *owner;   /* not NUL terminated; NULL when owner_len == 0 */
+} mk_feed_slot;
+
 /* CLASS: a series switches to a partition class at `at` (a leader's decision; a replica applies it at the first
  * instant that is safe on its own state, never earlier than `at`). record_off is where the record goes in CLASSES. */
 typedef struct mk_class {
@@ -301,6 +330,7 @@ typedef struct mk {
         mk_drop drop;
         mk_retention retention;
         mk_epoch epoch;
+        mk_feed_slot fslot;
         mk_class cls;
         mk_series series;
         mk_state state;
@@ -353,6 +383,7 @@ size_t mk_cold_obj_put(uint8_t *buf, const uint8_t oid[MK_OID], const uint8_t *r
 bool mk_cold_obj_next(const mk_cold *c, size_t *pos, mk_cold_obj *o);
 bool mk_cold_file_next(const mk_cold *c, size_t *pos, mk_file *f);
 const uint8_t *mk_oid_at(const uint8_t *oids, uint32_t i);
+uint32_t mk_fslot_vol_at(const uint8_t *vols, uint32_t i);
 void mk_sess_put(uint8_t *buf, uint32_t i, const uint8_t session[16], uint64_t seq);
 void mk_sess_get(const uint8_t *buf, uint32_t i, uint8_t session[16], uint64_t *seq);
 void mk_lossy_hist_put(uint8_t *buf, uint32_t i, uint8_t mode, int8_t exp, int64_t from_ts, double band);

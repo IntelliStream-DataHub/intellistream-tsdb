@@ -178,6 +178,8 @@ pub struct FeedEvent<'a> {
     /// its time, and applying an event twice changes nothing. Without it a time may hold several rows, so add them; the
     /// rows of a [`Counter`](crate::ValueType::Counter) series are deltas that add up. Those two must be applied once.
     pub series_flags: u32,
+    /// Protocol 19 durable slot event flags (`FEED_END_SLOT_INVALID`, `FEED_END_SLOT_MISSING`, `FEED_EV_SLOT_RESYNCING`).
+    pub slot_flags: u32,
     /// What happened.
     pub change: FeedChange<'a>,
 }
@@ -230,6 +232,94 @@ pub struct FeedInfo {
     pub retained_segments: u64,
     /// Their size.
     pub retained_bytes: u64,
+}
+
+/// Durable slot flag: reset an existing slot to current heads in RESYNCING state (`TSDB_FEED_SLOT_RESET`).
+pub const FEED_SLOT_RESET: u32 = 1;
+/// Durable slot flag: cover all current and future volumes (`TSDB_FEED_SLOT_ALL_VOLUMES`).
+pub const FEED_SLOT_ALL_VOLUMES: u32 = 2;
+/// Durable slot advance flag: transition RESYNCING -> ACTIVE (`TSDB_FEED_SLOT_RESYNCED`).
+pub const FEED_SLOT_RESYNCED: u32 = 1;
+/// Durable slot state: active (`TSDB_FEED_SLOT_ACTIVE`).
+pub const FEED_SLOT_ACTIVE: u32 = 0;
+/// Durable slot state: resyncing after reset (`TSDB_FEED_SLOT_RESYNCING`).
+pub const FEED_SLOT_RESYNCING: u32 = 1;
+/// Durable slot state: invalidated by cleaner cap (`TSDB_FEED_SLOT_INVALID`).
+pub const FEED_SLOT_INVALID: u32 = 2;
+/// Durable slot invalidation reason: none (`TSDB_FEED_SLOT_INV_NONE`).
+pub const FEED_SLOT_INV_NONE: u32 = 0;
+/// Durable slot invalidation reason: exceeded `max_age_s` (`TSDB_FEED_SLOT_INV_AGE`).
+pub const FEED_SLOT_INV_AGE: u32 = 1;
+/// Durable slot invalidation reason: exceeded `max_bytes` (`TSDB_FEED_SLOT_INV_BYTES`).
+pub const FEED_SLOT_INV_BYTES: u32 = 2;
+/// Durable slot invalidation reason: free-space pressure (`TSDB_FEED_SLOT_INV_FREE`).
+pub const FEED_SLOT_INV_FREE: u32 = 3;
+/// Durable slot event flag: volume's slot is invalidated (`TSDB_FEED_END_SLOT_INVALID`).
+pub const FEED_END_SLOT_INVALID: u32 = 1;
+/// Durable slot event flag: volume lacks the slot (`TSDB_FEED_END_SLOT_MISSING`).
+pub const FEED_END_SLOT_MISSING: u32 = 2;
+/// Durable slot event flag: slot is resyncing (`TSDB_FEED_EV_SLOT_RESYNCING`).
+pub const FEED_EV_SLOT_RESYNCING: u32 = 4;
+
+/// Specification for creating or resetting a durable change-feed slot.
+#[derive(Debug, Clone, Default)]
+pub struct FeedSlotSpec<'a> {
+    /// Unique slot name (1..128 bytes).
+    pub name: &'a str,
+    /// Optional owner username (None or empty for default/none).
+    pub owner: Option<&'a str>,
+    /// Explicit volume numbers, or `None` for all volumes.
+    pub volumes: Option<&'a [u32]>,
+    /// Lag age cap in seconds (0: server default).
+    pub max_age_s: i64,
+    /// Retained bytes cap per volume (0: server default).
+    pub max_bytes: u64,
+}
+
+/// Per-volume status of a durable change-feed slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FeedSlotVolInfo {
+    /// Volume number.
+    pub volume: u32,
+    /// Slot state on this volume (`FEED_SLOT_ACTIVE`, `FEED_SLOT_RESYNCING`, `FEED_SLOT_INVALID`).
+    pub state: u32,
+    /// Invalidation reason (`FEED_SLOT_INV_*`).
+    pub inv_reason: u32,
+    /// Checksum of the slot's durable event record.
+    pub check: u32,
+    /// Volume feed history id.
+    pub feed_id: u64,
+    /// Durable event position.
+    pub event: u64,
+    /// Unread events behind head.
+    pub lag_events: u64,
+    /// Unread lag age in ms.
+    pub lag_ms: u64,
+    /// Retained WAL bytes held past base retention.
+    pub held_bytes: u64,
+}
+
+/// Metadata and per-volume positions of a durable change-feed slot.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FeedSlotInfo {
+    /// Slot name.
+    pub name: String,
+    /// Owner username (empty if none).
+    pub owner: String,
+    /// Monotonic slot id.
+    pub slot_id: u64,
+    /// Aggregate slot state (`FEED_SLOT_*`).
+    pub state: u32,
+    /// Slot flags (`FEED_SLOT_ALL_VOLUMES`).
+    pub flags: u32,
+    /// Invalidation reason (`FEED_SLOT_INV_*`).
+    pub inv_reason: u32,
+    /// Lag age cap in seconds.
+    pub max_age_s: i64,
+    /// Held bytes cap per volume.
+    pub max_bytes: u64,
+    /// Per-volume positions and lag/held metrics.
+    pub volumes: Vec<FeedSlotVolInfo>,
 }
 
 #[cfg(test)]

@@ -44,6 +44,7 @@
  * read again later.
  */
 #include "internal.h"
+#include "feedslot.h"
 #include "ondisk.h"
 #include "qstats.h"
 #include "cvol.h"
@@ -952,8 +953,21 @@ static int volume_open(tsdb *t, const char *path, uint32_t index, bool *meta_bad
         return rc;
     pthread_mutex_lock(&t->set_mu); /* from the catch-up to the listing: a set in between would miss this volume */
     tenants_catch_up(t, e, tlgen);
-    char *p = strdup(path);
-    rc = p ? 0 : TSDB_ERR_NOMEM;
+    bool need_seed =
+        !t->opt.read_only && !t->opt.follow && index > 0 && atomic_load(&e->feed_on) && !eng_jr(e) && !e->rp;
+    if (need_seed) {
+        /* F4: serialize with slot CREATE/DROP and seed ALL_VOLUMES slots BEFORE publishing `e` in t->vols,
+         * so no write or live feed reader can observe the volume before FEED.seeded == 1. */
+        feedslot_op_lock();
+        eng *root = feed_volume_ref(t, 0);
+        if (root) {
+            rc = feedslot_seed_volume(root, e);
+            feed_volume_unref(&root);
+        }
+    }
+    char *p = rc == 0 ? strdup(path) : NULL;
+    if (rc == 0 && !p)
+        rc = TSDB_ERR_NOMEM;
     listed = false;
     pthread_rwlock_wrlock(&t->lock);
     if (rc == 0 && t->nvols == index && (rc = vols_grow(t)) == 0) {
@@ -969,6 +983,8 @@ static int volume_open(tsdb *t, const char *path, uint32_t index, bool *meta_bad
         rc = TSDB_ERR_INVALID; /* callers open in line order: never */
     }
     pthread_rwlock_unlock(&t->lock);
+    if (need_seed)
+        feedslot_op_unlock();
     pthread_mutex_unlock(&t->set_mu);
     if (!listed) { /* another thread listed it first, or we failed */
         eng_close(e);
@@ -1852,6 +1868,23 @@ int tsdb_feed_enable(tsdb *t, const tsdb_feed_options *o)
 
 int tsdb_feed_disable(tsdb *t) { return feed_all(t, FEED_OP_DISABLE, NULL); }
 int tsdb_feed_new_id(tsdb *t) { return feed_all(t, FEED_OP_NEW_ID, NULL); }
+
+int tsdb_feed_slot_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags, tsdb_feed_cursor *start,
+                          size_t cap, size_t *nout)
+{
+    return feedslot_db_create(db, spec, flags, start, cap, nout);
+}
+
+int tsdb_feed_slot_advance(tsdb *db, const char *name, const tsdb_feed_cursor *cursors, size_t n, uint32_t flags)
+{
+    return feedslot_db_advance(db, name, cursors, n, flags, NULL);
+}
+
+int tsdb_feed_slot_drop(tsdb *db, const char *name) { return feedslot_db_drop(db, name); }
+
+int tsdb_feed_slot_list(tsdb *db, tsdb_feed_slot_info **out, size_t *nout) { return feedslot_db_list(db, out, nout); }
+
+void tsdb_feed_slot_list_free(tsdb_feed_slot_info *list, size_t n) { feedslot_db_list_free(list, n); }
 
 int tsdb_feed_info_get(tsdb *t, uint32_t volume, tsdb_feed_info *out)
 {

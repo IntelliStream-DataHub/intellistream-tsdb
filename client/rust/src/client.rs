@@ -3795,7 +3795,7 @@ impl Client {
     pub fn topology(&mut self) -> Result<Topology> {
         self.run_read(|c| {
             c.request(Op::Topology, |_| {})?;
-            ha::decode_topology(&c.body)
+            ha::decode_topology_v(&c.body, c.server_version())
         })
     }
 

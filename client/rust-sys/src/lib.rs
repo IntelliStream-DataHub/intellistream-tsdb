@@ -319,6 +319,47 @@ pub struct tsdb_feed_info {
     pub last_event: u64,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct tsdb_feed_slot_spec {
+    pub name: *const c_char,
+    pub owner: *const c_char,
+    pub volumes: *const u32,
+    pub nvolumes: usize,
+    pub max_age_s: i64,
+    pub max_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct tsdb_feed_slot_vol_info {
+    pub volume: u32,
+    pub state: u32,
+    pub inv_reason: u32,
+    pub check: u32,
+    pub feed_id: u64,
+    pub event: u64,
+    pub lag_events: u64,
+    pub lag_ms: u64,
+    pub held_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct tsdb_feed_slot_info {
+    pub name: [c_char; 129],
+    pub owner: [c_char; 129],
+    pub slot_id: u64,
+    pub state: u32,
+    pub flags: u32,
+    pub inv_reason: u32,
+    pub reserved: u32,
+    pub max_age_s: i64,
+    pub max_bytes: u64,
+    pub vols: *mut tsdb_feed_slot_vol_info,
+    pub nvols: usize,
+}
+
 /// An open reader of the change feed.
 #[repr(C)]
 pub struct tsdb_feed {
@@ -698,8 +739,33 @@ unsafe extern "C" {
     pub fn tsdb_feed_new_id(db: *mut tsdb) -> c_int;
     pub fn tsdb_feed_info_get(db: *mut tsdb, volume: u32, out: *mut tsdb_feed_info) -> c_int;
     pub fn tsdb_feed_open(db: *mut tsdb, opts: *const tsdb_feed_opts, out: *mut *mut tsdb_feed) -> c_int;
+    pub fn tsdb_feed_open_slot(
+        db: *mut tsdb,
+        slot: *const c_char,
+        opts: *const tsdb_feed_opts,
+        out: *mut *mut tsdb_feed,
+    ) -> c_int;
+    pub fn tsdb_feed_slot_create(
+        db: *mut tsdb,
+        spec: *const tsdb_feed_slot_spec,
+        flags: u32,
+        start: *mut tsdb_feed_cursor,
+        cap: usize,
+        nout: *mut usize,
+    ) -> c_int;
+    pub fn tsdb_feed_slot_advance(
+        db: *mut tsdb,
+        name: *const c_char,
+        cursors: *const tsdb_feed_cursor,
+        n: usize,
+        flags: u32,
+    ) -> c_int;
+    pub fn tsdb_feed_slot_drop(db: *mut tsdb, name: *const c_char) -> c_int;
+    pub fn tsdb_feed_slot_list(db: *mut tsdb, out: *mut *mut tsdb_feed_slot_info, nout: *mut usize) -> c_int;
+    pub fn tsdb_feed_slot_list_free(list: *mut tsdb_feed_slot_info, n: usize);
     pub fn tsdb_feed_next(f: *mut tsdb_feed, timeout_ms: c_int, ev: *mut tsdb_feed_event) -> c_int;
     pub fn tsdb_feed_position(f: *mut tsdb_feed, cur: *mut tsdb_feed_cursor, cap: usize) -> usize;
+    pub fn tsdb_feed_volume_flags(f: *const tsdb_feed, volume: u32) -> u32;
     pub fn tsdb_feed_close(f: *mut tsdb_feed);
     pub fn tsdb_query_resample(
         db: *mut tsdb,

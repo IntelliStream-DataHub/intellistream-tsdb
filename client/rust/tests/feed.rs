@@ -362,3 +362,52 @@ fn an_older_server_is_not_asked() {
     drop(c);
     assert_eq!(srv.join().unwrap(), Vec::<u8>::new());
 }
+
+#[test]
+fn durable_slot_round_trip() {
+    let srv = feed_server(None);
+    let mut w = srv.client();
+    let s = w.series_create("slot.x", ValueType::Float64, None).unwrap();
+    w.insert_series_values(s, &[T0], &Column::new(vec![1.0f64])).unwrap();
+
+    let mut c = srv.client();
+    let spec = tsdb_client::FeedSlotSpec {
+        name: "rust-slot",
+        owner: None,
+        volumes: None,
+        max_age_s: 3600,
+        max_bytes: 16 << 20,
+    };
+    let start = c.feed_slot_create(&spec, tsdb_client::FEED_SLOT_ALL_VOLUMES).unwrap();
+    assert_eq!(start.len(), 1);
+    assert_eq!(c.feed_slot_list().unwrap().len(), 1);
+
+    w.insert_series_values(s, &[T0 + 1000], &Column::new(vec![2.0f64])).unwrap();
+    let mut got = Vec::new();
+    c.feed_slot("rust-slot", &FeedOpts::default(), |ev| {
+        if let FeedChange::Rows { ts, .. } = ev.change {
+            got.push((ts[0], ev.cursor));
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, T0 + 1000);
+    c.feed_advance("rust-slot", &[got[0].1], 0).unwrap();
+
+    w.insert_series_values(s, &[T0 + 2000], &Column::new(vec![3.0f64])).unwrap();
+    let mut got2 = Vec::new();
+    c.feed_slot("rust-slot", &FeedOpts::default(), |ev| {
+        if let FeedChange::Rows { ts, .. } = ev.change {
+            got2.push(ts[0]);
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(got2, vec![T0 + 2000]);
+
+    c.feed_slot_drop("rust-slot").unwrap();
+    assert!(c.feed_slot_list().unwrap().is_empty());
+}

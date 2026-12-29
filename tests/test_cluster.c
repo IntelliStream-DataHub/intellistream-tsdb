@@ -17866,6 +17866,32 @@ static void await_margins(int i, uint32_t num, int young, int settled, const cha
             die("%s: server %d's metrics say tsdb_volume_settled_state %s %s, not %d", what, i, states[k],
                 l ? l + strlen(key) : "missing", want);
     }
+    /* Protocol 19 TOPOLOGY reports the same margins on every entry for volume `num`. */
+    uint8_t want_tier = strcmp(tier, "ok") == 0 ? TSDB_TOPO_TIER_OK
+                        : strcmp(tier, "unavailable") == 0 ? TSDB_TOPO_TIER_UNAVAILABLE
+                        : strcmp(tier, "corrupt") == 0 ? TSDB_TOPO_TIER_CORRUPT
+                        : strcmp(tier, "lost") == 0 ? TSDB_TOPO_TIER_LOST : TSDB_TOPO_TIER_NONE;
+    tsdbc *tc = client(i);
+    tsdbc_topo *tp = NULL;
+    int trc = tsdbc_topology(tc, &tp);
+    tsdbc_close(tc);
+    if (trc != 0 || !tp)
+        die("%s: TOPOLOGY of server %d failed: %s", what, i, ers(trc));
+    int saw_vol = 0;
+    for (size_t k = 0; k < tp->nvols; k++) {
+        if (tp->vols[k].vol != num)
+            continue;
+        saw_vol++;
+        if (tp->vols[k].young_margin != young || tp->vols[k].settled_margin != settled ||
+            tp->vols[k].settled_tier != want_tier || tp->vols[k].margin_flags != 0)
+            die("%s: TOPOLOGY of server %d vol %u says young=%d settled=%d tier=%u flags=%u, want %d %d %u 0", what, i,
+                (unsigned)num, (int)tp->vols[k].young_margin, (int)tp->vols[k].settled_margin,
+                (unsigned)tp->vols[k].settled_tier, (unsigned)tp->vols[k].margin_flags, young, settled,
+                (unsigned)want_tier);
+    }
+    tsdbc_topology_free(tp);
+    if (!saw_vol)
+        die("%s: TOPOLOGY of server %d had no entry for vol %u", what, i, (unsigned)num);
 }
 
 static void cold_file(const char *path, const char *text)

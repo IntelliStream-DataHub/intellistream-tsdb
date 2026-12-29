@@ -69,6 +69,10 @@ static const row rows[] = {
     {TSDB_OP_QUERY_RESAMPLE, R, 0, "query_resample"},
     {TSDB_OP_FEED_SUBSCRIBE, R, 0, "feed_subscribe (its volume's END)"},
     {TSDB_OP_FEED_INFO, R, 0, "feed_info"},
+    {TSDB_OP_FEED_ADVANCE, W, 0, "feed_advance"},
+    {TSDB_OP_FEED_SLOT_CREATE, W, 0, "feed_slot_create"},
+    {TSDB_OP_FEED_SLOT_DROP, W, 0, "feed_slot_drop"},
+    {TSDB_OP_FEED_SLOT_LIST, R, 0, "feed_slot_list"},
     {TSDB_OP_STATE, F, 1, "state create"},
     {TSDB_OP_STATE, R, 0, "state lookup"},
     {TSDB_OP_STATE_NAME, R, 0, "state_name"},
@@ -192,6 +196,13 @@ static size_t build(const row *s, uint8_t *b)
     case TSDB_OP_QUERY_RESAMPLE: put64(b, id); put64(b + 8, t0); put64(b + 16, t1); put64(b + 24, 100);
         return TSDB_RESAMPLE_LEN;
     case TSDB_OP_FEED_SUBSCRIBE: return TSDB_FEED_WIRE_HEADER;
+    case TSDB_OP_FEED_ADVANCE:
+        put16(b + 4, 1); put32(b + 8, 1); b[16] = 's'; return TSDB_FEED_ADVANCE_HEADER + 8 + TSDB_FEED_WIRE_CURSOR;
+    case TSDB_OP_FEED_SLOT_CREATE:
+        put32(b, TSDB_FEED_SLOT_ALL_VOLUMES); put16(b + 4, 1); b[32] = 's'; return TSDB_FEED_SLOT_CREATE_HEADER + 8;
+    case TSDB_OP_FEED_SLOT_DROP:
+        put16(b, 1); b[4] = 's'; return TSDB_FEED_SLOT_DROP_HEADER + 1;
+    case TSDB_OP_FEED_SLOT_LIST: return 0;
     case TSDB_OP_STATS_TENANTS: return 16; /* flags 0, k 0, n 0, cursor 0 */
     default: return 0;
     }

@@ -27,7 +27,7 @@
 use crate::error::{Error, Result};
 
 /// The protocol version this client speaks (`TSDB_PROTOCOL_VERSION`).
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 /// The oldest server version this client talks to (`TSDB_PROTOCOL_MIN`): version 16 adds
 /// duplicate-by-default timestamps, TSDB_COUNTER, SERIES_FLAGS, SERIES_LIST and session-seq idempotency;
 /// version 17 adds opt-in lossy compression ops (55..60), TSDB_EXACT and 128-byte LAST_STATS.
@@ -180,6 +180,10 @@ pub(crate) enum Op {
     QueryLatest = 39,
     FeedSubscribe = 40,
     FeedInfo = 41,
+    FeedAdvance = 42,
+    FeedSlotCreate = 43,
+    FeedSlotDrop = 44,
+    FeedSlotList = 45,
     StatsSeries = 46,
     StatsTenants = 47,
     Topology = 48,

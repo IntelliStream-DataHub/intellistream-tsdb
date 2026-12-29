@@ -529,10 +529,12 @@ class TlsRoutingTest {
                     p.putInt(2);
                     p.putShort((short) 0).put((byte) 1).put((byte) 0).putInt(1)
                             .put((byte) 0).put((byte) 0).putShort((short) 0xffff).putLong(0L).putInt(1).putShort((short) 0)
-                            .putShort((short) ba.length).put(ba).putShort((short) 0);
+                            .putShort((short) ba.length).put(ba).putShort((short) 0)
+                            .putShort((short) 0).putShort((short) 0).put((byte) 0).put((byte) 1);
                     p.putShort((short) 1).put((byte) 1).put((byte) 0).putInt(1)
                             .put((byte) 0).put((byte) 0).putShort((short) 0xffff).putLong(0L).putInt(2).putShort((short) 0)
-                            .putShort((short) bb.length).put(bb).putShort((short) 0);
+                            .putShort((short) bb.length).put(bb).putShort((short) 0)
+                            .putShort((short) 0).putShort((short) 0).put((byte) 0).put((byte) 1);
                     sendReply(out, id, 0, Arrays.copyOf(p.array(), p.position()));
                 } else if (op == 4 || op == 14) {
                     ByteBuffer bb = ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN);
@@ -646,7 +648,8 @@ class TlsRoutingTest {
                     p.putInt(2).put((byte) 1).putShort((short) ra.length).put(ra);
                     p.putInt(1).putShort((short) vol).put((byte) 1).put((byte) 0).putInt((int) gen)
                             .put((byte) 0).put((byte) 0).putShort((short) 0xffff).putLong(0L)
-                            .putInt(2).putShort((short) 0).putShort((short) oa.length).put(oa).putShort((short) 0);
+                            .putInt(2).putShort((short) 0).putShort((short) oa.length).put(oa).putShort((short) 0)
+                            .putShort((short) 0).putShort((short) 0).put((byte) 0).put((byte) 1);
                     byte[] arr = new byte[p.position()];
                     p.flip().get(arr);
                     sendReply(out, id, 0, arr);
@@ -726,7 +729,8 @@ class TlsRoutingTest {
                                         p.putInt(1).putShort((short) 0).put((byte) 1).put((byte) 0).putInt(ep)
                                                 .put((byte) 0).put((byte) 0).putShort((short) 0xffff).putLong(0L)
                                                 .putInt(1).putShort((short) 0).putShort((short) ob.length).put(ob)
-                                                .putShort((short) 0);
+                                                .putShort((short) 0)
+                                                .putShort((short) 0).putShort((short) 0).put((byte) 0).put((byte) 1);
                                         sendReply(out, id, 0, Arrays.copyOf(p.array(), p.position()));
                                     } else {
                                         return;

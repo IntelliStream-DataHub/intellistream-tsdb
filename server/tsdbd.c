@@ -156,6 +156,7 @@ static inline void tsdbd_cpu_relax(void) {}
 #include "snapinst.h"
 #include "sfill.h"
 #include "../src/cvol.h"
+#include "../src/feedslot.h"
 #include "../src/qstats.h"
 #include "crashpt.h"
 #include "margins.h"
@@ -1645,6 +1646,10 @@ static const char *req_op_name(uint8_t op)
     case TSDB_OP_QUERY_MULTI: return "QUERY_MULTI";
     case TSDB_OP_FEED_SUBSCRIBE: return "FEED_SUBSCRIBE";
     case TSDB_OP_FEED_INFO: return "FEED_INFO";
+    case TSDB_OP_FEED_ADVANCE: return "FEED_ADVANCE";
+    case TSDB_OP_FEED_SLOT_CREATE: return "FEED_SLOT_CREATE";
+    case TSDB_OP_FEED_SLOT_DROP: return "FEED_SLOT_DROP";
+    case TSDB_OP_FEED_SLOT_LIST: return "FEED_SLOT_LIST";
     case TSDB_OP_REPLACE_RANGE: return "REPLACE";
     case TSDB_OP_SET_RETENTION: return "RETENTION";
     case TSDB_OP_SET_RETENTION_ALL: return "RETENTION_ALL";
@@ -3018,20 +3023,25 @@ static int feed_accept(void *ctx, tsdb_sid id, const char *name)
 }
 
 /* The request into *o; o's selectors and *text (their patterns) are malloc'd, the rest points into the payload. */
-static int feed_parse(const uint8_t *p, size_t len, tsdb_feed_opts *o, tsdb_feed_selector **sels, char **text)
+static int feed_parse(const uint8_t *p, size_t len, uint32_t proto, tsdb_feed_opts *o, tsdb_feed_selector **sels,
+                      char **text, char slot_out[TSDB_FEED_SLOT_NAME_MAX + 1])
 {
     uint32_t h[6];
+    slot_out[0] = 0;
     if (len < TSDB_FEED_WIRE_HEADER)
         return TSDB_ERR_INVALID;
     memcpy(h, p, sizeof h);
     uint32_t nvol = h[1], nids = h[2], nsel = h[3], ncur = h[4];
-    if ((h[0] & ~(uint32_t)TSDB_FEED_FROM_OLDEST) || h[5] || nvol > TSDB_VOL_ANY || ncur > TSDB_VOL_ANY ||
-        nids > TSDB_FEED_MAX_IDS || nsel > TSDB_FEED_MAX_SELECTORS)
+    uint16_t slot_len = (uint16_t)(h[5] & 0xffffu);
+    uint16_t h5_hi = (uint16_t)(h[5] >> 16);
+    if ((h[0] & ~(uint32_t)TSDB_FEED_FROM_OLDEST) || h5_hi || (slot_len && (proto < 19 || slot_len > TSDB_FEED_SLOT_NAME_MAX)) ||
+        nvol > TSDB_VOL_ANY || ncur > TSDB_VOL_ANY || nids > TSDB_FEED_MAX_IDS || nsel > TSDB_FEED_MAX_SELECTORS)
         return TSDB_ERR_INVALID;
     size_t at = TSDB_FEED_WIRE_HEADER, cur_at = at, ids_at = cur_at + (size_t)ncur * TSDB_FEED_WIRE_CURSOR,
            vol_at = ids_at + (size_t)nids * 8;
     at = vol_at + (size_t)nvol * 4;
-    if (at > len || len - at > (size_t)nsel * (4 + TSDB_FEED_MAX_PATTERN)) /* before a buffer of that size is made */
+    if (at > len || len - at < slot_len ||
+        len - at - slot_len > (size_t)nsel * (4 + TSDB_FEED_MAX_PATTERN)) /* before a buffer of that size is made */
         return TSDB_ERR_INVALID;
     /* the payload is 16-aligned, and so the lists are by their widths */
     *o = (tsdb_feed_opts){.flags = h[0], .ncursors = ncur, .nids = nids, .nvolumes = nvol, .nselectors = nsel};
@@ -3040,15 +3050,16 @@ static int feed_parse(const uint8_t *p, size_t len, tsdb_feed_opts *o, tsdb_feed
     o->volumes = nvol ? (const uint32_t *)(const void *)(p + vol_at) : NULL;
     if (nsel) {
         *sels = calloc(nsel, sizeof **sels);
-        *text = malloc(len - at + nsel);
+        *text = malloc(len - at - slot_len + nsel);
         if (!*sels || !*text)
             return TSDB_ERR_NOMEM;
     }
     char *t = *text;
     for (uint32_t i = 0; i < nsel; i++) {
         uint16_t n;
-        if (len - at < 4 || p[at] > TSDB_FEED_SEL_GLOB || p[at + 1] ||
-            (memcpy(&n, p + at + 2, 2), n > TSDB_FEED_MAX_PATTERN) || len - at - 4 < n || memchr(p + at + 4, 0, n))
+        if (len - at - slot_len < 4 || p[at] > TSDB_FEED_SEL_GLOB || p[at + 1] ||
+            (memcpy(&n, p + at + 2, 2), n > TSDB_FEED_MAX_PATTERN) || len - at - slot_len - 4 < n ||
+            memchr(p + at + 4, 0, n))
             return TSDB_ERR_INVALID;
         memcpy(t, p + at + 4, n);
         t[n] = 0;
@@ -3057,14 +3068,22 @@ static int feed_parse(const uint8_t *p, size_t len, tsdb_feed_opts *o, tsdb_feed
         at += 4u + n;
     }
     o->selectors = *sels;
-    return at == len ? 0 : TSDB_ERR_INVALID;
+    if (len - at != slot_len)
+        return TSDB_ERR_INVALID;
+    if (slot_len) {
+        if (memchr(p + at, 0, slot_len))
+            return TSDB_ERR_INVALID;
+        memcpy(slot_out, p + at, slot_len);
+        slot_out[slot_len] = 0;
+    }
+    return 0;
 }
 
 static void feed_event_head(uint8_t h[TSDB_FEED_WIRE_EVENT], const tsdb_feed_event *ev, uint8_t kind)
 {
     memset(h, 0, TSDB_FEED_WIRE_EVENT);
     h[0] = kind;
-    h[1] = (uint8_t)ev->origin;
+    h[1] = (uint8_t)((ev->origin & 0x0fu) | ((ev->reserved & 0x0fu) << 4));
     h[2] = (uint8_t)ev->value_type;
     h[3] = (uint8_t)ev->series_flags;
     put32(h + 4, ev->volume);
@@ -3171,7 +3190,8 @@ static bool feed_send_pos(conn *c, obatch *ob, uint32_t id, tsdb_feed *f, feed_p
         ps->vol[k->volume].sent = k->event;
         const uint64_t group = feed_mut("posgroup") ? 0 : ps->vol[k->volume].group;
         tsdb_feed_event ev = {.volume = k->volume, .check = k->check, .feed_id = k->feed_id, .event = k->event,
-                              .group_last = group > k->event ? group : k->event};
+                              .group_last = group > k->event ? group : k->event,
+                              .reserved = tsdb_feed_volume_flags(f, k->volume)};
         uint8_t h[TSDB_FEED_WIRE_EVENT];
         feed_event_head(h, &ev, TSDB_FEED_WIRE_POS);
         if (!frame_put(c, ob, id, 0, NULL, h, sizeof h, NULL, 0, NULL, 0))
@@ -3180,22 +3200,46 @@ static bool feed_send_pos(conn *c, obatch *ob, uint32_t id, tsdb_feed *f, feed_p
     return true;
 }
 
+/* Verify whether conn `c` may use durable slot `name` (subscribe/advance: owner or superuser; drop: owner, tenant admin,
+ * or superuser). Uses O(slots) root lookup instead of scanning all volumes, and returns DENIED (never NOTFOUND) to
+ * callers who are not authorized to administer `name` so slot existence is not leaked. */
+static int feed_slot_auth_check(const conn *c, const char *name, bool allow_admin)
+{
+    if (!auth_enabled() || auth_conn_super(&c->auth))
+        return 0;
+    fslot_open_info info;
+    int rc = feedslot_lookup_root(db, name, &info);
+    if (rc == TSDB_ERR_NOTFOUND)
+        return auth_may_admin_slot(&c->auth, name, NULL) ? TSDB_ERR_NOTFOUND : TSDB_ERR_DENIED;
+    if (rc != 0)
+        return rc;
+    const char *user = auth_username(&c->auth);
+    bool is_owner = user && info.owner[0] && strcmp(info.owner, user) == 0;
+    bool ok = is_owner || (allow_admin && auth_may_admin_slot(&c->auth, name, info.owner));
+    feedslot_open_info_free(&info);
+    return ok ? 0 : TSDB_ERR_DENIED;
+}
+
 static void handle_feed(conn *c, req *r)
 {
     tsdb_feed_opts o;
     tsdb_feed_selector *sels = NULL;
     char *text = NULL;
+    char slot_name[TSDB_FEED_SLOT_NAME_MAX + 1] = {0};
     tsdb_feed *f = NULL;
     feed_pos ps = {0};
     obatch ob = {.c = c};
     feed_rights rights = {.c = c};
     bool gone = false, counted = false;
     tsdb_sid *named = calloc(FEED_NAMED_SLOTS, sizeof *named);
-    int rc = atomic_load(&c->proto) < 18 ? TSDB_ERR_INVALID : feed_parse(r->payload, r->len, &o, &sels, &text);
+    uint32_t proto = atomic_load(&c->proto);
+    int rc = proto < 18 ? TSDB_ERR_INVALID : feed_parse(r->payload, r->len, proto, &o, &sels, &text, slot_name);
     if (rc == 0 && !named)
         rc = TSDB_ERR_NOMEM;
     if (rc == 0 && o.nids && !feed_mut("norights"))
         rc = auth_ids(&c->auth, o.ids, o.nids, R_READ);
+    if (rc == 0 && slot_name[0])
+        rc = feed_slot_auth_check(c, slot_name, false);
     if (rc == 0) {
         counted = true;
         if (atomic_fetch_add(&feed_streams_now, 1) >= feed_streams_max && !feed_mut("nocap"))
@@ -3204,7 +3248,7 @@ static void handle_feed(conn *c, req *r)
     if (rc == 0) {
         if (auth_enabled())
             o.accept = feed_accept, o.accept_ctx = &rights;
-        rc = tsdb_feed_open(db, &o, &f);
+        rc = slot_name[0] ? tsdb_feed_open_slot(db, slot_name, &o, &f) : tsdb_feed_open(db, &o, &f);
     }
     if (rc == 0) {
         metrics_feed_streams(1);
@@ -3354,6 +3398,256 @@ static void handle_feed_info(conn *c, req *r)
     }
     put32(b, n);
     reply(c, r->id, 0, b, 8 + (size_t)n * TSDB_FEED_INFO_REC, NULL, 0, NULL, 0);
+    free(b);
+}
+
+static size_t align8_sz(size_t n) { return (n + 7u) & ~(size_t)7u; }
+
+static bool pad_zero(const uint8_t *p, size_t from, size_t to)
+{
+    for (size_t i = from; i < to; i++)
+        if (p[i] != 0)
+            return false;
+    return true;
+}
+
+static void handle_feed_advance(conn *c, req *r)
+{
+    const uint8_t *p = r->payload;
+    size_t len = r->len;
+    if (atomic_load(&c->proto) < 19 || len < TSDB_FEED_ADVANCE_HEADER) {
+        reply_status(c, r->id, TSDB_ERR_INVALID);
+        return;
+    }
+    uint32_t flags, ncur, z32;
+    uint16_t nlen, z16;
+    memcpy(&flags, p, 4);
+    memcpy(&nlen, p + 4, 2);
+    memcpy(&z16, p + 6, 2);
+    memcpy(&ncur, p + 8, 4);
+    memcpy(&z32, p + 12, 4);
+    if (z16 || z32 || nlen == 0 || nlen > TSDB_FEED_SLOT_NAME_MAX || ncur == 0 || ncur > TSDB_VOL_ANY ||
+        (flags & ~(uint32_t)TSDB_FEED_SLOT_RESYNCED)) {
+        reply_status(c, r->id, TSDB_ERR_INVALID);
+        return;
+    }
+    size_t npad = align8_sz(nlen);
+    size_t need = TSDB_FEED_ADVANCE_HEADER + npad + (size_t)ncur * TSDB_FEED_WIRE_CURSOR;
+    if (len != need || memchr(p + TSDB_FEED_ADVANCE_HEADER, 0, nlen) ||
+        !pad_zero(p + TSDB_FEED_ADVANCE_HEADER, nlen, npad)) {
+        reply_status(c, r->id, TSDB_ERR_INVALID);
+        return;
+    }
+    char name[TSDB_FEED_SLOT_NAME_MAX + 1];
+    memcpy(name, p + TSDB_FEED_ADVANCE_HEADER, nlen);
+    name[nlen] = 0;
+    int rc = feed_slot_auth_check(c, name, false);
+    if (rc == 0) {
+        const tsdb_feed_cursor *cur = (const tsdb_feed_cursor *)(const void *)(p + TSDB_FEED_ADVANCE_HEADER + npad);
+        rc = tsdb_feed_slot_advance(db, name, cur, ncur, flags);
+    }
+    reply_status(c, r->id, rc);
+}
+
+static void handle_feed_slot_create(conn *c, req *r)
+{
+    const uint8_t *p = r->payload;
+    size_t len = r->len;
+    if (atomic_load(&c->proto) < 19 || len < TSDB_FEED_SLOT_CREATE_HEADER) {
+        reply_status(c, r->id, TSDB_ERR_INVALID);
+        return;
+    }
+    uint32_t flags, nvol, z32;
+    uint16_t nlen, olen;
+    int64_t max_age_s;
+    uint64_t max_bytes;
+    memcpy(&flags, p, 4);
+    memcpy(&nlen, p + 4, 2);
+    memcpy(&olen, p + 6, 2);
+    memcpy(&nvol, p + 8, 4);
+    memcpy(&z32, p + 12, 4);
+    memcpy(&max_age_s, p + 16, 8);
+    memcpy(&max_bytes, p + 24, 8);
+    if (z32 || nlen == 0 || nlen > TSDB_FEED_SLOT_NAME_MAX || olen > TSDB_FEED_SLOT_NAME_MAX || nvol > TSDB_VOL_ANY ||
+        (flags & ~(uint32_t)(TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_RESET)) ||
+        ((flags & TSDB_FEED_SLOT_ALL_VOLUMES) && nvol != 0) ||
+        (!(flags & (TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_RESET)) && nvol == 0)) {
+        reply_status(c, r->id, TSDB_ERR_INVALID);
+        return;
+    }
+    size_t str_raw = (size_t)nlen + olen;
+    size_t str_pad = align8_sz(str_raw);
+    size_t need = TSDB_FEED_SLOT_CREATE_HEADER + str_pad + (size_t)nvol * 4;
+    if (len != need || memchr(p + TSDB_FEED_SLOT_CREATE_HEADER, 0, nlen) ||
+        (olen && memchr(p + TSDB_FEED_SLOT_CREATE_HEADER + nlen, 0, olen)) ||
+        !pad_zero(p + TSDB_FEED_SLOT_CREATE_HEADER, str_raw, str_pad)) {
+        reply_status(c, r->id, TSDB_ERR_INVALID);
+        return;
+    }
+    char name[TSDB_FEED_SLOT_NAME_MAX + 1], owner[TSDB_FEED_SLOT_NAME_MAX + 1];
+    memcpy(name, p + TSDB_FEED_SLOT_CREATE_HEADER, nlen);
+    name[nlen] = 0;
+    memcpy(owner, p + TSDB_FEED_SLOT_CREATE_HEADER + nlen, olen);
+    owner[olen] = 0;
+    if (auth_enabled() && !auth_conn_super(&c->auth)) {
+        const char *u = auth_username(&c->auth);
+        if (!u || !u[0]) {
+            reply_status(c, r->id, TSDB_ERR_DENIED);
+            return;
+        }
+        if (!owner[0])
+            snprintf(owner, sizeof owner, "%s", u);
+        if (!auth_may_admin_slot(&c->auth, name, owner)) {
+            reply_status(c, r->id, TSDB_ERR_DENIED);
+            return;
+        }
+        /* If the slot already exists (idempotent CREATE or RESET), caller must also manage its current owner. */
+        fslot_open_info ex;
+        int lrc = feedslot_lookup_root(db, name, &ex);
+        if (lrc == 0) {
+            bool ok = auth_may_admin_slot(&c->auth, name, ex.owner);
+            feedslot_open_info_free(&ex);
+            if (!ok) {
+                reply_status(c, r->id, TSDB_ERR_DENIED);
+                return;
+            }
+        }
+    }
+    const uint32_t *vols = nvol ? (const uint32_t *)(const void *)(p + TSDB_FEED_SLOT_CREATE_HEADER + str_pad) : NULL;
+    tsdb_feed_slot_spec sp = {
+        .name = name,
+        .owner = owner[0] ? owner : NULL,
+        .volumes = vols,
+        .nvolumes = nvol,
+        .max_age_s = max_age_s,
+        .max_bytes = max_bytes,
+    };
+    size_t cap = tsdb_volume_count(db);
+    if (cap < 1)
+        cap = 1;
+    tsdb_feed_cursor *start = calloc(cap, sizeof *start);
+    if (!start) {
+        reply_status(c, r->id, TSDB_ERR_NOMEM);
+        return;
+    }
+    size_t nout = 0;
+    int rc = tsdb_feed_slot_create(db, &sp, flags, start, cap, &nout);
+    if (rc != 0) {
+        free(start);
+        reply_status(c, r->id, rc);
+        return;
+    }
+    if (nout > cap)
+        nout = cap;
+    size_t blen = 8 + nout * TSDB_FEED_WIRE_CURSOR;
+    uint8_t *b = calloc(1, blen);
+    if (!b) {
+        free(start);
+        reply_status(c, r->id, TSDB_ERR_NOMEM);
+        return;
+    }
+    put32(b, (uint32_t)nout);
+    for (size_t i = 0; i < nout; i++)
+        memcpy(b + 8 + i * TSDB_FEED_WIRE_CURSOR, &start[i], TSDB_FEED_WIRE_CURSOR);
+    reply(c, r->id, 0, b, blen, NULL, 0, NULL, 0);
+    free(b);
+    free(start);
+}
+
+static void handle_feed_slot_drop(conn *c, req *r)
+{
+    const uint8_t *p = r->payload;
+    size_t len = r->len;
+    if (atomic_load(&c->proto) < 19 || len < TSDB_FEED_SLOT_DROP_HEADER) {
+        reply_status(c, r->id, TSDB_ERR_INVALID);
+        return;
+    }
+    uint16_t nlen, z16;
+    memcpy(&nlen, p, 2);
+    memcpy(&z16, p + 2, 2);
+    if (z16 || nlen == 0 || nlen > TSDB_FEED_SLOT_NAME_MAX || len != TSDB_FEED_SLOT_DROP_HEADER + (size_t)nlen ||
+        memchr(p + TSDB_FEED_SLOT_DROP_HEADER, 0, nlen)) {
+        reply_status(c, r->id, TSDB_ERR_INVALID);
+        return;
+    }
+    char name[TSDB_FEED_SLOT_NAME_MAX + 1];
+    memcpy(name, p + TSDB_FEED_SLOT_DROP_HEADER, nlen);
+    name[nlen] = 0;
+    int rc = feed_slot_auth_check(c, name, true);
+    if (rc == 0)
+        rc = tsdb_feed_slot_drop(db, name);
+    reply_status(c, r->id, rc);
+}
+
+static void handle_feed_slot_list(conn *c, req *r)
+{
+    if (atomic_load(&c->proto) < 19 || r->len != 0) {
+        reply_status(c, r->id, TSDB_ERR_INVALID);
+        return;
+    }
+    tsdb_feed_slot_info *list = NULL;
+    size_t n = 0;
+    int rc = tsdb_feed_slot_list(db, &list, &n);
+    if (rc != 0) {
+        reply_status(c, r->id, rc);
+        return;
+    }
+    bool super = !auth_enabled() || auth_conn_super(&c->auth);
+    size_t blen = 8;
+    uint32_t shown = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!super && !auth_may_see_slot(&c->auth, list[i].name, list[i].owner))
+            continue;
+        size_t nl = strlen(list[i].name), ol = strlen(list[i].owner);
+        blen += TSDB_FEED_SLOT_LIST_HDR + align8_sz(nl + ol) + list[i].nvols * TSDB_FEED_SLOT_VOL_REC;
+        shown++;
+    }
+    uint8_t *b = calloc(1, blen);
+    if (!b) {
+        tsdb_feed_slot_list_free(list, n);
+        reply_status(c, r->id, TSDB_ERR_NOMEM);
+        return;
+    }
+    put32(b, shown);
+    size_t at = 8;
+    for (size_t i = 0; i < n; i++) {
+        if (!super && !auth_may_see_slot(&c->auth, list[i].name, list[i].owner))
+            continue;
+        const tsdb_feed_slot_info *si = &list[i];
+        uint16_t nl = (uint16_t)strlen(si->name), ol = (uint16_t)strlen(si->owner);
+        uint8_t *o = b + at;
+        memcpy(o, &si->slot_id, 8);
+        put32(o + 8, si->state);
+        put32(o + 12, si->flags);
+        put32(o + 16, si->inv_reason);
+        put32(o + 20, (uint32_t)si->nvols);
+        memcpy(o + 24, &si->max_age_s, 8);
+        memcpy(o + 32, &si->max_bytes, 8);
+        memcpy(o + 40, &nl, 2);
+        memcpy(o + 42, &ol, 2);
+        at += TSDB_FEED_SLOT_LIST_HDR;
+        if (nl)
+            memcpy(b + at, si->name, nl);
+        if (ol)
+            memcpy(b + at + nl, si->owner, ol);
+        at += align8_sz((size_t)nl + ol);
+        for (size_t k = 0; k < si->nvols; k++) {
+            const tsdb_feed_slot_vol_info *vi = &si->vols[k];
+            uint8_t *vo = b + at;
+            put32(vo, vi->volume);
+            put32(vo + 4, vi->state);
+            put32(vo + 8, vi->inv_reason);
+            put32(vo + 12, vi->check);
+            memcpy(vo + 16, &vi->feed_id, 8);
+            memcpy(vo + 24, &vi->event, 8);
+            memcpy(vo + 32, &vi->lag_events, 8);
+            memcpy(vo + 40, &vi->lag_ms, 8);
+            memcpy(vo + 48, &vi->held_bytes, 8);
+            at += TSDB_FEED_SLOT_VOL_REC;
+        }
+    }
+    tsdb_feed_slot_list_free(list, n);
+    reply(c, r->id, 0, b, at, NULL, 0, NULL, 0);
     free(b);
 }
 
@@ -4248,7 +4542,9 @@ static void topology_cluster(req *r)
         nent += v->number < TSDB_VOL_ANY ? v->nrep : 0;
     }
     bool paths = auth_conn_super(&c->auth);
-    size_t cap = 16 + (size_t)cp->nmembers * (8 + META_ADDR_MAX) + nent * (34 + META_ADDR_MAX + (paths ? 4096 : 0));
+    uint32_t proto = atomic_load(&c->proto);
+    size_t cap = 16 + (size_t)cp->nmembers * (8 + META_ADDR_MAX) +
+                 nent * (34 + TSDB_TOPO_MARGIN_TRAILER + META_ADDR_MAX + (paths ? 4096 : 0));
     uint8_t *buf = malloc(cap);
     if (!buf) {
         cluster_copy_put(cp);
@@ -4268,10 +4564,15 @@ static void topology_cluster(req *r)
         at += tsdb_wire_put_topo_node(buf + at, cap - at, &node);
     }
     at += tsdb_wire_put_u32(buf + at, cap - at, (uint32_t)nent);
+    struct cold_hook ch;
+    cold_hook_read(&ch);
     for (uint32_t i = 0; i < cp->nvolumes; i++) {
         const struct cluster_copy_vol *v = &cp->volumes[i];
         if (v->number >= TSDB_VOL_ANY)
             continue;
+        struct margins mg;
+        margins_of(cp, v, ch.destroyed, ch.nd, v->number < TSDB_VOL_ANY && atomic_load(&vol_corrupt[v->number]),
+                   margin_mutant, &mg);
         const struct cluster_copy_member *lm = v->leader ? cluster_copy_member(cp, v->leader) : NULL;
         bool here = cp->self && v->leader == cp->self;
         for (uint32_t k = 0; k < v->nrep; k++) {
@@ -4279,7 +4580,11 @@ static void topology_cluster(req *r)
             tsdb_topo_vol tv = {.vol = (uint16_t)v->number, .role = (uint8_t)cluster_copy_role(v, v->rep[k].node),
                                 .epoch = (uint32_t)v->epoch, .domain = 0xffff, .owner = v->rep[k].node,
                                 .server = 0xffff, .addr = m ? m->addr : "", .addr_len = m ? (uint16_t)strlen(m->addr) : 0,
-                                .path = ""};
+                                .path = "",
+                                .young_margin = mg.young_na ? 0 : (int16_t)mg.young,
+                                .settled_margin = mg.tier == MARGIN_TIER_NONE ? 0 : (int16_t)mg.settled,
+                                .settled_tier = mg.tier,
+                                .margin_flags = mg.young_na ? TSDB_TOPO_YOUNG_NA : 0};
             if (tv.role == TSDB_ROLE_OWNER && here) {
                 uint32_t retry;
                 vol_health(v->number, &tv.health, &tv.reason, &tv.since_ms, &(uint64_t){0}, &retry, &tv.domain);
@@ -4307,7 +4612,7 @@ static void topology_cluster(req *r)
                 tv.path = path;
                 tv.path_len = (uint16_t)strlen(path);
             }
-            size_t n = tsdb_wire_put_topo_vol(buf + at, cap - at, &tv);
+            size_t n = tsdb_wire_put_topo_vol_v(buf + at, cap - at, &tv, proto);
             if (n == 0 || n > cap - at)
                 break; /* cannot happen: cap holds every entry at its largest */
             at += n;
@@ -4341,7 +4646,8 @@ static void handle_topology(req *r)
     }
     uint32_t nv = tsdb_volume_count(db);
     bool paths = auth_conn_super(&c->auth);
-    size_t cap = 12 + 7 + 4 + (size_t)nv * (30 + 2 + (paths ? 4096 : 0));
+    uint32_t proto = atomic_load(&c->proto);
+    size_t cap = 12 + 7 + 4 + (size_t)nv * (30 + TSDB_TOPO_MARGIN_TRAILER + 2 + (paths ? 4096 : 0));
     uint8_t *buf = malloc(cap);
     if (!buf) {
         reply_status(c, r->id, TSDB_ERR_NOMEM);
@@ -4353,7 +4659,8 @@ static void handle_topology(req *r)
     at += tsdb_wire_put_u32(buf + at, cap - at, nv);
     for (uint32_t v = 0; v < nv && v < TSDB_VOL_ANY; v++) {
         tsdb_topo_vol tv = {.vol = (uint16_t)v, .role = g_reader_only ? TSDB_ROLE_FOLLOWER : TSDB_ROLE_OWNER,
-                            .owner = 1, .server = 0xffff, .addr = "", .path = ""};
+                            .owner = 1, .server = 0xffff, .addr = "", .path = "",
+                            .settled_tier = TSDB_TOPO_TIER_NONE, .margin_flags = TSDB_TOPO_YOUNG_NA};
         uint32_t retry;
         vol_health(v, &tv.health, &tv.reason, &tv.since_ms, &(uint64_t){0}, &retry, &tv.domain);
         const char *path = paths ? tsdb_volume_path(db, v) : NULL;
@@ -4361,7 +4668,7 @@ static void handle_topology(req *r)
             tv.path = path;
             tv.path_len = (uint16_t)strlen(path);
         }
-        size_t n = tsdb_wire_put_topo_vol(buf + at, cap - at, &tv);
+        size_t n = tsdb_wire_put_topo_vol_v(buf + at, cap - at, &tv, proto);
         if (n == 0 || n > cap - at)
             break; /* cannot happen: cap holds every volume at its largest */
         at += n;
@@ -4746,7 +5053,9 @@ static void handle_in(req *r)
         bool is_write = (!(auth_ops[r->op].need & NEED_ANY) && (auth_ops[r->op].need & R_MUTATE)) ||
                         (r->op == TSDB_OP_SERIES && len >= 1 && p[0] != 0) ||
                         (r->op == TSDB_OP_STATE && len >= 9 && p[8] != 0) || r->op == TSDB_OP_COMMIT ||
-                        r->op == TSDB_OP_FLUSH || r->op == TSDB_OP_OPTIMIZE || auth_ops[r->op].who == P_ADMIN;
+                        r->op == TSDB_OP_FLUSH || r->op == TSDB_OP_OPTIMIZE ||
+                        r->op == TSDB_OP_FEED_ADVANCE || r->op == TSDB_OP_FEED_SLOT_CREATE ||
+                        r->op == TSDB_OP_FEED_SLOT_DROP || auth_ops[r->op].who == P_ADMIN;
         bool is_query = query_op(r->op) || r->op == TSDB_OP_QUERY_LATEST;
         tsdbd_admit_info ai = {
             .tenant_slot = auth_tenant(a),
@@ -5469,6 +5778,10 @@ static void handle_op(req *r)
     case TSDB_OP_QUERY_LATEST: handle_latest(c, r); return;
     case TSDB_OP_FEED_SUBSCRIBE: handle_feed(c, r); return;
     case TSDB_OP_FEED_INFO: handle_feed_info(c, r); return;
+    case TSDB_OP_FEED_ADVANCE: handle_feed_advance(c, r); return;
+    case TSDB_OP_FEED_SLOT_CREATE: handle_feed_slot_create(c, r); return;
+    case TSDB_OP_FEED_SLOT_DROP: handle_feed_slot_drop(c, r); return;
+    case TSDB_OP_FEED_SLOT_LIST: handle_feed_slot_list(c, r); return;
     case TSDB_OP_STATS_SERIES: handle_stats_series(c, r); return;
     case TSDB_OP_STATS_TENANTS: handle_stats_tenants(c, r); return;
     case TSDB_OP_DELETE_RANGE: {

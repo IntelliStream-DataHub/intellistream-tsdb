@@ -225,8 +225,18 @@ void fuzz_seeds(const char *dir)
     m.u.drop_obj = (mk_drop_obj){.noids = 2, .oids = oids};
     seed(dir, "seed-drop-obj", &m);
 
-    memset(&m, 0, sizeof m); /* a reserved type and an unknown one: the body is theirs */
+    memset(&m, 0, sizeof m);
     m.type = MK_FEED_SLOT;
+    m.span = 1;
+    uint8_t fvols[8] = {0, 0, 0, 0, 1, 0, 0, 0};
+    m.u.fslot = (mk_feed_slot){.op = MK_FSLOT_CREATE, .sflags = 2, .name_len = 5, .owner_len = 5,
+                               .slot_id = 1, .event = 42, .check = 0x12345678u, .nvols = 2,
+                               .max_age_s = 86400, .max_bytes = 1024ull << 20, .vols = fvols,
+                               .name = "slot1", .owner = "alice"};
+    seed(dir, "seed-feed-slot", &m);
+
+    memset(&m, 0, sizeof m); /* a reserved type and an unknown one: the body is theirs */
+    m.type = MK_SLOT;
     m.span = 1;
     static const uint8_t body[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     m.body = body, m.body_len = sizeof body;

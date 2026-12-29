@@ -237,6 +237,19 @@ pub struct TopoNode {
     pub addr: String,
 }
 
+/// Protocol 19 `TopoVol::margin_flags`: `young_margin` does not apply (shared or standalone volume).
+pub const TOPO_YOUNG_NA: u8 = 1;
+/// Protocol 19 `TopoVol::settled_tier`: not an erasure-coded volume (`TSDB_TOPO_TIER_NONE`).
+pub const TOPO_TIER_NONE: u8 = 0;
+/// Protocol 19 `TopoVol::settled_tier`: healthy settled tier (`TSDB_TOPO_TIER_OK`).
+pub const TOPO_TIER_OK: u8 = 1;
+/// Protocol 19 `TopoVol::settled_tier`: fewer than k stripe positions reachable (`TSDB_TOPO_TIER_UNAVAILABLE`).
+pub const TOPO_TIER_UNAVAILABLE: u8 = 2;
+/// Protocol 19 `TopoVol::settled_tier`: settled corruption detected (`TSDB_TOPO_TIER_CORRUPT`).
+pub const TOPO_TIER_CORRUPT: u8 = 3;
+/// Protocol 19 `TopoVol::settled_tier`: more than m positions declared destroyed (`TSDB_TOPO_TIER_LOST`).
+pub const TOPO_TIER_LOST: u8 = 4;
+
 /// A volume, as TOPOLOGY lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopoVol {
@@ -263,6 +276,14 @@ pub struct TopoVol {
     pub addr: String,
     /// The volume's directory; empty unless the user is a superuser.
     pub path: String,
+    /// Protocol >= 19: young tier redundancy margin (ISR size - 1; 0 when `margin_flags & TOPO_YOUNG_NA != 0`).
+    pub young_margin: i16,
+    /// Protocol >= 19: settled EC redundancy margin (present positions - k; 0 when `settled_tier == TOPO_TIER_NONE`).
+    pub settled_margin: i16,
+    /// Protocol >= 19: settled tier state (`TOPO_TIER_*`).
+    pub settled_tier: u8,
+    /// Protocol >= 19: margin flags (`TOPO_YOUNG_NA`).
+    pub margin_flags: u8,
 }
 
 /// The reply of [`Client::topology`](crate::Client::topology).
@@ -276,7 +297,7 @@ pub struct Topology {
     pub volumes: Vec<TopoVol>,
 }
 
-pub(crate) fn decode_topology(body: &[u8]) -> Result<Topology> {
+pub(crate) fn decode_topology_v(body: &[u8], proto: u32) -> Result<Topology> {
     let mut r = Cursor::new(body);
     let generation = r.u64()?;
     let nn = r.u32()? as usize;
@@ -291,7 +312,8 @@ pub(crate) fn decode_topology(body: &[u8]) -> Result<Topology> {
         nodes.push(TopoNode { node_id, alive, addr: addr(&mut r, al)? });
     }
     let nv = r.u32()? as usize;
-    if nv > 65535 || r.remaining() < nv * 30 {
+    let extra = if proto >= 19 { 6 } else { 0 };
+    if nv > 65535 || r.remaining() < nv * (30 + extra) {
         return Err(bad());
     }
     let mut volumes = Vec::with_capacity(nv);
@@ -312,12 +334,38 @@ pub(crate) fn decode_topology(body: &[u8]) -> Result<Topology> {
             return Err(bad());
         }
         let path = String::from_utf8_lossy(r.take(pl)?).into_owned();
-        volumes.push(TopoVol { vol, role, health, epoch, reason, domain, since_ms, owner, server, addr: a, path });
+        let (young_margin, settled_margin, settled_tier, margin_flags) = if proto >= 19 {
+            (r.u16()? as i16, r.u16()? as i16, r.u8()?, r.u8()?)
+        } else {
+            (0, 0, TOPO_TIER_NONE, TOPO_YOUNG_NA)
+        };
+        volumes.push(TopoVol {
+            vol,
+            role,
+            health,
+            epoch,
+            reason,
+            domain,
+            since_ms,
+            owner,
+            server,
+            addr: a,
+            path,
+            young_margin,
+            settled_margin,
+            settled_tier,
+            margin_flags,
+        });
     }
     if r.remaining() != 0 {
         return Err(bad());
     }
     Ok(Topology { generation, nodes, volumes })
+}
+
+#[cfg(test)]
+pub(crate) fn decode_topology(body: &[u8]) -> Result<Topology> {
+    decode_topology_v(body, 13)
 }
 
 /// "host:port", "[v6]:port" or "host" (port 7070) into "host:port" for connecting; None if it makes no sense.
@@ -408,6 +456,13 @@ mod tests {
         assert_eq!(t.nodes[1], TopoNode { node_id: 2, alive: false, addr: "10.0.0.2:7070".into() });
         assert_eq!((t.volumes[0].role, t.volumes[0].domain, t.volumes[0].path.as_str()), (1, 0xffff, "/srv/a"));
         assert_eq!((t.volumes[1].health, t.volumes[1].owner, t.volumes[1].addr.as_str()), (2, 2, "10.0.0.2:7070"));
+        let t19 = decode_topology_v(&vector("topology-v19"), 19).unwrap();
+        assert_eq!((t19.volumes[0].young_margin, t19.volumes[0].settled_margin, t19.volumes[0].settled_tier, t19.volumes[0].margin_flags), (2, 2, TOPO_TIER_OK, 0));
+        assert_eq!((t19.volumes[1].young_margin, t19.volumes[1].settled_margin, t19.volumes[1].settled_tier, t19.volumes[1].margin_flags), (0, -1, TOPO_TIER_UNAVAILABLE, TOPO_YOUNG_NA));
+        let v19 = vector("topology-v19");
+        for k in 0..v19.len() {
+            assert!(decode_topology_v(&v19[..k], 19).is_err());
+        }
         // every prefix of every body is malformed, never a panic
         for n in ["unavailable", "moved", "partial", "dropped"] {
             let v = vector(n);

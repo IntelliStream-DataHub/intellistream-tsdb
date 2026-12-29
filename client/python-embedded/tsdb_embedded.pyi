@@ -769,6 +769,9 @@ class FeedEvent:
         series are deltas that add up. Those two must be applied once.
         """
     @property
+    def slot_flags(self) -> int:
+        """Protocol 19 durable slot event flags (`FEED_END_SLOT_INVALID`, `FEED_END_SLOT_MISSING`, `FEED_EV_SLOT_RESYNCING`)."""
+    @property
     def value_type(self) -> str | None:
         """"rows": the series' value type; else None."""
     @property
@@ -1384,6 +1387,7 @@ class Db:
         volumes: Sequence[int] | None = None,
         cursors: Sequence[FeedCursor] | None = None,
         from_oldest: bool = False,
+        slot: str | None = None,
         numpy: bool | None = None,
     ) -> None:
         """Follows the change feed: calls ``callback(event)`` with every write of the
@@ -1429,6 +1433,29 @@ class Db:
         disk: how far behind a consumer is), ``retention_s``, ``min_free_pct``, ``max_bytes``,
         ``retained_segments`` and ``retained_bytes``.
         """
+    def feed_slot_create(
+        self,
+        name: str,
+        *,
+        owner: str | None = None,
+        volumes: Sequence[int] | None = None,
+        max_age_s: int = 0,
+        max_bytes: int = 0,
+        reset: bool = False,
+    ) -> list[FeedCursor]:
+        """Creates (or with ``reset=True``, resets) a durable change-feed slot (F4)."""
+    def feed_advance(
+        self,
+        name: str,
+        cursors: Sequence[FeedCursor],
+        *,
+        resynced: bool = False,
+    ) -> None:
+        """Advances durable change-feed slot ``name`` on ``cursors`` (F4)."""
+    def feed_slot_drop(self, name: str) -> None:
+        """Drops durable change-feed slot ``name`` (F4)."""
+    def feed_slot_list(self) -> list[dict[str, Any]]:
+        """Lists all durable change-feed slots (F4)."""
     def feed_enable(self, *, retention_s: int = 0, max_bytes: int = 0, min_free_pct: int = 0) -> None:
         """Turns the change feed on for this database, for good: the log of every write is kept,
         and a release without the feed no longer opens the database. Calling it again changes

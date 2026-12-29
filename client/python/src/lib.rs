@@ -398,6 +398,10 @@ fn topology_dict<'py>(py: Python<'py>, t: &tc::Topology) -> PyResult<Bound<'py, 
         e.set_item("server", v.server)?;
         e.set_item("addr", &v.addr)?;
         e.set_item("path", &v.path)?;
+        e.set_item("young_margin", v.young_margin)?;
+        e.set_item("settled_margin", v.settled_margin)?;
+        e.set_item("settled_tier", v.settled_tier)?;
+        e.set_item("margin_flags", v.margin_flags)?;
         vols.append(e)?;
     }
     d.set_item("volumes", vols)?;
@@ -1836,7 +1840,7 @@ impl Client {
     ///         allows; ERR_IO when the connection is lost: go on from the stored positions with
     ///         a new client, or with this one when it has auto_reconnect. The subscription is
     ///         never sent again by itself.
-    #[pyo3(signature = (callback, *, series = None, select = None, volumes = None, cursors = None, from_oldest = false, numpy = None))]
+    #[pyo3(signature = (callback, *, series = None, select = None, volumes = None, cursors = None, from_oldest = false, slot = None, numpy = None))]
     #[allow(clippy::too_many_arguments)]
     fn feed(
         &self,
@@ -1847,10 +1851,16 @@ impl Client {
         volumes: Option<Vec<u32>>,
         cursors: Option<Vec<FeedCursor>>,
         from_oldest: bool,
+        slot: Option<String>,
         numpy: Option<bool>,
     ) -> PyResult<()> {
         let mut q = FeedReq::new(callback, series, select, volumes, cursors, from_oldest, numpy)?;
-        let r = py.detach(|| self.turn_detached(Turn::Feed, |i| q.run(|o, f| i.conn()?.feed(o, f))));
+        let r = py.detach(|| {
+            self.turn_detached(Turn::Feed, |i| match slot.as_deref() {
+                Some(s) => q.run(|o, f| i.conn()?.feed_slot(s, o, f)),
+                None => q.run(|o, f| i.conn()?.feed(o, f)),
+            })
+        });
         q.finish(r.map_err(|(e, info)| to_pyerr_info(py, e, info.as_ref())))
     }
 
@@ -1861,6 +1871,48 @@ impl Client {
     fn feed_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let v = self.with(py, tc::Client::feed_info)?;
         feed::info_list(py, &v)
+    }
+
+    /// Creates (or with ``reset=True``, resets) a durable change-feed slot (Protocol 19).
+    #[pyo3(signature = (name, *, owner = None, volumes = None, max_age_s = 0, max_bytes = 0, reset = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn feed_slot_create(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        owner: Option<&str>,
+        volumes: Option<Vec<u32>>,
+        max_age_s: i64,
+        max_bytes: u64,
+        reset: bool,
+    ) -> PyResult<Vec<FeedCursor>> {
+        if !reset && matches!(volumes.as_deref(), Some([])) {
+            return Err(PyValueError::new_err("volumes must not be empty (None is all volumes)"));
+        }
+        let flags = (if volumes.is_none() { tc::FEED_SLOT_ALL_VOLUMES } else { 0 })
+            | (if reset { tc::FEED_SLOT_RESET } else { 0 });
+        let spec = tc::FeedSlotSpec { name, owner, volumes: volumes.as_deref(), max_age_s, max_bytes };
+        let v = self.with(py, |c| c.feed_slot_create(&spec, flags))?;
+        Ok(v.into_iter().map(FeedCursor::from_inner).collect())
+    }
+
+    /// Advances durable change-feed slot ``name`` on ``cursors`` (Protocol 19).
+    #[pyo3(signature = (name, cursors, *, resynced = false))]
+    fn feed_advance(&self, py: Python<'_>, name: &str, cursors: Vec<FeedCursor>, resynced: bool) -> PyResult<()> {
+        let raw: Vec<tc::FeedCursor> = cursors.into_iter().map(FeedCursor::into_inner).collect();
+        let flags = if resynced { tc::FEED_SLOT_RESYNCED } else { 0 };
+        self.with(py, |c| c.feed_advance(name, &raw, flags))
+    }
+
+    /// Drops durable change-feed slot ``name`` (Protocol 19).
+    fn feed_slot_drop(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        self.with(py, |c| c.feed_slot_drop(name))
+    }
+
+    /// Lists durable change-feed slots visible to this caller (Protocol 19).
+    fn feed_slot_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let v = self.with(py, tc::Client::feed_slot_list)?;
+        feed::slot_list(py, &v)
     }
 
     /// Readable time-weighted average query accepting ``datetime``/``timedelta`` or epoch milliseconds.

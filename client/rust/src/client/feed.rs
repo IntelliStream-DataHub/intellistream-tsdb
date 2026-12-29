@@ -7,7 +7,10 @@
 use std::collections::HashMap;
 
 use super::*;
-use crate::feed::{FeedChange, FeedCursor, FeedEvent, FeedInfo, FeedOpts, FeedOrigin, Groups, feed_lists};
+use crate::feed::{
+    FEED_SLOT_ALL_VOLUMES, FEED_SLOT_RESET, FEED_SLOT_RESYNCED, FeedChange, FeedCursor, FeedEvent, FeedInfo, FeedOpts,
+    FeedOrigin, FeedSlotInfo, FeedSlotSpec, FeedSlotVolInfo, Groups, feed_lists,
+};
 
 /// The header of an event frame (`TSDB_FEED_WIRE_EVENT`) and FEED_INFO's record (`TSDB_FEED_INFO_REC`).
 const EVENT: usize = 56;
@@ -73,7 +76,160 @@ impl Client {
     where
         F: FnMut(&FeedEvent<'_>) -> ControlFlow<()>,
     {
-        self.run(|c| c.feed_stream(opts, &mut f))
+        self.run(|c| c.feed_stream(None, opts, &mut f))
+    }
+
+    /// Follows the change feed resuming from durable slot `slot` (Protocol 19).
+    pub fn feed_slot<F>(&mut self, slot: &str, opts: &FeedOpts<'_>, mut f: F) -> Result<()>
+    where
+        F: FnMut(&FeedEvent<'_>) -> ControlFlow<()>,
+    {
+        self.run(|c| c.feed_stream(Some(slot), opts, &mut f))
+    }
+
+    /// Advances durable change-feed slot `name` on the given volume cursors (Protocol 19).
+    pub fn feed_advance(&mut self, name: &str, cursors: &[FeedCursor], flags: u32) -> Result<()> {
+        if name.is_empty() || name.len() > 128 || cursors.is_empty() || (flags & !FEED_SLOT_RESYNCED) != 0 {
+            return Err(Error::InvalidArgument("invalid feed_advance arguments".into()));
+        }
+        self.run(|c| {
+            c.wait_inner()?;
+            c.require_v19()?;
+            let pad = (8 - (name.len() % 8)) % 8;
+            c.request(Op::FeedAdvance, |b| {
+                b.u32(flags)
+                    .u16(name.len() as u16)
+                    .u16(0)
+                    .u32(cursors.len() as u32)
+                    .u32(0)
+                    .bytes(name.as_bytes())
+                    .bytes(&[0u8; 8][..pad]);
+                for cur in cursors {
+                    b.bytes(&cur.to_bytes());
+                }
+            })
+        })
+    }
+
+    /// Creates (or with `FEED_SLOT_RESET`, resets) a durable change-feed slot (Protocol 19).
+    pub fn feed_slot_create(&mut self, spec: &FeedSlotSpec<'_>, mut flags: u32) -> Result<Vec<FeedCursor>> {
+        let owner = spec.owner.unwrap_or("");
+        if spec.name.is_empty()
+            || spec.name.len() > 128
+            || owner.len() > 128
+            || (flags & !(FEED_SLOT_ALL_VOLUMES | FEED_SLOT_RESET)) != 0
+        {
+            return Err(Error::InvalidArgument("invalid feed_slot_create spec".into()));
+        }
+        let vols = match spec.volumes {
+            Some([]) if (flags & (FEED_SLOT_ALL_VOLUMES | FEED_SLOT_RESET)) == 0 => {
+                return Err(Error::InvalidArgument("volumes list must not be empty (None is all volumes)".into()));
+            }
+            Some(v) => v,
+            None => {
+                flags |= FEED_SLOT_ALL_VOLUMES;
+                &[]
+            }
+        };
+        self.run(|c| {
+            c.wait_inner()?;
+            c.require_v19()?;
+            let str_len = spec.name.len() + owner.len();
+            let pad = (8 - (str_len % 8)) % 8;
+            c.request(Op::FeedSlotCreate, |b| {
+                b.u32(flags)
+                    .u16(spec.name.len() as u16)
+                    .u16(owner.len() as u16)
+                    .u32(vols.len() as u32)
+                    .u32(0)
+                    .i64(spec.max_age_s)
+                    .u64(spec.max_bytes)
+                    .bytes(spec.name.as_bytes())
+                    .bytes(owner.as_bytes())
+                    .bytes(&[0u8; 8][..pad]);
+                for v in vols {
+                    b.u32(*v);
+                }
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let n = r.u32()? as usize;
+            r.take(4)?;
+            if !r.holds(n, 24, 0) {
+                return Err(Error::Protocol(format!("FEED_SLOT_CREATE reply of {} bytes", c.body.len())));
+            }
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                let raw: [u8; 24] = r.take(24)?.try_into().expect("24 bytes");
+                out.push(FeedCursor::from_bytes(raw));
+            }
+            Ok(out)
+        })
+    }
+
+    /// Drops durable change-feed slot `name` (Protocol 19).
+    pub fn feed_slot_drop(&mut self, name: &str) -> Result<()> {
+        if name.is_empty() || name.len() > 128 {
+            return Err(Error::InvalidArgument("invalid slot name".into()));
+        }
+        self.run(|c| {
+            c.wait_inner()?;
+            c.require_v19()?;
+            c.request(Op::FeedSlotDrop, |b| {
+                b.u16(name.len() as u16).u16(0).bytes(name.as_bytes());
+            })
+        })
+    }
+
+    /// Lists durable change-feed slots visible to this caller (Protocol 19).
+    pub fn feed_slot_list(&mut self) -> Result<Vec<FeedSlotInfo>> {
+        self.run_read(|c| {
+            c.wait_inner()?;
+            c.require_v19()?;
+            c.request(Op::FeedSlotList, |_| {})?;
+            let mut r = Cursor::new(&c.body);
+            let ns = r.u32()? as usize;
+            r.take(4)?;
+            if ns > r.remaining() / 48 {
+                return Err(Error::Protocol(format!("FEED_SLOT_LIST of {} bytes for {ns} slots", c.body.len())));
+            }
+            let mut out = Vec::with_capacity(ns);
+            for _ in 0..ns {
+                let slot_id = r.u64()?;
+                let (state, flags, inv_reason, nv) = (r.u32()?, r.u32()?, r.u32()?, r.u32()? as usize);
+                let (max_age_s, max_bytes) = (r.i64()?, r.u64()?);
+                let (nl, ol) = (r.u16()? as usize, r.u16()? as usize);
+                r.take(4)?;
+                let pad = (8 - ((nl + ol) % 8)) % 8;
+                let name = String::from_utf8_lossy(r.take(nl)?).into_owned();
+                let owner = String::from_utf8_lossy(r.take(ol)?).into_owned();
+                r.take(pad)?;
+                if nv > r.remaining() / 56 {
+                    return Err(Error::Protocol(format!("FEED_SLOT_LIST truncated for {nv} volumes")));
+                }
+                let mut volumes = Vec::with_capacity(nv);
+                for _ in 0..nv {
+                    let (volume, vst, vinv, check) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                    let (feed_id, event, lag_events, lag_ms, held_bytes) =
+                        (r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+                    volumes.push(FeedSlotVolInfo {
+                        volume,
+                        state: vst,
+                        inv_reason: vinv,
+                        check,
+                        feed_id,
+                        event,
+                        lag_events,
+                        lag_ms,
+                        held_bytes,
+                    });
+                }
+                out.push(FeedSlotInfo { name, owner, slot_id, state, flags, inv_reason, max_age_s, max_bytes, volumes });
+            }
+            if r.remaining() != 0 {
+                return Err(Error::Protocol(format!("FEED_SLOT_LIST trailing {} bytes", r.remaining())));
+            }
+            Ok(out)
+        })
     }
 
     /// The change feed of every volume (empty: of a server without volumes): whether it is on, what it keeps and its
@@ -124,9 +280,31 @@ impl Client {
         Ok(())
     }
 
-    fn feed_stream(&mut self, o: &FeedOpts<'_>, f: &mut dyn FnMut(&FeedEvent<'_>) -> ControlFlow<()>) -> Result<()> {
+    fn require_v19(&self) -> Result<()> {
+        if self.server_version() < 19 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        Ok(())
+    }
+
+    fn feed_stream(
+        &mut self,
+        slot: Option<&str>,
+        o: &FeedOpts<'_>,
+        f: &mut dyn FnMut(&FeedEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<()> {
         self.wait_inner()?;
         self.require_v18()?;
+        let slot_bytes = match slot {
+            Some(s) => {
+                if s.is_empty() || s.len() > 128 {
+                    return Err(Error::InvalidArgument("slot name must be 1..128 bytes".into()));
+                }
+                self.require_v19()?;
+                s.as_bytes()
+            }
+            None => b"",
+        };
         let (ids, selectors, volumes) = feed_lists(o)?;
         if ids.len() > MAX_IDS || selectors.len() > MAX_SELECTORS {
             return Err(Error::InvalidArgument(format!(
@@ -139,7 +317,7 @@ impl Client {
             )));
         }
         let b = self.req_begin(Op::FeedSubscribe);
-        for n in [o.from_oldest as usize, volumes.len(), ids.len(), selectors.len(), o.cursors.len(), 0] {
+        for n in [o.from_oldest as usize, volumes.len(), ids.len(), selectors.len(), o.cursors.len(), slot_bytes.len()] {
             b.u32(u32::try_from(n).map_err(|_| Error::InvalidArgument("a list is too long".into()))?);
         }
         for c in o.cursors {
@@ -153,6 +331,9 @@ impl Client {
         }
         for s in selectors {
             b.u8(s.kind()).u8(0).u16(s.text().len() as u16).bytes(s.text().as_bytes());
+        }
+        if !slot_bytes.is_empty() {
+            b.bytes(slot_bytes);
         }
         let id = self.reply_id;
         self.send()?;
@@ -191,7 +372,9 @@ impl State {
     fn decode(&mut self, b: &[u8]) -> Result<Option<FeedEvent<'_>>> {
         let bad = |what: &str| Error::Protocol(format!("feed event of {} bytes: {what}", b.len()));
         let mut r = Cursor::new(b);
-        let (kind, origin, hdr_ty, flags) = (r.u8()?, FeedOrigin::from_code(r.u8()?), r.u8()?, r.u8()?);
+        let (kind, orig_raw, hdr_ty, flags) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?);
+        let origin = FeedOrigin::from_code(orig_raw & 0x0f);
+        let slot_flags = u32::from((orig_raw >> 4) & 0x0f);
         let (volume, check, status) = (r.u32()?, r.u32()?, r.u32()? as i32);
         let (feed_id, event, group_last) = (r.u64()?, r.u64()?, r.u64()?);
         let (commit_ms, series) = (r.i64()?, r.u64()?);
@@ -253,7 +436,16 @@ impl State {
         };
         let cursor = FeedCursor { feed_id, event, check, volume };
         let group_last = self.groups.last(volume, &change, group_last);
-        Ok(Some(FeedEvent { cursor, group_last, commit_ms, series, name, series_flags: u32::from(flags), change }))
+        Ok(Some(FeedEvent {
+            cursor,
+            group_last,
+            commit_ms,
+            series,
+            name,
+            series_flags: u32::from(flags),
+            slot_flags,
+            change,
+        }))
     }
 }
 

@@ -1674,6 +1674,7 @@ static int wal_buffer_pre(eng *db, const uint8_t *rec, size_t rec_len, size_t n,
     *fno0 = db->fno_next;
     db->fno_next += n;
     db->fno_rows_hi = db->fno_next - 1;
+    atomic_store_explicit(&db->feed_data_fno, db->fno_next - 1, memory_order_release);
     db->wal_len += rec_len;
     if (eng_test_mutant == MUT_LEADER_ADMIT_AFTER) /* planted: the refusal comes with the batch already buffered */
         return leader_admit(db, *fno0, (uint32_t)n);
@@ -1723,6 +1724,7 @@ static int wal_buffer(eng *db, const uint32_t *series, uint32_t cs, const int64_
     *fno0 = db->fno_next;
     db->fno_next += n;
     db->fno_rows_hi = db->fno_next - 1;
+    atomic_store_explicit(&db->feed_data_fno, db->fno_next - 1, memory_order_release);
     uint8_t *p = db->wal_buf + db->wal_len;
     for (size_t i = 0; i < n; i++, p += WAL_ROW) {
         uint32_t id = series ? series[i] : cs;
@@ -1803,6 +1805,8 @@ static int wal_markers_locked(eng *db, const wal_mrec *r, size_t n, uint64_t *fn
             if (r[i].body_len)
                 memcpy(h + WAL_HDR + WAL_MARKER_HDR, r[i].body, r[i].body_len);
             db->fno_next += r[i].span;
+            if (r[i].type != MK_FEED_SLOT)
+                atomic_store_explicit(&db->feed_data_fno, db->fno_next - 1, memory_order_release);
             db->wal_len += WAL_HDR + plen;
         }
         lsn = db->fno_next - 1; /* its last position (eng_leader_commit) */

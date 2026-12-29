@@ -4777,6 +4777,9 @@ size_t tsdb_struct_size(int kind)
     case TSDB_STRUCT_FEED_EVENT: return sizeof(tsdb_feed_event);
     case TSDB_STRUCT_FEED_OPTIONS: return sizeof(tsdb_feed_options);
     case TSDB_STRUCT_FEED_INFO: return sizeof(tsdb_feed_info);
+    case TSDB_STRUCT_FEED_SLOT_SPEC: return sizeof(tsdb_feed_slot_spec);
+    case TSDB_STRUCT_FEED_SLOT_VOL_INFO: return sizeof(tsdb_feed_slot_vol_info);
+    case TSDB_STRUCT_FEED_SLOT_INFO: return sizeof(tsdb_feed_slot_info);
     default: return 0;
     }
 }

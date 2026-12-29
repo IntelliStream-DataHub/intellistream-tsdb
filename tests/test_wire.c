@@ -121,6 +121,25 @@ static void build_vectors(void)
     for (int i = 0; i < 2; i++)
         at += tsdb_wire_put_topo_vol(v->buf + at, sizeof v->buf - at, &tv[i]);
     v->len = at;
+
+    v = vec_new("topology-v19");
+    at = 0;
+    at += tsdb_wire_put_topo_head(v->buf + at, sizeof v->buf - at, 0xDEADBEEFULL, 2);
+    for (int i = 0; i < 2; i++)
+        at += tsdb_wire_put_topo_node(v->buf + at, sizeof v->buf - at, &nd[i]);
+    at += tsdb_wire_put_u32(v->buf + at, sizeof v->buf - at, 2);
+    tsdb_topo_vol tv19[2] = {tv[0], tv[1]};
+    tv19[0].young_margin = 2;
+    tv19[0].settled_margin = 2;
+    tv19[0].settled_tier = TSDB_TOPO_TIER_OK;
+    tv19[0].margin_flags = 0;
+    tv19[1].young_margin = 0;
+    tv19[1].settled_margin = -1;
+    tv19[1].settled_tier = TSDB_TOPO_TIER_UNAVAILABLE;
+    tv19[1].margin_flags = TSDB_TOPO_YOUNG_NA;
+    for (int i = 0; i < 2; i++)
+        at += tsdb_wire_put_topo_vol_v(v->buf + at, sizeof v->buf - at, &tv19[i], 19);
+    v->len = at;
 }
 
 static void emit(void)
@@ -220,7 +239,7 @@ static void test_codec(void)
     CHECK(tsdb_wire_get_dropped(v->buf, v->len - 1, &dv, &db) == TSDB_ERR_INVALID);
 
     v = &vecs[5];
-    tsdb_topo_it it;
+    tsdb_topo_it it = {0};
     CHECK(tsdb_wire_topo_open(&it, v->buf, v->len) == 0 && it.gen == 0xDEADBEEFULL && it.nn == 2);
     tsdb_topo_node nd;
     int k = 0, r;
@@ -235,6 +254,24 @@ static void test_codec(void)
                   tv.path_len == 0 && tv.since_ms == 123456789);
         else
             CHECK(tv.path_len == 6 && memcmp(tv.path, "/srv/a", 6) == 0 && tv.domain == 0xffff);
+        k++;
+    }
+    CHECK(r == 0 && k == 2);
+
+    v = &vecs[6];
+    CHECK(tsdb_wire_topo_open_v(&it, v->buf, v->len, 19) == 0 && it.gen == 0xDEADBEEFULL && it.nn == 2);
+    k = 0;
+    while ((r = tsdb_wire_topo_node(&it, &nd)) == 1)
+        k++;
+    CHECK(r == 0 && k == 2 && it.nv == 2);
+    k = 0;
+    while ((r = tsdb_wire_topo_vol(&it, &tv)) == 1) {
+        if (k == 0)
+            CHECK(tv.young_margin == 2 && tv.settled_margin == 2 && tv.settled_tier == TSDB_TOPO_TIER_OK &&
+                  tv.margin_flags == 0);
+        else
+            CHECK(tv.young_margin == 0 && tv.settled_margin == -1 && tv.settled_tier == TSDB_TOPO_TIER_UNAVAILABLE &&
+                  tv.margin_flags == TSDB_TOPO_YOUNG_NA);
         k++;
     }
     CHECK(r == 0 && k == 2);
@@ -277,9 +314,21 @@ static void test_codec(void)
         CHECK(!(ok && r == 0)); /* a cut body is never taken for a whole one */
     }
 
+    for (size_t cut = 0; cut < vecs[6].len; cut++) {
+        tsdb_topo_it t2;
+        int ok = tsdb_wire_topo_open_v(&t2, vecs[6].buf, cut, 19) == 0;
+        while (ok && (r = tsdb_wire_topo_node(&t2, &nd)) == 1)
+            ;
+        if (ok && r < 0)
+            ok = 0;
+        while (ok && (r = tsdb_wire_topo_vol(&t2, &tv)) == 1)
+            ;
+        CHECK(!(ok && r == 0)); /* a cut v19 body is never taken for a whole one */
+    }
+
     /* one-byte mutations: whatever the decoders say, they stay inside the range (run under ASan: make asan) */
     unsigned long seed = (unsigned long)ts_seed("wire mutations", 12345);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         for (size_t at = 0; at < vecs[i].len; at++) {
             for (int rep = 0; rep < 8; rep++) {
                 uint8_t *copy = malloc(vecs[i].len);
@@ -296,7 +345,7 @@ static void test_codec(void)
                     (void)tsdb_wire_get_dropped(copy, vecs[i].len, &dv, &db);
                 else {
                     tsdb_topo_it t3;
-                    if (tsdb_wire_topo_open(&t3, copy, vecs[i].len) == 0) {
+                    if (tsdb_wire_topo_open_v(&t3, copy, vecs[i].len, i == 6 ? 19 : 13) == 0) {
                         while (tsdb_wire_topo_node(&t3, &nd) == 1)
                             ;
                         while (tsdb_wire_topo_vol(&t3, &tv) == 1)
@@ -1182,7 +1231,7 @@ static void script_topology(struct fake *f, int fd)
     uint8_t body[512], op;
     size_t n;
     uint32_t id;
-    struct vec *v = &vecs[5];
+    struct vec *v = &vecs[6];
     while (read_req(fd, &id, &op, body, sizeof body, &n)) {
         note_req(f, id);
         reply(fd, id, 0, v->buf, topo_cut ? v->len - 3 : v->len);
@@ -1204,9 +1253,13 @@ static void test_topology(void)
             if (t && t->nnodes == 2 && t->nvols == 2) {
                 CHECK(t->nodes[0].alive == 1 && t->nodes[0].addr[0] == 0 && t->nodes[1].alive == 0 &&
                       strcmp(t->nodes[1].addr, "10.0.0.2:7070") == 0);
-                CHECK(t->vols[0].role == TSDB_ROLE_OWNER && strcmp(t->vols[0].path, "/srv/a") == 0);
+                CHECK(t->vols[0].role == TSDB_ROLE_OWNER && strcmp(t->vols[0].path, "/srv/a") == 0 &&
+                      t->vols[0].young_margin == 2 && t->vols[0].settled_margin == 2 &&
+                      t->vols[0].settled_tier == TSDB_TOPO_TIER_OK && t->vols[0].margin_flags == 0);
                 CHECK(t->vols[1].health == TSDB_HEALTH_UNAVAILABLE && t->vols[1].reason == TSDB_WHY_NFS_DOWN &&
-                      t->vols[1].owner == 2 && t->vols[1].server == 3);
+                      t->vols[1].owner == 2 && t->vols[1].server == 3 && t->vols[1].young_margin == 0 &&
+                      t->vols[1].settled_margin == -1 && t->vols[1].settled_tier == TSDB_TOPO_TIER_UNAVAILABLE &&
+                      t->vols[1].margin_flags == TSDB_TOPO_YOUNG_NA);
             }
             tsdbc_topology_free(t);
         } else {

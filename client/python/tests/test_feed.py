@@ -351,3 +351,27 @@ def test_without_a_feed(server):
         c.feed(lambda ev: None)
     assert e.value.code == tc.ERR_INVALID
     assert c.feed_info()[0]["on"] is False
+
+
+def test_durable_slots(feed_server):
+    w = tc.Client("127.0.0.1", feed_server.port)
+    s = w.series_create("slot.py", "float64")
+    w.insert_series_values(s, [T0], [1.0])
+
+    c = tc.Client("127.0.0.1", feed_server.port)
+    start = c.feed_slot_create("py-slot", max_age_s=3600, max_bytes=16 << 20)
+    assert len(start) == 1
+    slots = c.feed_slot_list()
+    assert len(slots) == 1 and slots[0]["name"] == "py-slot"
+
+    w.insert_series_values(s, [T0 + 1000], [2.0])
+    (ev1,) = take(c, 1, slot="py-slot")
+    assert ev1.kind == "rows" and ev1.ts == [T0 + 1000] and ev1.slot_flags == 0
+    c.feed_advance("py-slot", [ev1.cursor])
+
+    w.insert_series_values(s, [T0 + 2000], [3.0])
+    (ev2,) = take(c, 1, slot="py-slot")
+    assert ev2.kind == "rows" and ev2.ts == [T0 + 2000]
+
+    c.feed_slot_drop("py-slot")
+    assert c.feed_slot_list() == []

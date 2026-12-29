@@ -101,6 +101,10 @@ const auth_op auth_ops[256] = {
     [TSDB_OP_QUERY_LATEST] = {P_SERIES, W_MULTI, S_LATEST, R_READ, 0}, /* the ids are checked in the handler */
     [TSDB_OP_FEED_SUBSCRIBE] = {P_LOGIN, W_NONE, S_STATUS, 0, 0}, /* R_READ per id and per series, in the handler */
     [TSDB_OP_FEED_INFO] = {P_LOGIN, W_NONE, S_STATUS, 0, 0},      /* positions and sizes per volume, no names */
+    [TSDB_OP_FEED_ADVANCE] = {P_LOGIN, W_NONE, S_STATUS, 0, 0},   /* slot owner or superuser, in the handler */
+    [TSDB_OP_FEED_SLOT_CREATE] = {P_LOGIN, W_NONE, S_STATUS, 0, 0}, /* slot owner or superuser, in the handler */
+    [TSDB_OP_FEED_SLOT_DROP] = {P_LOGIN, W_NONE, S_STATUS, 0, 0}, /* slot owner or superuser, in the handler */
+    [TSDB_OP_FEED_SLOT_LIST] = {P_LOGIN, W_NONE, S_STATUS, 0, 0}, /* filtered by owner unless superuser */
     [TSDB_OP_STATS_SERIES] = {P_SERIES, W_MULTI, S_STATUS, R_READ, 0},   /* every id, in the handler (DENIED per series) */
     [TSDB_OP_STATS_TENANTS] = {P_LOGIN, W_NONE, S_STATUS, 0, 0},         /* each tenant, in the handler (section 4) */
     [TSDB_OP_DELETE_RANGE] = ID0(R_DELETE, S_STATUS),
@@ -1169,6 +1173,40 @@ bool auth_tenant_visible(const auth_conn *a, const char *prefix, size_t len)
 }
 
 bool auth_all(const auth_conn *a, uint8_t need) { return !a->au || enough(a->au->all, need); }
+
+bool auth_may_admin_slot(const auth_conn *a, const char *slot_name, const char *owner)
+{
+    if (!a->au || a->au->superuser)
+        return true;
+    if (auth_is_ext(a) || !slot_name || !slot_name[0])
+        return false;
+    if (!may_create(a->au->u, slot_name, 0))
+        return false;
+    /* owner == NULL: namespace-only probe (e.g. NOTFOUND vs DENIED).
+     * owner != NULL && owner[0] == '\0': an existing ownerless (superuser/CLI) slot, superuser-only. */
+    if (!owner)
+        return true;
+    if (!owner[0])
+        return false;
+    if (strcmp(owner, a->au->u->name) == 0)
+        return true;
+    bool ok = false;
+    pthread_mutex_lock(&auth_mu);
+    const user *target = snap ? snap_find(snap, owner) : NULL;
+    if (target)
+        ok = user_manages(a->au->u, target);
+    pthread_mutex_unlock(&auth_mu);
+    return ok;
+}
+
+bool auth_may_see_slot(const auth_conn *a, const char *slot_name, const char *owner)
+{
+    if (!a->au || a->au->superuser)
+        return true;
+    if (owner && owner[0] && strcmp(owner, a->au->u->name) == 0)
+        return true;
+    return auth_may_admin_slot(a, slot_name, owner);
+}
 
 bool auth_selector_right(const auth_conn *a, uint32_t sel_kind, const char *pat, size_t len, uint8_t need)
 {

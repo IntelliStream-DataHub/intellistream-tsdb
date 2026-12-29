@@ -736,7 +736,7 @@ public final class TsdbClient implements AutoCloseable {
             send();
             int st = frame();
             Topology t = null;
-            if (st == 0 && (t = Topology.decode(in.slice(in.position(), bodyLen))) == null)
+            if (st == 0 && (t = Topology.decode(in.slice(in.position(), bodyLen), serverVersion)) == null)
                 throw lost(Status.ERR_CORRUPT, "TOPOLOGY reply of " + bodyLen + " bytes");
             endReply();
             check(st);
@@ -4186,8 +4186,29 @@ public final class TsdbClient implements AutoCloseable {
      *     {@code --feed-streams}; {@link Status#ERR_INVALID} from a server older than protocol 18
      */
     public void feed(FeedOptions options, FeedConsumer consumer) throws TsdbException {
+        feedSlot(null, options, consumer);
+    }
+
+    /**
+     * Follows the change feed resuming from durable slot {@code slot} (protocol 19; {@code slot == null} is identical
+     * to {@link #feed}).
+     *
+     * @param slot durable slot name, or null
+     * @param options what to follow and from where
+     * @param consumer gets the events
+     * @throws TsdbException on server or protocol error
+     */
+    public void feedSlot(String slot, FeedOptions options, FeedConsumer consumer) throws TsdbException {
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(consumer, "consumer");
+        byte[] slotBytes;
+        if (slot != null) {
+            slotBytes = utf8(slot, "slot");
+            if (slotBytes.length == 0 || slotBytes.length > 128)
+                throw new IllegalArgumentException("slot name must be 1..128 bytes");
+        } else {
+            slotBytes = new byte[0];
+        }
         long[] ids = options.series();
         int[] volumes = options.volumes();
         List<Selector> selectors = options.selectors();
@@ -4196,7 +4217,7 @@ public final class TsdbClient implements AutoCloseable {
             throw new IllegalArgumentException("a subscription takes at most " + Protocol.FEED_MAX_IDS + " ids and "
                     + Protocol.FEED_MAX_SELECTORS + " selectors");
         List<byte[]> texts = new ArrayList<>(selectors.size());
-        long payload = 24 + 24L * cursors.size() + 8L * ids.length + 4L * volumes.length;
+        long payload = 24 + 24L * cursors.size() + 8L * ids.length + 4L * volumes.length + slotBytes.length;
         for (Selector s : selectors) {
             byte[] t = utf8(s.text(), "selector");
             if (s.kind() == Selector.Kind.UNKNOWN || t.length > Protocol.FEED_MAX_PATTERN)
@@ -4207,9 +4228,11 @@ public final class TsdbClient implements AutoCloseable {
         }
         request();
         requireV18("the change feed");
+        if (slotBytes.length > 0)
+            requireV19("durable change-feed slots");
         begin(Protocol.OP_FEED_SUBSCRIBE, payload);
         out.putInt(options.fromOldest() ? 1 : 0).putInt(volumes.length).putInt(ids.length).putInt(selectors.size())
-                .putInt(cursors.size()).putInt(0);
+                .putInt(cursors.size()).putInt(slotBytes.length);
         for (FeedCursor c : cursors)
             c.put(space(FeedCursor.BYTES));
         putLongs(ids, 0, ids.length);
@@ -4220,6 +4243,8 @@ public final class TsdbClient implements AutoCloseable {
             space(4).put((byte) selectors.get(i).code()).put((byte) 0).putShort((short) t.length);
             putBytes(t);
         }
+        if (slotBytes.length > 0)
+            putBytes(slotBytes);
         send();
         feedRead(consumer);
     }
@@ -4271,7 +4296,9 @@ public final class TsdbClient implements AutoCloseable {
         if (left < 0)
             throw lost(Status.ERR_CORRUPT, "feed event of " + bodyLen + " bytes");
         int kind = in.get(p);
-        FeedEvent.Origin origin = FeedEvent.Origin.of(in.get(p + 1) & 0xff);
+        int origRaw = in.get(p + 1) & 0xff;
+        FeedEvent.Origin origin = FeedEvent.Origin.of(origRaw & 0x0f);
+        int slotFlags = (origRaw >>> 4) & 0x0f;
         int flags = in.get(p + 3) & 0xff;
         FeedCursor at = new FeedCursor(in.getLong(p + 16), in.getLong(p + 24), in.getInt(p + 8), in.getInt(p + 4));
         long groupLast = in.getLong(p + 32), commit = in.getLong(p + 40), series = in.getLong(p + 48);
@@ -4339,7 +4366,7 @@ public final class TsdbClient implements AutoCloseable {
             throw lost(Status.ERR_CORRUPT, "a feed event of a series without a name");
         boolean write = k == FeedEvent.Kind.ROWS || k == FeedEvent.Kind.DELETE;
         return new FeedEvent(k, write ? origin : null, at, groupLast, commit, series, name, rows, start, end,
-                k == FeedEvent.Kind.END ? status : 0, series == 0 ? 0 : flags);
+                k == FeedEvent.Kind.END ? status : 0, series == 0 ? 0 : flags, slotFlags);
     }
 
     /**
@@ -4364,6 +4391,167 @@ public final class TsdbClient implements AutoCloseable {
                     l.add(new FeedInfo(in.getInt(r), in.getInt(r + 4) != 0, in.getLong(r + 8), in.getLong(r + 16),
                             in.getLong(r + 24), in.getInt(r + 32), in.getInt(r + 36), in.getLong(r + 40),
                             in.getLong(r + 48), in.getLong(r + 56)));
+            }
+            endReply();
+            check(st);
+            return l;
+        });
+    }
+
+    /**
+     * Creates (or with {@link FeedSlotSpec#RESET}, resets) a durable change-feed slot (protocol 19).
+     *
+     * @param spec slot specification
+     * @param flags {@link FeedSlotSpec#ALL_VOLUMES}, {@link FeedSlotSpec#RESET}
+     * @return initial per-volume cursors
+     * @throws TsdbException on server or protocol error
+     */
+    public List<FeedCursor> feedSlotCreate(FeedSlotSpec spec, int flags) throws TsdbException {
+        Objects.requireNonNull(spec, "spec");
+        byte[] nb = utf8(spec.name(), "slot name");
+        byte[] ob = spec.owner() == null ? new byte[0] : utf8(spec.owner(), "slot owner");
+        if (nb.length == 0 || nb.length > 128 || ob.length > 128)
+            throw new IllegalArgumentException("invalid slot name or owner length");
+        int[] vols = spec.volumes();
+        int f = flags;
+        if (vols == null || vols.length == 0) {
+            vols = new int[0];
+            f |= FeedSlotSpec.ALL_VOLUMES;
+        }
+        int pad = (8 - ((nb.length + ob.length) % 8)) % 8;
+        long payload = 32L + nb.length + ob.length + pad + 4L * vols.length;
+        request();
+        requireV19("durable change-feed slots");
+        begin(Protocol.OP_FEED_SLOT_CREATE, payload);
+        out.putInt(f).putShort((short) nb.length).putShort((short) ob.length)
+                .putInt(vols.length).putInt(0).putLong(spec.maxAgeS()).putLong(spec.maxBytes());
+        putBytes(nb);
+        if (ob.length > 0)
+            putBytes(ob);
+        if (pad > 0)
+            putBytes(new byte[pad]);
+        for (int v : vols)
+            space(Integer.BYTES).putInt(v);
+        send();
+        int st = frame();
+        List<FeedCursor> l = new ArrayList<>();
+        if (st == Status.OK) {
+            int p = in.position(), n = bodyLen >= 8 ? in.getInt(p) : -1;
+            if (n < 0 || bodyLen != 8 + (long) n * FeedCursor.BYTES)
+                throw lost(Status.ERR_CORRUPT, "FEED_SLOT_CREATE reply of " + bodyLen + " bytes");
+            for (int i = 0, r = p + 8; i < n; i++, r += FeedCursor.BYTES)
+                l.add(new FeedCursor(in.getLong(r), in.getLong(r + 8), in.getInt(r + 16), in.getInt(r + 20)));
+        }
+        endReply();
+        check(st);
+        return l;
+    }
+
+    /**
+     * Advances durable change-feed slot {@code name} on {@code cursors} (protocol 19).
+     *
+     * @param name slot name
+     * @param cursors per-volume cursors to advance to
+     * @param flags 0 or {@link FeedSlotSpec#RESYNCED}
+     * @throws TsdbException on server or protocol error
+     */
+    public void feedAdvance(String name, List<FeedCursor> cursors, int flags) throws TsdbException {
+        Objects.requireNonNull(name, "name");
+        Objects.requireNonNull(cursors, "cursors");
+        byte[] nb = utf8(name, "slot name");
+        if (nb.length == 0 || nb.length > 128 || cursors.isEmpty())
+            throw new IllegalArgumentException("invalid feedAdvance arguments");
+        int pad = (8 - (nb.length % 8)) % 8;
+        long payload = 16L + nb.length + pad + (long) cursors.size() * FeedCursor.BYTES;
+        request();
+        requireV19("durable change-feed slots");
+        begin(Protocol.OP_FEED_ADVANCE, payload);
+        out.putInt(flags).putShort((short) nb.length).putShort((short) 0).putInt(cursors.size()).putInt(0);
+        putBytes(nb);
+        if (pad > 0)
+            putBytes(new byte[pad]);
+        for (FeedCursor c : cursors)
+            c.put(space(FeedCursor.BYTES));
+        send();
+        int st = frame();
+        endReply();
+        check(st);
+    }
+
+    /**
+     * Drops durable change-feed slot {@code name} (protocol 19).
+     *
+     * @param name slot name
+     * @throws TsdbException on server or protocol error
+     */
+    public void feedSlotDrop(String name) throws TsdbException {
+        Objects.requireNonNull(name, "name");
+        byte[] nb = utf8(name, "slot name");
+        if (nb.length == 0 || nb.length > 128)
+            throw new IllegalArgumentException("invalid slot name");
+        request();
+        requireV19("durable change-feed slots");
+        begin(Protocol.OP_FEED_SLOT_DROP, 4L + nb.length);
+        out.putShort((short) nb.length).putShort((short) 0);
+        putBytes(nb);
+        send();
+        int st = frame();
+        endReply();
+        check(st);
+    }
+
+    /**
+     * Lists durable change-feed slots visible to this caller (protocol 19).
+     *
+     * @return list of slots
+     * @throws TsdbException on server or protocol error
+     */
+    public List<FeedSlotInfo> feedSlotList() throws TsdbException {
+        return readWithReconnect(() -> {
+            request();
+            requireV19("durable change-feed slots");
+            begin(Protocol.OP_FEED_SLOT_LIST, 0);
+            send();
+            int st = frame();
+            List<FeedSlotInfo> l = new ArrayList<>();
+            if (st == Status.OK) {
+                int p = in.position(), end = p + bodyLen;
+                if (bodyLen < 8)
+                    throw lost(Status.ERR_CORRUPT, "FEED_SLOT_LIST reply of " + bodyLen + " bytes");
+                int ns = in.getInt(p);
+                if (ns < 0)
+                    throw lost(Status.ERR_CORRUPT, "FEED_SLOT_LIST negative count " + ns);
+                int at = p + 8;
+                for (int i = 0; i < ns; i++) {
+                    if (end - at < Protocol.FEED_SLOT_LIST_HDR)
+                        throw lost(Status.ERR_CORRUPT, "FEED_SLOT_LIST truncated");
+                    long slotId = in.getLong(at);
+                    int state = in.getInt(at + 8), flags = in.getInt(at + 12), invReason = in.getInt(at + 16),
+                            nv = in.getInt(at + 20);
+                    long maxAgeS = in.getLong(at + 24), maxBytes = in.getLong(at + 32);
+                    int nl = in.getShort(at + 40) & 0xffff, ol = in.getShort(at + 42) & 0xffff;
+                    at += Protocol.FEED_SLOT_LIST_HDR;
+                    int pad = (8 - ((nl + ol) % 8)) % 8;
+                    if (nl == 0 || nl > 128 || ol > 128 || nv < 0
+                            || end - at < (long) nl + ol + pad + (long) nv * Protocol.FEED_SLOT_VOL_REC)
+                        throw lost(Status.ERR_CORRUPT, "FEED_SLOT_LIST entry malformed");
+                    byte[] nb = new byte[nl], ob = new byte[ol];
+                    in.position(at);
+                    in.get(nb);
+                    in.get(ob);
+                    at += nl + ol + pad;
+                    List<FeedSlotInfo.VolInfo> vols = new ArrayList<>(nv);
+                    for (int k = 0; k < nv; k++, at += Protocol.FEED_SLOT_VOL_REC) {
+                        vols.add(new FeedSlotInfo.VolInfo(in.getInt(at), in.getInt(at + 4), in.getInt(at + 8),
+                                in.getInt(at + 12), in.getLong(at + 16), in.getLong(at + 24), in.getLong(at + 32),
+                                in.getLong(at + 40), in.getLong(at + 48)));
+                    }
+                    l.add(new FeedSlotInfo(new String(nb, StandardCharsets.UTF_8),
+                            new String(ob, StandardCharsets.UTF_8), slotId, state, flags, invReason, maxAgeS,
+                            maxBytes, List.copyOf(vols)));
+                }
+                if (at != end)
+                    throw lost(Status.ERR_CORRUPT, "FEED_SLOT_LIST trailing bytes");
             }
             endReply();
             check(st);
@@ -4468,6 +4656,11 @@ public final class TsdbClient implements AutoCloseable {
     private void requireV18(String what) throws TsdbException {
         if (serverVersion < 18)
             throw new TsdbException(Status.ERR_INVALID, what + " requires protocol 18, server speaks " + serverVersion, null);
+    }
+
+    private void requireV19(String what) throws TsdbException {
+        if (serverVersion < 19)
+            throw new TsdbException(Status.ERR_INVALID, what + " requires protocol 19, server speaks " + serverVersion, null);
     }
 
     private static void validateLossy(LossyConfig cfg) throws TsdbException {

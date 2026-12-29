@@ -574,6 +574,7 @@ fn handle_vol_mock(sock: &mut TcpStream, own_vol: u16, addr_a: &str, addr_b: &st
                     p.extend_from_slice(&(a.len() as u16).to_le_bytes());
                     p.extend_from_slice(a.as_bytes());
                     p.extend_from_slice(&0u16.to_le_bytes()); // path
+                    p.extend_from_slice(&[0, 0, 0, 0, 0, 1]); // v19 margin trailer
                 }
                 if send_reply(sock, id, 0, &p).is_err() {
                     return;
@@ -744,6 +745,7 @@ fn handle_fake_node(sock: &mut TcpStream, vol: u16, fake_addr: &str, real_addr: 
                 p.extend_from_slice(&(owner_addr.len() as u16).to_le_bytes());
                 p.extend_from_slice(owner_addr.as_bytes());
                 p.extend_from_slice(&0u16.to_le_bytes()); // path len
+                p.extend_from_slice(&[0, 0, 0, 0, 0, 1]); // v19 margin trailer
                 if send_reply(sock, id, 0, &p).is_err() {
                     return;
                 }
@@ -858,6 +860,7 @@ fn cluster_topology_hash_generation_and_reconnect_policy() {
                                     p.extend_from_slice(&(owner.len() as u16).to_le_bytes());
                                     p.extend_from_slice(owner.as_bytes());
                                     p.extend_from_slice(&0u16.to_le_bytes());
+                                    p.extend_from_slice(&[0, 0, 0, 0, 0, 1]); // v19 margin trailer
                                     if send_reply(&mut sock, id, 0, &p).is_err() {
                                         return;
                                     }

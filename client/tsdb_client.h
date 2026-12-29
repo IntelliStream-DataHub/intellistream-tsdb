@@ -220,6 +220,11 @@ typedef struct tsdbc_vol {
     uint16_t server;
     char addr[TSDB_ADDR_MAX + 1]; /* that member's client address; empty: the node that answered */
     char *path; /* the volume's directory; empty unless the user is a superuser */
+    /* Protocol >= 19 redundancy margins (0 / TSDB_TOPO_YOUNG_NA from servers below 19): */
+    int16_t young_margin;
+    int16_t settled_margin;
+    uint8_t settled_tier; /* TSDB_TOPO_TIER_* */
+    uint8_t margin_flags; /* TSDB_TOPO_YOUNG_NA */
 } tsdbc_vol;
 typedef struct tsdbc_topology {
     uint64_t gen;
@@ -430,8 +435,17 @@ void tsdbc_series_results_free(tsdb_series_result *r, size_t n);
  * must be well above 5 s. */
 typedef int (*tsdbc_feed_fn)(void *ctx, const tsdb_feed_event *ev);
 int tsdbc_feed(tsdbc *c, const tsdb_feed_opts *opts, tsdbc_feed_fn fn, void *ctx);
+/* Like tsdbc_feed, resuming from durable slot `slot` (Protocol 19; slot == NULL is identical to tsdbc_feed). */
+int tsdbc_feed_slot(tsdbc *c, const char *slot, const tsdb_feed_opts *opts, tsdbc_feed_fn fn, void *ctx);
 /* The feed of every volume, into out[0 .. cap): *n is how many the database has. Protocol 18. */
 int tsdbc_feed_info(tsdbc *c, tsdb_feed_info *out, uint32_t *volumes, size_t cap, size_t *n);
+/* Durable change-feed slot operations (Protocol 19). */
+int tsdbc_feed_advance(tsdbc *c, const char *name, const tsdb_feed_cursor *cursors, size_t n, uint32_t flags);
+int tsdbc_feed_slot_create(tsdbc *c, const tsdb_feed_slot_spec *spec, uint32_t flags, tsdb_feed_cursor *start,
+                           size_t cap, size_t *nout);
+int tsdbc_feed_slot_drop(tsdbc *c, const char *name);
+int tsdbc_feed_slot_list(tsdbc *c, tsdb_feed_slot_info **out, size_t *nout);
+void tsdbc_feed_slot_list_free(tsdb_feed_slot_info *list, size_t n);
 
 /* The newest value of each series, as tsdb_latest (tsdb.h; out[i] for ids[i], n up to 1 << 20, opts NULL: no bound,
  * the newest non-null value). Needs a server that speaks protocol 14: against an older one the call fails with

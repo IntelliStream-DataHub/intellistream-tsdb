@@ -9,6 +9,8 @@ import ai.intellistream.tsdb.FeedCursor;
 import ai.intellistream.tsdb.FeedEvent;
 import ai.intellistream.tsdb.FeedInfo;
 import ai.intellistream.tsdb.FeedOptions;
+import ai.intellistream.tsdb.FeedSlotInfo;
+import ai.intellistream.tsdb.FeedSlotSpec;
 import ai.intellistream.tsdb.FirstLastBucket;
 import ai.intellistream.tsdb.Group;
 import ai.intellistream.tsdb.Latest;
@@ -4176,8 +4178,26 @@ public final class EmbeddedDb implements AutoCloseable {
      *     ended ({@link Status#ERR_INVALID}: the feed is off, see {@link #feedEnable})
      */
     public void feed(FeedOptions options, FeedConsumer consumer) throws TsdbException {
+        feedSlot(null, options, consumer);
+    }
+
+    /**
+     * Follows the change feed resuming from durable slot {@code slot} ({@code slot == null} is identical to
+     * {@link #feed}).
+     *
+     * @param slot durable slot name, or null
+     * @param options what to follow and from where
+     * @param consumer gets the events
+     * @throws TsdbException on error
+     */
+    public void feedSlot(String slot, FeedOptions options, FeedConsumer consumer) throws TsdbException {
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(consumer, "consumer");
+        if (slot != null) {
+            if (slot.isEmpty())
+                throw new IllegalArgumentException("slot name must not be empty");
+            checkCString(slot, "slot");
+        }
         for (Selector s : options.selectors()) {
             if (s.kind() == Selector.Kind.UNKNOWN)
                 throw new IllegalArgumentException("selector " + s + " is of an unknown kind");
@@ -4194,7 +4214,10 @@ public final class EmbeddedDb implements AutoCloseable {
                 MemorySegment out = a.allocate(PTR);
                 int rc;
                 try {
-                    rc = (int) Native.FEED_OPEN.invokeExact(d, feedOpts(a, options), out);
+                    if (slot != null && !slot.isEmpty())
+                        rc = (int) Native.FEED_OPEN_SLOT.invokeExact(d, a.allocateFrom(slot), feedOpts(a, options), out);
+                    else
+                        rc = (int) Native.FEED_OPEN.invokeExact(d, feedOpts(a, options), out);
                 } catch (Throwable t) {
                     throw rethrow(t);
                 }
@@ -4299,7 +4322,14 @@ public final class EmbeddedDb implements AutoCloseable {
             long end = writes.getOrDefault(c.volume(), c.event());
             if (Long.compareUnsigned(end, c.event()) < 0)
                 end = c.event();
-            if (!consumer.accept(new FeedEvent(FeedEvent.Kind.POSITION, null, c, end, 0, 0, null, null, 0, 0, 0, 0)))
+            int slotFlags;
+            try {
+                slotFlags = (int) Native.FEED_VOLUME_FLAGS.invokeExact(f, c.volume());
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            if (!consumer.accept(new FeedEvent(FeedEvent.Kind.POSITION, null, c, end, 0, 0, null, null, 0, 0, 0, 0,
+                    slotFlags)))
                 return false;
         }
         return true;
@@ -4373,7 +4403,172 @@ public final class EmbeddedDb implements AutoCloseable {
                 evInt(ev, "volume"));
         return new FeedEvent(kind, origin, at, evLong(ev, "group_last"), evLong(ev, "commit_ms"),
                 evLong(ev, "series"), Native.string(ev.get(PTR, Native.offset(Native.FEED_EVENT, "name"))), rows,
-                start, end, status, evInt(ev, "series_flags"));
+                start, end, status, evInt(ev, "series_flags"), evInt(ev, "reserved"));
+    }
+
+    /** Creates (or with {@link FeedSlotSpec#RESET}, resets) a durable change-feed slot (F4). */
+    public List<FeedCursor> feedSlotCreate(FeedSlotSpec spec, int flags) throws TsdbException {
+        Objects.requireNonNull(spec, "spec");
+        checkCString(spec.name(), "slot name");
+        if (spec.owner() != null)
+            checkCString(spec.owner(), "slot owner");
+        MemorySegment d = enter();
+        try (Arena a = Arena.ofConfined()) {
+            int[] vols = spec.volumes();
+            int f = flags;
+            if (vols == null || vols.length == 0) {
+                vols = new int[0];
+                f |= FeedSlotSpec.ALL_VOLUMES;
+            }
+            MemorySegment sp = a.allocate(Native.FEED_SLOT_SPEC);
+            sp.fill((byte) 0);
+            sp.set(PTR, Native.offset(Native.FEED_SLOT_SPEC, "name"), a.allocateFrom(spec.name()));
+            if (spec.owner() != null && !spec.owner().isEmpty())
+                sp.set(PTR, Native.offset(Native.FEED_SLOT_SPEC, "owner"), a.allocateFrom(spec.owner()));
+            if (vols.length > 0) {
+                MemorySegment va = a.allocate(JAVA_INT, vols.length);
+                for (int i = 0; i < vols.length; i++)
+                    va.setAtIndex(JAVA_INT, i, vols[i]);
+                sp.set(PTR, Native.offset(Native.FEED_SLOT_SPEC, "volumes"), va);
+                sp.set(SIZE_T, Native.offset(Native.FEED_SLOT_SPEC, "nvolumes"), vols.length);
+            }
+            sp.set(JAVA_LONG, Native.offset(Native.FEED_SLOT_SPEC, "max_age_s"), spec.maxAgeS());
+            sp.set(JAVA_LONG, Native.offset(Native.FEED_SLOT_SPEC, "max_bytes"), spec.maxBytes());
+            int cap = Math.max(1, volumeCountOf(d));
+            MemorySegment cur = a.allocate(Native.FEED_CURSOR, cap);
+            MemorySegment nout = a.allocate(SIZE_T);
+            int rc;
+            try {
+                rc = (int) Native.FEED_SLOT_CREATE.invokeExact(d, sp, f, cur, (long) cap, nout);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "feed slot create");
+            long n = Math.min(cap, nout.get(SIZE_T, 0));
+            List<FeedCursor> out = new ArrayList<>((int) n);
+            for (long i = 0, at = 0; i < n; i++, at += Native.FEED_CURSOR.byteSize())
+                out.add(new FeedCursor(cur.get(JAVA_LONG, at + Native.offset(Native.FEED_CURSOR, "feed_id")),
+                        cur.get(JAVA_LONG, at + Native.offset(Native.FEED_CURSOR, "event")),
+                        cur.get(JAVA_INT, at + Native.offset(Native.FEED_CURSOR, "check")),
+                        cur.get(JAVA_INT, at + Native.offset(Native.FEED_CURSOR, "volume"))));
+            return out;
+        } finally {
+            exit();
+        }
+    }
+
+    /** Advances durable change-feed slot {@code name} on {@code cursors} (F4). */
+    public void feedAdvance(String name, List<FeedCursor> cursors, int flags) throws TsdbException {
+        Objects.requireNonNull(name, "name");
+        Objects.requireNonNull(cursors, "cursors");
+        checkCString(name, "slot name");
+        MemorySegment d = enter();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment cur = a.allocate(Native.FEED_CURSOR, Math.max(1, cursors.size()));
+            long sz = Native.FEED_CURSOR.byteSize();
+            for (int i = 0; i < cursors.size(); i++) {
+                FeedCursor c = cursors.get(i);
+                long at = i * sz;
+                cur.set(JAVA_LONG, at + Native.offset(Native.FEED_CURSOR, "feed_id"), c.feedId());
+                cur.set(JAVA_LONG, at + Native.offset(Native.FEED_CURSOR, "event"), c.event());
+                cur.set(JAVA_INT, at + Native.offset(Native.FEED_CURSOR, "check"), c.check());
+                cur.set(JAVA_INT, at + Native.offset(Native.FEED_CURSOR, "volume"), c.volume());
+            }
+            int rc;
+            try {
+                rc = (int) Native.FEED_SLOT_ADVANCE.invokeExact(d, a.allocateFrom(name), cur, (long) cursors.size(), flags);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "feed slot advance");
+        } finally {
+            exit();
+        }
+    }
+
+    /** Drops durable change-feed slot {@code name} (F4). */
+    public void feedSlotDrop(String name) throws TsdbException {
+        Objects.requireNonNull(name, "name");
+        checkCString(name, "slot name");
+        MemorySegment d = enter();
+        try (Arena a = Arena.ofConfined()) {
+            int rc;
+            try {
+                rc = (int) Native.FEED_SLOT_DROP.invokeExact(d, a.allocateFrom(name));
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "feed slot drop");
+        } finally {
+            exit();
+        }
+    }
+
+    /** Lists all durable change-feed slots (F4). */
+    public List<FeedSlotInfo> feedSlotList() throws TsdbException {
+        MemorySegment d = enter();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment outPtr = a.allocate(PTR);
+            MemorySegment nout = a.allocate(SIZE_T);
+            int rc;
+            try {
+                rc = (int) Native.FEED_SLOT_LIST.invokeExact(d, outPtr, nout);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "feed slot list");
+            long n = nout.get(SIZE_T, 0);
+            MemorySegment listPtr = outPtr.get(PTR, 0);
+            if (n == 0 || listPtr.equals(MemorySegment.NULL))
+                return List.of();
+            try {
+                long ssz = Native.FEED_SLOT_INFO.byteSize();
+                long vsz = Native.FEED_SLOT_VOL_INFO.byteSize();
+                MemorySegment arr = listPtr.reinterpret(n * ssz);
+                List<FeedSlotInfo> res = new ArrayList<>((int) n);
+                for (long i = 0; i < n; i++) {
+                    long at = i * ssz;
+                    String name = arr.getString(at + Native.offset(Native.FEED_SLOT_INFO, "name"));
+                    String owner = arr.getString(at + Native.offset(Native.FEED_SLOT_INFO, "owner"));
+                    long slotId = arr.get(JAVA_LONG, at + Native.offset(Native.FEED_SLOT_INFO, "slot_id"));
+                    int state = arr.get(JAVA_INT, at + Native.offset(Native.FEED_SLOT_INFO, "state"));
+                    int flags = arr.get(JAVA_INT, at + Native.offset(Native.FEED_SLOT_INFO, "flags"));
+                    int inv = arr.get(JAVA_INT, at + Native.offset(Native.FEED_SLOT_INFO, "inv_reason"));
+                    long maxAge = arr.get(JAVA_LONG, at + Native.offset(Native.FEED_SLOT_INFO, "max_age_s"));
+                    long maxBytes = arr.get(JAVA_LONG, at + Native.offset(Native.FEED_SLOT_INFO, "max_bytes"));
+                    long nv = arr.get(SIZE_T, at + Native.offset(Native.FEED_SLOT_INFO, "nvols"));
+                    MemorySegment vptr = arr.get(PTR, at + Native.offset(Native.FEED_SLOT_INFO, "vols"));
+                    List<FeedSlotInfo.VolInfo> vols = new ArrayList<>((int) nv);
+                    if (nv > 0 && !vptr.equals(MemorySegment.NULL)) {
+                        MemorySegment varr = vptr.reinterpret(nv * vsz);
+                        for (long k = 0; k < nv; k++) {
+                            long vat = k * vsz;
+                            vols.add(new FeedSlotInfo.VolInfo(
+                                    varr.get(JAVA_INT, vat + Native.offset(Native.FEED_SLOT_VOL_INFO, "volume")),
+                                    varr.get(JAVA_INT, vat + Native.offset(Native.FEED_SLOT_VOL_INFO, "state")),
+                                    varr.get(JAVA_INT, vat + Native.offset(Native.FEED_SLOT_VOL_INFO, "inv_reason")),
+                                    varr.get(JAVA_INT, vat + Native.offset(Native.FEED_SLOT_VOL_INFO, "check")),
+                                    varr.get(JAVA_LONG, vat + Native.offset(Native.FEED_SLOT_VOL_INFO, "feed_id")),
+                                    varr.get(JAVA_LONG, vat + Native.offset(Native.FEED_SLOT_VOL_INFO, "event")),
+                                    varr.get(JAVA_LONG, vat + Native.offset(Native.FEED_SLOT_VOL_INFO, "lag_events")),
+                                    varr.get(JAVA_LONG, vat + Native.offset(Native.FEED_SLOT_VOL_INFO, "lag_ms")),
+                                    varr.get(JAVA_LONG, vat + Native.offset(Native.FEED_SLOT_VOL_INFO, "held_bytes"))));
+                        }
+                    }
+                    res.add(new FeedSlotInfo(name, owner, slotId, state, flags, inv, maxAge, maxBytes,
+                            List.copyOf(vols)));
+                }
+                return res;
+            } finally {
+                try {
+                    Native.FEED_SLOT_LIST_FREE.invokeExact(listPtr, n);
+                } catch (Throwable t) {
+                    throw rethrow(t);
+                }
+            }
+        } finally {
+            exit();
+        }
     }
 
     private static ValuePoints feedRows(MemorySegment ev) {

@@ -707,6 +707,134 @@ static void test_cap(tsdbc *w)
     tsdbc_close(c);
 }
 
+/* Helper for checking RESYNCING flag in wire origin byte (on POS or ROWS) */
+static int check_resync_pos(void *ctx, const tsdb_feed_event *ev)
+{
+    uint32_t *seen = ctx;
+    if (ev->kind == TSDB_FEED_POS) {
+        *seen = ev->reserved;
+        return 1;
+    }
+    return 0;
+}
+
+static int check_resync_flag(void *ctx, const tsdb_feed_event *ev)
+{
+    uint32_t *seen = ctx;
+    if (ev->kind == TSDB_FEED_ROWS) {
+        *seen = ev->reserved;
+        return 1;
+    }
+    return 0;
+}
+
+/* Durable slots over TCP (Protocol 19): F23 tenant-admin & owner auth isolation, subscribe via slot, advance,
+ * wire RESYNCING flag, list, drop. */
+static void test_slots(tsdbc *root)
+{
+    printf("  durable slots: create, subscribe, advance, list, auth isolation, drop\n");
+    OK(tsdbc_user_create(root, "acme_admin", "pw_adm", 0, 0));
+    OK(tsdbc_grant(root, "acme_admin", TSDB_SEL_PREFIX, "acme/", TSDB_RIGHT_ADMIN));
+    OK(tsdbc_user_create(root, "acme/slot_a", "pw_a", 0, 0));
+    OK(tsdbc_user_create(root, "slot_b", "pw_b", 0, 0));
+    OK(tsdbc_grant(root, "acme/slot_a", TSDB_SEL_PREFIX, "acme/", TSDB_RIGHT_READ));
+    OK(tsdbc_grant(root, "slot_b", TSDB_SEL_ALL, "", TSDB_RIGHT_READ));
+
+    tsdbc *cadm = login_as("acme_admin", "pw_adm");
+    tsdbc *ca = login_as("acme/slot_a", "pw_a");
+    tsdbc *cb = login_as("slot_b", "pw_b");
+
+    /* F23: plain user without R_ADMIN cannot create any slot */
+    tsdb_feed_slot_spec plain_sp = {.name = "s-plain", .max_age_s = 3600, .max_bytes = 16ull << 20};
+    CHECK(tsdbc_feed_slot_create(cb, &plain_sp, TSDB_FEED_SLOT_ALL_VOLUMES, NULL, 0, NULL) == TSDB_ERR_DENIED);
+
+    /* F23: tenant admin cannot create slot outside its admin prefix or for an unmanaged owner */
+    tsdb_feed_slot_spec bad_pfx = {.name = "other/s", .owner = "acme/slot_a", .max_age_s = 3600, .max_bytes = 16ull << 20};
+    CHECK(tsdbc_feed_slot_create(cadm, &bad_pfx, TSDB_FEED_SLOT_ALL_VOLUMES, NULL, 0, NULL) == TSDB_ERR_DENIED);
+    tsdb_feed_slot_spec bad_owner = {.name = "acme/s-bad", .owner = "slot_b", .max_age_s = 3600, .max_bytes = 16ull << 20};
+    CHECK(tsdbc_feed_slot_create(cadm, &bad_owner, TSDB_FEED_SLOT_ALL_VOLUMES, NULL, 0, NULL) == TSDB_ERR_DENIED);
+
+    /* F23: tenant admin creates slot under its prefix for a managed user */
+    tsdb_feed_slot_spec sp = {.name = "acme/s-a", .owner = "acme/slot_a", .max_age_s = 3600, .max_bytes = 16ull << 20};
+    tsdb_feed_cursor start[4];
+    size_t nstart = 0;
+    OK(tsdbc_feed_slot_create(cadm, &sp, TSDB_FEED_SLOT_ALL_VOLUMES, start, 4, &nstart));
+    CHECK(nstart == 1 && start[0].volume == 0 && start[0].event > 0);
+
+    /* Another user cannot see, advance, subscribe to, or drop acme/s-a (nor probe nonexistent slots with NOTFOUND) */
+    tsdb_feed_slot_info *list = NULL;
+    size_t nlist = 0;
+    OK(tsdbc_feed_slot_list(cb, &list, &nlist));
+    CHECK(nlist == 0);
+    tsdbc_feed_slot_list_free(list, nlist);
+    CHECK(tsdbc_feed_advance(cb, "acme/s-a", start, 1, 0) == TSDB_ERR_DENIED);
+    CHECK(tsdbc_feed_slot(cb, "acme/s-a", NULL, stop_at_once, NULL) == TSDB_ERR_DENIED);
+    CHECK(tsdbc_feed_slot_drop(cb, "acme/s-a") == TSDB_ERR_DENIED);
+    CHECK(tsdbc_feed_slot_drop(cb, "nonexistent-slot") == TSDB_ERR_DENIED);
+
+    /* Owner, managing tenant admin, and superuser all see it */
+    OK(tsdbc_feed_slot_list(ca, &list, &nlist));
+    CHECK(nlist == 1 && strcmp(list[0].name, "acme/s-a") == 0 && strcmp(list[0].owner, "acme/slot_a") == 0);
+    tsdbc_feed_slot_list_free(list, nlist);
+    OK(tsdbc_feed_slot_list(cadm, &list, &nlist));
+    CHECK(nlist == 1 && strcmp(list[0].name, "acme/s-a") == 0);
+    tsdbc_feed_slot_list_free(list, nlist);
+    OK(tsdbc_feed_slot_list(root, &list, &nlist));
+    CHECK(nlist == 1 && strcmp(list[0].name, "acme/s-a") == 0);
+    tsdbc_feed_slot_list_free(list, nlist);
+
+    /* Write a row, subscribe via slot as owner, read it, advance slot, subscribe again and verify no duplicate */
+    put_row(root, ids[0], 301);
+    events l = {.stop_at = 1};
+    CHECK(tsdbc_feed_slot(ca, "acme/s-a", NULL, take, &l) == TSDB_ERR_STOPPED && l.n == 1 &&
+          l.e[0].kind == TSDB_FEED_ROWS && l.e[0].n == 1 && strcmp(l.e[0].name, "acme/s0") == 0);
+    tsdb_feed_cursor adv = l.e[0].at;
+    free(l.e);
+    OK(tsdbc_feed_advance(ca, "acme/s-a", &adv, 1, 0));
+
+    put_row(root, ids[0], 302);
+    l = (events){.stop_at = 1};
+    CHECK(tsdbc_feed_slot(ca, "acme/s-a", NULL, take, &l) == TSDB_ERR_STOPPED && l.n == 1 &&
+          l.e[0].kind == TSDB_FEED_ROWS && l.e[0].n == 1 && l.e[0].at.event > adv.event);
+    free(l.e);
+
+    /* Reset via tenant admin -> quiet POS frame AND subsequent ROWS carry TSDB_FEED_EV_SLOT_RESYNCING */
+    OK(tsdbc_feed_slot_create(cadm, &sp, TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_RESET, start, 4, &nstart));
+    uint32_t pos_flags = 0;
+    CHECK(tsdbc_feed_slot(ca, "acme/s-a", NULL, check_resync_pos, &pos_flags) == TSDB_ERR_STOPPED);
+    CHECK((pos_flags & TSDB_FEED_EV_SLOT_RESYNCING) != 0);
+    put_row(root, ids[0], 303);
+    uint32_t wire_flags = 0;
+    CHECK(tsdbc_feed_slot(ca, "acme/s-a", NULL, check_resync_flag, &wire_flags) == TSDB_ERR_STOPPED);
+    CHECK((wire_flags & TSDB_FEED_EV_SLOT_RESYNCING) != 0);
+    OK(tsdbc_feed_advance(ca, "acme/s-a", start, 1, TSDB_FEED_SLOT_RESYNCED));
+
+    /* F23: ownerless superuser slot under acme/ cannot be listed, reset, or dropped by tenant admin */
+    tsdb_feed_slot_spec su_sp = {.name = "acme/su-only", .max_age_s = 3600, .max_bytes = 16ull << 20};
+    OK(tsdbc_feed_slot_create(root, &su_sp, TSDB_FEED_SLOT_ALL_VOLUMES, NULL, 0, NULL));
+    OK(tsdbc_feed_slot_list(cadm, &list, &nlist));
+    CHECK(nlist == 1 && strcmp(list[0].name, "acme/s-a") == 0);
+    tsdbc_feed_slot_list_free(list, nlist);
+    CHECK(tsdbc_feed_slot_create(cadm, &su_sp, TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_RESET, NULL, 0, NULL) ==
+          TSDB_ERR_DENIED);
+    CHECK(tsdbc_feed_slot_drop(cadm, "acme/su-only") == TSDB_ERR_DENIED);
+    OK(tsdbc_feed_slot_drop(root, "acme/su-only"));
+
+    /* Empty slot name rejected (not silently downgraded to unslotted feed) */
+    CHECK(tsdbc_feed_slot(ca, "", NULL, stop_at_once, NULL) == TSDB_ERR_INVALID);
+
+    /* Owner drops slot */
+    OK(tsdbc_feed_slot_drop(ca, "acme/s-a"));
+    CHECK(tsdbc_feed_slot_drop(root, "acme/s-a") == TSDB_ERR_NOTFOUND);
+
+    tsdbc_close(cadm);
+    tsdbc_close(ca);
+    tsdbc_close(cb);
+    OK(tsdbc_user_drop(root, "acme_admin"));
+    OK(tsdbc_user_drop(root, "acme/slot_a"));
+    OK(tsdbc_user_drop(root, "slot_b"));
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -786,6 +914,7 @@ int main(int argc, char **argv)
     }
     test_live(c);
     test_rights(c);
+    test_slots(c);
     test_cap(c);
 
     printf("  a stop ends the streams\n");

@@ -167,6 +167,11 @@ const char *auth_username(const auth_conn *a);
 uint64_t auth_users_applied(void);
 /* Whether the connection holds `need` on every series (no per-id checks needed). */
 bool auth_all(const auth_conn *a, uint8_t need);
+/* Durable change-feed slot authorization (docs/design-cdc.md §3.2, F23):
+ * - auth_may_admin_slot: superuser, or R_ADMIN on a prefix matching `slot_name` AND managing `owner` (or owner == self/empty).
+ * - auth_may_see_slot: superuser, slot owner, or auth_may_admin_slot. */
+bool auth_may_admin_slot(const auth_conn *a, const char *slot_name, const char *owner);
+bool auth_may_see_slot(const auth_conn *a, const char *slot_name, const char *owner);
 
 /* The admin ops (USER_*, GRANT, REVOKE, WHOAMI): 0 and a reply body in *out (malloc'd, may be NULL), or a
  * TSDB_ERR_*. USER_LIST answers through emit, chunks of whole entries; its return is emit's or an error. */

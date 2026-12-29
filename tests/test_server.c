@@ -558,8 +558,10 @@ static void test_topology_single(tsdbc *c)
         tsdb_topo_vol tv = {.vol = v->vol, .role = v->role, .health = v->health, .epoch = v->epoch, .reason = v->reason,
                             .domain = v->domain, .since_ms = v->since_ms, .owner = v->owner, .server = v->server,
                             .addr = "", .path = v->path ? v->path : "",
-                            .path_len = (uint16_t)(v->path ? strlen(v->path) : 0)};
-        at += tsdb_wire_put_topo_vol(buf + at, sizeof buf - at, &tv);
+                            .path_len = (uint16_t)(v->path ? strlen(v->path) : 0),
+                            .young_margin = v->young_margin, .settled_margin = v->settled_margin,
+                            .settled_tier = v->settled_tier, .margin_flags = v->margin_flags};
+        at += tsdb_wire_put_topo_vol_v(buf + at, sizeof buf - at, &tv, tsdbc_server_version(c));
     }
     CHECK(at <= sizeof buf);
     uint64_t h = 1469598103934665603ull;

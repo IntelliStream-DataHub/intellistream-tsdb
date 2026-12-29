@@ -716,10 +716,91 @@ typedef struct tsdb_feed_event {
     int64_t start, end; /* DELETE; DROP: end */
     int64_t limit_ms;   /* RETENTION, 0: none */
     uint32_t series_flags; /* of the series, as tsdb_series_flags: without TSDB_SERIES_UNIQUE_TS a time may hold several rows */
-    uint32_t reserved;     /* 0 */
+    uint32_t reserved;     /* 0, or TSDB_FEED_EV_* flags (END: SLOT_INVALID / SLOT_MISSING; POS: SLOT_RESYNCING) */
 } tsdb_feed_event;
 
+/* Event flags carried in tsdb_feed_event.reserved (protocol >= 19 / F4 slots). */
+enum {
+    TSDB_FEED_END_SLOT_INVALID = 1, /* END FEED_GONE: the slot was invalidated by age, bytes or free-space cap */
+    TSDB_FEED_END_SLOT_MISSING = 2, /* END FEED_GONE: a ready slot has no entry in this volume */
+    TSDB_FEED_EV_SLOT_RESYNCING = 4, /* POS/first event: the slot is in resyncing state (redo snapshot + RESYNCED) */
+};
+
+/* Durable change-feed slots (F4, docs/design-cdc.md §2.7). */
+#define TSDB_FEED_SLOT_NAME_MAX 128u
+#define TSDB_FEED_SLOT_DEF_AGE_S (7LL * 86400LL)
+#define TSDB_FEED_SLOT_DEF_BYTES (256ULL << 30)
+enum {
+    TSDB_FEED_SLOT_RESET = 1,       /* tsdb_feed_slot_create: reset existing slot to heads in RESYNCING state */
+    TSDB_FEED_SLOT_ALL_VOLUMES = 2, /* cover every volume, including volumes added later */
+};
+enum {
+    TSDB_FEED_SLOT_RESYNCED = 1,    /* tsdb_feed_slot_advance: snapshot safe, turn RESYNCING -> ACTIVE */
+};
+enum {
+    TSDB_FEED_SLOT_ACTIVE = 0,
+    TSDB_FEED_SLOT_RESYNCING = 1,
+    TSDB_FEED_SLOT_INVALID = 2,
+    TSDB_FEED_SLOT_CREATING = 3,
+};
+enum {
+    TSDB_FEED_SLOT_INV_NONE = 0,
+    TSDB_FEED_SLOT_INV_AGE = 1,
+    TSDB_FEED_SLOT_INV_BYTES = 2,
+    TSDB_FEED_SLOT_INV_FREE = 3,
+};
+
+typedef struct tsdb_feed_slot_spec {
+    const char *name;        /* 1..128 bytes ([A-Za-z0-9._:@/-]), unique in the database */
+    const char *owner;       /* optional owner username (<= 128 bytes; NULL or "" for none) */
+    const uint32_t *volumes; /* covered volume numbers when !(flags & TSDB_FEED_SLOT_ALL_VOLUMES); NULL with nvolumes==0 -> all */
+    size_t nvolumes;
+    int64_t max_age_s;       /* 0: default 7 days */
+    uint64_t max_bytes;      /* 0: default 256 GiB per volume */
+} tsdb_feed_slot_spec;
+
+typedef struct tsdb_feed_slot_vol_info {
+    uint32_t volume;
+    uint32_t state;      /* TSDB_FEED_SLOT_* */
+    uint32_t inv_reason; /* TSDB_FEED_SLOT_INV_* */
+    uint32_t check;
+    uint64_t feed_id;
+    uint64_t event;
+    uint64_t lag_events;
+    uint64_t lag_ms;
+    uint64_t held_bytes;
+} tsdb_feed_slot_vol_info;
+
+typedef struct tsdb_feed_slot_info {
+    char name[TSDB_FEED_SLOT_NAME_MAX + 1];
+    char owner[TSDB_FEED_SLOT_NAME_MAX + 1];
+    uint64_t slot_id;
+    uint32_t state;      /* TSDB_FEED_SLOT_* */
+    uint32_t flags;      /* TSDB_FEED_SLOT_ALL_VOLUMES */
+    uint32_t inv_reason; /* TSDB_FEED_SLOT_INV_* */
+    uint32_t reserved;
+    int64_t max_age_s;
+    uint64_t max_bytes;
+    tsdb_feed_slot_vol_info *vols;
+    size_t nvols;
+} tsdb_feed_slot_info;
+
 int tsdb_feed_open(tsdb *db, const tsdb_feed_opts *opts, tsdb_feed **out);
+/* Like tsdb_feed_open, resuming covered volumes from durable slot `slot` (explicit cursors in opts override).
+ * Passing slot == NULL is identical to tsdb_feed_open. Works on writers and read-only / following handles. */
+int tsdb_feed_open_slot(tsdb *db, const char *slot, const tsdb_feed_opts *opts, tsdb_feed **out);
+/* Creates (or with TSDB_FEED_SLOT_RESET, resets to heads in RESYNCING state) a durable slot. Writes up to `cap`
+ * initial volume cursors into `start` (may be NULL if cap == 0) and sets `*nout` to the total volume count. */
+int tsdb_feed_slot_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags, tsdb_feed_cursor *start,
+                          size_t cap, size_t *nout);
+/* Advances durable slot `name` on the volumes listed in `cursors[0..n)`. Refused with TSDB_ERR_READONLY on
+ * read-only / following handles. Cursors at or below the slot's current position are idempotent no-ops. */
+int tsdb_feed_slot_advance(tsdb *db, const char *name, const tsdb_feed_cursor *cursors, size_t n, uint32_t flags);
+/* Drops durable slot `name` across all covered volumes and the root registry. */
+int tsdb_feed_slot_drop(tsdb *db, const char *name);
+/* Lists all durable slots and their per-volume positions and lag/held metrics. Free with tsdb_feed_slot_list_free. */
+int tsdb_feed_slot_list(tsdb *db, tsdb_feed_slot_info **out, size_t *nout);
+void tsdb_feed_slot_list_free(tsdb_feed_slot_info *list, size_t n);
 /* The next event: 0 with *ev, whose pointers hold until the next call; TSDB_ERR_STOPPED when none came within timeout_ms
  * (0: look and return, -1: wait for ever); after the last volume's END, that END's status again. */
 int tsdb_feed_next(tsdb_feed *f, int timeout_ms, tsdb_feed_event *ev);
@@ -728,6 +809,8 @@ int tsdb_feed_next(tsdb_feed *f, int timeout_ms, tsdb_feed_event *ev);
  * selection left out. Store those of all volumes, also of the quiet ones: a reader that stored none of a volume is told
  * FEED_GONE for it once its oldest events are gone. */
 size_t tsdb_feed_position(tsdb_feed *f, tsdb_feed_cursor *cur, size_t cap);
+/* Per-volume durable slot flags (0 or TSDB_FEED_EV_SLOT_RESYNCING) for synthesizing POS events. */
+uint32_t tsdb_feed_volume_flags(const tsdb_feed *f, uint32_t volume);
 void tsdb_feed_close(tsdb_feed *f);
 
 /* ---- writing ----
@@ -1631,6 +1714,9 @@ typedef enum tsdb_struct_kind {
     TSDB_STRUCT_FEED_EVENT = 22,
     TSDB_STRUCT_FEED_OPTIONS = 23,
     TSDB_STRUCT_FEED_INFO = 24,
+    TSDB_STRUCT_FEED_SLOT_SPEC = 25,
+    TSDB_STRUCT_FEED_SLOT_VOL_INFO = 26,
+    TSDB_STRUCT_FEED_SLOT_INFO = 27,
 } tsdb_struct_kind;
 size_t tsdb_struct_size(int kind);
 

@@ -33,6 +33,7 @@
  * whole and checked. Segments the flush renamed carry it already (feed_index_add with info).
  */
 #include "internal.h"
+#include "feedslot.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -400,27 +401,44 @@ static int clean_pass(eng *db)
         total += snap[i].size;
     int64_t now = eng_wall_ms();
     int64_t ret_ms = (int64_t)cfg.retention_s * 1000;
-    bool pressure = free_pct(db) < cfg.min_free_pct;
+    uint32_t fpct = free_pct(db);
+    bool pressure = fpct < cfg.min_free_pct;
     size_t k = 0; /* segments [0, k) go */
     uint64_t bytes = total, lonely = link_bytes(db, n ? snap[n - 1].seq : 0);
+    /* F4: flush due coalesced slot advances, enforce age/bytes/free-space caps, and compute min held fno. */
+    for (size_t i = 0; i + 1 < n; i++)
+        if (!snap[i].known)
+            (void)seg_know(db, &snap[i]);
+    feedslot_cleaner_caps(db, snap, n, total, lonely, fpct, cfg.min_free_pct, cfg.retention_s, cfg.max_bytes, now);
+    uint64_t hold_fno = feedslot_min_hold_fno(db);
     if (pressure || bytes + lonely > cfg.max_bytes)
         seal_ask(db); /* what the active segment's markers hold can go only once it is sealed and another follows it */
     if (n < 2) { /* never the newest */
+        pthread_mutex_lock(&db->feed_lock);
+        bool sdirty = feedslot_eng_dirty_locked(db);
+        uint32_t fchk = db->feed_floor_check;
+        pthread_mutex_unlock(&db->feed_lock);
+        if (sdirty)
+            rc = fslots_checkpoint(db, floor, fchk, false);
         free(snap);
-        return 0;
+        return rc;
     }
     bool stop = false;
     for (; k + 1 < n && !stop; k++) {
         fseg *s = &snap[k];
         bool why = false;
         if (pressure && k < CLEAN_BATCH) {
-            why = true; /* free space beats age and size */
+            if (hold_fno != UINT64_MAX && seg_know(db, s) == 0 && s->last >= hold_fno)
+                break;
+            why = true; /* free space beats age and size (once slots holding segments are invalidated) */
         } else {
             const uint64_t was = s->size;
             if (seg_know(db, s) != 0) {
                 stop = true;
                 break;
             }
+            if (hold_fno != UINT64_MAX && s->last >= hold_fno)
+                break; /* F4: never remove the segment holding a valid slot's durable position, nor any after it */
             if (feedlog_test_mutant != FL_MUT_GONE_COUNTED)
                 bytes = bytes - was + s->size; /* one that is gone holds none: the others must not pay for it */
             if (s->last <= floor || s->last_ms < now - ret_ms || bytes + lonely > cfg.max_bytes)
@@ -440,8 +458,14 @@ static int clean_pass(eng *db)
     }
     /* the floor needs the last record of the newest segment removed in this pass, not only of the oldest */
     if (k == 0) {
+        pthread_mutex_lock(&db->feed_lock);
+        bool sdirty = feedslot_eng_dirty_locked(db);
+        uint32_t fchk = db->feed_floor_check;
+        pthread_mutex_unlock(&db->feed_lock);
+        if (sdirty)
+            rc = fslots_checkpoint(db, floor, fchk, false);
         free(snap);
-        return 0;
+        return rc;
     }
     fseg *top = &snap[k - 1];
     for (;; top--) { /* past empty ones: they have no last record */

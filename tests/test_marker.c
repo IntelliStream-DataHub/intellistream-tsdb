@@ -847,6 +847,70 @@ static void test_lossy_marker(void)
     printf("  lossy marker: round-trip, truncations, admission, filter modes\n");
 }
 
+static void test_feed_slot_marker(void)
+{
+    uint32_t vols[3] = {0, 2, 5};
+    mk m, d;
+    memset(&m, 0, sizeof m);
+    m.type = MK_FEED_SLOT;
+    m.u.fslot = (mk_feed_slot){
+        .op = MK_FSLOT_CREATE,
+        .reason = 0,
+        .sflags = 0,
+        .slot_id = 17,
+        .event = 100,
+        .check = 0xdeadbeefu,
+        .max_age_s = 86400,
+        .max_bytes = 1ull << 30,
+        .nvols = 3,
+        .vols = (const uint8_t *)vols,
+        .name = "consumer-a",
+        .name_len = 10,
+        .owner = "alice",
+        .owner_len = 5,
+    };
+    uint8_t *p = NULL;
+    size_t n = 0;
+    CHECK(mk_encode(&m, &p, &n) == 0);
+    CHECK(mk_decode(p, n, &d) == 0);
+    CHECK(d.type == MK_FEED_SLOT && d.span == 1 && strcmp(mk_type_name(MK_FEED_SLOT), "FEED_SLOT") == 0);
+    CHECK(d.u.fslot.op == MK_FSLOT_CREATE && d.u.fslot.slot_id == 17 && d.u.fslot.event == 100 &&
+          d.u.fslot.check == 0xdeadbeefu && d.u.fslot.max_age_s == 86400 && d.u.fslot.max_bytes == (1ull << 30) &&
+          d.u.fslot.nvols == 3 && d.u.fslot.name_len == 10 && memcmp(d.u.fslot.name, "consumer-a", 10) == 0 &&
+          d.u.fslot.owner_len == 5 && memcmp(d.u.fslot.owner, "alice", 5) == 0);
+    CHECK(mk_fslot_vol_at(d.u.fslot.vols, 0) == 0 && mk_fslot_vol_at(d.u.fslot.vols, 1) == 2 &&
+          mk_fslot_vol_at(d.u.fslot.vols, 2) == 5);
+    truncations(p, n, "FEED_SLOT");
+    CHECK(mk_type_admitted(MK_FEED_SLOT, false, false));
+    /* Reject invalid op and bad trailing pad byte */
+    p[WAL_MARKER_HDR] = 99;
+    CHECK(mk_decode(p, n, &d) == TSDB_ERR_CORRUPT);
+    p[WAL_MARKER_HDR] = MK_FSLOT_CREATE;
+    p[n - 1] = 1; /* name_len(10) + owner_len(5) = 15, last byte is padding */
+    CHECK(mk_decode(p, n, &d) == TSDB_ERR_CORRUPT);
+    free(p);
+
+    /* INVALIDATE op with reason and no vols */
+    memset(&m, 0, sizeof m);
+    m.type = MK_FEED_SLOT;
+    m.u.fslot = (mk_feed_slot){
+        .op = MK_FSLOT_INVALIDATE,
+        .reason = TSDB_FEED_SLOT_INV_BYTES,
+        .sflags = TSDB_FEED_SLOT_ALL_VOLUMES,
+        .slot_id = 17,
+        .event = 100,
+        .check = 0x12345678u,
+        .name = "consumer-a",
+        .name_len = 10,
+    };
+    CHECK(mk_encode(&m, &p, &n) == 0);
+    CHECK(mk_decode(p, n, &d) == 0);
+    CHECK(d.u.fslot.op == MK_FSLOT_INVALIDATE && d.u.fslot.reason == TSDB_FEED_SLOT_INV_BYTES &&
+          d.u.fslot.sflags == TSDB_FEED_SLOT_ALL_VOLUMES && d.u.fslot.nvols == 0 && d.u.fslot.owner_len == 0);
+    free(p);
+    printf("  feed_slot_marker ok\n");
+}
+
 static void test_cold_summary(void)
 {
     uint8_t files[256];
@@ -903,6 +967,7 @@ int main(int argc, char **argv)
     printf("test_marker%s%s\n", mk_test_mutant ? ": mutant " : "", mk_test_mutant ? argv[2] : "");
     test_cold();
     test_cold_summary();
+    test_feed_slot_marker();
     test_gc_digest();
     test_lossy_marker();
     test_bounds();
