@@ -1041,6 +1041,27 @@ static bool entry_holds_self(const fslot_entry *e)
     return false;
 }
 
+bool feedslot_has_active(eng *db)
+{
+    if (!db)
+        return false;
+    bool any = false;
+    pthread_mutex_lock(&db->feed_lock);
+    const fslot_table *t = db->fslots_tbl;
+    if (t) {
+        for (size_t i = 0; i < t->nslots; i++) {
+            const fslot_entry *e = &t->slots[i];
+            if (entry_holds_self(e) &&
+                (e->state == TSDB_FEED_SLOT_ACTIVE || e->state == TSDB_FEED_SLOT_RESYNCING)) {
+                any = true;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&db->feed_lock);
+    return any;
+}
+
 uint64_t feedslot_min_hold_fno(eng *db)
 {
     uint64_t best = UINT64_MAX;

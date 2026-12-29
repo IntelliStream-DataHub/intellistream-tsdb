@@ -422,11 +422,20 @@ static int clean_pass(eng *db)
     uint64_t bytes = total, lonely = link_bytes(db, n ? snap[n - 1].seq : 0);
     /* F4: flush due coalesced slot advances, enforce age/bytes/free-space caps, and compute min held fno.
      * H2 (M4): only the leader appends MK_FSLOT_INVALIDATE markers; replicas keep local trim bounded by commit floor. */
-    for (size_t i = 0; i + 1 < n; i++)
-        if (!snap[i].known)
-            (void)seg_know(db, &snap[i]);
-    if (!is_rep)
+    if (!is_rep) {
+        if (feedslot_has_active(db)) {
+            for (size_t i = 0; i + 1 < n; i++) {
+                if (!snap[i].known) {
+                    const uint64_t was = snap[i].size;
+                    if (seg_know(db, &snap[i]) == 0 && feedlog_test_mutant != FL_MUT_GONE_COUNTED) {
+                        total = total - was + snap[i].size;
+                        bytes = bytes - was + snap[i].size;
+                    }
+                }
+            }
+        }
         feedslot_cleaner_caps(db, snap, n, total, lonely, fpct, cfg.min_free_pct, cfg.retention_s, cfg.max_bytes, now);
+    }
     uint64_t hold_fno = repl_emerg ? UINT64_MAX : feedslot_min_hold_fno(db);
     if (!is_rep && (pressure || bytes + lonely > cfg.max_bytes))
         seal_ask(db); /* what the active segment's markers hold can go only once it is sealed and another follows it */

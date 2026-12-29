@@ -189,7 +189,7 @@ def connect_tls(sni_host, client_cert=True, rogue=False):
     return ctx.wrap_socket(raw, server_hostname=sni_host)
 
 def hello(s):
-    send_frame(s, 1, 1, struct.pack("<I", 16))
+    send_frame(s, 1, 1, struct.pack("<I", 19))
     rid, st, body = recv_frame(s)
     assert rid == 1 and st == 0, f"hello failed: {st}"
     ver, flags, nmech = struct.unpack_from("<IHH", body, 0)
@@ -545,7 +545,7 @@ def recv_frame(s):
     flen, rid, op, st = struct.unpack("<IIBi", recv_exact(s, 13))
     return rid, st, recv_exact(s, flen - 9)
 with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
-    send_frame(s, 1, 1, struct.pack("<I", 16))
+    send_frame(s, 1, 1, struct.pack("<I", 19))
     _, st, _ = recv_frame(s)
     assert st == 0
     cnonce = base64.b64encode(os.urandom(18)).decode("ascii")
@@ -636,7 +636,7 @@ def run_case(offer_plus):
                 assert op == 1, f"expected HELLO (1), got {op}"
                 mechs = [b"SCRAM-SHA-256-PLUS", b"SCRAM-SHA-256"] if offer_plus else [b"SCRAM-SHA-256"]
                 mbytes = b"".join(struct.pack("<B", len(m)) + m for m in mechs)
-                send_rep(s, rid, 0, struct.pack("<IHH", 18, 1, len(mechs)) + mbytes)
+                send_rep(s, rid, 0, struct.pack("<IHH", 19, 1, len(mechs)) + mbytes)
                 # 2. AUTH_START
                 rid, op, body = recv_req(s)
                 assert op == 29, f"expected AUTH_START (29), got {op}"
@@ -720,7 +720,7 @@ def run_moved_tls():
         assert op == 1
         mechs = [b"SCRAM-SHA-256-PLUS", b"SCRAM-SHA-256"]
         mbytes = b"".join(struct.pack("<B", len(m)) + m for m in mechs)
-        send_rep(s, rid, 0, struct.pack("<IHH", 18, 1, len(mechs)) + mbytes)
+        send_rep(s, rid, 0, struct.pack("<IHH", 19, 1, len(mechs)) + mbytes)
         rid, op, body = recv_req(s)
         assert op == 29
         ml = body[0]

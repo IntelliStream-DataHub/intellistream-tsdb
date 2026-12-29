@@ -77,6 +77,9 @@ int feedslot_read_ro(struct eng *db, fslot_table *out);
 
 /* Cleaner & close hooks: flush due coalesced advances, compute lag/held bytes, enforce caps, return min held fno. */
 void feedslot_flush_due(struct eng *db, bool force);
+/* True if this volume has any ACTIVE/RESYNCING slot that pins segments on this volume. */
+bool feedslot_has_active(struct eng *db);
+
 uint64_t feedslot_min_hold_fno(struct eng *db);
 void feedslot_cleaner_caps(struct eng *db, const fseg *snap, size_t n, uint64_t total_bytes, uint64_t lonely_bytes,
                            uint32_t free_pct_now, uint32_t min_free_pct, uint32_t base_ret_s, uint64_t base_max_bytes,
