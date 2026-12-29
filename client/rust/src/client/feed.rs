@@ -191,7 +191,7 @@ impl State {
     fn decode(&mut self, b: &[u8]) -> Result<Option<FeedEvent<'_>>> {
         let bad = |what: &str| Error::Protocol(format!("feed event of {} bytes: {what}", b.len()));
         let mut r = Cursor::new(b);
-        let (kind, origin, _ty, flags) = (r.u8()?, FeedOrigin::from_code(r.u8()?), r.u8()?, r.u8()?);
+        let (kind, origin, hdr_ty, flags) = (r.u8()?, FeedOrigin::from_code(r.u8()?), r.u8()?, r.u8()?);
         let (volume, check, status) = (r.u32()?, r.u32()?, r.u32()? as i32);
         let (feed_id, event, group_last) = (r.u64()?, r.u64()?, r.u64()?);
         let (commit_ms, series) = (r.i64()?, r.u64()?);
@@ -208,6 +208,9 @@ impl State {
             1 => {
                 let h = r.take(VALUES_CHUNK_HEADER)?;
                 let ty = ValueType::from_code(h[1]).ok_or_else(|| bad("value type"))?;
+                if hdr_ty != h[1] {
+                    return Err(bad("header/chunk value type mismatch"));
+                }
                 let n = u32::from_le_bytes(h[4..8].try_into().expect("4 bytes")) as usize;
                 let valid = if h[2] & VALID != 0 { n.div_ceil(8) } else { 0 };
                 if !r.holds(n, 8 + ty.wire_width(), valid) || series == 0 {
@@ -302,6 +305,33 @@ mod tests {
         b.extend(0i64.to_le_bytes()); // start
         b.extend(1000i64.to_le_bytes()); // end
         let mut st = State::new();
+        assert!(st.decode(&b).is_err());
+    }
+
+    #[test]
+    fn rows_header_chunk_type_mismatch_is_rejected() {
+        let mut st = State::new();
+        let mut name_frame = vec![6u8, 0, 0, 0];
+        name_frame.extend(0u32.to_le_bytes());
+        name_frame.extend(0u32.to_le_bytes());
+        name_frame.extend(0i32.to_le_bytes());
+        for v in [7u64, 0, 0, 0, 1] {
+            name_frame.extend(v.to_le_bytes());
+        }
+        name_frame.extend_from_slice(b"s1");
+        assert!(st.decode(&name_frame).unwrap().is_none());
+
+        let mut b = vec![1u8, 0, 1, 0]; // header declares Float64 (1)
+        b.extend(0u32.to_le_bytes());
+        b.extend(0u32.to_le_bytes());
+        b.extend(0i32.to_le_bytes());
+        for v in [7u64, 1, 1, 0, 1] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend_from_slice(&[0, 3, 0, 0]); // chunk declares Bool (3)
+        b.extend(1u32.to_le_bytes()); // n = 1
+        b.extend(1000i64.to_le_bytes());
+        b.push(1);
         assert!(st.decode(&b).is_err());
     }
 }

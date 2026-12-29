@@ -306,6 +306,67 @@ class FeedTest {
         }
     }
 
+    /** ROWS header/chunk value-type mismatches and DELETE events without a series id are rejected as corrupt. */
+    @Test
+    void corruptFeedFramesRejected() throws Exception {
+        for (int mode = 0; mode < 2; mode++) {
+            final int m = mode;
+            try (ServerSocket l = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+                CompletableFuture<Void> srv = CompletableFuture.runAsync(() -> {
+                    try (Socket s = l.accept()) {
+                        s.setSoTimeout(20_000);
+                        DataInputStream in = new DataInputStream(s.getInputStream());
+                        DataOutputStream out = new DataOutputStream(s.getOutputStream());
+                        /* 1. HELLO */
+                        int len = Integer.reverseBytes(in.readInt());
+                        byte[] b = in.readNBytes(len);
+                        ByteBuffer h = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN);
+                        h.putInt(0).put(b, 0, 4).put((byte) 0).putInt(0).putInt(Protocol.VERSION).putInt(0);
+                        h.putInt(0, h.position() - 4);
+                        out.write(h.array(), 0, h.position());
+                        /* 2. FEED_SUBSCRIBE */
+                        len = Integer.reverseBytes(in.readInt());
+                        b = in.readNBytes(len);
+                        if (m == 0) {
+                            /* Name series 1, then send ROWS with header=FLOAT64 (1) and chunk=BOOL (3) */
+                            ByteBuffer nf = ByteBuffer.allocate(13 + Protocol.FEED_EVENT + 2).order(ByteOrder.LITTLE_ENDIAN);
+                            nf.putInt(9 + Protocol.FEED_EVENT + 2).put(b, 0, 4).put((byte) 0).putInt(0);
+                            nf.put((byte) 6).put((byte) 0).put((byte) 0).put((byte) 0);
+                            nf.putInt(0).putInt(0).putInt(0);
+                            nf.putLong(7).putLong(0).putLong(0).putLong(0).putLong(1);
+                            nf.put((byte) 's').put((byte) '1');
+                            out.write(nf.array(), 0, nf.position());
+
+                            ByteBuffer rf = ByteBuffer.allocate(13 + Protocol.FEED_EVENT + 17).order(ByteOrder.LITTLE_ENDIAN);
+                            rf.putInt(9 + Protocol.FEED_EVENT + 17).put(b, 0, 4).put((byte) 0).putInt(0);
+                            rf.put((byte) 1).put((byte) 0).put((byte) 1).put((byte) 0);
+                            rf.putInt(0).putInt(0).putInt(0);
+                            rf.putLong(7).putLong(1).putLong(1).putLong(0).putLong(1);
+                            rf.put((byte) 0).put((byte) 3).put((byte) 0).put((byte) 0).putInt(1);
+                            rf.putLong(1000).put((byte) 1);
+                            out.write(rf.array(), 0, rf.position());
+                        } else {
+                            /* DELETE with series == 0 */
+                            ByteBuffer df = ByteBuffer.allocate(13 + Protocol.FEED_EVENT + 16).order(ByteOrder.LITTLE_ENDIAN);
+                            df.putInt(9 + Protocol.FEED_EVENT + 16).put(b, 0, 4).put((byte) 0).putInt(0);
+                            df.put((byte) 2).put((byte) 2).put((byte) 0).put((byte) 0);
+                            df.putInt(0).putInt(0).putInt(0);
+                            df.putLong(7).putLong(1).putLong(1).putLong(0).putLong(0);
+                            df.putLong(0).putLong(1000);
+                            out.write(df.array(), 0, df.position());
+                        }
+                        out.flush();
+                    } catch (java.io.IOException ignored) {
+                    }
+                });
+                try (TsdbClient c = TsdbClient.connect("127.0.0.1", l.getLocalPort())) {
+                    assertEquals(Status.ERR_CORRUPT, status(() -> c.feed(FeedOptions.defaults(), e -> true)));
+                }
+                srv.get(30, TimeUnit.SECONDS);
+            }
+        }
+    }
+
     /** UNAVAILABLE ends a feed: other requests are sent again after it, a subscription is not. */
     @Test
     void aSubscriptionIsNeverSentAgain() throws Exception {

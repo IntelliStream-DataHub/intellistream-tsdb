@@ -1324,6 +1324,9 @@ static void test_live(int rounds)
     atomic_store(&L.stop, 1);
     for (int i = 0; i < 2; i++)
         pthread_join(r[i], NULL);
+    if (!(m[0].events > 0 && m[0].hash == m[1].hash && m[0].events == m[1].events))
+        fprintf(stderr, "live mismatch: m[0]=(%zu, %#" PRIx64 ") m[1]=(%zu, %#" PRIx64 ")\n", m[0].events, m[0].hash,
+                m[1].events, m[1].hash);
     CHECK(m[0].events > 0 && m[0].hash == m[1].hash && m[0].events == m[1].events);
     CHECK(differ(L.db, L.id, &m[0], "live") == 0);
     CHECK(tsdb_close(L.db) == 0);
@@ -1651,6 +1654,7 @@ static int sweep_reopen(const char *img, const char *work, const char *ack, int 
 /* One worker of the sweep: every step w with w % n == k. Exit 0, or 1 with its lines printed. */
 static int sweep_worker(bool clean, int k, int n, int seeds, int last)
 {
+    failures = 0; /* do not inherit failures from earlier test cases across fork() */
     char src[PATH_MAX], work[PATH_MAX], ack[PATH_MAX + 8], count[PATH_MAX + 8], why[256];
     snprintf(src, sizeof src, "%s/power-src", S);
     snprintf(work, sizeof work, "%s/power-%d", S, k);
@@ -1823,43 +1827,57 @@ static void test_security_bounds(void)
     CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.cursors = c3, .ncursors = 3}, &f) == TSDB_ERR_INVALID);
     CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.volumes = &v0, .nvolumes = 1, .cursors = c3, .ncursors = 2}, &f) ==
           TSDB_ERR_INVALID);
-    CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.volumes = &vbad, .nvolumes = 1, .cursors = c3, .ncursors = 2}, &f) ==
-          TSDB_ERR_NOTFOUND);
+    CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.volumes = &vbad, .nvolumes = 1, .cursors = c3, .ncursors = 1}, &f) ==
+          TSDB_ERR_INVALID);
+    CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.volumes = &vbad, .nvolumes = 1,
+                                               .cursors = &(tsdb_feed_cursor){.feed_id = 1, .volume = vbad},
+                                               .ncursors = 1}, &f) == TSDB_ERR_NOTFOUND);
+    CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.volumes = &vbad, .nvolumes = 1}, &f) == TSDB_ERR_NOTFOUND);
     CHECK(tsdb_close(db) == 0);
 
-    /* rec_next: a valid-header-check WAL_KIND_ROWS header claiming ~5 GiB past EOF must not realloc 5 GiB */
-    snprintf(dir, sizeof dir, "%s/sec-rec", S);
-    db = make(dir, id, NULL, 0);
-    CHECK(put(db, id[0], 0, 0, 5, 1) == 0 && tsdb_flush(db) == 0);
-    eng *g = feed_volume_ref(db, 0);
-    uint64_t seq0 = 0;
-    pthread_mutex_lock(&g->feed_lock);
-    CHECK(g->nfidx == 1);
-    if (g->nfidx >= 1)
-        seq0 = g->fidx[0].seq;
-    pthread_mutex_unlock(&g->feed_lock);
-    char name[64], seg[PATH_MAX + 64];
-    fwal_name(name, sizeof name, seq0);
-    snprintf(seg, sizeof seg, "%s/%s", dir, name);
-    int fd = open(seg, O_WRONLY | O_APPEND);
-    CHECK(fd >= 0);
-    if (fd >= 0) {
-        struct stat st;
-        CHECK(fstat(fd, &st) == 0);
-        uint8_t bad_hdr[WAL_HDR];
-        make_wal_hdr(bad_hdr, ((uint32_t)WAL_KIND_ROWS << 28) | 0x0fffffffu, seq0, (uint64_t)st.st_size);
-        CHECK(write(fd, bad_hdr, sizeof bad_hdr) == (ssize_t)sizeof bad_hdr);
-        close(fd);
+    /* rec_next: valid-header-check oversized WAL_KIND_ROWS (kind=0) and unknown kind (kind=9) past EOF must not realloc */
+    for (int km = 0; km < 2; km++) {
+        snprintf(dir, sizeof dir, "%s/sec-rec-%d", S, km);
+        db = make(dir, id, NULL, 0);
+        CHECK(put(db, id[0], 0, 0, 5, 1) == 0 && tsdb_flush(db) == 0);
+        eng *g = feed_volume_ref(db, 0);
+        uint64_t seq0 = 0;
+        pthread_mutex_lock(&g->feed_lock);
+        CHECK(g->nfidx == 1);
+        if (g->nfidx >= 1)
+            seq0 = g->fidx[0].seq;
+        pthread_mutex_unlock(&g->feed_lock);
+        char name[64], seg[PATH_MAX + 64];
+        fwal_name(name, sizeof name, seq0);
+        snprintf(seg, sizeof seg, "%s/%s", dir, name);
+        int fd = open(seg, O_WRONLY | O_APPEND);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            struct stat st;
+            CHECK(fstat(fd, &st) == 0);
+            uint8_t bad_hdr[WAL_HDR];
+            uint32_t kind = km == 0 ? (uint32_t)WAL_KIND_ROWS : 9u;
+            make_wal_hdr(bad_hdr, (kind << 28) | 0x0fffffffu, seq0, (uint64_t)st.st_size);
+            CHECK(write(fd, bad_hdr, sizeof bad_hdr) == (ssize_t)sizeof bad_hdr);
+            close(fd);
+        }
+        tsdb_feed_event e;
+        atomic_store_explicit(&feedread_test_max_cap, 0, memory_order_relaxed);
+        CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.flags = TSDB_FEED_FROM_OLDEST}, &f) == 0);
+        CHECK(tsdb_feed_next(f, 0, &e) == 0 && e.kind == TSDB_FEED_ROWS && e.n == 5);
+        CHECK(tsdb_feed_next(f, 0, &e) == TSDB_ERR_STOPPED);
+        CHECK(put(db, id[0], 0, 10, 15, 2) == 0);
+        CHECK(tsdb_feed_next(f, 0, &e) == 0 && e.kind == TSDB_FEED_END && e.status == TSDB_ERR_CORRUPT);
+        size_t mc = atomic_load_explicit(&feedread_test_max_cap, memory_order_relaxed);
+        CHECK(mc > 0 && mc <= (1u << 20));
+        tsdb_feed_close(f);
+        feed_volume_unref(&g);
+        CHECK(tsdb_close(db) == 0);
     }
-    tsdb_feed_event e;
-    CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.flags = TSDB_FEED_FROM_OLDEST}, &f) == 0);
-    CHECK(tsdb_feed_next(f, 0, &e) == 0 && e.kind == TSDB_FEED_ROWS && e.n == 5);
-    CHECK(tsdb_feed_next(f, 0, &e) == TSDB_ERR_STOPPED);
-    CHECK(put(db, id[0], 0, 10, 15, 2) == 0);
-    CHECK(tsdb_feed_next(f, 0, &e) == 0 && e.kind == TSDB_FEED_END && e.status == TSDB_ERR_CORRUPT);
-    tsdb_feed_close(f);
-    feed_volume_unref(&g);
-    CHECK(tsdb_close(db) == 0);
+    eng *g = NULL;
+    uint64_t seq0 = 0;
+    char name[64], seg[PATH_MAX + 64];
+    int fd = -1;
 
     /* seg_links: zeroed header (mode 0, max_bytes) and oversized WAL_KIND_ROWS header (mode 1, full_disk)
      * must fail with CORRUPT without allocating gigabytes or unlinking the segment / its hard link. */

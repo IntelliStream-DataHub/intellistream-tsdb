@@ -141,8 +141,10 @@ What remains on the road to 1.0. The format and the protocol freeze at 1.0, so w
 2. Shared mode (`--mode shared`, docs/ha.md, docs/design-ha-modes.md steps N0, N2–N8) and what 0.9.1 left of NFS
    outage handling (docs/ha.md section 15): discovery of domains from mounts, parked requests with a deadline, a bounded
    queue per volume, and SIGTERM while a call is stuck.
-3. Device classes / storage tiers (`storage.disks`, `storage.tiers`, R14, docs/design-cluster-data.md §15)
-   and the remaining cluster/RDMA ops (`node drain`/`out`, `restore`, `adopt`, `rd-cm`, `rd-rxe`, `rd-hw`).
+3. Remaining cluster/storage follow-ups: R8-2 `TOPOLOGY` margins and C library `tsdb_tier_set`/`tsdb_tier_status`
+   (device classes R13, cluster reporting/salvage R14, single-server local tiers R15, `node drain`/`out`,
+   `restore-data`, `--adopt`, P2 upgrade lanes, P3 `volume salvage --from-backup`, and RDMA `rd-cm`/`rd-rxe`/`rd-hw`
+   are built).
 4. Remaining TLS coverage: C client (`libtsdbclient` / `tsdb` CLI), metrics port, and peer port (client-port TLS
    1.2/1.3, mTLS, SNI, and `SCRAM-SHA-256-PLUS` are implemented in `tsdbd` and the Rust, Python, and Java clients).
 5. The comparison of the CPU unpack kernels on the machines the user measures on (Zen 4 and Zen 5 at v4, with the

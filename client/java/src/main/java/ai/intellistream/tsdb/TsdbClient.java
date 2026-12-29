@@ -4287,7 +4287,7 @@ public final class TsdbClient implements AutoCloseable {
             ValueType type = left >= 8 ? ValueType.of(in.get(q + 1)) : null;
             boolean valid = left >= 8 && (in.get(q + 2) & Protocol.VALID) != 0;
             int n = left >= 8 ? in.getInt(q + 4) : -1;
-            if (type == null || n < 0 || series == 0
+            if (type == null || (in.get(p + 2) & 0xff) != (in.get(q + 1) & 0xff) || n < 0 || series == 0
                     || left != 8 + (long) n * (Long.BYTES + type.width) + (valid ? (n + 7) / 8 : 0))
                 throw lost(Status.ERR_CORRUPT, "feed rows of " + left + " bytes");
             in.position(q + 8);

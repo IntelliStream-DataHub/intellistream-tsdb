@@ -46,6 +46,7 @@
 #define SKIP_BYTES ((size_t)16 << 20) /* log read without an event before next looks at its deadline and the other volumes */
 
 int feedread_test_mutant;
+_Atomic size_t feedread_test_max_cap;
 void (*feedread_test_hook)(void);
 
 /* ---------------------------------------------------------------- waiting */
@@ -278,17 +279,52 @@ static int cmp_u64(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-/* The segments above `above`, ascending. */
+static int seg_push(uint64_t **out, size_t *n, size_t *cap, uint64_t s)
+{
+    if (*n == *cap) {
+        size_t nc = *cap ? *cap * 2 : 64;
+        uint64_t *x = realloc(*out, nc * sizeof *x);
+        if (!x)
+            return TSDB_ERR_NOMEM;
+        *out = x;
+        *cap = nc;
+    }
+    (*out)[(*n)++] = s;
+    return 0;
+}
+
+/* The segments above `above`, ascending. Unions wsegs (first) and fidx (second) with readdir so a concurrent
+ * wal_N -> fwal_N rename across ext4 htree buckets cannot hide segment N from either seg_advance or seg_locate. */
 static int seg_list(eng *db, uint64_t above, uint64_t **out, size_t *n)
 {
     *out = NULL;
     *n = 0;
     size_t cap = 0;
-    DIR *d = dir_open_own(db->dirfd);
-    if (!d)
-        return TSDB_ERR_IO;
-    struct dirent *e;
     int rc = 0;
+    pthread_mutex_lock(&db->wsegs_mu);
+    for (size_t i = 0; rc == 0 && i < db->nwsegs; i++)
+        if (db->wsegs[i].seq > above)
+            rc = seg_push(out, n, &cap, db->wsegs[i].seq);
+    pthread_mutex_unlock(&db->wsegs_mu);
+    pthread_mutex_lock(&db->feed_lock);
+    for (size_t i = 0; rc == 0 && i < db->nfidx; i++)
+        if (db->fidx[i].seq > above)
+            rc = seg_push(out, n, &cap, db->fidx[i].seq);
+    pthread_mutex_unlock(&db->feed_lock);
+    if (rc) {
+        free(*out);
+        *out = NULL;
+        *n = 0;
+        return rc;
+    }
+    DIR *d = dir_open_own(db->dirfd);
+    if (!d) {
+        free(*out);
+        *out = NULL;
+        *n = 0;
+        return TSDB_ERR_IO;
+    }
+    struct dirent *e;
     for (errno = 0; rc == 0 && (e = readdir(d)); errno = 0) {
         bool fw = fwal_file_name(e->d_name);
         if (!fw && !wal_file_name(e->d_name))
@@ -296,19 +332,17 @@ static int seg_list(eng *db, uint64_t above, uint64_t **out, size_t *n)
         uint64_t s = strtoull(e->d_name + (fw ? 5 : 4), NULL, 16);
         if (s <= above)
             continue;
-        if (*n == cap) {
-            uint64_t *x = realloc(*out, (cap = cap ? cap * 2 : 64) * sizeof *x);
-            if (!x) {
-                rc = TSDB_ERR_NOMEM;
-                break;
-            }
-            *out = x;
-        }
-        (*out)[(*n)++] = s;
+        rc = seg_push(out, n, &cap, s);
     }
     if (rc == 0 && errno)
         rc = TSDB_ERR_IO;
     closedir(d);
+    if (rc) {
+        free(*out);
+        *out = NULL;
+        *n = 0;
+        return rc;
+    }
     if (*n)
         qsort(*out, *n, sizeof **out, cmp_u64);
     size_t w = 0; /* a rename while the directory was read can show a segment under both names */
@@ -365,6 +399,10 @@ static int64_t rec_next(feed_vol *v, wal_rec *r)
                 return TSDB_ERR_NOMEM;
             v->buf = b;
             v->cap = cap;
+            size_t prev = atomic_load_explicit(&feedread_test_max_cap, memory_order_relaxed);
+            while (cap > prev && !atomic_compare_exchange_weak_explicit(&feedread_test_max_cap, &prev, cap,
+                                                                        memory_order_relaxed, memory_order_relaxed))
+                ;
         }
         ssize_t got = pread_all(v->fd, v->buf + avail, v->cap - avail, v->off + avail);
         if (got < 0)
@@ -702,8 +740,11 @@ static int commit_next(tsdb_feed *f, feed_vol *v, eng *db, tsdb_feed_event *ev)
             if (e <= v->pos || s >= eng_series_count(db) || !wanted(f, v, db, s))
                 continue;
             uint32_t cnt = gx_count(v->p, gi);
-            if (cnt == 0 || cnt > v->p->grows)
+            if (cnt == 0 || cnt > v->p->grows) {
+                fprintf(stderr, "tsdb: %s: the change feed sees granule %" PRIu32 " with invalid row count %" PRIu32
+                                " (max %" PRIu32 ")\n", db->dir, gi, cnt, v->p->grows);
                 return TSDB_ERR_CORRUPT;
+            }
             int type = eng_series_type(db, s), rc = rows_room(f, EV_ROWS);
             granule g;
             if (rc == 0 && cnt > f->cap_rows)
@@ -945,6 +986,12 @@ static bool vol_asked(const tsdb_feed *f, uint32_t volume)
     return false;
 }
 
+static int cmp_u32(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y;
+}
+
 int tsdb_feed_open(tsdb *t, const tsdb_feed_opts *o, tsdb_feed **out)
 {
     static const tsdb_feed_opts none;
@@ -961,24 +1008,54 @@ int tsdb_feed_open(tsdb *t, const tsdb_feed_opts *o, tsdb_feed **out)
         if (o->selectors[i].kind > TSDB_FEED_SEL_GLOB ||
             (o->selectors[i].kind != TSDB_FEED_SEL_ALL && !o->selectors[i].pattern))
             return TSDB_ERR_INVALID;
-    for (size_t i = 0; o->volumes && i < o->nvolumes; i++) {
-        if (o->volumes[i] >= nvol)
-            return TSDB_ERR_NOTFOUND;
-        for (size_t k = 0; k < i; k++)
-            if (o->volumes[k] == o->volumes[i])
-                return TSDB_ERR_INVALID;
-    }
-    if (o->ncursors > nvol || (o->volumes && o->ncursors > o->nvolumes))
+    if ((o->volumes && o->ncursors > o->nvolumes) || (!o->volumes && o->ncursors > nvol))
         return TSDB_ERR_INVALID;
-    for (size_t i = 0; i < o->ncursors; i++) {
-        bool in = !o->volumes && o->cursors[i].volume < nvol;
-        for (size_t k = 0; !in && o->volumes && k < o->nvolumes; k++)
-            in = o->volumes[k] == o->cursors[i].volume;
-        for (size_t k = 0; in && k < i; k++)
-            in = o->cursors[k].volume != o->cursors[i].volume;
-        if (!in || o->cursors[i].feed_id == 0)
-            return TSDB_ERR_INVALID;
+    /* Validate volumes and cursors in O((nvolumes + ncursors) log n) without quadratic scans:
+     * cursor membership and duplicate checks run before out-of-range volume NOTFOUND. */
+    uint32_t vstack[32], cstack[32];
+    uint32_t *sv = NULL, *sc = NULL;
+    int vrc = 0;
+    if (o->nvolumes) {
+        sv = o->nvolumes <= 32 ? vstack : malloc(o->nvolumes * sizeof *sv);
+        if (!sv)
+            return TSDB_ERR_NOMEM;
+        memcpy(sv, o->volumes, o->nvolumes * sizeof *sv);
+        qsort(sv, o->nvolumes, sizeof *sv, cmp_u32);
+        for (size_t i = 1; i < o->nvolumes; i++)
+            if (sv[i] == sv[i - 1]) {
+                vrc = TSDB_ERR_INVALID;
+                break;
+            }
     }
+    if (vrc == 0 && o->ncursors) {
+        sc = o->ncursors <= 32 ? cstack : malloc(o->ncursors * sizeof *sc);
+        if (!sc)
+            vrc = TSDB_ERR_NOMEM;
+        for (size_t i = 0; vrc == 0 && i < o->ncursors; i++) {
+            uint32_t vol = o->cursors[i].volume;
+            bool in = o->volumes ? bsearch(&vol, sv, o->nvolumes, sizeof *sv, cmp_u32) != NULL : vol < nvol;
+            if (!in || o->cursors[i].feed_id == 0)
+                vrc = TSDB_ERR_INVALID;
+            else
+                sc[i] = vol;
+        }
+        if (vrc == 0 && o->ncursors > 1) {
+            qsort(sc, o->ncursors, sizeof *sc, cmp_u32);
+            for (size_t i = 1; i < o->ncursors; i++)
+                if (sc[i] == sc[i - 1]) {
+                    vrc = TSDB_ERR_INVALID;
+                    break;
+                }
+        }
+    }
+    if (vrc == 0 && o->nvolumes && sv[o->nvolumes - 1] >= nvol)
+        vrc = TSDB_ERR_NOTFOUND;
+    if (sv && sv != vstack)
+        free(sv);
+    if (sc && sc != cstack)
+        free(sc);
+    if (vrc)
+        return vrc;
     tsdb_feed *f = calloc(1, sizeof *f);
     if (!f)
         return TSDB_ERR_NOMEM;

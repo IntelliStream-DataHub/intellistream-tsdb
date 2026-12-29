@@ -6,6 +6,7 @@
 #ifndef TSDB_FEEDLOG_H
 #define TSDB_FEEDLOG_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -102,6 +103,7 @@ enum { FR_MUT_NONE = 0, FR_MUT_NOT_DURABLE, FR_MUT_NO_FLOOR, FR_MUT_NO_CHECK, FR
        FR_MUT_NOW_EARLY, FR_MUT_UNKNOWN_NOW, FR_MUT_TURN, FR_MUT_HOG, FR_MUT_NO_VCHECK, FR_MUT_LATE_FIRST,
        FR_MUT_END_GROUP };
 extern int feedread_test_mutant;
+extern _Atomic size_t feedread_test_max_cap;
 extern void (*feedread_test_hook)(void); /* tests: a segment has no further record, later ones not yet looked for */
 
 #endif
