@@ -47,7 +47,7 @@ measured as bytes per reading on disk after compaction/optimization:
 
 | System | Median size vs tsdb | Range across 31 datasets | Notes |
 |---|---:|---:|---|
-| **tsdb 1.0 (format 13 / 0.11.0 bench)** | **1.0× (0.80 B/row)** | **1.0× – 1.0×** | Lossless default; hour-cut granules enabled |
+| **tsdb (0.11.0 bench; format 13 frozen in 1.0)** | **1.0× (0.80 B/row)** | **1.0× – 1.0×** | Lossless default; hour-cut granules enabled |
 | QuestDB (Parquet ZSTD) | 1.2× | 1.0× – 7.4× | Manual Parquet conversion (28 min for 100 M rows) |
 | IoTDB (CHIMP + ZSTD) | 1.9× | 1.2× – 3.9× | Non-default codec |
 | VictoriaMetrics | 2.0× | 1.1× – 2.6× | Default settings |
