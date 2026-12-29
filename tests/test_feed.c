@@ -1938,6 +1938,294 @@ static void test_security_bounds(void)
     printf("  security: feed_open bounds, oversized WAL header, corrupt seg_links preserved\n");
 }
 
+/* ---------------------------------------------------- F5: NFS followers (FEEDPOS) */
+
+typedef struct fstate {
+    uint64_t last, hash;
+    size_t events, rows;
+} fstate;
+
+static bool fstate_apply(fstate *m, const tsdb_feed_event *e)
+{
+    if (e->event <= m->last || e->group_last < e->event)
+        return false;
+    m->last = e->event;
+    m->events++;
+    m->hash = m->hash * 0x100000001b3ull ^ ev_hash(e);
+    if (e->kind == TSDB_FEED_ROWS)
+        m->rows += e->n;
+    return true;
+}
+
+static void test_follower(void)
+{
+    char dir[PATH_MAX + 32];
+    snprintf(dir, sizeof dir, "%s/follower", S);
+    CHECK(mkdir(dir, 0755) == 0);
+
+    tsdb_options wo;
+    tsdb_options_init(&wo);
+    wo.fsync = 0;
+    wo.wal_max_batch_rows = 16;
+    wo.merge_threads = 0;
+    tsdb *wdb = NULL;
+    CHECK(tsdb_open(dir, &wo, &wdb) == 0);
+    tsdb_feed_options fo = {.retention_s = 3600, .max_bytes = 64 << 20};
+    CHECK(tsdb_feed_enable(wdb, &fo) == 0);
+
+    tsdb_sid s0 = TSDB_SID_NONE, s1 = TSDB_SID_NONE;
+    CHECK(tsdb_series_create_ex(wdb, "s0", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &s0) == 0);
+
+    /* Open follower BEFORE writes and BEFORE s1 exists. */
+    tsdb_options ro;
+    tsdb_options_init(&ro);
+    ro.read_only = 1;
+    ro.follow = 1;
+    ro.refresh_ms = 20;
+    tsdb *fdb = NULL;
+    CHECK(tsdb_open(dir, &ro, &fdb) == 0);
+
+    tsdb_feed *wf = NULL, *ff = NULL;
+    tsdb_feed_opts fopts = {.flags = TSDB_FEED_FROM_OLDEST};
+    CHECK(tsdb_feed_open(wdb, &fopts, &wf) == 0);
+    CHECK(tsdb_feed_open(fdb, &fopts, &ff) == 0);
+
+    /* 1. Active WAL writes gated by async cleaner FEEDPOS: write ts1 at 10 ms cadence, wait for follower to see 4 rows,
+     * then freeze FEEDPOS at 60 s, write ts2, and verify follower stays at 4 rows until unfrozen. */
+    int saved_ms = atomic_load(&feed_pos_write_ms);
+    atomic_store(&feed_pos_write_ms, 10);
+    int64_t ts1[4] = {0, 1000, 2000, 3000};
+    float v1[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    CHECK(tsdb_insert_series(wdb, s0, ts1, v1, 4) == 0);
+
+    fstate wm = {0}, fm = {0};
+    tsdb_feed_event ev;
+    for (int i = 0; i < 40 && fm.rows < 4; i++) {
+        while (tsdb_feed_next(ff, 20, &ev) == 0) {
+            CHECK(ev.kind != TSDB_FEED_END);
+            CHECK(fstate_apply(&fm, &ev));
+        }
+    }
+    CHECK(fm.rows == 4);
+
+    /* Freeze FEEDPOS updates and write ts2: must stay gated behind FEEDPOS at 4 rows. */
+    atomic_store(&feed_pos_write_ms, 60000);
+    int64_t ts2[4] = {4000, 5000, 6000, 7000};
+    float v2[4] = {5.0f, 6.0f, 7.0f, 8.0f};
+    CHECK(tsdb_insert_series(wdb, s0, ts2, v2, 4) == 0);
+    usleep(30000);
+    while (tsdb_feed_next(ff, 0, &ev) == 0) {
+        CHECK(ev.kind != TSDB_FEED_END);
+        CHECK(fstate_apply(&fm, &ev));
+    }
+    CHECK(fm.rows == 4);
+
+    /* 1b. Cursor slightly ahead of FEEDPOS (consumer failing over from writer to follower) waits, never false FEED_RESET. */
+    while (tsdb_feed_next(wf, 0, &ev) == 0) {
+        CHECK(ev.kind != TSDB_FEED_END);
+        CHECK(fstate_apply(&wm, &ev));
+    }
+    CHECK(wm.rows == 8);
+    tsdb_feed_cursor ahead_cur;
+    CHECK(tsdb_feed_position(wf, &ahead_cur, 1) == 1 && ahead_cur.event > 0);
+    tsdb_feed_opts aopts = {.cursors = &ahead_cur, .ncursors = 1};
+    tsdb_feed *af = NULL;
+    CHECK(tsdb_feed_open(fdb, &aopts, &af) == 0);
+    CHECK(tsdb_feed_next(af, 0, &ev) == TSDB_ERR_STOPPED); /* waits for FEEDPOS, no FEED_RESET */
+
+    /* Restore 10 ms cadence and wake cleaner -> async cleaner flushes FEEDPOS without manual feed_pos_flush! */
+    atomic_store(&feed_pos_write_ms, 10);
+    eng *wg = feed_volume_ref(wdb, 0);
+    CHECK(wg != NULL);
+    feed_cleaner_wake(wg);
+    feed_volume_unref(&wg);
+
+    for (int i = 0; i < 40 && fm.rows < 8; i++) {
+        while (tsdb_feed_next(ff, 20, &ev) == 0) {
+            CHECK(ev.kind != TSDB_FEED_END);
+            CHECK(fstate_apply(&fm, &ev));
+        }
+    }
+    CHECK(fm.rows == 8);
+
+    /* 1c. Create 80 NEW series (> initial hcap=64 in rows_begin) and insert a SINGLE multi-series WAL batch spanning
+     * all 80 series WITHOUT tsdb_flush: verifies pre-scan SERIES reload (no hash-table infinite loop, no false CORRUPT)
+     * and verifies ahead cursor af resumes cleanly! */
+    tsdb_sid many_s[80];
+    int64_t many_ts[80];
+    float many_v[80];
+    for (int i = 0; i < 80; i++) {
+        char sname[32];
+        snprintf(sname, sizeof sname, "s_unflushed_%02d", i);
+        CHECK(tsdb_series_create_ex(wdb, sname, TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &many_s[i]) == 0);
+        many_ts[i] = 8000 + (int64_t)i * 1000;
+        many_v[i] = 40.0f + (float)i;
+    }
+    CHECK(tsdb_insert(wdb, many_s, many_ts, many_v, 80) == 0);
+    while (tsdb_feed_next(wf, 0, &ev) == 0) {
+        CHECK(ev.kind != TSDB_FEED_END);
+        CHECK(fstate_apply(&wm, &ev));
+    }
+    size_t ahead_rows = 0;
+    for (int i = 0; i < 50 && (fm.rows < wm.rows || ahead_rows < 80); i++) {
+        while (tsdb_feed_next(ff, 20, &ev) == 0) {
+            CHECK(ev.kind != TSDB_FEED_END);
+            CHECK(fstate_apply(&fm, &ev));
+        }
+        while (tsdb_feed_next(af, 20, &ev) == 0) {
+            CHECK(ev.kind != TSDB_FEED_END);
+            if (ev.kind == TSDB_FEED_ROWS)
+                ahead_rows += ev.n;
+        }
+    }
+    CHECK(fm.rows == wm.rows && fm.hash == wm.hash && ahead_rows == 80);
+    tsdb_feed_close(af);
+
+    /* 2. Flush (seals fwal_), create NEW series s1 after follower opened, bulk insert, delete, replace, retention. */
+    CHECK(tsdb_flush(wdb) == 0);
+    /* 2b. Simulate stale NFS EOF on the sealed first segment (feedread_test_short_eof): follower must reopen the
+     * segment by name and deliver its full tail rather than skipping records or reporting CORRUPT. */
+    {
+        eng *wg2 = feed_volume_ref(wdb, 0);
+        pthread_mutex_lock(&wg2->buf_lock);
+        uint64_t sealed_seq = wg2->wal_seq > 1 ? wg2->wal_seq - 1 : 1;
+        pthread_mutex_unlock(&wg2->buf_lock);
+        feed_volume_unref(&wg2);
+        int64_t next_ts[2] = {DAY - 2000, DAY - 1000};
+        float next_v[2] = {7.0f, 8.0f};
+        CHECK(tsdb_insert_series(wdb, s0, next_ts, next_v, 2) == 0);
+        CHECK(tsdb_flush(wdb) == 0);
+        atomic_store(&feedread_test_short_eof, sealed_seq);
+        tsdb_feed *sf = NULL;
+        CHECK(tsdb_feed_open(fdb, &fopts, &sf) == 0);
+        fstate sm = {0};
+        for (int i = 0; i < 50 && sm.rows < 90; i++) {
+            while (tsdb_feed_next(sf, 20, &ev) == 0) {
+                CHECK(ev.kind != TSDB_FEED_END);
+                CHECK(fstate_apply(&sm, &ev));
+            }
+        }
+        atomic_store(&feedread_test_short_eof, 0);
+        CHECK(sm.rows == 90); /* 4 (ts1) + 4 (ts2) + 80 (many_s) + 2 (next_ts): no tail skipped! */
+        tsdb_feed_close(sf);
+    }
+    CHECK(tsdb_series_create_ex(wdb, "s1", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &s1) == 0);
+    int64_t bts[32];
+    float bv[32];
+    for (int i = 0; i < 32; i++) {
+        bts[i] = DAY + (int64_t)i * 1000;
+        bv[i] = (float)(100 + i);
+    }
+    CHECK(tsdb_insert_series(wdb, s1, bts, bv, 32) == 0);
+    CHECK(tsdb_delete_range(wdb, s1, DAY + 5000, DAY + 10000) == 0);
+    int64_t rts[2] = {DAY + 6000, DAY + 7000};
+    float rv[2] = {999.0f, 1000.0f};
+    tsdb_values rvals = {TSDB_FLOAT32, rv, NULL};
+    CHECK(tsdb_replace_range(wdb, s1, DAY + 5000, DAY + 10000, rts, &rvals, 2) == 0);
+    CHECK(tsdb_set_retention(wdb, s0, 7 * DAY) == 0);
+    CHECK(tsdb_flush(wdb) == 0);
+    atomic_store(&feed_pos_write_ms, saved_ms);
+
+    /* Drain both writer and follower feeds and assert identical event hash, count, and final position! */
+    while (tsdb_feed_next(wf, 0, &ev) == 0) {
+        CHECK(ev.kind != TSDB_FEED_END);
+        CHECK(fstate_apply(&wm, &ev));
+    }
+    for (int i = 0; i < 50 && fm.last < wm.last; i++) {
+        while (tsdb_feed_next(ff, 20, &ev) == 0) {
+            CHECK(ev.kind != TSDB_FEED_END);
+            CHECK(fstate_apply(&fm, &ev));
+        }
+    }
+    if (!(fm.events == wm.events && fm.rows == wm.rows && fm.last == wm.last && fm.hash == wm.hash))
+        fprintf(stderr, "  follower mismatch: f=(ev=%zu rows=%zu last=%" PRIu64 " hash=%016" PRIx64 ") w=(ev=%zu rows=%zu last=%" PRIu64 " hash=%016" PRIx64 ")\n",
+                fm.events, fm.rows, fm.last, fm.hash, wm.events, wm.rows, wm.last, wm.hash);
+    CHECK(fm.events == wm.events && fm.rows == wm.rows && fm.last == wm.last && fm.hash == wm.hash);
+    tsdb_feed_close(wf);
+
+    /* 3. Park caught-up follower ff at the end of a sealed segment, let cleaner remove that segment (floor == fm.last),
+     * then write into the next segment: ff MUST keep delivering without false FEED_GONE, while an older cursor
+     * strictly below the floor gets FEED_GONE! */
+    tsdb_feed_cursor old_cur = {.feed_id = 0, .event = 1, .check = 0, .volume = 0};
+    tsdb_feed_info fi;
+    CHECK(tsdb_feed_info_get(wdb, 0, &fi) == 0 && fi.on);
+    old_cur.feed_id = fi.feed_id;
+    /* Write a batch, flush so ff catches up to the end of that sealed segment, then remove it via cleaner. */
+    int64_t ts3[4] = {2 * DAY, 2 * DAY + 1000, 2 * DAY + 2000, 2 * DAY + 3000};
+    CHECK(tsdb_insert_series(wdb, s0, ts3, v1, 4) == 0);
+    CHECK(tsdb_flush(wdb) == 0);
+    size_t want_rows_before_evict = fm.rows + 4;
+    for (int i = 0; i < 50 && fm.rows < want_rows_before_evict; i++) {
+        while (tsdb_feed_next(ff, 20, &ev) == 0) {
+            CHECK(ev.kind != TSDB_FEED_END);
+            CHECK(fstate_apply(&fm, &ev));
+        }
+    }
+    CHECK(fm.rows == want_rows_before_evict);
+    /* Write one more segment so the segment ff is parked on is not the newest, then shrink max_bytes so cleaner
+     * removes everything up to and including ff's parked segment (floor == fm.last). Wait: keep the new segment unread
+     * by ff? Wait: cleaner keeps newest fwal_, so ff parked at the end of segment K, write & flush segment K+1
+     * without draining ff? No: cleaner sets floor to K.last == fm.last and unlinks K! Then ff advances to K+1! */
+    int64_t ts4[4] = {2 * DAY + 4000, 2 * DAY + 5000, 2 * DAY + 6000, 2 * DAY + 7000};
+    CHECK(tsdb_insert_series(wdb, s0, ts4, v2, 4) == 0);
+    CHECK(tsdb_flush(wdb) == 0);
+    wg = feed_volume_ref(wdb, 0);
+    pthread_mutex_lock(&wg->feed_lock);
+    wg->feed.max_bytes = 1;
+    pthread_mutex_unlock(&wg->feed_lock);
+    feed_cleaner_wake(wg);
+    bool advanced = false;
+    for (int i = 0; i < 100; i++) {
+        pthread_mutex_lock(&wg->feed_lock);
+        advanced = wg->feed_floor_event == fm.last;
+        pthread_mutex_unlock(&wg->feed_lock);
+        if (advanced)
+            break;
+        feed_cleaner_wake(wg);
+        usleep(10000);
+    }
+    feed_volume_unref(&wg);
+    CHECK(advanced);
+    /* ff's parked segment was unlinked (floor == fm.last), and ts4 is in the next segment -> ff MUST deliver ts4! */
+    for (int i = 0; i < 50 && fm.rows < want_rows_before_evict + 4; i++) {
+        while (tsdb_feed_next(ff, 20, &ev) == 0) {
+            CHECK(ev.kind != TSDB_FEED_END);
+            CHECK(fstate_apply(&fm, &ev));
+        }
+    }
+    CHECK(fm.rows == want_rows_before_evict + 4);
+    tsdb_feed_close(ff);
+
+    tsdb_feed_opts gopts = {.cursors = &old_cur, .ncursors = 1};
+    tsdb_feed *gf = NULL;
+    CHECK(tsdb_feed_open(fdb, &gopts, &gf) == 0);
+    CHECK(tsdb_feed_next(gf, 100, &ev) == 0 && ev.kind == TSDB_FEED_END && ev.status == TSDB_ERR_FEED_GONE);
+    tsdb_feed_close(gf);
+
+    /* 4. Offline read-only handle (follow = 0) after writer closes cleanly: reads normally, and cursor past end resets. */
+    CHECK(tsdb_close(fdb) == 0);
+    CHECK(tsdb_close(wdb) == 0);
+    ro.follow = 0;
+    CHECK(tsdb_open(dir, &ro, &fdb) == 0);
+    CHECK(tsdb_feed_open(fdb, &fopts, &ff) == 0);
+    size_t ro_ev = 0;
+    while (tsdb_feed_next(ff, 0, &ev) == 0) {
+        CHECK(ev.kind != TSDB_FEED_END);
+        ro_ev++;
+    }
+    CHECK(ro_ev > 0);
+    tsdb_feed_close(ff);
+    tsdb_feed_cursor past_cur = {.feed_id = fi.feed_id, .event = fm.last + 1000, .check = 0, .volume = 0};
+    tsdb_feed_opts popts = {.cursors = &past_cur, .ncursors = 1};
+    CHECK(tsdb_feed_open(fdb, &popts, &ff) == 0);
+    CHECK(tsdb_feed_next(ff, 0, &ev) == 0 && ev.kind == TSDB_FEED_END && ev.status == TSDB_ERR_FEED_RESET);
+    tsdb_feed_close(ff);
+    CHECK(tsdb_close(fdb) == 0);
+
+    atomic_store(&feed_pos_write_ms, saved_ms);
+    printf("  follower: FEEDPOS gating, ahead cursor, unflushed series reload, live parity, FEED_GONE, offline RO\n");
+}
+
 /* ------------------------------------------------------------------ main */
 
 static bool plant(const char *m)
@@ -2012,6 +2300,7 @@ int main(int argc, char **argv)
     RUN("bounds", test_bounds());
     RUN("empty", test_empty());
     RUN("failed", test_failed());
+    RUN("follower", test_follower());
     RUN("live", test_live(mutant_name ? 50 : 400));
     if (access(SHIM, R_OK) != 0) {
         printf("test_feed: %s is missing: the power cases are skipped\n", SHIM);

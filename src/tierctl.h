@@ -47,6 +47,9 @@ void tierctl_wake(struct tier *t);
 /* Snapshots live rebuild progress for tier status. Returns false if no tierctl is attached. */
 bool tierctl_get_progress(const struct tier *t, tierctl_progress *out);
 
+/* Returns the live chunk_backend store index for TIERS slot `tier_idx` (including stores added while open), or -1. */
+int tierctl_slot_be_idx(const struct tier *t, size_t tier_idx);
+
 /* True if `<store_path>/REBUILDING` exists on disk (replacement rebuild not yet durably finished). */
 bool tierctl_store_rebuilding(const char *store_path);
 

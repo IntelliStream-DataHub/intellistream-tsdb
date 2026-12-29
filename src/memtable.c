@@ -2062,8 +2062,10 @@ static int wal_write_sync(eng *db, int fd, uint64_t seq, uint64_t *off, uint8_t 
 static void wal_durable_set(eng *db, uint64_t upto)
 {
     atomic_store(&db->wal_durable, upto);
-    if (atomic_load_explicit(&db->feed_on, memory_order_relaxed))
+    if (atomic_load_explicit(&db->feed_on, memory_order_relaxed)) {
+        feed_pos_note(db, db->wal_last_seq, db->wal_last_off + db->wal_last_len, upto, false);
         feed_read_wake();
+    }
     const struct jr_ops *jr = eng_jr(db);
     if (jr && jr->synced && eng_test_mutant != MUT_LEADER_NO_SYNCED)
         jr->synced(jr->ctx, db, upto);

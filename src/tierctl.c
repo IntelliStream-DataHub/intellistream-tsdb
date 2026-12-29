@@ -1964,6 +1964,22 @@ bool tierctl_get_progress(const tier *t, tierctl_progress *out)
     return true;
 }
 
+int tierctl_slot_be_idx(const tier *t, size_t tier_idx)
+{
+    if (!t || tier_idx >= TIERS_STORES_MAX)
+        return -1;
+    struct tierctl *ctl = atomic_load_explicit(&((tier *)t)->ctl, memory_order_acquire);
+    if (ctl) {
+        int idx = -1;
+        pthread_mutex_lock(&ctl->mu);
+        if ((int)tier_idx < ctl->nslots)
+            idx = ctl->slots[tier_idx].be_idx;
+        pthread_mutex_unlock(&ctl->mu);
+        return idx;
+    }
+    return t->tiers_to_be[tier_idx];
+}
+
 int tierctl_wait_idle(tier *t, int timeout_ms)
 {
     if (!t)
@@ -2893,6 +2909,12 @@ bool tierctl_get_progress(const struct tier *t, tierctl_progress *out)
         out->shrink_store = -1;
     }
     return false;
+}
+int tierctl_slot_be_idx(const struct tier *t, size_t tier_idx)
+{
+    (void)t;
+    (void)tier_idx;
+    return -1;
 }
 int tierctl_wait_idle(struct tier *t, int timeout_ms)
 {

@@ -56,9 +56,10 @@
 #include "tierfill.h"
 #include "tierctl.h"
 #include "tiersalv.h"
+#include "tierscrub.h"
 #include "tiers.h"
-#include "chunk.h"
 #include "settle.h"
+#include "chunk.h"
 #include "summary.h"
 
 #include <dirent.h>
@@ -70,6 +71,7 @@
 #include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #define VOLUMES_FILE "VOLUMES"
@@ -2306,10 +2308,132 @@ int tsdb_tier_add_dir(const char *dir, const char *path, const char *tier_class,
 
 int tsdb_tier_set(tsdb *db, const tsdb_tier_settings *settings)
 {
+#ifndef TSDB_EC
     (void)db;
     (void)settings;
-    fprintf(stderr, "tsdb: tsdb_tier_set: not built\n");
+    fprintf(stderr, "tsdb: tier set: not built with the erasure codec (TSDB_EC)\n");
     return TSDB_ERR_INVALID;
+#else
+    if (!db || !settings)
+        return TSDB_ERR_INVALID;
+    if (db->opt.read_only || db->opt.follow)
+        return TSDB_ERR_READONLY;
+    if (db->cluster) {
+        fprintf(stderr, "tsdb: tier set: cluster handles do not use local tiers: refused\n");
+        return TSDB_ERR_INVALID;
+    }
+    if (eng_check(db->vols[0]))
+        return TSDB_ERR_IO;
+    const uint32_t valid_mask = TSDB_TIER_SET_REDUNDANCY | TSDB_TIER_SET_AFTER | TSDB_TIER_SET_HIGH_PCT |
+                                TSDB_TIER_SET_YOUNG_HIGH_PCT | TSDB_TIER_SET_REBUILD_MB_S |
+                                TSDB_TIER_SET_SCRUB_MB_S | TSDB_TIER_SET_SCRUB_DAYS;
+    if (settings->set_mask == 0 || (settings->set_mask & ~valid_mask) != 0)
+        return TSDB_ERR_INVALID;
+    if (settings->volume != TIERS_VOL_ALL && settings->volume > 65534u)
+        return TSDB_ERR_INVALID;
+    if (settings->set_mask & TSDB_TIER_SET_REDUNDANCY) {
+        if (settings->k < 1 || settings->k > CHUNK_K_MAX || settings->m > CHUNK_M_MAX)
+            return TSDB_ERR_INVALID;
+    }
+    if ((settings->set_mask & TSDB_TIER_SET_AFTER) && settings->tier_after_s > (uint64_t)TIER_SECONDS_MAX)
+        return TSDB_ERR_INVALID;
+    if ((settings->set_mask & TSDB_TIER_SET_HIGH_PCT) &&
+        (settings->tier_high_pct < 1u || settings->tier_high_pct > 100u))
+        return TSDB_ERR_INVALID;
+    if ((settings->set_mask & TSDB_TIER_SET_YOUNG_HIGH_PCT) &&
+        (settings->young_high_pct < 1u || settings->young_high_pct > 100u))
+        return TSDB_ERR_INVALID;
+    if ((settings->set_mask & TSDB_TIER_SET_REBUILD_MB_S) &&
+        (settings->rebuild_mb_s < 1u || settings->rebuild_mb_s > 100000u))
+        return TSDB_ERR_INVALID;
+    if ((settings->set_mask & TSDB_TIER_SET_SCRUB_MB_S) &&
+        (settings->scrub_mb_s < 1u || settings->scrub_mb_s > 100000u))
+        return TSDB_ERR_INVALID;
+    if ((settings->set_mask & TSDB_TIER_SET_SCRUB_DAYS) && settings->scrub_days > 3650u)
+        return TSDB_ERR_INVALID;
+
+    bool vol_existed = faccessat(db->dirfd, VOLUMES_FILE, F_OK, AT_SYMLINK_NOFOLLOW) == 0;
+    int vfd = openat(db->dirfd, VOLUMES_FILE, O_RDWR | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (vfd < 0)
+        return TSDB_ERR_IO;
+    char **vpaths = NULL;
+    size_t nv = 0;
+    off_t vsize = 0;
+    tiers_view tv;
+    tiers_view_init(&tv);
+    int rc = volumes_lock(vfd, F_WRLCK);
+    if (rc == 0)
+        rc = volumes_parse(vfd, true, db->opt.fsync, &vpaths, &nv, &vsize);
+    if (rc == 0)
+        rc = tiers_load(db->dirfd, true, db->opt.fsync, &tv);
+    bool has_db_id = false;
+    uint8_t db_id[16];
+    if (rc == 0) {
+        if (tv.nstores == 0) {
+            fprintf(stderr, "tsdb: tier set: %s has no tier stores; add stores first\n", db->dir);
+            rc = TSDB_ERR_INVALID;
+        } else {
+            rc = tiers_db_id_read(db->dirfd, &has_db_id, db_id);
+            if (rc == 0 && !has_db_id) {
+                fprintf(stderr, "tsdb: tier set: %s/%s lists %zu store(s) but root META has no db_id=: refused\n",
+                        db->dir, TIERS_FILE, tv.nstores);
+                rc = TSDB_ERR_CORRUPT;
+            }
+        }
+    }
+    if (rc == 0 && settings->volume != TIERS_VOL_ALL && (size_t)settings->volume > nv) {
+        fprintf(stderr, "tsdb: tier set: volume %u does not exist (database has %zu volume(s))\n", settings->volume,
+                nv + 1);
+        rc = TSDB_ERR_INVALID;
+    }
+    if (rc == 0 && (settings->set_mask & TSDB_TIER_SET_REDUNDANCY)) {
+        bool all_sc = true;
+        size_t elig_stores = 0;
+        for (size_t i = 0; i < tv.nstores; i++) {
+            uint8_t st = tv.stores[i].state;
+            if (st == TIERS_STATE_REMOVED || st == TIERS_STATE_SHRINKING)
+                continue;
+            elig_stores++;
+            if (!tv.stores[i].single_copy)
+                all_sc = false;
+        }
+        if (elig_stores == 0)
+            all_sc = false;
+        if (settings->m == 0) {
+            if (settings->k != 1 || !all_sc) {
+                fprintf(stderr, "tsdb: tier set: %u+0 redundancy requires k = 1 and every store to be single-copy\n",
+                        (unsigned)settings->k);
+                rc = TSDB_ERR_INVALID;
+            }
+        } else if ((size_t)settings->k + (size_t)settings->m > elig_stores) {
+            fprintf(stderr, "tsdb: tier set: redundancy %u+%u requires %u stores, only %zu configured\n",
+                    (unsigned)settings->k, (unsigned)settings->m, (unsigned)(settings->k + settings->m), elig_stores);
+            rc = TSDB_ERR_INVALID;
+        }
+    }
+    if (rc == 0) {
+        tiers_settings ts = {
+            .set_mask = settings->set_mask,
+            .k = settings->k,
+            .m = settings->m,
+            .tier_after_s = settings->tier_after_s,
+            .tier_high_pct = settings->tier_high_pct,
+            .young_high_pct = settings->young_high_pct,
+            .rebuild_mb_s = settings->rebuild_mb_s,
+            .scrub_mb_s = settings->scrub_mb_s,
+            .scrub_days = settings->scrub_days,
+        };
+        rc = tiers_append_settings(db->dirfd, db->opt.fsync, settings->volume, &ts);
+        if (rc == 0 && !vol_existed && db->opt.fsync && tsdb_fsync(db->dirfd) != 0)
+            rc = TSDB_ERR_IO;
+    }
+    tiers_view_free(&tv);
+    paths_free(vpaths, nv);
+    close(vfd); /* releases VOLUMES OFD write lock */
+    if (rc == 0 && db->tier)
+        tierctl_wake(db->tier);
+    return rc;
+#endif
 }
 
 int tsdb_tier_lost(tsdb *db, const char *store, const char *replace_path, uint32_t flags)
@@ -2399,11 +2523,174 @@ int tsdb_tier_salvage(tsdb *db, int64_t partition, int all_partitions, int force
 
 int tsdb_tier_status(tsdb *db, tsdb_tier_info *out)
 {
-    (void)db;
     if (out)
         memset(out, 0, sizeof *out);
-    fprintf(stderr, "tsdb: tsdb_tier_status: not built\n");
+#ifndef TSDB_EC
+    (void)db;
+    fprintf(stderr, "tsdb: tier status: not built with the erasure codec (TSDB_EC)\n");
     return TSDB_ERR_INVALID;
+#else
+    if (!db || !out)
+        return TSDB_ERR_INVALID;
+    if (db->cluster) {
+        fprintf(stderr, "tsdb: tier status: cluster handles do not use local tiers: refused\n");
+        return TSDB_ERR_INVALID;
+    }
+    out->days_to_full = -1;
+    tiers_view tv;
+    tiers_view_init(&tv);
+    int rc = tiers_load(db->dirfd, false, false, &tv);
+    if (rc != 0) {
+        tiers_view_free(&tv);
+        return rc;
+    }
+    if (tv.nstores == 0) {
+        tiers_view_free(&tv);
+        return 0;
+    }
+    bool has_db_id = false;
+    uint8_t db_id[16];
+    memset(db_id, 0, sizeof db_id);
+    rc = tiers_db_id_read(db->dirfd, &has_db_id, db_id);
+    if (rc != 0 || !has_db_id) {
+        tiers_view_free(&tv);
+        return rc != 0 ? rc : TSDB_ERR_CORRUPT;
+    }
+
+    tsdb_tier_store_info *stores = calloc(tv.nstores, sizeof *stores);
+    if (!stores) {
+        tiers_view_free(&tv);
+        return TSDB_ERR_NOMEM;
+    }
+    tierscrub_snapshot scrub_snap;
+    bool have_scrub_snap = db->tier && tierscrub_get_snapshot(db->tier, &scrub_snap);
+    chunk_backend *be = db->tier ? tier_backend(db->tier) : NULL;
+
+    bool all_sc = true;
+    size_t n_down = 0, n_lost = 0, n_replacing = 0, n_shrinking = 0, n_removed = 0;
+    for (size_t i = 0; i < tv.nstores; i++) {
+        const tiers_store *st = &tv.stores[i];
+        tsdb_tier_store_info *si = &stores[i];
+        const uint8_t *cur_id = st->state == TIERS_STATE_REPLACED_BY ? st->replaced_by : st->id;
+        memcpy(si->id, cur_id, 16);
+        si->cls = st->cls;
+        si->single_copy = st->single_copy ? 1 : 0;
+        si->state = st->state;
+        if (st->path)
+            snprintf(si->path, sizeof si->path, "%s", st->path);
+
+        if (st->state == TIERS_STATE_REMOVED) {
+            n_removed++;
+            continue;
+        }
+        if (st->state == TIERS_STATE_SHRINKING) {
+            n_shrinking++;
+            continue;
+        }
+        if (!st->single_copy)
+            all_sc = false;
+        if (st->state == TIERS_STATE_LOST) {
+            n_lost++;
+            continue;
+        }
+
+        int be_idx = db->tier ? tierctl_slot_be_idx(db->tier, i) : -1;
+        if (be && be_idx >= 0) {
+            int bstate = chunk_be_store_state(be, be_idx);
+            if (bstate == CHUNK_STORE_REPLACING) {
+                n_replacing++;
+            } else if (bstate != CHUNK_STORE_UP) {
+                n_down++;
+            }
+            uint64_t used = 0, avail = 0, tot = 0;
+            if (tierfill_store_bytes(db->tier, be_idx, &used, &avail, &tot) == 0)
+                si->bytes = used;
+            if (have_scrub_snap && be_idx < scrub_snap.nstores && scrub_snap.stores[be_idx].has_data) {
+                uint64_t dmg = scrub_snap.stores[be_idx].damaged;
+                uint64_t rep = scrub_snap.stores[be_idx].repaired;
+                si->damaged_cells = dmg > rep ? dmg - rep : 0;
+            } else if (!have_scrub_snap && bstate == CHUNK_STORE_UP && st->path) {
+                /* Read-only tiers have no live scrubber; never do synchronous path I/O for non-UP stores. */
+                tierscrub_store_stats ss;
+                if (tierscrub_read_store_file(st->path, &ss) == 0 && ss.has_data)
+                    si->damaged_cells = ss.damaged > ss.repaired ? ss.damaged - ss.repaired : 0;
+            }
+        } else if (be && !db->opt.read_only) {
+            /* Live writer with a store not yet attached to backend: never block on synchronous path I/O (may be hung NFS). */
+            if (st->state == TIERS_STATE_REPLACED_BY)
+                n_replacing++;
+            else
+                n_down++;
+        } else {
+            uint8_t disk_id[16];
+            chunk_store_owner ow;
+            int mrc = st->path ? chunk_store_meta_read(st->path, disk_id, &ow) : TSDB_ERR_NOTFOUND;
+            if (mrc != 0 || memcmp(disk_id, cur_id, 16) != 0 || !ow.db_set || memcmp(ow.db_id, db_id, 16) != 0) {
+                n_down++;
+            } else {
+                if (st->state == TIERS_STATE_REPLACED_BY && tierctl_store_rebuilding(st->path))
+                    n_replacing++;
+                struct statvfs sv;
+                if (statvfs(st->path, &sv) == 0 && sv.f_blocks > 0) {
+                    uint64_t fr = sv.f_frsize ? (uint64_t)sv.f_frsize : (uint64_t)sv.f_bsize;
+                    uint64_t used_blk = sv.f_blocks > sv.f_bfree ? (uint64_t)(sv.f_blocks - sv.f_bfree) : 0;
+                    si->bytes = used_blk * fr;
+                }
+                tierscrub_store_stats ss;
+                if (tierscrub_read_store_file(st->path, &ss) == 0 && ss.has_data)
+                    si->damaged_cells = ss.damaged > ss.repaired ? ss.damaged - ss.repaired : 0;
+            }
+        }
+    }
+
+    size_t n_live = tv.nstores - n_removed;
+    size_t n_non_shrinking = n_live - n_shrinking;
+    if (n_non_shrinking == 0)
+        all_sc = false;
+    int gk = 0, gm = 0;
+    bool active = false;
+    if (n_live > 0) {
+        if (tv.global.set_mask & TSDB_TIER_SET_REDUNDANCY) {
+            gk = (int)tv.global.k;
+            gm = (int)tv.global.m;
+            active = true;
+        } else if (tier_default_geom((int)n_non_shrinking, all_sc, &gk, &gm)) {
+            active = true;
+        }
+    }
+    bool underneath = active && all_sc && gm == 0;
+    int min_m = gm;
+    bool have_ec_vol = active && !underneath;
+    size_t nvols = tsdb_volume_count(db);
+    if (n_live > 0) {
+        for (size_t v = 0; v < nvols; v++) {
+            tiers_settings vs;
+            tiers_view_settings_for(&tv, (uint32_t)v, &vs);
+            int vm = (vs.set_mask & TSDB_TIER_SET_REDUNDANCY) ? (int)vs.m : gm;
+            bool vact = (vs.set_mask & TSDB_TIER_SET_REDUNDANCY) ? true : active;
+            if (!vact)
+                continue;
+            bool v_under = all_sc && vm == 0;
+            if (!v_under) {
+                if (!have_ec_vol || vm < min_m)
+                    min_m = vm;
+                have_ec_vol = true;
+            }
+        }
+    }
+    /* SHRINKING stores were LOST and still hold un-reencoded chunks until marked REMOVED, so they reduce margin
+     * (matching tools/tsdb-cli.c:cmd_tier_status). */
+    size_t n_unavail = n_down + n_lost + n_replacing + n_shrinking;
+    out->nstores = tv.nstores;
+    out->stores = stores;
+    out->k = (uint16_t)gk;
+    out->m = (uint16_t)gm;
+    out->margin = have_ec_vol ? (int32_t)(min_m - (int)n_unavail) : 0;
+    out->settles_waiting = db->tier ? ecsettle_tier_waiting_now(db->tier) : 0;
+    out->days_to_full = -1;
+    tiers_view_free(&tv);
+    return 0;
+#endif
 }
 
 void tsdb_tier_info_free(tsdb_tier_info *info)

@@ -520,16 +520,32 @@ static void *cleaner_main(void *arg)
 {
     eng *db = arg;
     tsdb_thread_name("tsdb-feedgc");
+    int64_t next_clean = eng_mono_ms();
     pthread_mutex_lock(&db->feed_lock);
     while (!db->cleaner_stop) {
+        bool do_clean = db->cleaner_wake || eng_mono_ms() >= next_clean;
+        db->cleaner_wake = false;
         pthread_mutex_unlock(&db->feed_lock);
-        int rc = clean_pass(db);
+        (void)feed_pos_flush_due(db);
+        int rc = 0;
+        if (do_clean) {
+            rc = clean_pass(db);
+            next_clean = eng_mono_ms() + 1000;
+        }
         pthread_mutex_lock(&db->feed_lock);
         if (rc != 0 && eng_check(db) != 0)
             break; /* a failed engine removes nothing more */
         if (db->cleaner_stop)
             break;
-        tsdb_cond_timedwait_ms(&db->feed_cv, &db->feed_lock, 1000);
+        int64_t now = eng_mono_ms();
+        int clean_wait = now >= next_clean ? 1 : (int)(next_clean - now);
+        if (db->cleaner_wake)
+            clean_wait = 0;
+        /* Re-check fpos_dirty under feed_lock so a note arriving during clean_pass is never delayed up to 1 s. */
+        int fpos_wait = feed_pos_wait_ms_locked(db);
+        int wait_ms = (fpos_wait >= 0 && fpos_wait < clean_wait) ? fpos_wait : clean_wait;
+        if (wait_ms > 0)
+            tsdb_cond_timedwait_ms(&db->feed_cv, &db->feed_lock, wait_ms);
     }
     pthread_mutex_unlock(&db->feed_lock);
     return NULL;
@@ -569,6 +585,7 @@ void feed_cleaner_wake(eng *db)
     if (!db->has_cleaner)
         return;
     pthread_mutex_lock(&db->feed_lock);
+    db->cleaner_wake = true;
     pthread_cond_broadcast(&db->feed_cv);
     pthread_mutex_unlock(&db->feed_lock);
 }

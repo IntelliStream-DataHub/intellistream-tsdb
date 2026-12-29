@@ -28,9 +28,13 @@
 
 #define FEED_MAGIC 0x3145454644425354ull /* "TSDBFEE1" little endian */
 #define FSLOTS_MAGIC 0x314c534644425354ull /* "TSDBFSL1" */
+#define FEEDPOS_MAGIC 0x31534f5046445354ull /* "TSDFPOS1" */
 #define FEED_SIZE 64
+#define FEEDPOS_SIZE 40
 #define FS_PAGE 4096
 #define FS_HDR 64
+
+_Atomic int feed_pos_write_ms = FEEDPOS_DEFAULT_MS;
 
 /* ------------------------------------------------------------------ names */
 
@@ -336,9 +340,208 @@ int fslots_open(struct eng *db)
 
 void fslots_close(struct eng *db)
 {
+    feed_pos_close(db);
     if (db->fs_fd >= 0)
         close(db->fs_fd);
     db->fs_fd = -1;
+}
+
+/* --------------------------------------------------------------- FEEDPOS (F5) */
+
+/* Open, pwrite in place at offset 0, and close without fsync: on NFS, close() flushes the 40 bytes to the server
+ * (close-to-open consistency, as manifest_publish does) so remote followers observe the durable bound promptly. */
+static void fpos_write_once(eng *db, uint64_t seq, uint64_t off, uint64_t fno)
+{
+    int fd = openat(db->dirfd, FEEDPOS_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return;
+    uint8_t b[FEEDPOS_SIZE];
+    uint64_t magic = FEEDPOS_MAGIC;
+    memcpy(b, &magic, 8);
+    memcpy(b + 8, &seq, 8);
+    memcpy(b + 16, &off, 8);
+    memcpy(b + 24, &fno, 8);
+    uint64_t h = xxh64(b, 32, 0);
+    memcpy(b + 32, &h, 8);
+    size_t done = 0;
+    while (done < sizeof b) {
+        ssize_t w = pwrite(fd, b + done, sizeof b - done, (off_t)done);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            break;
+        done += (size_t)w;
+    }
+    close(fd); /* unsynced hint for followers: a lost/failed write leaves an older, still true, value */
+}
+
+/* Record the writer's newest durable position for NFS followers.
+ * Non-forced calls (from wal_durable_set under the WAL writer role) NEVER perform file I/O inline so group commits
+ * never stall on NFS close(): they only record (seq, off, fno) and wake the cleaner thread via broadcast.
+ * Forced calls (open, flush rotation, close) write FEEDPOS inline once any in-flight write finishes. */
+void feed_pos_note(eng *db, uint64_t seq, uint64_t off, uint64_t fno, bool force)
+{
+    if (!db || db->opt.read_only || db->opt.follow)
+        return;
+    pthread_mutex_lock(&db->feed_lock);
+    if (!atomic_load(&db->feed_on)) {
+        pthread_mutex_unlock(&db->feed_lock);
+        return;
+    }
+    bool was_dirty = db->fpos_dirty;
+    if (fno > db->fpos_fno || (fno == db->fpos_fno && (seq > db->fpos_seq || (seq == db->fpos_seq && off > db->fpos_off)))) {
+        db->fpos_seq = seq;
+        db->fpos_off = off;
+        db->fpos_fno = fno;
+        db->fpos_dirty = true;
+    }
+    if (!force) {
+        if (db->fpos_dirty && !was_dirty)
+            pthread_cond_broadcast(&db->feed_cv);
+        pthread_mutex_unlock(&db->feed_lock);
+        return;
+    }
+    while (db->fpos_busy)
+        pthread_cond_wait(&db->feed_cv, &db->feed_lock);
+    bool due = atomic_load(&db->feed_on) && db->fpos_dirty;
+    uint64_t wseq = 0, woff = 0, wfno = 0;
+    if (due) {
+        db->fpos_busy = true;
+        db->fpos_dirty = false;
+        db->fpos_write_ms = eng_mono_ms();
+        wseq = db->fpos_seq;
+        woff = db->fpos_off;
+        wfno = db->fpos_fno;
+    }
+    pthread_mutex_unlock(&db->feed_lock);
+    if (due) {
+        fpos_write_once(db, wseq, woff, wfno);
+        pthread_mutex_lock(&db->feed_lock);
+        db->fpos_busy = false;
+        pthread_cond_broadcast(&db->feed_cv);
+        pthread_mutex_unlock(&db->feed_lock);
+    }
+}
+
+int feed_pos_wait_ms_locked(eng *db)
+{
+    if (!db || db->opt.read_only || db->opt.follow || !atomic_load(&db->feed_on) || !db->fpos_dirty)
+        return -1;
+    if (db->fpos_busy)
+        return 5;
+    int iv = atomic_load_explicit(&feed_pos_write_ms, memory_order_relaxed);
+    int64_t interval = iv >= 0 ? iv : FEEDPOS_DEFAULT_MS;
+    if (db->fpos_write_ms == 0)
+        return 0;
+    int64_t elapsed = eng_mono_ms() - db->fpos_write_ms;
+    if (elapsed >= interval)
+        return 0;
+    int rem = (int)(interval - elapsed);
+    return rem > 0 ? rem : 1;
+}
+
+int feed_pos_flush_due(eng *db)
+{
+    if (!db || db->opt.read_only || db->opt.follow)
+        return -1;
+    pthread_mutex_lock(&db->feed_lock);
+    if (!atomic_load(&db->feed_on) || !db->fpos_dirty) {
+        pthread_mutex_unlock(&db->feed_lock);
+        return -1;
+    }
+    int64_t now = eng_mono_ms();
+    int iv = atomic_load_explicit(&feed_pos_write_ms, memory_order_relaxed);
+    int64_t interval = iv >= 0 ? iv : FEEDPOS_DEFAULT_MS;
+    int64_t elapsed = db->fpos_write_ms ? now - db->fpos_write_ms : interval;
+    if (db->fpos_busy || elapsed < interval) {
+        int rem = elapsed < interval ? (int)(interval - elapsed) : 5;
+        pthread_mutex_unlock(&db->feed_lock);
+        return rem > 0 ? rem : 1;
+    }
+    db->fpos_busy = true;
+    db->fpos_dirty = false;
+    db->fpos_write_ms = now;
+    uint64_t wseq = db->fpos_seq, woff = db->fpos_off, wfno = db->fpos_fno;
+    pthread_mutex_unlock(&db->feed_lock);
+    fpos_write_once(db, wseq, woff, wfno);
+    pthread_mutex_lock(&db->feed_lock);
+    db->fpos_busy = false;
+    pthread_cond_broadcast(&db->feed_cv);
+    int next = db->fpos_dirty ? (interval > 0 ? (int)interval : 1) : -1;
+    pthread_mutex_unlock(&db->feed_lock);
+    return next;
+}
+
+void feed_pos_flush(eng *db)
+{
+    if (!db || db->opt.read_only || db->opt.follow)
+        return;
+    pthread_mutex_lock(&db->feed_lock);
+    while (db->fpos_busy)
+        pthread_cond_wait(&db->feed_cv, &db->feed_lock);
+    bool due = atomic_load(&db->feed_on) && db->fpos_dirty;
+    uint64_t wseq = 0, woff = 0, wfno = 0;
+    if (due) {
+        db->fpos_busy = true;
+        db->fpos_dirty = false;
+        db->fpos_write_ms = eng_mono_ms();
+        wseq = db->fpos_seq;
+        woff = db->fpos_off;
+        wfno = db->fpos_fno;
+    }
+    pthread_mutex_unlock(&db->feed_lock);
+    if (due) {
+        fpos_write_once(db, wseq, woff, wfno);
+        pthread_mutex_lock(&db->feed_lock);
+        db->fpos_busy = false;
+        pthread_cond_broadcast(&db->feed_cv);
+        pthread_mutex_unlock(&db->feed_lock);
+    }
+}
+
+void feed_pos_close(eng *db)
+{
+    if (!db)
+        return;
+    /* Wait for any concurrent fpos_write_once to finish; if feed_on is still true (clean close, not eng_feed_disable),
+     * flush any pending dirty position first. After feed_on became false, no new writer can start under feed_lock. */
+    feed_pos_flush(db);
+    pthread_mutex_lock(&db->feed_lock);
+    while (db->fpos_busy)
+        pthread_cond_wait(&db->feed_cv, &db->feed_lock);
+    db->fpos_dirty = false;
+    db->fpos_write_ms = 0;
+    db->fpos_seq = db->fpos_off = db->fpos_fno = 0;
+    pthread_mutex_unlock(&db->feed_lock);
+}
+
+int feed_pos_read(int dirfd, feed_pos_rec *out)
+{
+    if (!out)
+        return TSDB_ERR_INVALID;
+    memset(out, 0, sizeof *out);
+    int fd = openat(dirfd, FEEDPOS_FILE, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+    uint8_t b[FEEDPOS_SIZE];
+    ssize_t r;
+    do {
+        r = pread(fd, b, sizeof b, 0);
+    } while (r < 0 && errno == EINTR);
+    close(fd);
+    if (r < 0)
+        return TSDB_ERR_IO;
+    if (r != FEEDPOS_SIZE)
+        return TSDB_ERR_CORRUPT;
+    uint64_t magic, h;
+    memcpy(&magic, b, 8);
+    memcpy(&h, b + 32, 8);
+    if (magic != FEEDPOS_MAGIC || h != xxh64(b, 32, 0))
+        return TSDB_ERR_CORRUPT;
+    memcpy(&out->seq, b + 8, 8);
+    memcpy(&out->off, b + 16, 8);
+    memcpy(&out->fno, b + 24, 8);
+    return 0;
 }
 
 /* A checkpoint with a higher floor: scratch half, fdatasync, then it is the anchor. Never writes the anchor. A failed
@@ -591,7 +794,8 @@ static int scrub(const feed_dir *d, bool all, bool *removed)
     struct dirent *e;
     for (errno = 0; (e = readdir(dir)); errno = 0) {
         const char *nm = e->d_name;
-        bool kill = fwal_file_name(nm) || feed_link_file(nm, NULL, NULL) || strcmp(nm, FEEDSLOTS_FILE) == 0 || strcmp(nm, FEEDSLOTS_FILE ".tmp") == 0 ||
+        bool kill = fwal_file_name(nm) || feed_link_file(nm, NULL, NULL) || strcmp(nm, FEEDSLOTS_FILE) == 0 ||
+                    strcmp(nm, FEEDSLOTS_FILE ".tmp") == 0 || strcmp(nm, FEEDPOS_FILE) == 0 ||
                     strcmp(nm, FEED_FILE ".tmp") == 0 || (all && strcmp(nm, FEED_FILE) == 0);
         if (!kill)
             continue;
@@ -634,7 +838,8 @@ int feed_dir_state(int dirfd, feed_state *s)
             s->any_fwal = true;
         else if (feed_link_file(e->d_name, NULL, NULL))
             s->junk = true; /* looked at only where the feed is off */
-        else if (strcmp(e->d_name, FEEDSLOTS_FILE ".tmp") == 0 || strcmp(e->d_name, FEED_FILE ".tmp") == 0)
+        else if (strcmp(e->d_name, FEEDSLOTS_FILE ".tmp") == 0 || strcmp(e->d_name, FEED_FILE ".tmp") == 0 ||
+                 strcmp(e->d_name, FEEDPOS_FILE) == 0)
             s->junk = true;
     }
     rc = errno ? TSDB_ERR_IO : 0;

@@ -584,8 +584,9 @@ typedef struct tsdb_tier_info {
     int64_t days_to_full; /* -1 if unknown */
 } tsdb_tier_info;
 
-/* Local tier control (R15): tsdb_tier_lost (--replace when replace_path != NULL, --shrink when NULL) and
- * tsdb_tier_salvage are implemented; tsdb_tier_set and tsdb_tier_status remain stubbed until their tracks land. */
+/* Local tier control (R15): tsdb_tier_set persists global or per-volume settings to TIERS and wakes a live tier;
+ * tsdb_tier_lost (--replace when replace_path != NULL, --shrink when NULL), tsdb_tier_salvage, and tsdb_tier_status
+ * inspect and manage the local settled tier. */
 int tsdb_tier_set(tsdb *db, const tsdb_tier_settings *settings);
 int tsdb_tier_lost(tsdb *db, const char *store, const char *replace_path, uint32_t flags);
 int tsdb_tier_salvage(tsdb *db, int64_t partition, int all_partitions, int force);
@@ -641,8 +642,8 @@ int tsdb_feed_info_get(tsdb *t, uint32_t volume, tsdb_feed_info *out);
  *
  * tsdb_feed_open checks nothing but its arguments; a position that cannot be served ends its volume at the next
  * tsdb_feed_next (TSDB_FEED_END). A handle is used by one thread at a time and closed before the database. It works on the
- * database's writer, not on a read-only handle, a follower or a cluster volume (TSDB_FEED_END with TSDB_ERR_INVALID).
- * It reads every record of its volumes, whatever it selects. */
+ * database's writer and on read-only / following handles (bounded by the writer's FEEDPOS); cluster volumes end with
+ * TSDB_ERR_INVALID until cluster feed support is enabled. It reads every record of its volumes, whatever it selects. */
 typedef struct tsdb_feed tsdb_feed;
 
 /* A position: every event of `volume` up to `event` is behind it. Store all 24 bytes. */

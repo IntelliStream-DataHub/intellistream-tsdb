@@ -1615,6 +1615,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     if (db->wal_enabled) /* positions are log numbers: what the open found is the durable end (eng_leader_commit) */
         atomic_store_explicit(&db->wal_appended, db->fno_next - 1, memory_order_relaxed),
             atomic_store(&db->wal_durable, db->fno_next - 1);
+    if (!ro && db->wal_enabled && atomic_load(&db->feed_on))
+        feed_pos_note(db, db->wal_seq, db->wal_off, db->fno_next - 1, true);
     if (!ro) {
         if (!db->rp)
             db->wal_flushed = db->wal_seq - 1; /* the replay put every older segment into parts */

@@ -24,6 +24,8 @@ struct eng;
 
 #define FEED_FILE "FEED"
 #define FEEDSLOTS_FILE "FEEDSLOTS"
+#define FEEDPOS_FILE "FEEDPOS"
+#define FEEDPOS_DEFAULT_MS 50
 #define FEED_DEF_RETENTION_S 86400u            /* 24 h */
 #define FEED_DEF_MAX_BYTES (64ull << 30)       /* 64 GiB per volume */
 #define FEED_DEF_MIN_FREE_PCT 10u
@@ -149,6 +151,20 @@ typedef struct fseg {
     uint64_t last_hash; /* and its xxh64 */
     bool known;         /* first, last, last_ms and last_hash are filled */
 } fseg;
+
+/* F5 (NFS followers): FEEDPOS carries the writer's newest durable (seq, offset, fno), written in place without fsync. */
+typedef struct feed_pos_rec {
+    uint64_t seq;
+    uint64_t off;
+    uint64_t fno;
+} feed_pos_rec;
+extern _Atomic int feed_pos_write_ms; /* default FEEDPOS_DEFAULT_MS (50 ms) */
+int feed_pos_read(int dirfd, feed_pos_rec *out);
+void feed_pos_note(struct eng *db, uint64_t seq, uint64_t off, uint64_t fno, bool force);
+void feed_pos_flush(struct eng *db);
+int feed_pos_flush_due(struct eng *db); /* flushes if >= feed_pos_write_ms elapsed; returns ms until due, or -1 if clean */
+int feed_pos_wait_ms_locked(struct eng *db); /* feed_lock held: ms until FEEDPOS flush due, or -1 if clean */
+void feed_pos_close(struct eng *db);
 
 /* The cleaner (feedclean.c): one thread per engine, started when the feed is on and the engine is a writer. */
 int feed_cleaner_start(struct eng *db);

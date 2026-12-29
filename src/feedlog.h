@@ -104,6 +104,7 @@ enum { FR_MUT_NONE = 0, FR_MUT_NOT_DURABLE, FR_MUT_NO_FLOOR, FR_MUT_NO_CHECK, FR
        FR_MUT_END_GROUP };
 extern int feedread_test_mutant;
 extern _Atomic size_t feedread_test_max_cap;
+extern _Atomic uint64_t feedread_test_short_eof; /* tests: simulate NFS stale EOF on this seq until reopened */
 extern void (*feedread_test_hook)(void); /* tests: a segment has no further record, later ones not yet looked for */
 
 #endif

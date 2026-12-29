@@ -178,6 +178,18 @@ static void test_no_ec(void)
     cap_end(log, sizeof log);
     CHECK(strstr(log, "not built with the erasure codec") != NULL);
 
+    tsdb_tier_settings ts = {.volume = UINT32_MAX, .set_mask = TSDB_TIER_SET_AFTER, .tier_after_s = 60};
+    cap_begin();
+    CHECK(tsdb_tier_set(db, &ts) == TSDB_ERR_INVALID);
+    cap_end(log, sizeof log);
+    CHECK(strstr(log, "not built with the erasure codec") != NULL);
+
+    tsdb_tier_info ti;
+    cap_begin();
+    CHECK(tsdb_tier_status(db, &ti) == TSDB_ERR_INVALID);
+    cap_end(log, sizeof log);
+    CHECK(strstr(log, "not built with the erasure codec") != NULL);
+
     if (db)
         CHECK(tsdb_close(db) == 0);
 }
@@ -467,7 +479,7 @@ static void test_add_validation_and_binding(void)
     uint8_t db1_id[16], db2_id[16], got_id[16];
     CHECK(!tiers_tsdb_db_id(db1, db1_id));
 
-    /* Stubs return TSDB_ERR_INVALID and log "not built". */
+    /* Before any stores: tier_set/lost/salvage refuse INVALID; tier_status returns empty. */
     tsdb_tier_settings st_cfg;
     memset(&st_cfg, 0, sizeof st_cfg);
     tsdb_tier_info st_info;
@@ -475,7 +487,6 @@ static void test_add_validation_and_binding(void)
     cap_begin();
     CHECK(tsdb_tier_set(db1, &st_cfg) == TSDB_ERR_INVALID);
     cap_end(log, sizeof log);
-    CHECK(strstr(log, "not built") != NULL);
     cap_begin();
     CHECK(tsdb_tier_lost(db1, "s0", NULL, 0) == TSDB_ERR_INVALID);
     cap_end(log, sizeof log);
@@ -484,10 +495,8 @@ static void test_add_validation_and_binding(void)
     CHECK(tsdb_tier_salvage(db1, 0, 1, 0) == TSDB_ERR_INVALID);
     cap_end(log, sizeof log);
     CHECK(strstr(log, "no local tier") != NULL);
-    cap_begin();
-    CHECK(tsdb_tier_status(db1, &st_info) == TSDB_ERR_INVALID);
-    cap_end(log, sizeof log);
-    CHECK(strstr(log, "not built") != NULL);
+    CHECK(tsdb_tier_status(db1, &st_info) == 0);
+    CHECK(st_info.nstores == 0 && st_info.stores == NULL);
     tsdb_tier_info_free(&st_info);
 
     /* Path, class and flag validation refusals. */
@@ -1137,6 +1146,183 @@ static void test_power_loss(void)
 }
 #endif /* TSDB_EC */
 
+#ifdef TSDB_EC
+static void test_tier_set_and_status(void)
+{
+    char dbdir[PATH_MAX + 32], s0[PATH_MAX + 32], s1[PATH_MAX + 32], s2[PATH_MAX + 32];
+    snprintf(dbdir, sizeof dbdir, "%s/set_status_db", S);
+    snprintf(s0, sizeof s0, "%s/set_status_s0", S);
+    snprintf(s1, sizeof s1, "%s/set_status_s1", S);
+    snprintf(s2, sizeof s2, "%s/set_status_s2", S);
+    CHECK(mkdir(dbdir, 0755) == 0);
+
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.fsync = 0;
+    tsdb *db = NULL;
+    CHECK(tsdb_open(dbdir, &o, &db) == 0);
+
+    /* Before any stores: status returns empty cleanly, set fails INVALID. */
+    tsdb_tier_info info;
+    CHECK(tsdb_tier_status(db, &info) == 0);
+    CHECK(info.nstores == 0 && info.stores == NULL && info.k == 0 && info.m == 0 && info.days_to_full == -1);
+    tsdb_tier_info_free(&info);
+
+    tsdb_tier_settings bad = {.volume = UINT32_MAX, .set_mask = TSDB_TIER_SET_AFTER, .tier_after_s = 3600};
+    cap_begin();
+    CHECK(tsdb_tier_set(db, &bad) == TSDB_ERR_INVALID);
+    cap_end(NULL, 0);
+
+    /* Add 3 stores (default geometry 2+1). */
+    CHECK(tsdb_tier_add(db, s0, "hdd", TSDB_TIER_ALLOW_SHARED_DEV) == 0);
+    CHECK(tsdb_tier_add(db, s1, "hdd", TSDB_TIER_ALLOW_SHARED_DEV) == 0);
+    CHECK(tsdb_tier_add(db, s2, "ssd", TSDB_TIER_ALLOW_SHARED_DEV) == 0);
+
+    /* Validation checks on tsdb_tier_set. */
+    tsdb_tier_settings s = {.volume = UINT32_MAX, .set_mask = 0};
+    CHECK(tsdb_tier_set(db, &s) == TSDB_ERR_INVALID);
+    s = (tsdb_tier_settings){.volume = UINT32_MAX, .set_mask = 1u << 20};
+    CHECK(tsdb_tier_set(db, &s) == TSDB_ERR_INVALID);
+    s = (tsdb_tier_settings){.volume = UINT32_MAX, .set_mask = TSDB_TIER_SET_REDUNDANCY, .k = 3, .m = 1};
+    cap_begin();
+    CHECK(tsdb_tier_set(db, &s) == TSDB_ERR_INVALID); /* needs 4 stores, only 3 */
+    cap_end(NULL, 0);
+    s = (tsdb_tier_settings){.volume = UINT32_MAX, .set_mask = TSDB_TIER_SET_HIGH_PCT, .tier_high_pct = 101};
+    CHECK(tsdb_tier_set(db, &s) == TSDB_ERR_INVALID);
+    s = (tsdb_tier_settings){.volume = 5, .set_mask = TSDB_TIER_SET_AFTER, .tier_after_s = 60};
+    cap_begin();
+    CHECK(tsdb_tier_set(db, &s) == TSDB_ERR_INVALID); /* volume 5 does not exist */
+    cap_end(NULL, 0);
+
+    /* Valid global and per-volume settings. */
+    s = (tsdb_tier_settings){
+        .volume = UINT32_MAX,
+        .set_mask = TSDB_TIER_SET_REDUNDANCY | TSDB_TIER_SET_AFTER | TSDB_TIER_SET_HIGH_PCT |
+                    TSDB_TIER_SET_YOUNG_HIGH_PCT | TSDB_TIER_SET_REBUILD_MB_S | TSDB_TIER_SET_SCRUB_MB_S |
+                    TSDB_TIER_SET_SCRUB_DAYS,
+        .k = 2,
+        .m = 1,
+        .tier_after_s = 7200,
+        .tier_high_pct = 75,
+        .young_high_pct = 88,
+        .rebuild_mb_s = 120,
+        .scrub_mb_s = 40,
+        .scrub_days = 7,
+    };
+    CHECK(tsdb_tier_set(db, &s) == 0);
+    tsdb_tier_settings vs = {.volume = 0, .set_mask = TSDB_TIER_SET_AFTER, .tier_after_s = 1800};
+    CHECK(tsdb_tier_set(db, &vs) == 0);
+    tsdb_close(db);
+
+    /* Reopen with live tier attached and verify tsdb_tier_status + persisted TIERS settings. */
+    CHECK(tsdb_open(dbdir, &o, &db) == 0);
+    CHECK(tsdb_tier_status(db, &info) == 0);
+    CHECK(info.nstores == 3);
+    CHECK(info.stores != NULL);
+    CHECK(info.k == 2 && info.m == 1 && info.margin == 1);
+    CHECK(info.stores[0].cls == TSDB_TIER_CLASS_HDD && info.stores[0].state == 0);
+    CHECK(info.stores[2].cls == TSDB_TIER_CLASS_SSD && info.stores[2].state == 0);
+    CHECK(strstr(info.stores[0].path, "set_status_s0") != NULL);
+    tsdb_tier_info_free(&info);
+
+    /* Add a 4th store while open, wake tierctl via live tsdb_tier_set, and verify live store bytes + settings. */
+    char s3[PATH_MAX + 64], s_repl[PATH_MAX + 64];
+    snprintf(s3, sizeof s3, "%s/set_status_s3", S);
+    snprintf(s_repl, sizeof s_repl, "%s/set_status_srepl", S);
+    CHECK(tsdb_tier_add(db, s3, "ssd", TSDB_TIER_ALLOW_SHARED_DEV) == 0);
+    tsdb_tier_settings wake_s = {.volume = UINT32_MAX, .set_mask = TSDB_TIER_SET_SCRUB_MB_S, .scrub_mb_s = 55};
+    CHECK(tsdb_tier_set(db, &wake_s) == 0);
+    /* Wait briefly for tierctl to open s3 and apply live settings. */
+    for (int i = 0; i < 50; i++) {
+        CHECK(tsdb_tier_status(db, &info) == 0);
+        bool ready = info.nstores == 4 && info.stores[3].bytes > 0;
+        tsdb_tier_info_free(&info);
+        if (ready)
+            break;
+        usleep(20000);
+    }
+    CHECK(tsdb_tier_status(db, &info) == 0);
+    CHECK(info.nstores == 4 && info.stores[3].bytes > 0 && info.margin == 1);
+    tsdb_tier_info_free(&info);
+
+    /* Write a valid SCRUB file on s0 with 5 damaged / 2 repaired -> 3 unrepairable/outstanding damaged_cells. */
+    {
+        char scrub_path[PATH_MAX + 96], body[512], full[640];
+        snprintf(scrub_path, sizeof scrub_path, "%s/SCRUB", s0);
+        int bl = snprintf(body, sizeof body,
+                          "tsdb-tier-scrub 1\n"
+                          "pass_start_s 1700000000\n"
+                          "last_pass_s 1700000001\n"
+                          "first_pass_s 1700000000\n"
+                          "cursor_valid 0\n"
+                          "cursor_vol 0\n"
+                          "cursor_oid 00000000000000000000000000000000\n"
+                          "chunks_checked 10\n"
+                          "damaged 5\n"
+                          "repaired 2\n"
+                          "unrepairable 3\n"
+                          "bytes_checked 4096\n"
+                          "passes_done 1\n");
+        uint64_t h = xxh64(body, (size_t)bl, 0);
+        int fl = snprintf(full, sizeof full, "%ssum=%016" PRIx64 "\n", body, h);
+        int sfd = open(scrub_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        CHECK(sfd >= 0 && write(sfd, full, (size_t)fl) == fl);
+        if (sfd >= 0)
+            close(sfd);
+    }
+
+    int rootfd = open(dbdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(rootfd >= 0);
+    tiers_view tv;
+    tiers_view_init(&tv);
+    CHECK(tiers_load(rootfd, false, false, &tv) == 0);
+    CHECK(tv.global.k == 2 && tv.global.m == 1);
+    CHECK(tv.global.tier_after_s == 7200 && tv.global.tier_high_pct == 75 && tv.global.young_high_pct == 88);
+    CHECK(tv.global.rebuild_mb_s == 120 && tv.global.scrub_mb_s == 55 && tv.global.scrub_days == 7);
+    tiers_settings v0s;
+    tiers_view_settings_for(&tv, 0, &v0s);
+    CHECK(v0s.tier_after_s == 1800 && v0s.tier_high_pct == 75);
+    tiers_view_free(&tv);
+    close(rootfd);
+
+    /* Read-only handle refuses tsdb_tier_set, allows tsdb_tier_status and reads SCRUB damaged_cells. */
+    tsdb_options ro = o;
+    ro.read_only = 1;
+    tsdb *rdb = NULL;
+    CHECK(tsdb_open(dbdir, &ro, &rdb) == 0);
+    CHECK(tsdb_tier_set(rdb, &vs) == TSDB_ERR_READONLY);
+    CHECK(tsdb_tier_status(rdb, &info) == 0);
+    CHECK(info.nstores == 4 && info.k == 2 && info.m == 1 && info.stores[0].damaged_cells == 3);
+    tsdb_tier_info_free(&info);
+    tsdb_close(rdb);
+
+    /* Mark s1 REPLACED_BY s_repl -> verify state is recorded. */
+    CHECK(tsdb_tier_lost(db, s1, s_repl, TSDB_TIER_ALLOW_SHARED_DEV) == 0);
+    CHECK(tsdb_tier_status(db, &info) == 0);
+    CHECK(info.nstores == 4 && info.stores[1].state == TIERS_STATE_REPLACED_BY);
+    tsdb_tier_info_free(&info);
+
+    tsdb_close(db);
+
+    /* Mark s2 STATE LOST in TIERS (still within m=1 for 2+1) -> verify margin drops from 1 to 0. */
+    rootfd = open(dbdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(rootfd >= 0);
+    tiers_view_init(&tv);
+    CHECK(tiers_load(rootfd, false, false, &tv) == 0 && tv.nstores == 4);
+    CHECK(tiers_append_state(rootfd, false, tv.stores[2].id, TIERS_STATE_LOST, 0, false, NULL, NULL) == 0);
+    tiers_view_free(&tv);
+    close(rootfd);
+    CHECK(tsdb_open(dbdir, &ro, &rdb) == 0);
+    CHECK(tsdb_tier_status(rdb, &info) == 0);
+    CHECK(info.nstores == 4 && info.k == 2 && info.m == 1 && info.margin == 0 &&
+          info.stores[2].state == TIERS_STATE_LOST);
+    tsdb_tier_info_free(&info);
+    tsdb_close(rdb);
+
+    printf("  tier_set_and_status: ok\n");
+}
+#endif
+
 int main(int argc, char **argv)
 {
 #ifdef TSDB_EC
@@ -1196,6 +1382,7 @@ int main(int argc, char **argv)
     test_records_roundtrip();
     test_torn_tail_and_corrupt();
     test_add_validation_and_binding();
+    test_tier_set_and_status();
     test_concurrent_adds();
     test_beside_running_writer();
     test_power_loss();

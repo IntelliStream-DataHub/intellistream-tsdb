@@ -2715,12 +2715,15 @@ struct eng {
     feed_cfg feed;            /* feed_lock */
     int fs_fd, fs_anchor;     /* FEEDSLOTS, and the half that is the anchor (the cleaner thread, or the open) */
     uint64_t fs_gen, fs_ret_fed, fs_ckpt_fno;
+    int64_t fpos_write_ms;    /* feed_lock: monotonic ms of last FEEDPOS write */
+    uint64_t fpos_seq, fpos_off, fpos_fno; /* feed_lock: newest durable position */
+    bool fpos_dirty, fpos_busy;            /* feed_lock: pending write / writer in open-pwrite-close */
     uint64_t feed_floor_event; /* feed_lock: the last event removed from the feed */
     uint32_t feed_floor_check;
     fseg *fidx;                /* feed_lock: the retained segments, ascending seq */
     size_t nfidx, capfidx;
     pthread_t cleaner;
-    bool has_cleaner, cleaner_stop; /* cleaner_stop: feed_lock */
+    bool has_cleaner, cleaner_stop, cleaner_wake; /* feed_lock */
     uint64_t feed_removed_segs;     /* counters (feed_lock) */
     uint64_t feed_removed_bytes;
     uint64_t feed_link_bytes; /* link_bytes (feedclean.c): written by the cleaner under feed_lock */
