@@ -10,6 +10,7 @@
 #ifndef TSDBD_TLS_H
 #define TSDBD_TLS_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -53,13 +54,36 @@ typedef struct tsdb_tls_config {
     size_t nsni;
 } tsdb_tls_config;
 
-/* Creates a TLS context from cfg. Returns NULL and writes an explanation to err on failure. */
+typedef struct tsdb_tls_client_config {
+    const char *ca;           /* CA bundle PEM (NULL: system default verify paths) */
+    const char *cert;         /* client certificate chain PEM for mTLS (optional; paired with key) */
+    const char *key;          /* client private key PEM for mTLS (optional; paired with cert) */
+    int min_version;          /* TSDB_TLS_MIN_1_2 or TSDB_TLS_MIN_1_3 */
+    int insecure_skip_verify; /* nonzero: disable server certificate and hostname verification (testing only) */
+} tsdb_tls_client_config;
+
+/* Creates a server TLS context from cfg. Returns NULL and writes an explanation to err on failure. */
 tsdb_tls_ctx *tsdb_tls_ctx_new(const tsdb_tls_config *cfg, char *err, size_t errlen);
+/* Creates a client TLS context from cfg (used for cluster peer mTLS and tsdb cluster CLI). */
+tsdb_tls_ctx *tsdb_tls_client_ctx_new(const tsdb_tls_client_config *cfg, char *err, size_t errlen);
 void tsdb_tls_ctx_free(tsdb_tls_ctx *ctx);
 
-/* Per-connection TLS state (event-loop thread only). */
+/* Per-connection TLS state (event-loop / link thread only). */
 tsdb_tls_conn *tsdb_tls_conn_new(tsdb_tls_ctx *ctx);
+/* Per-connection client TLS state targeting `host` (DNS name or IP literal, without :port). */
+tsdb_tls_conn *tsdb_tls_client_conn_new(tsdb_tls_ctx *ctx, const char *host);
 void tsdb_tls_conn_free(tsdb_tls_conn *tc);
+
+/* Extract hostname/IP from "host:port", "[ipv6]:port", or bare "host" into out[0..cap). */
+void tsdb_tls_extract_host(const char *addr, char *out, size_t cap);
+
+/* Non-blocking socket helpers with relative millisecond timeout (cluster_admin and peerlink handshakes).
+ * stop may be NULL; if *stop != 0, returns -1 with ECANCELED. Returns 0 on success, -1 on error (errno set). */
+int tsdb_tls_nb_handshake(tsdb_tls_conn *tc, int fd, int timeout_ms, const _Atomic int *stop);
+int tsdb_tls_nb_write_all(tsdb_tls_conn *tc, int fd, const void *buf, size_t n, int timeout_ms,
+                          const _Atomic int *stop);
+int tsdb_tls_nb_read_all(tsdb_tls_conn *tc, int fd, void *buf, size_t n, int timeout_ms,
+                         const _Atomic int *stop);
 
 /* Raw ciphertext receive buffer owned by tc (for recv / io_uring_prep_recv). */
 uint8_t *tsdb_tls_enc_in_buf(tsdb_tls_conn *tc, size_t *cap);

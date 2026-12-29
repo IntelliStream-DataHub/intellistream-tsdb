@@ -129,6 +129,7 @@
 #include "raft/raft_wire.h"
 #include "restore.h"
 #include "statever.h"
+#include "tls.h"
 #include "tsdb_crypto.h"
 #include "tsdb_protocol.h"
 #include "../src/compat_triple.h"
@@ -1079,12 +1080,29 @@ static int read_all(int fd, uint8_t *p, size_t n, int64_t deadline_ms)
     return 0;
 }
 
+static _Atomic(tsdb_tls_ctx *) g_admin_tls;
+
+void cluster_set_admin_tls(struct tsdb_tls_ctx *cli_ctx)
+{
+    atomic_store_explicit(&g_admin_tls, cli_ctx, memory_order_release);
+}
+
+static int admin_rem_ms(int64_t deadline_ms)
+{
+    int64_t now = (int64_t)(iso_now_ns() / MS);
+    if (now >= deadline_ms)
+        return 0;
+    int64_t rem = deadline_ms - now;
+    return rem > INT32_MAX ? INT32_MAX : (int)rem;
+}
+
 /* One frame: its type and payload (malloc'ed). Valid frames are >= 5 bytes (u32 len >= 1 plus u8 type), so a
  * malformed peer sending only 4 bytes with len == 0 or > FRAME_MAX hits deadline/EOF instead of EPROTO. 0 or -1. */
-static int read_frame(int fd, int64_t deadline_ms, uint8_t *type, uint8_t **payload, size_t *len)
+static int read_frame(int fd, tsdb_tls_conn *tc, int64_t deadline_ms, uint8_t *type, uint8_t **payload, size_t *len)
 {
     uint8_t h[5];
-    if (read_all(fd, h, 5, deadline_ms) != 0)
+    if (tc ? tsdb_tls_nb_read_all(tc, fd, h, 5, admin_rem_ms(deadline_ms), NULL) != 0
+           : read_all(fd, h, 5, deadline_ms) != 0)
         return -1;
     uint32_t n = le32(h);
     if (n == 0 || n > FRAME_MAX) {
@@ -1094,7 +1112,8 @@ static int read_frame(int fd, int64_t deadline_ms, uint8_t *type, uint8_t **payl
     uint8_t *p = malloc(n);
     if (!p)
         return -1;
-    if (read_all(fd, p, n - 1, deadline_ms) != 0) {
+    if (tc ? tsdb_tls_nb_read_all(tc, fd, p, n - 1, admin_rem_ms(deadline_ms), NULL) != 0
+           : read_all(fd, p, n - 1, deadline_ms) != 0) {
         free(p);
         return -1;
     }
@@ -1137,6 +1156,24 @@ int cluster_admin(const char *addr, const uint8_t *secret, size_t secret_len, in
         snprintf(err, errn, "cannot connect to %s: %s", addr, strerror(errno));
         return -1;
     }
+    tsdb_tls_conn *tc = NULL;
+    tsdb_tls_ctx *tctx = atomic_load_explicit(&g_admin_tls, memory_order_acquire);
+    if (tctx) {
+        char thost[META_ADDR_MAX];
+        tsdb_tls_extract_host(addr, thost, sizeof thost);
+        tc = tsdb_tls_client_conn_new(tctx, thost);
+        if (!tc || tsdb_tls_nb_handshake(tc, fd, admin_rem_ms(deadline), NULL) != 0) {
+            int saved_errno = errno;
+            char terr[256] = "";
+            if (!tc || saved_errno == EPROTO)
+                tsdb_tls_last_error(terr, sizeof terr);
+            snprintf(err, errn, "TLS handshake with %s failed: %s", addr,
+                     terr[0] ? terr : strerror(saved_errno ? saved_errno : EPROTO));
+            tsdb_tls_conn_free(tc);
+            close(fd);
+            return -1;
+        }
+    }
     struct buf b = {0};
     uint8_t nc[32], m[32], want[32], kout[32], kin[32], tr[HS_TR_MAX], *p = NULL;
     uint64_t seq_in = 0, seq_out = 0;
@@ -1166,7 +1203,8 @@ int cluster_admin(const char *addr, const uint8_t *secret, size_t secret_len, in
     frame_end(&b);
     trlen = b.len - 5;
     memcpy(tr, b.p + 5, trlen);
-    if (write_all(fd, b.p, b.len, deadline) != 0 || read_frame(fd, deadline, &type, &p, &n) != 0) {
+    if ((tc ? tsdb_tls_nb_write_all(tc, fd, b.p, b.len, admin_rem_ms(deadline), NULL) : write_all(fd, b.p, b.len, deadline)) != 0 ||
+        read_frame(fd, tc, deadline, &type, &p, &n) != 0) {
         snprintf(err, errn, "%s did not answer as a tsdbd cluster peer port (%s)", addr, strerror(errno));
         goto out;
     }
@@ -1215,14 +1253,14 @@ int cluster_admin(const char *addr, const uint8_t *secret, size_t secret_len, in
     put(&a, req, req_len);
     frame_end(&a);
     put_tagged(&b, kout, &seq_out, a.p, a.len);
-    int wr = write_all(fd, b.p, b.len, deadline);
+    int wr = tc ? tsdb_tls_nb_write_all(tc, fd, b.p, b.len, admin_rem_ms(deadline), NULL) : write_all(fd, b.p, b.len, deadline);
     buf_free(&a);
     if (wr) {
         snprintf(err, errn, "%s closed the connection (a wrong secret?): %s", addr, strerror(errno));
         goto out;
     }
     for (;;) {
-        if (read_frame(fd, deadline, &type, &p, &n) != 0) {
+        if (read_frame(fd, tc, deadline, &type, &p, &n) != 0) {
             snprintf(err, errn, "no answer from %s within %d ms (a wrong secret closes the connection): %s", addr,
                      timeout_ms, strerror(errno));
             goto out;
@@ -1263,6 +1301,7 @@ int cluster_admin(const char *addr, const uint8_t *secret, size_t secret_len, in
 out:
     free(p);
     buf_free(&b);
+    tsdb_tls_conn_free(tc);
     close(fd);
     explicit_bzero(kin, sizeof kin);
     explicit_bzero(kout, sizeof kout);
@@ -1271,10 +1310,11 @@ out:
 
 /* ------------------------------------------------------------------ the server: state */
 
-enum { CS_CONNECTING, CS_HELLO_SENT, CS_WAIT_HELLO, CS_WAIT_AUTH, CS_READY };
+enum { CS_CONNECTING, CS_TLS_HS, CS_HELLO_SENT, CS_WAIT_HELLO, CS_WAIT_AUTH, CS_READY };
 
 struct conn {
     int fd, state, out, dead;
+    tsdb_tls_conn *tls;
     uint64_t serial, opened_ns;
     uint32_t id;      /* the remote node id (0: the CLI, or a server in no cluster) */
     uint32_t want_id; /* dialed to reach this node id (0: dialed by address) */
@@ -1418,6 +1458,7 @@ static struct {
     uint8_t secret[CLUSTER_SECRET_MAX];
     size_t secret_len;
     int lfd, stop_pipe[2];
+    tsdb_tls_ctx *peer_tls_srv, *peer_tls_cli;
     pthread_t th;
     int running;
     union { atomic_int stop; uint64_t stop_word_; };
@@ -2241,7 +2282,12 @@ static struct conn *conn_new(int fd, int out)
     c->out = out;
     c->serial = ++C.next_serial;
     c->opened_ns = iso_now_ns();
-    c->state = out ? CS_CONNECTING : CS_WAIT_HELLO;
+    c->state = out ? CS_CONNECTING : (C.peer_tls_srv ? CS_TLS_HS : CS_WAIT_HELLO);
+    if (!out && C.peer_tls_srv) {
+        c->tls = tsdb_tls_conn_new(C.peer_tls_srv);
+        if (!c->tls)
+            c->dead = 1;
+    }
     C.conns[C.nconns++] = c;
     return c;
 }
@@ -2429,6 +2475,8 @@ static int cl_compat_log_allow(uint32_t id, const char *peer)
     return 1;
 }
 
+static void conn_tls_flush(struct conn *c);
+
 static void send_hello_reject(struct conn *c)
 {
     frame_begin(&C.fb, F_HELLO_REJECT);
@@ -2442,8 +2490,13 @@ static void send_hello_reject(struct conn *c)
     put8(&C.fb, (uint8_t)(bl >> 8));
     put(&C.fb, CLUSTER_SELF_BUILD, bl);
     frame_end(&C.fb);
-    ssize_t w = send(c->fd, C.fb.p, C.fb.len, MSG_DONTWAIT | MSG_NOSIGNAL);
-    (void)w;
+    if (c->tls) {
+        if (tsdb_tls_write(c->tls, C.fb.p, C.fb.len) > 0)
+            conn_tls_flush(c);
+    } else {
+        ssize_t w = send(c->fd, C.fb.p, C.fb.len, MSG_DONTWAIT | MSG_NOSIGNAL);
+        (void)w;
+    }
 }
 
 static void send_hello(struct conn *c)
@@ -9288,33 +9341,158 @@ static void conn_handoff(struct conn *c)
     memcpy(self.ident, C.ident, 16);
     struct peerlink *pl = pl_of_kind(c->kind);
     c->handoff = 0;
-    if (pl && peerlink_adopt(pl, c->fd, c->tr, c->trlen, &self) == 0)
-        c->fd = -1; /* the link's thread owns it now */
+    if (pl && c->rb.len == c->rb.off && peerlink_adopt_tls(pl, c->fd, c->tls, c->tr, c->trlen, &self) == 0) {
+        c->fd = -1; /* the link's thread owns both fd and tls now */
+        c->tls = NULL;
+    }
     c->dead = 1;
+}
+
+static void conn_tls_flush(struct conn *c)
+{
+    if (!c->tls || c->dead)
+        return;
+    if (tsdb_tls_drain_wbio(c->tls) != 0) {
+        c->dead = 1;
+        return;
+    }
+    for (;;) {
+        size_t len = 0;
+        const uint8_t *p = tsdb_tls_enc_out_ptr(c->tls, &len);
+        if (len == 0)
+            return;
+        ssize_t w = send(c->fd, p, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (w > 0) {
+            tsdb_tls_enc_out_advance(c->tls, (size_t)w);
+            continue;
+        }
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return;
+        c->dead = 1;
+        return;
+    }
+}
+
+static void conn_tls_step_hs(struct conn *c)
+{
+    if (!c->tls || c->dead || c->state != CS_TLS_HS)
+        return;
+    int hr = tsdb_tls_handshake(c->tls);
+    conn_tls_flush(c);
+    if (c->dead)
+        return;
+    if (hr == TSDB_TLS_OK) {
+        if (c->out)
+            send_hello(c);
+        else
+            c->state = CS_WAIT_HELLO;
+    } else if (hr == TSDB_TLS_ERR) {
+        c->dead = 1;
+    }
+}
+
+static int conn_tls_want_read(const struct conn *c)
+{
+    return !c->dead && c->tls && c->state != CS_CONNECTING && tsdb_tls_has_pending_in(c->tls);
+}
+
+static void conn_start_client_hs(struct conn *c)
+{
+    if (C.peer_tls_cli) {
+        char thost[META_ADDR_MAX];
+        tsdb_tls_extract_host(c->peer, thost, sizeof thost);
+        c->tls = tsdb_tls_client_conn_new(C.peer_tls_cli, thost);
+        if (!c->tls) {
+            c->dead = 1;
+            return;
+        }
+        c->state = CS_TLS_HS;
+        conn_tls_step_hs(c);
+    } else {
+        send_hello(c);
+    }
 }
 
 static void conn_read(struct conn *c)
 {
     size_t got_round = 0;
-    for (;;) {
-        int ready = c->state == CS_READY;
-        buf_reserve(&c->rb, ready ? 65536 : 2 * HS_FRAME_MAX);
-        size_t room = c->rb.cap - c->rb.len;
-        if (!ready && room > 2 * HS_FRAME_MAX)
-            room = 2 * HS_FRAME_MAX;
-        ssize_t got = read(c->fd, c->rb.p + c->rb.len, room);
-        if (got < 0 && errno == EINTR)
-            continue;
-        if (got < 0 && errno == EAGAIN)
-            break;
-        if (got <= 0) {
-            c->dead = 1;
-            break;
+    if (c->tls) {
+        for (;;) {
+            if (c->state == CS_TLS_HS && tsdb_tls_has_pending_in(c->tls)) {
+                conn_tls_step_hs(c);
+                if (c->dead || c->state == CS_TLS_HS)
+                    break;
+            }
+            if (c->state != CS_TLS_HS) {
+                for (;;) {
+                    int ready = c->state == CS_READY;
+                    buf_reserve(&c->rb, ready ? 65536 : 2 * HS_FRAME_MAX);
+                    size_t room = c->rb.cap - c->rb.len;
+                    if (!ready && room > 2 * HS_FRAME_MAX)
+                        room = 2 * HS_FRAME_MAX;
+                    ssize_t dec = tsdb_tls_read(c->tls, c->rb.p + c->rb.len, room);
+                    if (tsdb_tls_has_pending_out(c->tls))
+                        conn_tls_flush(c);
+                    if (dec > 0) {
+                        c->rb.len += (size_t)dec;
+                        got_round += (size_t)dec;
+                        if (got_round >= READ_ROUND || c->state != CS_READY)
+                            break;
+                        continue;
+                    }
+                    if (dec == 0 || dec == TSDB_TLS_ERR)
+                        c->dead = 1;
+                    break;
+                }
+                if (c->dead || got_round >= READ_ROUND || (c->state != CS_READY && got_round > 0))
+                    break;
+            }
+            size_t ecap = 0;
+            uint8_t *ebuf = tsdb_tls_enc_in_buf(c->tls, &ecap);
+            ssize_t got = recv(c->fd, ebuf, ecap, MSG_DONTWAIT);
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                break;
+            if (got <= 0) {
+                c->dead = 1;
+                break;
+            }
+            if (tsdb_tls_feed_enc_in(c->tls, (size_t)got) != 0) {
+                c->dead = 1;
+                break;
+            }
+            if (c->state == CS_TLS_HS) {
+                conn_tls_step_hs(c);
+                if (c->dead || c->state == CS_TLS_HS)
+                    break;
+            }
         }
-        c->rb.len += (size_t)got;
-        got_round += (size_t)got;
-        if (got_round >= READ_ROUND || c->state != CS_READY)
-            break; /* before AUTH one read a round: the frames are checked before more is taken in */
+        if (c->state == CS_TLS_HS)
+            return;
+    } else {
+        for (;;) {
+            int ready = c->state == CS_READY;
+            buf_reserve(&c->rb, ready ? 65536 : 2 * HS_FRAME_MAX);
+            size_t room = c->rb.cap - c->rb.len;
+            if (!ready && room > 2 * HS_FRAME_MAX)
+                room = 2 * HS_FRAME_MAX;
+            ssize_t got = read(c->fd, c->rb.p + c->rb.len, room);
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got < 0 && errno == EAGAIN)
+                break;
+            if (got <= 0) {
+                c->dead = 1;
+                break;
+            }
+            c->rb.len += (size_t)got;
+            got_round += (size_t)got;
+            if (got_round >= READ_ROUND || c->state != CS_READY)
+                break; /* before AUTH one read a round: the frames are checked before more is taken in */
+        }
     }
     while (!c->dead && c->rb.len - c->rb.off >= 4) {
         uint32_t n = le32(c->rb.p + c->rb.off);
@@ -9352,6 +9530,36 @@ static void conn_read(struct conn *c)
 
 static void conn_write(struct conn *c)
 {
+    if (c->tls) {
+        conn_tls_flush(c);
+        if (c->dead || tsdb_tls_has_pending_out(c->tls))
+            return;
+        if (c->state == CS_TLS_HS) {
+            conn_tls_step_hs(c);
+            return;
+        }
+        while (c->wb.len > c->wb.off) {
+            size_t rem = c->wb.len - c->wb.off;
+            size_t chunk = rem > 65536 ? 65536 : rem;
+            ssize_t w = tsdb_tls_write(c->tls, c->wb.p + c->wb.off, chunk);
+            conn_tls_flush(c);
+            if (c->dead)
+                return;
+            if (w > 0) {
+                c->wb.off += (size_t)w;
+                if (tsdb_tls_has_pending_out(c->tls))
+                    return;
+                continue;
+            }
+            if (w == TSDB_TLS_ERR) {
+                c->dead = 1;
+                return;
+            }
+            return;
+        }
+        c->wb.off = c->wb.len = 0;
+        return;
+    }
     while (c->wb.len > c->wb.off) {
         ssize_t w = write(c->fd, c->wb.p + c->wb.off, c->wb.len - c->wb.off);
         if (w < 0 && errno == EINTR)
@@ -9371,6 +9579,8 @@ static void conn_free(struct conn *c)
 {
     if (c->serial == C.watch_conn)
         C.watch_conn = 0;
+    if (c->tls)
+        tsdb_tls_conn_free(c->tls);
     if (c->fd >= 0)
         close(c->fd);
     buf_free(&c->rb);
@@ -9863,26 +10073,34 @@ static void fail_stop_gasp(void)
         if (now >= C.gasp_wait_deadline)
             break;
         size_t nf = 0;
+        int any_tls_in = 0;
         for (size_t i = 0; i < C.nconns && nf < 64; i++) {
             struct conn *c = C.conns[i];
             if (c->dead || c->fd < 0)
                 continue;
             short ev = POLLIN;
-            if (c->state == CS_CONNECTING || c->wb.len > c->wb.off)
+            if (c->state == CS_CONNECTING || c->wb.len > c->wb.off || (c->tls && tsdb_tls_has_pending_out(c->tls)))
                 ev |= POLLOUT;
+            if (conn_tls_want_read(c))
+                any_tls_in = 1;
             pf[nf] = (struct pollfd){c->fd, ev, 0};
             cs[nf++] = c;
         }
         if (!nf)
             break;
-        int rem = (int)((C.gasp_wait_deadline - now) / MS + 1);
+        int rem = any_tls_in ? 0 : (int)((C.gasp_wait_deadline - now) / MS + 1);
         int rc = poll(pf, nf, rem > 100 ? 100 : rem);
-        if (rc <= 0)
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (rc == 0 && !any_tls_in)
             break;
         for (size_t i = 0; i < nf; i++) {
             struct conn *c = cs[i];
-            short re = pf[i].revents;
-            if (!re || c->dead)
+            short re = rc > 0 ? pf[i].revents : 0;
+            if (c->dead)
                 continue;
             if (c->state == CS_CONNECTING && (re & (POLLOUT | POLLERR | POLLHUP))) {
                 int err = 0;
@@ -9891,11 +10109,14 @@ static void fail_stop_gasp(void)
                     c->dead = 1;
                     continue;
                 }
-                send_hello(c);
+                conn_start_client_hs(c);
+                if (c->dead)
+                    continue;
             }
-            if (re & (POLLIN | POLLHUP | POLLERR))
+            if ((re & (POLLIN | POLLHUP | POLLERR)) || conn_tls_want_read(c))
                 conn_read(c);
-            if (!c->dead && c->state != CS_CONNECTING && c->wb.len > c->wb.off)
+            if (!c->dead && c->state != CS_CONNECTING &&
+                (c->wb.len > c->wb.off || (c->tls && tsdb_tls_has_pending_out(c->tls))))
                 conn_write(c);
         }
     }
@@ -13373,15 +13594,18 @@ static void *cluster_main(void *arg)
         pf[0] = (struct pollfd){C.lfd, POLLIN, 0};
         pf[1] = (struct pollfd){C.stop_pipe[0], POLLIN, 0};
         pf[2] = (struct pollfd){C.dw_pipe[0], POLLIN, 0};
+        int any_tls_in = 0;
         for (size_t i = 0; i < n0; i++) {
             struct conn *c = C.conns[i];
             short ev = POLLIN;
-            if (c->state == CS_CONNECTING || c->wb.len > c->wb.off)
+            if (c->state == CS_CONNECTING || c->wb.len > c->wb.off || (c->tls && tsdb_tls_has_pending_out(c->tls)))
                 ev |= POLLOUT;
+            if (conn_tls_want_read(c))
+                any_tls_in = 1;
             pf[i + 3] = (struct pollfd){c->fd, ev, 0};
         }
-        int timeout = 50;
-        if (C.r) {
+        int timeout = any_tls_in ? 0 : 50;
+        if (C.r && timeout > 0) {
             uint64_t d = raft_next_deadline(C.r);
             if (d != UINT64_MAX)
                 timeout = d <= now ? 0 : (d - now) / MS + 1 < 50 ? (int)((d - now) / MS + 1) : 50;
@@ -13420,10 +13644,10 @@ static void *cluster_main(void *arg)
                 conn_new(fd, 0);
             }
         }
-        for (size_t i = 0; rc > 0 && i < n0; i++) {
+        for (size_t i = 0; i < n0; i++) {
             struct conn *c = C.conns[i];
-            short re = pf[i + 3].revents;
-            if (c->dead || !re)
+            short re = rc > 0 ? pf[i + 3].revents : 0;
+            if (c->dead)
                 continue;
             if (c->state == CS_CONNECTING && (re & (POLLOUT | POLLERR | POLLHUP))) {
                 int err = 0;
@@ -13432,15 +13656,18 @@ static void *cluster_main(void *arg)
                     c->dead = 1;
                     continue;
                 }
-                send_hello(c);
+                conn_start_client_hs(c);
+                if (c->dead)
+                    continue;
             }
-            if (re & (POLLIN | POLLHUP | POLLERR))
+            if ((re & (POLLIN | POLLHUP | POLLERR)) || conn_tls_want_read(c))
                 conn_read(c);
         }
         /* everything queued this round goes out now; then the dead links go */
         for (size_t i = 0; i < C.nconns; i++) {
             struct conn *c = C.conns[i];
-            if (!c->dead && c->state != CS_CONNECTING && c->wb.len > c->wb.off)
+            if (!c->dead && c->state != CS_CONNECTING &&
+                (c->wb.len > c->wb.off || (c->tls && tsdb_tls_has_pending_out(c->tls))))
                 conn_write(c);
         }
         for (size_t i = 0; i < C.nconns; i++) {
@@ -13526,6 +13753,10 @@ int cluster_start(const struct cluster_cfg *cfg)
     C.no_vote = cfg->no_vote != 0;
     C.loop_gated = cfg->loop_gated != 0;
     C.rb_off = cfg->read_barrier_off != 0;
+    C.peer_tls_srv = cfg->peer_tls_srv;
+    C.peer_tls_cli = cfg->peer_tls_cli;
+    if (cfg->peer_tls_cli)
+        cluster_set_admin_tls(cfg->peer_tls_cli);
     memcpy(C.secret, cfg->secret, cfg->secret_len);
     C.secret_len = cfg->secret_len;
     snprintf(C.metadir, sizeof C.metadir, "%s", cfg->state_dir);
@@ -13847,6 +14078,8 @@ void cluster_stop(void)
 {
     if (!C.running)
         return;
+    if (C.peer_tls_cli)
+        cluster_set_admin_tls(NULL);
     pthread_mutex_lock(&g_gasp_mu);
     g_gasp_running = 0;
     pthread_cond_broadcast(&g_gasp_cv);

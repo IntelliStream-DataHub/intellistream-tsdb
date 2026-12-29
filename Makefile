@@ -97,7 +97,7 @@ FUZZ_HARNESSES := codec codecx part manifest wal dict volumes tz import users cl
 # objects a harness links besides the library (in $(B) or build-fuzz/)
 FUZZ_OBJS_users := users.o tsdb_crypto.o
 FUZZ_OBJS_props := props.o cfg.o
-FUZZ_OBJS_replframe := peerlink.o plrdma.o tsdb_crypto.o replwire.o fwd.o chunksrv.o
+FUZZ_OBJS_replframe := peerlink.o plrdma.o tls.o tsdb_crypto.o replwire.o fwd.o chunksrv.o
 FUZZ_OBJS_metasnap := meta.o repl.o raft_compat.o
 # the data links' frame check: inline XXH3 (server/plcheck.h, server/xxhash); whoever includes it depends on both
 PLCHECK_HDR := server/plcheck.h server/xxhash/xxhash.h
@@ -1073,7 +1073,7 @@ $(B)/fuzz-%: tests/fuzz/fuzz_%.c tests/fuzz/driver.c tests/fuzz/fuzz.h tests/fuz
 	    $(PLAT_FUZZ_LDFLAGS)
 $(B)/fuzz-codecx: tests/fuzz/fuzz_codec.c
 $(B)/fuzz-users: $(B)/users.o $(B)/tsdb_crypto.o
-$(B)/fuzz-replframe: $(B)/peerlink.o $(B)/plrdma.o $(B)/tsdb_crypto.o $(B)/replwire.o $(B)/fwd.o $(B)/chunksrv.o server/peerlink.h server/plrdma.h $(PLCHECK_HDR) server/replwire.h server/fwd.h server/chunksrv.h src/compat_triple.h
+$(B)/fuzz-replframe: $(B)/peerlink.o $(B)/plrdma.o $(B)/tls.o $(B)/tsdb_crypto.o $(B)/replwire.o $(B)/fwd.o $(B)/chunksrv.o server/peerlink.h server/plrdma.h server/tls.h $(PLCHECK_HDR) server/replwire.h server/fwd.h server/chunksrv.h src/compat_triple.h
 $(B)/fuzz-props: $(CFG_OBJ) server/tsdbd_keys.h tools/cfg.h tools/props.h
 $(B)/fuzz-import: tools/dump.c tools/dump.h tools/common.h
 $(B)/fuzz-disk: src/disk.h
@@ -1093,7 +1093,7 @@ $(FUZZ_B)/libtsdb.a: FORCE
 	    rm -f $(FUZZ_B)/*.o $(FUZZ_B)/*.a $(FUZZ_B)/fuzz-*; printf '%s\n' "$(FUZZ_SIG)" >$(FUZZ_B)/.flags; \
 	fi
 	$(MAKE) B=$(FUZZ_B) CC=$(FUZZ_CC) ARCH="$(FUZZ_ARCH)" CFLAGS="$(FUZZ_SAN) $(FUZZ_COV)" $@ \
-	    $(FUZZ_B)/users.o $(FUZZ_B)/tsdb_crypto.o $(FUZZ_B)/props.o $(FUZZ_B)/cfg.o $(FUZZ_B)/peerlink.o $(FUZZ_B)/plrdma.o $(FUZZ_B)/replwire.o $(FUZZ_B)/fwd.o \
+	    $(FUZZ_B)/users.o $(FUZZ_B)/tsdb_crypto.o $(FUZZ_B)/props.o $(FUZZ_B)/cfg.o $(FUZZ_B)/peerlink.o $(FUZZ_B)/plrdma.o $(FUZZ_B)/tls.o $(FUZZ_B)/replwire.o $(FUZZ_B)/fwd.o \
 	    $(FUZZ_B)/chunksrv.o $(FUZZ_B)/meta.o $(FUZZ_B)/repl.o $(FUZZ_B)/raft_compat.o
 
 # the driver is built without coverage: it holds the hook
@@ -1457,7 +1457,7 @@ $(B)/meta.o: server/meta.c server/meta.h src/repl.h src/internal.h server/peerli
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 # tsdbd's cluster thread (and the CLI's side of the admin ops); CLUSTER_OBJ goes into tsdbd, every binary that
 # includes tsdbd.c, and the CLI
-$(B)/cluster.o: server/cluster.c server/cluster.h server/cluster_int.h server/cbackup.h server/clockinfo.h server/cprepare.h server/credund.h server/creport.h server/cupgrade.h server/disks.h server/crashpt.h server/place.h server/pace.h server/peerlink.h server/meta.h server/restore.h server/statever.h src/compat_triple.h client/tsdb_crypto.h $(RAFT_HDR) | $(B)
+$(B)/cluster.o: server/cluster.c server/cluster.h server/cluster_int.h server/cbackup.h server/clockinfo.h server/cprepare.h server/credund.h server/creport.h server/cupgrade.h server/disks.h server/crashpt.h server/place.h server/pace.h server/peerlink.h server/meta.h server/restore.h server/statever.h server/tls.h src/compat_triple.h client/tsdb_crypto.h $(RAFT_HDR) | $(B)
 	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -Isrc -Isrc/raft/compat -Iclient -c -o $@ $<
 $(B)/restore.o: server/restore.c server/restore.h server/cluster.h server/cluster_int.h server/meta.h src/bkcut.h src/bkstore.h src/ecpart.h src/ppos.h src/snapshot.h src/replfile.h src/feed.h src/internal.h src/compat.h client/tsdb_crypto.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -Iclient -c -o $@ $<
@@ -1477,7 +1477,7 @@ $(B)/bkcopy.o: server/bkcopy.c server/bkcopy.h src/bkstore.h src/bkcut.h src/chu
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 # the data links (peerlink.h): in every binary that has the cluster thread, whose acceptor hands sockets to it; the
 # frames' check (plcheck.h, PLCHECK_HDR above) is xxHash's XXH3 inline (server/xxhash, unchanged, UPSTREAM)
-$(B)/peerlink.o: server/peerlink.c server/peerlink.h server/pltransport.h server/plrdma.h $(PLCHECK_HDR) client/tsdb_crypto.h src/compat.h src/compat_triple.h server/meta.h $(B)/rdma.flags | $(B)
+$(B)/peerlink.o: server/peerlink.c server/peerlink.h server/pltransport.h server/plrdma.h server/tls.h $(PLCHECK_HDR) client/tsdb_crypto.h src/compat.h src/compat_triple.h server/meta.h $(B)/rdma.flags | $(B)
 	$(CC) $(CFLAGS) $(RDMA_FLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -Iclient -c -o $@ $<
 # the verbs transport under peerlink (plrdma.h): no verbs header, every verb through struct plr_ops
 $(B)/plrdma.o: server/plrdma.c server/plrdma.h server/pltransport.h src/compat.h | $(B)
@@ -1561,7 +1561,7 @@ $(B)/cprepare.o: server/cprepare.c server/cprepare.h $(R4_CL_HDR) | $(B)
 $(B)/cbackup.o: server/cbackup.c server/cbackup.h $(R4_CL_HDR) src/bkstore.h src/bkcut.h src/compat.h src/internal.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 R9_OBJ := $(B)/place.o $(B)/pout.o $(B)/balance.o $(B)/sfill.o $(B)/chunkrepair.o $(B)/sreconcile.o $(B)/pace.o $(B)/cnode.o $(B)/credund.o $(B)/cupgrade.o $(B)/cprepare.o
-CLUSTER_OBJ := $(B)/clockinfo.o $(B)/stagepool.o $(B)/creport.o $(B)/disks.o $(B)/plrdma.o $(B)/plrdma_dl.o $(B)/ctransfer.o $(B)/cmove.o $(B)/cset.o $(B)/cheal.o $(B)/cbackup.o $(B)/restore.o $(R9_OBJ) $(B)/cluster.o $(B)/meta.o $(B)/repl.o $(B)/crashpt.o $(B)/peerlink.o $(B)/replwire.o $(B)/fwd.o $(B)/fwd_cluster.o $(B)/fwdreq.o $(B)/chunksrv.o $(B)/chunksrv_cluster.o $(RAFT_OBJ)
+CLUSTER_OBJ := $(B)/clockinfo.o $(B)/stagepool.o $(B)/creport.o $(B)/disks.o $(B)/plrdma.o $(B)/plrdma_dl.o $(B)/tls.o $(B)/ctransfer.o $(B)/cmove.o $(B)/cset.o $(B)/cheal.o $(B)/cbackup.o $(B)/restore.o $(R9_OBJ) $(B)/cluster.o $(B)/meta.o $(B)/repl.o $(B)/crashpt.o $(B)/peerlink.o $(B)/replwire.o $(B)/fwd.o $(B)/fwd_cluster.o $(B)/fwdreq.o $(B)/chunksrv.o $(B)/chunksrv_cluster.o $(RAFT_OBJ)
 # R9 placement simulator (tests/sim_place.c, tests/sim_place.sh, docs/design-cluster-data.md §10.2; track r9-simplace)
 $(B)/sim_place: tests/sim_place.c $(R9_PLACE_HDR) $(B)/place.o $(B)/pout.o $(B)/balance.o $(B)/meta.o $(B)/repl.o $(B)/raft_compat.o | $(B)
 	$(CC) $(CFLAGS) -Iserver -Isrc -o $@ tests/sim_place.c $(B)/place.o $(B)/pout.o $(B)/balance.o $(B)/meta.o $(B)/repl.o $(B)/raft_compat.o -lm
@@ -1637,16 +1637,16 @@ balance-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
 	$(MUT) --name balance-cap --list "balanceunbounded" -- env TSDB_PLACE_MUTANT=@M@ TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ posbalance
 	$(if $(EC_OBJ),$(MUT) --name balance-copy --list "balancedecode" -- env TSDB_SFILL_MUTANT=@M@ TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ posbalance)
 $(B)/tsdb: $(B)/cluster-cli.o $(B)/cluster-user-cli.o $(CLUSTER_OBJ)
-$(B)/cluster-cli.o: tools/cluster-cli.c tools/bkexport.h server/cbackup.h server/cluster.h server/cprepare.h server/creport.h server/cupgrade.h server/meta.h server/place.h server/restore.h src/bkstore.h src/compat_triple.h $(RAFT_HDR) | $(B)
+$(B)/cluster-cli.o: tools/cluster-cli.c tools/bkexport.h server/cbackup.h server/cluster.h server/cprepare.h server/creport.h server/cupgrade.h server/meta.h server/place.h server/restore.h server/tls.h src/bkstore.h src/compat_triple.h $(RAFT_HDR) | $(B)
 	$(CC) $(CFLAGS) -Iserver -Isrc -Isrc/raft/compat -c -o $@ $<
 $(B)/cluster-user-cli.o: tools/cluster-user-cli.c server/cluster.h server/creport.h server/meta.h server/users.h $(RAFT_HDR) | $(B)
 	$(CC) $(CFLAGS) -Iserver -Isrc -Isrc/raft/compat -c -o $@ $<
 # the data links (server/peerlink.c): two endpoints in one process; includes src/internal.h for xxh64 (in the library)
-$(B)/test_plrdma: tests/test_plrdma.c tests/plr_fake.h tests/pl_fake.h server/plrdma.h server/pltransport.h server/peerlink.h src/compat_triple.h $(B)/plrdma.o $(B)/plrdma_dl.o $(B)/peerlink.o $(B)/tsdb_crypto.o $(B)/rdma.flags $(LIB)
-	$(CC) $(CFLAGS) $(RDMA_FLAGS) -Iclient -Iserver -Isrc -o $@ $< $(B)/plrdma.o $(B)/plrdma_dl.o $(B)/peerlink.o $(B)/tsdb_crypto.o $(LIB) $(LDLIBS)
+$(B)/test_plrdma: tests/test_plrdma.c tests/plr_fake.h tests/pl_fake.h server/plrdma.h server/pltransport.h server/peerlink.h src/compat_triple.h $(B)/plrdma.o $(B)/plrdma_dl.o $(B)/peerlink.o $(B)/tls.o $(B)/tsdb_crypto.o $(B)/rdma.flags $(LIB)
+	$(CC) $(CFLAGS) $(RDMA_FLAGS) -Iclient -Iserver -Isrc -o $@ $< $(B)/plrdma.o $(B)/plrdma_dl.o $(B)/peerlink.o $(B)/tls.o $(B)/tsdb_crypto.o $(LIB) $(LDLIBS)
 
-$(B)/test_peerlink: tests/test_peerlink.c tests/pl_fake.h tests/rdma_dev.h server/pltransport.h server/peerlink.h server/plrdma.h $(PLCHECK_HDR) server/fwd.h src/compat_triple.h $(B)/peerlink.o $(B)/plrdma.o $(B)/plrdma_dl.o $(B)/fwd.o $(B)/tsdb_crypto.o $(LIB)
-	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -Iclient -Iserver -Isrc -o $@ $< $(B)/peerlink.o $(B)/plrdma.o $(B)/plrdma_dl.o $(B)/fwd.o $(B)/tsdb_crypto.o $(LIB) $(LDLIBS)
+$(B)/test_peerlink: tests/test_peerlink.c tests/pl_fake.h tests/rdma_dev.h server/pltransport.h server/peerlink.h server/plrdma.h $(PLCHECK_HDR) server/fwd.h src/compat_triple.h $(B)/peerlink.o $(B)/plrdma.o $(B)/plrdma_dl.o $(B)/tls.o $(B)/fwd.o $(B)/tsdb_crypto.o $(LIB)
+	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -Iclient -Iserver -Isrc -o $@ $< $(B)/peerlink.o $(B)/plrdma.o $(B)/plrdma_dl.o $(B)/tls.o $(B)/fwd.o $(B)/tsdb_crypto.o $(LIB) $(LDLIBS)
 # the replication driver's check (server/replwire.h, rd-drvcheck)
 $(B)/test_replwire: tests/test_replwire.c $(B)/replwire.o server/replwire.h src/repl.h | $(B)
 	$(CC) $(CFLAGS) -Iserver -Isrc -o $@ $< $(B)/replwire.o
@@ -1960,7 +1960,7 @@ TSDBD_CORE_SRCS := server/tsdbd.c server/metrics.c server/auth.c server/tenants.
 TSDBD_CORE_OBJS := $(patsubst server/%.c,$(B)/tsdbd_core_%.o,$(TSDBD_CORE_SRCS))
 $(B)/tsdbd_core_%.o: server/%.c $(TSDBD_SRC) | $(B)
 	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -c -o $@ $<
-$(B)/libtsdbd_core.a: $(TSDBD_CORE_OBJS) $(B)/tls.o $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ)
+$(B)/libtsdbd_core.a: $(TSDBD_CORE_OBJS) $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ)
 	rm -f $@ && $(AR) rcs $@ $^
 $(B)/tsdbd: server/tsdbd_main.c server/tsdbd_hooks.h $(B)/libtsdbd_core.a $(LIB)
 	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ server/tsdbd_main.c $(B)/libtsdbd_core.a $(LIB) $(LDLIBS) $(URING_LIBS)
@@ -1968,21 +1968,21 @@ $(B)/tsdbd: server/tsdbd_main.c server/tsdbd_hooks.h $(B)/libtsdbd_core.a $(LIB)
 # P1 rolling-upgrade level-2 test binary (-DTSDB_TEST_LEVEL2, TSDB_TEST_HOOKS=1 only) and finishnocheck mutant.
 $(B)/meta_l2.o: server/meta.c server/meta.h src/repl.h src/internal.h server/peerlink.h | $(B)
 	$(CC) $(CFLAGS) -DTSDB_TEST_LEVEL2 -Isrc -c -o $@ $<
-$(B)/cluster_l2.o: server/cluster.c server/cluster.h server/cluster_int.h server/cbackup.h server/cprepare.h server/credund.h server/creport.h server/csalvage.h server/cupgrade.h server/disks.h server/restore.h server/crashpt.h server/place.h server/pace.h server/peerlink.h server/meta.h src/compat_triple.h client/tsdb_crypto.h $(RAFT_HDR) | $(B)
+$(B)/cluster_l2.o: server/cluster.c server/cluster.h server/cluster_int.h server/cbackup.h server/cprepare.h server/credund.h server/creport.h server/csalvage.h server/cupgrade.h server/disks.h server/restore.h server/crashpt.h server/place.h server/pace.h server/peerlink.h server/meta.h server/tls.h src/compat_triple.h client/tsdb_crypto.h $(RAFT_HDR) | $(B)
 	$(CC) $(CFLAGS) -DTSDB_TEST_LEVEL2 -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -Isrc -Isrc/raft/compat -Iclient -c -o $@ $<
 $(B)/cupgrade_l2.o: server/cupgrade.c server/cupgrade.h server/cprepare.h $(R4_CL_HDR) src/compat_triple.h | $(B)
 	$(CC) $(CFLAGS) -DTSDB_TEST_LEVEL2 -Isrc -c -o $@ $<
-$(B)/tsdbd-l2: server/tsdbd_main.c server/tsdbd.c $(TSDBD_SRC) $(B)/tls.o $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) \
+$(B)/tsdbd-l2: server/tsdbd_main.c server/tsdbd.c $(TSDBD_SRC) $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) \
                $(B)/meta_l2.o $(B)/cluster_l2.o $(B)/cupgrade_l2.o $(LIB)
 	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_TEST_LEVEL2 -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ server/tsdbd_main.c server/tsdbd.c server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) \
-	    $(B)/tls.o $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
+	    $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
 	    $(filter-out $(B)/meta.o $(B)/cluster.o $(B)/cupgrade.o,$(CLUSTER_OBJ)) $(CFG_OBJ) \
 	    $(B)/meta_l2.o $(B)/cluster_l2.o $(B)/cupgrade_l2.o $(LIB) $(LDLIBS) $(URING_LIBS)
 # tsdbd's client RDMA path on the fake fabric (tests/tsdbd_rdmafake.h, tests/test_rdma_server.sh); not built without
 # TSDB_TEST_HOOKS (it builds and runs with NO_RDMA=1 too: the fake fabric stands in for the verbs)
-$(B)/tsdbd-rdmafake: server/tsdbd_main.c server/tsdbd.c tests/tsdbd_rdmafake.h tests/plr_fake.h $(TSDBD_SRC) $(B)/tls.o $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
+$(B)/tsdbd-rdmafake: server/tsdbd_main.c server/tsdbd.c tests/tsdbd_rdmafake.h tests/plr_fake.h $(TSDBD_SRC) $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
 	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_TEST_RDMAFAKE -Iserver -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ server/tsdbd_main.c server/tsdbd.c server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) \
-	    $(B)/tls.o $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS) $(URING_LIBS)
+	    $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS) $(URING_LIBS)
 upgrade-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdbd-l2 $(B)/tsdb
 	$(MUT) --name upgrade-finish --uring --list "finishnocheck" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(TSDBD) \
 	    TSDBD_L2=$(B)/tsdbd-l2 TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ upgrade
@@ -2009,10 +2009,10 @@ $(B)/raft_log_c2.c: src/raft/raft_log.c | $(B)
 	! cmp -s $< $@
 $(B)/raft_log_c2.o: $(B)/raft_log_c2.c $(RAFT_HDR) | $(B)
 	$(CC) $(CFLAGS) -Wno-stringop-overflow -Isrc -Isrc/raft -Isrc/raft/compat -c -o $@ $<
-$(B)/tsdbd-mut-c2: server/tsdbd_main.c server/tsdbd.c $(TSDBD_SRC) $(B)/tls.o $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) \
+$(B)/tsdbd-mut-c2: server/tsdbd_main.c server/tsdbd.c $(TSDBD_SRC) $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) \
                    $(B)/raft_log_c2.o $(LIB)
 	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ server/tsdbd_main.c server/tsdbd.c server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) \
-	    $(B)/tls.o $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(filter-out $(B)/raft_raft_log.o,$(CLUSTER_OBJ)) $(CFG_OBJ) \
+	    $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(filter-out $(B)/raft_raft_log.o,$(CLUSTER_OBJ)) $(CFG_OBJ) \
 	    $(B)/raft_log_c2.o $(LIB) $(LDLIBS) $(URING_LIBS)
 # Under AddressSanitizer crashfs cannot be preloaded (test_cluster's powervote prints "skipped" and passes, so the planted
 # bug would not fail anything): the target says so and does not run, instead of reporting a mutant that nothing caught.
@@ -2028,9 +2028,9 @@ endif
 # -fsanitize-coverage=trace-pc in `make fuzz-frames`, which feeds its coverage-guided driver (auth.c, the login and
 # the checks, is compiled with it too); empty in `make test` (FUZZ_COV is the on-disk harnesses' coverage flag and
 # is always set).
-$(B)/fuzz_frames: tests/fuzz/fuzz_frames.c $(TSDBD_SRC) $(B)/tls.o $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
+$(B)/fuzz_frames: tests/fuzz/fuzz_frames.c $(TSDBD_SRC) $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
                   $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
-	$(CC) $(CFLAGS) $(FRAMES_COV) -DTSDBD_NO_URING -o $@ $< server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) $(B)/tls.o $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o \
+	$(CC) $(CFLAGS) $(FRAMES_COV) -DTSDBD_NO_URING -o $@ $< server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o \
 	    $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS) $(PLAT_FUZZ_LDFLAGS)
 
 # Mutates the request corpus for FUZZ_SECONDS (shared with `make fuzz`, default 60) under ASan and UBSan, in
@@ -2200,9 +2200,9 @@ $(B)/test_wire: tests/test_wire.c include/tsdb_wire.h $(CLIB)
 	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(CLIB_LIBS)
 
 # includes server/tsdbd.c, as fuzz_frames does (epoll only)
-$(B)/test_out_send: tests/test_out_send.c $(TSDBD_SRC) $(B)/tls.o $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
-                    $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
-	$(CC) $(CFLAGS) -DTSDBD_NO_URING -o $@ $< server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) $(B)/tls.o $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o \
+$(B)/test_out_send: tests/test_out_send.c $(TSDBD_SRC) $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o \
+                    $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
+	$(CC) $(CFLAGS) -DTSDBD_NO_URING -o $@ $< server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) $(B)/cluster_ui.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o \
 	    $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS)
 
 $(B)/test_server_qf: tests/test_server_qf.c tests/harness.h $(CLIB) $(LIB)
@@ -2342,8 +2342,8 @@ lmove-mutants: $(B)/test_chunkmove $(CRASHFS_SO)
 	$(MUT) --name test_chunkmove --list "moveunlinkfirst movekeepwrong" -- ./$(B)/test_chunkmove --mutant @M@ @D@
 
 # R12 (r12-repair): volume-leader chunk repair unit tests and planted mutants (server/chunkrepair.c, test_cluster scrubrepair)
-$(B)/test_chunkrepair: tests/test_chunkrepair.c server/chunkrepair.h server/chunksrv.h server/chunkpeer.h src/chunk.h src/chunk_priv.h $(B)/chunkrepair.o $(B)/chunkpeer.o $(B)/chunksrv.o $(B)/peerlink.o $(B)/plrdma.o $(B)/tsdb_crypto.o $(LIB) | $(B)
-	$(CC) $(CFLAGS) -Iinclude -Iserver -Isrc -o $@ tests/test_chunkrepair.c $(B)/chunkrepair.o $(B)/chunkpeer.o $(B)/chunksrv.o $(B)/peerlink.o $(B)/plrdma.o $(B)/tsdb_crypto.o $(LIB) $(LDLIBS)
+$(B)/test_chunkrepair: tests/test_chunkrepair.c server/chunkrepair.h server/chunksrv.h server/chunkpeer.h src/chunk.h src/chunk_priv.h $(B)/chunkrepair.o $(B)/chunkpeer.o $(B)/chunksrv.o $(B)/peerlink.o $(B)/plrdma.o $(B)/tls.o $(B)/tsdb_crypto.o $(LIB) | $(B)
+	$(CC) $(CFLAGS) -Iinclude -Iserver -Isrc -o $@ tests/test_chunkrepair.c $(B)/chunkrepair.o $(B)/chunkpeer.o $(B)/chunksrv.o $(B)/peerlink.o $(B)/plrdma.o $(B)/tls.o $(B)/tsdb_crypto.o $(LIB) $(LDLIBS)
 
 repair-mutants: $(B)/test_chunkrepair $(B)/tsdbd $(B)/test_cluster $(B)/tsdb $(CRASHFS_SO)
 	@$(if $(EC_OBJ),true,echo "repair-mutants: this build has no erasure codec (NO_EC=1): repair tests skip, nothing to plant"; false)
@@ -2446,12 +2446,12 @@ $(B)/test_tierscrub: tests/test_tierscrub.c tests/tier_settle_all.h tests/harnes
 
 # the chunk server through a fake link and two real peerlinks: puts, reads, fences, unsure stores, store binding, power
 # loss in a put (crashfs); mutants must fail it
-$(B)/test_chunksrv: tests/test_chunksrv.c server/chunksrv.h src/chunk.h src/chunk_priv.h $(B)/chunksrv.o $(B)/peerlink.o $(B)/plrdma.o $(B)/tsdb_crypto.o $(LIB) $(CRASHFS_SO)
-	$(CC) $(CFLAGS) -Isrc -Iserver -Iclient -o $@ $< $(B)/chunksrv.o $(B)/peerlink.o $(B)/plrdma.o $(B)/tsdb_crypto.o $(LIB) $(LDLIBS)
+$(B)/test_chunksrv: tests/test_chunksrv.c server/chunksrv.h src/chunk.h src/chunk_priv.h $(B)/chunksrv.o $(B)/peerlink.o $(B)/plrdma.o $(B)/tls.o $(B)/tsdb_crypto.o $(LIB) $(CRASHFS_SO)
+	$(CC) $(CFLAGS) -Isrc -Iserver -Iclient -o $@ $< $(B)/chunksrv.o $(B)/peerlink.o $(B)/plrdma.o $(B)/tls.o $(B)/tsdb_crypto.o $(LIB) $(LDLIBS)
 
 # the cold ops of a cluster ec volume against six in-process chunk servers (a fake transport); mutants must fail it
-$(B)/test_chunkpeer: tests/test_chunkpeer.c server/chunkpeer.h server/chunksrv.h src/coldops.h src/chunk.h $(B)/chunkpeer.o $(B)/chunksrv.o $(B)/peerlink.o $(B)/plrdma.o $(B)/tsdb_crypto.o $(LIB)
-	$(CC) $(CFLAGS) -Isrc -Iserver -Iclient -Iinclude -o $@ $< $(B)/chunkpeer.o $(B)/chunksrv.o $(B)/peerlink.o $(B)/plrdma.o $(B)/tsdb_crypto.o $(LIB) $(LDLIBS)
+$(B)/test_chunkpeer: tests/test_chunkpeer.c server/chunkpeer.h server/chunksrv.h src/coldops.h src/chunk.h $(B)/chunkpeer.o $(B)/chunksrv.o $(B)/peerlink.o $(B)/plrdma.o $(B)/tls.o $(B)/tsdb_crypto.o $(LIB)
+	$(CC) $(CFLAGS) -Isrc -Iserver -Iclient -Iinclude -o $@ $< $(B)/chunkpeer.o $(B)/chunksrv.o $(B)/peerlink.o $(B)/plrdma.o $(B)/tls.o $(B)/tsdb_crypto.o $(LIB) $(LDLIBS)
 
 # objects, chunk files, stores and the directory backend (R6): every geometry, every damage pattern, range reads at every
 # boundary, epoch fences, power loss (crashfs) at every step of a chunk write and an EPOCH store; mutants must fail it

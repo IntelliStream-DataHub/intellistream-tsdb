@@ -43,12 +43,21 @@ leaves out what would cost speed and is not needed behind isolation.
 What logins do not protect against:
 
 - **Someone who can read or change the network (when TLS is off).** By default `tsdbd` serves plaintext on the
-  client port (`--listen 127.0.0.1`). Enable TLS 1.2/1.3 (and optional or required mTLS + SNI) on the client port
-  with `--tls-cert` and `--tls-key` (plus `--tls-ca` / `--tls-client-auth` / `--tls-sni`): over TLS, `tsdbd`
-  advertises `SCRAM-SHA-256-PLUS` (RFC 5929 `tls-server-end-point` channel binding) and refuses downgrade probes,
-  which closes eavesdropping, offline guessing, and active MITM takeover for the Rust, Python, and Java clients.
-  Without TLS enabled on the client port (or when using the plaintext-only C client / `tsdb` CLI), data and queries
-  travel in the clear and a recorded login does not show the password, but:
+  client port (`--listen 127.0.0.1`), metrics port (`--metrics-port`), and cluster peer port (`--peer-port`). Enable
+  TLS 1.2/1.3 (and optional or required mTLS + SNI) on the client port with `--tls-cert` and `--tls-key` (plus
+  `--tls-ca` / `--tls-client-auth` / `--tls-sni`): over TLS, `tsdbd` advertises `SCRAM-SHA-256-PLUS` (RFC 5929
+  `tls-server-end-point` channel binding) and refuses downgrade probes, which closes eavesdropping, offline guessing,
+  and active MITM takeover for the C, Rust, Python, and Java clients as well as the `tsdb` CLI (`--tls`, `--tls-ca`,
+  `--tls-cert`, `--tls-key`, `--tls-sni`). Enable HTTPS/mTLS on the metrics and monitoring UI port with
+  `--metrics-tls-{cert,key,ca,client-auth,min-version}`, and strict mTLS on the cluster peer port (Raft, admin, and
+  peerlink data links) with `--peer-tls-{cert,key,ca,min-version}` (paired with the matching flags or
+  `cluster.peer.tls.*` config keys on `tsdb cluster`). For cluster peer mTLS, use a dedicated CA separate from the
+  client-port CA (peer mTLS verifies the peer CA chain and the cluster secret), issue peer certificates carrying both
+  `serverAuth` and `clientAuth` EKUs with SANs matching each node's advertised peer address, and keep the peer port
+  restricted to a private network or firewall (peer TLS handshakes run on the cluster event thread before `F_AUTH`, so
+  untrusted hosts must not be able to flood handshakes and delay Raft heartbeats). Peer TLS cannot be enabled node by
+  node: TLS and plaintext peer ports do not interoperate.
+  Without TLS enabled, data and queries travel in the clear and a recorded login does not show the password, but:
   - it lets the eavesdropper guess passwords offline at their own speed: use long random passwords;
   - a recorded password change plus one later recorded login of the same user is enough to log in as that user,
     with no guessing: `user add` and `user passwd` through the server send the value that `USERS` keeps, and that
@@ -56,14 +65,14 @@ What logins do not protect against:
     `USERS` and records one login of the user;
   - someone who can change traffic, not only read it, can take over a connection after it has logged in.
 
-  On a network you do not trust, enable TLS on the client port, keep the cluster peer port (`--peer-port`, which
-  remains plaintext authenticated with `--cluster-secret-file`) and backend network isolated, protect `USERS` like
-  the data, and run password changes on the server host where you can (`tsdb <dir> user ...` changes the file there
-  and sends nothing over the network).
-- **The metrics port** (`--metrics-port`) is plain HTTP without a login. It shows counts for the whole server, and
-  per volume its directory path with its rows and bytes on disk; no series names or values. Where a volume is
-  named after a tenant, anyone who reaches the port sees that name and how much the tenant stores. Bind it to a
-  trusted interface (`--metrics-bind`).
+  On a network you do not trust, enable TLS on the client, metrics, and cluster peer ports, keep backend networks
+  isolated, protect `USERS` and `--cluster-secret-file` like the data, and run password changes on the server host
+  where you can (`tsdb <dir> user ...` changes the file there and sends nothing over the network).
+- **The metrics port** (`--metrics-port`) has no user login; enable HTTPS and mTLS (`--metrics-tls-cert`,
+  `--metrics-tls-key`, `--metrics-tls-ca`, `--metrics-tls-client-auth require`) or bind it to a trusted interface
+  (`--metrics-bind`). It shows counts for the whole server, and per volume its directory path with its rows and bytes
+  on disk; no series names or values. Where a volume is named after a tenant, anyone who reaches the port sees that
+  name and how much the tenant stores.
 - **Someone with access to the database directory or the host.** `tsdb <dir> ...` commands and programs that use
   tsdb as a library open the files directly and need no login: the file permissions decide. Whoever can write
   the directory can add a superuser.
@@ -116,7 +125,7 @@ are in scope, and we want to hear about a way around any of them:
 The details are in the "Invariants" section of [AGENTS.md](AGENTS.md); earlier security-related fixes are in the
 [CHANGELOG](CHANGELOG.md) ("Security hardening").
 
-Out of scope for now: what logins do not protect against (see above; TLS is on the roadmap), anything a client
+Out of scope for now: what logins do not protect against when TLS is disabled (see above), anything a client
 of a `tsdbd` started with `--no-auth` can do, denial of service that needs sustained abuse by a logged-in or
 trusted peer (such as a client opening thousands of connections), and
 hardening ideas without a concrete way to go wrong. You are still welcome to open an ordinary issue for those.

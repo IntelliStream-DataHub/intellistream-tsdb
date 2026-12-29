@@ -131,6 +131,8 @@ enum {
 
 struct peerlink;
 struct plink;
+struct tsdb_tls_ctx;
+struct tsdb_tls_conn;
 
 struct pl_self {
     uint32_t id;
@@ -292,9 +294,15 @@ struct plink *peerlink_dial(struct peerlink *pl, uint32_t want_id, const char *a
  * connection that is up stays until it fails. -1 for an accepted link or an address that does not fit. */
 int plink_set_addr(struct plink *l, const char *addr);
 
+/* Process-wide client TLS context for dialed peerlink data links (NULL: plaintext TCP). */
+void peerlink_set_tls(struct tsdb_tls_ctx *cli_ctx);
+
 /* The cluster thread's hand-off: `fd` (nonblocking, accepted) whose HELLO frame body (after [len][type]) is `hello`.
- * `self` is what the HELLO_ACK says. 0: the link owns the fd; -1: the caller closes it. Never blocks. */
+ * `self` is what the HELLO_ACK says. peerlink_adopt_tls hands over an already-handshaked TLS connection alongside fd.
+ * 0: the link owns fd (and tc); -1: the caller retains ownership and closes them. Never blocks. */
 int peerlink_adopt(struct peerlink *pl, int fd, const uint8_t *hello, size_t hello_len, const struct pl_self *self);
+int peerlink_adopt_tls(struct peerlink *pl, int fd, struct tsdb_tls_conn *tc, const uint8_t *hello, size_t hello_len,
+                       const struct pl_self *self);
 /* The kind a HELLO body asks for (PL_KIND_*), or -1 when it is not a well formed HELLO. */
 int peerlink_hello_kind(const uint8_t *hello, size_t len);
 

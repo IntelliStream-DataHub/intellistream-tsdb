@@ -26,6 +26,7 @@
 #include "meta.h"
 #include "place.h"
 #include "raft/raft.h"
+#include "tls.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -100,6 +101,8 @@ static const char cl_help[] =
     "  PEER and NEW_PEER are a server's peer address, host:port (tsdbd --cluster, its --peer-port and --advertise).\n"
     "  No directory: these commands talk to a running server and keep no state of their own. The secret file is the\n"
     "  one every server was started with (tsdbd --cluster-secret-file); it is never given on the command line.\n"
+    "  When cluster peer mTLS is enabled, pass --peer-tls-cert F --peer-tls-key F --peer-tls-ca F\n"
+    "  [--peer-tls-min-version 1.2|1.3] (or set cluster.peer.tls.* in tsdb.properties).\n"
     "\n"
     "  secret FILE         make a new cluster secret (32 random bytes as hex, mode 0600). Never overwrites a file.\n"
     "                      Copy it to every server, by a safe way.\n"
@@ -7588,7 +7591,7 @@ static int run_help(int argc, char **argv)
     return cl_usage();
 }
 
-int cluster_cli(int argc, char **argv)
+static int cluster_cli_run(int argc, char **argv)
 {
     /* argv[0] is "cluster". No verb, or help: the commands, on stdout, success (asking is not a mistake). */
     if (argc == 1) {
@@ -7772,4 +7775,124 @@ int cluster_cli(int argc, char **argv)
         free(reply);
         return prc;
     }
+}
+
+int cluster_cli(int argc, char **argv)
+{
+    /* Extract optional --peer-tls-* flags (from command line or tsdb.properties cluster.peer.tls.*) so every
+     * `tsdb cluster` subcommand — including `tsdb cluster user ...` — uses mTLS transparently via cluster_admin(). */
+    const char *ptls_cert = NULL, *ptls_key = NULL, *ptls_ca = NULL;
+    int ptls_min = TSDB_TLS_MIN_1_2, ptls_have_min = 0;
+    char **nargv = calloc((size_t)argc + 2, sizeof *nargv);
+    if (!nargv) {
+        fprintf(stderr, "tsdb cluster: out of memory\n");
+        return 1;
+    }
+    int nargc = 0, stop = 0;
+    if (argc > 0)
+        nargv[nargc++] = argv[0];
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (stop) {
+            nargv[nargc++] = argv[i];
+            continue;
+        }
+        if (strcmp(a, "--") == 0) {
+            stop = 1;
+            nargv[nargc++] = argv[i];
+            continue;
+        }
+        if (strcmp(a, "--peer-tls-cert") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "tsdb cluster: --peer-tls-cert requires a file path\n");
+                free(nargv);
+                return 2;
+            }
+            ptls_cert = argv[++i];
+        } else if (strncmp(a, "--peer-tls-cert=", 16) == 0) {
+            if (!a[16]) {
+                fprintf(stderr, "tsdb cluster: --peer-tls-cert requires a file path\n");
+                free(nargv);
+                return 2;
+            }
+            ptls_cert = a + 16;
+        } else if (strcmp(a, "--peer-tls-key") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "tsdb cluster: --peer-tls-key requires a file path\n");
+                free(nargv);
+                return 2;
+            }
+            ptls_key = argv[++i];
+        } else if (strncmp(a, "--peer-tls-key=", 15) == 0) {
+            if (!a[15]) {
+                fprintf(stderr, "tsdb cluster: --peer-tls-key requires a file path\n");
+                free(nargv);
+                return 2;
+            }
+            ptls_key = a + 15;
+        } else if (strcmp(a, "--peer-tls-ca") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "tsdb cluster: --peer-tls-ca requires a file path\n");
+                free(nargv);
+                return 2;
+            }
+            ptls_ca = argv[++i];
+        } else if (strncmp(a, "--peer-tls-ca=", 14) == 0) {
+            if (!a[14]) {
+                fprintf(stderr, "tsdb cluster: --peer-tls-ca requires a file path\n");
+                free(nargv);
+                return 2;
+            }
+            ptls_ca = a + 14;
+        } else if (strcmp(a, "--peer-tls-min-version") == 0 || strncmp(a, "--peer-tls-min-version=", 23) == 0) {
+            const char *v = a[22] == '=' ? a + 23 : (i + 1 < argc ? argv[++i] : NULL);
+            if (!v || (strcmp(v, "1.2") != 0 && strcmp(v, "1.3") != 0)) {
+                fprintf(stderr, "tsdb cluster: --peer-tls-min-version must be 1.2 or 1.3\n");
+                free(nargv);
+                return 2;
+            }
+            ptls_min = strcmp(v, "1.3") == 0 ? TSDB_TLS_MIN_1_3 : TSDB_TLS_MIN_1_2;
+            ptls_have_min = 1;
+        } else if (strncmp(a, "--peer-tls", 10) == 0) {
+            fprintf(stderr, "tsdb cluster: unrecognized peer TLS option: %s\n", a);
+            free(nargv);
+            return 2;
+        } else {
+            nargv[nargc++] = argv[i];
+        }
+    }
+    nargv[nargc] = NULL;
+    int is_local = nargc < 2 || !strcmp(nargv[1], "help") || !strcmp(nargv[1], "--help") || !strcmp(nargv[1], "-h") ||
+                   !strcmp(nargv[1], "secret") ||
+                   (!strcmp(nargv[1], "backup") && nargc >= 3 &&
+                    (!strcmp(nargv[2], "verify") || !strcmp(nargv[2], "list") || !strcmp(nargv[2], "export")));
+    tsdb_tls_ctx *ptls = NULL;
+    if (!is_local && (ptls_cert || ptls_key || ptls_ca || ptls_have_min)) {
+        if (!ptls_cert || !ptls_key || !ptls_ca) {
+            fprintf(stderr, "tsdb cluster: peer TLS requires --peer-tls-cert, --peer-tls-key, and --peer-tls-ca together\n");
+            free(nargv);
+            return 2;
+        }
+        char terr[512];
+        tsdb_tls_client_config pcfg = {
+            .ca = ptls_ca,
+            .cert = ptls_cert,
+            .key = ptls_key,
+            .min_version = ptls_min,
+        };
+        ptls = tsdb_tls_client_ctx_new(&pcfg, terr, sizeof terr);
+        if (!ptls) {
+            fprintf(stderr, "tsdb cluster: %s\n", terr);
+            free(nargv);
+            return 1;
+        }
+        cluster_set_admin_tls(ptls);
+    }
+    int rc = cluster_cli_run(nargc, nargv);
+    if (ptls) {
+        cluster_set_admin_tls(NULL);
+        tsdb_tls_ctx_free(ptls);
+    }
+    free(nargv);
+    return rc;
 }

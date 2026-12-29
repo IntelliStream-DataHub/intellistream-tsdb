@@ -2739,6 +2739,14 @@ static const struct cfg_key cli_keys[] = {
     {"client.tls.insecure", "tls-insecure", CFG_BOOL, 0, NULL, "false",
      "Disable server certificate and hostname verification (testing only; requires client.tls)."},
     {"cluster.secret.file", "secret-file", CFG_STR, 0, NULL, "", "The cluster's shared secret file, for `tsdb cluster`."},
+    {"cluster.peer.tls.cert", "peer-tls-cert", CFG_STR, 0, NULL, "",
+     "Client certificate chain PEM file for mTLS to the cluster peer port (`tsdb cluster`)."},
+    {"cluster.peer.tls.key", "peer-tls-key", CFG_STR, 0, NULL, "",
+     "Client private key PEM file for mTLS to the cluster peer port (`tsdb cluster`)."},
+    {"cluster.peer.tls.ca", "peer-tls-ca", CFG_STR, 0, NULL, "",
+     "CA bundle PEM file for verifying the cluster peer port certificate (`tsdb cluster`)."},
+    {"cluster.peer.tls.min.version", "peer-tls-min-version", CFG_ENUM, 0, "1.2|1.3", "1.2",
+     "Minimum TLS protocol version for `tsdb cluster` peer-port connections: 1.2 or 1.3."},
     {NULL, "config", CFG_STR, 0, NULL, "", "Names the file itself (the first argument: `tsdb --config FILE ...`)."},
     {NULL, "no-config", CFG_STR, 0, NULL, "", "Reads no file."},
     {NULL, "check-config", CFG_STR, 0, NULL, "",
@@ -2817,8 +2825,18 @@ static char **cli_with_cfg(struct cfg *c, int *argc, char **argv, const char *pr
         fprintf(stderr, "tsdb: out of memory\n");
         exit(1);
     }
-    memcpy(nv, argv, (size_t)*argc * sizeof *nv);
-    memcpy(nv + *argc, a, n * sizeof *nv);
+    /* Insert config flags before any "--" end-of-options marker so they are parsed as options, not positional args. */
+    int split = *argc;
+    for (int i = 1; i < *argc; i++) {
+        if (strcmp(argv[i], "--") == 0) {
+            split = i;
+            break;
+        }
+    }
+    memcpy(nv, argv, (size_t)split * sizeof *nv);
+    memcpy(nv + split, a, n * sizeof *nv);
+    if (split < *argc)
+        memcpy(nv + split + n, argv + split, (size_t)(*argc - split) * sizeof *nv);
     nv[*argc + (int)n] = NULL;
     *argc += (int)n;
     free(a); /* the strings are the cfg's, which lives until the process ends */

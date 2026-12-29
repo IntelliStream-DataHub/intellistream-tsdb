@@ -121,6 +121,13 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
   `compute` or `coordinator` in `--role`, or `--witness`) when `--metrics-port` is configured (refused on standalone
   servers, pure `--role storage`, or without `--metrics-port`). When `--metrics-bind` is unset, enabling `--metrics-ui`
   defaults the metrics listener to `127.0.0.1`.
+- **Cluster peer-port mTLS (`cluster.peer.tls.*`, `--peer-tls-*`):** enables strict mutual TLS on the cluster peer port
+  for metadata Raft, admin RPCs, and peerlink data links (replication, forwarding, snapshots, and chunk transfers).
+  `cluster.peer.tls.cert`, `cluster.peer.tls.key`, and `cluster.peer.tls.ca` must all be set together. Use a dedicated
+  CA separate from `tls.ca` (client port), with peer certificates containing both `serverAuth` and `clientAuth` EKUs
+  and SANs matching each node's advertised peer address. Peer TLS runs over TCP (refused with `--peer-rdma on`; forces
+  `--peer-rdma auto` to `off`) and cannot be enabled rolling node by node because TLS and plaintext peers do not
+  interoperate. Keep the peer port isolated on a private network or firewall.
 
 ## tsdbd keys
 
@@ -203,6 +210,10 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `cluster.peer.rdma.poll_us` | `--peer-rdma-poll-us` | integer | 0 | Microseconds to busy-poll an RDMA completion queue before sleeping on completion events (0 to 10000). |
 | `cluster.peer.rdma.cm` | `--peer-rdma-cm` | boolean | false | Use rdma_cm (Option C, dynamically loading librdmacm) to establish RDMA connections instead of exchanging QP numbers over TCP; required for iWARP and optional on InfiniBand/RoCE. |
 | `cluster.peer.allow_ipoib` | `--peer-allow-ipoib` | boolean | false | true lets the TCP peer address bind or dial through an IPoIB interface (ARPHRD_INFINIBAND); off by default so no TCP runs over IPoIB. |
+| `cluster.peer.tls.cert` | `--peer-tls-cert` | string | unset | Certificate chain PEM file for mTLS on the cluster peer port (requires cluster.peer.tls.key and cluster.peer.tls.ca). |
+| `cluster.peer.tls.key` | `--peer-tls-key` | string | unset | Private key PEM file for mTLS on the cluster peer port. |
+| `cluster.peer.tls.ca` | `--peer-tls-ca` | string | unset | CA bundle PEM file for verifying peer certificates on the cluster peer port. |
+| `cluster.peer.tls.min.version` | `--peer-tls-min-version` | 1.2,1.3 | 1.2 | Minimum TLS protocol version on the cluster peer port: 1.2 or 1.3. |
 | `client.rdma.mode` | `--client-rdma` | off,auto,on | off | Allow client connections to upgrade from TCP to RDMA verbs after HELLO/login: off (TCP only), auto (enable when an RDMA pool opens, else TCP), or on (refuse to start without a client RDMA pool). |
 | `client.rdma.device` | `--client-rdma-device` | list | unset | RDMA device and port for client connections (NAME[:PORT], comma-separated). Default: first active InfiniBand port. |
 | `client.rdma.pool_mb` | `--client-rdma-pool-mb` | size (plain: MiB) | 256 | Registered RDMA pool memory per device for client connections (default 256 MiB; needs LimitMEMLOCK). |
@@ -267,6 +278,10 @@ client.login.password.file = /home/me/.tsdb-password
 | `client.tls.min.version` | `--tls-min-version` | 1.2,1.3 | 1.2 | Minimum TLS protocol version for client connections: 1.2 or 1.3. |
 | `client.tls.insecure` | `--tls-insecure` | boolean | false | Disable server certificate and hostname verification (testing only; requires client.tls). |
 | `cluster.secret.file` | `--secret-file` | string | unset | The cluster's shared secret file, for `tsdb cluster`. |
+| `cluster.peer.tls.cert` | `--peer-tls-cert` | string | unset | Client certificate chain PEM file for mTLS to the cluster peer port (`tsdb cluster`). |
+| `cluster.peer.tls.key` | `--peer-tls-key` | string | unset | Client private key PEM file for mTLS to the cluster peer port (`tsdb cluster`). |
+| `cluster.peer.tls.ca` | `--peer-tls-ca` | string | unset | CA bundle PEM file for verifying the cluster peer port certificate (`tsdb cluster`). |
+| `cluster.peer.tls.min.version` | `--peer-tls-min-version` | 1.2,1.3 | 1.2 | Minimum TLS protocol version for `tsdb cluster` peer-port connections: 1.2 or 1.3. |
 
 Options with no key:
 

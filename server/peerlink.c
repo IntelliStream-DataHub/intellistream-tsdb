@@ -26,6 +26,7 @@
 #include "plcheck.h"
 #include "plrdma.h"
 #include "pltransport.h"
+#include "tls.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -79,6 +80,12 @@ static int pl_active_mutant(void)
 #endif
 }
 static _Atomic int check_default; /* peerlink_set_check_level */
+static _Atomic(tsdb_tls_ctx *) g_tls_cli; /* peerlink_set_tls: client TLS context for dialed data links */
+
+void peerlink_set_tls(struct tsdb_tls_ctx *cli_ctx)
+{
+    atomic_store_explicit(&g_tls_cli, cli_ctx, memory_order_release);
+}
 static _Atomic int g_allow_ipoib; /* peerlink_set_allow_ipoib */
 static pthread_mutex_t g_rdma_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct pl_rdma_cfg g_rdma;
@@ -1251,28 +1258,45 @@ static int read_dl(struct peerlink *pl, int fd, uint8_t *p, size_t n, uint64_t d
     return 0;
 }
 
+static int dl_rem_ms(uint64_t deadline)
+{
+    uint64_t now = now_ns();
+    if (now >= deadline)
+        return 0;
+    uint64_t rem = (deadline - now + MS - 1) / MS;
+    return rem > (uint64_t)INT32_MAX ? INT32_MAX : (int)rem;
+}
+
 /* one handshake frame: its type and body (at most HS_FRAME_MAX) */
-static int read_hs(struct peerlink *pl, int fd, uint64_t deadline, uint8_t *type, uint8_t *body, size_t *len)
+static int read_hs(struct peerlink *pl, int fd, tsdb_tls_conn *tc, uint64_t deadline, uint8_t *type, uint8_t *body,
+                   size_t *len)
 {
     uint8_t h[5];
-    if (read_dl(pl, fd, h, 4, deadline) != 0)
+    if (tc ? tsdb_tls_nb_read_all(tc, fd, h, 4, dl_rem_ms(deadline), &pl->closing) != 0
+           : read_dl(pl, fd, h, 4, deadline) != 0)
         return -1;
     uint32_t n = le32(h);
-    if (n < 1 || n > HS_FRAME_MAX || read_dl(pl, fd, h + 4, 1, deadline) != 0)
+    if (n < 1 || n > HS_FRAME_MAX)
         return -1;
-    if (read_dl(pl, fd, body, n - 1, deadline) != 0)
+    if (tc ? tsdb_tls_nb_read_all(tc, fd, h + 4, 1, dl_rem_ms(deadline), &pl->closing) != 0
+           : read_dl(pl, fd, h + 4, 1, deadline) != 0)
+        return -1;
+    if (tc ? tsdb_tls_nb_read_all(tc, fd, body, n - 1, dl_rem_ms(deadline), &pl->closing) != 0
+           : read_dl(pl, fd, body, n - 1, deadline) != 0)
         return -1;
     *type = h[4];
     *len = n - 1;
     return 0;
 }
 
-static int send_hs(int fd, uint8_t type, const uint8_t *body, size_t n, uint64_t deadline)
+static int send_hs(int fd, tsdb_tls_conn *tc, uint8_t type, const uint8_t *body, size_t n, uint64_t deadline)
 {
     uint8_t h[5] = {(uint8_t)(n + 1), (uint8_t)((n + 1) >> 8), 0, 0, type};
     uint8_t fr[HS_FRAME_MAX + 8];
     memcpy(fr, h, 5);
     memcpy(fr + 5, body, n);
+    if (tc)
+        return tsdb_tls_nb_write_all(tc, fd, fr, 5 + n, dl_rem_ms(deadline), NULL);
     return write_dl(fd, fr, 5 + n, deadline);
 }
 
@@ -1573,6 +1597,229 @@ static struct pl_transport *tcp_new(int fd, int sock_buf)
     return &t->t;
 }
 
+/* ---- the TLS transport (pltransport.h): wraps an already-handshaked tsdb_tls_conn + non-blocking socket */
+
+struct pl_tls {
+    struct pl_transport t;
+    int fd;
+    tsdb_tls_conn *tc;
+    int err;
+    int eof;
+    int last_want;
+};
+
+/* Returns 0 when enc_out is fully flushed, 1 on EAGAIN, -1 on hard error (sets t->err). */
+static int tls_tr_flush(struct pl_tls *t)
+{
+    if (tsdb_tls_drain_wbio(t->tc) != 0) {
+        t->err = ENOMEM;
+        return -1;
+    }
+    for (;;) {
+        size_t len = 0;
+        const uint8_t *p = tsdb_tls_enc_out_ptr(t->tc, &len);
+        if (len == 0)
+            return 0;
+        ssize_t w = send(t->fd, p, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (w > 0) {
+            tsdb_tls_enc_out_advance(t->tc, (size_t)w);
+            continue;
+        }
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return 1;
+        t->err = (w < 0 && errno) ? errno : EPIPE;
+        return -1;
+    }
+}
+
+static ssize_t tls_tr_read(struct pl_transport *tr, void *p, size_t n)
+{
+    struct pl_tls *t = (struct pl_tls *)tr;
+    if (t->err) {
+        errno = t->err;
+        return -1;
+    }
+    if (t->eof)
+        return 0;
+    for (;;) {
+        ssize_t r = tsdb_tls_read(t->tc, p, n);
+        if (tsdb_tls_has_pending_out(t->tc) && tls_tr_flush(t) < 0 && r <= 0) {
+            errno = t->err;
+            return -1;
+        }
+        if (r > 0)
+            return r;
+        if (r == 0) {
+            t->eof = 1;
+            return 0;
+        }
+        if (r == TSDB_TLS_ERR) {
+            t->err = EPROTO;
+            errno = EPROTO;
+            return -1;
+        }
+        if (r == TSDB_TLS_WANT_WRITE) {
+            int fl = tls_tr_flush(t);
+            if (fl < 0) {
+                errno = t->err;
+                return -1;
+            }
+            if (fl > 0) {
+                errno = EAGAIN;
+                return -1;
+            }
+            continue;
+        }
+        /* TSDB_TLS_WANT_READ: pull raw ciphertext from socket */
+        size_t cap = 0;
+        uint8_t *ebuf = tsdb_tls_enc_in_buf(t->tc, &cap);
+        ssize_t got;
+        do {
+            got = recv(t->fd, ebuf, cap, MSG_DONTWAIT);
+        } while (got < 0 && errno == EINTR);
+        if (got > 0) {
+            if (tsdb_tls_feed_enc_in(t->tc, (size_t)got) != 0) {
+                t->err = ENOMEM;
+                errno = ENOMEM;
+                return -1;
+            }
+            continue;
+        }
+        if (got == 0) {
+            t->eof = 1;
+            return 0;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return -1;
+        t->err = errno ? errno : EIO;
+        errno = t->err;
+        return -1;
+    }
+}
+
+static ssize_t tls_tr_writev(struct pl_transport *tr, const struct iovec *iov, int n)
+{
+    struct pl_tls *t = (struct pl_tls *)tr;
+    if (t->err) {
+        errno = t->err;
+        return -1;
+    }
+    int fl = tls_tr_flush(t);
+    if (fl < 0) {
+        errno = t->err;
+        return -1;
+    }
+    if (fl > 0) {
+        errno = EAGAIN;
+        return -1;
+    }
+    size_t total = 0;
+    const size_t budget = 65536;
+    for (int i = 0; i < n && total < budget; i++) {
+        const uint8_t *base = iov[i].iov_base;
+        size_t rem = iov[i].iov_len;
+        while (rem > 0 && total < budget) {
+            size_t chunk = rem;
+            if (chunk > budget - total)
+                chunk = budget - total;
+            ssize_t w = tsdb_tls_write(t->tc, base, chunk);
+            if (w > 0) {
+                base += w;
+                rem -= (size_t)w;
+                total += (size_t)w;
+                continue;
+            }
+            if (w == TSDB_TLS_ERR) {
+                t->err = EPROTO;
+                if (total > 0)
+                    return (ssize_t)total;
+                errno = EPROTO;
+                return -1;
+            }
+            goto flush_out;
+        }
+    }
+flush_out:
+    fl = tls_tr_flush(t);
+    if (fl < 0 && total == 0) {
+        errno = t->err;
+        return -1;
+    }
+    if (total > 0)
+        return (ssize_t)total;
+    errno = EAGAIN;
+    return -1;
+}
+
+static int tls_tr_poll_fds(struct pl_transport *tr, int want, struct pollfd *pf, int *ready)
+{
+    struct pl_tls *t = (struct pl_tls *)tr;
+    t->last_want = want;
+    *ready = 0;
+    if (t->err || t->eof) {
+        *ready = PL_TR_IN;
+        pf[0] = (struct pollfd){t->fd, 0, 0};
+        return 1;
+    }
+    short ev = 0;
+    if (want & PL_TR_IN) {
+        if (tsdb_tls_has_pending_in(t->tc))
+            *ready |= PL_TR_IN;
+        else
+            ev |= POLLIN;
+    }
+    if ((want & PL_TR_OUT) || tsdb_tls_has_pending_out(t->tc))
+        ev |= POLLOUT;
+    pf[0] = (struct pollfd){t->fd, ev, 0};
+    return 1;
+}
+
+static int tls_tr_poll_ready(struct pl_transport *tr, const struct pollfd *pf, int k)
+{
+    struct pl_tls *t = (struct pl_tls *)tr;
+    (void)k;
+    int out = 0;
+    if ((pf[0].revents & POLLOUT) && tsdb_tls_has_pending_out(t->tc)) {
+        if (tls_tr_flush(t) < 0)
+            out |= PL_TR_IN;
+    }
+    if (pf[0].revents & (POLLHUP | POLLERR))
+        out |= PL_TR_IN;
+    else if ((t->last_want & PL_TR_IN) && (pf[0].revents & POLLIN))
+        out |= PL_TR_IN;
+    if ((t->last_want & PL_TR_OUT) && (pf[0].revents & POLLOUT) && !tsdb_tls_has_pending_out(t->tc))
+        out |= PL_TR_OUT;
+    return out;
+}
+
+static void tls_tr_close(struct pl_transport *tr)
+{
+    struct pl_tls *t = (struct pl_tls *)tr;
+    tsdb_tls_conn_free(t->tc);
+    close(t->fd);
+    free(t);
+}
+
+static const struct pl_tr_ops tls_ops = {"tls", tls_tr_read, tls_tr_writev, tls_tr_poll_fds, tls_tr_poll_ready,
+                                         tls_tr_close};
+
+static struct pl_transport *tls_new(int fd, tsdb_tls_conn *tc, int sock_buf)
+{
+    struct pl_tls *t = calloc(1, sizeof *t);
+    if (!t)
+        oom();
+    t->t.ops = &tls_ops;
+    t->fd = fd;
+    t->tc = tc;
+    if (sock_buf > 0) {
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sock_buf, sizeof sock_buf);
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sock_buf, sizeof sock_buf);
+    }
+    return &t->t;
+}
+
 struct hello {
     uint8_t ver;
     uint32_t id;
@@ -1617,7 +1864,7 @@ static int compat_log_allow(struct peerlink *pl, uint32_t id, const char *addr)
     return 1;
 }
 
-static void send_hello_reject_fd(int fd)
+static void send_hello_reject_fd(int fd, tsdb_tls_conn *tc)
 {
     struct buf b = {0};
     struct tsdb_compat_triple self = tsdb_compat_self();
@@ -1633,8 +1880,27 @@ static void send_hello_reject_fd(int fd)
     put8(&b, (uint8_t)bl);
     put8(&b, (uint8_t)(bl >> 8));
     put(&b, TSDB_BUILD_VERSION, bl);
-    ssize_t w = send(fd, b.p, b.len, MSG_DONTWAIT | MSG_NOSIGNAL);
-    (void)w;
+    if (tc) {
+        if (tsdb_tls_write(tc, b.p, b.len) > 0 && tsdb_tls_drain_wbio(tc) == 0) {
+            for (;;) {
+                size_t elen = 0;
+                const uint8_t *ep = tsdb_tls_enc_out_ptr(tc, &elen);
+                if (elen == 0)
+                    break;
+                ssize_t w = send(fd, ep, elen, MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (w > 0) {
+                    tsdb_tls_enc_out_advance(tc, (size_t)w);
+                    continue;
+                }
+                if (w < 0 && errno == EINTR)
+                    continue;
+                break;
+            }
+        }
+    } else {
+        ssize_t w = send(fd, b.p, b.len, MSG_DONTWAIT | MSG_NOSIGNAL);
+        (void)w;
+    }
     buf_free(&b);
 }
 
@@ -1975,7 +2241,7 @@ static int dial_can_try_rdma(const struct plink *l, const struct pl_rdma_cfg *rc
     return 1;
 }
 
-static int hs_dial(struct plink *l, int fd, const char *addr, struct keys *k)
+static int hs_dial(struct plink *l, int fd, tsdb_tls_conn *tc, const char *addr, struct keys *k)
 {
     struct peerlink *pl = l->pl;
     uint64_t now = now_ns();
@@ -1984,8 +2250,8 @@ static int hs_dial(struct plink *l, int fd, const char *addr, struct keys *k)
     size_t trlen = 0, n;
     struct pl_rdma_cfg rc;
     rdma_cfg_get(pl, &rc);
-    int want_try = dial_can_try_rdma(l, &rc, now);
-    unsigned my_caps = PL_CAPS | (want_try ? PL_CAP_RDMA_TRY : 0u);
+    int want_try = tc ? 0 : dial_can_try_rdma(l, &rc, now);
+    unsigned my_caps = (tc ? PL_CAP_BULK_PIPE : PL_CAPS) | (want_try ? PL_CAP_RDMA_TRY : 0u);
     struct buf b = {0};
     uint8_t nc[32];
     tsdb_random(nc, sizeof nc);
@@ -2016,11 +2282,11 @@ static int hs_dial(struct plink *l, int fd, const char *addr, struct keys *k)
     }
     memcpy(tr, b.p, b.len);
     trlen = b.len;
-    int s_rc = send_hs(fd, F_HELLO, b.p, b.len, dl);
+    int s_rc = send_hs(fd, tc, F_HELLO, b.p, b.len, dl);
     buf_free(&b);
     if (s_rc != 0)
         return -1;
-    if (read_hs(pl, fd, dl, &type, body, &n) != 0)
+    if (read_hs(pl, fd, tc, dl, &type, body, &n) != 0)
         return -1;
     if (type == F_HELLO_REJECT) {
         uint8_t pver = 0;
@@ -2063,17 +2329,17 @@ static int hs_dial(struct plink *l, int fd, const char *addr, struct keys *k)
     memcpy(tr + trlen, body + n - 32, 32);
     trlen += 32;
     hs_mac(pl->secret, pl->secret_len, "tsdb-link-c", tr, trlen, mac);
-    if (send_hs(fd, F_AUTH, mac, 32, dl) != 0)
+    if (send_hs(fd, tc, F_AUTH, mac, 32, dl) != 0)
         return -1;
     keys_derive(pl, 1, check, tr, trlen, k);
     k->peer = id;
     k->peer_caps = body[4 + 16 + 16 + 32 + 1];
-    k->try_rdma = want_try && (k->peer_caps & PL_CAP_RDMA);
+    k->try_rdma = !tc && want_try && (k->peer_caps & PL_CAP_RDMA);
     return 0;
 }
 
-static int hs_accept(struct peerlink *pl, int fd, const uint8_t *hello, size_t hn, const struct pl_self *self,
-                     struct keys *k)
+static int hs_accept(struct peerlink *pl, int fd, tsdb_tls_conn *tc, const uint8_t *hello, size_t hn,
+                     const struct pl_self *self, struct keys *k)
 {
     uint64_t dl = now_ns() + (uint64_t)(pl->cfg.hs_ms ? pl->cfg.hs_ms : 5000) * MS;
     uint8_t tr[HS_TR_MAX], body[HS_FRAME_MAX], mac[32], want[32], ns[32], type;
@@ -2100,18 +2366,18 @@ static int hs_accept(struct peerlink *pl, int fd, const uint8_t *hello, size_t h
     put(&b, self->ident, 16);
     put(&b, ns, 32);
     put8(&b, (uint8_t)check);
-    put8(&b, (uint8_t)PL_CAPS);
+    put8(&b, (uint8_t)(tc ? PL_CAP_BULK_PIPE : PL_CAPS));
     memcpy(tr + trlen, b.p, b.len);
     trlen += b.len;
     hs_mac(pl->secret, pl->secret_len, "tsdb-link-s", tr, trlen, mac);
     put(&b, mac, 32);
-    int rc = send_hs(fd, F_HELLO_ACK, b.p, b.len, dl);
+    int rc = send_hs(fd, tc, F_HELLO_ACK, b.p, b.len, dl);
     buf_free(&b);
     if (rc != 0)
         return -1;
     memcpy(tr + trlen, mac, 32);
     trlen += 32;
-    if (read_hs(pl, fd, dl, &type, body, &n) != 0 || type != F_AUTH || n != 32)
+    if (read_hs(pl, fd, tc, dl, &type, body, &n) != 0 || type != F_AUTH || n != 32)
         return -1;
     hs_mac(pl->secret, pl->secret_len, "tsdb-link-c", tr, trlen, want);
     if (!tsdb_ct_equal(want, body, 32) && peerlink_mutant != PL_MUT_ACCAUTH) {
@@ -2121,7 +2387,7 @@ static int hs_accept(struct peerlink *pl, int fd, const uint8_t *hello, size_t h
     keys_derive(pl, 0, check, tr, trlen, k);
     k->peer = h.id;
     k->peer_caps = h.caps;
-    k->try_rdma = !!(h.caps & PL_CAP_RDMA_TRY);
+    k->try_rdma = !tc && !!(h.caps & PL_CAP_RDMA_TRY);
     return 0;
 }
 
@@ -2559,8 +2825,8 @@ static void up_record_fail(struct conn *c, int fb_reason)
 static void up_schedule_reoffer(struct conn *c, uint64_t now)
 {
     c->next_reoffer_ns = 0;
-    if (!c->l->dialed || c->rdma_final_decline || c->rcfg.mode == PL_RDMA_OFF || c->rcfg.npools <= 0 ||
-        !(c->rcfg.kinds & (1u << c->l->kind)) || !(c->keys.peer_caps & PL_CAP_RDMA) ||
+    if (!c->l->dialed || c->rdma_final_decline || c->t->ops == &tls_ops || c->rcfg.mode == PL_RDMA_OFF ||
+        c->rcfg.npools <= 0 || !(c->rcfg.kinds & (1u << c->l->kind)) || !(c->keys.peer_caps & PL_CAP_RDMA) ||
         c->rcfg.retry_ms == UINT64_MAX)
         return;
     uint64_t rms = c->rcfg.retry_ms ? c->rcfg.retry_ms : 600000ull;
@@ -2753,7 +3019,7 @@ static int up_handle_offer(struct conn *c, const struct pl_msg *m)
     int decl = 0;
     struct plr_ep peer_ep;
     struct plr_pool *pool = NULL;
-    if (c->rcfg.mode == PL_RDMA_OFF)
+    if (c->t->ops == &tls_ops || c->rcfg.mode == PL_RDMA_OFF)
         decl = PL_RDMA_DECL_OFF;
     else if (c->rcfg.test_not_built)
         decl = PL_RDMA_DECL_NOT_BUILT;
@@ -3986,7 +4252,7 @@ static int conn_run(struct plink *l, struct pl_transport *t, struct keys *keys, 
         int tr = ready | (pr > 0 ? c.t->ops->poll_ready(c.t, pf, nt) : 0);
         int utr = c.up_t ? (uready | (pr > 0 && nu > 0 ? c.up_t->ops->poll_ready(c.up_t, pf + nt, nu) : 0)) : 0;
         if (tr & PL_TR_IN) {
-            int can_drain = c.t->ops == &tcp_ops || c.on_rdma;
+            int can_drain = c.t->ops == &tcp_ops || c.t->ops == &tls_ops || c.on_rdma;
             size_t budget = READ_BUF * 4, total = 0;
             int rdead = 0;
             for (;;) {
@@ -4005,10 +4271,11 @@ static int conn_run(struct plink *l, struct pl_transport *t, struct keys *keys, 
                         break;
                     }
                     total += (size_t)r;
-                    /* On TCP and RDMA, keep draining directly into rb while the read filled avail (up to budget);
+                    /* On TCP, TLS and RDMA, keep draining directly into rb while the read filled avail (up to budget);
                      * a short read (< avail) already drained the buffer/CQ. Edge-mode fake transports keep one read
                      * per poll turn so *ready stays exact. */
-                    if (!can_drain || (size_t)r < avail || c.dead || (c.t->ops != &tcp_ops && !c.on_rdma) ||
+                    if (!can_drain || (size_t)r < avail || c.dead ||
+                        (c.t->ops != &tcp_ops && c.t->ops != &tls_ops && !c.on_rdma) ||
                         c.up_state != UP_IDLE || total >= budget || c.wb.len > c.wb.off ||
                         atomic_load_explicit(&l->paused, memory_order_relaxed) ||
                         atomic_load_explicit(&pl->closing, memory_order_relaxed) ||
@@ -4184,15 +4451,35 @@ static void *dial_main(void *arg)
         memcpy(addr, l->addr, sizeof addr);
         pthread_mutex_unlock(&pl->mu);
         int fd = dial_fd(pl, addr, now_ns() + hs);
+        tsdb_tls_conn *tc = NULL;
+        int tls_ok = 1;
+        if (fd >= 0) {
+            tsdb_tls_ctx *tctx = atomic_load_explicit(&g_tls_cli, memory_order_acquire);
+            if (tctx) {
+                char thost[sizeof addr];
+                tsdb_tls_extract_host(addr, thost, sizeof thost);
+                tc = tsdb_tls_client_conn_new(tctx, thost);
+                if (!tc) {
+                    fprintf(stderr, "peerlink: TLS client setup failed for %s\n", addr);
+                    tls_ok = 0;
+                } else if (tsdb_tls_nb_handshake(tc, fd, dl_rem_ms(now_ns() + hs), &pl->closing) != 0) {
+                    tsdb_tls_conn_free(tc);
+                    tc = NULL;
+                    tls_ok = 0;
+                }
+            }
+        }
         struct keys k;
-        if (fd >= 0 && hs_dial(l, fd, addr, &k) == 0) {
+        if (fd >= 0 && tls_ok && hs_dial(l, fd, tc, addr, &k) == 0) {
             /* A connection that never came up is a failed attempt like one that was refused: with the gap back at
              * its shortest after every handshake, a link whose upgrade to RDMA the peer's full pool refuses (mode on)
              * came again 20 times a second for as long as the pool was full. */
-            if (conn_run(l, tcp_new(fd, pl->cfg.sock_buf), &k, 0) || peerlink_mutant == PL_MUT_RDMA_EAGERREDIAL)
+            struct pl_transport *tr = tc ? tls_new(fd, tc, pl->cfg.sock_buf) : tcp_new(fd, pl->cfg.sock_buf);
+            if (conn_run(l, tr, &k, 0) || peerlink_mutant == PL_MUT_RDMA_EAGERREDIAL)
                 gap = lo;
             tsdb_wipe(&k, sizeof k);
         } else if (fd >= 0) {
+            tsdb_tls_conn_free(tc);
             close(fd);
         }
         if (atomic_exchange_explicit(&l->addr_changed, 0, memory_order_acq_rel)) {
@@ -4247,6 +4534,7 @@ static void *dial_main(void *arg)
 struct adopt {
     struct peerlink *pl;
     int fd;
+    tsdb_tls_conn *tc;
     uint8_t hello[HS_FRAME_MAX];
     size_t hn;
     struct pl_self self;
@@ -4318,8 +4606,10 @@ static void *adopt_main(void *arg)
     struct hello h;
     struct keys k = {0};
     int ok = !atomic_load(&pl->closing) && hello_parse(a->hello, a->hn, &h) == 0 &&
-             hs_accept(pl, a->fd, a->hello, a->hn, &a->self, &k) == 0;
-    claim_run(pl, ok, 1, ok ? h.id : 0, ok ? h.kind : 0, tcp_new(a->fd, ok ? pl->cfg.sock_buf : -1), &k);
+             hs_accept(pl, a->fd, a->tc, a->hello, a->hn, &a->self, &k) == 0;
+    struct pl_transport *tr = a->tc ? tls_new(a->fd, a->tc, ok ? pl->cfg.sock_buf : -1)
+                                    : tcp_new(a->fd, ok ? pl->cfg.sock_buf : -1);
+    claim_run(pl, ok, 1, ok ? h.id : 0, ok ? h.kind : 0, tr, &k);
     tsdb_wipe(&k, sizeof k);
     free(a);
     atomic_fetch_sub(&pl->helpers, 1);
@@ -4384,13 +4674,14 @@ int peerlink_test_attach(struct peerlink *pl, uint32_t peer, int kind, int diale
     return 0;
 }
 
-int peerlink_adopt(struct peerlink *pl, int fd, const uint8_t *hello, size_t hello_len, const struct pl_self *self)
+int peerlink_adopt_tls(struct peerlink *pl, int fd, struct tsdb_tls_conn *tc, const uint8_t *hello, size_t hello_len,
+                       const struct pl_self *self)
 {
     struct hello h;
     int hp = hello_len > HS_FRAME_MAX ? -1 : hello_parse(hello, hello_len, &h);
     if (hp == -2 || hp == -3) {
         if (h.ver >= 12)
-            send_hello_reject_fd(fd);
+            send_hello_reject_fd(fd, tc);
         char saddr[128];
         tsdb_compat_sanitize_log(h.addr, saddr, sizeof saddr);
         if (compat_log_allow(pl, h.id, h.addr)) {
@@ -4425,6 +4716,7 @@ int peerlink_adopt(struct peerlink *pl, int fd, const uint8_t *hello, size_t hel
         return -1;
     a->pl = pl;
     a->fd = fd;
+    a->tc = tc;
     memcpy(a->hello, hello, hello_len);
     a->hn = hello_len;
     a->self = *self;
@@ -4452,6 +4744,11 @@ int peerlink_adopt(struct peerlink *pl, int fd, const uint8_t *hello, size_t hel
     }
     pthread_mutex_unlock(&pl->mu);
     return 0;
+}
+
+int peerlink_adopt(struct peerlink *pl, int fd, const uint8_t *hello, size_t hello_len, const struct pl_self *self)
+{
+    return peerlink_adopt_tls(pl, fd, NULL, hello, hello_len, self);
 }
 
 struct plink *peerlink_find(struct peerlink *pl, uint32_t peer, int kind)
@@ -4546,7 +4843,7 @@ static void *lhs_main(void *arg)
     uint8_t body[HS_FRAME_MAX], type;
     size_t n;
     int adopted = 0;
-    if (read_hs(pl, h->fd, now_ns() + (uint64_t)(pl->cfg.hs_ms ? pl->cfg.hs_ms : 5000) * MS, &type, body, &n) == 0 &&
+    if (read_hs(pl, h->fd, NULL, now_ns() + (uint64_t)(pl->cfg.hs_ms ? pl->cfg.hs_ms : 5000) * MS, &type, body, &n) == 0 &&
         type == F_HELLO)
         adopted = peerlink_adopt(pl, h->fd, body, n, &pl->cfg.self) == 0;
     if (!adopted)

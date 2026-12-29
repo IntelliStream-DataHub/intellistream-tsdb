@@ -58,6 +58,7 @@ EOF
 }
 
 make_cert server "localhost" "DNS:localhost,IP:127.0.0.1" "$dir/pki/ca.crt" "$dir/pki/ca.key" "serverAuth"
+make_cert peer "localhost" "DNS:localhost,IP:127.0.0.1" "$dir/pki/ca.crt" "$dir/pki/ca.key" "serverAuth,clientAuth"
 make_cert sni1 "db1.tsdb.local" "DNS:db1.tsdb.local" "$dir/pki/ca.crt" "$dir/pki/ca.key" "serverAuth"
 make_cert sniwc "wc.tsdb.local" "DNS:*.wc.tsdb.local" "$dir/pki/ca.crt" "$dir/pki/ca.key" "serverAuth"
 make_cert client "ingest-client" "DNS:ingest-client" "$dir/pki/ca.crt" "$dir/pki/ca.key" "clientAuth"
@@ -65,6 +66,7 @@ make_cert client "ingest-client" "DNS:ingest-client" "$dir/pki/ca.crt" "$dir/pki
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -keyout "$dir/pki/rogue-ca.key" -out "$dir/pki/rogue-ca.crt" -days 2 -subj "/CN=rogue-ca" 2>/dev/null
 make_cert rogue-client "rogue" "DNS:rogue" "$dir/pki/rogue-ca.crt" "$dir/pki/rogue-ca.key" "clientAuth"
+make_cert rogue-peer "localhost" "DNS:localhost,IP:127.0.0.1" "$dir/pki/rogue-ca.crt" "$dir/pki/rogue-ca.key" "serverAuth,clientAuth"
 
 # Encrypted private key (must fail cleanly at startup without prompting on tty).
 openssl pkey -in "$dir/pki/server.key" -aes256 -passout pass:testpass -out "$dir/pki/server-enc.key" 2>/dev/null
@@ -91,6 +93,11 @@ expect_exit 2 "cli bad tls-min-version" "$B/tsdb" --no-config user whoami --serv
 expect_exit 2 "cli bad --tls=1" "$B/tsdb" --no-config create --server 127.0.0.1:1 --login admin --tls=1 foo
 expect_exit 2 "cli unknown --tls-foo" "$B/tsdb" --no-config query --server 127.0.0.1:1 --login admin --tls-foo bar 0 1
 expect_exit 2 "cli import tls without server" "$B/tsdb" --no-config "$dir/db" import --tls /dev/null
+expect_exit 2 "peer tls without cluster" "$B/tsdbd" --no-config --dir "$dir/bad" --peer-tls-cert "$dir/pki/peer.crt" --peer-tls-key "$dir/pki/peer.key" --peer-tls-ca "$dir/pki/ca.crt" --check-config
+expect_exit 2 "peer tls missing ca" "$B/tsdbd" --no-config --cluster --role both --dir "$dir/bad" --state-dir "$dir/badst" --cluster-secret-file "$dir/badsec" --peer-tls-cert "$dir/pki/peer.crt" --peer-tls-key "$dir/pki/peer.key" --check-config
+expect_exit 2 "peer tls with peer-rdma on" "$B/tsdbd" --no-config --cluster --role both --dir "$dir/bad" --state-dir "$dir/badst" --cluster-secret-file "$dir/badsec" --peer-tls-cert "$dir/pki/peer.crt" --peer-tls-key "$dir/pki/peer.key" --peer-tls-ca "$dir/pki/ca.crt" --peer-rdma on --check-config
+expect_exit 2 "cli cluster peer-tls missing ca" "$B/tsdb" --no-config cluster status 127.0.0.1:1 --secret-file "$dir/badsec" --peer-tls-cert "$dir/pki/peer.crt" --peer-tls-key "$dir/pki/peer.key"
+expect_exit 2 "cli cluster unknown peer-tls" "$B/tsdb" --no-config cluster status 127.0.0.1:1 --secret-file "$dir/badsec" --peer-tls-bogus foo
 
 # Prepare database with a superuser for SCRAM-SHA-256-PLUS tests, and a small export dump for TLS import.
 mkdir -p "$dir/db" "$dir/imp-src"
@@ -786,5 +793,133 @@ def run_moved_tls():
 run_moved_tls()
 print("test_tls (C client SCRAM-SHA-256-PLUS + y,, downgrade + MOVED TLS reconnect): PASS")
 PY
+
+# End-to-end 3-node cluster with strict peer-port mTLS (Raft control, admin, peerlink log+fwd) AND client mTLS!
+mkdir -p "$dir/cl"
+"$B/tsdb" --no-config cluster secret "$dir/cl/secret" >/dev/null
+cl_pids=()
+cl_ports=()
+cl_pports=()
+for i in 1 2 3; do
+    mkdir -p "$dir/cl/d$i" "$dir/cl/s$i"
+    "$B/tsdb" disk init --chunks "$dir/cl/d$i:nvme" >/dev/null
+    pf="$dir/cl/pf$i"
+    log="$dir/cl/log$i"
+    io_arg="epoll"
+    "$B/tsdbd" --no-config --cluster --role both --allow-shared-device \
+        --disk "$dir/cl/d$i:nvme" --state-dir "$dir/cl/s$i" --cluster-secret-file "$dir/cl/secret" \
+        --listen 127.0.0.1 --advertise 127.0.0.1 --port 0 --peer-port 0 --port-file "$pf" \
+        --io "$io_arg" --no-fsync --exit-with-parent="$me" \
+        --tls-cert "$dir/pki/server.crt" --tls-key "$dir/pki/server.key" \
+        --tls-ca "$dir/pki/ca.crt" --tls-client-auth require \
+        --peer-tls-cert "$dir/pki/peer.crt" --peer-tls-key "$dir/pki/peer.key" \
+        --peer-tls-ca "$dir/pki/ca.crt" --peer-tls-min-version 1.3 \
+        > "$log" 2>&1 &
+    p=$!
+    pids+=("$p")
+    cl_pids+=("$p")
+    for _ in $(seq 1 120); do
+        [ -s "$pf" ] && break
+        sleep 0.05
+    done
+    [ -s "$pf" ] || { echo "FAIL: cluster node $i did not start:"; cat "$log"; exit 1; }
+    cl_ports+=("$(awk '{print $1}' "$pf")")
+    cl_pports+=("$(awk '{print $4}' "$pf")")
+done
+
+n1_c="127.0.0.1:${cl_ports[0]}"
+n2_c="127.0.0.1:${cl_ports[1]}"
+n3_c="127.0.0.1:${cl_ports[2]}"
+n1_p="127.0.0.1:${cl_pports[0]}"
+n2_p="127.0.0.1:${cl_pports[1]}"
+n3_p="127.0.0.1:${cl_pports[2]}"
+
+# Negative checks: plaintext admin and rogue-CA peer cert MUST be refused on the mTLS peer port.
+expect_exit 1 "cluster plaintext admin rejected" \
+    "$B/tsdb" --no-config cluster init "$n1_p" --secret-file "$dir/cl/secret"
+expect_exit 1 "cluster rogue peer cert rejected" \
+    "$B/tsdb" --no-config cluster init "$n1_p" --secret-file "$dir/cl/secret" \
+    --peer-tls-cert "$dir/pki/rogue-peer.crt" --peer-tls-key "$dir/pki/rogue-peer.key" --peer-tls-ca "$dir/pki/ca.crt"
+
+# Write tsdb.properties with cluster.peer.tls.* + client.tls.* so `tsdb cluster` uses peer mTLS from config.
+cat > "$dir/cl/tsdb.properties" <<EOF
+cluster.secret.file = $dir/cl/secret
+cluster.peer.tls.cert = $dir/pki/peer.crt
+cluster.peer.tls.key = $dir/pki/peer.key
+cluster.peer.tls.ca = $dir/pki/ca.crt
+cluster.peer.tls.min.version = 1.3
+EOF
+chmod 600 "$dir/cl/tsdb.properties"
+
+"$B/tsdb" --config "$dir/cl/tsdb.properties" cluster init "$n1_p" >/dev/null
+"$B/tsdb" --config "$dir/cl/tsdb.properties" cluster node add "$n1_p" "$n2_p" >/dev/null
+"$B/tsdb" --config "$dir/cl/tsdb.properties" cluster node add "$n1_p" "$n3_p" >/dev/null
+
+# Wait until all 3 members are UP in cluster status (exercises Raft AppendEntries + heartbeats over peer mTLS).
+for _ in $(seq 1 80); do
+    st=$("$B/tsdb" --config "$dir/cl/tsdb.properties" cluster status "$n2_p" 2>/dev/null || true)
+    up_cnt=$(echo "$st" | grep -cE '[[:space:]]up[[:space:]]' || true)
+    [ "$up_cnt" -ge 3 ] && break
+    sleep 0.1
+done
+[ "${up_cnt:-0}" -ge 3 ] || { echo "FAIL: 3-node mTLS cluster did not reach 3 UP members:"; echo "$st"; cat "$dir/cl/log1"; exit 1; }
+
+# Add superuser and 3-replica volume over peer mTLS.
+TSDB_PASSWORD=s3cret-pass "$B/tsdb" --config "$dir/cl/tsdb.properties" cluster user add "$n2_p" admin --superuser >/dev/null
+"$B/tsdb" --config "$dir/cl/tsdb.properties" cluster volume add "$n3_p" v1 --replicas 3 >/dev/null
+
+# Wait for volume v1 to have a leader and full ISR of 1,2,3 (exercises peerlink log links over peer mTLS).
+isr_ok=0
+for _ in $(seq 1 100); do
+    vst=$("$B/tsdb" --config "$dir/cl/tsdb.properties" cluster status volumes "$n1_p" 2>/dev/null || true)
+    if echo "$vst" | grep -qE 'v1[[:space:]]+replicas=3[[:space:]]+[123][[:space:]]+[0-9]+[[:space:]]+1,2,3[[:space:]]'; then
+        isr_ok=1
+        break
+    fi
+    sleep 0.1
+done
+[ "$isr_ok" -eq 1 ] || { echo "FAIL: volume v1 did not reach 1,2,3 ISR over peer mTLS:"; echo "$vst"; cat "$dir/cl/log1"; exit 1; }
+
+# Regression test: admin request > 1 KiB over peer mTLS (exercises buffered TLS plaintext past 2*HS_FRAME_MAX).
+long_pfx=$(python3 -c 'print("tenant_" + "a" * 1200 + ".")')
+TSDB_PASSWORD=reader-pass "$B/tsdb" --config "$dir/cl/tsdb.properties" cluster user add "$n2_p" bigreader >/dev/null
+"$B/tsdb" --config "$dir/cl/tsdb.properties" cluster user grant "$n3_p" bigreader "prefix:$long_pfx" read >/dev/null
+"$B/tsdb" --config "$dir/cl/tsdb.properties" cluster user list "$n1_p" bigreader | grep -qF "prefix:${long_pfx}" || \
+    { echo "FAIL: >1 KiB cluster admin grant over peer mTLS was not persisted"; exit 1; }
+
+# Import into node 1 over client mTLS, then query from node 2 AND node 3 (exercises peerlink fwd + log replication over peer mTLS!).
+TSDB_LOGIN_PASSWORD=s3cret-pass "$B/tsdb" --no-config import --server "$n1_c" --login admin --merge \
+    --volume "=v1" --tls --tls-ca "$dir/pki/ca.crt" --tls-cert "$dir/pki/client.crt" --tls-key "$dir/pki/client.key" \
+    "$dir/imp.dump" >/dev/null
+for ep in "$n1_c" "$n2_c" "$n3_c"; do
+    lat=$(TSDB_LOGIN_PASSWORD=s3cret-pass "$B/tsdb" --no-config latest --server "$ep" --login admin \
+        --tls --tls-ca "$dir/pki/ca.crt" --tls-cert "$dir/pki/client.crt" --tls-key "$dir/pki/client.key" \
+        tls.imported)
+    echo "$lat" | grep -qE '^tls\.imported[[:space:]]+1970-01-01 00:00:02\.000[[:space:]]+25$' || \
+        { echo "FAIL: 3-node mTLS cluster query on $ep returned: $lat"; exit 1; }
+done
+
+# Transfer volume leadership over peer mTLS, verify leadership actually moved, and query again.
+cur_ldr=$("$B/tsdb" --config "$dir/cl/tsdb.properties" cluster status volume 1 "$n1_p" | awk '/leader/ {print $2; exit}')
+tgt_ldr=2
+[ "${cur_ldr:-1}" = "2" ] && tgt_ldr=3
+"$B/tsdb" --config "$dir/cl/tsdb.properties" cluster volume transfer "$n1_p" 1 "$tgt_ldr" >/dev/null
+new_ldr=""
+for _ in $(seq 1 60); do
+    new_ldr=$("$B/tsdb" --config "$dir/cl/tsdb.properties" cluster status volume 1 "$n1_p" | awk '/leader/ {print $2; exit}')
+    [ "$new_ldr" = "$tgt_ldr" ] && break
+    sleep 0.1
+done
+[ "$new_ldr" = "$tgt_ldr" ] || { echo "FAIL: volume transfer did not move leader to $tgt_ldr (got ${new_ldr:-none})"; exit 1; }
+lat2=$(TSDB_LOGIN_PASSWORD=s3cret-pass "$B/tsdb" --no-config latest --server "$n1_c" --login admin \
+    --tls --tls-ca "$dir/pki/ca.crt" --tls-cert "$dir/pki/client.crt" --tls-key "$dir/pki/client.key" \
+    tls.imported)
+echo "$lat2" | grep -qE '^tls\.imported[[:space:]]+1970-01-01 00:00:02\.000[[:space:]]+25$' || \
+    { echo "FAIL: post-transfer query in mTLS cluster returned: $lat2"; exit 1; }
+
+for p in "${cl_pids[@]}"; do
+    stop_pid "$p"
+done
+echo "test_tls (3-node cluster peer mTLS + client mTLS + Raft + peerlink log/fwd): PASS"
 
 echo "test_tls: ALL PASSED"

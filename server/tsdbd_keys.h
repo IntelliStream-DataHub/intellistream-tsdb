@@ -172,6 +172,14 @@ static const struct cfg_key tsdbd_keys[] = {
     CK_B("cluster.peer.allow_ipoib", "peer-allow-ipoib", "false",
          "true lets the TCP peer address bind or dial through an IPoIB interface (ARPHRD_INFINIBAND); off by default "
          "so no TCP runs over IPoIB."),
+    CK_S("cluster.peer.tls.cert", "peer-tls-cert", "",
+         "Certificate chain PEM file for mTLS on the cluster peer port (requires cluster.peer.tls.key and cluster.peer.tls.ca)."),
+    CK_S("cluster.peer.tls.key", "peer-tls-key", "",
+         "Private key PEM file for mTLS on the cluster peer port."),
+    CK_S("cluster.peer.tls.ca", "peer-tls-ca", "",
+         "CA bundle PEM file for verifying peer certificates on the cluster peer port."),
+    CK_E("cluster.peer.tls.min.version", "peer-tls-min-version", "1.2|1.3", "1.2",
+         "Minimum TLS protocol version on the cluster peer port: 1.2 or 1.3."),
     CK_E("client.rdma.mode", "client-rdma", "off|auto|on", "off",
          "Allow client connections to upgrade from TCP to RDMA verbs after HELLO/login: off (TCP only), auto "
          "(enable when an RDMA pool opens, else TCP), or on (refuse to start without a client RDMA pool)."),

@@ -9202,6 +9202,8 @@ static bool rdma_activate(conn *c, struct plr_conn *pr)
 static size_t pre_queued(const conn *c);
 static tsdb_tls_ctx *g_tls;
 static tsdb_tls_ctx *g_metrics_tls;
+static tsdb_tls_ctx *g_peer_tls_srv;
+static tsdb_tls_ctx *g_peer_tls_cli;
 static bool tls_pump_in(conn *c);
 
 /* Bytes to pass to recv()/io_uring_prep_recv(): cap to the exact remainder of a large (> IN_KEEP) frame
@@ -11393,6 +11395,10 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                                    {"metrics-tls-ca", required_argument, 0, 0x163},
                                    {"metrics-tls-client-auth", required_argument, 0, 0x164},
                                    {"metrics-tls-min-version", required_argument, 0, 0x165},
+                                   {"peer-tls-cert", required_argument, 0, 0x166},
+                                   {"peer-tls-key", required_argument, 0, 0x167},
+                                   {"peer-tls-ca", required_argument, 0, 0x168},
+                                   {"peer-tls-min-version", required_argument, 0, 0x169},
                                    {"port-file", required_argument, 0, 'Q'},
                                    {"max-request-memory", required_argument, 0, 'X'},
                                    {"frame-timeout", required_argument, 0, 'D'},
@@ -11503,6 +11509,8 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     const char *mtls_cert = NULL, *mtls_key = NULL, *mtls_ca = NULL;
     int mtls_client_auth = TSDB_TLS_CLIENT_NONE, mtls_min_version = TSDB_TLS_MIN_1_2;
     int mtls_client_auth_set = 0, mtls_min_version_set = 0;
+    const char *ptls_cert = NULL, *ptls_key = NULL, *ptls_ca = NULL;
+    int ptls_min_version = TSDB_TLS_MIN_1_2, ptls_min_version_set = 0;
     tsdb_tls_sni_spec *tls_sni = NULL;
     char **tls_sni_bufs = NULL;
     size_t tls_nsni = 0, tls_sni_cap = 0;
@@ -12053,6 +12061,24 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             }
             mtls_min_version_set = 1;
             break;
+        case 0x166: ptls_cert = optarg; cluster_opts = 1; break;
+        case 0x167: ptls_key = optarg; cluster_opts = 1; break;
+        case 0x168: ptls_ca = optarg; cluster_opts = 1; break;
+        case 0x169:
+            if (!strcmp(optarg, "1.2"))
+                ptls_min_version = TSDB_TLS_MIN_1_2;
+            else if (!strcmp(optarg, "1.3"))
+                ptls_min_version = TSDB_TLS_MIN_1_3;
+            else {
+                fprintf(stderr, "tsdbd: --peer-tls-min-version %s: expected 1.2 or 1.3\n", optarg);
+                free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+                free(disk_specs);
+                free(tier_cfg_entries);
+                return 2;
+            }
+            ptls_min_version_set = 1;
+            cluster_opts = 1;
+            break;
         case 'X': req_budget = (size_t)num_arg("max-request-memory", optarg, 1, (long long)1 << 24) << 20; break;
         case 'I':
             if (strcmp(optarg, "auto") == 0)
@@ -12373,6 +12399,31 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         free(tier_cfg_entries);
         return 2;
     }
+    if (ptls_cert && !*ptls_cert)
+        ptls_cert = NULL;
+    if (ptls_key && !*ptls_key)
+        ptls_key = NULL;
+    if (ptls_ca && !*ptls_ca)
+        ptls_ca = NULL;
+    if (ptls_cert || ptls_key || ptls_ca || ptls_min_version_set) {
+        if (!ptls_cert || !ptls_key || !ptls_ca) {
+            fprintf(stderr, "tsdbd: peer TLS requires --peer-tls-cert, --peer-tls-key, and --peer-tls-ca together (strict mTLS)\n");
+            free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+            free(disk_specs);
+            free(tier_cfg_entries);
+            return 2;
+        }
+        if (rdma_mode == PL_RDMA_ON) {
+            fprintf(stderr, "tsdbd: --peer-rdma on cannot be combined with --peer-tls-* (peer TLS runs over TCP)\n");
+            free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+            free(disk_specs);
+            free(tier_cfg_entries);
+            return 2;
+        }
+        if (rdma_mode == PL_RDMA_AUTO)
+            fprintf(stderr, "tsdbd: peer TLS enabled; disabling automatic peer RDMA upgrade (peer TLS runs over TCP)\n");
+        rdma_mode = PL_RDMA_OFF;
+    }
     if (check_config) { /* the file and the command line are well-formed: what tsdbd would run with */
         int mbind_dflt = metrics_ui && !metrics_addr;
         char *mbuf = NULL;
@@ -12460,6 +12511,44 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                 mtls_min_version == TSDB_TLS_MIN_1_3 ? "1.3" : "1.2",
                 mtls_client_auth == TSDB_TLS_CLIENT_REQUIRE ? "require" :
                 mtls_client_auth == TSDB_TLS_CLIENT_OPTIONAL ? "optional" : "none");
+    }
+    if (ptls_cert) {
+        char terr[512];
+        tsdb_tls_config pscfg = {
+            .cert = ptls_cert,
+            .key = ptls_key,
+            .ca = ptls_ca,
+            .client_auth = TSDB_TLS_CLIENT_REQUIRE,
+            .min_version = ptls_min_version,
+        };
+        tsdb_tls_client_config pccfg = {
+            .ca = ptls_ca,
+            .cert = ptls_cert,
+            .key = ptls_key,
+            .min_version = ptls_min_version,
+        };
+        g_peer_tls_srv = tsdb_tls_ctx_new(&pscfg, terr, sizeof terr);
+        if (!g_peer_tls_srv) {
+            fprintf(stderr, "tsdbd: peer %s\n", terr);
+            if (g_tls) { tsdb_tls_ctx_free(g_tls); g_tls = NULL; }
+            if (g_metrics_tls) { tsdb_tls_ctx_free(g_metrics_tls); g_metrics_tls = NULL; }
+            free(disk_specs);
+            free(tier_cfg_entries);
+            return 1;
+        }
+        g_peer_tls_cli = tsdb_tls_client_ctx_new(&pccfg, terr, sizeof terr);
+        if (!g_peer_tls_cli) {
+            fprintf(stderr, "tsdbd: peer %s\n", terr);
+            tsdb_tls_ctx_free(g_peer_tls_srv);
+            g_peer_tls_srv = NULL;
+            if (g_tls) { tsdb_tls_ctx_free(g_tls); g_tls = NULL; }
+            if (g_metrics_tls) { tsdb_tls_ctx_free(g_metrics_tls); g_metrics_tls = NULL; }
+            free(disk_specs);
+            free(tier_cfg_entries);
+            return 1;
+        }
+        fprintf(stderr, "tsdbd: cluster peer mTLS enabled (min TLS %s)\n",
+                ptls_min_version == TSDB_TLS_MIN_1_3 ? "1.3" : "1.2");
     }
     /* Snapshot RDMA config once (single-threaded, before metrics_start) for /api/cluster monitoring UI. */
     g_rdma_ui_cfg.mode = rdma_mode_to_metrics(coord_only ? PL_RDMA_OFF : rdma_mode);
@@ -12687,7 +12776,8 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         }
         struct cluster_cfg wc = {.state_dir = state_dir, .peer_fd = wfd, .advertise = cadv, .peer_advertise = padv,
                                  .rack = rack, .power_feed = power_feed, .bmc = bmc, .witness = 1,
-                                 .secret = secret, .secret_len = secret_len};
+                                 .secret = secret, .secret_len = secret_len,
+                                 .peer_tls_srv = g_peer_tls_srv, .peer_tls_cli = g_peer_tls_cli};
         if (cluster_start(&wc) != 0) {
             if (mfd >= 0) {
                 metrics_stop();
@@ -12717,6 +12807,14 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         if (g_metrics_tls) {
             tsdb_tls_ctx_free(g_metrics_tls);
             g_metrics_tls = NULL;
+        }
+        if (g_peer_tls_srv) {
+            tsdb_tls_ctx_free(g_peer_tls_srv);
+            g_peer_tls_srv = NULL;
+        }
+        if (g_peer_tls_cli) {
+            tsdb_tls_ctx_free(g_peer_tls_cli);
+            g_peer_tls_cli = NULL;
         }
         return 0;
     }
@@ -13243,6 +13341,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             }
         }
         peerlink_set_rdma(&rcfg);
+        peerlink_set_tls(g_peer_tls_cli);
         const char *host = advertise ? advertise : addr;
         const char *lb = strchr(host, ':') ? "[" : "", *rb = strchr(host, ':') ? "]" : "";
         char cadv[256], padv[256];
@@ -13257,7 +13356,8 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                                  .peer_advertise = padv, .rack = rack, .power_feed = power_feed, .bmc = bmc,
                                  .no_vote = no_vote, .read_barrier_off = rb_off, .secret = secret,
                                  .secret_len = secret_len, .loop_gated = storage_only ? 0 : 1,
-                                 .refuse_log_replicas = storage_only};
+                                 .refuse_log_replicas = storage_only,
+                                 .peer_tls_srv = g_peer_tls_srv, .peer_tls_cli = g_peer_tls_cli};
         if (scrubd_start(db, dir) != 0)
             return 1;
         eccache_set_corrupt_hook(on_ec_corrupt);
@@ -13284,6 +13384,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             cvol_stop();
             ecgc_set_pinned_cb(NULL, NULL);
             peerlink_set_rdma(NULL);
+            peerlink_set_tls(NULL);
             plr_cm_listener_close(rdma_cm_lis);
             rdma_cm_lis = NULL;
             for (int i = 0; i < rdma_npools; i++)
@@ -13548,14 +13649,16 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             pthread_cond_wait(&workq.gone_cv, &workq.lock);
         pthread_mutex_unlock(&workq.lock);
     }
+    bool peer_links_ended = true;
     if (cluster_on) {
         if (!storage_only) {
             fwd_join(); /* the reserved workers of forwarded requests */
             fwd_cluster_free(); /* no worker can call into the forwarding links any more */
         }
-        bool links_ended = chunksrv_cluster_free(); /* nor into the chunk server; its stores are closed (the flocks released) */
+        peer_links_ended = chunksrv_cluster_free(); /* nor into the chunk server; its stores are closed (the flocks released) */
         peerlink_set_rdma(NULL);
-        if (links_ended) { /* beside a hung disk its links run on, and may be using the listener and the pools, or about to */
+        peerlink_set_tls(NULL);
+        if (peer_links_ended) { /* beside a hung disk its links run on, and may be using the listener and the pools, or about to */
             plr_cm_listener_close(rdma_cm_lis);
             rdma_cm_lis = NULL;
             for (int i = 0; i < rdma_npools; i++)
@@ -13583,6 +13686,16 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     if (g_metrics_tls) {
         tsdb_tls_ctx_free(g_metrics_tls);
         g_metrics_tls = NULL;
+    }
+    if (peer_links_ended) {
+        if (g_peer_tls_srv) {
+            tsdb_tls_ctx_free(g_peer_tls_srv);
+            g_peer_tls_srv = NULL;
+        }
+        if (g_peer_tls_cli) {
+            tsdb_tls_ctx_free(g_peer_tls_cli);
+            g_peer_tls_cli = NULL;
+        }
     }
     for (int i = 0; i < client_rdma_npools; i++)
         plr_pool_close(client_rdma_pools[i]);

@@ -16,6 +16,8 @@
 #define CLUSTER_SECRET_MIN 16
 #define CLUSTER_SECRET_MAX 1024
 
+struct tsdb_tls_ctx;
+
 struct cluster_cfg {
     const char *state_dir;      /* tsdbd's --state-dir: the cluster's files (NODE, IDENT, raft/, snapshot, copy,
                                  * retired). A local file system, never --dir (NFS in shared mode); made when
@@ -36,11 +38,15 @@ struct cluster_cfg {
                                  * and storage-only nodes, which run no client serving loop */
     int refuse_log_replicas;    /* 1 (--role storage): refuse cluster_start synchronously before starting threads or
                                  * heartbeats if the persisted metadata state still lists this member as a log replica */
+    struct tsdb_tls_ctx *peer_tls_srv; /* optional server TLS/mTLS context for accepted peer-port connections */
+    struct tsdb_tls_ctx *peer_tls_cli; /* optional client TLS/mTLS context for dialed peer-port connections */
 };
 
 /* Reads <dir>/meta/NODE (a new incarnation, synced) and starts the thread. 0, or -1 with a line on stderr. */
 int cluster_start(const struct cluster_cfg *cfg);
 void cluster_stop(void);
+/* Client TLS context used by cluster_admin() (NULL: plaintext TCP unless cluster_start set peer_tls_cli). */
+void cluster_set_admin_tls(struct tsdb_tls_ctx *cli_ctx);
 
 /* ---- the admin ops (`tsdb cluster ...`), sent to a server's peer address */
 
