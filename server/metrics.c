@@ -30,6 +30,7 @@
 #include "clockinfo.h"
 #include "creport.h" /* struct creport_snap layout only: no direct call, so binaries without creport.o still link */
 #include "margins.h" /* enum margin_tier only: no call, so every binary with metrics.c links without margins.c */
+#include "tls.h"
 #include "tsdb_protocol.h"
 
 #include <errno.h>
@@ -1164,8 +1165,9 @@ static int64_t mono_ms_now(void) { return now_ns() / 1000000; }
 #define MAX_PEND 64
 typedef struct {
     int fd;
-    int64_t deadline; /* monotonic ms: of the request head, then of the reply */
-    char *out;        /* the reply (malloc'd); NULL while the request is read */
+    tsdb_tls_conn *tls; /* NULL when plaintext */
+    int64_t deadline;   /* monotonic ms: of the request head, then of the reply */
+    char *out;          /* the reply (malloc'd); NULL while the request is read */
     size_t out_len, out_off;
     bool scrape; /* a 200 for /metrics: counted once all of it was sent */
     size_t n;
@@ -1176,6 +1178,10 @@ static size_t npend;
 
 static void pend_close(size_t i)
 {
+    if (P[i].tls) {
+        tsdb_tls_conn_free(P[i].tls);
+        P[i].tls = NULL;
+    }
     close(P[i].fd);
     free(P[i].out);
     if (i + 1 < npend)
@@ -1183,9 +1189,73 @@ static void pend_close(size_t i)
     npend--;
 }
 
+/* Drains OpenSSL's write BIO to the non-blocking socket: 1 all flushed, 0 EAGAIN (wait POLLOUT), -1 error. */
+static int tls_flush_out(pend *q)
+{
+    if (tsdb_tls_drain_wbio(q->tls) != 0)
+        return -1;
+    for (;;) {
+        size_t elen = 0;
+        const uint8_t *ep = tsdb_tls_enc_out_ptr(q->tls, &elen);
+        if (!elen)
+            return 1;
+        ssize_t w = send(q->fd, ep, elen, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w > 0) {
+            tsdb_tls_enc_out_advance(q->tls, (size_t)w);
+        } else if (w < 0 && errno == EAGAIN) {
+            return 0;
+        } else if (w == 0 || errno != EINTR) {
+            return -1;
+        }
+    }
+}
+
+/* Reads available ciphertext from the socket into OpenSSL's read BIO: 1 fed bytes, 2 EAGAIN, 0 EOF, -1 error. */
+static int tls_recv_some(pend *q)
+{
+    size_t ecap = 0;
+    uint8_t *eb = tsdb_tls_enc_in_buf(q->tls, &ecap);
+    if (!eb || !ecap)
+        return -1;
+    for (;;) {
+        ssize_t got = recv(q->fd, eb, ecap, MSG_DONTWAIT);
+        if (got > 0)
+            return tsdb_tls_feed_enc_in(q->tls, (size_t)got) == 0 ? 1 : -1;
+        if (got == 0)
+            return 0;
+        if (errno == EINTR)
+            continue;
+        return errno == EAGAIN ? 2 : -1;
+    }
+}
+
 /* Sends what the socket takes now: 1 all sent, 0 the rest waits for POLLOUT, -1 failed. */
 static int send_some(pend *q)
 {
+    if (q->tls) {
+        int fl = tls_flush_out(q);
+        if (fl <= 0)
+            return fl;
+        while (q->out_off < q->out_len) {
+            size_t chunk = q->out_len - q->out_off;
+            if (chunk > 65536)
+                chunk = 65536;
+            ssize_t w = tsdb_tls_write(q->tls, (const uint8_t *)q->out + q->out_off, chunk);
+            if (w > 0) {
+                q->out_off += (size_t)w;
+                fl = tls_flush_out(q);
+                if (fl <= 0)
+                    return fl;
+            } else if (w == TSDB_TLS_WANT_WRITE) {
+                fl = tls_flush_out(q);
+                if (fl <= 0)
+                    return fl;
+            } else {
+                return -1;
+            }
+        }
+        return tls_flush_out(q);
+    }
     while (q->out_off < q->out_len) {
         ssize_t w = send(q->fd, q->out + q->out_off, q->out_len - q->out_off, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (w > 0)
@@ -1311,6 +1381,15 @@ static void accept_some(void)
             }
             return; /* EAGAIN: all taken */
         }
+        tsdb_tls_conn *tc = NULL;
+        if (cfg.tls) {
+            tc = tsdb_tls_conn_new(cfg.tls);
+            if (!tc) {
+                atomic_fetch_add(&M.scrape_rejects, 1);
+                close(fd);
+                continue;
+            }
+        }
         if (npend == MAX_PEND) {
             size_t oldest = 0;
             for (size_t i = 1; i < npend; i++)
@@ -1320,6 +1399,7 @@ static void accept_some(void)
             pend_close(oldest);
         }
         P[npend].fd = fd;
+        P[npend].tls = tc;
         P[npend].deadline = mono_ms_now() + REQ_DEADLINE_MS;
         P[npend].n = 0;
         P[npend].out = NULL;
@@ -1351,7 +1431,16 @@ static void *metrics_main(void *arg)
         }
         pf[0] = (struct pollfd){.fd = cfg.listen_fd, .events = POLLIN};
         for (size_t i = 0; i < npend; i++) {
-            pf[i + 1] = (struct pollfd){.fd = P[i].fd, .events = P[i].out ? POLLOUT : POLLIN};
+            short ev = 0;
+            if (P[i].tls) {
+                if (P[i].out || tsdb_tls_has_pending_out(P[i].tls))
+                    ev |= POLLOUT;
+                if (!P[i].out)
+                    ev |= POLLIN;
+            } else {
+                ev = P[i].out ? POLLOUT : POLLIN;
+            }
+            pf[i + 1] = (struct pollfd){.fd = P[i].fd, .events = ev};
             if (P[i].deadline < wake)
                 wake = P[i].deadline;
         }
@@ -1363,8 +1452,93 @@ static void *metrics_main(void *arg)
         for (size_t i = polled; i-- > 0;) {
             pend *q = &P[i];
             bool done = false;
-            if (q->out) {
-                if (r > 0 && pf[i + 1].revents) {
+            short rev = r > 0 ? pf[i + 1].revents : 0;
+            if (q->tls) {
+                bool peer_eof = false;
+                if (!tsdb_tls_handshake_done(q->tls)) {
+                    if ((rev & POLLOUT) || tsdb_tls_has_pending_out(q->tls)) {
+                        if (tls_flush_out(q) < 0)
+                            done = true;
+                    }
+                    if (!done && (rev & (POLLIN | POLLHUP | POLLERR))) {
+                        int rr = tls_recv_some(q);
+                        if (rr <= 0)
+                            done = true;
+                    }
+                    if (!done) {
+                        int hs = tsdb_tls_handshake(q->tls);
+                        if (tls_flush_out(q) < 0)
+                            done = true;
+                        else if (hs == TSDB_TLS_ERR) {
+                            atomic_fetch_add(&M.scrape_rejects, 1);
+                            done = true;
+                        }
+                    }
+                }
+                if (!done && tsdb_tls_handshake_done(q->tls)) {
+                    if (q->out) {
+                        if (rev & (POLLOUT | POLLHUP | POLLERR)) {
+                            int s = send_some(q);
+                            if (s == 1 && q->scrape)
+                                atomic_fetch_add(&M.scrapes, 1);
+                            done = s != 0;
+                        }
+                        if (!done && mono_ms_now() >= q->deadline)
+                            done = true; /* did not take its reply in time */
+                    } else {
+                        if (rev & (POLLIN | POLLHUP | POLLERR)) {
+                            int rr = tls_recv_some(q);
+                            if (rr < 0)
+                                done = true;
+                            else if (rr == 0)
+                                peer_eof = true;
+                        }
+                        while (!done && q->n < REQ_MAX) {
+                            ssize_t got = tsdb_tls_read(q->tls, (uint8_t *)q->buf + q->n, REQ_MAX - q->n);
+                            if (got > 0) {
+                                q->n += (size_t)got;
+                                if (memmem(q->buf, q->n, "\r\n\r\n", 4) || memmem(q->buf, q->n, "\n\n", 2))
+                                    break;
+                            } else if (got == TSDB_TLS_WANT_WRITE) {
+                                int fl = tls_flush_out(q);
+                                if (fl < 0)
+                                    done = true;
+                                break;
+                            } else if (got == TSDB_TLS_WANT_READ) {
+                                if (peer_eof)
+                                    done = true;
+                                break;
+                            } else {
+                                done = true; /* clean EOF or TLS error before complete head */
+                                break;
+                            }
+                        }
+                        if (!done && tsdb_tls_has_pending_out(q->tls) && tls_flush_out(q) < 0)
+                            done = true;
+                        if (!done && q->n > 0) {
+                            bool answered = true;
+                            if (memmem(q->buf, q->n, "\r\n\r\n", 4) || memmem(q->buf, q->n, "\n\n", 2)) {
+                                answer(q);
+                            } else if (q->n == REQ_MAX) {
+                                atomic_fetch_add(&M.scrape_rejects, 1);
+                                reply_simple(q, 431, "Request Header Fields Too Large");
+                            } else {
+                                answered = false;
+                            }
+                            if (answered && q->out) {
+                                q->deadline = mono_ms_now() + SEND_BUDGET_MS;
+                                int s = send_some(q);
+                                if (s == 1 && q->scrape)
+                                    atomic_fetch_add(&M.scrapes, 1);
+                                done = s != 0;
+                            } else if (answered) {
+                                done = true; /* no memory for the reply */
+                            }
+                        }
+                    }
+                }
+            } else if (q->out) {
+                if (rev) {
                     int s = send_some(q);
                     if (s == 1 && q->scrape)
                         atomic_fetch_add(&M.scrapes, 1);
@@ -1372,7 +1546,7 @@ static void *metrics_main(void *arg)
                 }
                 if (!done && mono_ms_now() >= q->deadline)
                     done = true; /* did not take its reply in time */
-            } else if (r > 0 && (pf[i + 1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            } else if (rev & (POLLIN | POLLHUP | POLLERR)) {
                 ssize_t got = recv(q->fd, q->buf + q->n, REQ_MAX - q->n, MSG_DONTWAIT);
                 if (got > 0) {
                     q->n += (size_t)got;
@@ -1403,8 +1577,10 @@ static void *metrics_main(void *arg)
                 done = true; /* too slow: closed without a reply */
             }
             if (done) {
-                char junk[REQ_MAX]; /* a body that came with the head: unread data would turn the close into a reset */
-                recv(q->fd, junk, sizeof junk, MSG_DONTWAIT);
+                /* Drain unread bytes (also on TLS, e.g. a POST body on 405) so close() does not send RST;
+                 * TLS replies always carry Content-Length and Connection: close, so close_notify is omitted. */
+                char junk[REQ_MAX];
+                (void)recv(q->fd, junk, sizeof junk, MSG_DONTWAIT);
                 pend_close(i);
             }
         }

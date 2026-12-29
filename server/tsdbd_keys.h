@@ -107,6 +107,15 @@ static const struct cfg_key tsdbd_keys[] = {
          "Serve the single-page cluster and disk health monitoring UI on the metrics port (/ and /api/cluster). "
          "Cluster gateway or coordinator nodes only (--cluster with compute or coordinator in --role, or --witness); "
          "requires --metrics-port. Defaults metrics.bind to 127.0.0.1 when unset."),
+    CK_S("metrics.tls.cert", "metrics-tls-cert", "",
+         "Server certificate chain PEM file for HTTPS on metrics.port (requires metrics.tls.key and metrics.port)."),
+    CK_S("metrics.tls.key", "metrics-tls-key", "", "Server private key PEM file for HTTPS on metrics.port."),
+    CK_S("metrics.tls.ca", "metrics-tls-ca", "",
+         "CA bundle PEM file for verifying client certificates (mTLS) on metrics.port."),
+    CK_E("metrics.tls.client.auth", "metrics-tls-client-auth", "none|optional|require", "none",
+         "Client certificate verification mode on metrics.port TLS connections: none, optional, or require."),
+    CK_E("metrics.tls.min.version", "metrics-tls-min-version", "1.2|1.3", "1.2",
+         "Minimum TLS protocol version on metrics.port: 1.2 or 1.3."),
     /* stats and the latest table */
     CK_N("stats.enabled", "no-stats", "true", "false turns the statistics (docs/design-stats.md) off."),
     CK_S("tenants.file", "tenants", "",

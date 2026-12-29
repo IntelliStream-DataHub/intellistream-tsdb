@@ -171,6 +171,11 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `metrics.port` | `--metrics-port` | string | unset | The Prometheus port (a number, or auto for one the kernel chooses). Off by default. |
 | `metrics.bind` | `--metrics-bind` | string | unset | The address of the metrics port. Default: server.listen, or 127.0.0.1 when metrics.ui is true. |
 | `metrics.ui` | `--metrics-ui` | boolean | false | Serve the single-page cluster and disk health monitoring UI on the metrics port (/ and /api/cluster). Cluster gateway or coordinator nodes only (--cluster with compute or coordinator in --role, or --witness); requires --metrics-port. Defaults metrics.bind to 127.0.0.1 when unset. |
+| `metrics.tls.cert` | `--metrics-tls-cert` | string | unset | Server certificate chain PEM file for HTTPS on metrics.port (requires metrics.tls.key and metrics.port). |
+| `metrics.tls.key` | `--metrics-tls-key` | string | unset | Server private key PEM file for HTTPS on metrics.port. |
+| `metrics.tls.ca` | `--metrics-tls-ca` | string | unset | CA bundle PEM file for verifying client certificates (mTLS) on metrics.port. |
+| `metrics.tls.client.auth` | `--metrics-tls-client-auth` | none,optional,require | none | Client certificate verification mode on metrics.port TLS connections: none, optional, or require. |
+| `metrics.tls.min.version` | `--metrics-tls-min-version` | 1.2,1.3 | 1.2 | Minimum TLS protocol version on metrics.port: 1.2 or 1.3. |
 | `stats.enabled` | `--no-stats` (when false) | boolean | true | false turns the statistics (docs/design-stats.md) off. |
 | `tenants.file` | `--tenants` | string | unset | The tenant list (docs/design-stats.md, section 2.1). Default: the prefix: grants that tenant admins hold admin on. |
 | `tenants.settle` | `--tenants-settle` | duration (plain: s) | 30s | How long a changed tenant list takes to settle before it applies. |

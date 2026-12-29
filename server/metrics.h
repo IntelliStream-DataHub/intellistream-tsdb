@@ -127,6 +127,7 @@ typedef struct metrics_tier {
 } metrics_tier;
 
 struct creport_snap;
+struct tsdb_tls_ctx;
 
 typedef struct metrics_cfg {
     tsdb *db;
@@ -162,6 +163,8 @@ typedef struct metrics_cfg {
     const char *ui_html;
     size_t ui_html_len;
     char *(*ui_json)(size_t *len_out); /* returns malloc'd UTF-8 JSON (freed by metrics.c), NULL on OOM */
+    /* optional TLS/mTLS context (--metrics-tls-cert / --metrics-tls-key; owned by caller, outlives metrics_stop) */
+    struct tsdb_tls_ctx *tls;
 } metrics_cfg;
 
 /* Starts the metrics thread. Returns 0, or a negative errno. */

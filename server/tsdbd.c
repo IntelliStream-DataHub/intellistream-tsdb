@@ -9201,6 +9201,7 @@ static bool rdma_activate(conn *c, struct plr_conn *pr)
 
 static size_t pre_queued(const conn *c);
 static tsdb_tls_ctx *g_tls;
+static tsdb_tls_ctx *g_metrics_tls;
 static bool tls_pump_in(conn *c);
 
 /* Bytes to pass to recv()/io_uring_prep_recv(): cap to the exact remainder of a large (> IN_KEEP) frame
@@ -11387,6 +11388,11 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                                    {"metrics-port", required_argument, 0, 'M'},
                                    {"metrics-bind", required_argument, 0, 'b'},
                                    {"metrics-ui", no_argument, 0, 0x13e},
+                                   {"metrics-tls-cert", required_argument, 0, 0x161},
+                                   {"metrics-tls-key", required_argument, 0, 0x162},
+                                   {"metrics-tls-ca", required_argument, 0, 0x163},
+                                   {"metrics-tls-client-auth", required_argument, 0, 0x164},
+                                   {"metrics-tls-min-version", required_argument, 0, 0x165},
                                    {"port-file", required_argument, 0, 'Q'},
                                    {"max-request-memory", required_argument, 0, 'X'},
                                    {"frame-timeout", required_argument, 0, 'D'},
@@ -11494,6 +11500,9 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     const char *tls_cert = NULL, *tls_key = NULL, *tls_ca = NULL;
     int tls_client_auth = TSDB_TLS_CLIENT_NONE, tls_min_version = TSDB_TLS_MIN_1_2;
     int tls_client_auth_set = 0, tls_min_version_set = 0;
+    const char *mtls_cert = NULL, *mtls_key = NULL, *mtls_ca = NULL;
+    int mtls_client_auth = TSDB_TLS_CLIENT_NONE, mtls_min_version = TSDB_TLS_MIN_1_2;
+    int mtls_client_auth_set = 0, mtls_min_version_set = 0;
     tsdb_tls_sni_spec *tls_sni = NULL;
     char **tls_sni_bufs = NULL;
     size_t tls_nsni = 0, tls_sni_cap = 0;
@@ -12011,6 +12020,39 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             }
             tls_min_version_set = 1;
             break;
+        case 0x161: mtls_cert = optarg; break;
+        case 0x162: mtls_key = optarg; break;
+        case 0x163: mtls_ca = optarg; break;
+        case 0x164:
+            if (!strcmp(optarg, "none"))
+                mtls_client_auth = TSDB_TLS_CLIENT_NONE;
+            else if (!strcmp(optarg, "optional"))
+                mtls_client_auth = TSDB_TLS_CLIENT_OPTIONAL;
+            else if (!strcmp(optarg, "require"))
+                mtls_client_auth = TSDB_TLS_CLIENT_REQUIRE;
+            else {
+                fprintf(stderr, "tsdbd: --metrics-tls-client-auth %s: expected none, optional or require\n", optarg);
+                free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+                free(disk_specs);
+                free(tier_cfg_entries);
+                return 2;
+            }
+            mtls_client_auth_set = 1;
+            break;
+        case 0x165:
+            if (!strcmp(optarg, "1.2"))
+                mtls_min_version = TSDB_TLS_MIN_1_2;
+            else if (!strcmp(optarg, "1.3"))
+                mtls_min_version = TSDB_TLS_MIN_1_3;
+            else {
+                fprintf(stderr, "tsdbd: --metrics-tls-min-version %s: expected 1.2 or 1.3\n", optarg);
+                free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+                free(disk_specs);
+                free(tier_cfg_entries);
+                return 2;
+            }
+            mtls_min_version_set = 1;
+            break;
         case 'X': req_budget = (size_t)num_arg("max-request-memory", optarg, 1, (long long)1 << 24) << 20; break;
         case 'I':
             if (strcmp(optarg, "auto") == 0)
@@ -12211,7 +12253,9 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                         "             [--granule-rows 8192] (at creation)\n"
                         "             [--no-fsync] [--read-only | --follow [--refresh-ms 100]] [--max-connections 10000]\n"
                         "             [--send-timeout 60] [--io auto|uring|epoll] [--verify-checksums] [--pin-index]\n"
-                        "             [--metrics-port N|auto [--metrics-bind ADDR] [--metrics-ui]]\n"
+                        "             [--metrics-port N|auto [--metrics-bind ADDR] [--metrics-ui]\n"
+                        "              [--metrics-tls-cert CERT --metrics-tls-key KEY [--metrics-tls-ca CA]\n"
+                        "               [--metrics-tls-client-auth none|optional|require] [--metrics-tls-min-version 1.2|1.3]]]\n"
                         "             [--max-request-memory MB] [--frame-timeout 60]\n"
                         "             [--query-threads N] [--request-threads N] [--multi-max-rows N] [--feed-streams N]\n"
                         "             [--lttb-max-threshold 16777216]\n"
@@ -12239,7 +12283,9 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                         "       tsdbd --role coordinator --cluster --cluster-secret-file F --state-dir DIR [--peer-port %d|0]\n"
                         "             [--peer-listen ADDR] [--advertise HOST] [--peer-advertise HOST:PORT] [--rack NAME]\n"
                         "             [--power-feed NAME] [--bmc ADDR] [--peer-check none|header|full]\n"
-                        "             [--metrics-port N|auto [--metrics-bind ADDR] [--metrics-ui]]\n"
+                        "             [--metrics-port N|auto [--metrics-bind ADDR] [--metrics-ui]\n"
+                        "              [--metrics-tls-cert CERT --metrics-tls-key KEY [--metrics-tls-ca CA]\n"
+                        "               [--metrics-tls-client-auth none|optional|require] [--metrics-tls-min-version 1.2|1.3]]]\n"
                         "             [--port-file FILE] [--exit-with-parent[=PID]]\n",
                 TSDB_DEFAULT_PORT, TSDB_DEFAULT_PORT + 1, TSDB_DEFAULT_PORT + 1);
         free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
@@ -12278,6 +12324,50 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     }
     if (tls_ca && !tls_client_auth_set) {
         fprintf(stderr, "tsdbd: --tls-ca requires --tls-client-auth optional|require (or explicit --tls-client-auth none)\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
+    if (mtls_cert && !*mtls_cert)
+        mtls_cert = NULL;
+    if (mtls_key && !*mtls_key)
+        mtls_key = NULL;
+    if (mtls_ca && !*mtls_ca)
+        mtls_ca = NULL;
+    if ((mtls_cert != NULL) != (mtls_key != NULL)) {
+        fprintf(stderr, "tsdbd: --metrics-tls-cert and --metrics-tls-key must be given together\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
+    if (!mtls_cert && (mtls_ca || (mtls_client_auth_set && mtls_client_auth != TSDB_TLS_CLIENT_NONE) ||
+                       mtls_min_version_set)) {
+        fprintf(stderr, "tsdbd: --metrics-tls-* options require --metrics-tls-cert and --metrics-tls-key\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
+    if (mtls_cert && !metrics_on) {
+        fprintf(stderr, "tsdbd: --metrics-tls-cert requires --metrics-port\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
+    if (mtls_client_auth != TSDB_TLS_CLIENT_NONE && !mtls_ca) {
+        fprintf(stderr, "tsdbd: --metrics-tls-client-auth %s requires --metrics-tls-ca\n",
+                mtls_client_auth == TSDB_TLS_CLIENT_REQUIRE ? "require" : "optional");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
+    if (mtls_ca && !mtls_client_auth_set) {
+        fprintf(stderr, "tsdbd: --metrics-tls-ca requires --metrics-tls-client-auth optional|require "
+                        "(or explicit --metrics-tls-client-auth none)\n");
         free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
         free(disk_specs);
         free(tier_cfg_entries);
@@ -12346,6 +12436,31 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                 tls_nsni, tls_nsni == 1 ? "" : "s");
     }
     free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+    if (mtls_cert) {
+        char terr[512];
+        tsdb_tls_config mcfg = {
+            .cert = mtls_cert,
+            .key = mtls_key,
+            .ca = mtls_ca,
+            .client_auth = mtls_client_auth,
+            .min_version = mtls_min_version,
+        };
+        g_metrics_tls = tsdb_tls_ctx_new(&mcfg, terr, sizeof terr);
+        if (!g_metrics_tls) {
+            fprintf(stderr, "tsdbd: metrics %s\n", terr);
+            if (g_tls) {
+                tsdb_tls_ctx_free(g_tls);
+                g_tls = NULL;
+            }
+            free(disk_specs);
+            free(tier_cfg_entries);
+            return 1;
+        }
+        fprintf(stderr, "tsdbd: metrics TLS enabled (min TLS %s, client auth %s)\n",
+                mtls_min_version == TSDB_TLS_MIN_1_3 ? "1.3" : "1.2",
+                mtls_client_auth == TSDB_TLS_CLIENT_REQUIRE ? "require" :
+                mtls_client_auth == TSDB_TLS_CLIENT_OPTIONAL ? "optional" : "none");
+    }
     /* Snapshot RDMA config once (single-threaded, before metrics_start) for /api/cluster monitoring UI. */
     g_rdma_ui_cfg.mode = rdma_mode_to_metrics(coord_only ? PL_RDMA_OFF : rdma_mode);
     g_rdma_ui_cfg.cm_configured = coord_only ? 0 : rdma_cm;
@@ -12540,7 +12655,8 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                               .peer_rdma = tsdbd_peer_rdma_metrics,
                               .pace = pace_metrics,
                               .cluster_snap = creport_snap_take,
-                              .cluster_snap_free = creport_snap_free};
+                              .cluster_snap_free = creport_snap_free,
+                              .tls = g_metrics_tls};
             if (metrics_ui) {
                 struct cluster_ui_cfg ucfg = {.start_time = time(NULL),
                                               .role = "coordinator",
@@ -12566,7 +12682,8 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                 strcmp(addr, "localhost") != 0)
                 fprintf(stderr,
                         "tsdbd: metrics: --metrics-ui defaulted bind to 127.0.0.1 (pass --metrics-bind to expose remotely)\n");
-            fprintf(stderr, "tsdbd: metrics on %s:%d%s\n", mbind, metrics_port, mc.ui_html ? " (UI enabled)" : "");
+            fprintf(stderr, "tsdbd: metrics on %s:%d%s%s\n", mbind, metrics_port,
+                    g_metrics_tls ? " (TLS)" : "", mc.ui_html ? " (UI enabled)" : "");
         }
         struct cluster_cfg wc = {.state_dir = state_dir, .peer_fd = wfd, .advertise = cadv, .peer_advertise = padv,
                                  .rack = rack, .power_feed = power_feed, .bmc = bmc, .witness = 1,
@@ -12597,6 +12714,10 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         cluster_stop();
         if (mfd >= 0)
             creport_reset();
+        if (g_metrics_tls) {
+            tsdb_tls_ctx_free(g_metrics_tls);
+            g_metrics_tls = NULL;
+        }
         return 0;
     }
     if (port_file)
@@ -12934,7 +13055,8 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                           .on_p99_halved = cluster_on ? pace_set_p99_halved : NULL,
                           .cluster_snap = cluster_on ? creport_snap_take : NULL,
                           .cluster_snap_free = cluster_on ? creport_snap_free : NULL,
-                          .tier = (!cluster_on && dom.tier) ? tsdbd_tier_metrics : NULL};
+                          .tier = (!cluster_on && dom.tier) ? tsdbd_tier_metrics : NULL,
+                          .tls = g_metrics_tls};
         if (metrics_ui && mfd >= 0 && cluster_on && (has_compute || has_coord)) {
             struct cluster_ui_cfg ucfg = {.start_time = time(NULL),
                                           .role = role_mask_name(role_mask),
@@ -12959,7 +13081,8 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                 strcmp(addr, "localhost") != 0)
                 fprintf(stderr,
                         "tsdbd: metrics: --metrics-ui defaulted bind to 127.0.0.1 (pass --metrics-bind to expose remotely)\n");
-            fprintf(stderr, "tsdbd: metrics on %s:%d%s\n", mbind, metrics_port, mc.ui_html ? " (UI enabled)" : "");
+            fprintf(stderr, "tsdbd: metrics on %s:%d%s%s\n", mbind, metrics_port,
+                    g_metrics_tls ? " (TLS)" : "", mc.ui_html ? " (UI enabled)" : "");
         }
     }
     pthread_t acceptor, failwatch;
@@ -13456,6 +13579,10 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     if (g_tls) {
         tsdb_tls_ctx_free(g_tls);
         g_tls = NULL;
+    }
+    if (g_metrics_tls) {
+        tsdb_tls_ctx_free(g_metrics_tls);
+        g_metrics_tls = NULL;
     }
     for (int i = 0; i < client_rdma_npools; i++)
         plr_pool_close(client_rdma_pools[i]);

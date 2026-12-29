@@ -1654,8 +1654,8 @@ $(B)/test_replwire: tests/test_replwire.c $(B)/replwire.o server/replwire.h src/
 $(B)/test_margins: tests/test_margins.c server/margins.c server/margins.h server/cluster.h server/meta.h tests/jepsen/outage_judge.h include/tsdb_protocol.h | $(B)
 	$(CC) $(CFLAGS) -Iinclude -Iserver -o $@ $< server/margins.c
 # R9 rebuild and balancer traffic pacer (server/pace.[ch], server/metrics.[ch] p99 window; track r9-pace)
-$(B)/test_pace: tests/test_pace.c server/pace.h server/metrics.h server/metrics.c server/clockinfo.h server/creport.h $(B)/pace.o $(B)/clockinfo.o $(LIB) | $(B)
-	$(CC) $(CFLAGS) -Iinclude -Iserver -o $@ $< server/metrics.c $(B)/pace.o $(B)/clockinfo.o $(LIB) $(LDLIBS)
+$(B)/test_pace: tests/test_pace.c server/pace.h server/metrics.h server/metrics.c server/clockinfo.h server/creport.h $(B)/pace.o $(B)/clockinfo.o $(B)/tls.o $(LIB) | $(B)
+	$(CC) $(CFLAGS) -Iinclude -Iserver -o $@ $< server/metrics.c $(B)/pace.o $(B)/clockinfo.o $(B)/tls.o $(LIB) $(LDLIBS)
 # P4 (p4-clock): local clock sync info & peer clock-offset estimator unit tests
 $(B)/test_clock: tests/test_clock.c server/clockinfo.h $(B)/clockinfo.o | $(B)
 	$(CC) $(CFLAGS) -Iserver -o $@ $< $(B)/clockinfo.o -lm
@@ -2206,8 +2206,8 @@ $(B)/test_server_feed: tests/test_server_feed.c tests/harness.h tests/auth_harne
 $(B)/test_server_multi: tests/test_server_multi.c tests/harness.h $(CLIB)
 	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(LDLIBS)
 
-$(B)/test_server: tests/test_server.c tests/harness.h tests/samekeys.h tests/lttb_ref.h server/metrics.c server/metrics.h server/clockinfo.h server/creport.h server/stbuf.h $(B)/clockinfo.o $(CLIB) $(LIB)
-	$(CC) $(CFLAGS) -Iclient -Iserver -o $@ $< server/metrics.c $(B)/clockinfo.o $(CLIB) $(LIB) $(LDLIBS)
+$(B)/test_server: tests/test_server.c tests/harness.h tests/samekeys.h tests/lttb_ref.h server/metrics.c server/metrics.h server/clockinfo.h server/creport.h server/stbuf.h $(B)/clockinfo.o $(B)/tls.o $(CLIB) $(LIB)
+	$(CC) $(CFLAGS) -Iclient -Iserver -o $@ $< server/metrics.c $(B)/clockinfo.o $(B)/tls.o $(CLIB) $(LIB) $(LDLIBS)
 
 $(B)/test_follow: tests/test_follow.c $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)

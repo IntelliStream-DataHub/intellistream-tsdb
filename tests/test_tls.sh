@@ -80,6 +80,10 @@ expect_exit 2 "cert without key" "$B/tsdbd" --no-config --dir "$dir/bad" --tls-c
 expect_exit 2 "require without ca" "$B/tsdbd" --no-config --dir "$dir/bad" --tls-cert "$dir/pki/server.crt" --tls-key "$dir/pki/server.key" --tls-client-auth require --check-config
 expect_exit 2 "ca without client-auth" "$B/tsdbd" --no-config --dir "$dir/bad" --tls-cert "$dir/pki/server.crt" --tls-key "$dir/pki/server.key" --tls-ca "$dir/pki/ca.crt" --check-config
 expect_exit 2 "bad sni" "$B/tsdbd" --no-config --dir "$dir/bad" --tls-cert "$dir/pki/server.crt" --tls-key "$dir/pki/server.key" --tls-sni "badentry" --check-config
+expect_exit 2 "metrics tls cert without key" "$B/tsdbd" --no-config --dir "$dir/bad" --metrics-port auto --metrics-tls-cert "$dir/pki/server.crt" --check-config
+expect_exit 2 "metrics tls without metrics-port" "$B/tsdbd" --no-config --dir "$dir/bad" --metrics-tls-cert "$dir/pki/server.crt" --metrics-tls-key "$dir/pki/server.key" --check-config
+expect_exit 2 "metrics tls require without ca" "$B/tsdbd" --no-config --dir "$dir/bad" --metrics-port auto --metrics-tls-cert "$dir/pki/server.crt" --metrics-tls-key "$dir/pki/server.key" --metrics-tls-client-auth require --check-config
+expect_exit 2 "metrics tls ca without client-auth" "$B/tsdbd" --no-config --dir "$dir/bad" --metrics-port auto --metrics-tls-cert "$dir/pki/server.crt" --metrics-tls-key "$dir/pki/server.key" --metrics-tls-ca "$dir/pki/ca.crt" --check-config
 expect_exit 1 "encrypted private key" "$B/tsdbd" --no-config --dir "$dir/bad" --tls-cert "$dir/pki/server.crt" --tls-key "$dir/pki/server-enc.key" --no-auth </dev/null
 
 # Prepare database with a superuser for SCRAM-SHA-256-PLUS tests.
@@ -99,6 +103,9 @@ for io_mode in uring epoll; do
         --tls-ca "$dir/pki/ca.crt" --tls-client-auth require \
         --tls-sni "db1.tsdb.local=$dir/pki/sni1.crt:$dir/pki/sni1.key" \
         --tls-sni "*.wc.tsdb.local=$dir/pki/sniwc.crt:$dir/pki/sniwc.key" \
+        --metrics-port auto --metrics-bind 127.0.0.1 \
+        --metrics-tls-cert "$dir/pki/server.crt" --metrics-tls-key "$dir/pki/server.key" \
+        --metrics-tls-ca "$dir/pki/ca.crt" --metrics-tls-client-auth require \
         > "$log" 2>&1 &
     pid=$!
     pids+=("$pid")
@@ -118,8 +125,10 @@ for io_mode in uring epoll; do
     done
     [ -s "$pf" ] || { echo "FAIL: tsdbd ($io_mode) did not write port file"; cat "$log"; exit 1; }
     port=$(awk '{print $1}' "$pf")
+    mport=$(awk '{print $3}' "$pf")
+    [ -n "$mport" ] && [ "$mport" -gt 0 ] || { echo "FAIL: tsdbd ($io_mode) did not write metrics port"; cat "$log"; exit 1; }
 
-    python3 - "$port" "$dir/pki" "$io_mode" <<'PY'
+    python3 - "$port" "$dir/pki" "$io_mode" "$mport" <<'PY'
 import base64, hashlib, hmac, os, socket, ssl, struct, sys
 
 port = int(sys.argv[1])
@@ -379,6 +388,52 @@ with connect_tls("localhost") as s:
     assert scram_login(s, "admin", "s3cret-pass", mech="SCRAM-SHA-256-PLUS") == 0
 
 print(f"test_tls ({io_mode}): PASS (TLS, mTLS, SNI exact+wildcard, SCRAM-SHA-256-PLUS, downgrade, close_notify, auth_hold, backpressure)")
+mport = int(sys.argv[4])
+
+def https_req(path, method="GET", client_cert=True, rogue=False):
+    ctx = make_ctx(client_cert=client_cert, rogue=rogue)
+    raw = socket.create_connection(("127.0.0.1", mport), timeout=5.0)
+    with ctx.wrap_socket(raw, server_hostname="localhost") as s:
+        s.sendall(f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode("ascii"))
+        chunks = []
+        while True:
+            d = s.recv(4096)
+            if not d:
+                break
+            chunks.append(d)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+
+# M1. Plaintext HTTP to TLS metrics port must fail
+with socket.create_connection(("127.0.0.1", mport), timeout=5.0) as s:
+    s.sendall(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    resp = s.recv(4096)
+    assert not resp.startswith(b"HTTP/"), f"TLS metrics port answered plaintext: {resp[:64]!r}"
+
+# M2. mTLS on metrics port: missing client cert must fail
+try:
+    resp = https_req("/metrics", client_cert=False)
+    assert not resp.startswith("HTTP/1.1 200"), f"metrics mTLS accepted missing client cert: {resp[:64]!r}"
+except (ssl.SSLError, OSError, EOFError):
+    pass
+
+# M3. mTLS on metrics port: rogue client cert must fail
+try:
+    resp = https_req("/metrics", client_cert=True, rogue=True)
+    assert not resp.startswith("HTTP/1.1 200"), f"metrics mTLS accepted rogue client cert: {resp[:64]!r}"
+except (ssl.SSLError, OSError, EOFError):
+    pass
+
+# M4. Valid mTLS GET /metrics, HEAD /metrics, 404 /nope, and scrape counter increment
+r1 = https_req("/metrics")
+assert r1.startswith("HTTP/1.1 200 OK\r\n"), f"bad metrics TLS reply: {r1[:120]!r}"
+assert "tsdb_metrics_scrapes_total " in r1 and "tsdb_start_time_seconds " in r1
+rh = https_req("/metrics", method="HEAD")
+assert rh.startswith("HTTP/1.1 200 OK\r\n") and rh.endswith("\r\n\r\n")
+r404 = https_req("/nope")
+assert r404.startswith("HTTP/1.1 404 Not Found\r\n")
+r2 = https_req("/metrics")
+assert "tsdb_metrics_scrapes_total 2\n" in r2, f"expected 2 scrapes in:\n{r2[-400:]}"
+print(f"test_tls ({io_mode}, metrics HTTPS/mTLS): PASS")
 PY
     stop_pid "$pid"
 done
