@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::feed::{
-    FEED_SLOT_ALL_VOLUMES, FEED_SLOT_RESET, FEED_SLOT_RESYNCED, FeedChange, FeedCursor, FeedEvent, FeedInfo, FeedOpts,
+    FEED_SLOT_ALL_VOLUMES, FEED_SLOT_FROM_OLDEST, FEED_SLOT_RESET, FEED_SLOT_RESYNCED, FeedChange, FeedCursor, FeedEvent, FeedInfo, FeedOpts,
     FeedOrigin, FeedSlotInfo, FeedSlotSpec, FeedSlotVolInfo, Groups, feed_lists,
 };
 
@@ -117,7 +117,7 @@ impl Client {
         if spec.name.is_empty()
             || spec.name.len() > 128
             || owner.len() > 128
-            || (flags & !(FEED_SLOT_ALL_VOLUMES | FEED_SLOT_RESET)) != 0
+            || (flags & !(FEED_SLOT_ALL_VOLUMES | FEED_SLOT_RESET | FEED_SLOT_FROM_OLDEST)) != 0
         {
             return Err(Error::InvalidArgument("invalid feed_slot_create spec".into()));
         }
@@ -316,8 +316,12 @@ impl Client {
                 "selector {s} is of an unknown kind or longer than 1024 bytes"
             )));
         }
+        if o.replica_ok {
+            self.require_v19()?;
+        }
+        let wire_flags = (o.from_oldest as usize) | (if o.replica_ok { 2 } else { 0 });
         let b = self.req_begin(Op::FeedSubscribe);
-        for n in [o.from_oldest as usize, volumes.len(), ids.len(), selectors.len(), o.cursors.len(), slot_bytes.len()] {
+        for n in [wire_flags, volumes.len(), ids.len(), selectors.len(), o.cursors.len(), slot_bytes.len()] {
             b.u32(u32::try_from(n).map_err(|_| Error::InvalidArgument("a list is too long".into()))?);
         }
         for c in o.cursors {

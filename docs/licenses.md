@@ -168,7 +168,7 @@ be run offline; the poms of the artifacts that are there were read for their lic
 | name | version | license | scope and use |
 |---|---|---|---|
 | zstd-jni (`com.github.luben`) | 1.5.7-6 | BSD-2-Clause (its bundled native zstd: BSD-3-Clause) | `tsdb-client`, compile. Not shaded: the user's build brings it. In the Pulsar NAR it is packed. |
-| jackson-databind, -core, -annotations | 2.18.2 | Apache-2.0 | Pulsar connector, compile; packed into the NAR |
+| jackson-databind, -core, -annotations | 2.21.1 / 2.21 | Apache-2.0 | Pulsar connector, compile; packed into the NAR |
 | Pulsar: pulsar-io-core, pulsar-functions-api, pulsar-client-api, pulsar-client-api-v5 | 5.0.0 | Apache-2.0 | Pulsar connector, `provided`: the Pulsar runtime has them; not packed |
 | pulsar-io-common | 5.0.0 | Apache-2.0 | Pulsar connector, compile (`IOConfigUtils`, the password from Pulsar's secrets); packed into the NAR. Its logger, slog, comes with pulsar-functions-api from the runtime |
 | pulsar-client-v5 | 5.0.0 | Apache-2.0 | Pulsar connector, test scope in the `integration` profile |

@@ -11,21 +11,23 @@ import java.util.List;
  */
 public final class FeedOptions {
     private static final FeedOptions DEFAULTS =
-            new FeedOptions(new long[0], List.of(), new int[0], List.of(), false);
+            new FeedOptions(new long[0], List.of(), new int[0], List.of(), false, false);
 
     private final long[] ids;
     private final List<Selector> selectors;
     private final int[] volumes;
     private final List<FeedCursor> cursors;
     private final boolean fromOldest;
+    private final boolean replicaOk;
 
     private FeedOptions(long[] ids, List<Selector> selectors, int[] volumes, List<FeedCursor> cursors,
-                        boolean fromOldest) {
+                        boolean fromOldest, boolean replicaOk) {
         this.ids = ids;
         this.selectors = selectors;
         this.volumes = volumes;
         this.cursors = cursors;
         this.fromOldest = fromOldest;
+        this.replicaOk = replicaOk;
     }
 
     /**
@@ -46,7 +48,7 @@ public final class FeedOptions {
      */
     public FeedOptions series(long... ids) {
         given(ids.length, "series");
-        return new FeedOptions(ids.clone(), selectors, volumes, cursors, fromOldest);
+        return new FeedOptions(ids.clone(), selectors, volumes, cursors, fromOldest, replicaOk);
     }
 
     /**
@@ -58,7 +60,7 @@ public final class FeedOptions {
      */
     public FeedOptions select(Selector... selectors) {
         given(selectors.length, "selectors");
-        return new FeedOptions(ids, List.of(selectors), volumes, cursors, fromOldest);
+        return new FeedOptions(ids, List.of(selectors), volumes, cursors, fromOldest, replicaOk);
     }
 
     /**
@@ -70,7 +72,7 @@ public final class FeedOptions {
      */
     public FeedOptions volumes(int... volumes) {
         given(volumes.length, "volumes");
-        return new FeedOptions(ids, selectors, volumes.clone(), cursors, fromOldest);
+        return new FeedOptions(ids, selectors, volumes.clone(), cursors, fromOldest, replicaOk);
     }
 
     /** Without ids and selectors, and without volumes, the wire says "all of them": the opposite of an empty list here. */
@@ -89,7 +91,7 @@ public final class FeedOptions {
      * @return a changed copy
      */
     public FeedOptions cursors(Collection<FeedCursor> cursors) {
-        return new FeedOptions(ids, selectors, volumes, List.copyOf(cursors), fromOldest);
+        return new FeedOptions(ids, selectors, volumes, List.copyOf(cursors), fromOldest, replicaOk);
     }
 
     /**
@@ -99,7 +101,18 @@ public final class FeedOptions {
      * @return a changed copy
      */
     public FeedOptions fromOldest(boolean fromOldest) {
-        return new FeedOptions(ids, selectors, volumes, cursors, fromOldest);
+        return new FeedOptions(ids, selectors, volumes, cursors, fromOldest, replicaOk);
+    }
+
+    /**
+     * Whether a cluster subscription may stream from an in-sync replica rather than only the volume leader
+     * ({@code TSDB_FEED_REPLICA_OK}, Protocol 19).
+     *
+     * @param replicaOk true to allow ISR replica streaming
+     * @return a changed copy
+     */
+    public FeedOptions replicaOk(boolean replicaOk) {
+        return new FeedOptions(ids, selectors, volumes, cursors, fromOldest, replicaOk);
     }
 
     /**
@@ -145,5 +158,14 @@ public final class FeedOptions {
      */
     public boolean fromOldest() {
         return fromOldest;
+    }
+
+    /**
+     * Whether streaming from an in-sync replica is permitted in cluster mode.
+     *
+     * @return true if {@code TSDB_FEED_REPLICA_OK} is enabled
+     */
+    public boolean replicaOk() {
+        return replicaOk;
     }
 }

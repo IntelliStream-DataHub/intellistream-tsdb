@@ -69,6 +69,8 @@ pub struct FeedOpts<'a> {
     pub cursors: &'a [FeedCursor],
     /// Every volume without a cursor starts at the oldest event still kept.
     pub from_oldest: bool,
+    /// On a replicated cluster, allow streaming from an in-sync replica (`TSDB_FEED_REPLICA_OK`, Protocol 19).
+    pub replica_ok: bool,
 }
 
 /// The ids, selectors and volumes of a subscription, an empty slice for "all of them", which is what an empty list
@@ -238,6 +240,8 @@ pub struct FeedInfo {
 pub const FEED_SLOT_RESET: u32 = 1;
 /// Durable slot flag: cover all current and future volumes (`TSDB_FEED_SLOT_ALL_VOLUMES`).
 pub const FEED_SLOT_ALL_VOLUMES: u32 = 2;
+/// Durable slot flag: start a new slot at each volume's oldest retained event (`TSDB_FEED_SLOT_FROM_OLDEST`).
+pub const FEED_SLOT_FROM_OLDEST: u32 = 4;
 /// Durable slot advance flag: transition RESYNCING -> ACTIVE (`TSDB_FEED_SLOT_RESYNCED`).
 pub const FEED_SLOT_RESYNCED: u32 = 1;
 /// Durable slot state: active (`TSDB_FEED_SLOT_ACTIVE`).

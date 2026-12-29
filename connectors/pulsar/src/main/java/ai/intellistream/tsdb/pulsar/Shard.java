@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -36,16 +37,48 @@ import org.slf4j.Logger;
  * write of a (series, timestamp), and nothing newer of those keys has been sent yet.
  */
 final class Shard implements Runnable {
-    /** The points of one record that hash to this shard. */
+    /** The points (or mirror {@link ChangeOp}, or cross-shard barrier) of one record that hash to this shard. */
     static final class Part {
         final Pending pending;
         final List<Point> points;
+        final ChangeOp change;
         final long bytes;
+        final CountDownLatch barrierPrior;
+        final CountDownLatch barrierRelease;
 
         Part(Pending pending, List<Point> points, long bytes) {
+            this(pending, points, null, bytes, null, null);
+        }
+
+        Part(Pending pending, ChangeOp change, long bytes) {
+            this(pending, List.of(), change, bytes, null, null);
+        }
+
+        private Part(Pending pending, List<Point> points, ChangeOp change, long bytes, CountDownLatch barrierPrior,
+                CountDownLatch barrierRelease) {
             this.pending = pending;
             this.points = points;
+            this.change = change;
             this.bytes = bytes;
+            this.barrierPrior = barrierPrior;
+            this.barrierRelease = barrierRelease;
+        }
+
+        static Part barrier(CountDownLatch priorDone, CountDownLatch opDone) {
+            return new Part(null, List.of(), null, 0, priorDone, opDone);
+        }
+
+        static Part barrierLeader(Pending pending, ChangeOp change, long bytes, CountDownLatch priorDone,
+                CountDownLatch opDone) {
+            return new Part(pending, List.of(), change, bytes, priorDone, opDone);
+        }
+
+        boolean isBarrierWait() {
+            return pending == null && barrierPrior != null;
+        }
+
+        boolean isExclusive() {
+            return change != null || isBarrierWait();
         }
     }
 
@@ -119,7 +152,49 @@ final class Shard implements Runnable {
     private final LinkedHashMap<String, FilterSlot> filters;
     private final AtomicBoolean flushHeldRequested = new AtomicBoolean();
     private final LinkedBlockingQueue<Part> queue = new LinkedBlockingQueue<>();
+    private final Map<String, ReplaceBuf> activeReplaces = new HashMap<>();
+    /** Per-series last applied CDC event for non-idempotent COUNTER series (prevents replay double-counting). */
+    private final Map<String, CounterCursor> counterCursors = new LinkedHashMap<>(256, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, CounterCursor> eldest) {
+            return size() > 65_536;
+        }
+    };
+    private Part deferredChange;
     private TsdbConnection conn;
+
+    private record CounterCursor(long feedId, long lastEvent) {
+    }
+
+    /** Buffers a mirror {@code replace} or {@code snapshot} group for one series up to {@code groupLast}. */
+    private static final class ReplaceBuf {
+        final String series;
+        final ValueType type;
+        final long start;
+        final long end;
+        final long event;
+        final long groupLast;
+        final long feedId;
+        final boolean snapshot;
+        final List<Point> rows = new ArrayList<>();
+        final List<Part> parts = new ArrayList<>();
+        final List<Long> reservedBytes = new ArrayList<>();
+        boolean nonAtomic;
+        boolean hasRowEvent;
+        long lastRowEvent;
+
+        ReplaceBuf(ChangeOp begin, Part firstPart) {
+            this.series = begin.series;
+            this.type = begin.type;
+            this.start = begin.start;
+            this.end = begin.end;
+            this.event = begin.event;
+            this.groupLast = begin.groupLast;
+            this.feedId = begin.feedId;
+            this.snapshot = begin.snapshot;
+            this.parts.add(firstPart);
+        }
+    }
     private volatile boolean closing;
     private volatile long deadline; /* System.nanoTime() after which a closing shard gives up */
     private final Thread thread;
@@ -162,7 +237,7 @@ final class Shard implements Runnable {
     Shard(int index, TsdbSinkConfig c, TsdbConnection.Factory factory, ErrorClassifier classifier, Metrics metrics,
             Settler settler, Logger log) {
         this(index, c, factory, classifier, metrics, settler, log,
-                c.filterConfig() != null ? new HeldBudget(c.maxInFlightRecords / 2, c.maxInFlightBytes / 2) : null);
+                new HeldBudget(c.maxInFlightRecords / 2, c.maxInFlightBytes / 2));
     }
 
     Shard(int index, TsdbSinkConfig c, TsdbConnection.Factory factory, ErrorClassifier classifier, Metrics metrics,
@@ -246,24 +321,55 @@ final class Shard implements Runnable {
             /* close() gave up waiting: leave the rest unacknowledged, Pulsar redelivers it */
             warnUnflushedPending();
         } finally {
+            releasePendingBarriers();
+            for (ReplaceBuf rb : activeReplaces.values())
+                releaseReplaceBudget(rb);
+            activeReplaces.clear();
             if (conn != null)
                 conn.close();
         }
     }
 
+    private void releasePendingBarriers() {
+        if (deferredChange != null) {
+            if (deferredChange.barrierPrior != null)
+                deferredChange.barrierPrior.countDown();
+            if (deferredChange.barrierRelease != null)
+                deferredChange.barrierRelease.countDown();
+            deferredChange = null;
+        }
+        Part p;
+        while ((p = queue.poll()) != null) {
+            if (p.barrierPrior != null)
+                p.barrierPrior.countDown();
+            if (p.barrierRelease != null)
+                p.barrierRelease.countDown();
+        }
+    }
+
     /** The next batch; empty if nothing came within a poll; null when closing and drained. */
     private List<Part> collect() throws InterruptedException {
-        Part first = queue.poll(100, TimeUnit.MILLISECONDS);
+        Part first = deferredChange;
+        if (first != null) {
+            deferredChange = null;
+        } else {
+            first = queue.poll(100, TimeUnit.MILLISECONDS);
+        }
         if (first == null)
             return closing ? null : List.of();
         if (first == FLUSH_SENTINEL)
             return List.of();
         List<Part> batch = new ArrayList<>();
         batch.add(first);
+        if (first.isExclusive())
+            return batch;
         long rows = first.points.size(), bytes = first.bytes;
         long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(c.lingerMs);
         while (rows < c.batchRows && bytes < c.batchBytes) {
-            Part p = queue.peek() != null ? queue.poll() : null;
+            Part peek = queue.peek();
+            if (peek != null && peek.isExclusive())
+                break;
+            Part p = peek != null ? queue.poll() : null;
             if (p == null) {
                 long left = end - System.nanoTime();
                 if (left <= 0 || closing)
@@ -275,6 +381,11 @@ final class Shard implements Runnable {
             }
             if (p == FLUSH_SENTINEL)
                 break;
+            if (p.isExclusive()) {
+                /* Keep strict FIFO order: process preceding point batch first, then this ChangeOp/barrier next. */
+                deferredChange = p;
+                break;
+            }
             batch.add(p);
             rows += p.points.size();
             bytes += p.bytes;
@@ -284,6 +395,21 @@ final class Shard implements Runnable {
 
     /** Writes a batch, retrying it in place until it is written or the sink closes past its deadline. */
     private void process(List<Part> batch) throws InterruptedException {
+        if (batch.size() == 1 && batch.get(0).isExclusive()) {
+            processChange(batch.get(0));
+            return;
+        }
+        /* Abort any unclosed replace/snapshot buffer for series touched by this plain point batch (never commit partial
+         * rows as a full-range replaceRange/deleteRange). */
+        if (!activeReplaces.isEmpty()) {
+            Set<String> touched = new HashSet<>();
+            for (Part p : batch)
+                for (Point pt : p.points)
+                    if (activeReplaces.containsKey(pt.series))
+                        touched.add(pt.series);
+            for (String s : touched)
+                abortReplace(activeReplaces.remove(s), "interrupted by subsequent rows");
+        }
         long start = System.nanoTime();
         if (filterConfig == null) {
             long rows;
@@ -743,6 +869,309 @@ final class Shard implements Runnable {
         Thread.sleep(d);
     }
 
+    private void releaseReplaceBudget(ReplaceBuf buf) {
+        if (heldBudget == null || buf.reservedBytes.isEmpty())
+            return;
+        for (Long b : buf.reservedBytes)
+            heldBudget.release(b);
+        buf.reservedBytes.clear();
+    }
+
+    private void switchNonAtomic(ReplaceBuf buf, ValueType fallbackType) throws InterruptedException {
+        buf.nonAtomic = true;
+        metrics.replaceNonAtomic();
+        log.warn("tsdb sink shard {}: {} group for {} exceeded maxReplaceRows ({}) or in-flight budget; "
+                + "applying non-atomically", index, buf.snapshot ? "snapshot" : "replace", Point.brief(buf.series),
+                c.maxReplaceRows);
+        ValueType vt = buf.type != null ? buf.type : fallbackType;
+        Part lead = buf.parts.get(0);
+        execChange(lead, () -> {
+            SeriesCache.Entry entry = resolveForMirror(buf.series, vt, !buf.rows.isEmpty());
+            if (entry != null) {
+                conn.deleteRange(entry.id, buf.start, buf.end);
+                if (!buf.rows.isEmpty())
+                    sendMirrorRows(entry, buf.rows);
+            }
+        });
+        if (lead.pending.isPoison()) {
+            String reason = lead.pending.reason();
+            int st = lead.pending.status();
+            for (int i = 1; i < buf.parts.size(); i++)
+                buf.parts.get(i).pending.poison(reason, st);
+        }
+        buf.rows.clear();
+        releaseReplaceBudget(buf);
+        List<Part> done = new ArrayList<>(buf.parts);
+        buf.parts.clear();
+        settleAll(done);
+    }
+
+    private void abortReplace(ReplaceBuf buf, String why) throws InterruptedException {
+        if (buf == null)
+            return;
+        log.warn("tsdb sink shard {}: aborting incomplete {} group for {} ({}); never committing partial range",
+                index, buf.snapshot ? "snapshot" : "replace", Point.brief(buf.series), why);
+        releaseReplaceBudget(buf);
+        if (!buf.parts.isEmpty()) {
+            List<Part> done = new ArrayList<>(buf.parts);
+            buf.parts.clear();
+            settleAll(done);
+        }
+    }
+
+    private void processChange(Part part) throws InterruptedException {
+        if (part.isBarrierWait()) {
+            if (filters != null && !filters.isEmpty())
+                flushPendingFilters(false);
+            part.barrierPrior.countDown();
+            part.barrierRelease.await();
+            return;
+        }
+        ChangeOp op = part.change;
+        if (filters != null && !filters.isEmpty()) {
+            if (op.series != null) {
+                flushPendingFilterFor(op.series);
+                if (op.kind == ChangeOp.Kind.DELETE || op.kind == ChangeOp.Kind.REPLACE_BEGIN
+                        || op.kind == ChangeOp.Kind.SNAPSHOT_END)
+                    filters.remove(op.series); /* clear anchor so post-delete/replace rows are not suppressed against old state */
+            } else {
+                flushPendingFilters(false);
+            }
+        }
+        /* Abort any unclosed replace/snapshot buffer for this series if a non-continuing event arrives (e.g. retried
+         * REPLACE_BEGIN/snapshotBegin after source crash): never commit partial rows as a full-range replaceRange. */
+        if (op.series != null && activeReplaces.containsKey(op.series)) {
+            ReplaceBuf cur = activeReplaces.get(op.series);
+            boolean continues = (op.kind == ChangeOp.Kind.REPLACE_ROWS || op.kind == ChangeOp.Kind.SNAPSHOT_END)
+                    && cur.snapshot == op.snapshot
+                    && (!cur.snapshot || (op.event == cur.event && op.feedId == cur.feedId));
+            if (!continues)
+                abortReplace(activeReplaces.remove(op.series), "superseded by " + op.kind);
+        }
+        switch (op.kind) {
+        case DELETE:
+            execChange(part, () -> {
+                SeriesCache.Entry entry = resolveForMirror(op.series, op.type, false);
+                if (entry != null)
+                    conn.deleteRange(entry.id, op.start, op.end);
+            });
+            settleAll(List.of(part));
+            return;
+        case RETENTION:
+            if (part.barrierPrior != null) {
+                try {
+                    part.barrierPrior.await();
+                    execChange(part, () -> conn.setRetentionAll(op.limitMs));
+                    settleAll(List.of(part));
+                } finally {
+                    if (part.barrierRelease != null)
+                        part.barrierRelease.countDown();
+                }
+                return;
+            }
+            execChange(part, () -> {
+                if (op.series != null) {
+                    SeriesCache.Entry entry = resolveForMirror(op.series, op.type, false);
+                    if (entry != null)
+                        conn.setRetention(entry.id, op.limitMs);
+                } else {
+                    conn.setRetentionAll(op.limitMs);
+                }
+            });
+            settleAll(List.of(part));
+            return;
+        case REPLACE_BEGIN: {
+            ReplaceBuf buf = new ReplaceBuf(op, part);
+            if (!op.snapshot && Long.compareUnsigned(op.event, op.groupLast) >= 0) {
+                /* Empty replace (0 replacement rows): execute delete immediately and settle. */
+                finishReplace(buf);
+            } else {
+                activeReplaces.put(op.series, buf);
+                if (heldBudget != null && !heldBudget.tryReserve(part.bytes)) {
+                    /* Tight in-flight budget (e.g. maxInFlightRecords == 1): stream non-atomically to never deadlock. */
+                    switchNonAtomic(buf, buf.type);
+                } else if (heldBudget != null) {
+                    buf.reservedBytes.add(part.bytes);
+                }
+            }
+            return;
+        }
+        case REPLACE_ROWS: {
+            ReplaceBuf buf = activeReplaces.get(op.series);
+            if (buf == null) {
+                /* Orphan replace/snapshot rows (e.g. consumer started mid-group): write as regular rows. */
+                Part plain = new Part(part.pending, op.points, part.bytes);
+                process(List.of(plain));
+                return;
+            }
+            if (!buf.snapshot && buf.hasRowEvent && Long.compareUnsigned(op.event, buf.lastRowEvent) <= 0) {
+                /* Duplicate/redelivered event inside an open replace group: ignore duplicate. */
+                settleAll(List.of(part));
+                return;
+            }
+            if (!buf.nonAtomic) {
+                boolean overRows = (long) buf.rows.size() + op.points.size() > c.maxReplaceRows;
+                boolean reserved = !overRows && (heldBudget == null || heldBudget.tryReserve(part.bytes));
+                if (overRows || !reserved) {
+                    switchNonAtomic(buf, op.type);
+                } else {
+                    if (heldBudget != null)
+                        buf.reservedBytes.add(part.bytes);
+                    buf.parts.add(part);
+                    buf.rows.addAll(op.points);
+                }
+            }
+            buf.hasRowEvent = true;
+            buf.lastRowEvent = op.event;
+            if (buf.nonAtomic) {
+                if (!op.points.isEmpty()) {
+                    execChange(part, () -> {
+                        SeriesCache.Entry entry = resolveForMirror(buf.series,
+                                buf.type != null ? buf.type : op.type, true);
+                        sendMirrorRows(entry, op.points);
+                    });
+                }
+                settleAll(List.of(part));
+            }
+            if (!buf.snapshot && Long.compareUnsigned(op.event, buf.groupLast) >= 0) {
+                activeReplaces.remove(op.series);
+                finishReplace(buf);
+            }
+            return;
+        }
+        case SNAPSHOT_END: {
+            ReplaceBuf buf = activeReplaces.remove(op.series);
+            if (buf == null || buf.nonAtomic) {
+                if (op.feedId != 0L)
+                    counterCursors.put(op.series, new CounterCursor(op.feedId, op.event));
+                settleAll(List.of(part));
+            } else {
+                buf.parts.add(part);
+                finishReplace(buf);
+                if (!part.pending.isPoison() && op.feedId != 0L)
+                    counterCursors.put(op.series, new CounterCursor(op.feedId, op.event));
+            }
+            return;
+        }
+        default:
+            settleAll(List.of(part));
+        }
+    }
+
+    private void finishReplace(ReplaceBuf buf) throws InterruptedException {
+        if (buf == null)
+            return;
+        try {
+            if (!buf.nonAtomic) {
+                ValueType vt = buf.type;
+                if (vt == null && !buf.rows.isEmpty())
+                    vt = buf.rows.get(0).type;
+                ValueType finalVt = vt;
+                execChange(buf.parts.get(0), () -> {
+                    SeriesCache.Entry entry = resolveForMirror(buf.series, finalVt, !buf.rows.isEmpty());
+                    if (entry == null)
+                        return;
+                    if (buf.rows.isEmpty()) {
+                        conn.deleteRange(entry.id, buf.start, buf.end);
+                    } else {
+                        Rows rows = new Rows(entry.type);
+                        for (Point pt : buf.rows)
+                            rows.add(new Resolved(pt, entry, pt.ts, convert(pt, entry), null));
+                        long[] ts = new long[rows.rows.size()];
+                        Column col = rows.buildColumn(ts);
+                        conn.replaceRange(entry.id, buf.start, buf.end, ts, col);
+                    }
+                });
+                if (buf.parts.get(0).pending.isPoison()) {
+                    String reason = buf.parts.get(0).pending.reason();
+                    int st = buf.parts.get(0).pending.status();
+                    for (int i = 1; i < buf.parts.size(); i++)
+                        buf.parts.get(i).pending.poison(reason, st);
+                }
+            }
+            if (!buf.parts.get(0).pending.isPoison() && buf.feedId != 0L)
+                counterCursors.put(buf.series, new CounterCursor(buf.feedId, buf.groupLast));
+        } finally {
+            releaseReplaceBudget(buf);
+        }
+        backoff.reset();
+        if (!buf.parts.isEmpty())
+            settleAll(buf.parts);
+    }
+
+    private SeriesCache.Entry resolveForMirror(String series, ValueType type, boolean createIfMissing)
+            throws Exception {
+        SeriesCache.Entry entry = cache.get(series);
+        if (entry != null) {
+            if (type != null && type != entry.type)
+                throw new PoisonException("series " + Point.brief(series) + " is " + entry.type
+                        + ", the record says " + type, Status.ERR_INVALID);
+            return entry;
+        }
+        entry = conn.lookup(series);
+        if (entry != null) {
+            cache.put(series, entry);
+            if (type != null && type != entry.type)
+                throw new PoisonException("series " + Point.brief(series) + " is " + entry.type
+                        + ", the record says " + type, Status.ERR_INVALID);
+            return entry;
+        }
+        if (!createIfMissing)
+            return null;
+        /* When createIfMissing is true, resolveEntry throws PoisonException(ERR_NOTFOUND) if autoCreate=false. */
+        entry = resolveEntry(series, type);
+        if (type != null && type != entry.type)
+            throw new PoisonException("series " + Point.brief(series) + " is " + entry.type
+                    + ", the record says " + type, Status.ERR_INVALID);
+        return entry;
+    }
+
+    private void sendMirrorRows(SeriesCache.Entry entry, List<Point> pts) throws Exception {
+        Rows rows = new Rows(entry.type);
+        for (Point pt : pts)
+            rows.add(new Resolved(pt, entry, pt.ts, convert(pt, entry), null));
+        rows.send(conn);
+        conn.await();
+    }
+
+    @FunctionalInterface
+    private interface MirrorAction {
+        void run() throws Exception;
+    }
+
+    private void execChange(Part part, MirrorAction action) throws InterruptedException {
+        boolean retried = false;
+        while (true) {
+            try {
+                if (conn == null)
+                    conn = factory.connect();
+                action.run();
+                backoff.reset();
+                return;
+            } catch (PoisonException pe) {
+                if (!retried && pe.status() == Status.ERR_NOTFOUND) {
+                    retried = true;
+                    cache.clear();
+                    continue;
+                }
+                part.pending.poison(pe.getMessage(), pe.status());
+                return;
+            } catch (Exception e) {
+                if (classifier.classify(e) == ErrorClassifier.Kind.PERMANENT) {
+                    cache.clear();
+                    if (!retried) {
+                        retried = true;
+                        continue;
+                    }
+                    int st = e instanceof TsdbException te ? te.status() : Status.ERR_INVALID;
+                    part.pending.poison(DeadLetter.reasonFor(st, "tsdb refused mirror op: " + e.getMessage()), st);
+                    return;
+                }
+                handleRetryable(e, 1);
+            }
+        }
+    }
+
     private void settleAll(List<Part> list) throws InterruptedException {
         for (Part p : list) {
             try {
@@ -772,6 +1201,37 @@ final class Shard implements Runnable {
         if (n > 0)
             log.warn("tsdb sink shard {}: close deadline passed with {} pending filtered point(s) unflushed; "
                     + "their records are left unacknowledged for redelivery", index, n);
+    }
+
+    private void flushPendingFilterFor(String series) throws InterruptedException {
+        if (filters == null)
+            return;
+        FilterSlot slot = filters.get(series);
+        if (slot == null || !slot.filter.hasPending())
+            return;
+        List<Evicted> flushed = new ArrayList<>(1);
+        Point pp = slot.pendingPoint;
+        Part hp = slot.heldPart;
+        slot.filter.flush((t, v, isNull) -> flushed.add(new Evicted(pp, hp, t)));
+        if (slot.budgetCharged && heldBudget != null) {
+            heldBudget.release(slot.heldBytes);
+            slot.budgetCharged = false;
+            slot.heldBytes = 0;
+        }
+        slot.heldPart = null;
+        slot.pendingPoint = null;
+        if (!flushed.isEmpty() && writeEvicted(flushed, false, false)) {
+            for (Evicted ev : flushed) {
+                if (ev.heldPart != null) {
+                    try {
+                        settler.settled(ev.heldPart);
+                    } catch (RuntimeException re) {
+                        log.error("tsdb sink shard {}: settling flushed pending record failed: {}", index,
+                                re.toString());
+                    }
+                }
+            }
+        }
     }
 
     private void flushPendingFilters(boolean closingFlush) throws InterruptedException {
@@ -899,16 +1359,41 @@ final class Shard implements Runnable {
         Map<ValueType, Rows> byType = new HashMap<>();
         List<Part> live = new ArrayList<>();
         long n = 0;
+        Map<String, CounterCursor> batchCounters = null;
         for (Part p : parts) {
             if (p.pending.isPoison())
                 continue;
             List<Resolved> rs = new ArrayList<>(p.points.size());
+            Map<String, CounterCursor> partCounters = null;
             try {
-                for (Point pt : p.points)
-                    rs.add(resolve(pt));
+                for (Point pt : p.points) {
+                    Resolved r = resolve(pt);
+                    if (r.entry.type == ValueType.COUNTER && pt.hasEventId) {
+                        CounterCursor prev = batchCounters != null ? batchCounters.get(pt.series) : null;
+                        if (prev == null)
+                            prev = counterCursors.get(pt.series);
+                        if (prev != null && prev.feedId == pt.eventFeedId
+                                && Long.compareUnsigned(pt.eventNo, prev.lastEvent) <= 0) {
+                            continue; /* already applied this COUNTER event; skip replay duplicate */
+                        }
+                        if (partCounters == null)
+                            partCounters = new HashMap<>();
+                        CounterCursor cur = partCounters.get(pt.series);
+                        if (cur == null || cur.feedId != pt.eventFeedId
+                                || Long.compareUnsigned(pt.eventNo, cur.lastEvent) > 0) {
+                            partCounters.put(pt.series, new CounterCursor(pt.eventFeedId, pt.eventNo));
+                        }
+                    }
+                    rs.add(r);
+                }
             } catch (PoisonException e) {
                 p.pending.poison(e.getMessage(), e.status());
                 continue;
+            }
+            if (partCounters != null) {
+                if (batchCounters == null)
+                    batchCounters = new HashMap<>();
+                batchCounters.putAll(partCounters);
             }
             for (Resolved r : rs)
                 byType.computeIfAbsent(r.entry.type, Rows::new).add(r);
@@ -917,10 +1402,14 @@ final class Shard implements Runnable {
         }
         if (live.isEmpty())
             return 0;
+        if (byType.isEmpty())
+            return 0;
         try {
             for (Rows r : byType.values())
                 r.send(conn);
             conn.await();
+            if (batchCounters != null)
+                counterCursors.putAll(batchCounters);
             return n;
         } catch (TsdbException | IllegalArgumentException e) {
             if (classifier.classify(e) != ErrorClassifier.Kind.PERMANENT)
@@ -1043,6 +1532,7 @@ final class Shard implements Runnable {
             }
             break;
         case INT64:
+        case COUNTER:
             Long l = null;
             if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte)
                 l = ((Number) v).longValue();
@@ -1108,14 +1598,11 @@ final class Shard implements Runnable {
             rows.add(r);
         }
 
-        void send(TsdbConnection conn) throws TsdbException {
+        Column buildColumn(long[] tsOut) {
             int n = rows.size();
-            long[] ids = new long[n];
-            long[] ts = new long[n];
             BitSet nulls = new BitSet();
             for (int i = 0; i < n; i++) {
-                ids[i] = rows.get(i).entry.id;
-                ts[i] = rows.get(i).ts;
+                tsOut[i] = rows.get(i).ts;
                 if (rows.get(i).value == null)
                     nulls.set(i);
             }
@@ -1142,6 +1629,13 @@ final class Shard implements Runnable {
                 col = Column.ofLongs(a);
                 break;
             }
+            case COUNTER: {
+                long[] a = new long[n];
+                for (int i = 0; i < n; i++)
+                    a[i] = nulls.get(i) ? 0 : (Long) rows.get(i).value;
+                col = Column.ofCounters(a);
+                break;
+            }
             case BOOL: {
                 boolean[] a = new boolean[n];
                 for (int i = 0; i < n; i++)
@@ -1159,6 +1653,16 @@ final class Shard implements Runnable {
             }
             if (!nulls.isEmpty())
                 col = col.withNulls(nulls);
+            return col;
+        }
+
+        void send(TsdbConnection conn) throws TsdbException {
+            int n = rows.size();
+            long[] ids = new long[n];
+            long[] ts = new long[n];
+            for (int i = 0; i < n; i++)
+                ids[i] = rows.get(i).entry.id;
+            Column col = buildColumn(ts);
             conn.insertAsync(ids, ts, col, n);
         }
     }

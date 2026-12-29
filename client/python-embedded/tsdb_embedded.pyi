@@ -1387,6 +1387,7 @@ class Db:
         volumes: Sequence[int] | None = None,
         cursors: Sequence[FeedCursor] | None = None,
         from_oldest: bool = False,
+        replica_ok: bool = False,
         slot: str | None = None,
         numpy: bool | None = None,
     ) -> None:
@@ -1442,6 +1443,7 @@ class Db:
         max_age_s: int = 0,
         max_bytes: int = 0,
         reset: bool = False,
+        from_oldest: bool = False,
     ) -> list[FeedCursor]:
         """Creates (or with ``reset=True``, resets) a durable change-feed slot (F4)."""
     def feed_advance(

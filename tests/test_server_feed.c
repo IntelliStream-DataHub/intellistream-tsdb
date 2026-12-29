@@ -823,6 +823,15 @@ static void test_slots(tsdbc *root)
     /* Empty slot name rejected (not silently downgraded to unslotted feed) */
     CHECK(tsdbc_feed_slot(ca, "", NULL, stop_at_once, NULL) == TSDB_ERR_INVALID);
 
+    /* TSDB_FEED_SLOT_FROM_OLDEST starts a new slot at oldest retained event over the wire */
+    tsdb_feed_slot_spec old_sp = {.name = "acme/s-old", .owner = "acme/slot_a", .max_age_s = 3600, .max_bytes = 16ull << 20};
+    OK(tsdbc_feed_slot_create(cadm, &old_sp, TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_FROM_OLDEST, NULL, 0, NULL));
+    l = (events){.stop_at = 1};
+    CHECK(tsdbc_feed_slot(ca, "acme/s-old", NULL, take, &l) == TSDB_ERR_STOPPED && l.n == 1 &&
+          l.e[0].kind == TSDB_FEED_ROWS);
+    free(l.e);
+    OK(tsdbc_feed_slot_drop(ca, "acme/s-old"));
+
     /* Owner drops slot */
     OK(tsdbc_feed_slot_drop(ca, "acme/s-a"));
     CHECK(tsdbc_feed_slot_drop(root, "acme/s-a") == TSDB_ERR_NOTFOUND);

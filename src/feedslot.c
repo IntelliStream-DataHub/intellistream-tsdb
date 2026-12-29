@@ -335,20 +335,58 @@ int fslot_table_apply(fslot_table *t, const mk_feed_slot *fs, uint64_t marker_fn
             }
         }
         return 0;
+#define FSLOT_RESET_CAPS_ONLY 1u /* MK_FSLOT_RESET sflags: update root registry caps only, keep root cursor/state */
+
     case MK_FSLOT_RESET:
+        if (!(fs->sflags & FSLOT_RESET_CAPS_ONLY) && (!e || e->slot_id < fs->slot_id)) {
+            if (!e) {
+                if (t->nslots == t->cap) {
+                    size_t nc = t->cap ? t->cap * 2 : 8;
+                    fslot_entry *ns = realloc(t->slots, nc * sizeof *ns);
+                    if (!ns)
+                        return TSDB_ERR_NOMEM;
+                    t->slots = ns;
+                    t->cap = nc;
+                }
+                e = &t->slots[t->nslots++];
+                memset(e, 0, sizeof *e);
+            } else {
+                entry_free(e);
+                memset(e, 0, sizeof *e);
+            }
+            memcpy(e->name, fs->name, fs->name_len);
+            e->name[fs->name_len] = '\0';
+            if (fs->owner_len) {
+                memcpy(e->owner, fs->owner, fs->owner_len);
+                e->owner[fs->owner_len] = '\0';
+            }
+            e->slot_id = fs->slot_id;
+            e->feed_id = fs->feed_id;
+            e->event = e->pend_event = fs->event;
+            e->check = e->pend_check = fs->check;
+            e->flags = (uint16_t)(fs->sflags & TSDB_FEED_SLOT_ALL_VOLUMES);
+            e->state = TSDB_FEED_SLOT_RESYNCING;
+            e->inv_reason = TSDB_FEED_SLOT_INV_NONE;
+            e->max_age_s = fs->max_age_s > 0 ? fs->max_age_s : TSDB_FEED_SLOT_DEF_AGE_S;
+            e->max_bytes = fs->max_bytes > 0 ? fs->max_bytes : TSDB_FEED_SLOT_DEF_BYTES;
+            t->dirty = true;
+            return 0;
+        }
         if (e && e->slot_id == fs->slot_id) {
-            if (fs->feed_id)
-                e->feed_id = fs->feed_id;
             if (fs->max_age_s > 0)
                 e->max_age_s = fs->max_age_s;
             if (fs->max_bytes > 0)
                 e->max_bytes = fs->max_bytes;
-            e->event = e->pend_event = fs->event;
-            e->check = e->pend_check = fs->check;
-            e->pend_dirty = false;
-            e->pend_resynced = false;
-            e->state = TSDB_FEED_SLOT_RESYNCING;
-            e->inv_reason = TSDB_FEED_SLOT_INV_NONE;
+            if (!(fs->sflags & FSLOT_RESET_CAPS_ONLY)) {
+                if (fs->feed_id)
+                    e->feed_id = fs->feed_id;
+                e->event = e->pend_event = fs->event;
+                e->check = e->pend_check = fs->check;
+                e->pend_dirty = false;
+                e->pend_resynced = false;
+                e->state = TSDB_FEED_SLOT_RESYNCING;
+                e->inv_reason = TSDB_FEED_SLOT_INV_NONE;
+            }
             t->dirty = true;
         }
         return 0;
@@ -1299,7 +1337,8 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
 {
     if (nout)
         *nout = 0;
-    if (!db || !spec || !spec->name || (flags & ~(TSDB_FEED_SLOT_RESET | TSDB_FEED_SLOT_ALL_VOLUMES)) != 0 ||
+    if (!db || !spec || !spec->name ||
+        (flags & ~(TSDB_FEED_SLOT_RESET | TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_FROM_OLDEST)) != 0 ||
         (cap > 0 && !start))
         return TSDB_ERR_INVALID;
     size_t nlen = strlen(spec->name);
@@ -1323,6 +1362,7 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
     }
 
     bool is_reset = (flags & TSDB_FEED_SLOT_RESET) != 0;
+    bool from_oldest = !is_reset && (flags & TSDB_FEED_SLOT_FROM_OLDEST) != 0;
     if (!is_reset && !(flags & TSDB_FEED_SLOT_ALL_VOLUMES) && spec->volumes != NULL && spec->nvolumes == 0) {
         feed_volume_unref(&root);
         return TSDB_ERR_INVALID;
@@ -1421,29 +1461,65 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
     uint8_t ex_state = 0;
     bool ex_all = false;
     bool spec_same = false;
+    char ex_owner[TSDB_FEED_SLOT_NAME_MAX + 1] = {0};
+    int64_t ex_max_age_s = 0;
+    uint64_t ex_max_bytes = 0;
     if (ex) {
         slot_id = ex->slot_id;
         ex_state = ex->state;
         ex_all = (ex->flags & TSDB_FEED_SLOT_ALL_VOLUMES) != 0;
+        snprintf(ex_owner, sizeof ex_owner, "%s", ex->owner);
+        ex_max_age_s = ex->max_age_s;
+        ex_max_bytes = ex->max_bytes;
         if (!is_reset) {
             spec_same = strcmp(ex->owner, owner) == 0 && ex_all == all_vols && ex->max_age_s == age_s &&
                         ex->max_bytes == max_b && (all_vols || same_vol_set(ex->vols, ex->nvols, cov, ncov));
         } else {
-            /* RESET uses the existing slot's covered volumes. */
-            if (ex_all) {
+            /* RESET: when explicit volumes are supplied without ALL_VOLUMES, reset only those covered volumes;
+             * otherwise reset every volume covered by the existing slot. */
+            if (!(flags & TSDB_FEED_SLOT_ALL_VOLUMES) && spec->nvolumes > 0) {
+                cov = malloc(spec->nvolumes * sizeof *cov);
+                if (!cov) {
+                    rc = TSDB_ERR_NOMEM;
+                } else {
+                    for (size_t i = 0; i < spec->nvolumes; i++) {
+                        uint32_t v = spec->volumes[i];
+                        bool ok_v = v < nvols_db && ex_all;
+                        if (!ok_v && v < nvols_db) {
+                            for (size_t k = 0; k < ex->nvols; k++)
+                                if (ex->vols[k] == v) {
+                                    ok_v = true;
+                                    break;
+                                }
+                        }
+                        if (!ok_v) {
+                            rc = TSDB_ERR_INVALID;
+                            break;
+                        }
+                        bool dup = false;
+                        for (size_t j = 0; j < ncov; j++)
+                            if (cov[j] == v)
+                                dup = true;
+                        if (!dup)
+                            cov[ncov++] = v;
+                    }
+                }
+            } else if (ex_all) {
                 cov = malloc((size_t)nvols_db * sizeof *cov);
                 if (cov)
                     for (uint32_t v = 0; v < nvols_db; v++)
                         cov[ncov++] = v;
+                else
+                    rc = TSDB_ERR_NOMEM;
             } else {
                 cov = malloc((ex->nvols ? ex->nvols : 1) * sizeof *cov);
                 if (cov) {
                     memcpy(cov, ex->vols, ex->nvols * sizeof *cov);
                     ncov = ex->nvols;
+                } else {
+                    rc = TSDB_ERR_NOMEM;
                 }
             }
-            if (!cov)
-                rc = TSDB_ERR_NOMEM;
         }
     } else if (!rt && !cluster_only) {
         rc = TSDB_ERR_NOMEM;
@@ -1480,11 +1556,41 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
             feed_volume_unref(&ve);
         }
         if (ncc > 0) {
-            cov = ccov;
-            ncov = ncc;
+            if (!(flags & TSDB_FEED_SLOT_ALL_VOLUMES) && spec->nvolumes > 0) {
+                cov = malloc(spec->nvolumes * sizeof *cov);
+                if (!cov) {
+                    free(ccov);
+                    rc = TSDB_ERR_NOMEM;
+                    goto out;
+                }
+                rc = 0;
+                for (size_t i = 0; i < spec->nvolumes; i++) {
+                    uint32_t v = spec->volumes[i];
+                    bool found = false;
+                    for (size_t k = 0; k < ncc; k++)
+                        if (ccov[k] == v) {
+                            found = true;
+                            break;
+                        }
+                    if (!found) {
+                        rc = TSDB_ERR_INVALID;
+                        break;
+                    }
+                    bool dup = false;
+                    for (size_t j = 0; j < ncov; j++)
+                        if (cov[j] == v)
+                            dup = true;
+                    if (!dup)
+                        cov[ncov++] = v;
+                }
+                free(ccov);
+            } else {
+                cov = ccov;
+                ncov = ncc;
+                rc = 0;
+            }
             slot_id = cid;
             cluster_only = true;
-            rc = 0;
         } else {
             free(ccov);
         }
@@ -1583,9 +1689,13 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
             bool has_it = ve_ex != NULL;
             uint64_t fid = ve->feed.feed_id;
             uint64_t ev_pos = has_it ? ve_ex->event : 0;
+            uint32_t chk_pos = has_it ? ve_ex->check : 0;
+            uint64_t fl_ev = ve->feed_floor_event;
+            uint32_t fl_chk = ve->feed_floor_check;
             pthread_mutex_unlock(&ve->feed_lock);
             if (!has_it) {
-                ev_pos = feed_now_eng(ve);
+                ev_pos = from_oldest ? fl_ev : feed_now_eng(ve);
+                chk_pos = from_oldest ? fl_chk : 0;
                 mk_feed_slot vfs = {
                     .op = MK_FSLOT_CREATE,
                     .sflags = 0,
@@ -1593,6 +1703,7 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
                     .owner_len = (uint16_t)olen,
                     .slot_id = slot_id,
                     .event = ev_pos,
+                    .check = chk_pos,
                     .max_age_s = age_s,
                     .max_bytes = max_b,
                     .feed_id = fid,
@@ -1602,7 +1713,7 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
                 rc = append_slot_marker(ve, &vfs, NULL);
             }
             if (rc == 0 && i < cap)
-                start[i] = (tsdb_feed_cursor){.feed_id = fid, .event = ev_pos, .check = 0, .volume = cov[i]};
+                start[i] = (tsdb_feed_cursor){.feed_id = fid, .event = ev_pos, .check = chk_pos, .volume = cov[i]};
             feed_volume_unref(&ve);
         }
         if (rc == 0 && nout)
@@ -1639,15 +1750,22 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
             pthread_mutex_lock(&ve->feed_lock);
             uint64_t fid = ve->feed.feed_id;
             pthread_mutex_unlock(&ve->feed_lock);
+            const char *rst_owner = ex_owner[0] ? ex_owner : (olen ? owner : NULL);
+            size_t rst_olen = rst_owner ? strlen(rst_owner) : 0;
+            int64_t rst_age = spec->max_age_s > 0 ? spec->max_age_s : ex_max_age_s;
+            uint64_t rst_bytes = spec->max_bytes > 0 ? spec->max_bytes : ex_max_bytes;
             mk_feed_slot fs = {
                 .op = MK_FSLOT_RESET,
+                .sflags = (uint16_t)(ex_all ? TSDB_FEED_SLOT_ALL_VOLUMES : 0),
                 .name_len = (uint16_t)nlen,
+                .owner_len = (uint16_t)rst_olen,
                 .slot_id = slot_id,
                 .event = head,
-                .max_age_s = spec->max_age_s > 0 ? spec->max_age_s : 0,
-                .max_bytes = spec->max_bytes > 0 ? spec->max_bytes : 0,
+                .max_age_s = rst_age,
+                .max_bytes = rst_bytes,
                 .feed_id = fid,
                 .name = spec->name,
+                .owner = rst_olen ? rst_owner : NULL,
             };
             rc = append_slot_marker(ve, &fs, NULL);
             if (rc == 0 && i < cap)
@@ -1663,6 +1781,7 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
             if (!root_in) {
                 mk_feed_slot rfs = {
                     .op = MK_FSLOT_RESET,
+                    .sflags = FSLOT_RESET_CAPS_ONLY,
                     .name_len = (uint16_t)nlen,
                     .slot_id = slot_id,
                     .max_age_s = spec->max_age_s > 0 ? spec->max_age_s : 0,
@@ -1748,10 +1867,13 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
     }
 
     /* Phase 1: write CREATING registry entry on root (if not already CREATING). */
-    uint64_t root_head = feed_now_eng(root);
     pthread_mutex_lock(&root->feed_lock);
     uint64_t root_fid = root->feed.feed_id;
+    uint64_t root_fl_ev = root->feed_floor_event;
+    uint32_t root_fl_chk = root->feed_floor_check;
     pthread_mutex_unlock(&root->feed_lock);
+    uint64_t root_head = from_oldest ? root_fl_ev : feed_now_eng(root);
+    uint32_t root_chk = from_oldest ? root_fl_chk : 0;
     if (!existed) {
         uint8_t *vbytes = (!all_vols && ncov) ? malloc(ncov * 4) : NULL;
         if (!all_vols && ncov && !vbytes) {
@@ -1767,6 +1889,7 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
             .owner_len = (uint16_t)olen,
             .slot_id = slot_id,
             .event = root_head,
+            .check = root_chk,
             .nvols = all_vols ? 0 : (uint32_t)ncov,
             .max_age_s = age_s,
             .max_bytes = max_b,
@@ -1789,8 +1912,10 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
                 pthread_mutex_lock(&root->feed_lock);
                 uint64_t fid = root->feed.feed_id;
                 const fslot_entry *re = tbl_find_const(root->fslots_tbl, spec->name, nlen);
-                start[i] = (tsdb_feed_cursor){
-                    .feed_id = fid, .event = re ? re->event : root_head, .check = 0, .volume = 0};
+                start[i] = (tsdb_feed_cursor){.feed_id = fid,
+                                              .event = re ? re->event : root_head,
+                                              .check = re ? re->check : root_chk,
+                                              .volume = 0};
                 pthread_mutex_unlock(&root->feed_lock);
             }
             continue;
@@ -1805,9 +1930,13 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
         bool has_it = ve_ex && ve_ex->slot_id == slot_id;
         uint64_t fid = ve->feed.feed_id;
         uint64_t ev_pos = has_it ? ve_ex->event : 0;
+        uint32_t chk_pos = has_it ? ve_ex->check : 0;
+        uint64_t fl_ev = ve->feed_floor_event;
+        uint32_t fl_chk = ve->feed_floor_check;
         pthread_mutex_unlock(&ve->feed_lock);
         if (!has_it) {
-            ev_pos = feed_now_eng(ve);
+            ev_pos = from_oldest ? fl_ev : feed_now_eng(ve);
+            chk_pos = from_oldest ? fl_chk : 0;
             mk_feed_slot vfs = {
                 .op = MK_FSLOT_CREATE,
                 .sflags = (uint16_t)(all_vols ? TSDB_FEED_SLOT_ALL_VOLUMES : 0),
@@ -1815,6 +1944,7 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
                 .owner_len = (uint16_t)olen,
                 .slot_id = slot_id,
                 .event = ev_pos,
+                .check = chk_pos,
                 .max_age_s = age_s,
                 .max_bytes = max_b,
                 .feed_id = fid,
@@ -1824,7 +1954,7 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
             rc = append_slot_marker(ve, &vfs, NULL);
         }
         if (rc == 0 && i < cap)
-            start[i] = (tsdb_feed_cursor){.feed_id = fid, .event = ev_pos, .check = 0, .volume = v};
+            start[i] = (tsdb_feed_cursor){.feed_id = fid, .event = ev_pos, .check = chk_pos, .volume = v};
         feed_volume_unref(&ve);
     }
 

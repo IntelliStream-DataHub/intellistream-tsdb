@@ -60,6 +60,27 @@ interface TsdbConnection extends AutoCloseable {
     /** Waits for every insert sent; throws the first error among them. Returns once they are durable. */
     void await() throws TsdbException;
 
+    /** Deletes {@code [start, end)} of {@code series} (mirror mode). */
+    default void deleteRange(long series, long start, long end) throws TsdbException {
+        throw new TsdbException(Status.ERR_INVALID, "deleteRange unsupported by connection", null);
+    }
+
+    /** Atomically replaces {@code [start, end)} of {@code series} with {@code (timestamps, values)} (mirror mode). */
+    default void replaceRange(long series, long start, long end, long[] timestamps, Column values)
+            throws TsdbException {
+        throw new TsdbException(Status.ERR_INVALID, "replaceRange unsupported by connection", null);
+    }
+
+    /** Sets retention limit (ms) on one series (mirror mode). */
+    default void setRetention(long series, long limitMs) throws TsdbException {
+        throw new TsdbException(Status.ERR_INVALID, "setRetention unsupported by connection", null);
+    }
+
+    /** Sets volume-default retention limit (ms) (mirror mode). */
+    default void setRetentionAll(long limitMs) throws TsdbException {
+        throw new TsdbException(Status.ERR_INVALID, "setRetentionAll unsupported by connection", null);
+    }
+
     boolean isOpen();
 
     @Override
@@ -186,6 +207,27 @@ interface TsdbConnection extends AutoCloseable {
         @Override
         public void await() throws TsdbException {
             c.await();
+        }
+
+        @Override
+        public void deleteRange(long series, long start, long end) throws TsdbException {
+            c.deleteRange(series, start, end);
+        }
+
+        @Override
+        public void replaceRange(long series, long start, long end, long[] timestamps, Column values)
+                throws TsdbException {
+            c.replaceRange(series, start, end, timestamps, values);
+        }
+
+        @Override
+        public void setRetention(long series, long limitMs) throws TsdbException {
+            c.setRetention(series, limitMs);
+        }
+
+        @Override
+        public void setRetentionAll(long limitMs) throws TsdbException {
+            c.setRetentionAll(limitMs);
         }
 
         @Override

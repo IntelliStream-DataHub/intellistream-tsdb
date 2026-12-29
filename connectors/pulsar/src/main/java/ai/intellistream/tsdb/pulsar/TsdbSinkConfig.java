@@ -249,6 +249,14 @@ public class TsdbSinkConfig {
     public long filterMaxGapMs = 0L;
 
     /**
+     * Maximum buffered rows for a single atomic {@code replace}/{@code snapshot} group in mirror mode before falling
+     * back to a non-atomic delete followed by batched inserts (docs/design-cdc.md §4.7).
+     */
+    @FieldDoc(required = false, defaultValue = "10000000",
+            help = "max buffered rows in a mirror replace/snapshot group before non-atomic delete+insert fallback")
+    public long maxReplaceRows = 10_000_000L;
+
+    /**
      * Reads a configuration map without secrets; unknown keys and wrong types are errors.
      *
      * @param map the sink configuration as Pulsar passes it to {@code open}
@@ -322,6 +330,7 @@ public class TsdbSinkConfig {
         require(seriesCacheBytes >= 1, "seriesCacheBytes must be positive");
         require(stateCacheSize >= 1, "stateCacheSize must be positive");
         require(closeTimeoutMs >= 0, "closeTimeoutMs must not be negative");
+        require(maxReplaceRows >= 1, "maxReplaceRows must be positive");
         selection = new SeriesSelection(series, seriesPrefixes, seriesPattern, volumes);
         defaultValueType();
         codes(permanentCodes);
@@ -466,6 +475,7 @@ public class TsdbSinkConfig {
         case "float64": case "double": return ValueType.FLOAT64;
         case "float32": case "float": return ValueType.FLOAT32;
         case "int64": case "long": return ValueType.INT64;
+        case "counter": return ValueType.COUNTER;
         case "bool": case "boolean": return ValueType.BOOL;
         case "state": return ValueType.STATE;
         default: return null;

@@ -20,6 +20,9 @@ public final class Metrics {
     final AtomicLong skippedRecords = new AtomicLong();
     final AtomicLong skippedPoints = new AtomicLong();
     final AtomicLong filteredDropped = new AtomicLong();
+    final AtomicLong mirrorDrops = new AtomicLong();
+    final AtomicLong mirrorResyncs = new AtomicLong();
+    final AtomicLong replaceNonAtomic = new AtomicLong();
 
     Metrics(SinkContext ctx) {
         this.ctx = ctx;
@@ -85,6 +88,39 @@ public final class Metrics {
             filteredDropped.addAndGet(points);
             record("filtered_dropped", points);
         }
+    }
+
+    /** Partition {@code drop} change-feed events skipped by the mirror (rows kept). */
+    void mirrorDrop() {
+        mirrorDrops.incrementAndGet();
+        record("mirror_drops_skipped", 1);
+    }
+
+    /** Informational {@code resync} change-feed events observed by the mirror. */
+    void mirrorResync() {
+        mirrorResyncs.incrementAndGet();
+        record("mirror_resyncs", 1);
+    }
+
+    /** {@code replace}/{@code snapshot} groups exceeding {@code maxReplaceRows} applied non-atomically. */
+    void replaceNonAtomic() {
+        replaceNonAtomic.incrementAndGet();
+        record("mirror_replace_non_atomic", 1);
+    }
+
+    /** Mirror {@code drop} events skipped since open. */
+    public long mirrorDrops() {
+        return mirrorDrops.get();
+    }
+
+    /** Mirror {@code resync} events observed since open. */
+    public long mirrorResyncs() {
+        return mirrorResyncs.get();
+    }
+
+    /** Non-atomic replace/snapshot fallbacks since open. */
+    public long replaceNonAtomicCount() {
+        return replaceNonAtomic.get();
     }
 
     /**

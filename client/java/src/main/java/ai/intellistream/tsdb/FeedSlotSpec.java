@@ -18,6 +18,8 @@ public record FeedSlotSpec(String name, String owner, int[] volumes, long maxAge
     public static final int RESET = 1;
     /** Flag: cover all current and future volumes ({@code TSDB_FEED_SLOT_ALL_VOLUMES}). */
     public static final int ALL_VOLUMES = 2;
+    /** Flag: start a new slot at each volume's oldest retained event ({@code TSDB_FEED_SLOT_FROM_OLDEST}). */
+    public static final int FROM_OLDEST = 4;
     /** Flag for {@link TsdbClient#feedAdvance}: transition RESYNCING -> ACTIVE ({@code TSDB_FEED_SLOT_RESYNCED}). */
     public static final int RESYNCED = 1;
 

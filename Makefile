@@ -1372,6 +1372,7 @@ test-clients-epoll:
 # needs podman, mvn, java and the Pulsar image; N=300000 STOP_S=180 as in the script, ~20 min; weekly gate when runnable)
 test-pulsar-faults: $(B)/tsdbd $(B)/tsdb
 	connectors/pulsar/test/integration.sh $(SCRATCH)/tsdb-pulsar-it-$$$$
+	MODE=source connectors/pulsar/test/integration.sh $(SCRATCH)/tsdb-pulsar-src-it-$$$$
 test-pulsar: $(B)/tsdbd $(B)/tsdb
 	cd client/java && mvn -q $(JAVA_M2) install -DskipTests
 	cd connectors/pulsar && mvn -q $(JAVA_M2) test

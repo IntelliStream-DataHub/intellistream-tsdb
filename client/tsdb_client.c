@@ -4749,9 +4749,12 @@ int tsdbc_feed_slot(tsdbc *c, const char *slot, const tsdb_feed_opts *o, tsdbc_f
         if (slot_len == 0 || slot_len > TSDB_FEED_SLOT_NAME_MAX || server_version(c) < 19)
             return TSDB_ERR_INVALID;
     }
-    if (!fn || o->accept || server_version(c) < 18 || o->ncursors > TSDB_VOL_ANY || o->nvolumes > TSDB_VOL_ANY ||
-        o->nids > TSDB_FEED_MAX_IDS || o->nselectors > TSDB_FEED_MAX_SELECTORS || (o->ncursors && !o->cursors) ||
-        (o->nids && !o->ids) || (o->nselectors && !o->selectors) || !o->volumes != !o->nvolumes)
+    if (!fn || o->accept || server_version(c) < 18 ||
+        (o->flags & ~(uint32_t)(TSDB_FEED_FROM_OLDEST | TSDB_FEED_REPLICA_OK)) ||
+        ((o->flags & TSDB_FEED_REPLICA_OK) && server_version(c) < 19) || o->ncursors > TSDB_VOL_ANY ||
+        o->nvolumes > TSDB_VOL_ANY || o->nids > TSDB_FEED_MAX_IDS || o->nselectors > TSDB_FEED_MAX_SELECTORS ||
+        (o->ncursors && !o->cursors) || (o->nids && !o->ids) || (o->nselectors && !o->selectors) ||
+        !o->volumes != !o->nvolumes)
         return TSDB_ERR_INVALID; /* what tsdb_feed_open refuses: an empty list of volumes is not every volume */
     _Static_assert(sizeof(tsdb_feed_cursor) == TSDB_FEED_WIRE_CURSOR, "a cursor is its wire form");
     size_t sl = 0;
@@ -4904,7 +4907,7 @@ int tsdbc_feed_slot_create(tsdbc *c, const tsdb_feed_slot_spec *spec, uint32_t f
     if (rc)
         return rc;
     if (server_version(c) < 19 || !spec || !spec->name ||
-        (flags & ~(uint32_t)(TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_RESET)) ||
+        (flags & ~(uint32_t)(TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_RESET | TSDB_FEED_SLOT_FROM_OLDEST)) ||
         (spec->nvolumes && !spec->volumes) || spec->nvolumes > TSDB_VOL_ANY)
         return TSDB_ERR_INVALID;
     size_t nlen = strlen(spec->name);

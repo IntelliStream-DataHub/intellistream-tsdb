@@ -30,7 +30,7 @@
     <!-- Pinned exactly: the connector is built and tested against Pulsar 5.0.0 LTS. -->
     <pulsar.version>5.0.0</pulsar.version>
     <tsdb-client.version>0.14.0</tsdb-client.version>
-    <jackson.version>2.18.2</jackson.version>
+    <jackson.version>2.21.1</jackson.version>
     <junit.version>5.13.1</junit.version>
     <!-- The tests that need a real server start this binary; override with -Dtsdbd=... -->
     <tsdbd>${project.basedir}/../../build/tsdbd</tsdbd>
@@ -94,6 +94,20 @@
       <version>2.0.16</version>
       <scope>test</scope>
     </dependency>
+    <!-- Used only in unit tests to validate Event.avsc, FULL_TRANSITIVE schema compatibility, and real Pulsar 5
+         GenericSchema/GenericRecord serialization; never packed in the NAR. -->
+    <dependency>
+      <groupId>org.apache.pulsar</groupId>
+      <artifactId>pulsar-client</artifactId>
+      <version>${pulsar.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.avro</groupId>
+      <artifactId>avro</artifactId>
+      <version>1.12.2</version>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>
@@ -102,6 +116,10 @@
            NOTICE of this directory beside them. -->
       <resource>
         <directory>src/main/resources</directory>
+      </resource>
+      <resource>
+        <directory>src/main/avro</directory>
+        <targetPath>avro</targetPath>
       </resource>
       <resource>
         <directory>${project.basedir}</directory>

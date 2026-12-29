@@ -396,7 +396,7 @@
  *                               ev->reserved flags (TSDB_FEED_END_SLOT_INVALID=1, MISSING=2, EV_SLOT_RESYNCING=4).
  *   FEED_ADVANCE (42)           u32 flags (0 or TSDB_FEED_SLOT_RESYNCED=1), u16 name_len, u16 0, u32 ncursors, u32 0,
  *                               name[name_len] zero-padded to 8 bytes, ncursors x TSDB_FEED_WIRE_CURSOR -> (nothing).
- *   FEED_SLOT_CREATE (43)       u32 flags (TSDB_FEED_SLOT_RESET=1, ALL_VOLUMES=2), u16 name_len, u16 owner_len, u32 nvolumes, u32 0,
+ *   FEED_SLOT_CREATE (43)       u32 flags (TSDB_FEED_SLOT_RESET=1, ALL_VOLUMES=2, FROM_OLDEST=4), u16 name_len, u16 owner_len, u32 nvolumes, u32 0,
  *                               i64 max_age_s, u64 max_bytes, name[name_len], owner[owner_len] zero-padded to 8 bytes,
  *                               nvolumes x u32 volume -> u32 ncursors, u32 0, ncursors x TSDB_FEED_WIRE_CURSOR.
  *   FEED_SLOT_DROP (44)         u16 name_len, u16 0, name[name_len] -> (nothing).

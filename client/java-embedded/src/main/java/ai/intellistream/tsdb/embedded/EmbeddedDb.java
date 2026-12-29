@@ -4272,7 +4272,8 @@ public final class EmbeddedDb implements AutoCloseable {
         }
         m.set(PTR, Native.offset(Native.FEED_OPTS, "cursors"), cur);
         m.set(SIZE_T, Native.offset(Native.FEED_OPTS, "ncursors"), o.cursors().size());
-        m.set(JAVA_INT, Native.offset(Native.FEED_OPTS, "flags"), o.fromOldest() ? 1 : 0); /* _FROM_OLDEST */
+        m.set(JAVA_INT, Native.offset(Native.FEED_OPTS, "flags"),
+                (o.fromOldest() ? 1 : 0) | (o.replicaOk() ? 2 : 0)); /* _FROM_OLDEST | _REPLICA_OK */
         return m;
     }
 

@@ -12,7 +12,7 @@ files unchanged, as published.
   zstd-jni 1.5.7-6  (com.github.luben)  BSD-2-Clause. Java bindings of zstd; the jar holds the native library.
   zstd 1.5.7                            BSD-3-Clause (zstd is also offered under GPL-2.0; tsdb uses the BSD License).
                                         The native zstd compiled into zstd-jni.     https://facebook.github.io/zstd/
-  jackson-databind, jackson-core,       Apache-2.0. 2.18.2.   https://github.com/FasterXML/jackson
+  jackson-databind, jackson-core,       Apache-2.0. 2.21.1 / 2.21.   https://github.com/FasterXML/jackson
   jackson-annotations                   jackson-core packs a shaded copy of FastDoubleParser (MIT), whose notices are
                                         in META-INF of the jackson-core jar.
   pulsar-io-common 5.0.0                Apache-2.0, as tsdb (org.apache.pulsar).   https://pulsar.apache.org/

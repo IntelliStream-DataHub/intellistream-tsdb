@@ -221,7 +221,8 @@ impl Db {
             nvolumes: volumes.len(),
             cursors: cursors.as_ptr(),
             ncursors: cursors.len(),
-            flags: if opts.from_oldest { sys::TSDB_FEED_FROM_OLDEST } else { 0 },
+            flags: (if opts.from_oldest { sys::TSDB_FEED_FROM_OLDEST } else { 0 })
+                | (if opts.replica_ok { sys::TSDB_FEED_REPLICA_OK } else { 0 }),
             accept: None,
             accept_ctx: ptr::null_mut(),
         };
@@ -270,7 +271,8 @@ impl Db {
             nvolumes: volumes.len(),
             cursors: cursors.as_ptr(),
             ncursors: cursors.len(),
-            flags: if opts.from_oldest { sys::TSDB_FEED_FROM_OLDEST } else { 0 },
+            flags: (if opts.from_oldest { sys::TSDB_FEED_FROM_OLDEST } else { 0 })
+                | (if opts.replica_ok { sys::TSDB_FEED_REPLICA_OK } else { 0 }),
             accept: None,
             accept_ctx: ptr::null_mut(),
         };

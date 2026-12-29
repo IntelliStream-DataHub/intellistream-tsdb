@@ -5,6 +5,7 @@ import ai.intellistream.tsdb.Status;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.apache.pulsar.client.api.schema.GenericObject;
 import org.apache.pulsar.common.functions.FunctionConfig.ProcessingGuarantees;
@@ -133,9 +134,7 @@ public class TsdbSink implements Sink<GenericObject> {
             factory = TsdbConnection.client(c);
         ErrorClassifier classifier = new ErrorClassifier(TsdbSinkConfig.codes(c.permanentCodes),
                 TsdbSinkConfig.codes(c.retryableCodes));
-        this.heldBudget = c.filterConfig() != null
-                ? new Shard.HeldBudget(c.maxInFlightRecords / 2, c.maxInFlightBytes / 2)
-                : null;
+        this.heldBudget = new Shard.HeldBudget(c.maxInFlightRecords / 2, c.maxInFlightBytes / 2);
         shards = new Shard[c.connections];
         for (int i = 0; i < shards.length; i++)
             shards[i] = new Shard(i, c, factory, classifier, metrics, this::settled, log, this.heldBudget);
@@ -169,9 +168,9 @@ public class TsdbSink implements Sink<GenericObject> {
     public void write(Record<GenericObject> record) throws InterruptedException {
         if (closed)
             return;
-        List<Point> points;
+        ChangeOp.Parsed parsed;
         try {
-            points = parser.parse(record.getValue());
+            parsed = parser.parseEvent(record.getValue());
         } catch (PoisonException e) {
             Pending p = new Pending(record, 64);
             if (!limiter.acquire(p.size))
@@ -188,6 +187,60 @@ public class TsdbSink implements Sink<GenericObject> {
             settle(p);
             return;
         }
+        if (parsed.change != null) {
+            ChangeOp op = parsed.change;
+            if (op.kind == ChangeOp.Kind.DROP) {
+                metrics.mirrorDrop();
+                log.info("tsdb sink: skipped mirror drop event (volume={}, before={}; mirror keeps rows)",
+                        op.volume, op.before);
+                record.ack();
+                return;
+            }
+            if (op.kind == ChangeOp.Kind.RESYNC) {
+                metrics.mirrorResync();
+                log.info("tsdb sink: mirror resync marker received (volume={}, feedId={}, event={})",
+                        op.volume, op.feedId, op.event);
+                record.ack();
+                return;
+            }
+            if (op.series != null && !selection.isAll() && !selection.matches(op.series)) {
+                metrics.skipped(true, op.points != null ? op.points.size() : 0);
+                record.ack();
+                return;
+            }
+            if (op.kind == ChangeOp.Kind.RETENTION && op.series == null) {
+                if (!selection.isAll()) {
+                    log.info("tsdb sink: skipped volume-wide mirror retention (volume={}, limitMs={}; "
+                            + "sink runs with series selection)", op.volume, op.limitMs);
+                    record.ack();
+                    return;
+                }
+                long size = op.estimatedBytes();
+                Pending p = new Pending(record, size);
+                if (!limiter.acquire(size))
+                    return;
+                p.parts(1);
+                if (shards.length == 1) {
+                    shards[0].add(new Shard.Part(p, op, size));
+                } else {
+                    CountDownLatch priorDone = new CountDownLatch(shards.length - 1);
+                    CountDownLatch opDone = new CountDownLatch(1);
+                    for (int i = 1; i < shards.length; i++)
+                        shards[i].add(Shard.Part.barrier(priorDone, opDone));
+                    shards[0].add(Shard.Part.barrierLeader(p, op, size, priorDone, opDone));
+                }
+                return;
+            }
+            long size = op.estimatedBytes();
+            Pending p = new Pending(record, size);
+            if (!limiter.acquire(size))
+                return;
+            p.parts(1);
+            int shardIdx = op.series != null ? shardOf(op.series, shards.length) : 0;
+            shards[shardIdx].add(new Shard.Part(p, op, size));
+            return;
+        }
+        List<Point> points = parsed.points;
         if (!selection.isAll()) {
             List<Point> mine = new ArrayList<>(points.size());
             for (Point pt : points)

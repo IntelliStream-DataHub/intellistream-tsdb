@@ -735,6 +735,7 @@ enum {
 enum {
     TSDB_FEED_SLOT_RESET = 1,       /* tsdb_feed_slot_create: reset existing slot to heads in RESYNCING state */
     TSDB_FEED_SLOT_ALL_VOLUMES = 2, /* cover every volume, including volumes added later */
+    TSDB_FEED_SLOT_FROM_OLDEST = 4, /* start a new slot at each volume's oldest retained event instead of head */
 };
 enum {
     TSDB_FEED_SLOT_RESYNCED = 1,    /* tsdb_feed_slot_advance: snapshot safe, turn RESYNCING -> ACTIVE */

@@ -2591,6 +2591,67 @@ static void test_slots(void)
     CHECK(inv_free && trimmed);
     CHECK(tsdb_close(pdb) == 0);
 
+    /* 12. TSDB_FEED_SLOT_FROM_OLDEST starts a new slot at oldest retained event; per-volume RESET with updated
+     *     caps on volume 1 must NOT clobber volume 0's cursor or state. */
+    tsdb_feed_slot_spec old_sp = {.name = "from-old", .max_age_s = 3600, .max_bytes = 64ull << 20};
+    tsdb_feed_cursor old_st[4];
+    size_t nold = 0;
+    CHECK(tsdb_feed_slot_create(db, &old_sp, TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_FROM_OLDEST, old_st, 4,
+                                &nold) == 0 &&
+          nold == 2);
+    CHECK(tsdb_feed_open_slot(db, "from-old", NULL, &f) == 0);
+    tsdb_feed_event oev;
+    CHECK(tsdb_feed_next(f, 500, &oev) == 0 && oev.kind == TSDB_FEED_ROWS);
+    tsdb_feed_close(f);
+    CHECK(tsdb_feed_slot_drop(db, "from-old") == 0);
+
+    /* Save v1's clean FEEDSLOTS before creating pv-caps so we can simulate a volume missing its local slot entry. */
+    CHECK(tsdb_flush(db) == 0);
+    CHECK(tsdb_close(db) == 0);
+    sh("cp '%s/FEEDSLOTS' '%s/v1_fslots.bak'", v1dir, S);
+    CHECK(tsdb_open(dir, &o, &db) == 0);
+
+    tsdb_feed_slot_spec pv_sp = {.name = "pv-caps", .max_age_s = 3600, .max_bytes = 64ull << 20};
+    tsdb_feed_cursor pv_st[4];
+    size_t npv = 0;
+    CHECK(tsdb_feed_slot_create(db, &pv_sp, TSDB_FEED_SLOT_ALL_VOLUMES, pv_st, 4, &npv) == 0 && npv == 2);
+    uint64_t v0_ev_before = pv_st[0].event;
+    uint32_t pv_v1 = 1;
+    tsdb_feed_slot_spec pv_rst = {
+        .name = "pv-caps", .volumes = &pv_v1, .nvolumes = 1, .max_age_s = 7200, .max_bytes = 128ull << 20};
+    tsdb_feed_cursor rst_out[4];
+    size_t nrst = 0;
+    CHECK(tsdb_feed_slot_create(db, &pv_rst, TSDB_FEED_SLOT_RESET, rst_out, 4, &nrst) == 0 && nrst == 1 &&
+          rst_out[0].volume == 1);
+    CHECK(tsdb_feed_slot_list(db, &list, &nlist) == 0);
+    bool pv_ok = false;
+    for (size_t j = 0; j < nlist; j++) {
+        if (strcmp(list[j].name, "pv-caps") == 0 && list[j].max_age_s == 7200 && list[j].nvols == 2) {
+            bool v0_ok = false, v1_ok = false;
+            for (size_t k = 0; k < list[j].nvols; k++) {
+                if (list[j].vols[k].volume == 0 && list[j].vols[k].state == TSDB_FEED_SLOT_ACTIVE &&
+                    list[j].vols[k].event == v0_ev_before)
+                    v0_ok = true;
+                if (list[j].vols[k].volume == 1 && list[j].vols[k].state == TSDB_FEED_SLOT_RESYNCING)
+                    v1_ok = true;
+            }
+            pv_ok = v0_ok && v1_ok;
+        }
+    }
+    CHECK(pv_ok);
+    tsdb_feed_slot_list_free(list, nlist);
+
+    /* Per-volume RESET recovers a volume whose local FEEDSLOTS lacks the slot entry:
+     * MK_FSLOT_RESET must insert the missing entry in RESYNCING state so FEED_ADVANCE(..., RESYNCED) succeeds. */
+    CHECK(tsdb_flush(db) == 0);
+    CHECK(tsdb_close(db) == 0);
+    sh("cp '%s/v1_fslots.bak' '%s/FEEDSLOTS'", S, v1dir);
+    CHECK(tsdb_open(dir, &o, &db) == 0);
+    CHECK(tsdb_feed_slot_create(db, &pv_rst, TSDB_FEED_SLOT_RESET, rst_out, 4, &nrst) == 0 && nrst == 1 &&
+          rst_out[0].volume == 1);
+    CHECK(tsdb_feed_slot_advance(db, "pv-caps", &rst_out[0], 1, TSDB_FEED_SLOT_RESYNCED) == 0);
+    CHECK(tsdb_feed_slot_drop(db, "pv-caps") == 0);
+
     /* Reject explicit empty volume list on CREATE and empty cursor list on ADVANCE */
     uint32_t dummy_vol = 0;
     tsdb_feed_slot_spec empty_vols = {.name = "bad-empty", .volumes = &dummy_vol, .nvolumes = 0};

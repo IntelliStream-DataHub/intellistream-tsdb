@@ -423,3 +423,12 @@ stopped it changes the sink's password, so tsdbd refuses the sink's login when
 it comes back: nothing may be acknowledged until the password is put back with
 the command line, beside the running tsdbd. `AUTH=0` runs tsdbd with
 `--no-auth` instead.
+
+## Change-Feed Source (`TsdbSource`) and Mirror Sink
+
+The same NAR also ships `ai.intellistream.tsdb.pulsar.TsdbSource` (`pulsar-io.yaml` registers both `sourceClass` and `sinkClass`), which streams a `tsdbd` change feed (`tsdb DIR feed enable`) into Pulsar topics using a durable slot (`FEED_SLOT_CREATE` / `FEED_ADVANCE`, Protocol 19).
+
+- **Formats:** `format: "avro"` (default, `ai.intellistream.tsdb.feed.Event` from `src/main/avro/Event.avsc`, `FULL_TRANSITIVE` compatible) or `format: "json"` (plain row writes keep the top-level sink shape; deletes, replaces, snapshots, retention, drops, and resync markers are wrapped under `{"change": {...}}` so pre-mirror sinks reject them cleanly instead of applying partial state).
+- **Mirror sink:** `TsdbSink` automatically recognizes Avro `Event` records and JSON `{"change": {...}}` records, applying `delete`, atomic `replace`/`snapshot` (with non-atomic fallback above `maxReplaceRows` or in-flight budget), `retention`, skipping `drop` (mirror keeps rows), logging `resync`, and dead-lettering `UNKNOWN` ops.
+- **Key options (`TsdbSourceConfig`):** `hosts`, `slotHosts`, `port`, `user`, `password` (secret) / `passwordFile`, `slot`, `createSlot`, `replicaOk`, `series`, `seriesPrefixes`, `seriesGlobs`, `seriesPattern`, `topic`, `topics`, `format`, `start` (`head` | `oldest`), `onGone` (`fail` | `resync`), `onReset` (`fail` | `resync`), `onRightsChange` (`fail` | `resync` | `ignore`), `maxInFlightRecords`, `maxInFlightBytes`, `advanceMs`.
+- **End-to-end mirror integration test:** `MODE=source connectors/pulsar/test/integration.sh` runs `tsdbd A -> TsdbSource (sources localrun) -> Pulsar 5 Avro -> TsdbSink (sinks localrun) -> tsdbd B` with `kill -9` faults and verifies exact `A == B` equality.

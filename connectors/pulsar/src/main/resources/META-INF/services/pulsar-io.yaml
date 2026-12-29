@@ -1,4 +1,6 @@
 name: tsdb
-description: Writes points from Pulsar topics into tsdbd, the tsdb time series server; acks only what tsdb made durable
+description: Reads change-feed events from tsdbd into Pulsar topics and writes points/events from Pulsar topics into tsdbd
+sourceClass: ai.intellistream.tsdb.pulsar.TsdbSource
+sourceConfigClass: ai.intellistream.tsdb.pulsar.TsdbSourceConfig
 sinkClass: ai.intellistream.tsdb.pulsar.TsdbSink
 sinkConfigClass: ai.intellistream.tsdb.pulsar.TsdbSinkConfig

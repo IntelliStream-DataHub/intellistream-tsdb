@@ -21,9 +21,10 @@
 # gets its user in the sink config and its password as the secret `password` (`localrun --secrets`, whose default
 # provider is clear text). One more poison record names a series outside the grant: DENIED, dead-lettered.
 #
-# Usage: connectors/pulsar/test/integration.sh [WORKDIR]   (env: N=300000 STOP_S=180 AUTH=1 KEEP=1 keeps the
-# container). Maven uses the tree's own repository (build/m2, then ~/.m2 read-only for the rest), so the NAR packs
-# this tree's tsdb-client, not another tree's build of the same version.
+# Usage: connectors/pulsar/test/integration.sh [WORKDIR]   (env: MODE=sink|source N=300000 STOP_S=180 AUTH=1 KEEP=1 keeps the
+# container). MODE=source runs two tsdbd instances (A -> TsdbSource -> Pulsar topic -> TsdbSink -> B) with kill -9
+# faults and verifies exact A == B mirror equality. Maven uses the tree's own repository (build/m2, then ~/.m2
+# read-only for the rest), so the NAR packs this tree's tsdb-client, not another tree's build of the same version.
 # Podman only. Everything is bound to 127.0.0.1; only the container and the processes this script started are
 # stopped, by name and by pid.
 set -euo pipefail
@@ -36,6 +37,7 @@ HOSTIP=169.254.1.9 # the host's loopback as the container sees it (pasta --map-h
 N=${N:-300000}
 STOP_S=${STOP_S:-180}
 AUTH=${AUTH:-1}
+MODE=${MODE:-sink}
 W=${1:-$(mktemp -d "${TMPDIR:-/tmp}/tsdb-pulsar-it.XXXXXX")}
 mkdir -p "$W"
 W=$(cd "$W" && pwd -P) # absolute and without symlinks: the volume of S is named by its path
@@ -43,6 +45,7 @@ NAME=tsdb-pulsar-it-$$
 TOPIC=topic://public/default/points
 DLQ=topic://public/default/points-dlq
 TSDBD_PID=
+TSDBD_B_PID=
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 die() { log "FAIL: $*"; exit 1; }
@@ -56,6 +59,7 @@ signal() {
 
 cleanup() {
     [ -n "$TSDBD_PID" ] && signal TERM "$TSDBD_PID"
+    [ -n "$TSDBD_B_PID" ] && signal TERM "$TSDBD_B_PID"
     if [ -z "${KEEP:-}" ]; then
         podman rm -f "$NAME" > /dev/null 2>&1 || true
     else
@@ -132,6 +136,128 @@ admin() { podman exec "$NAME" bin/pulsar-admin --admin-url "http://127.0.0.1:$WP
 admin scalable-topics create -s 4 public/default/points
 admin scalable-topics create -s 1 public/default/points-dlq
 log "Pulsar up; scalable topics created"
+
+if [ "$MODE" = "source" ]; then
+    log "MODE=source: testing TsdbSource (sources localrun) -> Pulsar Avro -> TsdbSink (sinks localrun) -> B (AUTH=$AUTH)"
+    admin scalable-topics create -s 4 public/default/mirror
+    admin scalable-topics create -s 1 public/default/mirror-dlq
+    mkdir -p "$W/data-a" "$W/data-b"
+    "$ROOT/build/tsdb" "$W/data-a" feed enable >> "$W/cli.log" 2>&1 || die "feed enable on A failed"
+
+    pwfile_s() { (umask 077; od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$W/$1.pw"); echo "$W/$1.pw"; }
+    SRC_AUTH_JSON=; SRC_SECRETS=; MSINK_AUTH_JSON=; MSINK_SECRETS=; S_LOGIN=()
+    if [ "$AUTH" = 1 ]; then
+        ROOT_PW=$(pwfile_s srcroot)
+        "$ROOT/build/tsdb" "$W/data-a" user add root --superuser --password-file "$ROOT_PW" >> "$W/cli.log" 2>&1 || die "user add A failed"
+        "$ROOT/build/tsdb" "$W/data-b" user add root --superuser --password-file "$ROOT_PW" >> "$W/cli.log" 2>&1 || die "user add B failed"
+        SRC_AUTH_JSON="\"user\":\"root\","
+        MSINK_AUTH_JSON="\"user\":\"root\","
+        SRC_SECRETS="{\"password\":\"$(cat "$ROOT_PW")\"}"
+        MSINK_SECRETS="{\"password\":\"$(cat "$ROOT_PW")\"}"
+        S_LOGIN=(root "$ROOT_PW")
+    fi
+
+    TP_A=
+    TP_B=
+    start_tsdbd_a() {
+        local pf="$W/tsdbd-a.port" want=${TP_A:-0} port pid
+        rm -f "$pf"
+        # shellcheck disable=SC2046
+        "$ROOT/build/tsdbd" --dir "$W/data-a" --listen 127.0.0.1 --port "$want" --port-file "$pf" --workers 2 \
+            $([ "$AUTH" = 1 ] || echo --no-auth) --exit-with-parent="$ME" >> "$W/tsdbd-a.log" 2>&1 &
+        TSDBD_PID=$!
+        for _ in $(seq 600); do
+            kill -0 "$TSDBD_PID" 2>/dev/null || die "tsdbd A did not start"
+            if [ -s "$pf" ] && read -r port pid _ < "$pf" && [ -n "$pid" ]; then
+                TP_A=$port
+                log "tsdbd A up (pid $TSDBD_PID, port $TP_A)"
+                return
+            fi
+            sleep 0.05
+        done
+        die "tsdbd A wrote no port file"
+    }
+    start_tsdbd_b() {
+        local pf="$W/tsdbd-b.port" want=${TP_B:-0} port pid
+        rm -f "$pf"
+        # shellcheck disable=SC2046
+        "$ROOT/build/tsdbd" --dir "$W/data-b" --listen 127.0.0.1 --port "$want" --port-file "$pf" --workers 2 \
+            $([ "$AUTH" = 1 ] || echo --no-auth) --exit-with-parent="$ME" >> "$W/tsdbd-b.log" 2>&1 &
+        TSDBD_B_PID=$!
+        for _ in $(seq 600); do
+            kill -0 "$TSDBD_B_PID" 2>/dev/null || die "tsdbd B did not start"
+            if [ -s "$pf" ] && read -r port pid _ < "$pf" && [ -n "$pid" ]; then
+                TP_B=$port
+                log "tsdbd B up (pid $TSDBD_B_PID, port $TP_B)"
+                return
+            fi
+            sleep 0.05
+        done
+        die "tsdbd B wrote no port file"
+    }
+
+    start_tsdbd_a
+    start_tsdbd_b
+
+    # Phase 1 uses advanceMs=60000 so kill -9 deterministically hits an un-advanced slot and forces replay
+    # (proving COUNTER deduplication and zero-gap durable slot resume without a timing race).
+    SRC_CFG_PHASE1="{$SRC_AUTH_JSON\"hosts\":\"$HOSTIP\",\"port\":$TP_A,\"slot\":\"it_mirror\",\"createSlot\":true,\
+\"topic\":\"topic://public/default/mirror\",\"format\":\"avro\",\"advanceMs\":60000,\"retryMaxMs\":1000}"
+    SRC_CFG_PHASE2="{$SRC_AUTH_JSON\"hosts\":\"$HOSTIP\",\"port\":$TP_A,\"slot\":\"it_mirror\",\"createSlot\":true,\
+\"topic\":\"topic://public/default/mirror\",\"format\":\"avro\",\"advanceMs\":200,\"retryMaxMs\":1000}"
+    MIRROR_SINK_CFG="{$MSINK_AUTH_JSON\"hosts\":\"$HOSTIP\",\"port\":$TP_B,\"connections\":2,\"retryMaxMs\":1000,\
+\"connectTimeoutMs\":2000,\"deadLetterTopic\":\"topic://public/default/mirror-dlq\"}"
+
+    start_source_lr() {
+        local cfg=$1
+        podman exec -d "$NAME" sh -c "echo \$\$ > /tmp/source.pid; exec bin/pulsar-admin sources localrun \
+            --broker-service-url pulsar://127.0.0.1:$BP --archive /connector/tsdb-pulsar-sink.nar \
+            --tenant public --namespace default --name tsdb-src --destination-topic-name topic://public/default/mirror \
+            --processing-guarantees ATLEAST_ONCE --source-config '$cfg' \
+            ${SRC_SECRETS:+--secrets '$SRC_SECRETS'} >> /tmp/source.log 2>&1" > /dev/null
+        sleep 1
+        SRC_PID=$(podman exec "$NAME" cat /tmp/source.pid)
+        log "TsdbSource started (pid $SRC_PID in container)"
+    }
+    podman exec -d "$NAME" sh -c "echo \$\$ > /tmp/msink.pid; exec bin/pulsar-admin sinks localrun \
+        --broker-service-url pulsar://127.0.0.1:$BP --archive /connector/tsdb-pulsar-sink.nar \
+        --tenant public --namespace default --name tsdb-msink --inputs topic://public/default/mirror \
+        --subs-name tsdb-msink --subs-position Earliest --retain-key-ordering --processing-guarantees ATLEAST_ONCE \
+        --sink-config '$MIRROR_SINK_CFG' ${MSINK_SECRETS:+--secrets '$MSINK_SECRETS'} >> /tmp/msink.log 2>&1" > /dev/null
+    sleep 2
+    start_source_lr "$SRC_CFG_PHASE1"
+    sleep 3
+
+    driver source-seed 127.0.0.1 "$TP_A" "${S_LOGIN[@]}"
+    # Wait for initial rows to reach B while advanceMs=60000 keeps the durable slot un-advanced.
+    ok=
+    for _ in $(seq 60); do
+        if driver source-verify 127.0.0.1 "$TP_A" 127.0.0.1 "$TP_B" "${S_LOGIN[@]}" > "$W/sverify1.log" 2>&1; then ok=1; break; fi
+        sleep 1
+    done
+    cat "$W/sverify1.log"
+    [ -n "$ok" ] || die "MODE=source: phase 1 A -> Pulsar -> B mirror did not converge"
+
+    log "MODE=source: kill -9 tsdbd A and TsdbSource with un-advanced slot (forces replay + COUNTER dedup), then restart"
+    stop_tsdbd KILL
+    SRC_INST=$(podman exec "$NAME" pgrep -P "$SRC_PID" | tr '\n' ' ' || true)
+    podman exec "$NAME" sh -c "kill -9 $SRC_INST $SRC_PID" 2>/dev/null || true
+    sleep 2
+    start_tsdbd_a
+    driver source-more 127.0.0.1 "$TP_A" "${S_LOGIN[@]}"
+    start_source_lr "$SRC_CFG_PHASE2"
+
+    ok=
+    for _ in $(seq 60); do
+        if driver source-verify 127.0.0.1 "$TP_A" 127.0.0.1 "$TP_B" "${S_LOGIN[@]}" > "$W/sverify2.log" 2>&1; then ok=1; break; fi
+        sleep 2
+    done
+    cat "$W/sverify2.log"
+    [ -n "$ok" ] || die "MODE=source: post-kill9 A -> Pulsar -> B mirror did not converge"
+    driver dlq "$URL" topic://public/default/mirror-dlq 0 5 > "$W/mdlq.log" 2>&1 || die "MODE=source: unexpected DLQ messages"
+    log "PASS: MODE=source (TsdbSource -> Pulsar 5 Avro -> TsdbSink, AUTH=$AUTH, un-advanced kill -9 replay, A == B, 0 DLQ)"
+    exit 0
+fi
 
 cli() { "$ROOT/build/tsdb" "$W/data" "$@" >> "$W/cli.log" 2>&1 || die "tsdb $* failed, see $W/cli.log"; }
 # a password file of a fresh random password (hex: it goes into the --secrets JSON and a shell string unquoted)
@@ -291,6 +417,6 @@ grep -q 'this instance does not take and were dropped' "$W/sink.log" \
     || die "S: the selecting sink logged no dropped points"
 log "sink logs: $(grep -c 'retrying in' "$W/sink.log" || true) retry lines, \
 $(grep -c 'record dead-lettered' "$W/sink.log" || true) dead-letter lines"
-log "PASS: N=$N points, kill -9 tsdbd, tsdbd down ${STOP_S}s (backlog ${B_BACKLOG:-?}), kill -9 sink, $POISON dead letters\
+log "PASS: MODE=$MODE N=$N points, kill -9 tsdbd, tsdbd down ${STOP_S}s (backlog ${B_BACKLOG:-?}), kill -9 sink, $POISON dead letters\
 $([ "$AUTH" = 1 ] && echo ", login on (sink's login refused $REFUSED times, then let in)"), \
 selection of acme.* into volume 1 ($SEL_N x 10 points kept, 10 globex.* series dropped)"

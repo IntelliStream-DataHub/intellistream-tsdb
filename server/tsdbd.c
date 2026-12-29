@@ -3671,7 +3671,7 @@ static void handle_feed_slot_create(conn *c, req *r)
     memcpy(&max_age_s, p + 16, 8);
     memcpy(&max_bytes, p + 24, 8);
     if (z32 || nlen == 0 || nlen > TSDB_FEED_SLOT_NAME_MAX || olen > TSDB_FEED_SLOT_NAME_MAX || nvol > TSDB_VOL_ANY ||
-        (flags & ~(uint32_t)(TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_RESET)) ||
+        (flags & ~(uint32_t)(TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_RESET | TSDB_FEED_SLOT_FROM_OLDEST)) ||
         ((flags & TSDB_FEED_SLOT_ALL_VOLUMES) && nvol != 0) ||
         (!(flags & (TSDB_FEED_SLOT_ALL_VOLUMES | TSDB_FEED_SLOT_RESET)) && nvol == 0)) {
         reply_status(c, r->id, TSDB_ERR_INVALID);

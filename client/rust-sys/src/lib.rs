@@ -247,6 +247,7 @@ pub struct tsdb_feed_selector {
 }
 
 pub const TSDB_FEED_FROM_OLDEST: u32 = 1;
+pub const TSDB_FEED_REPLICA_OK: u32 = 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

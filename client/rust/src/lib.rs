@@ -109,9 +109,9 @@ pub use database::Database;
 pub use error::{Error, Result, Status, strerror};
 pub use feed::{
     FEED_END_SLOT_INVALID, FEED_END_SLOT_MISSING, FEED_EV_SLOT_RESYNCING, FEED_SLOT_ACTIVE, FEED_SLOT_ALL_VOLUMES,
-    FEED_SLOT_INV_AGE, FEED_SLOT_INV_BYTES, FEED_SLOT_INV_FREE, FEED_SLOT_INV_NONE, FEED_SLOT_INVALID, FEED_SLOT_RESET,
-    FEED_SLOT_RESYNCED, FEED_SLOT_RESYNCING, FeedChange, FeedCursor, FeedEvent, FeedInfo, FeedOpts, FeedOrigin,
-    FeedSlotInfo, FeedSlotSpec, FeedSlotVolInfo,
+    FEED_SLOT_FROM_OLDEST, FEED_SLOT_INV_AGE, FEED_SLOT_INV_BYTES, FEED_SLOT_INV_FREE, FEED_SLOT_INV_NONE,
+    FEED_SLOT_INVALID, FEED_SLOT_RESET, FEED_SLOT_RESYNCED, FEED_SLOT_RESYNCING, FeedChange, FeedCursor, FeedEvent,
+    FeedInfo, FeedOpts, FeedOrigin, FeedSlotInfo, FeedSlotSpec, FeedSlotVolInfo,
 };
 pub use filter::{FilterConfig, FilterStats, SeriesFilter};
 pub use fluent::{AggregateQuery, DownsampleQuery, PointsQuery, SpreadQuery, TimeWeightedAverageQuery};

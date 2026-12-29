@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+import ai.intellistream.tsdb.Column;
 import ai.intellistream.tsdb.ConnectOptions;
 import ai.intellistream.tsdb.Status;
 import ai.intellistream.tsdb.TsdbClient;
 import ai.intellistream.tsdb.TsdbException;
 import ai.intellistream.tsdb.ValuePoints;
+import ai.intellistream.tsdb.ValueType;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -87,6 +89,22 @@ public final class IntegrationDriver {
             break;
         case "dlq":
             System.exit(dlq(a[1], a[2], Integer.parseInt(a[3]), Integer.parseInt(a[4])) ? 0 : 1);
+            break;
+        case "source-seed":
+            sourceSeed(a[1], Integer.parseInt(a[2]), a.length > 4
+                    ? ConnectOptions.defaults().user(a[3]).passwordFile(Path.of(a[4])).requireAuth(true)
+                    : ConnectOptions.defaults());
+            break;
+        case "source-more":
+            sourceMore(a[1], Integer.parseInt(a[2]), a.length > 4
+                    ? ConnectOptions.defaults().user(a[3]).passwordFile(Path.of(a[4])).requireAuth(true)
+                    : ConnectOptions.defaults());
+            break;
+        case "source-verify":
+            ConnectOptions so = a.length > 6
+                    ? ConnectOptions.defaults().user(a[5]).passwordFile(Path.of(a[6])).requireAuth(true)
+                    : ConnectOptions.defaults();
+            System.exit(sourceVerify(a[1], Integer.parseInt(a[2]), a[3], Integer.parseInt(a[4]), so) ? 0 : 1);
             break;
         default:
             throw new IllegalArgumentException(a[0]);
@@ -251,5 +269,100 @@ public final class IntegrationDriver {
         }
         System.out.println("dead letters: " + got + " of " + expected);
         return got == expected;
+    }
+
+    static void sourceSeed(String host, int port, ConnectOptions opts) throws TsdbException {
+        try (TsdbClient a = TsdbClient.connect(host, port, opts)) {
+            long sF64 = a.seriesCreate("mirror.flow", ValueType.FLOAT64, null, true);
+            long sI64 = a.seriesCreate("mirror.count", ValueType.INT64, null, true);
+            long sCtr = a.seriesCreate("mirror.ticks", ValueType.COUNTER, null, false);
+            long sSt = a.seriesCreate("mirror.mode", ValueType.STATE, null, true);
+            int stRun = a.state(sSt, "run");
+            int stStop = a.state(sSt, "stop");
+            a.insertValues(new long[] {sF64, sF64, sF64, sF64, sF64},
+                    new long[] {1000, 2000, 3000, 4000, 5000},
+                    Column.ofDoubles(new double[] {1.0, 2.0, 3.0, 4.0, 5.0}));
+            a.insertValues(new long[] {sI64, sI64}, new long[] {1000, 2000}, Column.ofLongs(new long[] {10L, 20L}));
+            a.insertValues(new long[] {sCtr, sCtr}, new long[] {1000, 2000}, Column.ofCounters(new long[] {4L, 6L}));
+            a.insertValues(new long[] {sSt, sSt}, new long[] {1000, 2000}, Column.ofStates(new int[] {stRun, stStop}));
+            a.deleteRange(sF64, 2000, 3000);
+            a.replaceRange(sF64, 3000, 5000, new long[] {3500}, Column.ofDoubles(new double[] {33.5}));
+            a.setRetention(sI64, 86_400_000L * 30L);
+        }
+        System.out.println("source-seed complete");
+    }
+
+    static void sourceMore(String host, int port, ConnectOptions opts) throws TsdbException {
+        try (TsdbClient a = TsdbClient.connect(host, port, opts)) {
+            long sF64 = a.series("mirror.flow", false);
+            long sCtr = a.series("mirror.ticks", false);
+            a.insertValues(new long[] {sF64, sF64}, new long[] {6000, 7000}, Column.ofDoubles(new double[] {6.0, 7.0}));
+            a.insertValues(new long[] {sCtr}, new long[] {3000}, Column.ofCounters(new long[] {9L}));
+        }
+        System.out.println("source-more complete");
+    }
+
+    static boolean sourceVerify(String hostA, int portA, String hostB, int portB, ConnectOptions opts)
+            throws TsdbException {
+        try (TsdbClient a = TsdbClient.connect(hostA, portA, opts);
+                TsdbClient b = TsdbClient.connect(hostB, portB, opts)) {
+            for (String name : new String[] {"mirror.flow", "mirror.count", "mirror.ticks", "mirror.mode"}) {
+                long ida = a.series(name, false);
+                long idb;
+                try {
+                    idb = b.series(name, false);
+                } catch (TsdbException e) {
+                    if (e.status() == Status.ERR_NOTFOUND) {
+                        System.out.println("source-verify: NOT YET (missing " + name + ")");
+                        return false;
+                    }
+                    throw e;
+                }
+                ValueType ta = a.seriesType(ida);
+                ValueType tb = b.seriesType(idb);
+                if (ta != tb) {
+                    System.out.println("source-verify: type mismatch for " + name + ": A=" + ta + " B=" + tb);
+                    return false;
+                }
+                ValuePoints va = a.queryValues(ida, Long.MIN_VALUE, Long.MAX_VALUE);
+                ValuePoints vb = b.queryValues(idb, Long.MIN_VALUE, Long.MAX_VALUE);
+                if (!Arrays.equals(va.timestamps(), vb.timestamps())) {
+                    System.out.println("source-verify: NOT YET (" + name + " A=" + va.size() + " B=" + vb.size() + ")");
+                    return false;
+                }
+                switch (ta) {
+                case FLOAT64:
+                    if (!Arrays.equals(va.values().doubles(), vb.values().doubles())) {
+                        System.out.println("source-verify: float64 mismatch on " + name + " A="
+                                + Arrays.toString(va.values().doubles()) + " B=" + Arrays.toString(vb.values().doubles()));
+                        return false;
+                    }
+                    break;
+                case INT64:
+                case COUNTER:
+                    if (!Arrays.equals(va.values().longs(), vb.values().longs())) {
+                        System.out.println("source-verify: " + ta + " mismatch on " + name + " A="
+                                + Arrays.toString(va.values().longs()) + " B=" + Arrays.toString(vb.values().longs()));
+                        return false;
+                    }
+                    break;
+                case STATE:
+                    for (int i = 0; i < va.size(); i++) {
+                        String na = a.stateName(ida, va.values().states()[i]);
+                        String nb = b.stateName(idb, vb.values().states()[i]);
+                        if (!na.equals(nb)) {
+                            System.out.println("source-verify: state mismatch on " + name + "[" + i + "] A=" + na
+                                    + " B=" + nb);
+                            return false;
+                        }
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+        System.out.println("source-verify: OK (A == B across float64, int64, counter, state)");
+        return true;
     }
 }

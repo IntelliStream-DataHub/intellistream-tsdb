@@ -161,6 +161,15 @@ public final class FeedEvent {
     }
 
     /**
+     * The last event number of the write group this event belongs to.
+     *
+     * @return the group's last event number
+     */
+    public long groupLast() {
+        return groupLast;
+    }
+
+    /**
      * The server's clock when the write was logged.
      *
      * @return ms since the epoch

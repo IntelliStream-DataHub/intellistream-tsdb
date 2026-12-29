@@ -15,12 +15,23 @@ final class Point {
     final Object value;
     /** The type the record asks for, or {@code null}. */
     final ValueType type;
+    /** Optional change-feed event identity (for non-idempotent {@code COUNTER} replay deduplication). */
+    final long eventFeedId;
+    final long eventNo;
+    final boolean hasEventId;
 
     Point(String series, long ts, Object value, ValueType type) {
+        this(series, ts, value, type, 0L, 0L, false);
+    }
+
+    Point(String series, long ts, Object value, ValueType type, long eventFeedId, long eventNo, boolean hasEventId) {
         this.series = series;
         this.ts = ts;
         this.value = value;
         this.type = type;
+        this.eventFeedId = eventFeedId;
+        this.eventNo = eventNo;
+        this.hasEventId = hasEventId;
     }
 
     /** A series name short enough for a log line or a dead-letter reason: a refused name can be megabytes long. */

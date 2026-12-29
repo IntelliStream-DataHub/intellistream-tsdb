@@ -223,6 +223,7 @@ pub struct FeedReq {
     volumes: Option<Vec<u32>>,
     cursors: Vec<tc::FeedCursor>,
     from_oldest: bool,
+    replica_ok: bool,
     np: bool,
     f: Py<PyAny>,
     raised: Option<PyErr>,
@@ -237,6 +238,7 @@ impl FeedReq {
         volumes: Option<Vec<u32>>,
         cursors: Option<Vec<FeedCursor>>,
         from_oldest: bool,
+        replica_ok: bool,
         numpy: Option<bool>,
     ) -> PyResult<FeedReq> {
         if !callback.is_callable() {
@@ -261,6 +263,7 @@ impl FeedReq {
             volumes,
             cursors: cursors.unwrap_or_default().into_iter().map(|c| c.0).collect(),
             from_oldest,
+            replica_ok,
             np: use_numpy(callback.py(), numpy)?,
             f: callback.clone().unbind(),
             raised: None,
@@ -279,6 +282,7 @@ impl FeedReq {
             volumes: self.volumes.as_deref(),
             cursors: &self.cursors,
             from_oldest: self.from_oldest,
+            replica_ok: self.replica_ok,
         };
         feed(&opts, &mut |ev| {
             let go = Python::attach(|py| {

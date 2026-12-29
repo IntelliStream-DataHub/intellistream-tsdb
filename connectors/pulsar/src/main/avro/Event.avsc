@@ -1,0 +1,145 @@
+{
+  "type": "record",
+  "name": "Event",
+  "namespace": "ai.intellistream.tsdb.feed",
+  "doc": "tsdb change-feed event schema (v1, FULL_TRANSITIVE evolution rules: new fields only with defaults, unions with null first, enum symbols only appended with UNKNOWN default).",
+  "fields": [
+    {
+      "name": "op",
+      "type": {
+        "type": "enum",
+        "name": "Op",
+        "symbols": [
+          "UNKNOWN",
+          "rows",
+          "delete",
+          "replace",
+          "retention",
+          "drop",
+          "resync",
+          "snapshot"
+        ],
+        "default": "UNKNOWN"
+      },
+      "default": "UNKNOWN"
+    },
+    {
+      "name": "series",
+      "type": ["null", "string"],
+      "default": null
+    },
+    {
+      "name": "type",
+      "type": [
+        "null",
+        {
+          "type": "enum",
+          "name": "Type",
+          "symbols": [
+            "UNKNOWN",
+            "float64",
+            "float32",
+            "int64",
+            "bool",
+            "state",
+            "counter"
+          ],
+          "default": "UNKNOWN"
+        }
+      ],
+      "default": null
+    },
+    {
+      "name": "ts",
+      "type": {
+        "type": "array",
+        "items": {
+          "type": "long",
+          "logicalType": "timestamp-millis"
+        }
+      },
+      "default": []
+    },
+    {
+      "name": "value",
+      "type": {
+        "type": "array",
+        "items": [
+          "null",
+          "double",
+          "float",
+          "long",
+          "boolean",
+          "string",
+          "bytes"
+        ]
+      },
+      "default": []
+    },
+    {
+      "name": "start",
+      "type": ["null", "long"],
+      "default": null
+    },
+    {
+      "name": "end",
+      "type": ["null", "long"],
+      "default": null
+    },
+    {
+      "name": "limitMs",
+      "type": ["null", "long"],
+      "default": null
+    },
+    {
+      "name": "before",
+      "type": ["null", "long"],
+      "default": null
+    },
+    {
+      "name": "volume",
+      "type": "int",
+      "default": 0
+    },
+    {
+      "name": "event",
+      "type": "long",
+      "default": 0
+    },
+    {
+      "name": "groupLast",
+      "type": "long",
+      "default": 0
+    },
+    {
+      "name": "feedId",
+      "type": "long",
+      "default": 0
+    },
+    {
+      "name": "origin",
+      "type": {
+        "type": "enum",
+        "name": "Origin",
+        "symbols": [
+          "UNKNOWN",
+          "WAL",
+          "BULK",
+          "REPLACE",
+          "REASSERT",
+          "SNAPSHOT"
+        ],
+        "default": "UNKNOWN"
+      },
+      "default": "UNKNOWN"
+    },
+    {
+      "name": "commitMs",
+      "type": {
+        "type": "long",
+        "logicalType": "timestamp-millis"
+      },
+      "default": 0
+    }
+  ]
+}

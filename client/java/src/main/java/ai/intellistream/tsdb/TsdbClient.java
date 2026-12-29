@@ -4228,10 +4228,11 @@ public final class TsdbClient implements AutoCloseable {
         }
         request();
         requireV18("the change feed");
-        if (slotBytes.length > 0)
-            requireV19("durable change-feed slots");
+        if (slotBytes.length > 0 || options.replicaOk())
+            requireV19(slotBytes.length > 0 ? "durable change-feed slots" : "REPLICA_OK change-feed streaming");
         begin(Protocol.OP_FEED_SUBSCRIBE, payload);
-        out.putInt(options.fromOldest() ? 1 : 0).putInt(volumes.length).putInt(ids.length).putInt(selectors.size())
+        int flags = (options.fromOldest() ? 1 : 0) | (options.replicaOk() ? 2 : 0);
+        out.putInt(flags).putInt(volumes.length).putInt(ids.length).putInt(selectors.size())
                 .putInt(cursors.size()).putInt(slotBytes.length);
         for (FeedCursor c : cursors)
             c.put(space(FeedCursor.BYTES));

@@ -1608,7 +1608,7 @@ impl Db {
     ///         after the position were removed already) and ERR_FEED_RESET (the position is
     ///         of another history) both mean: copy the volume again; ERR_INVALID without a
     ///         feed.
-    #[pyo3(signature = (callback, *, series = None, select = None, volumes = None, cursors = None, from_oldest = false, slot = None, numpy = None))]
+    #[pyo3(signature = (callback, *, series = None, select = None, volumes = None, cursors = None, from_oldest = false, replica_ok = false, slot = None, numpy = None))]
     #[allow(clippy::too_many_arguments)]
     fn feed(
         &self,
@@ -1619,10 +1619,11 @@ impl Db {
         volumes: Option<Vec<u32>>,
         cursors: Option<Vec<FeedCursor>>,
         from_oldest: bool,
+        replica_ok: bool,
         slot: Option<String>,
         numpy: Option<bool>,
     ) -> PyResult<()> {
-        let mut q = FeedReq::new(callback, series, select, volumes, cursors, from_oldest, numpy)?;
+        let mut q = FeedReq::new(callback, series, select, volumes, cursors, from_oldest, replica_ok, numpy)?;
         let r = py.detach(|| {
             // counted before the database is borrowed: close() refuses from here on, so it never waits for a feed whose
             // callback may be what calls it
@@ -1645,7 +1646,7 @@ impl Db {
     }
 
     /// Creates (or with ``reset=True``, resets) a durable change-feed slot (F4).
-    #[pyo3(signature = (name, *, owner = None, volumes = None, max_age_s = 0, max_bytes = 0, reset = false))]
+    #[pyo3(signature = (name, *, owner = None, volumes = None, max_age_s = 0, max_bytes = 0, reset = false, from_oldest = false))]
     #[allow(clippy::too_many_arguments)]
     fn feed_slot_create(
         &self,
@@ -1656,12 +1657,14 @@ impl Db {
         max_age_s: i64,
         max_bytes: u64,
         reset: bool,
+        from_oldest: bool,
     ) -> PyResult<Vec<FeedCursor>> {
         if !reset && matches!(volumes.as_deref(), Some([])) {
             return Err(PyValueError::new_err("volumes must not be empty (None is all volumes)"));
         }
         let flags = (if volumes.is_none() { tc::FEED_SLOT_ALL_VOLUMES } else { 0 })
-            | (if reset { tc::FEED_SLOT_RESET } else { 0 });
+            | (if reset { tc::FEED_SLOT_RESET } else { 0 })
+            | (if from_oldest { tc::FEED_SLOT_FROM_OLDEST } else { 0 });
         let spec = tc::FeedSlotSpec { name, owner, volumes: volumes.as_deref(), max_age_s, max_bytes };
         let v = self.with(py, |d| d.feed_slot_create(&spec, flags))?;
         Ok(v.into_iter().map(FeedCursor::from_inner).collect())
