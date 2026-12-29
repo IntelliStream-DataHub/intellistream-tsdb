@@ -71,6 +71,7 @@ void feedslot_eng_mark_clean_locked(struct eng *db, uint64_t ckpt_fno);
 
 /* Replay MK_FEED_SLOT markers after db->fs_ckpt_fno from fwal_/wal_ segments (at open and for read-only handles). */
 int feedslot_replay_tail(struct eng *db);
+int feedslot_apply_marker(struct eng *db, uint64_t marker_fno, const mk_feed_slot *fs);
 uint64_t feedslot_last_data_fno(struct eng *db, uint64_t up_to_fno);
 int feedslot_read_ro(struct eng *db, fslot_table *out);
 

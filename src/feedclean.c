@@ -307,7 +307,7 @@ static int seg_links(eng *db, uint64_t seq, bool unlink, uint64_t *bytes)
                     rc = TSDB_ERR_CORRUPT;
                     break;
                 }
-                *bytes += feed_marker_links(db, wr.payload, wr.n, unlink);
+                *bytes += feed_marker_links(db, wr.fno, wr.payload, wr.n, unlink);
             }
             pos += len;
         }
@@ -338,7 +338,14 @@ static uint64_t link_bytes(eng *db, uint64_t newest)
         return db->feed_link_bytes;
     for (struct dirent *e; (e = readdir(d));) {
         struct stat st;
-        if (!feed_link_file(e->d_name, NULL, NULL))
+        bool is_link = feed_link_file(e->d_name, NULL, NULL);
+        if (!is_link && db->replica_req) {
+            uint64_t kf = 0, kk = 0;
+            int consumed = 0;
+            is_link = sscanf(e->d_name, "keep_%" SCNx64 "_%" SCNx64 ".part%n", &kf, &kk, &consumed) == 2 &&
+                      !e->d_name[consumed];
+        }
+        if (!is_link)
             continue;
         any = true;
         if (fstatat(db->dirfd, e->d_name, &st, 0) == 0 && st.st_nlink == 1)
@@ -399,19 +406,29 @@ static int clean_pass(eng *db)
     uint64_t total = 0;
     for (size_t i = 0; i < n; i++)
         total += snap[i].size;
-    int64_t now = eng_wall_ms();
+    int64_t now = (eng_jr(db) || db->rp) && eng_now_ms(db) > 0 ? eng_now_ms(db) : eng_wall_ms();
     int64_t ret_ms = (int64_t)cfg.retention_s * 1000;
     uint32_t fpct = free_pct(db);
+    if (eng_jr(db)) {
+        uint32_t isr_fpct = (uint32_t)atomic_load_explicit(&db->feed_isr_free_pct, memory_order_acquire);
+        if (isr_fpct < fpct)
+            fpct = isr_fpct;
+    }
+    const bool is_rep = db->rp != NULL;
+    const bool repl_emerg = is_rep && fpct < cfg.min_free_pct / 2;
+    const uint64_t rp_floor = is_rep ? replica_floor_saved_get(db) : UINT64_MAX;
     bool pressure = fpct < cfg.min_free_pct;
     size_t k = 0; /* segments [0, k) go */
     uint64_t bytes = total, lonely = link_bytes(db, n ? snap[n - 1].seq : 0);
-    /* F4: flush due coalesced slot advances, enforce age/bytes/free-space caps, and compute min held fno. */
+    /* F4: flush due coalesced slot advances, enforce age/bytes/free-space caps, and compute min held fno.
+     * H2 (M4): only the leader appends MK_FSLOT_INVALIDATE markers; replicas keep local trim bounded by commit floor. */
     for (size_t i = 0; i + 1 < n; i++)
         if (!snap[i].known)
             (void)seg_know(db, &snap[i]);
-    feedslot_cleaner_caps(db, snap, n, total, lonely, fpct, cfg.min_free_pct, cfg.retention_s, cfg.max_bytes, now);
-    uint64_t hold_fno = feedslot_min_hold_fno(db);
-    if (pressure || bytes + lonely > cfg.max_bytes)
+    if (!is_rep)
+        feedslot_cleaner_caps(db, snap, n, total, lonely, fpct, cfg.min_free_pct, cfg.retention_s, cfg.max_bytes, now);
+    uint64_t hold_fno = repl_emerg ? UINT64_MAX : feedslot_min_hold_fno(db);
+    if (!is_rep && (pressure || bytes + lonely > cfg.max_bytes))
         seal_ask(db); /* what the active segment's markers hold can go only once it is sealed and another follows it */
     if (n < 2) { /* never the newest */
         pthread_mutex_lock(&db->feed_lock);
@@ -427,10 +444,18 @@ static int clean_pass(eng *db)
     for (; k + 1 < n && !stop; k++) {
         fseg *s = &snap[k];
         bool why = false;
-        if (pressure && k < CLEAN_BATCH) {
+        if (is_rep) {
+            if (seg_know(db, s) != 0) {
+                stop = true;
+                break;
+            }
+            if (s->last > rp_floor)
+                break; /* defensive guard: never unlink a segment above the replica's saved commit floor */
+        }
+        if ((pressure || repl_emerg) && k < CLEAN_BATCH) {
             if (hold_fno != UINT64_MAX && seg_know(db, s) == 0 && s->last >= hold_fno)
                 break;
-            why = true; /* free space beats age and size (once slots holding segments are invalidated) */
+            why = true; /* free space beats age and size (once slots holding segments are invalidated, or replica emergency) */
         } else {
             const uint64_t was = s->size;
             if (seg_know(db, s) != 0) {

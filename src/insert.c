@@ -696,7 +696,7 @@ static int parts_publish_ex(eng *db, part **ps, size_t n, struct jr_staged *stag
 {
     if (n == 0)
         return 0;
-    struct jr_commit_arg ja = {ps, n, MK_OP_INSERT, staged};
+    struct jr_commit_arg ja = {.ps = ps, .n = n, .op = MK_OP_INSERT, .staged = staged};
     int rc = jr_intent(db, JR_COMMIT, &ja);
     if (rc != 0)
         return rc;

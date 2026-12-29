@@ -351,7 +351,8 @@
  *                               Requires TSDB_RIGHT_READ on the series.
  *   QUERY_MULTI                 takes the forms above in its template, and op QUERY_RESAMPLE (TSDB_MULTI_PER_INTERVAL:
  *                               the steps; TSDB_MULTI_WIRE_APPROX as for QUERY_TWA).
- *   FEED_SUBSCRIBE (40)         the change feed (tsdb_feed_open in tsdb.h has the rules): u32 flags (TSDB_FEED_FROM_OLDEST),
+ *   FEED_SUBSCRIBE (40)         the change feed (tsdb_feed_open in tsdb.h has the rules): u32 flags (TSDB_FEED_FROM_OLDEST=1,
+ *                               TSDB_FEED_REPLICA_OK=2 in protocol 19),
  *                               u32 nvolumes (0: every volume), u32 nids, u32 nselectors, u32 ncursors, u32 0, then
  *                               ncursors x {u64 feed_id, u64 event, u32 check, u32 volume}, nids x u64 series,
  *                               nvolumes x u32 volume, nselectors x {u8 kind (TSDB_FEED_SEL_*), u8 0, u16 len, bytes}

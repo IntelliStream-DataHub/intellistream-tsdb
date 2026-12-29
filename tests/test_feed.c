@@ -487,7 +487,7 @@ static void test_positions(void)
     CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.cursors = c2, .ncursors = 2}, &f) == TSDB_ERR_INVALID);
     CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.cursors = &bad, .ncursors = 1}, &f) == TSDB_ERR_INVALID);
     CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.volumes = &(uint32_t){9}, .nvolumes = 1}, &f) == TSDB_ERR_NOTFOUND);
-    CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.flags = 2}, &f) == TSDB_ERR_INVALID);
+    CHECK(tsdb_feed_open(db, &(tsdb_feed_opts){.flags = 4}, &f) == TSDB_ERR_INVALID);
     /* a new history */
     CHECK(tsdb_feed_open(db, NULL, &f) == 0 && tsdb_feed_next(f, 0, &e) == TSDB_ERR_STOPPED);
     CHECK(tsdb_feed_new_id(db) == 0);

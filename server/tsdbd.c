@@ -3034,7 +3034,8 @@ static int feed_parse(const uint8_t *p, size_t len, uint32_t proto, tsdb_feed_op
     uint32_t nvol = h[1], nids = h[2], nsel = h[3], ncur = h[4];
     uint16_t slot_len = (uint16_t)(h[5] & 0xffffu);
     uint16_t h5_hi = (uint16_t)(h[5] >> 16);
-    if ((h[0] & ~(uint32_t)TSDB_FEED_FROM_OLDEST) || h5_hi || (slot_len && (proto < 19 || slot_len > TSDB_FEED_SLOT_NAME_MAX)) ||
+    uint32_t allowed_flags = (uint32_t)TSDB_FEED_FROM_OLDEST | (proto >= 19 ? (uint32_t)TSDB_FEED_REPLICA_OK : 0u);
+    if ((h[0] & ~allowed_flags) || h5_hi || (slot_len && (proto < 19 || slot_len > TSDB_FEED_SLOT_NAME_MAX)) ||
         nvol > TSDB_VOL_ANY || ncur > TSDB_VOL_ANY || nids > TSDB_FEED_MAX_IDS || nsel > TSDB_FEED_MAX_SELECTORS)
         return TSDB_ERR_INVALID;
     size_t at = TSDB_FEED_WIRE_HEADER, cur_at = at, ids_at = cur_at + (size_t)ncur * TSDB_FEED_WIRE_CURSOR,
@@ -3200,6 +3201,86 @@ static bool feed_send_pos(conn *c, obatch *ob, uint32_t id, tsdb_feed *f, feed_p
     return true;
 }
 
+static const struct cluster_copy *route_copy(void);
+
+/* H2: true when this server is permitted to serve change-feed traffic for volume `v`.
+ * Without `replica_ok`: only the volume leader (`cvol_lead`).
+ * With `replica_ok`: the leader, or a local replica in the ISR (`OWNER`/`STANDBY`) holding a valid cluster lease. */
+static bool feed_vol_ok_here(uint32_t v, bool replica_ok)
+{
+    if (v == 0 || !cvol_active())
+        return true;
+    uint64_t ep = 0;
+    if (cvol_lead(v, &ep))
+        return true;
+    if (!replica_ok)
+        return false;
+    if (tsdb_cvol_role(db, v) != CVOL_REPLICA)
+        return false;
+    if (!cluster_lease_valid())
+        return false;
+    const struct cluster_copy *cp = route_copy();
+    const struct cluster_copy_vol *cv = cp ? cluster_copy_vol(cp, v) : NULL;
+    if (!cv)
+        return false;
+    int role = cluster_copy_role(cv, cp->self);
+    return role == TSDB_ROLE_OWNER || role == TSDB_ROLE_STANDBY;
+}
+
+/* H2: when a slot lookup misses locally on a cluster member, route to any cluster volume not hosted on this node
+ * (D-S8: we cannot know whether the slot lives there, so never answer terminal NOTFOUND/DENIED). When all cluster
+ * volumes are hosted locally and there is a single volume not eligible here (e.g. lagging follower), route to it. */
+static int feed_route_slot_missing(conn *c, bool replica_ok)
+{
+    const struct cluster_copy *cp = route_copy();
+    if (!cp || cp->nvolumes == 0)
+        return 0;
+    for (uint32_t i = 0; i < cp->nvolumes; i++) {
+        uint32_t v = cp->volumes[i].number;
+        if (v > 0 && v < TSDB_VOL_ANY && tsdb_cvol_role(db, v) == CVOL_NONE && !feed_vol_ok_here(v, replica_ok)) {
+            unav_vol = (uint16_t)v;
+            return route_fill(c, (uint16_t)v);
+        }
+    }
+    if (cp->nvolumes == 1) {
+        uint32_t v = cp->volumes[0].number;
+        if (v > 0 && v < TSDB_VOL_ANY && !feed_vol_ok_here(v, replica_ok)) {
+            unav_vol = (uint16_t)v;
+            return route_fill(c, (uint16_t)v);
+        }
+    }
+    return 0;
+}
+
+/* H2: check every cluster volume currently in an active feed stream; returns false with `*bad_vol` set if this node
+ * is no longer eligible (demoted leader, evicted from ISR, or lost cluster lease). */
+static bool feed_stream_cluster_ok(tsdb_feed *f, bool replica_ok, uint32_t *bad_vol)
+{
+    if (!cvol_active())
+        return true;
+    tsdb_feed_cursor stack_cur[16];
+    size_t n = tsdb_feed_position(f, stack_cur, 16);
+    tsdb_feed_cursor *cur = stack_cur;
+    if (n > 16) {
+        cur = malloc(n * sizeof *cur);
+        if (!cur)
+            return true;
+        size_t n2 = tsdb_feed_position(f, cur, n);
+        n = n2 < n ? n2 : n;
+    }
+    bool ok = true;
+    for (size_t i = 0; i < n; i++) {
+        if (cur[i].volume > 0 && !feed_vol_ok_here(cur[i].volume, replica_ok)) {
+            *bad_vol = cur[i].volume;
+            ok = false;
+            break;
+        }
+    }
+    if (cur != stack_cur)
+        free(cur);
+    return ok;
+}
+
 /* Verify whether conn `c` may use durable slot `name` (subscribe/advance: owner or superuser; drop: owner, tenant admin,
  * or superuser). Uses O(slots) root lookup instead of scanning all volumes, and returns DENIED (never NOTFOUND) to
  * callers who are not authorized to administer `name` so slot existence is not leaked. */
@@ -3236,6 +3317,76 @@ static void handle_feed(conn *c, req *r)
     int rc = proto < 18 ? TSDB_ERR_INVALID : feed_parse(r->payload, r->len, proto, &o, &sels, &text, slot_name);
     if (rc == 0 && !named)
         rc = TSDB_ERR_NOMEM;
+    const bool replica_ok = (o.flags & TSDB_FEED_REPLICA_OK) != 0;
+    /* D-S8: cluster routing MUST run before series-ID / slot auth checks so non-owner/non-replica nodes return MOVED
+     * rather than terminal DENIED or NOTFOUND. Validate volume IDs (< TSDB_VOL_ANY) before any uint16_t cast. */
+    if (rc == 0 && cvol_active()) {
+        if (o.nvolumes > 0) {
+            for (size_t i = 0; i < o.nvolumes; i++) {
+                if (o.volumes[i] >= TSDB_VOL_ANY) {
+                    rc = TSDB_ERR_NOTFOUND;
+                    break;
+                }
+                if (o.volumes[i] > 0 && !feed_vol_ok_here(o.volumes[i], replica_ok)) {
+                    unav_vol = (uint16_t)o.volumes[i];
+                    rc = route_fill(c, (uint16_t)o.volumes[i]);
+                    break;
+                }
+            }
+        } else if (o.nids > 0) {
+            for (size_t i = 0; i < o.nids; i++) {
+                tsdb_sid id = o.ids[i];
+                if (id < ((tsdb_sid)1 << 32) || (id >> 48) != 0 || TSDB_SID_VOLUME(id) >= TSDB_VOL_ANY)
+                    continue;
+                uint32_t v = (uint32_t)TSDB_SID_VOLUME(id);
+                if (v > 0 && !feed_vol_ok_here(v, replica_ok)) {
+                    unav_vol = (uint16_t)v;
+                    rc = route_fill(c, (uint16_t)v);
+                    break;
+                }
+            }
+        }
+        if (rc == 0 && o.ncursors > 0) {
+            for (size_t i = 0; i < o.ncursors; i++) {
+                if (o.cursors[i].volume >= TSDB_VOL_ANY) {
+                    rc = TSDB_ERR_NOTFOUND;
+                    break;
+                }
+                if (o.cursors[i].volume > 0 && !feed_vol_ok_here(o.cursors[i].volume, replica_ok)) {
+                    unav_vol = (uint16_t)o.cursors[i].volume;
+                    rc = route_fill(c, (uint16_t)o.cursors[i].volume);
+                    break;
+                }
+            }
+        }
+        if (rc == 0 && slot_name[0]) {
+            fslot_open_info sinfo;
+            int lrc = feedslot_lookup_root(db, slot_name, &sinfo);
+            if (lrc == 0) {
+                for (size_t i = 0; i < sinfo.nvols; i++) {
+                    if (sinfo.vols[i] > 0 && sinfo.vols[i] < TSDB_VOL_ANY &&
+                        !feed_vol_ok_here(sinfo.vols[i], replica_ok)) {
+                        unav_vol = (uint16_t)sinfo.vols[i];
+                        rc = route_fill(c, (uint16_t)sinfo.vols[i]);
+                        break;
+                    }
+                }
+                feedslot_open_info_free(&sinfo);
+            } else if (lrc == TSDB_ERR_NOTFOUND && o.nvolumes == 0 && o.nids == 0) {
+                rc = feed_route_slot_missing(c, replica_ok);
+            }
+        } else if (rc == 0 && o.nvolumes == 0 && o.nids == 0 && !slot_name[0]) {
+            const struct cluster_copy *cp = route_copy();
+            for (uint32_t i = 0; cp && i < cp->nvolumes; i++) {
+                uint32_t v = cp->volumes[i].number;
+                if (v > 0 && v < TSDB_VOL_ANY && !feed_vol_ok_here(v, replica_ok)) {
+                    unav_vol = (uint16_t)v;
+                    rc = route_fill(c, (uint16_t)v);
+                    break;
+                }
+            }
+        }
+    }
     if (rc == 0 && o.nids && !feed_mut("norights"))
         rc = auth_ids(&c->auth, o.ids, o.nids, R_READ);
     if (rc == 0 && slot_name[0])
@@ -3250,6 +3401,7 @@ static void handle_feed(conn *c, req *r)
             o.accept = feed_accept, o.accept_ctx = &rights;
         rc = slot_name[0] ? tsdb_feed_open_slot(db, slot_name, &o, &f) : tsdb_feed_open(db, &o, &f);
     }
+    uint32_t moved_vol = TSDB_VOL_ANY;
     if (rc == 0) {
         metrics_feed_streams(1);
         if (!feed_mut("nopark"))
@@ -3282,6 +3434,10 @@ static void handle_feed(conn *c, req *r)
             }
             if ((rc = feed_login(&rights)) != 0) {
                 atomic_store(&c->auth_end, true);
+                break;
+            }
+            if (cvol_active() && !feed_stream_cluster_ok(f, replica_ok, &moved_vol)) {
+                rc = TSDB_ERR_MOVED;
                 break;
             }
             /* first of all where every volume stands: a client that stores what it gets then has a position of each, also
@@ -3335,6 +3491,8 @@ static void handle_feed(conn *c, req *r)
                 break;
             }
             ps.vol[ev.volume].group = ev.group_last;
+            if (ev.kind == TSDB_FEED_END && ev.status == TSDB_ERR_MOVED && moved_vol == TSDB_VOL_ANY)
+                moved_vol = ev.volume;
             int src = feed_send(c, &ob, r->id, &ev, named);
             if (src <= 0) {
                 gone = src == 0;
@@ -3365,8 +3523,14 @@ static void handle_feed(conn *c, req *r)
     free(named);
     free(ps.cur);
     free(ps.vol);
-    if (!gone)
+    if (!gone) {
+        if (rc == TSDB_ERR_MOVED && cvol_active() && moved_vol != TSDB_VOL_ANY && !rmv.on) {
+            unav_vol = (uint16_t)moved_vol;
+            rc = route_fill(c, moved_vol);
+        }
         frame_put(c, &ob, r->id, rc, NULL, NULL, 0, NULL, 0, NULL, 0);
+        rmv.on = false;
+    }
     ob_flush(&ob);
     free(ob.p);
 }
@@ -3380,7 +3544,7 @@ static void handle_feed_info(conn *c, req *r)
         return;
     }
     uint32_t n = 0;
-    for (size_t v = 0; v < nv; v++) {
+    for (size_t v = cvol_active() ? 1 : 0; v < nv; v++) {
         tsdb_feed_info fi;
         if (tsdb_feed_info_get(db, (uint32_t)v, &fi) != 0)
             continue;
@@ -3441,10 +3605,48 @@ static void handle_feed_advance(conn *c, req *r)
     char name[TSDB_FEED_SLOT_NAME_MAX + 1];
     memcpy(name, p + TSDB_FEED_ADVANCE_HEADER, nlen);
     name[nlen] = 0;
-    int rc = feed_slot_auth_check(c, name, false);
+    const tsdb_feed_cursor *cur = (const tsdb_feed_cursor *)(const void *)(p + TSDB_FEED_ADVANCE_HEADER + npad);
+    int rc = 0;
+    /* D-S8: route cluster volumes before volume-local slot auth checks. */
+    if (cvol_active()) {
+        for (uint32_t i = 0; i < ncur; i++) {
+            if (cur[i].volume >= TSDB_VOL_ANY) {
+                rc = TSDB_ERR_INVALID;
+                break;
+            }
+            uint64_t ep = 0;
+            if (cur[i].volume > 0 && !cvol_lead(cur[i].volume, &ep)) {
+                unav_vol = (uint16_t)cur[i].volume;
+                rc = route_fill(c, (uint16_t)cur[i].volume);
+                break;
+            }
+        }
+    }
+    if (rc == 0)
+        rc = feed_slot_auth_check(c, name, false);
     if (rc == 0) {
-        const tsdb_feed_cursor *cur = (const tsdb_feed_cursor *)(const void *)(p + TSDB_FEED_ADVANCE_HEADER + npad);
-        rc = tsdb_feed_slot_advance(db, name, cur, ncur, flags);
+        int32_t stack_st[16];
+        int32_t *pvs = ncur <= 16 ? stack_st : malloc((size_t)ncur * sizeof *pvs);
+        if (!pvs) {
+            rc = TSDB_ERR_NOMEM;
+        } else {
+            rc = feedslot_db_advance(db, name, cur, ncur, flags, pvs);
+            if (rc == 0) {
+                for (uint32_t i = 0; i < ncur; i++) {
+                    if (pvs[i] != 0) {
+                        rc = pvs[i];
+                        if (rc == TSDB_ERR_READONLY && cvol_active() && cur[i].volume > 0 &&
+                            cur[i].volume < TSDB_VOL_ANY) {
+                            unav_vol = (uint16_t)cur[i].volume;
+                            rc = route_fill(c, (uint16_t)cur[i].volume);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (pvs != stack_st)
+                free(pvs);
+        }
     }
     reply_status(c, r->id, rc);
 }
@@ -3489,6 +3691,57 @@ static void handle_feed_slot_create(conn *c, req *r)
     name[nlen] = 0;
     memcpy(owner, p + TSDB_FEED_SLOT_CREATE_HEADER + nlen, olen);
     owner[olen] = 0;
+    const uint32_t *vols = nvol ? (const uint32_t *)(const void *)(p + TSDB_FEED_SLOT_CREATE_HEADER + str_pad) : NULL;
+    /* D-S8: route cluster volumes before volume-local slot auth/existence checks. */
+    if (cvol_active()) {
+        if (nvol > 0) {
+            for (uint32_t i = 0; i < nvol; i++) {
+                if (vols[i] >= TSDB_VOL_ANY) {
+                    reply_status(c, r->id, TSDB_ERR_INVALID);
+                    return;
+                }
+                uint64_t ep = 0;
+                if (vols[i] > 0 && !cvol_lead(vols[i], &ep)) {
+                    unav_vol = (uint16_t)vols[i];
+                    reply_status(c, r->id, route_fill(c, (uint16_t)vols[i]));
+                    return;
+                }
+            }
+        } else if (flags & TSDB_FEED_SLOT_RESET) {
+            fslot_open_info sinfo;
+            int lrc = feedslot_lookup_root(db, name, &sinfo);
+            if (lrc == 0) {
+                for (size_t i = 0; i < sinfo.nvols; i++) {
+                    uint64_t ep = 0;
+                    if (sinfo.vols[i] > 0 && !cvol_lead(sinfo.vols[i], &ep)) {
+                        uint32_t mv = sinfo.vols[i];
+                        feedslot_open_info_free(&sinfo);
+                        unav_vol = (uint16_t)mv;
+                        reply_status(c, r->id, route_fill(c, mv));
+                        return;
+                    }
+                }
+                feedslot_open_info_free(&sinfo);
+            } else if (lrc == TSDB_ERR_NOTFOUND) {
+                int rrc = feed_route_slot_missing(c, false);
+                if (rrc != 0) {
+                    reply_status(c, r->id, rrc);
+                    return;
+                }
+            }
+        } else if (flags & TSDB_FEED_SLOT_ALL_VOLUMES) {
+            const struct cluster_copy *cp = route_copy();
+            for (uint32_t i = 0; cp && i < cp->nvolumes; i++) {
+                uint32_t v = cp->volumes[i].number;
+                uint64_t ep = 0;
+                if (v > 0 && !cvol_lead(v, &ep)) {
+                    unav_vol = (uint16_t)v;
+                    reply_status(c, r->id, route_fill(c, (uint16_t)v));
+                    return;
+                }
+            }
+        }
+    }
     if (auth_enabled() && !auth_conn_super(&c->auth)) {
         const char *u = auth_username(&c->auth);
         if (!u || !u[0]) {
@@ -3513,7 +3766,6 @@ static void handle_feed_slot_create(conn *c, req *r)
             }
         }
     }
-    const uint32_t *vols = nvol ? (const uint32_t *)(const void *)(p + TSDB_FEED_SLOT_CREATE_HEADER + str_pad) : NULL;
     tsdb_feed_slot_spec sp = {
         .name = name,
         .owner = owner[0] ? owner : NULL,
@@ -3573,7 +3825,27 @@ static void handle_feed_slot_drop(conn *c, req *r)
     char name[TSDB_FEED_SLOT_NAME_MAX + 1];
     memcpy(name, p + TSDB_FEED_SLOT_DROP_HEADER, nlen);
     name[nlen] = 0;
-    int rc = feed_slot_auth_check(c, name, true);
+    int rc = 0;
+    /* D-S8: route cluster volumes before volume-local slot auth checks. */
+    if (cvol_active()) {
+        fslot_open_info sinfo;
+        int lrc = feedslot_lookup_root(db, name, &sinfo);
+        if (lrc == 0) {
+            for (size_t i = 0; i < sinfo.nvols; i++) {
+                uint64_t ep = 0;
+                if (sinfo.vols[i] > 0 && !cvol_lead(sinfo.vols[i], &ep)) {
+                    unav_vol = (uint16_t)sinfo.vols[i];
+                    rc = route_fill(c, sinfo.vols[i]);
+                    break;
+                }
+            }
+            feedslot_open_info_free(&sinfo);
+        } else if (lrc == TSDB_ERR_NOTFOUND) {
+            rc = feed_route_slot_missing(c, false);
+        }
+    }
+    if (rc == 0)
+        rc = feed_slot_auth_check(c, name, true);
     if (rc == 0)
         rc = tsdb_feed_slot_drop(db, name);
     reply_status(c, r->id, rc);

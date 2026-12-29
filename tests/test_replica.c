@@ -45,6 +45,7 @@
 #include "ecapply.h"
 #include "eccold.h"
 #include "feed.h"
+#include "feedslot.h"
 #include "ppos.h"
 
 #include <dirent.h>
@@ -2326,15 +2327,19 @@ static void case_feed_refused(void)
     o.merge_threads = 0;
     o.create_volumes = 0;
     eng *db;
-    /* the engine's own open: a feed is refused where META says requires=replica, so the feed comes first and the word
-     * after it, which leaves the feed the one reason for the replica open to refuse */
+    /* H2: a replica whose META has requires=feed,replica opens with the change feed enabled. */
     CHECK_EQ((eng_open)(dir, &o, &db), 0);
     if (!db)
         return;
     CHECK_EQ(eng_feed_enable(db, NULL), 0);
     eng_close(db);
     mark_replica(dir);
-    CHECK_EQ(open_replica(dir, 0, &db), TSDB_ERR_INVALID);
+    db = NULL;
+    CHECK_EQ(open_replica(dir, 0, &db), 0);
+    if (db) {
+        CHECK(atomic_load(&db->feed_on));
+        eng_close(db);
+    }
 }
 
 /* P: power lost at every step of a replica that appends, syncs, closes and reopens (a process kill), and cuts: what it
@@ -12415,6 +12420,329 @@ static void case_disk_log_end(void)
     printf("  replica_disk_log_end: intact, corrupt-FNO, unsure-REPL, floor-mismatch, FNO>WAL, and damaged-WAL checks ok\n");
 }
 
+static bool dir_has_prefix(const char *dir, const char *pfx)
+{
+    DIR *d = opendir(dir);
+    if (!d)
+        return false;
+    size_t pl = strlen(pfx);
+    bool found = false;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (strncmp(e->d_name, pfx, pl) == 0) {
+            found = true;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+/* H2: replicated cluster change feed — commit-point delivery gate, MK_COMMIT insert/delete/replace with keep_ files,
+ * MK_FEED_SLOT crash durability on replicas (MUST-FIX #1), snapshot preservation of FEED+FEEDSLOTS (MUST-FIX #2),
+ * leader_links_sweep keep_ preservation for lagging replicas (MUST-FIX #3), and M4 ISR-min free-space invalidation. */
+static void case_h2_feed(void)
+{
+    xport x;
+    char ld[PATH_MAX], rd[PATH_MAX];
+    memset(&x, 0, sizeof x);
+    fresh(ld, "h2feed");
+    snprintf(x.ldir, sizeof x.ldir, "%s", ld);
+    snprintf(rd, sizeof rd, "%s_r", ld);
+    sh("rm -rf '%s' && cp -a '%s' '%s'", rd, ld, rd);
+
+    const uint8_t vuuid[16] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+                               0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01};
+    const uint8_t cuuid[16] = {0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8,
+                               0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd0};
+    uint64_t want_fid = feed_cluster_id_from_uuid(vuuid);
+    CHECK(want_fid != 0);
+    feed_opts custom_fo = {.retention_s = 7200, .max_bytes = 128ull << 20, .min_free_pct = 15};
+    for (int side = 0; side < 2; side++) {
+        int dfd = open(side == 0 ? ld : rd, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        CHECK(dfd >= 0);
+        feed_cfg cfg;
+        feed_cfg_defaults(&cfg, &custom_fo);
+        cfg.feed_id = want_fid;
+        cfg.seeded = 1;
+        feed_dir fdir = {dfd, NULL, true};
+        CHECK_EQ(feed_dir_enable_cluster(&fdir, &cfg, 0), 0);
+        close(dfd);
+    }
+
+    CHECK_EQ(open_replica(rd, 0, &x.rep), 0);
+    xp_open_leader(&x);
+    CHECK(atomic_load(&x.ld->feed_on));
+    CHECK(atomic_load(&x.rep->feed_on));
+    CHECK_EQ(x.ld->feed.feed_id, want_fid);
+    CHECK_EQ(x.rep->feed.feed_id, want_fid);
+
+    /* 1. Real commit-point delivery gate: uncommitted leader rows MUST NOT advance eng_feed_deliverable_fno. */
+    xp_rows(&x, 0, 0, 10, 100.0f);
+    xp_step(&x, "h2feed: initial");
+    uint64_t c0 = eng_feed_deliverable_fno(x.ld);
+    CHECK(c0 >= 10);
+    x.manual = true;
+    int64_t gts[2] = {T0 + 1000LL * 900, T0 + 1000LL * 901};
+    float gvs[2] = {7.0f, 8.0f};
+    /* Direct WAL append via leader without calling eng_leader_commit yet: wait must stay gated. */
+    mk gmk = {.type = MK_NOW, .span = 1, .u.now.now_ms = T0 + 100000};
+    uint64_t gfno = 0, glast = 0;
+    CHECK_EQ(wal_markers_mk_at(x.ld, &gmk, 1, &gfno, &glast, NULL, NULL), 0);
+    CHECK(glast > c0);
+    CHECK_EQ(eng_feed_deliverable_fno(x.ld), c0); /* gated at commit point! */
+    eng_leader_commit(x.ld, glast);
+    CHECK_EQ(eng_feed_deliverable_fno(x.ld), glast); /* released once committed! */
+    x.manual = false;
+    xp_step(&x, "h2feed: gate sync");
+    (void)gts;
+    (void)gvs;
+
+    /* 2. Direct commit (large insert -> MK_COMMIT), delete_range, replace_range create keep_ files on leader & replica. */
+    xp_rows(&x, 0, 10, 60, 200.0f);
+    uint64_t keep_fno = x.ld->nlf ? x.ld->lf[x.ld->nlf - 1].fno : 0;
+    char keep_part[128] = {0};
+    snprintf(keep_part, sizeof keep_part, "%s", x.held_name);
+    CHECK(keep_fno > 0 && keep_part[0] != '\0');
+    xp_step(&x, "h2feed: bulk");
+    CHECK_EQ(eng_delete_range(x.ld, 0, T0 + 1000LL * 15, T0 + 1000LL * 25), 0);
+    xp_step(&x, "h2feed: delete");
+    int64_t rts[4] = {T0 + 1000LL * 30, T0 + 1000LL * 31, T0 + 1000LL * 32, T0 + 1000LL * 33};
+    float rvs[4] = {-1.0f, -2.0f, -3.0f, -4.0f};
+    CHECK_EQ(eng_replace_range(x.ld, TSDB_FLOAT32, 0, T0 + 1000LL * 30, T0 + 1000LL * 36, rts, rvs, 4), 0);
+    xp_step(&x, "h2feed: replace");
+    CHECK_EQ(eng_feed_deliverable_fno(x.rep), eng_feed_deliverable_fno(x.ld));
+    CHECK(dir_has_prefix(ld, "keep_"));
+    CHECK(dir_has_prefix(rd, "keep_"));
+    /* SHOULD-FIX #3: live replica apply advances feed_data_fno; MK_NOW on leader does not. */
+    uint64_t rep_dfno = atomic_load_explicit(&x.rep->feed_data_fno, memory_order_acquire);
+    CHECK(rep_dfno >= c0);
+    uint64_t ld_dfno_before = atomic_load_explicit(&x.ld->feed_data_fno, memory_order_acquire);
+    mk now_mk = {.type = MK_NOW, .span = 1, .u.now = {.now_ms = T0 + 1000000LL}};
+    uint64_t nfno = 0, nlast = 0;
+    CHECK_EQ(wal_markers_mk_at(x.ld, &now_mk, 1, &nfno, &nlast, NULL, NULL), 0);
+    CHECK_EQ(eng_leader_wait(x.ld, nlast ? nlast : nfno, true), 0);
+    CHECK_EQ(atomic_load_explicit(&x.ld->feed_data_fno, memory_order_acquire), ld_dfno_before);
+    xp_step(&x, "h2feed: now marker");
+    CHECK_EQ(atomic_load_explicit(&x.rep->feed_data_fno, memory_order_acquire), rep_dfno);
+
+    /* 3. MUST-FIX #1: MK_FEED_SLOT replicates to replica and survives crash before FEEDSLOTS checkpoint. */
+    mk sm = {.type = MK_FEED_SLOT, .span = 1};
+    sm.u.fslot = (mk_feed_slot){
+        .op = MK_FSLOT_CREATE,
+        .name_len = 6,
+        .slot_id = 7,
+        .event = c0,
+        .max_age_s = 3600,
+        .max_bytes = 1ull << 24,
+        .feed_id = want_fid,
+        .name = "h2slot",
+    };
+    uint64_t sfno = 0, slast = 0;
+    CHECK_EQ(wal_markers_mk_at(x.ld, &sm, 1, &sfno, &slast, NULL, NULL), 0);
+    CHECK_EQ(eng_leader_wait(x.ld, slast ? slast : sfno, true), 0);
+    CHECK_EQ(feedslot_apply_marker(x.ld, sfno, &sm.u.fslot), 0);
+    xp_step(&x, "h2feed: slot create");
+    uint64_t rfid = 0, rev = 0;
+    uint32_t rchk = 0;
+    uint8_t rst = 0, rinv = 0;
+    CHECK_EQ(feedslot_lookup_vol(x.rep, "h2slot", 7, &rfid, &rev, &rchk, &rst, &rinv), 0);
+    CHECK_EQ(rfid, want_fid);
+    CHECK_EQ(rev, c0);
+    CHECK_EQ(rst, TSDB_FEED_SLOT_ACTIVE);
+    /* Force a segment rotation + flush + retirement on replica, then simulate crash before FEEDSLOTS checkpoint. */
+    xp_rows(&x, 0, 100, 5, 300.0f);
+    xp_step(&x, "h2feed: post-slot");
+    uint64_t rep_fl = eng_feed_deliverable_fno(x.rep);
+    replica_floor_saved(x.rep, rep_fl);
+    CHECK_EQ(eng_flush(x.rep), 0);
+    pthread_mutex_lock(&x.rep->feed_lock);
+    if (x.rep->fslots_tbl)
+        x.rep->fslots_tbl->dirty = false; /* skip fslots_close checkpoint to simulate SIGKILL before cleaner runs */
+    pthread_mutex_unlock(&x.rep->feed_lock);
+    xp_reopen(&x, rd, rep_fl);
+    rfid = rev = 0;
+    rst = 99;
+    CHECK_EQ(feedslot_lookup_vol(x.rep, "h2slot", 7, &rfid, &rev, &rchk, &rst, &rinv), 0);
+    CHECK_EQ(rfid, want_fid);
+    CHECK_EQ(rev, c0);
+    CHECK_EQ(rst, TSDB_FEED_SLOT_ACTIVE);
+
+    /* 4. MUST-FIX #2: snap_make + snap_install preserves leader FEED config and FEEDSLOTS slot table. */
+    struct snap_info si;
+    memset(&si, 0, sizeof si);
+    CHECK_EQ(snap_make(x.ld, "snap_h2", &si), 0);
+    char sroot[PATH_MAX], sdst[PATH_MAX + 32];
+    snprintf(sroot, sizeof sroot, "%s/h2snap_root", S);
+    snprintf(sdst, sizeof sdst, "%s/v0.snap", sroot);
+    sh("rm -rf '%s' && mkdir -p '%s' && cp -a '%s' '%s'", sroot, sroot, si.path, sdst);
+    struct snap_ident sid = {.node = 2, .incarnation = 1, .rid = 42};
+    memcpy(sid.volume_uuid, vuuid, 16);
+    memcpy(sid.cluster_uuid, cuuid, 16);
+    CHECK_EQ(snap_install(sroot, 0, sdst, &sid, NULL), 0);
+    char svdir[PATH_MAX + 32];
+    snprintf(svdir, sizeof svdir, "%s/v0", sroot);
+    eng *srep = NULL;
+    meta_cluster_open_allow(true);
+    CHECK_EQ(open_replica(svdir, si.p, &srep), 0);
+    meta_cluster_open_allow(false);
+    if (srep) {
+        CHECK(atomic_load(&srep->feed_on));
+        CHECK_EQ(srep->feed.feed_id, want_fid);
+        CHECK_EQ(srep->feed.retention_s, 7200u);
+        CHECK_EQ(srep->feed.max_bytes, (uint64_t)(128ull << 20));
+        CHECK_EQ(srep->feed.min_free_pct, 15u);
+        uint64_t sf2 = 0, sev2 = 0;
+        uint32_t schk2 = 0;
+        uint8_t sst2 = 99, sinv2 = 0;
+        CHECK_EQ(feedslot_lookup_vol(srep, "h2slot", 7, &sf2, &sev2, &schk2, &sst2, &sinv2), 0);
+        CHECK_EQ(sf2, want_fid);
+        CHECK_EQ(sev2, c0);
+        CHECK_EQ(sst2, TSDB_FEED_SLOT_ACTIVE);
+        /* SHOULD-FIX #1: pre-cut slot (c0 < floor_event) must not pin post-snapshot fwal_ trimming on replica. */
+        CHECK(srep->feed_floor_event >= si.p && si.p > c0);
+        CHECK_EQ(feedslot_min_hold_fno(srep), UINT64_MAX);
+        eng_close(srep);
+    }
+    snap_release(si.path);
+
+    /* 5. MUST-FIX #3: leader_links_sweep with feed_on && nlk > 0 still records keep_ files for eng_leader_file_open. */
+    /* Simulate a freshly promoted leader with kept WAL segments (nlk > 0) sweeping its directory. */
+    pthread_mutex_lock(&x.ld->lead_mu);
+    x.ld->nlf = 0;
+    pthread_mutex_unlock(&x.ld->lead_mu);
+    if (x.ld->nlk == 0) {
+        x.ld->lk = calloc(1, sizeof *x.ld->lk);
+        x.ld->nlk = x.ld->caplk = 1;
+        x.ld->lk[0].seq = 1;
+        x.ld->lk[0].fno_end = UINT64_MAX;
+    }
+    leader_links_sweep(x.ld, false);
+    int kfd = eng_leader_file_open(x.ld, keep_fno, keep_part);
+    CHECK(kfd >= 0);
+    if (kfd >= 0)
+        close(kfd);
+
+    /* 6. M4 ISR-min free space pressure triggers slot invalidation on leader cleaner pass. */
+    CHECK_EQ(eng_flush(x.ld), 0);
+    xp_rows(&x, 0, 120, 5, 400.0f);
+    xp_step(&x, "h2feed: flush1");
+    CHECK_EQ(eng_flush(x.ld), 0);
+    xp_rows(&x, 0, 130, 5, 500.0f);
+    xp_step(&x, "h2feed: flush2");
+    CHECK_EQ(eng_flush(x.ld), 0);
+    eng_leader_keep(x.ld, eng_feed_deliverable_fno(x.ld));
+    eng_feed_set_isr_free_pct(x.ld, 0);
+    feed_cleaner_wake(x.ld);
+    uint8_t lst = TSDB_FEED_SLOT_ACTIVE, linv = 0;
+    for (int t = 0; t < 100 && lst != TSDB_FEED_SLOT_INVALID; t++) {
+        usleep(20000);
+        feedslot_lookup_vol(x.ld, "h2slot", 7, NULL, NULL, NULL, &lst, &linv);
+    }
+    CHECK_EQ(lst, TSDB_FEED_SLOT_INVALID);
+    CHECK_EQ(linv, TSDB_FEED_SLOT_INV_FREE);
+    eng_feed_set_isr_free_pct(x.ld, 100);
+
+    /* 7. Round 2 MUST-FIX #1: feed_marker_links unlinks MK_COLD keep_ files for both .ec and .part entries. */
+    {
+        uint8_t cfiles[512], cobjs[128];
+        size_t cflen = 0, colen = 0;
+        const char *ec_nm = "p1_0_1_0.ec";
+        const char *yp_nm = "p1_2_2_0.part";
+        uint8_t oid1[MK_OID] = {1};
+        uint8_t rec1[4] = {1, 2, 3, 4};
+        colen += mk_cold_obj_put(cobjs + colen, oid1, rec1, sizeof rec1);
+        mk_file f1 = {.name = ec_nm, .name_len = (uint32_t)strlen(ec_nm), .size = 64, .kind = MK_FILE_EC};
+        mk_file f2 = {.name = yp_nm, .name_len = (uint32_t)strlen(yp_nm), .size = 64, .kind = MK_FILE_Y};
+        cflen += mk_file_put(cfiles + cflen, &f1);
+        cflen += mk_file_put(cfiles + cflen, &f2);
+        mk cm = {.type = MK_COLD, .span = 1};
+        cm.u.cold = (mk_cold){.z = 1, .flush_through = 1, .stripe_version = 1, .key = 1,
+                              .nobjs = 1, .nfiles = 2, .objs = cobjs, .objs_len = colen,
+                              .files = cfiles, .files_len = cflen};
+        uint8_t *enc = NULL;
+        size_t enclen = 0;
+        CHECK_EQ(mk_encode(&cm, &enc, &enclen), 0);
+        uint64_t cold_fno = 7777;
+        char kp1[64], kp2[64];
+        replica_keep_path(kp1, sizeof kp1, cold_fno, replica_stage_key(ec_nm));
+        replica_keep_path(kp2, sizeof kp2, cold_fno, replica_stage_key(yp_nm));
+        int fd1 = openat(x.ld->dirfd, kp1, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        int fd2 = openat(x.ld->dirfd, kp2, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        CHECK(fd1 >= 0 && fd2 >= 0);
+        if (fd1 >= 0) {
+            CHECK_EQ(write(fd1, "ecdata", 6), 6);
+            close(fd1);
+        }
+        if (fd2 >= 0) {
+            CHECK_EQ(write(fd2, "ypdata", 6), 6);
+            close(fd2);
+        }
+        uint64_t freed = feed_marker_links(x.ld, cold_fno, enc, enclen, true);
+        CHECK_EQ(freed, 12u);
+        struct stat st;
+        CHECK(fstatat(x.ld->dirfd, kp1, &st, 0) != 0 && errno == ENOENT);
+        CHECK(fstatat(x.ld->dirfd, kp2, &st, 0) != 0 && errno == ENOENT);
+        free(enc);
+    }
+
+    /* 8. Round 2 MUST-FIX #4: marker-only (MK_COMMIT) cluster leader segment rotates via wal_seal_markers(). */
+    CHECK_EQ(eng_flush(x.ld), 0);
+    uint64_t seq_before = x.ld->wal_seq;
+    CHECK_EQ(eng_delete_range(x.ld, 0, T0 + 1000LL * 5, T0 + 1000LL * 8), 0);
+    xp_step(&x, "h2feed: marker-only commit");
+    CHECK_EQ(x.ld->active->rows, 0u);
+    CHECK_EQ(wal_seal_markers(x.ld), 0);
+    CHECK(x.ld->wal_seq > seq_before);
+    CHECK(x.ld->wal_flushed >= seq_before);
+
+    /* 9. Round 3 MUST-FIX #1: feed_slot_pin keeps an unapplied committed MK_FEED_SLOT marker replayable in snapshots. */
+    {
+        mk pin_m = {.type = MK_FEED_SLOT, .span = 1};
+        pin_m.u.fslot = (mk_feed_slot){
+            .op = MK_FSLOT_CREATE,
+            .name_len = 7,
+            .slot_id = 99,
+            .event = c0,
+            .max_age_s = 3600,
+            .max_bytes = 1ull << 24,
+            .feed_id = want_fid,
+            .name = "pinslot",
+        };
+        uint64_t pfno = 0, plast = 0;
+        CHECK_EQ(wal_markers_mk_at(x.ld, &pin_m, 1, &pfno, &plast, NULL, NULL), 0);
+        /* Pin BEFORE lead_commit advances, and intentionally do NOT apply to x.ld->fslots_tbl yet! */
+        atomic_store_explicit(&x.ld->feed_slot_pin, pfno, memory_order_release);
+        CHECK_EQ(eng_leader_wait(x.ld, plast ? plast : pfno, true), 0);
+        struct snap_info psi;
+        memset(&psi, 0, sizeof psi);
+        CHECK_EQ(snap_make(x.ld, "snap_pin_h2", &psi), 0);
+        atomic_store_explicit(&x.ld->feed_slot_pin, 0, memory_order_release);
+        char proot[PATH_MAX], pdst[PATH_MAX + 32], pvdir[PATH_MAX + 32];
+        snprintf(proot, sizeof proot, "%s/h2pinsnap_root", S);
+        snprintf(pdst, sizeof pdst, "%s/v0.snap", proot);
+        sh("rm -rf '%s' && mkdir -p '%s' && cp -a '%s' '%s'", proot, proot, psi.path, pdst);
+        CHECK_EQ(snap_install(proot, 0, pdst, &sid, NULL), 0);
+        snprintf(pvdir, sizeof pvdir, "%s/v0", proot);
+        eng *prep = NULL;
+        meta_cluster_open_allow(true);
+        CHECK_EQ(open_replica(pvdir, psi.p, &prep), 0);
+        meta_cluster_open_allow(false);
+        if (prep) {
+            uint64_t pfid = 0, pev = 0;
+            uint32_t pchk = 0;
+            uint8_t pst = 99, pinv = 0;
+            CHECK_EQ(feedslot_lookup_vol(prep, "pinslot", 99, &pfid, &pev, &pchk, &pst, &pinv), 0);
+            CHECK_EQ(pfid, want_fid);
+            CHECK_EQ(pst, TSDB_FEED_SLOT_ACTIVE);
+            eng_close(prep);
+        }
+        snap_release(psi.path);
+    }
+
+    xp_stop(&x);
+    printf("  h2feed: commit gate, keep_ files, replica slot crash recovery, snapshot slots, sweep keep_, M4, MK_COLD cleanup, and leader marker seal ok\n");
+}
+
 int main(int argc, char **argv)
 {
     int a = 1;
@@ -12660,6 +12988,7 @@ int main(int argc, char **argv)
             case_promote(v);
         case_promote_crash();
         case_unlink_kept();
+        case_h2_feed();
         printf("test_replica: %s\n", failures ? "FAILED" : "ok");
         return failures != 0;
     }
@@ -12813,6 +13142,7 @@ int main(int argc, char **argv)
     case_drop_crash_points();
     case_promote_crash();
     case_unlink_kept();
+    case_h2_feed();
     if (getenv("TEST_REPLICA_PROMOTE_ONLY")) { /* the quick run while working on promotion */
         sh("rm -rf '%s'", S);
         printf("test_replica: promote only: %s\n", failures ? "FAILED" : "ok");

@@ -1904,7 +1904,7 @@ int tsdb_feed_info_get(tsdb *t, uint32_t volume, tsdb_feed_info *out)
         out->min_free_pct = e->feed.min_free_pct;
         out->max_bytes = e->feed.max_bytes;
         out->floor_event = e->feed_floor_event;
-        out->last_event = MAX(atomic_load(&e->wal_durable), out->floor_event);
+        out->last_event = MAX(eng_feed_deliverable_fno(e), out->floor_event);
         /* a writer answers from the cleaner's index: the directory may be on a storage that is down */
         const bool scan = e->opt.read_only || e->opt.follow;
         for (size_t i = 0; i < e->nfidx && !scan; i++)
@@ -1933,6 +1933,7 @@ eng *feed_volume_ref(tsdb *t, uint32_t volume)
     return e;
 }
 void feed_volume_unref(eng **e) { eng_unref(e); }
+bool feed_db_is_cluster(tsdb *t) { return t && t->cluster; }
 
 int tsdb_volume_add_dir(const char *dir, const char *path, uint32_t *index)
 {
@@ -6533,7 +6534,7 @@ int tsdb_cvol_open(tsdb *t, uint32_t number, const char *dir, bool replica, uint
     if (replica) {
         rc = eng_open_replica(dir, &o, floor, &e);
     } else {
-        eng_set_open_feed_want(0, NULL); /* a cluster volume has no feed (design-cluster.md 5.3) */
+        eng_set_open_feed_want(-1, NULL); /* H2: cluster volume opens its feed iff its own META+FEED enable it */
         rc = eng_open_sched(dir, &o, t->sched, &e);
     }
     eng_set_open_cvol_num_want(0);

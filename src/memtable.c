@@ -1805,7 +1805,7 @@ static int wal_markers_locked(eng *db, const wal_mrec *r, size_t n, uint64_t *fn
             if (r[i].body_len)
                 memcpy(h + WAL_HDR + WAL_MARKER_HDR, r[i].body, r[i].body_len);
             db->fno_next += r[i].span;
-            if (r[i].type != MK_FEED_SLOT)
+            if (r[i].type == MK_COMMIT || r[i].type == MK_DROP || r[i].type == MK_RETENTION)
                 atomic_store_explicit(&db->feed_data_fno, db->fno_next - 1, memory_order_release);
             db->wal_len += WAL_HDR + plen;
         }
@@ -2067,8 +2067,10 @@ static void wal_durable_set(eng *db, uint64_t upto)
 {
     atomic_store(&db->wal_durable, upto);
     if (atomic_load_explicit(&db->feed_on, memory_order_relaxed)) {
-        feed_pos_note(db, db->wal_last_seq, db->wal_last_off + db->wal_last_len, upto, false);
-        feed_read_wake();
+        if (!eng_jr(db) && !db->rp)
+            feed_pos_note(db, db->wal_last_seq, db->wal_last_off + db->wal_last_len, upto, false);
+        if (!eng_jr(db))
+            feed_read_wake();
     }
     const struct jr_ops *jr = eng_jr(db);
     if (jr && jr->synced && eng_test_mutant != MUT_LEADER_NO_SYNCED)
@@ -2187,15 +2189,19 @@ static void leader_commit_to(eng *db, uint64_t pos, bool answer)
 {
     pthread_mutex_lock(&db->lead_mu);
     uint64_t cur = atomic_load(&db->lead_commit);
+    bool moved = false;
     if (pos > cur) { /* never back: the core's commit point does not go back either */
         atomic_store(&db->lead_commit, pos);
         cur = pos;
+        moved = true;
     }
     if (answer && pos > atomic_load(&db->lead_ack)) /* after lead_commit: never above it */
         atomic_store(&db->lead_ack, pos);
     lead_now_advance_locked(db, cur);
     pthread_cond_broadcast(&db->lead_cv);
     pthread_mutex_unlock(&db->lead_mu);
+    if (moved && atomic_load(&db->feed_on))
+        feed_read_wake();
 }
 
 void eng_leader_commit(eng *db, uint64_t pos) { leader_commit_to(db, pos, true); }
@@ -2216,6 +2222,8 @@ void eng_leader_depose(eng *db)
     pthread_mutex_lock(&db->lead_mu);
     pthread_cond_broadcast(&db->lead_cv);
     pthread_mutex_unlock(&db->lead_mu);
+    if (atomic_load(&db->feed_on))
+        feed_read_wake();
 }
 
 /* Waits until *point (lead_commit or lead_ack) is at pos or past it */
@@ -2854,7 +2862,7 @@ int (*eng_test_retire_fail)(const char *name); /* test hook: errno to fail the u
  * the engine looks only for wal_ names, so for it the segment is gone either way). A rename never replaces: a
  * name taken is a reused number or files put there by hand, and fails loudly like any failed unlink. ENOENT is the
  * caller's (already gone). */
-static int wal_retire_name(eng *db, uint64_t s, bool feed, const fseg *info)
+int wal_retire_name(eng *db, uint64_t s, bool feed, const fseg *info)
 {
     char name[64], fname[64];
     struct stat st;
@@ -2967,6 +2975,9 @@ static void lk_unlink_upto(eng *db, uint64_t bound)
     uint64_t lpin = atomic_load_explicit(&db->lead_lossy_pin, memory_order_acquire);
     if (lpin && lpin - 1 < bound)
         bound = lpin - 1;
+    uint64_t fpin = atomic_load_explicit(&db->feed_slot_pin, memory_order_acquire);
+    if (fpin && fpin - 1 < bound)
+        bound = fpin - 1;
     if (db->sess) {
         uint64_t pin = sess_tab_min_pin(db->sess);
         if (pin && pin - 1 < bound)
@@ -3052,6 +3063,9 @@ static void leader_unlink_due(eng *db)
     uint64_t lpin = atomic_load_explicit(&db->lead_lossy_pin, memory_order_acquire);
     if (lpin && (!spin || lpin < spin))
         spin = lpin;
+    uint64_t fpin = atomic_load_explicit(&db->feed_slot_pin, memory_order_acquire);
+    if (fpin && (!spin || fpin < spin))
+        spin = fpin;
     if (spin && bound > spin - 1)
         bound = spin - 1;
     uint64_t cap = lk_cap_bound(db, spin);
@@ -3125,6 +3139,9 @@ int eng_leader_keep_excess(eng *db, uint64_t normal_bytes, uint64_t normal_ms, u
         uint64_t lpin = atomic_load_explicit(&db->lead_lossy_pin, memory_order_acquire);
         if (lpin && (!spin || lpin < spin))
             spin = lpin;
+        uint64_t fpin = atomic_load_explicit(&db->feed_slot_pin, memory_order_acquire);
+        if (fpin && (!spin || fpin < spin))
+            spin = fpin;
         for (size_t i = db->nlk; i-- > 0;) {
             sum += db->lk[i].bytes;
             if ((normal_bytes && sum > normal_bytes) ||
@@ -3404,7 +3421,7 @@ int wal_seal_markers(eng *db)
     pthread_mutex_lock(&db->buf_lock);
     bool due = wal_markers_only(db);
     pthread_mutex_unlock(&db->buf_lock);
-    if (rc || !due || db->nflushing || !atomic_load(&db->feed_on) || eng_jr(db) || db->rp) {
+    if (rc || !due || db->nflushing || !atomic_load(&db->feed_on) || db->rp) {
         pthread_mutex_unlock(&db->flush_lock);
         return rc;
     }
@@ -3432,19 +3449,28 @@ int wal_seal_markers(eng *db)
         pthread_mutex_unlock(&db->publish_lock);
     }
     if (m && rc == 0) {
-        pthread_mutex_lock(&db->lock);
-        db->wal_flushed = MAX(db->wal_flushed, m->wal_seq);
-        pthread_mutex_unlock(&db->lock);
-        rc = manifest_publish(db);
+        if (eng_jr(db) && m->fno_end > 1)
+            rc = eng_leader_wait(db, m->fno_end - 1, false);
+        if (rc == 0) {
+            pthread_mutex_lock(&db->lock);
+            db->wal_flushed = MAX(db->wal_flushed, m->wal_seq);
+            pthread_mutex_unlock(&db->lock);
+            rc = manifest_publish(db);
+        }
         if (rc == 0)
             rc = fno_require(db, m->fno_end, m->wal_seq + 1);
-        if (rc == 0)
-            wal_unlink_upto(db, m->wal_seq, m->fno_end, NULL);
+        if (rc == 0) {
+            if (eng_jr(db))
+                leader_flushed(db, m->wal_seq, m->fno_end);
+            else
+                wal_unlink_upto(db, m->wal_seq, m->fno_end, NULL);
+        }
     }
     /* The engine failed with the segment perhaps half written, and a row may have gone into the next one meanwhile: an open
      * takes that for damage (wal_check_order). The memtable stays in the list, as a flush that failed leaves its own, so
-     * that a volume which comes back from its outage writes this segment again too (wal_relog). */
-    if (m && eng_check(db) && eng_test_mutant != MUT_SEAL_FORGET) {
+     * that a volume which comes back from its outage writes this segment again too (wal_relog). On a cluster leader, if
+     * eng_leader_wait failed (e.g., deposed), keep m in flushing just as flush_waiting_collect does. */
+    if (m && (eng_check(db) || (eng_jr(db) && rc != 0)) && eng_test_mutant != MUT_SEAL_FORGET) {
         pthread_mutex_lock(&db->lock);
         pthread_mutex_lock(&db->buf_lock);
         db->flushing[db->nflushing++] = m; /* the list was empty, and flush_lock is held since */
@@ -3700,9 +3726,13 @@ void *flusher_main(void *arg)
             db->lead_now_next = now + (int64_t)now_every;
         flush = flush || idle;
         /* the feed's markers alone never flush: their segment is sealed after a while, or at once when the cleaner is
-         * out of room */
-        bool seal = !lead && !db->rp && atomic_load(&db->feed_on) && wal_markers_only(db) &&
-                    (now - db->active->created_ms >= FEED_SEAL_EVERY * interval || atomic_load(&db->feed_seal_want));
+         * out of room. On a cluster leader, skip periodic rotation for segments holding only internal markers (MK_NOW);
+         * seal periodically when feed-visible markers are present or immediately when feed_seal_want is raised. */
+        bool want_seal = atomic_load(&db->feed_seal_want);
+        bool lead_has_data =
+            !lead || atomic_load_explicit(&db->feed_data_fno, memory_order_acquire) >= db->active->fno_start;
+        bool seal = !db->rp && atomic_load(&db->feed_on) && wal_markers_only(db) &&
+                    ((lead_has_data && now - db->active->created_ms >= FEED_SEAL_EVERY * interval) || want_seal);
         atomic_store(&db->feed_seal_want, false);
         pthread_mutex_unlock(&db->buf_lock);
         if (db->rp && !flush) { /* a replica's memtable of a finished leader segment waits to be written; nflushing is
@@ -4227,7 +4257,7 @@ int wal_open(eng *db, int (*before_replay)(eng *))
         rc = before_replay(db);
     if (rc == 0 && !ro)
         rc = fno_open_floors(db, db->wal_seq);
-    const bool fnote = !ro && atomic_load(&db->feed_on);
+    const bool fnote = !ro && !db->replica_req && atomic_load(&db->feed_on);
     if (rc == 0 && fnote) {
         uint64_t first = db->fno_next;
         for (size_t k = nseg; k-- > 0;)

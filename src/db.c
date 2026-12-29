@@ -1468,6 +1468,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     atomic_init(&db->lossy_gen, 0);
     atomic_init(&db->lossy_finer_seq, 0);
     atomic_init(&db->lead_lossy_pin, 0);
+    atomic_init(&db->feed_slot_pin, 0);
+    atomic_init(&db->feed_isr_free_pct, 100);
     db->fs_fd = -1;
     pthread_cond_init(&db->wal_cv, NULL);
     tsdb_cond_init_mono(&db->merge_cv);
@@ -1620,11 +1622,13 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         atomic_store_explicit(&db->wal_appended, db->fno_next - 1, memory_order_relaxed),
             atomic_store(&db->wal_durable, db->fno_next - 1),
             atomic_store_explicit(&db->feed_data_fno, db->fno_next - 1, memory_order_relaxed);
-    if (!ro && db->wal_enabled && atomic_load(&db->feed_on)) {
-        feed_pos_note(db, db->wal_seq, db->wal_off, db->fno_next - 1, true);
+    if (!ro && (db->wal_enabled || db->rp) && atomic_load(&db->feed_on)) {
+        if (!db->rp)
+            feed_pos_note(db, db->wal_seq, db->wal_off, db->fno_next - 1, true);
         if ((rc = feedslot_replay_tail(db)) != 0)
             goto fail;
-        uint64_t dfno = feedslot_last_data_fno(db, db->fno_next - 1);
+        uint64_t up_to = db->rp ? replica_applied_end(db) : (db->fno_next - 1);
+        uint64_t dfno = feedslot_last_data_fno(db, up_to);
         atomic_store_explicit(&db->feed_data_fno, dfno, memory_order_release);
     }
     if (!ro) {

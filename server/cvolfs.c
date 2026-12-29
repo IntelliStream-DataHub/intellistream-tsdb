@@ -394,6 +394,33 @@ static int make_dir(const char *meta_root, const char *disk_root, const struct c
         if (dfd >= 0)
             close(dfd);
     }
+    if (ok) {
+        int mfd = open(meta_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (mfd >= 0) {
+            feed_cfg rcfg;
+            int frc = feed_cfg_read(mfd, &rcfg);
+            if (frc == 0) {
+                feed_opts fo = {rcfg.retention_s, rcfg.max_bytes, rcfg.min_free_pct};
+                feed_cfg vcfg;
+                feed_cfg_defaults(&vcfg, &fo);
+                vcfg.feed_id = feed_cluster_id_from_uuid(r->uuid);
+                vcfg.seeded = 1;
+                int tfd = open(tmp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (tfd >= 0) {
+                    feed_dir fdir = {tfd, NULL, true};
+                    if (feed_dir_enable_cluster(&fdir, &vcfg, 0) != 0)
+                        ok = 0;
+                    close(tfd);
+                } else {
+                    ok = 0;
+                }
+            } else if (frc != TSDB_ERR_NOTFOUND) {
+                say("volume %" PRIu32 ": cannot read %s/FEED (%s)", r->number, meta_root, tsdb_strerror(frc));
+                ok = 0;
+            }
+            close(mfd);
+        }
+    }
     if (!ok || tsdb_cvol_fno_create(tmp) != 0 || sync_dir(tmp) != 0 || rename(tmp, vdir) != 0 ||
         (cvolfs_test_mutant != CVOLFS_MUT_NODIRSYNC && sync_dir(disk_root) != 0)) {
         say("volume %" PRIu32 ": cannot make %s: %s", r->number, vdir, strerror(errno));

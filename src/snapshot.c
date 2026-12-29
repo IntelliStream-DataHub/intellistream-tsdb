@@ -765,15 +765,18 @@ int snap_make(eng *db, const char *name, struct snap_info *out)
     uint64_t *pp = NULL;
     size_t nparts = 0, nlf = 0, nsegs = 0;
     struct lkfile *lf = NULL;
-    uint8_t *rsb = NULL, *meta = NULL;
-    size_t rsl = 0, metal = 0;
+    uint8_t *rsb = NULL, *meta = NULL, *fs_img = NULL;
+    size_t rsl = 0, metal = 0, fs_img_len = 0;
+    bool snap_feed = false;
+    feed_cfg snap_fcfg;
+    memset(&snap_fcfg, 0, sizeof snap_fcfg);
     seginfo *segs = NULL;
     struct dictlen dl = {0};
     if (rc)
         goto out;
 
     /* ---- the cut (snapshot.c's header): memory only ---- */
-    uint64_t p, done, mem_seq = UINT64_MAX;
+    uint64_t p, done, mem_seq = UINT64_MAX, fspin = 0;
     uint64_t lgen = 0;
     pthread_mutex_lock(&db->flush_lock);
     pthread_mutex_lock(&db->publish_lock);
@@ -808,6 +811,12 @@ int snap_make(eng *db, const char *name, struct snap_info *out)
         rc = leader_rs_image(db, &rsb, &rsl, &done);
     if (rc == 0)
         rc = leader_links_list(db, p, &lf, &nlf);
+    if (rc == 0 && atomic_load(&db->feed_on)) {
+        snap_feed = true;
+        fspin = atomic_load_explicit(&db->feed_slot_pin, memory_order_acquire);
+        uint64_t ckpt_p = (fspin && fspin <= p) ? (fspin - 1) : p;
+        rc = fslots_snapshot_capture(db, p, ckpt_p, &snap_fcfg, &fs_img, &fs_img_len);
+    }
     void (*cut)(eng *, uint64_t, const char (*)[96], size_t) = __atomic_load_n(&snap_test_cut, __ATOMIC_ACQUIRE);
     if (rc == 0 && cut) /* the list the make took: a merge may list its output since (it takes no publish_lock) */
         cut(db, p, snap_mutant == SNAP_MUT_AFTERP ? NULL : (const char(*)[96])parts, nparts);
@@ -844,10 +853,12 @@ int snap_make(eng *db, const char *name, struct snap_info *out)
     if ((rc = list_segs(db, &segs, &nsegs)) != 0)
         goto out;
     hook(db, SNAP_AT_SEGLIST, NULL);
-    uint64_t need_pos = UINT64_MAX; /* the oldest COMMIT above done: its parts may not be listed */
+    uint64_t need_pos = UINT64_MAX; /* the oldest COMMIT above done (or pinned unapplied MK_FEED_SLOT <= p) */
     for (size_t i = 0; i < nlf; i++)
         if (!lf[i].keep && lf[i].fno > done)
             need_pos = MIN(need_pos, lf[i].fno);
+    if (fspin && fspin <= p)
+        need_pos = MIN(need_pos, fspin);
     uint64_t pseq = 0, need_seq = 0;
     for (size_t i = 0; i < nsegs; i++)
         if (segs[i].first && segs[i].first <= p)
@@ -949,6 +960,16 @@ int snap_make(eng *db, const char *name, struct snap_info *out)
         if (rc == 0)
             rc = seal_file(&c, SESS_FILE, SNAP_SESSIONS);
     }
+    if (rc == 0 && snap_feed) {
+        feed_dir fd_snap = {c.sdfd, NULL, false};
+        rc = feed_cfg_write(&fd_snap, &snap_fcfg);
+        if (rc == 0)
+            rc = seal_file(&c, FEED_FILE, SNAP_FEED);
+        if (rc == 0)
+            rc = fslots_snapshot_write_img(c.sdfd, fs_img, fs_img_len);
+        if (rc == 0)
+            rc = seal_file(&c, FEEDSLOTS_FILE, SNAP_FEEDSLOTS);
+    }
     if (rc)
         goto out;
 
@@ -975,6 +996,7 @@ out:
     free(lf);
     free(rsb);
     free(meta);
+    free(fs_img);
     free(segs);
     free(c.f);
     return rc;
@@ -1176,6 +1198,10 @@ static bool kind_name_ok(uint8_t kind, const char *name)
         return !strncmp(name, "keep_", 5);
     case SNAP_SESSIONS:
         return strcmp(name, SESS_FILE) == 0;
+    case SNAP_FEED:
+        return strcmp(name, FEED_FILE) == 0;
+    case SNAP_FEEDSLOTS:
+        return strcmp(name, FEEDSLOTS_FILE) == 0;
     default:
         return true;
     }
@@ -1245,7 +1271,7 @@ int snap_man_read(const char *dir, struct snap_man *m)
             f->ppos = get64(b + o), o += 8;
             ok = strcmp(f->name, ".") && strcmp(f->name, "..") && strncmp(f->name, SNAP_MAN, strlen(SNAP_MAN)) &&
                  !snap_name_reserved(f->name) &&
-                 f->kind >= SNAP_PART && f->kind <= SNAP_SESSIONS && kind_name_ok(f->kind, f->name) &&
+                 f->kind >= SNAP_PART && f->kind <= SNAP_FEEDSLOTS && kind_name_ok(f->kind, f->name) &&
                  (f->ppos == 0 || f->kind == SNAP_PART || f->kind == SNAP_EC) &&
                  (!f->link || (f->link <= i && !m->files[f->link - 1].link && m->files[f->link - 1].size == f->size &&
                                m->files[f->link - 1].xxh64 == f->xxh64));
@@ -1765,13 +1791,17 @@ int snap_install_ex(const char *root, uint32_t number, const char *staged, const
         rc = TSDB_ERR_CORRUPT;
     if (rc == 0)
         rc = inst_verify_files(sdfd, number, &m, staged);
-    bool ec = false;
+    bool ec = false, has_feed = false;
     if (rc == 0) {
         uint8_t *b = NULL;
         size_t len = 0;
-        char req[96];
-        if ((rc = read_file(sdfd, "META", &b, &len)) == 0)
-            ec = line_has(b, len, "requires=", req, sizeof req) && req_has(req, "ec");
+        char req[128];
+        if ((rc = read_file(sdfd, "META", &b, &len)) == 0) {
+            if (line_has(b, len, "requires=", req, sizeof req)) {
+                ec = req_has(req, "ec");
+                has_feed = req_has(req, "feed");
+            }
+        }
         free(b);
         if (rc == TSDB_ERR_NOTFOUND)
             rc = TSDB_ERR_CORRUPT;
@@ -1788,6 +1818,34 @@ int snap_install_ex(const char *root, uint32_t number, const char *staged, const
         rc = inst_meta(sdfd, number, id, staged);
     if (rc == 0)
         rc = fno_create(sdfd, m.p + 1, true);
+    if (rc == 0 && has_feed) {
+        bool have_feed = faccessat(sdfd, FEED_FILE, F_OK, 0) == 0;
+        bool have_slots = faccessat(sdfd, FEEDSLOTS_FILE, F_OK, 0) == 0;
+        if (have_feed && have_slots) {
+            feed_cfg fcfg;
+            fslots fs;
+            rc = feed_cfg_read(sdfd, &fcfg);
+            if (rc == 0)
+                rc = fslots_read(sdfd, &fs);
+            if (rc == TSDB_ERR_NOTFOUND)
+                rc = TSDB_ERR_CORRUPT;
+            if (rc == 0 && fs.floor_event < m.p) {
+                /* Backup restore strips WAL and raises P: reset floor to m.p cleanly instead of keeping stale slots. */
+                feed_dir fdir = {sdfd, NULL, true};
+                rc = feed_dir_enable_cluster(&fdir, &fcfg, m.p);
+            } else if (rc == 0) {
+                rc = meta_require(sdfd, true, META_REQ_FEED | META_REQ_FEEDLOG);
+            }
+        } else {
+            /* Fallback when installing a feed-enabled snapshot from a sender that did not ship FEED/FEEDSLOTS. */
+            feed_cfg fcfg;
+            feed_cfg_defaults(&fcfg, NULL);
+            fcfg.feed_id = feed_cluster_id_from_uuid(id->volume_uuid);
+            fcfg.seeded = 1;
+            feed_dir fdir = {sdfd, NULL, true};
+            rc = feed_dir_enable_cluster(&fdir, &fcfg, m.p);
+        }
+    }
     if (rc == 0 && clock_ms != INT64_MIN)
         rc = ret_clock_write_at(sdfd, clock_ms, clock_flags, true);
     if (rc == 0)

@@ -62,7 +62,7 @@ static uint64_t feed_now_eng(eng *db)
 {
     pthread_mutex_lock(&db->flush_lock);
     pthread_mutex_lock(&db->publish_lock);
-    uint64_t now = atomic_load(&db->wal_durable);
+    uint64_t now = eng_feed_deliverable_fno(db);
     pthread_mutex_unlock(&db->publish_lock);
     pthread_mutex_unlock(&db->flush_lock);
     pthread_mutex_lock(&db->feed_lock);
@@ -505,6 +505,8 @@ static int list_eng_segs(eng *db, uint64_t **out, size_t *nout)
         for (size_t i = 0; rc == 0 && i < db->nwsegs; i++)
             rc = seg_push_u64(&a, &n, &cap, db->wsegs[i].seq);
         pthread_mutex_unlock(&db->wsegs_mu);
+        if (rc == 0 && db->rp)
+            rc = replica_list_segs(db, 0, &a, &n, &cap);
         pthread_mutex_lock(&db->feed_lock);
         for (size_t i = 0; rc == 0 && i < db->nfidx; i++)
             rc = seg_push_u64(&a, &n, &cap, db->fidx[i].seq);
@@ -651,7 +653,7 @@ int feedslot_replay_tail(eng *db)
     if (!db || !atomic_load(&db->feed_on))
         return 0;
     uint64_t ckpt = db->fs_ckpt_fno;
-    uint64_t durable = atomic_load(&db->wal_durable);
+    uint64_t durable = eng_feed_deliverable_fno(db);
     if (durable <= ckpt)
         return 0;
     uint64_t *segs = NULL;
@@ -747,7 +749,7 @@ uint64_t feedslot_last_data_fno(eng *db, uint64_t up_to_fno)
             if (fno > up_to_fno)
                 break;
             uint32_t span = cnt;
-            bool is_slot = false;
+            bool is_data = (kind == WAL_KIND_ROWS || kind == WAL_KIND_COL);
             if (kind == WAL_KIND_MARKER) {
                 uint8_t mh[MK_HDR];
                 if (body < MK_HDR || !pread_full(fd, mh, MK_HDR, (off_t)(off + WAL_HDR)))
@@ -755,7 +757,7 @@ uint64_t feedslot_last_data_fno(eng *db, uint64_t up_to_fno)
                 uint16_t mt = 0;
                 memcpy(&mt, mh, 2);
                 memcpy(&span, mh + 4, 4);
-                is_slot = (mt == MK_FEED_SLOT);
+                is_data = (mt == MK_COMMIT || mt == MK_DROP || mt == MK_RETENTION);
             } else if (kind == WAL_KIND_COL) {
                 uint8_t ch[4];
                 if (body < 4 || !pread_full(fd, ch, 4, (off_t)(off + WAL_HDR)))
@@ -764,7 +766,7 @@ uint64_t feedslot_last_data_fno(eng *db, uint64_t up_to_fno)
             }
             if (span == 0)
                 span = 1;
-            if (!is_slot) {
+            if (is_data) {
                 uint64_t last = fno + span - 1;
                 if (last > up_to_fno)
                     last = up_to_fno;
@@ -873,10 +875,33 @@ int feedslot_read_ro(eng *db, fslot_table *out)
 
 /* --------------------------------------------------------- WAL marker write */
 
+int feedslot_apply_marker(eng *db, uint64_t marker_fno, const mk_feed_slot *fs)
+{
+    if (!db || !fs)
+        return TSDB_ERR_INVALID;
+    pthread_mutex_lock(&db->feed_lock);
+    int rc = 0;
+    if (atomic_load(&db->feed_on)) {
+        fslot_table *t = eng_tbl_ensure_locked(db);
+        rc = t ? fslot_table_apply(t, fs, marker_fno) : TSDB_ERR_NOMEM;
+    }
+    pthread_mutex_unlock(&db->feed_lock);
+    return rc;
+}
+
+static void fslot_pin_note(eng *db, uint64_t fno, void *ctx)
+{
+    (void)ctx;
+    if (eng_jr(db) && fno > 0)
+        atomic_store_explicit(&db->feed_slot_pin, fno, memory_order_release);
+}
+
 /* Serialized per-engine via feed_slot_write_lock so markers are applied to fslots_tbl in strict fno order
- * and a concurrent FEEDSLOTS checkpoint can never claim ckpt_fno past an unapplied marker. */
+ * and a concurrent FEEDSLOTS checkpoint or snapshot can never claim ckpt_fno past an unapplied marker. */
 static int append_slot_marker(eng *db, const mk_feed_slot *fs, uint64_t *fno_out)
 {
+    if (db->rp != NULL)
+        return TSDB_ERR_READONLY;
     mk m;
     memset(&m, 0, sizeof m);
     m.type = MK_FEED_SLOT;
@@ -884,7 +909,9 @@ static int append_slot_marker(eng *db, const mk_feed_slot *fs, uint64_t *fno_out
     m.u.fslot = *fs;
     uint64_t fno = 0, last = 0;
     pthread_mutex_lock(&db->feed_slot_write_lock);
-    int rc = wal_markers_mk_at(db, &m, 1, &fno, &last, NULL, NULL);
+    int rc = wal_markers_mk_at(db, &m, 1, &fno, &last, fslot_pin_note, NULL);
+    if (rc == 0 && eng_jr(db))
+        rc = eng_leader_wait(db, last ? last : fno, true);
     if (rc == 0) {
         pthread_mutex_lock(&db->feed_lock);
         if (!atomic_load(&db->feed_on)) {
@@ -898,6 +925,8 @@ static int append_slot_marker(eng *db, const mk_feed_slot *fs, uint64_t *fno_out
         }
         pthread_mutex_unlock(&db->feed_lock);
     }
+    if (eng_jr(db) && rc != TSDB_ERR_INDETERMINATE)
+        atomic_store_explicit(&db->feed_slot_pin, 0, memory_order_release);
     pthread_mutex_unlock(&db->feed_slot_write_lock);
     if (rc == 0 && fno_out)
         *fno_out = fno;
@@ -908,7 +937,7 @@ static int append_slot_marker(eng *db, const mk_feed_slot *fs, uint64_t *fno_out
 
 void feedslot_flush_due(eng *db, bool force)
 {
-    if (!db || db->opt.read_only || db->opt.follow || !atomic_load(&db->feed_on) || eng_check(db) != 0)
+    if (!db || db->opt.read_only || db->opt.follow || db->rp != NULL || !atomic_load(&db->feed_on) || eng_check(db) != 0)
         return;
     int64_t now = eng_mono_ms();
     int sync_ms = atomic_load_explicit(&feed_slot_sync_ms, memory_order_relaxed);
@@ -981,12 +1010,13 @@ uint64_t feedslot_min_hold_fno(eng *db)
         return best;
     pthread_mutex_lock(&db->feed_lock);
     const fslot_table *t = db->fslots_tbl;
+    uint64_t fl = db->feed_floor_event;
     if (t) {
         for (size_t i = 0; i < t->nslots; i++) {
             const fslot_entry *e = &t->slots[i];
             if (!entry_holds_self(e))
                 continue;
-            if (e->state == TSDB_FEED_SLOT_ACTIVE || e->state == TSDB_FEED_SLOT_RESYNCING)
+            if ((e->state == TSDB_FEED_SLOT_ACTIVE || e->state == TSDB_FEED_SLOT_RESYNCING) && e->event >= fl)
                 if (e->event < best)
                     best = e->event;
         }
@@ -999,7 +1029,7 @@ void feedslot_cleaner_caps(eng *db, const fseg *snap, size_t n, uint64_t total_b
                            uint32_t free_pct_now, uint32_t min_free_pct, uint32_t base_ret_s, uint64_t base_max_bytes,
                            int64_t now_ms)
 {
-    if (!db || db->opt.read_only || !atomic_load(&db->feed_on) || eng_check(db) != 0)
+    if (!db || db->opt.read_only || db->rp != NULL || !atomic_load(&db->feed_on) || eng_check(db) != 0)
         return;
     /* First flush any coalesced advances that are due so cleaner sees up-to-date positions. */
     feedslot_flush_due(db, false);
@@ -1287,9 +1317,9 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
         feed_volume_unref(&root);
         return TSDB_ERR_READONLY;
     }
-    if (!atomic_load(&root->feed_on) || eng_jr(root) || root->rp) {
+    if (root->rp) {
         feed_volume_unref(&root);
-        return TSDB_ERR_INVALID;
+        return TSDB_ERR_READONLY;
     }
 
     bool is_reset = (flags & TSDB_FEED_SLOT_RESET) != 0;
@@ -1308,8 +1338,10 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
     uint32_t *cov = NULL;
     size_t ncov = 0;
     int rc = 0;
+    bool cluster_only = false;
     pthread_mutex_lock(&slot_op_mu);
     uint32_t nvols_db = tsdb_volume_count(db);
+    bool is_cl = feed_db_is_cluster(db);
     if (!is_reset) {
         if (all_vols) {
             cov = malloc((size_t)nvols_db * sizeof *cov);
@@ -1317,8 +1349,24 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
                 rc = TSDB_ERR_NOMEM;
                 goto out;
             }
-            for (uint32_t v = 0; v < nvols_db; v++)
-                cov[ncov++] = v;
+            if (is_cl) {
+                /* H2: cluster mode never puts series or slots in un-replicated node-local volume 0. */
+                for (uint32_t v = 1; v < nvols_db; v++) {
+                    eng *ve = feed_volume_ref(db, v);
+                    if (ve && ve->replica_req)
+                        cov[ncov++] = v;
+                    if (ve)
+                        feed_volume_unref(&ve);
+                }
+                if (ncov == 0) {
+                    rc = TSDB_ERR_INVALID;
+                    goto out;
+                }
+                cluster_only = true;
+            } else {
+                for (uint32_t v = 0; v < nvols_db; v++)
+                    cov[ncov++] = v;
+            }
         } else {
             cov = malloc(spec->nvolumes * sizeof *cov);
             if (!cov) {
@@ -1327,7 +1375,7 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
             }
             for (size_t i = 0; i < spec->nvolumes; i++) {
                 uint32_t v = spec->volumes[i];
-                if (v >= nvols_db) {
+                if (v >= nvols_db || (is_cl && v == 0)) {
                     rc = TSDB_ERR_INVALID;
                     break;
                 }
@@ -1340,12 +1388,34 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
             }
             if (rc)
                 goto out;
+            /* Check if every target volume is a replicated cluster volume (v >= 1, replica_req):
+             * cluster volume slots live directly in each cluster volume's replicated WAL so failover works
+             * without relying on any node's local volume 0 registry. */
+            cluster_only = ncov > 0;
+            for (size_t i = 0; i < ncov && cluster_only; i++) {
+                if (cov[i] == 0) {
+                    cluster_only = false;
+                    break;
+                }
+                eng *ve = feed_volume_ref(db, cov[i]);
+                if (!ve || !ve->replica_req)
+                    cluster_only = false;
+                if (ve)
+                    feed_volume_unref(&ve);
+            }
         }
+    }
+    if (!cluster_only && !is_reset && (!atomic_load(&root->feed_on) || eng_jr(root))) {
+        rc = TSDB_ERR_INVALID;
+        goto out;
     }
 
     pthread_mutex_lock(&root->feed_lock);
     fslot_table *rt = eng_tbl_ensure_locked(root);
-    fslot_entry *ex = rt ? tbl_find(rt, spec->name, nlen) : NULL;
+    fslot_entry *root_collision = (cluster_only && rt) ? tbl_find(rt, spec->name, nlen) : NULL;
+    fslot_entry *ex = (!cluster_only && rt) ? tbl_find(rt, spec->name, nlen) : NULL;
+    if (root_collision)
+        rc = TSDB_ERR_INVALID; /* refuse sharing a slot name between local root 0 and cluster volumes */
     bool existed = ex != NULL;
     uint64_t slot_id = 0;
     uint8_t ex_state = 0;
@@ -1375,19 +1445,184 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
             if (!cov)
                 rc = TSDB_ERR_NOMEM;
         }
-    } else if (!rt) {
+    } else if (!rt && !cluster_only) {
         rc = TSDB_ERR_NOMEM;
     } else if (is_reset) {
+        /* May be a cluster-only slot replicated on v >= 1 (e.g. after failover to a node whose root 0 has no entry). */
         rc = TSDB_ERR_NOTFOUND;
-    } else {
+    } else if (!cluster_only) {
         slot_id = rt->next_id + 1;
     }
     pthread_mutex_unlock(&root->feed_lock);
 
+    if (is_reset && rc == TSDB_ERR_NOTFOUND) {
+        /* Scan cluster volumes for the slot. */
+        uint32_t *ccov = malloc((size_t)(nvols_db ? nvols_db : 1) * sizeof *ccov);
+        if (!ccov) {
+            rc = TSDB_ERR_NOMEM;
+            goto out;
+        }
+        size_t ncc = 0;
+        uint64_t cid = 0;
+        for (uint32_t v = 1; v < nvols_db; v++) {
+            eng *ve = feed_volume_ref(db, v);
+            if (!ve)
+                continue;
+            if (ve->replica_req && atomic_load(&ve->feed_on)) {
+                pthread_mutex_lock(&ve->feed_lock);
+                const fslot_entry *ve_e = tbl_find_const(ve->fslots_tbl, spec->name, nlen);
+                if (ve_e && (cid == 0 || ve_e->slot_id == cid)) {
+                    cid = ve_e->slot_id;
+                    ccov[ncc++] = v;
+                }
+                pthread_mutex_unlock(&ve->feed_lock);
+            }
+            feed_volume_unref(&ve);
+        }
+        if (ncc > 0) {
+            cov = ccov;
+            ncov = ncc;
+            slot_id = cid;
+            cluster_only = true;
+            rc = 0;
+        } else {
+            free(ccov);
+        }
+    }
+
     if (rc != 0)
         goto out;
 
+    if (cluster_only && !is_reset) {
+        /* H2 cluster-only CREATE: check existing replicated slot entries, room, and write MK_FSLOT_CREATE per volume. */
+        size_t vol_extra = FSL_ENT_HDR + nlen + olen;
+        bool any_ex = false, all_ex = true, all_same = true;
+        uint64_t max_next = 0;
+        for (size_t i = 0; i < ncov; i++) {
+            eng *ve = feed_volume_ref(db, cov[i]);
+            if (!ve) {
+                rc = TSDB_ERR_UNAVAILABLE;
+                goto out;
+            }
+            if (ve->rp != NULL) {
+                feed_volume_unref(&ve);
+                rc = TSDB_ERR_READONLY;
+                goto out;
+            }
+            if (!atomic_load(&ve->feed_on)) {
+                feed_volume_unref(&ve);
+                rc = TSDB_ERR_INVALID;
+                goto out;
+            }
+            pthread_mutex_lock(&ve->feed_lock);
+            fslot_table *vt = eng_tbl_ensure_locked(ve);
+            const fslot_entry *ve_e = vt ? tbl_find_const(vt, spec->name, nlen) : NULL;
+            if (vt && vt->next_id > max_next)
+                max_next = vt->next_id;
+            if (ve_e) {
+                any_ex = true;
+                if (slot_id == 0)
+                    slot_id = ve_e->slot_id;
+                bool same = strcmp(ve_e->owner, owner) == 0 && ve_e->max_age_s == age_s && ve_e->max_bytes == max_b;
+                if (!same)
+                    all_same = false;
+            } else {
+                all_ex = false;
+            }
+            pthread_mutex_unlock(&ve->feed_lock);
+            bool has_room = ve_e != NULL || eng_has_slot_room(ve, vol_extra);
+            feed_volume_unref(&ve);
+            if (!has_room) {
+                rc = TSDB_ERR_NOMEM;
+                goto out;
+            }
+        }
+        if (any_ex && !all_same) {
+            rc = TSDB_ERR_INVALID;
+            goto out;
+        }
+        if (all_ex) {
+            for (size_t i = 0; i < ncov && i < cap; i++) {
+                eng *ve = feed_volume_ref(db, cov[i]);
+                if (!ve) {
+                    rc = TSDB_ERR_UNAVAILABLE;
+                    break;
+                }
+                pthread_mutex_lock(&ve->feed_lock);
+                uint64_t fid = ve->feed.feed_id;
+                const fslot_entry *ve_e = tbl_find_const(ve->fslots_tbl, spec->name, nlen);
+                bool use_pend = ve_e && ve_e->pend_event > ve_e->event;
+                start[i] = (tsdb_feed_cursor){
+                    .feed_id = (ve_e && ve_e->feed_id) ? ve_e->feed_id : fid,
+                    .event = ve_e ? (use_pend ? ve_e->pend_event : ve_e->event) : 0,
+                    .check = ve_e ? (use_pend ? ve_e->pend_check : ve_e->check) : 0,
+                    .volume = cov[i],
+                };
+                pthread_mutex_unlock(&ve->feed_lock);
+                feed_volume_unref(&ve);
+            }
+            if (rc == 0 && nout)
+                *nout = ncov;
+            goto out;
+        }
+        if (slot_id == 0) {
+            /* Namespace cluster-only slot IDs by primary volume so independent volumes on different leaders
+             * never allocate colliding slot_ids. */
+            uint64_t base = ((uint64_t)cov[0] << 32);
+            uint64_t lo = max_next >= base ? (max_next - base) : 0;
+            slot_id = base + lo + 1;
+        }
+        for (size_t i = 0; i < ncov && rc == 0; i++) {
+            eng *ve = feed_volume_ref(db, cov[i]);
+            if (!ve) {
+                rc = TSDB_ERR_UNAVAILABLE;
+                break;
+            }
+            pthread_mutex_lock(&ve->feed_lock);
+            const fslot_entry *ve_ex = tbl_find_const(ve->fslots_tbl, spec->name, nlen);
+            bool has_it = ve_ex != NULL;
+            uint64_t fid = ve->feed.feed_id;
+            uint64_t ev_pos = has_it ? ve_ex->event : 0;
+            pthread_mutex_unlock(&ve->feed_lock);
+            if (!has_it) {
+                ev_pos = feed_now_eng(ve);
+                mk_feed_slot vfs = {
+                    .op = MK_FSLOT_CREATE,
+                    .sflags = 0,
+                    .name_len = (uint16_t)nlen,
+                    .owner_len = (uint16_t)olen,
+                    .slot_id = slot_id,
+                    .event = ev_pos,
+                    .max_age_s = age_s,
+                    .max_bytes = max_b,
+                    .feed_id = fid,
+                    .name = spec->name,
+                    .owner = olen ? owner : NULL,
+                };
+                rc = append_slot_marker(ve, &vfs, NULL);
+            }
+            if (rc == 0 && i < cap)
+                start[i] = (tsdb_feed_cursor){.feed_id = fid, .event = ev_pos, .check = 0, .volume = cov[i]};
+            feed_volume_unref(&ve);
+        }
+        if (rc == 0 && nout)
+            *nout = ncov;
+        goto out;
+    }
+
     if (is_reset) {
+        /* Pre-check that no covered volume is a replica before writing any marker. */
+        for (size_t i = 0; i < ncov && rc == 0; i++) {
+            eng *ve = feed_volume_ref(db, cov[i]);
+            if (!ve)
+                rc = TSDB_ERR_UNAVAILABLE;
+            else if (ve->rp != NULL)
+                rc = TSDB_ERR_READONLY;
+            else if (!atomic_load(&ve->feed_on))
+                rc = TSDB_ERR_INVALID;
+            if (ve)
+                feed_volume_unref(&ve);
+        }
         /* RESET: move every covered volume to its current head in RESYNCING state, wait for durability, return heads. */
         for (size_t i = 0; i < ncov && rc == 0; i++) {
             eng *ve = feed_volume_ref(db, cov[i]);
@@ -1420,7 +1655,7 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
             feed_volume_unref(&ve);
         }
         /* If root wasn't in cov[] and updated caps were passed on RESET, persist them in the root registry too. */
-        if (rc == 0 && (spec->max_age_s > 0 || spec->max_bytes > 0)) {
+        if (rc == 0 && !cluster_only && (spec->max_age_s > 0 || spec->max_bytes > 0)) {
             bool root_in = false;
             for (size_t i = 0; i < ncov; i++)
                 if (cov[i] == 0)
@@ -1487,7 +1722,12 @@ int feedslot_db_create(tsdb *db, const tsdb_feed_slot_spec *spec, uint32_t flags
             rc = TSDB_ERR_UNAVAILABLE;
             goto out;
         }
-        bool ok = atomic_load(&ve->feed_on) && !eng_jr(ve) && !ve->rp;
+        if (ve->rp != NULL) {
+            feed_volume_unref(&ve);
+            rc = TSDB_ERR_READONLY;
+            goto out;
+        }
+        bool ok = atomic_load(&ve->feed_on);
         bool already = false;
         if (ok && existed) {
             pthread_mutex_lock(&ve->feed_lock);
@@ -1709,6 +1949,26 @@ int feedslot_db_advance(tsdb *db, const char *name, const tsdb_feed_cursor *curs
     uint8_t rstate = re ? re->state : 0;
     pthread_mutex_unlock(&root->feed_lock);
     feed_volume_unref(&root);
+    if (slot_id == 0) {
+        /* H2: cluster-only slot lives directly in each cluster volume's replicated slot table. */
+        for (size_t i = 0; i < n && slot_id == 0; i++) {
+            if (cursors[i].volume == 0)
+                continue;
+            eng *ve = feed_volume_ref(db, cursors[i].volume);
+            if (!ve)
+                continue;
+            if (ve->replica_req && atomic_load(&ve->feed_on)) {
+                pthread_mutex_lock(&ve->feed_lock);
+                const fslot_entry *ve_e = tbl_find_const(ve->fslots_tbl, name, nlen);
+                if (ve_e) {
+                    slot_id = ve_e->slot_id;
+                    rstate = ve_e->state;
+                }
+                pthread_mutex_unlock(&ve->feed_lock);
+            }
+            feed_volume_unref(&ve);
+        }
+    }
     if (slot_id == 0)
         return TSDB_ERR_NOTFOUND;
     if (rstate == TSDB_FEED_SLOT_CREATING)
@@ -1726,10 +1986,12 @@ int feedslot_db_advance(tsdb *db, const char *name, const tsdb_feed_cursor *curs
         eng *ve = feed_volume_ref(db, c->volume);
         if (!ve) {
             vrc = TSDB_ERR_UNAVAILABLE;
+        } else if (ve->rp != NULL) {
+            vrc = TSDB_ERR_READONLY;
         } else if (!atomic_load(&ve->feed_on)) {
             vrc = TSDB_ERR_INVALID;
         } else {
-            uint64_t durable = atomic_load(&ve->wal_durable);
+            uint64_t durable = eng_feed_deliverable_fno(ve);
             pthread_mutex_lock(&ve->feed_lock);
             uint64_t fid = ve->feed.feed_id;
             uint64_t fl = ve->feed_floor_event;
@@ -1822,13 +2084,44 @@ int feedslot_db_drop(tsdb *db, const char *name)
     pthread_mutex_lock(&root->feed_lock);
     const fslot_entry *re = tbl_find_const(root->fslots_tbl, name, nlen);
     uint64_t slot_id = re ? re->slot_id : 0;
+    bool in_root = re != NULL;
     pthread_mutex_unlock(&root->feed_lock);
     int rc = 0;
+    uint32_t nv = tsdb_volume_count(db);
+    if (slot_id == 0) {
+        for (uint32_t v = 1; v < nv && slot_id == 0; v++) {
+            eng *ve = feed_volume_ref(db, v);
+            if (!ve)
+                continue;
+            if (ve->replica_req && atomic_load(&ve->feed_on)) {
+                pthread_mutex_lock(&ve->feed_lock);
+                const fslot_entry *ve_e = tbl_find_const(ve->fslots_tbl, name, nlen);
+                if (ve_e)
+                    slot_id = ve_e->slot_id;
+                pthread_mutex_unlock(&ve->feed_lock);
+            }
+            feed_volume_unref(&ve);
+        }
+    }
     if (slot_id == 0) {
         rc = TSDB_ERR_NOTFOUND;
         goto out;
     }
-    uint32_t nv = tsdb_volume_count(db);
+    /* Pre-check that no non-root volume holding this slot_id is a replica before writing any DROP marker. */
+    for (uint32_t v = 1; v < nv && rc == 0; v++) {
+        eng *ve = feed_volume_ref(db, v);
+        if (!ve)
+            continue;
+        pthread_mutex_lock(&ve->feed_lock);
+        const fslot_entry *ve_e = tbl_find_const(ve->fslots_tbl, name, nlen);
+        bool has = ve_e != NULL && ve_e->slot_id == slot_id;
+        pthread_mutex_unlock(&ve->feed_lock);
+        if (has && ve->rp != NULL)
+            rc = TSDB_ERR_READONLY;
+        feed_volume_unref(&ve);
+    }
+    if (rc != 0)
+        goto out;
     mk_feed_slot fs = {
         .op = MK_FSLOT_DROP,
         .name_len = (uint16_t)nlen,
@@ -1839,17 +2132,19 @@ int feedslot_db_drop(tsdb *db, const char *name)
     for (uint32_t v = 1; v < nv && rc == 0; v++) {
         eng *ve = feed_volume_ref(db, v);
         if (!ve) {
-            rc = TSDB_ERR_UNAVAILABLE;
-            break;
+            if (in_root)
+                rc = TSDB_ERR_UNAVAILABLE;
+            continue;
         }
         pthread_mutex_lock(&ve->feed_lock);
-        bool has = tbl_find_const(ve->fslots_tbl, name, nlen) != NULL;
+        const fslot_entry *ve_e = tbl_find_const(ve->fslots_tbl, name, nlen);
+        bool has = ve_e != NULL && ve_e->slot_id == slot_id;
         pthread_mutex_unlock(&ve->feed_lock);
         if (has && atomic_load(&ve->feed_on))
             rc = append_slot_marker(ve, &fs, NULL);
         feed_volume_unref(&ve);
     }
-    if (rc == 0)
+    if (rc == 0 && in_root)
         rc = append_slot_marker(root, &fs, NULL);
 out:
     pthread_mutex_unlock(&slot_op_mu);
@@ -1904,29 +2199,24 @@ int feedslot_db_list(tsdb *db, tsdb_feed_slot_info **out, size_t *nout)
     eng *root = feed_volume_ref(db, 0);
     if (!root)
         return TSDB_ERR_UNAVAILABLE;
-    if (!root->opt.read_only && !atomic_load(&root->feed_on)) {
-        feed_volume_unref(&root);
-        return 0;
-    }
+    uint32_t nv = tsdb_volume_count(db);
     fslot_table rtbl;
-    int rc = load_vol_table_copy(root, &rtbl);
+    memset(&rtbl, 0, sizeof rtbl);
+    int rc = 0;
+    if (root->opt.read_only || atomic_load(&root->feed_on)) {
+        rc = load_vol_table_copy(root, &rtbl);
+        if (rc == TSDB_ERR_INVALID)
+            rc = 0;
+    }
     feed_volume_unref(&root);
-    if (rc == TSDB_ERR_INVALID)
-        return 0; /* feed not enabled on read-only db */
     if (rc != 0)
         return rc;
-    if (rtbl.nslots == 0) {
-        fslot_table_free(&rtbl);
-        return 0;
-    }
 
-    uint32_t nv = tsdb_volume_count(db);
-    fslot_table *vtbls = calloc(nv, sizeof *vtbls);
-    uint64_t *vfids = calloc(nv, sizeof *vfids);
-    uint64_t *vheads = calloc(nv, sizeof *vheads);
-    tsdb_feed_slot_info *res = calloc(rtbl.nslots, sizeof *res);
-    if (!vtbls || !vfids || !vheads || !res) {
-        free(vtbls), free(vfids), free(vheads), free(res);
+    fslot_table *vtbls = calloc(nv ? nv : 1, sizeof *vtbls);
+    uint64_t *vfids = calloc(nv ? nv : 1, sizeof *vfids);
+    uint64_t *vheads = calloc(nv ? nv : 1, sizeof *vheads);
+    if (!vtbls || !vfids || !vheads) {
+        free(vtbls), free(vfids), free(vheads);
         fslot_table_free(&rtbl);
         return TSDB_ERR_NOMEM;
     }
@@ -1956,7 +2246,61 @@ int feedslot_db_list(tsdb *db, tsdb_feed_slot_info **out, size_t *nout)
             pthread_mutex_unlock(&ve->feed_lock);
             vheads[v] = atomic_load_explicit(&ve->feed_data_fno, memory_order_acquire);
         }
+        /* H2: merge any cluster-only slots found on cluster volumes v >= 1 into rtbl for listing. */
+        if (v >= 1 && ve->replica_req) {
+            for (size_t j = 0; j < vtbls[v].nslots && rc == 0; j++) {
+                const fslot_entry *ce = &vtbls[v].slots[j];
+                fslot_entry *ex = tbl_find(&rtbl, ce->name, strlen(ce->name));
+                if (!ex) {
+                    if (rtbl.nslots == rtbl.cap) {
+                        size_t nc = rtbl.cap ? rtbl.cap * 2 : 8;
+                        fslot_entry *ns = realloc(rtbl.slots, nc * sizeof *ns);
+                        if (!ns) {
+                            rc = TSDB_ERR_NOMEM;
+                            break;
+                        }
+                        rtbl.slots = ns;
+                        rtbl.cap = nc;
+                    }
+                    ex = &rtbl.slots[rtbl.nslots++];
+                    *ex = *ce;
+                    ex->flags &= (uint16_t)~TSDB_FEED_SLOT_ALL_VOLUMES;
+                    ex->vols = NULL;
+                    ex->nvols = 0;
+                }
+                if (!(ex->flags & TSDB_FEED_SLOT_ALL_VOLUMES) && ex->slot_id == ce->slot_id) {
+                    bool have_v = false;
+                    for (uint32_t k = 0; k < ex->nvols; k++)
+                        if (ex->vols[k] == v)
+                            have_v = true;
+                    if (!have_v) {
+                        uint32_t *nv2 = realloc(ex->vols, (size_t)(ex->nvols + 1) * sizeof *nv2);
+                        if (!nv2) {
+                            rc = TSDB_ERR_NOMEM;
+                            break;
+                        }
+                        ex->vols = nv2;
+                        ex->vols[ex->nvols++] = v;
+                    }
+                }
+            }
+        }
         feed_volume_unref(&ve);
+    }
+    if (rc != 0 || rtbl.nslots == 0) {
+        for (uint32_t v = 0; v < nv; v++)
+            fslot_table_free(&vtbls[v]);
+        free(vtbls), free(vfids), free(vheads);
+        fslot_table_free(&rtbl);
+        return rc;
+    }
+    tsdb_feed_slot_info *res = calloc(rtbl.nslots, sizeof *res);
+    if (!res) {
+        for (uint32_t v = 0; v < nv; v++)
+            fslot_table_free(&vtbls[v]);
+        free(vtbls), free(vfids), free(vheads);
+        fslot_table_free(&rtbl);
+        return TSDB_ERR_NOMEM;
     }
 
     for (size_t i = 0; i < rtbl.nslots; i++) {
@@ -2043,31 +2387,71 @@ int feedslot_lookup_root(tsdb *db, const char *name, fslot_open_info *out)
     if (!root)
         return TSDB_ERR_UNAVAILABLE;
     fslot_table rtbl;
-    int rc = load_vol_table_copy(root, &rtbl);
+    memset(&rtbl, 0, sizeof rtbl);
+    int rc = 0;
+    if (root->opt.read_only || atomic_load(&root->feed_on)) {
+        rc = load_vol_table_copy(root, &rtbl);
+        if (rc == TSDB_ERR_INVALID)
+            rc = 0;
+    }
     feed_volume_unref(&root);
     if (rc)
         return rc;
     const fslot_entry *e = tbl_find_const(&rtbl, name, strlen(name));
-    if (!e) {
-        fslot_table_free(&rtbl);
-        return TSDB_ERR_NOTFOUND;
-    }
-    out->slot_id = e->slot_id;
-    out->state = e->state;
-    out->inv_reason = e->inv_reason;
-    out->flags = e->flags;
-    memcpy(out->owner, e->owner, sizeof out->owner);
-    if (e->nvols) {
-        out->vols = malloc(e->nvols * sizeof(uint32_t));
-        if (!out->vols) {
-            fslot_table_free(&rtbl);
-            return TSDB_ERR_NOMEM;
+    if (e) {
+        out->slot_id = e->slot_id;
+        out->state = e->state;
+        out->inv_reason = e->inv_reason;
+        out->flags = e->flags;
+        memcpy(out->owner, e->owner, sizeof out->owner);
+        if (e->nvols) {
+            out->vols = malloc(e->nvols * sizeof(uint32_t));
+            if (!out->vols) {
+                fslot_table_free(&rtbl);
+                return TSDB_ERR_NOMEM;
+            }
+            memcpy(out->vols, e->vols, e->nvols * sizeof(uint32_t));
+            out->nvols = e->nvols;
         }
-        memcpy(out->vols, e->vols, e->nvols * sizeof(uint32_t));
-        out->nvols = e->nvols;
+        fslot_table_free(&rtbl);
+        return 0;
     }
     fslot_table_free(&rtbl);
-    return 0;
+    /* H2: fall back to scanning replicated cluster volumes (v >= 1) so failover to another node finds the slot. */
+    uint32_t nv = tsdb_volume_count(db);
+    size_t nlen = strlen(name);
+    for (uint32_t v = 1; v < nv; v++) {
+        eng *ve = feed_volume_ref(db, v);
+        if (!ve)
+            continue;
+        if (ve->replica_req && atomic_load(&ve->feed_on)) {
+            fslot_table vt;
+            if (load_vol_table_copy(ve, &vt) == 0) {
+                const fslot_entry *ce = tbl_find_const(&vt, name, nlen);
+                if (ce && (out->slot_id == 0 || ce->slot_id == out->slot_id)) {
+                    if (out->slot_id == 0) {
+                        out->slot_id = ce->slot_id;
+                        out->state = ce->state;
+                        out->inv_reason = ce->inv_reason;
+                        out->flags = (uint16_t)(ce->flags & ~TSDB_FEED_SLOT_ALL_VOLUMES);
+                        memcpy(out->owner, ce->owner, sizeof out->owner);
+                    }
+                    uint32_t *nv2 = realloc(out->vols, (out->nvols + 1) * sizeof *nv2);
+                    if (!nv2) {
+                        fslot_table_free(&vt);
+                        feed_volume_unref(&ve);
+                        feedslot_open_info_free(out);
+                        return TSDB_ERR_NOMEM;
+                    }
+                    out->vols = nv2;
+                    out->vols[out->nvols++] = v;
+                }
+                fslot_table_free(&vt);
+            }
+        }
+        feed_volume_unref(&ve);
+    }
+    return out->nvols > 0 ? 0 : TSDB_ERR_NOTFOUND;
 }
 
 void feedslot_open_info_free(fslot_open_info *info)

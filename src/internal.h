@@ -2017,6 +2017,8 @@ struct jr_commit_arg {
     size_t n;
     int op;
     struct jr_staged *staged; /* optional: pre-shipped/hardlinked outside jr_serial; consumed by leader_commit */
+    uint32_t series;          /* MK_OP_DELETE / MK_OP_REPLACE: local series index (H2 change feed) */
+    int64_t lo, hi;           /* MK_OP_DELETE / MK_OP_REPLACE: deleted [lo, hi) range (H2 change feed) */
 };
 /* The replicated backend (replica.c, "the leader side"; design-cluster.md 5.2): installed on a leader's engine by the
  * driver (tsdbd's cluster thread in R3, tests/test_replica.c here), NULL otherwise (then jr_intent does nothing).
@@ -2288,6 +2290,16 @@ int eng_leader_file_open(struct eng *db, uint64_t pos, const char *name);
 void leader_links_drop(struct eng *db, uint64_t fno_end);
 void leader_links_sweep(struct eng *db, bool stages);
 uint64_t leader_commit_tag(void); /* replica.c: a new commit_tag: random, never 0, 63 bits */
+/* H2 replicated/EC change-feed helpers (replica.c): commit part links, applied/floor bounds, replica segments. */
+uint64_t replica_stage_key(const char *name);
+void replica_keep_path(char *buf, size_t cap, uint64_t fno, uint64_t key);
+void replica_stage_name(char *buf, size_t cap, uint64_t key);
+uint64_t replica_applied_end(struct eng *db);
+uint64_t replica_floor_saved_get(const struct eng *db);
+int replica_list_segs(struct eng *db, uint64_t above, uint64_t **out, size_t *n, size_t *cap);
+uint64_t eng_feed_deliverable_fno(struct eng *db);
+void eng_feed_set_isr_free_pct(struct eng *db, uint32_t pct);
+int wal_retire_name(struct eng *db, uint64_t s, bool feed, const fseg *info);
 /* replica.c, for a snapshot (src/snapshot.c): RSTATE's bytes as the leader holds it (publish_lock held; an empty one
  * without db->lrs) and its `done`; a copy of the entries of db->lf at or below position `hi` (takes lead_mu); a link's
  * name, as a stage_ link or as the keep_ file of its marker */
@@ -2727,6 +2739,7 @@ struct eng {
     uint64_t ro_fslots_data_fno; /* feed_lock: cached highest non-slot fno on RO handle */
     bool ro_fslots_valid;      /* feed_lock: true when fslots_tbl holds valid RO cache */
     atomic_uint_fast64_t feed_data_fno; /* newest non-slot-marker fno appended to WAL */
+    atomic_uint_fast64_t feed_isr_free_pct; /* H2 (M4): lowest free % reported by ISR replicas (default 100) */
     fseg *fidx;                /* feed_lock: the retained segments, ascending seq */
     size_t nfidx, capfidx;
     pthread_t cleaner;
@@ -2835,6 +2848,7 @@ struct eng {
     atomic_uint_fast64_t lead_cap_bytes, lead_cap_ms; /* with jr: eng_leader_keep_cap (0: no cap) */
     atomic_uint_fast64_t lead_snap_pin;  /* with jr: snapshot WAL pin (P + 1; 0: none), immune to lead_cap_ms */
     atomic_uint_fast64_t lead_lossy_pin; /* with jr: C1 WAL pin while a leader MK_LOSSY syncs (fno; 0: none) */
+    atomic_uint_fast64_t feed_slot_pin;  /* with jr: H2 WAL pin while a leader MK_FEED_SLOT syncs/applies (fno; 0: none) */
     atomic_uint_fast64_t lead_now_ms, lead_seal_ms; /* with jr: eng_leader_clock (0: off) */
     int64_t lead_now_next;   /* the flusher's: when the next NOW marker is due (mono ms) */
     struct {

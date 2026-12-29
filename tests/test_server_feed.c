@@ -272,7 +272,7 @@ static void test_requests(void)
     } bad[] = {
         {{0}, 0, {0}, "empty"},
         {{0}, 23, {0}, "a short header"},
-        {{2}, 24, {0}, "an unknown flag"},
+        {{4}, 24, {0}, "an unknown flag"},
         {{0, 0, 0, 0, 0, 1}, 24, {0}, "the reserved word"},
         {{0}, 25, {0}, "a byte too many"},
         {{0, 1}, 24, {0}, "a volume that is not there"},

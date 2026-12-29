@@ -254,24 +254,29 @@ int feed_retention_marker(eng *db, uint32_t series, int64_t limit_ms, uint64_t r
     return wal_marker_mk(db, &m, NULL);
 }
 
-uint64_t feed_marker_links(eng *db, const uint8_t *payload, size_t n, bool unlink)
+uint64_t feed_marker_links(eng *db, uint64_t marker_fno, const uint8_t *payload, size_t n, bool unlink)
 {
     mk m;
     uint64_t bytes = 0;
-    if (mk_decode(payload, n, &m) != 0 || m.type != MK_COMMIT)
+    if (mk_decode(payload, n, &m) != 0 || (m.type != MK_COMMIT && m.type != MK_COLD))
         return 0;
     size_t pos = 0;
     mk_file f;
-    while (mk_file_next(&m.u.commit, &pos, &f)) {
-        char name[MK_NAME_MAX + 1];
+    while (m.type == MK_COMMIT ? mk_file_next(&m.u.commit, &pos, &f) : mk_cold_file_next(&m.u.cold, &pos, &f)) {
+        char name[MK_NAME_MAX + 1], target[MK_NAME_MAX + 1];
         snprintf(name, sizeof name, "%.*s", (int)f.name_len, f.name);
-        if (!feed_link_file(name, NULL, NULL))
+        if (m.type == MK_COMMIT && feed_link_file(name, NULL, NULL)) {
+            snprintf(target, sizeof target, "%s", name);
+        } else if (marker_fno && (part_file_name(name) || (m.type == MK_COLD && ec_file_name(name)))) {
+            replica_keep_path(target, sizeof target, marker_fno, replica_stage_key(name));
+        } else {
             continue;
+        }
         struct stat st;
-        if (fstatat(db->dirfd, name, &st, 0) == 0 && st.st_nlink == 1)
+        if (fstatat(db->dirfd, target, &st, 0) == 0 && st.st_nlink == 1)
             bytes += (uint64_t)st.st_size;
-        if (unlink && unlinkat(db->dirfd, name, 0) != 0 && errno != ENOENT)
-            fprintf(stderr, "tsdb: %s: removing %s: %s\n", db->dir, name, strerror(errno));
+        if (unlink && unlinkat(db->dirfd, target, 0) != 0 && errno != ENOENT)
+            fprintf(stderr, "tsdb: %s: removing %s: %s\n", db->dir, target, strerror(errno));
     }
     return bytes;
 }

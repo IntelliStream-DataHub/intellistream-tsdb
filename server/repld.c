@@ -434,6 +434,11 @@ static void full_sync_locked(struct rvol *rv)
         __atomic_add_fetch(&G.nfull_isr, f ? 1 : -1, __ATOMIC_RELEASE);
     }
     if (rv->mode == M_WRITER && !rv->failed) {
+        struct eng *edb = G.t ? tsdb_cvol_ref(G.t, rv->number) : NULL;
+        if (edb) {
+            eng_feed_set_isr_free_pct(edb, f ? 0 : 100);
+            tsdb_cvol_unref(&edb);
+        }
         int vf = vol_local_full(rv->number) || f;
         if (vf && !rv->full_said) {
             say("volume %" PRIu32 ": FULL (backpressure active; refusing writes with UNAVAILABLE FULL)", rv->number);
@@ -2549,6 +2554,8 @@ static int promote_fn(void *ctx, struct eng **old, struct eng **neu)
         eng_close(*neu);
         *neu = NULL;
     }
+    if (rc == 0)
+        eng_feed_set_isr_free_pct(*neu, rv->isr_full ? 0 : 100);
     if (rc == 0 && rv->epoch_pos > 0)
         eng_leader_commit(*neu, rv->epoch_pos); /* epoch_pos is already committed (REPL_A_APPLY): snapshots never cut P=0 while below min_isr */
     return rc;

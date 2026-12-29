@@ -89,7 +89,7 @@ int feed_open_reconcile(eng *db, int want, const feed_opts *wanted)
         }
         return 0;
     }
-    if (!db->wal_enabled) {
+    if (!db->wal_enabled && db->opt.wal_sync_ms < 0) {
         fprintf(stderr, "tsdb: %s has the change feed on, which needs the WAL: wal_sync_ms = -1 is refused\n", db->dir);
         return TSDB_ERR_INVALID;
     }
@@ -118,6 +118,8 @@ int feed_open_numbers(eng *db)
 {
     if (!db->feed_enable_pending && !(atomic_load(&db->feed_on) && (db->fno_torn_open || db->feed_upgrade)))
         return 0;
+    if (db->replica_req && !db->feed_enable_pending && !db->feed_upgrade)
+        return 0; /* cluster volumes keep their deterministic volume-UUID feed_id across replicas */
     feed_dir fd = {db->dirfd, NULL, db->opt.fsync};
     int rc;
     if (db->feed_enable_pending) {
@@ -137,13 +139,16 @@ int feed_open_numbers(eng *db)
     /* One FNO slot was bad: the numbers skip ahead by FNO_BELT, and the history before may be one a restore
      * rolled back. The new feed_id is durable before the first FNO store (the first fno_require comes after this):
      * were FNO raised first, a crash would leave the old feed_id with a huge last number, and a consumer from a
-     * rolled-back history would resume instead of being told it is beyond the end. */
+     * rolled-back history would resume instead of being told it is beyond the end. Cluster volumes keep their
+     * deterministic volume-UUID feed_id across replicas on feed_upgrade (raising only floor + feedlog). */
     feed_cfg cfg = db->feed;
-    if ((rc = feed_dir_new_id(&fd, &cfg)) != 0) {
-        feed_fail_log(db, "renewing feed_id", rc);
-        return rc;
+    if (!db->replica_req) {
+        if ((rc = feed_dir_new_id(&fd, &cfg)) != 0) {
+            feed_fail_log(db, "renewing feed_id", rc);
+            return rc;
+        }
+        db->feed = cfg;
     }
-    db->feed = cfg;
     if (db->feed_upgrade) {
         /* The segments that 0.13.0 kept, those a restore brings without the links of their commits (server/restore.c
          * writes `feed` alone), and the log of a volume that came back from an outage and wrote its memory into it

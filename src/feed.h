@@ -123,6 +123,10 @@ void feed_cfg_defaults(feed_cfg *c, const feed_opts *o); /* a new feed_id, creat
  * advisor's: word, FEEDSLOTS, FEED; disable: FEED, the rest, the word). Idempotent: a run that died is run again.
  * floor_event: the number below which nothing is retained (the volume's next number minus 1). */
 int feed_dir_enable(const feed_dir *d, const feed_cfg *cfg, uint64_t floor_event);
+/* Enables the change feed on a cluster volume directory (cvolfs/snapshot; offline CLI still refuses). */
+int feed_dir_enable_cluster(const feed_dir *d, const feed_cfg *cfg, uint64_t floor_event);
+/* Deterministic non-zero 64-bit feed_id derived from a 16-byte cluster volume UUID (H2). */
+uint64_t feed_cluster_id_from_uuid(const uint8_t uuid[16]);
 int feed_dir_disable(const feed_dir *d);
 /* What a volume's own files say: the word, FEEDSLOTS, FEED, fwal_ names (any of them), for reconcile and info. */
 typedef struct feed_state {
@@ -141,6 +145,13 @@ int fslots_open(struct eng *db);
 void fslots_close(struct eng *db);
 int fslots_set_floor(struct eng *db, uint64_t floor_event, uint32_t floor_check);
 int fslots_checkpoint(struct eng *db, uint64_t floor_event, uint32_t floor_check, bool force);
+/* Captures a consistent FEED config and two-half FEEDSLOTS snapshot image at cut `floor_event` with checkpoint
+ * `ckpt_fno` (memory only; safe under publish_lock/flush_lock). Caller frees `*img_out` and writes it outside the
+ * cut lock via fslots_snapshot_write_img(). */
+int fslots_snapshot_capture(struct eng *db, uint64_t floor_event, uint64_t ckpt_fno, feed_cfg *cfg_out,
+                            uint8_t **img_out, size_t *img_len_out);
+int fslots_snapshot_write_img(int dirfd, const uint8_t *img, size_t img_len);
+int fslots_snapshot_write(struct eng *db, int dirfd, uint64_t floor_event);
 
 /* A retained segment in the cleaner's index (feedclean.c). last/last_ms/last_hash come with the segment when the
  * flush renames it, and are read lazily (header to header, the last record only) for segments found at open. */
@@ -191,6 +202,8 @@ int feed_open_numbers(struct eng *db);
 int eng_feed_enable(struct eng *db, const feed_opts *o);
 int eng_feed_disable(struct eng *db);
 int eng_feed_new_id(struct eng *db); /* a new feed_id first, then the numbers 2^40 higher (F19) */
+struct tsdb;
+bool feed_db_is_cluster(struct tsdb *t);
 /* The thread-local wish for the next eng_open_sched of a volume: 1 on, 0 off, -1 as its own files say. */
 void eng_set_open_feed_want(int want, const feed_opts *o);
 int eng_take_open_feed_want(feed_opts *o); /* also clears it; the first statement of eng_open_sched */

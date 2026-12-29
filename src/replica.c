@@ -31,6 +31,7 @@
  * and applied by apply_marker (later steps add the types).
  */
 #include "replica.h"
+#include "feedslot.h"
 #include "marker.h"
 #include "ecapply.h"
 #include "eccold.h"
@@ -256,12 +257,6 @@ int replica_open_log(eng *db, uint64_t floor, int (*cut_tails)(eng *))
     bool keep_set = keep_next.set;
     uint64_t keep_b = keep_next.bytes, keep_ms = keep_next.ms;
     keep_next.set = false; /* one open only, failed or not */
-    if (db->feed_req || atomic_load(&db->feed_on)) {
-        /* a retained segment (fwal_) is kept for the feed instead of unlinked: the replica unlinks flushed segments and
-         * ignores fwal_ names in its numbering, which would break that invariant silently. Not designed yet. */
-        fprintf(stderr, "tsdb: %s: a volume with a change feed cannot be opened as a replica yet\n", db->dir);
-        return TSDB_ERR_INVALID;
-    }
     struct replica *rp = calloc(1, sizeof *rp);
     if (!rp)
         return TSDB_ERR_NOMEM;
@@ -797,10 +792,11 @@ static void unlink_due(eng *db)
             }
         }
         size_t done = 0;
+        bool feed = atomic_load(&db->feed_on);
         for (; done < n; done++) {
-            char name[64];
-            wal_name(name, sizeof name, seqs[done].seq);
-            if (unlinkat(db->dirfd, name, 0) != 0 && errno != ENOENT) {
+            if (wal_retire_name(db, seqs[done].seq, feed, NULL) != 0 && errno != ENOENT) {
+                char name[64];
+                wal_name(name, sizeof name, seqs[done].seq);
                 fprintf(stderr, "tsdb: removing %s failed (%s): it stays until a later flush removes it\n", name,
                         strerror(errno));
                 break;
@@ -842,6 +838,8 @@ static void unlink_due(eng *db)
         pthread_mutex_unlock(&db->lock);
         eng_sync_dir(db, "fsync of the directory after removing WAL segments"); /* fails the engine itself */
         leader_links_drop(db, seqs[done - 1].fno_end); /* the keep_ files of their markers go with them */
+        if (feed)
+            feed_cleaner_wake(db);
         if (done < n)
             return;
     }
@@ -2176,14 +2174,23 @@ static int open_scan(eng *db, struct replica *rp)
         }
         free(fb);
     }
-    /* keep_ files of markers whose segment is still here are served after a promotion; the rest went with theirs */
+    /* keep_ files of markers whose segment is still here (or retained by the change feed) are kept; the rest went with theirs */
     uint64_t lowest = UINT64_MAX;
     for (size_t k = 0; k < rp->nsegs; k++)
         if (rp->segs[k].first)
             lowest = MIN(lowest, rp->segs[k].first);
+    bool feed_on = atomic_load(&db->feed_on);
+    uint64_t feed_fl = 0;
+    if (feed_on) {
+        pthread_mutex_lock(&db->feed_lock);
+        feed_fl = db->feed_floor_event;
+        pthread_mutex_unlock(&db->feed_lock);
+    }
     for (size_t i = 0; i < nkf; i++) {
         if (rc == 0 && kf[i].fno >= lowest && links_keep(db, kf[i].fno, kf[i].key))
             continue;
+        if (rc == 0 && kf[i].fno < lowest && feed_on && kf[i].fno > feed_fl)
+            continue; /* already retired into fwal_; feedclean owns its unlink */
         char kp[64];
         keep_path(kp, sizeof kp, kf[i].fno, kf[i].key);
         unlinkat(db->dirfd, kp, 0);
@@ -2540,6 +2547,8 @@ static int apply_marker(eng *db, struct replica *rp, uint64_t seq, const wal_rec
         return ec_unsettle_apply(db, wr->fno + wr->span - 1, &m);
     case MK_DROP_OBJ:
         return ec_salvage_apply(db, wr->fno + wr->span - 1, &m);
+    case MK_FEED_SLOT:
+        return atomic_load(&db->feed_on) ? feedslot_apply_marker(db, wr->fno, &m.u.fslot) : 0;
     case MK_EPOCH:
         /* The marker sits in the segment its epoch names, (e << 40) (6.2 step 3): segments only go up, so epochs do too,
          * and a record of a lower epoch's leader cannot pass as the new one's. */
@@ -2691,6 +2700,14 @@ static int replica_apply_locked(eng *db, struct replica *rp, uint64_t commit)
         rp->apply_off += sz;
         rp->apply_next = wr.fno + wr.span;
         rp->napplied++;
+        if (atomic_load(&db->feed_on)) {
+            if ((wal_rec_is_rows(&wr) ||
+                 (wr.kind == WAL_KIND_MARKER &&
+                  (wr.mtype == MK_COMMIT || wr.mtype == MK_DROP || wr.mtype == MK_RETENTION))) &&
+                wr.span > 0)
+                atomic_store_explicit(&db->feed_data_fno, wr.fno + wr.span - 1, memory_order_release);
+            feed_read_wake();
+        }
         /* Between records the applier lets another thread that wants rp->mu (an append, a sync, a stage) have it, so a
          * commit point that moves over many row records does not stall the ACKs behind them (r3g REVIEW F2). A row
          * record is applied whole under rp->mu: a cut must not remove a record whose rows are half in the memtable.
@@ -2734,7 +2751,65 @@ uint64_t replica_log_end(eng *db) { return atomic_load(&db->rp->log_next) - 1; }
 
 uint64_t replica_durable_end(eng *db) { return atomic_load(&db->rp->durable_next) - 1; }
 
-uint64_t replica_applied_end(eng *db) { return atomic_load(&db->rp->apply_next) - 1; }
+uint64_t replica_applied_end(eng *db)
+{
+    uint64_t n = atomic_load(&db->rp->apply_next);
+    return n > 0 ? n - 1 : 0;
+}
+
+uint64_t replica_floor_saved_get(const eng *db)
+{
+    return db && db->rp ? atomic_load(&db->rp->floor_saved) : 0;
+}
+
+uint64_t replica_stage_key(const char *name) { return stage_key(name); }
+void replica_keep_path(char *buf, size_t cap, uint64_t fno, uint64_t key) { keep_path(buf, cap, fno, key); }
+void replica_stage_name(char *buf, size_t cap, uint64_t key) { stage_path(buf, cap, key); }
+
+int replica_list_segs(eng *db, uint64_t above, uint64_t **out, size_t *n, size_t *cap)
+{
+    if (!db || !db->rp)
+        return 0;
+    int rc = 0;
+    pthread_mutex_lock(&db->rp->segs_mu);
+    for (size_t i = 0; i < db->rp->nsegs; i++) {
+        if (db->rp->segs[i].seq <= above)
+            continue;
+        if (*n == *cap) {
+            size_t nc = *cap ? *cap * 2 : 64;
+            uint64_t *x = realloc(*out, nc * sizeof *x);
+            if (!x) {
+                rc = TSDB_ERR_NOMEM;
+                break;
+            }
+            *out = x;
+            *cap = nc;
+        }
+        (*out)[(*n)++] = db->rp->segs[i].seq;
+    }
+    pthread_mutex_unlock(&db->rp->segs_mu);
+    return rc;
+}
+
+uint64_t eng_feed_deliverable_fno(eng *db)
+{
+    if (!db)
+        return 0;
+    if (db->rp)
+        return replica_applied_end(db);
+    uint64_t d = atomic_load(&db->wal_durable);
+    if (eng_jr(db)) {
+        uint64_t c = atomic_load(&db->lead_commit);
+        return MIN(d, c);
+    }
+    return d;
+}
+
+void eng_feed_set_isr_free_pct(eng *db, uint32_t pct)
+{
+    if (db)
+        atomic_store_explicit(&db->feed_isr_free_pct, pct > 100 ? 100 : pct, memory_order_release);
+}
 
 /* ----------------------------------------------------------------- append */
 
@@ -3954,13 +4029,29 @@ void leader_links_drop(eng *db, uint64_t fno_end)
                 ents[k++] = ents[i];
         n = k;
         pthread_mutex_unlock(&db->lead_mu);
+        bool feed_on = atomic_load(&db->feed_on);
         for (size_t i = 0; i < n; i++) { /* outside lead_mu, a leaf */
             char p[64];
-            if (ents[i].keep)
-                keep_path(p, sizeof p, ents[i].fno, ents[i].key);
-            else
+            if (ents[i].keep) {
+                if (!feed_on) {
+                    keep_path(p, sizeof p, ents[i].fno, ents[i].key);
+                    unlinkat(db->dirfd, p, 0);
+                }
+            } else if (feed_on) {
+                /* Promote stage_<key>.part -> keep_<fno>_<key>.part for feed readers; feedclean removes it with fwal_.
+                 * Only unlink stage_ when keep_ is in place so a failed linkat never strands the feed reader. */
+                char kp[64];
                 stage_path(p, sizeof p, ents[i].key);
-            unlinkat(db->dirfd, p, 0);
+                keep_path(kp, sizeof kp, ents[i].fno, ents[i].key);
+                if (linkat(db->dirfd, p, db->dirfd, kp, 0) == 0 || errno == EEXIST)
+                    unlinkat(db->dirfd, p, 0);
+                else if (errno != ENOENT)
+                    fprintf(stderr, "tsdb: %s: keeping %s as %s for the change feed failed (%s)\n",
+                            db->dir, p, kp, strerror(errno));
+            } else {
+                stage_path(p, sizeof p, ents[i].key);
+                unlinkat(db->dirfd, p, 0);
+            }
         }
         pthread_mutex_unlock(&db->links_mu);
         if (!more)
@@ -3976,6 +4067,13 @@ void leader_links_sweep(eng *db, bool stages)
     DIR *d = dir_open_own(db->dirfd);
     if (!d)
         return; /* the links stay: a leak, never a missing file; keep_ ones not served (NOTFOUND: a snapshot) */
+    bool feed_on = atomic_load(&db->feed_on);
+    uint64_t feed_fl = 0;
+    if (feed_on) {
+        pthread_mutex_lock(&db->feed_lock);
+        feed_fl = db->feed_floor_event;
+        pthread_mutex_unlock(&db->feed_lock);
+    }
     struct dirent *e;
     while ((e = readdir(d))) {
         uint64_t key, fno;
@@ -3984,8 +4082,12 @@ void leader_links_sweep(eng *db, bool stages)
             if (stages)
                 unlinkat(db->dirfd, e->d_name, 0);
         } else if ((consumed = 0, sscanf(e->d_name, "keep_%" SCNx64 "_%" SCNx64 ".part%n", &fno, &key, &consumed)) == 2 &&
-                   !e->d_name[consumed] && (db->nlk == 0 || !links_keep(db, fno, key))) {
-            unlinkat(db->dirfd, e->d_name, 0);
+                   !e->d_name[consumed]) {
+            /* Always record kept files in db->lf when db->nlk > 0 so eng_leader_file_open serves lagging replicas,
+             * and separately skip unlinking files still retained by the change feed above feed_floor_event. */
+            bool kept_for_repl = db->nlk > 0 && links_keep(db, fno, key);
+            if (!kept_for_repl && (!feed_on || fno <= feed_fl))
+                unlinkat(db->dirfd, e->d_name, 0);
         }
     }
     closedir(d);
@@ -4146,6 +4248,29 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
     mk m = {.type = MK_COMMIT, .span = 1};
     m.u.commit = (mk_commit){.op = (uint8_t)ja->op, .keys_form = MK_KEYS_NONE, .nfiles = (uint32_t)ja->n,
                              .flush_through = through, .events = 1, .files = files, .files_len = len};
+    if (atomic_load(&db->feed_on)) {
+        uint64_t evs = (ja->op == MK_OP_DELETE || ja->op == MK_OP_REPLACE) ? 1 : 0;
+        for (size_t i = 0; i < ja->n; i++)
+            evs += ja->ps[i]->ng;
+        if (evs == 0)
+            evs = 1;
+        if (evs > UINT32_MAX) {
+            free(files);
+            free(sessions);
+            leader_links_release(db, ja->n);
+            leader_links_unlink(db, keys, nkeys);
+            free(keys);
+            return TSDB_ERR_INVALID;
+        }
+        m.span = (uint32_t)evs;
+        m.u.commit.events = evs;
+        if (ja->op == MK_OP_DELETE || ja->op == MK_OP_REPLACE) {
+            m.u.commit.keys_form = MK_KEYS_RANGE;
+            m.u.commit.series = ja->series;
+            m.u.commit.lo = ja->lo;
+            m.u.commit.hi = ja->hi;
+        }
+    }
     uint8_t sess_stack[24];
     if (nsessions > 0 && sessions) {
         m.flags |= MKC_SESSION;
@@ -4179,8 +4304,8 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
         leader_links_release(db, ja->n);
         leader_links_unlink(db, keys, nkeys); /* no marker names them */
     } /* else noted: in the log, they go with its segment */
-    free(keys);
     if (rc) {
+        free(keys);
         if (has_sess)
             sess_tab_pin_cancel(db->sess);
         free(sessions);
@@ -4193,14 +4318,32 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
         /* the marker's bytes were handed to replicas before fdatasync: outcome is unknown (D12) */
         return leader_marked(db, rc, "a COMMIT marker was appended but its WAL sync failed");
     }
+    uint64_t wait_pos = lst ? lst : fno;
     if (has_sess) {
-        if (fno)
-            sess_tab_pin(db->sess, fno);
+        if (wait_pos)
+            sess_tab_pin(db->sess, wait_pos);
         else
             sess_tab_pin_cancel(db->sess);
     }
-    rc = leader_marker_wait(db, fno, "a COMMIT marker was appended but its commit point did not come");
-    if (has_sess && fno) {
+    rc = leader_marker_wait(db, wait_pos, "a COMMIT marker was appended but its commit point did not come");
+    if (rc == 0 && fno && atomic_load(&db->feed_on)) {
+        /* Keep committed part files under keep_<fno>_<key>.part right away so feed readers survive crash/demotion
+         * before leader_links_drop runs; parts_commit's eng_sync_dir makes these links durable. */
+        for (size_t i = 0; i < nkeys; i++) {
+            char sp[40], kp[64];
+            stage_path(sp, sizeof sp, keys[i]);
+            keep_path(kp, sizeof kp, fno, keys[i]);
+            if (linkat(db->dirfd, sp, db->dirfd, kp, 0) != 0 && errno != EEXIST) {
+                int err = errno;
+                if (!(i < ja->n && ja->ps[i]->pending[0] &&
+                      (linkat(db->dirfd, ja->ps[i]->pending, db->dirfd, kp, 0) == 0 || errno == EEXIST)))
+                    fprintf(stderr, "tsdb: %s: keeping %s as %s for the change feed failed (%s)\n",
+                            db->dir, sp, kp, strerror(err));
+            }
+        }
+    }
+    free(keys);
+    if (has_sess && wait_pos) {
         if (rc == 0) {
             for (uint16_t si = 0; si < m.u.commit.nsessions; si++) {
                 uint8_t ss[16];
@@ -4209,14 +4352,14 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
                 sess_tab_record(db->sess, ss, sq);
             }
         }
-        sess_tab_unpin(db->sess, fno);
+        sess_tab_unpin(db->sess, wait_pos);
     }
     free(sessions);
     if (rc == 0) /* published now, answered by leader_answer */
-        leader_owe(db, fno);
-    lead_pos = rc == 0 ? fno : 0;
+        leader_owe(db, wait_pos);
+    lead_pos = rc == 0 ? wait_pos : 0;
     if (rc == 0 && leader_test_after_commit_wait)
-        leader_test_after_commit_wait(db, fno);
+        leader_test_after_commit_wait(db, wait_pos);
     return rc;
 }
 
@@ -4701,6 +4844,9 @@ static uint64_t leader_kept_pin_locked(eng *db, const struct rstate *rs)
     uint64_t lpin = atomic_load_explicit(&db->lead_lossy_pin, memory_order_acquire);
     if (lpin && (!pin || lpin < pin))
         pin = lpin;
+    uint64_t fpin = atomic_load_explicit(&db->feed_slot_pin, memory_order_acquire);
+    if (fpin && (!pin || fpin < pin))
+        pin = fpin;
     return pin;
 }
 

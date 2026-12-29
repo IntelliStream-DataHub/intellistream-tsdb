@@ -59239,6 +59239,331 @@ static void scen_ackstale(void)
     printf("  ackstale: late ACK of older epoch ignored; B caught up from WAL without a snapshot (%d rows intact)\n", nl);
 }
 
+/* H2: replicated cluster change feed — deterministic feed_id across replicas, REPLICA_OK vs MOVED on followers,
+ * durable slots across live leader failover (no FEED_RESET, no gap), and small/bulk/delete/replace/retention events. */
+struct cfeed_cap {
+    uint64_t feed_id, last_ev, min_ev;
+    uint32_t last_chk;
+    size_t n_rows, n_del, n_rep_del, n_ret, n_end, n_pos;
+    int end_status;
+    uint64_t total_rows;
+    bool stop_on_ret;
+    size_t stop_after_rows;
+    int bad_fid, bad_order;
+};
+
+static int cfeed_cb(void *ctx, const tsdb_feed_event *ev)
+{
+    struct cfeed_cap *g = ctx;
+    if (ev->kind == TSDB_FEED_END) {
+        g->n_end++;
+        g->end_status = ev->status;
+        return 0;
+    }
+    if (ev->kind == TSDB_FEED_POS) {
+        g->n_pos++;
+        if (g->feed_id && ev->feed_id != g->feed_id)
+            g->bad_fid++;
+        if (ev->event > g->last_ev) {
+            g->last_ev = ev->event;
+            g->last_chk = ev->check;
+        }
+        return 0;
+    }
+    if (g->feed_id && ev->feed_id != g->feed_id)
+        g->bad_fid++;
+    if (ev->event <= g->last_ev)
+        g->bad_order++;
+    if (g->min_ev == 0 || ev->event < g->min_ev)
+        g->min_ev = ev->event;
+    g->last_ev = ev->event;
+    g->last_chk = ev->check;
+    if (ev->kind == TSDB_FEED_ROWS) {
+        g->n_rows++;
+        g->total_rows += ev->n;
+        if (g->stop_after_rows && g->total_rows >= g->stop_after_rows)
+            return 1;
+    } else if (ev->kind == TSDB_FEED_DELETE) {
+        if (ev->origin == TSDB_FEED_ORIGIN_REPLACE)
+            g->n_rep_del++;
+        else
+            g->n_del++;
+    } else if (ev->kind == TSDB_FEED_RETENTION) {
+        g->n_ret++;
+        if (g->stop_on_ret)
+            return 1;
+    }
+    return 0;
+}
+
+struct cfeed_bg {
+    int srv;
+    uint32_t vol;
+    int rc;
+    int end_status;
+    _Atomic int started;
+};
+
+static int cfeed_bg_cb(void *ctx, const tsdb_feed_event *ev)
+{
+    struct cfeed_bg *b = ctx;
+    atomic_store(&b->started, 1);
+    if (ev->kind == TSDB_FEED_END)
+        b->end_status = ev->status;
+    return 0;
+}
+
+static void *cfeed_bg_fn(void *arg)
+{
+    struct cfeed_bg *b = arg;
+    tsdbc *c = client(b->srv);
+    tsdbc_set_retry(c, 0);
+    tsdbc_set_timeout(c, 15000);
+    tsdb_feed_opts o = {.volumes = &b->vol, .nvolumes = 1};
+    b->rc = tsdbc_feed(c, &o, cfeed_bg_cb, b);
+    tsdbc_close(c);
+    return NULL;
+}
+
+static void scen_cfeed(void)
+{
+    scenario("cfeed");
+    /* Bootstrap 4 node roots and enable the change feed on each root before creating cluster volumes
+     * (4 nodes with replicas=3 leaves 1 non-replica member NR to exercise D-S8 and REPLICA_OK routing). */
+    for (int i = 0; i < 4; i++) {
+        start(i);
+        stop(i, SIGTERM);
+        char d[PATH_MAX], a[PATH_MAX + 64], out[1024];
+        server_dir(i, d, sizeof d);
+        snprintf(a, sizeof a, "%s feed enable", d);
+        if (cli_run(a, NULL, out, sizeof out) != 0)
+            die("cfeed: %s: %s", a, out);
+        start(i);
+    }
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    node_add(0, 3);
+    await_view(0, p_voters, &want, "three voters with four members");
+    uint32_t num = 0;
+    int rc;
+    if ((rc = vol_add(0, "plant", 3, &num)) != 0 || num != 1)
+        die("cfeed: volume add plant: %s, num=%" PRIu32, cluster_strerror(rc), num);
+    struct meta_volume v;
+    await_led(0, "plant", 3, 30000, &v);
+    int L = server_of(v.leader);
+    int F = -1, NR = -1;
+    bool is_rep[4] = {false, false, false, false};
+    for (uint32_t i = 0; i < v.nrep; i++) {
+        int s = server_of(v.rep[i].node);
+        if (s >= 0 && s < 4) {
+            is_rep[s] = true;
+            await_open_gen(0, "plant", s, 1, 0);
+            if (s != L && F < 0)
+                F = s;
+        }
+    }
+    for (int i = 0; i < 4; i++)
+        if (!is_rep[i])
+            NR = i;
+    if (F < 0 || NR < 0)
+        die("cfeed: expected follower F and non-replica NR (L=%d F=%d NR=%d)", L, F, NR);
+
+    /* 1. Feed info reports on=1 and the exact same deterministic feed_id on leader and follower. */
+    tsdbc *cl = client(L);
+    tsdbc *cf = client(F);
+    tsdbc *cnr = client(NR);
+    tsdbc_set_retry(cl, 0);
+    tsdbc_set_retry(cf, 0);
+    tsdbc_set_retry(cnr, 0);
+    tsdb_feed_info fi_l[4], fi_f[4];
+    uint32_t vols_l[4], vols_f[4];
+    size_t nl = 0, nf = 0;
+    if ((rc = tsdbc_feed_info(cl, fi_l, vols_l, 4, &nl)) != 0)
+        die("cfeed: feed_info on leader: %s", ers(rc));
+    if ((rc = tsdbc_feed_info(cf, fi_f, vols_f, 4, &nf)) != 0)
+        die("cfeed: feed_info on follower: %s", ers(rc));
+    uint64_t fid_l = 0, fid_f = 0;
+    for (size_t i = 0; i < nl; i++) {
+        if (vols_l[i] == 0)
+            die("cfeed: FEED_INFO on leader exposed node-local volume 0");
+        if (vols_l[i] == num && fi_l[i].on)
+            fid_l = fi_l[i].feed_id;
+    }
+    for (size_t i = 0; i < nf; i++) {
+        if (vols_f[i] == 0)
+            die("cfeed: FEED_INFO on follower exposed node-local volume 0");
+        if (vols_f[i] == num && fi_f[i].on)
+            fid_f = fi_f[i].feed_id;
+    }
+    if (fid_l == 0 || fid_l != fid_f)
+        die("cfeed: feed_id mismatch: leader=%" PRIx64 " follower=%" PRIx64, fid_l, fid_f);
+
+    /* 2. Follower refuses subscribe without REPLICA_OK (MOVED) and refuses slot create (MOVED). */
+    struct cfeed_cap dummy = {.feed_id = fid_l};
+    tsdb_feed_opts fo_nomov = {.volumes = &num, .nvolumes = 1};
+    rc = tsdbc_feed(cf, &fo_nomov, cfeed_cb, &dummy);
+    if (rc != TSDB_ERR_MOVED)
+        die("cfeed: follower subscribe without REPLICA_OK returned %s, want MOVED", ers(rc));
+    tsdb_feed_slot_spec sp = {.name = "s_cfeed", .volumes = &num, .nvolumes = 1};
+    tsdb_feed_cursor sc = {0};
+    size_t sn = 0;
+    rc = tsdbc_feed_slot_create(cf, &sp, 0, &sc, 1, &sn);
+    if (rc != TSDB_ERR_MOVED)
+        die("cfeed: follower slot create returned %s, want MOVED", ers(rc));
+    /* Non-replica member NR must return MOVED even with REPLICA_OK (not UNAVAILABLE), and also for default
+     * nvolumes == 0 subscriptions. Out-of-range volume >= 65536 must be rejected without uint16_t truncation. */
+    tsdb_feed_opts fo_nr_rep = {.flags = TSDB_FEED_REPLICA_OK, .volumes = &num, .nvolumes = 1};
+    rc = tsdbc_feed(cnr, &fo_nr_rep, cfeed_cb, &dummy);
+    if (rc != TSDB_ERR_MOVED)
+        die("cfeed: non-replica REPLICA_OK returned %s, want MOVED", ers(rc));
+    tsdb_feed_opts fo_default = {0};
+    rc = tsdbc_feed(cnr, &fo_default, cfeed_cb, &dummy);
+    if (rc != TSDB_ERR_MOVED)
+        die("cfeed: non-replica default subscribe returned %s, want MOVED", ers(rc));
+    uint32_t bad_vol = 0x00010001u;
+    tsdb_feed_opts fo_badvol = {.volumes = &bad_vol, .nvolumes = 1};
+    rc = tsdbc_feed(cl, &fo_badvol, cfeed_cb, &dummy);
+    if (rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INVALID)
+        die("cfeed: out-of-range volume 0x10001 returned %s, want NOTFOUND/INVALID", ers(rc));
+    tsdb_feed_slot_spec sp_all = {.name = "s_cfeed_all"};
+    tsdb_feed_cursor sc_all[4] = {0};
+    size_t sn_all = 0;
+    if ((rc = tsdbc_feed_slot_create(cl, &sp_all, TSDB_FEED_SLOT_ALL_VOLUMES, sc_all, 4, &sn_all)) != 0 ||
+        sn_all != 1 || sc_all[0].volume != num || sc_all[0].feed_id != fid_l)
+        die("cfeed: ALL_VOLUMES slot create failed: rc=%s sn=%zu vol=%" PRIu32 " fid=%" PRIx64,
+            ers(rc), sn_all, sc_all[0].volume, sc_all[0].feed_id);
+    if ((rc = tsdbc_feed_slot_drop(cl, "s_cfeed_all")) != 0)
+        die("cfeed: ALL_VOLUMES slot drop failed: %s", ers(rc));
+
+    /* 3. Create durable slot on leader, write small + bulk + delete + replace + retention. */
+    if ((rc = tsdbc_feed_slot_create(cl, &sp, 0, &sc, 1, &sn)) != 0 || sn != 1 || sc.feed_id != fid_l)
+        die("cfeed: leader slot create: %s sn=%zu fid=%" PRIx64, ers(rc), sn, sc.feed_id);
+    tsdb_sid s0 = rep_series(cl, "plant.s0", "plant", 30000);
+    tsdb_sid s1 = rep_series(cl, "plant.s1", "plant", 30000);
+    for (int j = 0; j < 20; j++) {
+        int64_t ts = 1000 + 1000LL * j;
+        float val = (float)j;
+        if ((rc = tsdbc_insert_series(cl, s0, &ts, &val, 1)) != 0)
+            die("cfeed: small write %d: %s", j, ers(rc));
+    }
+    enum { BIG = 50000 };
+    int64_t *bts = malloc(BIG * sizeof *bts);
+    float *bval = malloc(BIG * sizeof *bval);
+    if (!bts || !bval)
+        die("cfeed: oom");
+    for (int j = 0; j < BIG; j++)
+        bts[j] = 1000 + 1000LL * j, bval[j] = (float)(j % 101);
+    if ((rc = tsdbc_insert_series(cl, s1, bts, bval, BIG)) != 0)
+        die("cfeed: bulk insert: %s", ers(rc));
+    if ((rc = tsdbc_delete_range(cl, s1, 1000 + 1000LL * 50, 1000 + 1000LL * 100)) != 0)
+        die("cfeed: delete_range: %s", ers(rc));
+    for (int j = 0; j < 5; j++)
+        bts[j] = 1000 + 1000LL * (200 + j), bval[j] = -5.0f;
+    tsdb_values rtv = {TSDB_FLOAT32, bval, NULL};
+    if ((rc = tsdbc_replace_range(cl, s1, 1000 + 1000LL * 200, 1000 + 1000LL * 250, bts, &rtv, 5)) != 0)
+        die("cfeed: replace_range: %s", ers(rc));
+    free(bts);
+    free(bval);
+    if ((rc = tsdbc_set_retention(cl, s0, 100LL * 366 * 86400000)) != 0)
+        die("cfeed: set_retention: %s", ers(rc));
+
+    /* 4. Stream from leader via durable slot and verify all event kinds + advance slot. */
+    struct cfeed_cap cap_l = {.feed_id = fid_l, .stop_on_ret = true};
+    tsdb_feed_opts fo_vol = {.volumes = &num, .nvolumes = 1};
+    rc = tsdbc_feed_slot(cl, "s_cfeed", &fo_vol, cfeed_cb, &cap_l);
+    if (rc != TSDB_ERR_STOPPED || cap_l.bad_fid || cap_l.bad_order || cap_l.total_rows < 20 + BIG + 5 ||
+        cap_l.n_del < 1 || cap_l.n_rep_del < 1 || cap_l.n_ret < 1)
+        die("cfeed: leader slot stream failed: rc=%s rows=%" PRIu64 " del=%zu rdel=%zu ret=%zu bad_fid=%d bad_ord=%d",
+            ers(rc), cap_l.total_rows, cap_l.n_del, cap_l.n_rep_del, cap_l.n_ret, cap_l.bad_fid, cap_l.bad_order);
+    tsdb_feed_cursor adv = {.feed_id = fid_l, .event = cap_l.last_ev, .check = cap_l.last_chk, .volume = num};
+    if ((rc = tsdbc_feed_advance(cl, "s_cfeed", &adv, 1, 0)) != 0)
+        die("cfeed: advance on leader: %s", ers(rc));
+    /* D-S8 routing checks: ids-only subscribe, slot-only subscribe/advance/drop on non-replica NR and follower F
+     * must return MOVED (not NOTFOUND or DENIED). */
+    tsdb_feed_opts fo_ids = {.ids = &s0, .nids = 1};
+    if ((rc = tsdbc_feed(cf, &fo_ids, cfeed_cb, &dummy)) != TSDB_ERR_MOVED)
+        die("cfeed: follower ids-only subscribe returned %s, want MOVED", ers(rc));
+    if ((rc = tsdbc_feed(cnr, &fo_ids, cfeed_cb, &dummy)) != TSDB_ERR_MOVED)
+        die("cfeed: non-replica ids-only subscribe returned %s, want MOVED", ers(rc));
+    tsdb_feed_opts fo_slot_only = {0};
+    if ((rc = tsdbc_feed_slot(cnr, "s_cfeed", &fo_slot_only, cfeed_cb, &dummy)) != TSDB_ERR_MOVED)
+        die("cfeed: non-replica slot-only subscribe returned %s, want MOVED", ers(rc));
+    if ((rc = tsdbc_feed_advance(cnr, "s_cfeed", &adv, 1, 0)) != TSDB_ERR_MOVED)
+        die("cfeed: non-replica advance returned %s, want MOVED", ers(rc));
+    if ((rc = tsdbc_feed_slot_drop(cnr, "s_cfeed")) != TSDB_ERR_MOVED)
+        die("cfeed: non-replica slot drop returned %s, want MOVED", ers(rc));
+    tsdbc_close(cnr);
+
+    /* 5. Stream from follower WITH REPLICA_OK and verify the replica delivers the same committed events. */
+    struct cfeed_cap cap_f = {.feed_id = fid_l, .stop_on_ret = true};
+    tsdb_feed_opts fo_rep = {.flags = TSDB_FEED_FROM_OLDEST | TSDB_FEED_REPLICA_OK, .volumes = &num, .nvolumes = 1};
+    rc = tsdbc_feed(cf, &fo_rep, cfeed_cb, &cap_f);
+    if (rc != TSDB_ERR_STOPPED || cap_f.bad_fid || cap_f.bad_order || cap_f.total_rows < 20 + BIG + 5 ||
+        cap_f.n_del < 1 || cap_f.n_rep_del < 1 || cap_f.n_ret < 1)
+        die("cfeed: follower REPLICA_OK stream failed: rc=%s rows=%" PRIu64 " del=%zu rdel=%zu ret=%zu bad_fid=%d",
+            ers(rc), cap_f.total_rows, cap_f.n_del, cap_f.n_rep_del, cap_f.n_ret, cap_f.bad_fid);
+
+    /* 6. Open a live leader stream on L, transfer leadership to F, and verify old stream ends with MOVED. */
+    struct cfeed_bg bg = {.srv = L, .vol = num};
+    pthread_t bgt;
+    if (pthread_create(&bgt, NULL, cfeed_bg_fn, &bg) != 0)
+        die("cfeed: pthread_create");
+    for (uint64_t t0 = now_ms(); !atomic_load(&bg.started) && now_ms() - t0 < 5000;)
+        usleep(10000);
+    char why[256] = {0};
+    for (uint64_t t0 = now_ms(); (rc = tr_lead(num, ids[F], why, sizeof why)) != 0; usleep(200000))
+        if (now_ms() - t0 > 15000)
+            die("cfeed: transfer to F failed: %s %s", cluster_strerror(rc), why);
+    pthread_join(bgt, NULL);
+    if (bg.rc != TSDB_ERR_MOVED && bg.end_status != TSDB_ERR_MOVED)
+        die("cfeed: old leader stream did not end with MOVED (rc=%s end=%s)", ers(bg.rc), ers(bg.end_status));
+    tsdbc_close(cl);
+
+    /* 7. On new leader F, slot "s_cfeed" survives failover with the same feed_id and resumes with zero gap. */
+    tsdb_feed_slot_info *slist = NULL;
+    size_t nslist = 0;
+    if ((rc = tsdbc_feed_slot_list(cf, &slist, &nslist)) != 0 || nslist < 1)
+        die("cfeed: slot_list on new leader F: %s n=%zu", ers(rc), nslist);
+    bool found_slot = false;
+    for (size_t i = 0; i < nslist; i++) {
+        if (!strcmp(slist[i].name, "s_cfeed") && slist[i].nvols == 1 && slist[i].vols[0].volume == num &&
+            slist[i].vols[0].feed_id == fid_l && slist[i].vols[0].event == adv.event)
+            found_slot = true;
+    }
+    tsdbc_feed_slot_list_free(slist, nslist);
+    if (!found_slot)
+        die("cfeed: slot s_cfeed did not survive failover to F with feed_id=%" PRIx64 " ev=%" PRIu64, fid_l, adv.event);
+
+    for (int j = 0; j < 10; j++) {
+        int64_t ts = 100000000LL + 1000LL * j;
+        float val = 500.0f + (float)j;
+        for (uint64_t t0 = now_ms();
+             (rc = tsdbc_insert_series(cf, s0, &ts, &val, 1)) == TSDB_ERR_UNAVAILABLE || rc == TSDB_ERR_MOVED;
+             usleep(20000))
+            if (now_ms() - t0 > 10000)
+                die("cfeed: post-failover write %d on F stayed %s", j, ers(rc));
+        if (rc != 0)
+            die("cfeed: post-failover write %d on F: %s", j, ers(rc));
+    }
+    struct cfeed_cap cap_post = {.feed_id = fid_l, .stop_after_rows = 10};
+    rc = tsdbc_feed_slot(cf, "s_cfeed", &fo_vol, cfeed_cb, &cap_post);
+    if (rc != TSDB_ERR_STOPPED || cap_post.bad_fid || cap_post.bad_order || cap_post.total_rows != 10 ||
+        cap_post.min_ev <= adv.event)
+        die("cfeed: post-failover slot stream failed: rc=%s rows=%" PRIu64 " min_ev=%" PRIu64 " adv=%" PRIu64,
+            ers(rc), cap_post.total_rows, cap_post.min_ev, adv.event);
+    tsdb_feed_cursor adv2 = {.feed_id = fid_l, .event = cap_post.last_ev, .check = cap_post.last_chk, .volume = num};
+    if ((rc = tsdbc_feed_advance(cf, "s_cfeed", &adv2, 1, 0)) != 0)
+        die("cfeed: advance on new leader F: %s", ers(rc));
+    if ((rc = tsdbc_feed_slot_drop(cf, "s_cfeed")) != 0)
+        die("cfeed: drop slot on new leader F: %s", ers(rc));
+    tsdbc_close(cf);
+    stop_all();
+    printf("  cfeed: replicated cluster feed, REPLICA_OK, MOVED on transfer, and durable slot continuity across failover ok\n");
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -59308,7 +59633,7 @@ int main(int argc, char **argv)
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring}, {"gonetarget", scen_gonetarget},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
                {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade},
-               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"convstop", scen_convstop}, {"salvagebackup", scen_salvagebackup}, {"storagegw", scen_storagegw}, {"clusterui", scen_clusterui}, {"iostat", scen_iostat}, {"coordinator", scen_coordinator}};
+               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"convstop", scen_convstop}, {"salvagebackup", scen_salvagebackup}, {"storagegw", scen_storagegw}, {"clusterui", scen_clusterui}, {"iostat", scen_iostat}, {"coordinator", scen_coordinator}, {"cfeed", scen_cfeed}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

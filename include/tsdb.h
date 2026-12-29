@@ -665,7 +665,9 @@ typedef struct tsdb_feed_selector {
  * reader was away, or no position of it was stored), so it starts at its oldest event and nothing of it is left out in
  * silence: when events of it are gone already it ends with TSDB_ERR_FEED_GONE. (One that holds none of the `ids` asked
  * for, without selectors, starts at now.) TSDB_FEED_FROM_OLDEST: every such volume at the oldest event still kept. */
-enum { TSDB_FEED_FROM_OLDEST = 1 };
+/* Flags for tsdb_feed_opts.flags. TSDB_FEED_FROM_OLDEST: start volumes without a cursor at the oldest event still kept.
+ * TSDB_FEED_REPLICA_OK: on a replicated cluster, allow streaming from an ISR replica (not only the volume's leader). */
+enum { TSDB_FEED_FROM_OLDEST = 1, TSDB_FEED_REPLICA_OK = 2 };
 
 typedef struct tsdb_feed_opts {
     const tsdb_sid *ids;                 /* the series wanted: any of these ids, */

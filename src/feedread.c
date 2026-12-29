@@ -109,7 +109,7 @@ enum { START_NOW, START_OLDEST /* that is still kept */, START_FIRST /* GONE whe
 typedef struct feed_vol {
     uint32_t volume;
     uint8_t start;
-    bool started, ended;
+    bool started, ended, is_cluster;
     int status;
     uint64_t feed_id;
     uint64_t pos;       /* everything up to here has been returned or was not selected */
@@ -166,7 +166,7 @@ struct tsdb_feed {
     size_t nids;
     tsdb_feed_selector *sels;
     size_t nsels;
-    bool all_volumes, from_oldest, has_ro;
+    bool all_volumes, from_oldest, replica_ok, has_ro;
     char slot_name[TSDB_FEED_SLOT_NAME_MAX + 1]; /* F4: non-empty when opened via tsdb_feed_open_slot */
     uint64_t slot_id;
     int (*accept)(void *, tsdb_sid, const char *);
@@ -343,6 +343,8 @@ static int seg_list(eng *db, uint64_t above, uint64_t **out, size_t *n)
         if (db->wsegs[i].seq > above)
             rc = seg_push(out, n, &cap, db->wsegs[i].seq);
     pthread_mutex_unlock(&db->wsegs_mu);
+    if (rc == 0 && db->rp)
+        rc = replica_list_segs(db, above, out, n, &cap);
     pthread_mutex_lock(&db->feed_lock);
     for (size_t i = 0; rc == 0 && i < db->nfidx; i++)
         if (db->fidx[i].seq > above)
@@ -760,7 +762,7 @@ static int seg_advance(eng *db, feed_vol *v)
     size_t n;
     if (feedread_test_hook)
         feedread_test_hook();
-    durable = db->opt.read_only ? ro_durable_fno(db, v, false) : atomic_load(&db->wal_durable);
+    durable = db->opt.read_only ? ro_durable_fno(db, v, false) : eng_feed_deliverable_fno(db);
     int rc = seg_list(db, v->seq, &s, &n);
     for (size_t i = 0; rc == 0 && next == 0 && i < n; i++) {
         uint64_t first = 0;
@@ -1077,12 +1079,26 @@ static int commit_next(tsdb_feed *f, feed_vol *v, eng *db, tsdb_feed_event *ev)
                 }
                 return 0;
             }
-            char link[MK_NAME_MAX + 1];
-            const char *name;
+            char link[MK_NAME_MAX + 1], open_name[MK_NAME_MAX + 1];
+            const char *name = NULL;
             snprintf(link, sizeof link, "%.*s", (int)mf.name_len, mf.name);
-            if (!feed_link_file(link, NULL, &name))
+            int rc;
+            if (feed_link_file(link, NULL, &name)) {
+                rc = part_open_as(db->dirfd, link, name, true, &v->p);
+            } else if ((eng_jr(db) || db->rp || db->replica_req) && part_file_name(link)) {
+                uint64_t key = replica_stage_key(link);
+                replica_keep_path(open_name, sizeof open_name, v->rec_first, key);
+                rc = part_open_as(db->dirfd, open_name, link, true, &v->p);
+                if (rc == TSDB_ERR_NOTFOUND) {
+                    char sp[64];
+                    replica_stage_name(sp, sizeof sp, key);
+                    rc = part_open_as(db->dirfd, sp, link, true, &v->p);
+                    if (rc == TSDB_ERR_NOTFOUND) /* concurrent leader_links_drop renamed stage_ -> keep_ */
+                        rc = part_open_as(db->dirfd, open_name, link, true, &v->p);
+                }
+            } else {
                 return TSDB_ERR_CORRUPT;
-            int rc = part_open_as(db->dirfd, link, name, true, &v->p);
+            }
             if (rc == 0 && v->p->index_hash != mf.header_check)
                 rc = TSDB_ERR_CORRUPT;
             if (rc) {
@@ -1144,10 +1160,10 @@ static int commit_next(tsdb_feed *f, feed_vol *v, eng *db, tsdb_feed_event *ev)
 static uint64_t feed_now(eng *db)
 {
     if (feedread_test_mutant == FR_MUT_NOW_EARLY)
-        return atomic_load(&db->wal_durable);
+        return eng_feed_deliverable_fno(db);
     pthread_mutex_lock(&db->flush_lock);
     pthread_mutex_lock(&db->publish_lock);
-    uint64_t now = atomic_load(&db->wal_durable);
+    uint64_t now = eng_feed_deliverable_fno(db);
     pthread_mutex_unlock(&db->publish_lock);
     pthread_mutex_unlock(&db->flush_lock);
     return now;
@@ -1157,6 +1173,8 @@ static uint64_t feed_now(eng *db)
  * its first event (feed_id stays 0 when the feed is off or the volume cannot be reached: vol_step ends it). */
 static void vol_resolve(feed_vol *v, eng *db)
 {
+    if (db->replica_req)
+        v->is_cluster = true;
     if (v->feed_id != 0)
         return;
     if (db->opt.read_only) {
@@ -1188,8 +1206,12 @@ static int vol_step(tsdb_feed *f, feed_vol *v, eng *db, tsdb_feed_event *ev)
         return v->slot_end_status;
     uint64_t id, fl;
     uint32_t fc;
-    if (eng_jr(db) || db->rp || (!db->opt.read_only && !atomic_load(&db->feed_on)))
+    if (db->replica_req)
+        v->is_cluster = true;
+    if (!db->opt.read_only && !atomic_load(&db->feed_on))
         return TSDB_ERR_INVALID;
+    if (!f->replica_ok && (db->rp != NULL || atomic_load(&db->lead_deposed)))
+        return TSDB_ERR_MOVED;
     if (db->opt.read_only) {
         int mrc = ro_meta_refresh(db, v, false, &id, &fl, &fc);
         if (mrc != 0)
@@ -1252,7 +1274,7 @@ static int vol_step(tsdb_feed *f, feed_vol *v, eng *db, tsdb_feed_event *ev)
                 return TSDB_ERR_FEED_RESET;
             durable = ro_durable_fno(db, v, false);
         } else {
-            durable = atomic_load(&db->wal_durable);
+            durable = eng_feed_deliverable_fno(db);
             floor_get(db, &id, &fl, &fc);
         }
         if (v->pos < fl && feedread_test_mutant != FR_MUT_NO_FLOOR)
@@ -1269,6 +1291,8 @@ static int vol_step(tsdb_feed *f, feed_vol *v, eng *db, tsdb_feed_event *ev)
                 durable = ro_durable_fno(db, v, !v->have_fpos || v->fpos_fno < v->pos);
                 if (v->pos > MAX(durable, fl))
                     return db->opt.follow ? 0 : TSDB_ERR_FEED_RESET; /* live follower waits; offline RO resets */
+            } else if (db->rp != NULL) {
+                return 0; /* REPLICA_OK: lagging ISR replica waits for replication to reach leader's cursor */
             } else {
                 return TSDB_ERR_FEED_RESET;
             }
@@ -1461,6 +1485,8 @@ static int vol_add(tsdb_feed *f, uint32_t volume, const tsdb_feed_cursor *c, uin
         if (feedread_test_mutant != FR_MUT_NO_VCHECK)
             f->v[f->nv].check = c->check; /* here: a volume that is away now still has the position it was given */
     }
+    if (feed_db_is_cluster(f->t) && volume > 0)
+        f->v[f->nv].is_cluster = true;
     eng *db = feed_volume_ref(f->t, volume);
     if (db) {
         if (db->opt.read_only)
@@ -1497,8 +1523,8 @@ int tsdb_feed_open(tsdb *t, const tsdb_feed_opts *o, tsdb_feed **out)
     *out = NULL;
     if (!o)
         o = &none;
-    if ((o->flags & ~(uint32_t)TSDB_FEED_FROM_OLDEST) || (o->nids && !o->ids) || (o->nselectors && !o->selectors) ||
-        (o->ncursors && !o->cursors) || !o->volumes != !o->nvolumes)
+    if ((o->flags & ~(uint32_t)(TSDB_FEED_FROM_OLDEST | TSDB_FEED_REPLICA_OK)) || (o->nids && !o->ids) ||
+        (o->nselectors && !o->selectors) || (o->ncursors && !o->cursors) || !o->volumes != !o->nvolumes)
         return TSDB_ERR_INVALID;
     uint32_t nvol = tsdb_volume_count(t);
     for (size_t i = 0; i < o->nselectors; i++)
@@ -1558,7 +1584,8 @@ int tsdb_feed_open(tsdb *t, const tsdb_feed_opts *o, tsdb_feed **out)
         return TSDB_ERR_NOMEM;
     f->t = t;
     f->all_volumes = !o->volumes;
-    f->from_oldest = o->flags & TSDB_FEED_FROM_OLDEST;
+    f->from_oldest = (o->flags & TSDB_FEED_FROM_OLDEST) != 0;
+    f->replica_ok = (o->flags & TSDB_FEED_REPLICA_OK) != 0;
     f->accept = o->accept;
     f->actx = o->accept_ctx;
     int rc = 0;
@@ -1580,8 +1607,9 @@ int tsdb_feed_open(tsdb *t, const tsdb_feed_opts *o, tsdb_feed **out)
         else
             f->nsels++;
     }
+    bool is_cl = feed_db_is_cluster(t);
     size_t n = o->volumes ? o->nvolumes : nvol;
-    for (size_t i = 0; rc == 0 && i < n; i++) {
+    for (size_t i = (o->volumes || !is_cl) ? 0 : 1; rc == 0 && i < n; i++) {
         uint32_t vol = o->volumes ? o->volumes[i] : (uint32_t)i;
         const tsdb_feed_cursor *c = NULL;
         for (size_t k = 0; k < o->ncursors; k++)
@@ -1677,8 +1705,8 @@ int tsdb_feed_open_slot(tsdb *t, const char *slot, const tsdb_feed_opts *o, tsdb
         return TSDB_ERR_INVALID;
     if (!o)
         o = &none;
-    if (o->flags || (o->ncursors && !o->cursors) || (o->nids && !o->ids) || (o->nselectors && !o->selectors) ||
-        !o->volumes != !o->nvolumes)
+    if ((o->flags & ~(uint32_t)TSDB_FEED_REPLICA_OK) || (o->ncursors && !o->cursors) || (o->nids && !o->ids) ||
+        (o->nselectors && !o->selectors) || !o->volumes != !o->nvolumes)
         return TSDB_ERR_INVALID;
     for (size_t i = 0; i < o->nselectors; i++)
         if (o->selectors[i].kind > TSDB_FEED_SEL_GLOB ||
@@ -1763,6 +1791,7 @@ int tsdb_feed_open_slot(tsdb *t, const char *slot, const tsdb_feed_opts *o, tsdb
     snprintf(f->slot_name, sizeof f->slot_name, "%s", slot);
     f->slot_id = info.slot_id;
     f->all_volumes = !o->volumes && (info.flags & TSDB_FEED_SLOT_ALL_VOLUMES) != 0;
+    f->replica_ok = (o->flags & TSDB_FEED_REPLICA_OK) != 0;
     f->accept = o->accept;
     f->actx = o->accept_ctx;
     if (o->nids) {
@@ -1813,15 +1842,16 @@ int tsdb_feed_next(tsdb_feed *f, int timeout_ms, tsdb_feed_event *ev)
     const int64_t deadline = timeout_ms < 0 ? INT64_MAX : eng_mono_ms() + timeout_ms;
     for (;;) {
         uint64_t gen = wait_begin();
-        if (f->all_volumes)
-            for (uint32_t n = tsdb_volume_count(f->t); f->nv < n;) {
+        if (f->all_volumes) {
+            uint32_t next_vol = f->nv ? (f->v[f->nv - 1].volume + 1u) : (feed_db_is_cluster(f->t) ? 1u : 0u);
+            for (uint32_t n = tsdb_volume_count(f->t); next_vol < n; next_vol++) {
                 int rc;
                 if (f->slot_name[0]) {
-                    rc = vol_add_slot(f, (uint32_t)f->nv);
+                    rc = vol_add_slot(f, next_vol);
                 } else {
                     /* its first writes were made before anyone could look */
-                    const bool first = vol_asked(f, (uint32_t)f->nv) || feedread_test_mutant == FR_MUT_LATE_FIRST;
-                    rc = vol_add(f, (uint32_t)f->nv, NULL,
+                    const bool first = vol_asked(f, next_vol) || feedread_test_mutant == FR_MUT_LATE_FIRST;
+                    rc = vol_add(f, next_vol, NULL,
                                  f->from_oldest ? START_OLDEST : first ? START_FIRST : START_NOW);
                 }
                 if (rc) {
@@ -1831,6 +1861,7 @@ int tsdb_feed_next(tsdb_feed *f, int timeout_ms, tsdb_feed_event *ev)
                 if (feedread_test_mutant == FR_MUT_TURN)
                     f->turn = f->nv - 1;
             }
+        }
         bool progress = false, alive = false;
         for (size_t i = 0, steps = f->nv; i < steps; i++) {
             feed_vol *v = &f->v[f->turn];
@@ -1839,7 +1870,7 @@ int tsdb_feed_next(tsdb_feed *f, int timeout_ms, tsdb_feed_event *ev)
                 continue;
             }
             eng *db = feed_volume_ref(f->t, v->volume);
-            int rc = TSDB_ERR_UNAVAILABLE;
+            int rc = v->is_cluster ? TSDB_ERR_MOVED : TSDB_ERR_UNAVAILABLE;
             if (db) {
                 f->cc = cc_get(db);
                 rc = f->cc ? vol_step(f, v, db, ev) : TSDB_ERR_NOMEM;

@@ -81,7 +81,7 @@ void feed_note_first(struct eng *db, uint64_t first); /* the first number still 
 
 /* The links that a marker's payload names (a COMMIT's; none otherwise): the bytes that only they hold (the part was
  * merged away or dropped), and with `unlink` they go (the cleaner, after its floor is durable). */
-uint64_t feed_marker_links(struct eng *db, const uint8_t *payload, size_t n, bool unlink);
+uint64_t feed_marker_links(struct eng *db, uint64_t marker_fno, const uint8_t *payload, size_t n, bool unlink);
 
 /* Planted bugs (tests/test_feed.c --mutant NAME, each must fail it). */
 enum { FL_MUT_NONE = 0, FL_MUT_NO_RECOVER, FL_MUT_INTENT_EARLY, FL_MUT_NO_LINK, FL_MUT_NO_DROP_REDO, FL_MUT_NO_RET_REDO,

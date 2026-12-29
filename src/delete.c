@@ -326,7 +326,12 @@ int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int6
                 memcpy(mp, all.p, all.n * sizeof *mp);
             if (rows.n)
                 memcpy(mp + all.n, rows.p, rows.n * sizeof *mp);
-            struct jr_commit_arg ja = {mp, all.n + rows.n, rows.n ? MK_OP_REPLACE : MK_OP_DELETE, NULL};
+            struct jr_commit_arg ja = {.ps = mp,
+                                       .n = all.n + rows.n,
+                                       .op = rows.n ? MK_OP_REPLACE : MK_OP_DELETE,
+                                       .series = series,
+                                       .lo = start,
+                                       .hi = end};
             rc = jr_intent(db, JR_COMMIT, &ja);
             marked = rc == 0 && (all.n + rows.n) > 0;
             free(mp);

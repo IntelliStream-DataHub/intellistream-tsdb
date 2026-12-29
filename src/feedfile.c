@@ -148,6 +148,11 @@ void feed_cfg_defaults(feed_cfg *c, const feed_opts *o)
     }
 }
 
+uint64_t feed_cluster_id_from_uuid(const uint8_t uuid[16])
+{
+    return xxh64(uuid, 16, 0x46454544434c5553ull) | 1ull;
+}
+
 static void feed_fill(uint8_t *b, const feed_cfg *c)
 {
     uint32_t version = 1;
@@ -643,6 +648,56 @@ int fslots_set_floor(struct eng *db, uint64_t floor_event, uint32_t floor_check)
     return fslots_checkpoint(db, floor_event, floor_check, false);
 }
 
+int fslots_snapshot_capture(struct eng *db, uint64_t floor_event, uint64_t ckpt_fno, feed_cfg *cfg_out,
+                            uint8_t **img_out, size_t *img_len_out)
+{
+    *img_out = NULL;
+    *img_len_out = 0;
+    uint8_t body[FS_PAGE - FS_HDR];
+    uint32_t body_len = 0;
+    uint64_t ckpt = ckpt_fno;
+    pthread_mutex_lock(&db->feed_lock);
+    if (cfg_out)
+        *cfg_out = db->feed;
+    uint64_t fl = MAX(db->feed_floor_event, floor_event);
+    uint32_t fc = db->feed_floor_event >= floor_event ? db->feed_floor_check : 0;
+    uint64_t ret_fed = db->fs_ret_fed;
+    int rc = feedslot_eng_encode_locked(db, body, sizeof body, &body_len, &ckpt);
+    pthread_mutex_unlock(&db->feed_lock);
+    if (rc)
+        return rc;
+    uint8_t *img = calloc(2, FS_PAGE);
+    if (!img)
+        return TSDB_ERR_NOMEM;
+    /* Keep ckpt_fno at the caller's bound (<= P, lowered below any in-flight MK_FEED_SLOT pin) so any unapplied
+     * MK_FEED_SLOT markers <= P in shipped WAL segments replay on the snapshot recipient. */
+    fslots s = {.gen = 1, .floor_event = fl, .ret_fed = ret_fed, .ckpt_fno = ckpt_fno, .floor_check = fc,
+                .body_len = body_len};
+    fs_fill(img, &s, body_len ? body : NULL);
+    s.gen = 0;
+    fs_fill(img + FS_PAGE, &s, body_len ? body : NULL);
+    *img_out = img;
+    *img_len_out = 2 * FS_PAGE;
+    return 0;
+}
+
+int fslots_snapshot_write_img(int dirfd, const uint8_t *img, size_t img_len)
+{
+    feed_dir d = {dirfd, NULL, false};
+    return put_file(&d, FEEDSLOTS_FILE ".tmp", FEEDSLOTS_FILE, img, img_len);
+}
+
+int fslots_snapshot_write(struct eng *db, int dirfd, uint64_t floor_event)
+{
+    uint8_t *img = NULL;
+    size_t img_len = 0;
+    int rc = fslots_snapshot_capture(db, floor_event, floor_event, NULL, &img, &img_len);
+    if (rc == 0)
+        rc = fslots_snapshot_write_img(dirfd, img, img_len);
+    free(img);
+    return rc;
+}
+
 /* ------------------------------------------------------------ META's word */
 
 static const char *line_end(const char *l) { const char *e = strchr(l, '\n'); return e ? e : l + strlen(l); }
@@ -954,6 +1009,26 @@ int feed_dir_enable(const feed_dir *d, const feed_cfg *cfg, uint64_t floor_event
     if ((rc = fslots_make(d, floor_event, ret_size)) != 0 || (rc = dsync(d)) != 0)
         return rc;
     if ((rc = feed_cfg_write(d, cfg)) != 0) /* FEED last: it is "on" */
+        return rc;
+    return dsync(d);
+}
+
+int feed_dir_enable_cluster(const feed_dir *d, const feed_cfg *cfg, uint64_t floor_event)
+{
+    feed_cfg have;
+    feed_state st;
+    int rc = feed_dir_state(d->dirfd, &st);
+    if (rc)
+        return rc;
+    if (st.word && st.logword && st.feed && feed_cfg_read(d->dirfd, &have) == 0 && fslots_intact(d->dirfd))
+        return 0;
+    if ((rc = meta_require(d->dirfd, d->sync, FEED_WORDS)) != 0)
+        return rc;
+    struct stat sb;
+    uint64_t ret_size = fstatat(d->dirfd, "RETENTION", &sb, 0) == 0 ? (uint64_t)sb.st_size : 0;
+    if ((rc = fslots_make(d, floor_event, ret_size)) != 0 || (rc = dsync(d)) != 0)
+        return rc;
+    if ((rc = feed_cfg_write(d, cfg)) != 0)
         return rc;
     return dsync(d);
 }
