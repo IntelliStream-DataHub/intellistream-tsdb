@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en" data-tsdb-ver="v0.14.0" data-tsdb-root="../../../">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Testing</title>
+<meta name="description" content="tsdb docs|How tsdb is tested: formal verification with TLA+ and Specular, Jepsen fault injection, kernel block-layer and KVM power cuts, mutation testing, fuzzing, deterministic simulators, and sanitizers.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate icon" href="../assets/favicon.png" type="image/png" sizes="32x32">
+<link rel="stylesheet" href="../assets/site.css?v=5204ed6-51b910">
+<script src="../assets/site.js?v=5204ed6-51b910"></script>
+<link rel="stylesheet" href="../../../assets/versions.css?v=5204ed6-51b910">
+<script src="../../../assets/versions.js?v=5204ed6-51b910"></script>
+</head>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>tsdb</span></a>
+<nav class="topnav" id="topnav" aria-label="Main"><a href="../index.html">Home</a><a href="../docs/index.html">Docs</a><a href="../docs/benchmarks.html">Benchmarks</a><a class="gh" href="https://github.com/IntelliStream-DataHub/intellistream-tsdb"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a></nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+<div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
+<div class="doc-shell">
+<aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="sql.html">SQL server</a></li><li><a href="mcp.html">MCP server</a></li><li><a href="server.html">The server, tsdbd</a></li><li><a href="users.html">Users and roles</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html">Monitoring UI</a></li><li><a href="cluster.html">Cluster</a></li><li><a href="benchmarks.html">Benchmarks</a></li><li><a href="testing.html" aria-current="page">Testing</a></li></ul></nav></aside>
+<main id="main" class="doc">
+<h1>Testing</h1>
+<p class="lead">Durability and replication guarantees only hold where something actively tries to break them. tsdb is
+tested across seven layers — from TLA+ formal verification and Jepsen fault injection down to Linux
+<code>dm-log-writes</code> and KVM hard power cuts, fuzzing, sanitizers, and mutation testing that verifies the test
+suites themselves have teeth.</p>
+
+<h2 id="overview">Test layers at a glance</h2>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Layer</th><th scope="col">What it checks</th><th scope="col">Scope</th><th scope="col">Entry point</th></tr></thead>
+<tbody>
+<tr><td><a href="#formal">Formal verification (TLA+)</a></td><td>Replication core, driver, fencing, leases, moves, healing, recovery</td><td>TLA+ safety &amp; liveness model checking</td><td><a href="https://github.com/specular-org/Specular">Specular</a> + TLC (external models)</td></tr>
+<tr><td><a href="#jepsen">Jepsen fault injection</a></td><td>Durability, atomic visibility, stale &amp; monotonic reads, EC, tiering, auth, upgrades</td><td>Single-node, directory tiers, 5–22 node clusters</td><td><code>make jepsen</code>, <code>make jepsen-cluster</code></td></tr>
+<tr><td><a href="#crash">Kernel &amp; KVM power cuts</a></td><td>Real <code>ext4</code>/<code>XFS</code> crash consistency and missing <code>fsync</code></td><td><code>dm-log-writes</code>, <code>dm-flakey</code>, 1-VM &amp; 3-VM blackouts</td><td><code>make test-crash-block</code>, <code>make test-crash-vm</code></td></tr>
+<tr><td><a href="#mutation">Mutation testing</a></td><td>Tests fail when real bugs are planted in production code</td><td>Over 70 <code>*-mutants</code> suites + Jepsen &amp; integration selftests</td><td><code>tools/mutants.sh</code>, <code>make *-mutants</code></td></tr>
+<tr><td><a href="#fuzz">Fuzzing &amp; sanitizers</a></td><td>Corrupt files, wire frames, memory safety, UB, data races</td><td>26 fuzz harnesses, ASan+UBSan, TSan, x86-64-v2/v3/v4</td><td><code>make fuzz</code>, <code>make asan</code>, <code>make tsan</code></td></tr>
+<tr><td><a href="#sim">Simulators &amp; soak</a></td><td>Sans-IO replication, Raft metadata, placement, long runs</td><td>&gt;1M replication seeds, 5k meta seeds, 10k placement seeds</td><td><code>make meta-soak</code>, <code>make place-soak</code></td></tr>
+<tr><td><a href="#suites">Unit, client &amp; gate suites</a></td><td>Engine, over 300 cluster scenarios, 4 clients, SQL/MCP, RDMA, Pulsar</td><td>Over 140 C test binaries, C/Rust/Python/Java, weekly &amp; release gates</td><td><code>make test</code>, <code>make test-clients</code>, <code>tools/weekly-gate.sh</code></td></tr>
+</tbody>
+</table></div>
+
+<h2 id="formal">Formal verification with TLA+ and Specular</h2>
+<p>Random simulation of the sans-IO replication core (<code>src/repl.c</code>) already runs over more than a million
+seeds, but a standalone simulator fakes the disk, engine swap, driver queue, and metadata group. To check those seams
+systematically, tsdb models the cluster replication protocol in TLA+ and searches it with TLC through
+<a href="https://github.com/specular-org/Specular">Specular</a> across both safety and liveness properties.</p>
+<ul>
+<li><strong>What is modeled:</strong> the replication core (<code>src/repl.c</code>) together with the per-volume driver
+(<code>server/repld.c</code>), replica-set changes (<code>server/rset.c</code>), planned leader transfers
+(<code>server/rtransfer.c</code>), the engine promote/demote seam (<code>src/replica.c</code>), <code>REPL</code>
+checkpoint persistence (<code>src/replfile.c</code>), read-lease and promotion fencing (<code>server/cluster.c</code>),
+replica moves (<code>server/cmove.c</code>), healing (<code>server/cheal.c</code>), and placement
+(<code>server/place.c</code>, <code>server/pout.c</code>).</li>
+<li><strong>Safety and liveness hunting:</strong> TLC combines breadth-first search and random simulation to check that
+acknowledged writes are never lost or resurrected, two leaders never serve overlapping leases, a move never deletes the
+last good copy, and repairs terminate once faults heal.</li>
+<li><strong>Real-server reproduction first:</strong> a model-checking counterexample is treated as a hypothesis until it
+is reproduced on real <code>tsdbd</code> processes. Many design-level findings are documented in
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/design-cluster.md"><code>docs/design-cluster.md</code></a>
+and
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/design-cluster-data.md"><code>docs/design-cluster-data.md</code></a>;
+each confirmed defect gets a regression test in the suite that covers it (<code>tests/test_cluster.c</code>,
+<code>tests/test_replica.c</code>, <code>tests/test_cvol.c</code>, <code>tests/test_repl.c</code>, or
+<code>tests/sim_repl.c</code>) and a planted mutant where applicable.</li>
+</ul>
+
+<h2 id="jepsen">Jepsen fault injection</h2>
+<p>Two C harnesses modelled on <a href="https://jepsen.io">Jepsen</a> — <code>tests/jepsen/jepsen.c</code> (single-node
+and directory tiers) and <code>tests/jepsen/jepsen_cluster.c</code> (5-node to 22-node clusters) — drive concurrent
+clients while injecting faults on both the <code>io_uring</code> and <code>epoll</code> backends:</p>
+<ul>
+<li><strong>Single-node and tier nemeses (<code>make jepsen</code>):</strong> <code>kill -9</code>, simulated power
+loss via <code>LD_PRELOAD</code> <code>libcrashfs.so</code> (keeping arbitrary subsets of unsynced writes and
+renames), process pauses, disk <code>EIO</code>/stalls/rate limits/full disks via <code>liboutagefs.so</code>,
+misdirected I/O (with checksum verification both on and off), bit-rot at rest, named settle and partial-partition EC
+re-encode crash points (<code>TSDB_SETTLE_CRASH_AT</code>), and runs with authentication enabled.</li>
+<li><strong>Cluster nemeses (<code>make jepsen-cluster</code> and cluster gate):</strong> single- and double-node kills
+(<code>kill</code>, <code>kill2</code>), full and asymmetric network partitions through a per-peer proxy, pauses,
+mid-commit crash points (<code>TSDB_CRASH_AT</code>), <code>crashfs</code> power loss, slow disks, clock jumps
+(<code>libclockjump.so</code>, via <code>jepsen-clockjump-selftest</code> and the cluster gate), extended downtime past
+WAL retention forcing snapshot installs (<code>longdown</code>), wiped-replica rebuilds, continuous
+<code>volume transfer</code> and <code>volume move</code> churn, young/parity/cold bit-rot with background scrub and
+repair (<code>rotyoung</code>, <code>rotparity</code>, <code>rotcold</code>, <code>rotthenm</code>), erasure-coded
+geometries (<code>4+2</code>, <code>8+2</code>, <code>8+4</code>, <code>16+4</code> on up to 22 nodes), online
+replication-to-EC and EC-to-replication conversions, mixed NVMe+HDD multi-disk failures, rolling upgrades, online
+backups, and acknowledged user, password, and grant changes holding on every reachable member.</li>
+<li><strong>Strict exit judging:</strong> in <code>make jepsen</code>, every run exits <code>0</code> (valid),
+<code>1</code> (violation — a lost, resurrected, or wrong row, or a server crash/hang, never retried), <code>2</code>
+(harness error), or <code>3</code> (inconclusive — a liveness or coverage floor was missed, such as too few operations
+or too slow a nemesis; tier runs in which too little settled also exit <code>1</code>); final data and history
+invariants are judged before liveness, so a real bug is never masked as inconclusive. <code>make jepsen-cluster</code> exits <code>1</code> outright on both violations and missed coverage
+floors (reserving exit <code>3</code> for its backup liveness bound).</li>
+</ul>
+
+<h2 id="crash">Kernel block-layer and KVM power cuts</h2>
+<p>Userspace <code>LD_PRELOAD</code> shims cannot catch every filesystem or kernel-caching subtlety.
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/tree/main/tests/crash"><code>tests/crash/</code></a>
+tests real Linux <code>ext4</code> and <code>XFS</code> filesystems on both <code>io_uring</code> and
+<code>epoll</code>:</p>
+<ul>
+<li><strong><code>dm-log-writes</code> replay (<code>make test-crash-block</code>):</strong> records every kernel
+block write, <code>FLUSH</code>, <code>FUA</code>, and <code>DISCARD</code> while <code>tsdbd</code> runs WAL inserts,
+multi-partition direct-part writes, and delete/replace mutations, then sends <code>SIGKILL</code> before unmount so
+unmount flushes are excluded. <code>build/log-writes-replay</code> replays selected barriers strictly and with volatile
+write-cache subset reordering plus 512-byte sector tearing, mounts each image through the real kernel journal, runs
+<code>fsck.ext4 -fn</code> / <code>xfs_repair -n</code>, and verifies zero lost acknowledged writes, atomic batches,
+mutations, and <code>QUERY_LATEST</code> answers.</li>
+<li><strong><code>dm-flakey</code> live block faults:</strong> injects kernel-level <code>EIO</code>
+(<code>error_writes</code>) and silently dropped writes (<code>drop_writes</code>), heals the device, replays the
+journal, restarts <code>tsdbd</code>, and verifies durability.</li>
+<li><strong>QEMU/KVM hard power cuts (<code>make test-crash-vm</code>):</strong> boots minimal Linux guest VMs with
+<code>virtio-blk</code> disks and hard-kills QEMU (<code>SIGKILL</code>) mid-write — dropping guest kernel, page cache,
+journal buffers, and <code>tsdbd</code> at once — across both single-VM cycles (optionally backed by host
+<code>dm-log-writes</code> rollback) and a <strong>3-VM Raft + 3-replica cluster</strong> covering rolling single-VM
+power cuts and a simultaneous all-3-VMs blackout.</li>
+<li><strong>Negative control (<code>libnofsync.so</code>):</strong> turns <code>fsync</code>,
+<code>fdatasync</code>, and <code>syncfs</code> into no-ops to prove real durability loss is caught. This runs
+automatically in <code>make test-crash-block</code>, and in <code>make test-crash-vm</code> when run as root with
+<code>--host-dm-log-writes</code>.</li>
+</ul>
+
+<h2 id="mutation">Mutation testing and harness self-tests</h2>
+<p>A test suite that passes does not prove it would fail if the code broke. tsdb treats mutation testing as a first-class
+gate:</p>
+<ul>
+<li><strong>Over 70 <code>*-mutants</code> suites:</strong> orchestrated in parallel by <code>tools/mutants.sh</code>,
+covering replication, moves, healing, leases, placement, outage timers, balancing, erasure coding, chunk scrub, tier
+settling, re-encoding, salvage, backups, restores, lossy quantization, auth, rolling upgrades, and end-to-end
+integration. Each mutant plants one specific bug (often a bug that once existed in the codebase); the suite passes only
+if every mutant fails, and many suites pin each mutant to the exact failure check it must trigger.</li>
+<li><strong>Fault-injection self-tests:</strong> <code>make jepsen-selftest</code> and
+<code>make jepsen-cluster-selftest</code> plant data loss, stale latest reads, stale replica reads, server crashes,
+hangs, dropped snapshots, skipped scrub cells, and premature replica drops into <code>tsdbd</code> to verify that the
+Jepsen checkers actually reject them; <code>make integration-mutants</code> does the same for the end-to-end
+integration suite, while <code>make integration-selftest</code> checks the integration harness itself.</li>
+</ul>
+
+<h2 id="fuzz">Fuzzing and sanitizers</h2>
+<ul>
+<li><strong>26 fuzz harnesses (<code>make fuzz</code>, <code>make fuzz-frames</code>):</strong> built under
+AddressSanitizer and UndefinedBehaviorSanitizer in <code>tests/fuzz/</code> (using the project's GCC
+<code>trace-pc</code> driver by default, or libFuzzer with <code>FUZZ_CC=clang</code>), covering on-disk codecs
+(including exact-size output buffers in <code>codecx</code>), parts, manifests, WAL, dictionaries, volumes, timezones,
+export/import streams, users, classes, WAL markers, chunk files, EC objects and <code>.ec</code> parts, metadata
+snapshots, lossy quantizers, bucketed queries, replication frames, <code>REPL</code> state files, and live server wire
+frames. Every crash input is saved in <code>tests/fuzz/corpus/</code> or <code>tests/fuzz/frames/</code> and replayed
+on every <code>make test</code>.</li>
+<li><strong>Multi-ISA verification:</strong> SIMD codecs compile different code paths per x86-64 level, so fuzzers,
+ASan runs, and release tarballs are tested at <code>x86-64-v2</code>, <code>x86-64-v3</code>, and <code>x86-64-v4</code>
+(AVX-512) via <code>TSDB_CPU=v2|v3|v4</code> and <code>make fuzz-v4-check</code>.</li>
+<li><strong>Sanitizers:</strong> the entire test suite runs under AddressSanitizer + UBSan (<code>make asan</code>) and
+ThreadSanitizer (<code>make tsan</code> / <code>make tsan-par</code>).</li>
+</ul>
+
+<h2 id="sim">Deterministic simulators and soak testing</h2>
+<ul>
+<li><strong>Replication core simulator (<code>tests/sim_repl.c</code>):</strong> drives the sans-IO replication core
+over more than 1,000,000 random seeds with message loss, duplication, reordering, crashes, and cuts, paired with its
+own planted mutants (<code>make sim-repl-mutants</code>).</li>
+<li><strong>Metadata Raft simulator (<code>make meta-soak</code>):</strong> runs 5,000 seeds of 30 virtual seconds each
+over the metadata Raft group and state machine.</li>
+<li><strong>Placement, outage, and balancer simulator (<code>make place-soak</code>):</strong> runs 10,000 seeds over
+the real <code>server/place.c</code>, <code>server/pout.c</code>, and <code>server/balance.c</code> code (plus MTTDL
+modeling and planted mutants via <code>make place-mutants</code>).</li>
+<li><strong>Cluster soak harness:</strong> exercises long-running multi-node clusters under continuous writes,
+retention, balancing, backups, and fault cycles (<code>tests/test_soakops.sh</code>,
+<code>tests/test_soak_harness.sh</code>).</li>
+</ul>
+
+<h2 id="suites">Unit, client, integration, RDMA, Pulsar, and release gates</h2>
+<ul>
+<li><strong>Over 140 C test binaries and over 300 cluster scenarios:</strong> <code>make test</code> runs unit,
+storage, wire, auth, and multi-node <code>test_cluster</code> scenarios across both <code>io_uring</code> and
+<code>epoll</code>, plus version/compatibility checks, SPDX licence checks, and HTML/code-block checks for this site
+(<code>tests/check_site.py</code>). Optional builds without erasure coding (<code>make NO_EC=1</code>) or without
+<code>io_uring</code> (<code>make NO_URING=1</code>) are supported.</li>
+<li><strong>Clients, SQL/MCP, and connectors:</strong> <code>make test-clients</code> and
+<code>make integration-tests</code> exercise the C, Rust, Python, and Java (pure Java and FFM native) clients (network
+and embedded) and the SQL server (<code>tsdb-sql</code>) against <code>tsdbd</code> with authentication both off and on,
+plus the MCP server (<code>tsdb-mcp</code>) end to end; <code>make test-pulsar-faults</code> tests the Apache Pulsar 5
+sink under <code>kill -9</code> of both <code>tsdbd</code> and the sink, multi-minute outages, and poison records.</li>
+<li><strong>Real-verbs RDMA:</strong> <code>make test-rdma</code> runs real InfiniBand/RoCE verbs peer-link and
+cluster tests (including <code>rnr_retry=0</code> and QP error recovery in release gates).</li>
+<li><strong>Enforced weekly and release gates:</strong> <code>tools/weekly-gate.sh</code>,
+<code>tools/cluster-gate.sh</code>, and <code>tools/release-gates.sh</code> run the full matrix (ASan, TSan, every
+<code>*-mutants</code> target, Jepsen, soaks, fuzzing, RDMA, and Pulsar; the root/KVM kernel crash suites
+(<code>test-crash-block</code> and <code>test-crash-vm</code>) are excluded from the weekly gate and run separately).
+<code>tests/test_gate_lists.sh</code> and <code>tests/data/gate-manifest.txt</code> fail <code>make test</code> if any
+new mutant target, selftest, soak, or nemesis is added without being wired into the gate or excluded with a stated
+reason.</li>
+</ul>
+
+<h2 id="run">Running the test suites locally</h2>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Running the test suites"># Unit, integration, server, cluster, and corpus-replay tests (io_uring and epoll)
+make test
+
+# Multi-language clients (C, Rust, Python, Java), SQL/MCP, end-to-end integration, RDMA, and Pulsar faults
+make test-clients integration-tests
+make test-rdma
+make test-pulsar-faults
+
+# Fault injection: single-node/tier Jepsen, cluster Jepsen, and their selftests
+make jepsen
+make jepsen-cluster
+make jepsen-selftest jepsen-cluster-selftest
+
+# Deterministic simulators and mutation testing
+make meta-soak place-soak
+make move-mutants place-mutants lossy-mutants
+
+# Kernel block-layer (dm-log-writes / dm-flakey) and KVM hard power-cut suites
+make crash-tools
+sudo make test-crash-block
+make test-crash-vm
+
+# On-disk format fuzzers and wire-frame fuzzer (build-fuzz/ and build-fuzz-frames/, under ASan + UBSan)
+make fuzz FUZZ_SECONDS=600
+make fuzz-frames FUZZ_SECONDS=600
+
+# Sanitizers: make asan rebuilds build/ with ASan + UBSan (run `make clean && make` before
+# returning to non-ASan targets); make tsan builds into its own build-tsan/ directory
+make asan
+make clean && make
+make tsan</code></pre>
+
+<nav class="pager" aria-label="Previous and next page"><a class="prev" href="benchmarks.html"><span>Previous</span>Benchmarks</a></nav></main>
+</div>
+<footer class="site"><div class="footer-in"><p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> tsdb</p><p>Open source: the server and the engine under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSE">GNU AGPL-3.0</a> (a commercial licence is available), the client libraries under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSES/Apache-2.0.txt">Apache License 2.0</a>; <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSING.md">which is which</a>. Copyright 2026 IntelliStream AS. The code, the issues and the releases are on <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb">GitHub</a>.</p><p>tsdb is made for a trusted network: client connections support SCRAM-SHA-256 logins and optional TLS 1.2/1.3 (Rust, Python, Java clients), while peer and metrics ports are plaintext. Read <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a> before exposing it.</p></div></footer>
+</body>
+</html>

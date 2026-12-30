@@ -1,0 +1,182 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Version selector dropdown in the top navigation bar and archived-version banner.
+ * Shared across the current site and all historical /v/<tag>/ snapshots. */
+
+.ver-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+}
+
+.ver-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 36px;
+    padding: 0 12px 0 13px;
+    border-radius: 10px;
+    color: var(--text, #e9ecff);
+    font: 650 0.88rem/1 var(--mono, ui-monospace, monospace);
+    border: 1px solid var(--line-2, rgba(150, 165, 255, 0.54));
+    background: var(--surface, #10162e);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 0.2s, box-shadow 0.2s, transform 0.12s;
+}
+
+.ver-btn:hover {
+    border-color: var(--cyan, #36e2ff);
+    box-shadow: 0 0 18px rgba(54, 226, 255, 0.22);
+}
+
+.ver-btn:active {
+    transform: translateY(1px);
+}
+
+.ver-btn[aria-expanded="true"] {
+    border-color: var(--cyan, #36e2ff);
+    background: var(--surface-2, #161e3d);
+}
+
+.ver-btn svg.ver-chev {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: transform 0.18s ease;
+}
+
+.ver-btn[aria-expanded="true"] svg.ver-chev {
+    transform: rotate(180deg);
+}
+
+.ver-menu {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 0;
+    min-width: 196px;
+    padding: 6px;
+    border-radius: 12px;
+    border: 1px solid var(--line-2, rgba(150, 165, 255, 0.54));
+    background: var(--bg-2, #0b1022);
+    box-shadow: var(--shadow, 0 10px 40px rgba(0, 0, 0, 0.55));
+    z-index: 60;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.ver-menu[hidden] {
+    display: none;
+}
+
+/* Override .topnav a pill button styles for menu items inside the dropdown */
+.topnav .ver-menu a.ver-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    height: auto;
+    min-height: 36px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text, #e9ecff);
+    font: 600 0.86rem/1.25 var(--mono, ui-monospace, monospace);
+    text-decoration: none;
+    box-shadow: none;
+}
+
+.topnav .ver-menu a.ver-item:hover,
+.topnav .ver-menu a.ver-item:focus-visible {
+    background: var(--surface-2, #161e3d);
+    border-color: var(--line, rgba(150, 165, 255, 0.16));
+    box-shadow: none;
+    filter: none;
+}
+
+.topnav .ver-menu a.ver-item[aria-checked="true"] {
+    background: var(--surface-3, #1d2750);
+    border-color: rgba(54, 226, 255, 0.45);
+    color: var(--cyan, #36e2ff);
+    box-shadow: none;
+}
+
+.ver-badge {
+    font: 650 0.7rem/1 var(--font, system-ui, sans-serif);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 3px 6px;
+    border-radius: 6px;
+    border: 1px solid rgba(54, 226, 255, 0.45);
+    color: var(--cyan, #36e2ff);
+    background: rgba(54, 226, 255, 0.1);
+}
+
+.ver-badge-dev {
+    border-color: rgba(255, 181, 71, 0.5);
+    color: var(--amber, #ffb547);
+    background: rgba(255, 181, 71, 0.12);
+}
+
+/* Notice banner shown when browsing an archived or development version */
+.ver-banner {
+    margin: 0 0 1.4em;
+    padding: 11px 15px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 181, 71, 0.45);
+    background: rgba(255, 181, 71, 0.09);
+    color: var(--text, #e9ecff);
+    font: 500 0.92rem/1.5 var(--font, system-ui, sans-serif);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+}
+
+.ver-banner-home {
+    max-width: 1248px;
+    margin: 14px auto 0;
+}
+
+.ver-banner strong {
+    font-family: var(--mono, ui-monospace, monospace);
+    color: var(--amber, #ffb547);
+}
+
+.ver-banner a {
+    color: var(--link, #7fdcff);
+    font-weight: 650;
+    text-decoration: underline;
+}
+
+@media (max-width: 760px) {
+    .ver-wrap {
+        flex-direction: column;
+        align-items: stretch;
+        width: 100%;
+    }
+
+    .ver-btn {
+        width: 100%;
+        height: 46px;
+        justify-content: space-between;
+        padding: 0 16px;
+        font-size: 0.96rem;
+        border-radius: 12px;
+    }
+
+    .ver-menu {
+        position: static;
+        margin-top: 6px;
+        width: 100%;
+        min-width: 0;
+        box-shadow: none;
+    }
+}
