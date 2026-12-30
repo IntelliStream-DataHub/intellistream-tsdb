@@ -18,7 +18,7 @@
                 "path": "",
                 "badge": "dev",
                 "pages": [
-                    "benchmarks.html", "cli.html", "clients.html", "cluster.html",
+                    "benchmarks.html", "cdc.html", "cli.html", "clients.html", "cluster.html",
                     "compression.html", "concepts.html", "index.html", "install.html",
                     "mcp.html", "monitoring.html", "operations.html", "quickstart.html",
                     "server.html", "sql.html", "testing.html", "users.html"

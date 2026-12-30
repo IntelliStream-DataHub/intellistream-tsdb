@@ -961,3 +961,397 @@ make asan
 make clean && make
 make tsan
 ```
+
+## CDC enable and durable slots
+
+```sh
+# 1. Stop tsdbd, turn on the change feed with retention/byte/free-space caps, and inspect
+tsdb /data/sensors feed enable --retention 24h --max-bytes 64G --min-free-pct 10
+tsdb /data/sensors feed info
+
+# 2a. Least-privilege reader (subscribes and advances slots pre-created by an operator)
+tsdb /data/sensors user add cdc-reader --password-file /etc/tsdb/cdc-reader.pw
+tsdb /data/sensors user grant cdc-reader read prefix:plant1/
+tsdb /data/sensors feed slot add plant1/cdc --owner cdc-reader --max-age 24h --max-bytes 32G
+
+# 2b. Optional tenant admin for consumers that create or reset slots under prefix plant1/
+#     (such as TsdbSource with createSlot=true / onGone=resync or self-managed bridges)
+tsdb /data/sensors user add plant1/cdc-admin --password-file /etc/tsdb/cdc-admin.pw
+tsdb /data/sensors user grant plant1/cdc-admin admin prefix:plant1/
+
+tsdb /data/sensors feed slot list
+
+# 3. Start tsdbd (feed streams and slot advances run over Protocol 19)
+tsdbd --dir /data/sensors --port 7070
+```
+
+## CDC durable slot streaming
+
+```python
+# Python (intellistream-tsdb-client): stream pre-created slot "plant1/cdc" and advance on a second connection
+import tsdb_client
+
+# Use a second connection to advance the slot while the stream connection blocks in feed()
+# (Creating/resetting slots online via ack.feed_slot_create() requires a superuser or prefix admin.)
+with (
+    tsdb_client.Client("127.0.0.1", port=7070, user="cdc-reader", password_file="/etc/tsdb/cdc-reader.pw") as stream,
+    tsdb_client.Client("127.0.0.1", port=7070, user="cdc-reader", password_file="/etc/tsdb/cdc-reader.pw") as ack,
+):
+    def on_event(ev):
+        if ev.kind == "rows":
+            unique_ts = bool(ev.series_flags & tsdb_client.SERIES_UNIQUE_TS)
+            print(ev.name, len(ev.ts), "rows", f"unique_ts={unique_ts}")
+            # ... write to downstream system here ...
+        elif ev.kind == "delete":
+            print(ev.name, "delete", ev.start, ev.end)
+        elif ev.kind == "end":
+            print("volume", ev.cursor.volume, "ended:", ev.status)
+            return True
+        ack.feed_advance("plant1/cdc", [ev.cursor])
+        return True
+
+    stream.feed(on_event, select=["prefix:plant1/"], slot="plant1/cdc")
+```
+
+```rust
+// Rust (intellistream-tsdb-client): stream pre-created slot "plant1/cdc" and advance on a second connection
+use std::ops::ControlFlow;
+use tsdb_client::{Client, ConnectOptions, FeedChange, FeedOpts, Selector};
+
+let opts = ConnectOptions::new()
+    .user("cdc-reader")
+    .password_file("/etc/tsdb/cdc-reader.pw");
+let mut stream = Client::connect_opts("127.0.0.1:7070", &opts)?;
+let mut ack = Client::connect_opts("127.0.0.1:7070", &opts)?;
+
+// Creating/resetting slots online via ack.feed_slot_create(&spec, FEED_SLOT_ALL_VOLUMES)
+// requires a superuser or an admin on the slot's prefix (e.g. admin prefix:plant1/).
+let sel = [Selector::Prefix("plant1/".into())];
+let fopts = FeedOpts { selectors: Some(&sel), ..Default::default() };
+let mut adv_err = Ok(());
+stream.feed_slot("plant1/cdc", &fopts, |ev| {
+    match ev.change {
+        FeedChange::Rows { ts, values, .. } => {
+            println!("{} {} rows (type={:?})", ev.name, ts.len(), values.value_type());
+        }
+        FeedChange::Delete { start, end, .. } => println!("{} delete [{start}, {end})", ev.name),
+        FeedChange::End(status) => {
+            eprintln!("volume {} ended: {status:?}", ev.cursor.volume);
+            return ControlFlow::Continue(());
+        }
+        _ => {}
+    }
+    if let Err(e) = ack.feed_advance("plant1/cdc", &[ev.cursor], 0) {
+        adv_err = Err(e);
+        return ControlFlow::Break(());
+    }
+    ControlFlow::Continue(())
+})?;
+adv_err?;
+```
+
+```java
+// Java (tsdb-client): stream pre-created slot "plant1/cdc" and advance after downstream commit
+ConnectOptions login = ConnectOptions.defaults()
+        .user("cdc-reader")
+        .passwordFile(Path.of("/etc/tsdb/cdc-reader.pw"));
+try (TsdbClient stream = TsdbClient.connect("127.0.0.1", 7070, login);
+     TsdbClient ack = TsdbClient.connect("127.0.0.1", 7070, login)) {
+    // Creating/resetting slots online via ack.feedSlotCreate(...) requires a superuser or prefix admin.
+    FeedOptions fopts = FeedOptions.defaults().select(Selector.prefix("plant1/"));
+    stream.feedSlot("plant1/cdc", fopts, ev -> {
+        if (ev.kind() == FeedEvent.Kind.ROWS) {
+            System.out.printf("%s %d rows (unique=%b)%n",
+                    ev.name(), ev.timestamps().length, ev.uniqueTimestamps());
+        } else if (ev.kind() == FeedEvent.Kind.DELETE) {
+            System.out.printf("%s delete [%d, %d)%n", ev.name(), ev.start(), ev.end());
+        } else if (ev.kind() == FeedEvent.Kind.END) {
+            return true;
+        }
+        ack.feedAdvance("plant1/cdc", List.of(ev.cursor()), 0);
+        return true;
+    });
+}
+```
+
+```c
+/* C (libtsdbclient): stream pre-created slot "plant1/cdc" on `stream` and advance on `ack` */
+typedef struct { tsdbc *ack; const char *slot; } cdc_ctx;
+
+static int on_event(void *arg, const tsdb_feed_event *ev) {
+    cdc_ctx *ctx = arg;
+    if (ev->kind == TSDB_FEED_ROWS)
+        printf("%s %zu rows\n", ev->name, ev->n);
+    else if (ev->kind == TSDB_FEED_DELETE)
+        printf("%s delete [%" PRId64 ", %" PRId64 ")\n", ev->name, ev->start, ev->end);
+    else if (ev->kind == TSDB_FEED_END)
+        return 0;
+    tsdb_feed_cursor cur = {ev->feed_id, ev->event, ev->check, ev->volume};
+    if (tsdbc_feed_advance(ctx->ack, ctx->slot, &cur, 1, 0) != 0)
+        return 1; /* stop on advance error */
+    return 0; /* non-zero stops the feed */
+}
+
+/* Creating/resetting slots online via tsdbc_feed_slot_create(...) requires a superuser or prefix admin. */
+tsdb_feed_selector sel = {TSDB_FEED_SEL_PREFIX, "plant1/"};
+tsdb_feed_opts fopts = {.selectors = &sel, .nselectors = 1};
+cdc_ctx ctx = {.ack = ack, .slot = "plant1/cdc"};
+tsdbc_feed_slot(stream, "plant1/cdc", &fopts, on_event, &ctx);
+```
+
+## CDC with Apache Pulsar (TsdbSource and mirror TsdbSink)
+
+```sh
+# 1. Build the Pulsar connector NAR (registers both TsdbSource and TsdbSink)
+(cd client/java && mvn -q install -DskipTests)
+(cd connectors/pulsar && mvn -q package)   # target/tsdb-pulsar-sink-1.0.0.nar
+
+# 2. Create scalable Pulsar 5 topics for the change stream and mirror DLQ
+bin/pulsar-admin scalable-topics create -s 4 public/default/tsdb-changes
+bin/pulsar-admin scalable-topics create public/default/tsdb-mirror-dlq
+
+# 3. Stream changes out of primary tsdbd A into Pulsar (Avro Event.avsc + durable slot)
+#    plant1/cdc-admin holds `admin prefix:plant1/` so createSlot=true and onGone=resync are authorized
+bin/pulsar-admin sources create --archive connectors/pulsar/target/tsdb-pulsar-sink-1.0.0.nar \
+    --tenant public --namespace default --name tsdb-cdc-src \
+    --destination-topic-name topic://public/default/tsdb-changes \
+    --source-config '{
+      "hosts": "tsdb-a1:7070,tsdb-a2:7070,tsdb-a3:7070",
+      "user": "plant1/cdc-admin",
+      "passwordFile": "/etc/pulsar/cdc-admin.pw",
+      "topic": "topic://public/default/tsdb-changes",
+      "slot": "plant1/pulsar-mirror",
+      "createSlot": true,
+      "replicaOk": true,
+      "seriesPrefixes": ["plant1/"],
+      "format": "avro",
+      "onGone": "resync"
+    }'
+
+# 4. Mirror into standby tsdbd B (applies rows, deletes, atomic replaces, and retention)
+bin/pulsar-admin sinks create --archive connectors/pulsar/target/tsdb-pulsar-sink-1.0.0.nar \
+    --tenant public --namespace default --name tsdb-cdc-mirror \
+    --inputs topic://public/default/tsdb-changes --subs-name tsdb-mirror --retain-key-ordering \
+    --sink-config '{
+      "hosts": "tsdb-b1:7070,tsdb-b2:7070,tsdb-b3:7070",
+      "connections": 4,
+      "user": "mirror-writer",
+      "passwordFile": "/etc/pulsar/mirror-writer.pw",
+      "deadLetterTopic": "topic://public/default/tsdb-mirror-dlq"
+    }'
+```
+
+## Debezium into tsdb via Apache Pulsar
+
+```toml
+# Debezium Server (conf/application.properties): capture PostgreSQL public.sensor_readings
+# and publish unwrapped JSON records keyed by tag_name into Apache Pulsar for TsdbSink
+debezium.sink.type = pulsar
+debezium.sink.pulsar.client.serviceUrl = pulsar://127.0.0.1:6650
+
+debezium.source.connector.class = io.debezium.connector.postgresql.PostgresConnector
+debezium.source.plugin.name = pgoutput
+debezium.source.topic.prefix = historian
+debezium.source.database.hostname = 192.0.2.20
+debezium.source.database.port = 5432
+debezium.source.database.user = debezium
+debezium.source.database.password = ${PG_DEBEZIUM_PASSWORD}
+debezium.source.database.dbname = scada
+debezium.source.table.include.list = public.sensor_readings
+debezium.source.offset.storage.file.filename = /var/lib/debezium/offsets.dat
+
+# 1. Unwrap Debezium envelopes into flat rows (tag_name, recorded_at_ms, reading_value, value_type)
+# 2. Re-key composite PKs like (tag_name, recorded_at_ms) to tag_name so Pulsar key-ordered delivery
+#    keeps every update of one series in order across TsdbSink connections
+debezium.transforms = unwrap,keyFromTag,extractKey
+debezium.transforms.unwrap.type = io.debezium.transforms.ExtractNewRecordState
+debezium.transforms.unwrap.drop.tombstones = true
+debezium.transforms.unwrap.delete.handling.mode = drop
+debezium.transforms.keyFromTag.type = org.apache.kafka.connect.transforms.ValueToKey
+debezium.transforms.keyFromTag.fields = tag_name
+debezium.transforms.extractKey.type = org.apache.kafka.connect.transforms.ExtractField$Key
+debezium.transforms.extractKey.field = tag_name
+
+debezium.format.key = json
+debezium.format.key.schemas.enable = false
+debezium.format.value = json
+debezium.format.value.schemas.enable = false
+```
+
+```sh
+# Point TsdbSink at Debezium's Pulsar topic and map the PostgreSQL column names directly
+bin/pulsar-admin sinks create --archive connectors/pulsar/target/tsdb-pulsar-sink-1.0.0.nar \
+    --tenant public --namespace default --name debezium-pg-to-tsdb \
+    --inputs persistent://public/default/historian.public.sensor_readings \
+    --subs-name tsdb-pg-cdc --retain-key-ordering \
+    --sink-config '{
+      "hosts": "192.0.2.11:7070,192.0.2.12:7070,192.0.2.13:7070",
+      "connections": 4,
+      "user": "pg-ingest",
+      "passwordFile": "/etc/pulsar/pg-ingest.pw",
+      "seriesField": "tag_name",
+      "timestampField": "recorded_at_ms",
+      "valueField": "reading_value",
+      "typeField": "value_type",
+      "defaultType": "float64",
+      "deadLetterTopic": "persistent://public/default/historian-dlq"
+    }'
+```
+
+## tsdb Change Feed to Kafka in Debezium envelope format
+
+```python
+# Python: bridge a durable tsdb Change Feed slot into Apache Kafka using Debezium-shaped envelopes
+import json
+import math
+from confluent_kafka import Producer
+import tsdb_client
+
+producer = Producer({"bootstrap.servers": "192.0.2.30:9092", "enable.idempotence": True})
+topic = "tsdb.plant1.readings"
+slot_name = "plant1/kafka-bridge"  # plant1/cdc-admin holds `admin prefix:plant1/`
+
+with (
+    tsdb_client.Client("127.0.0.1", port=7070, user="plant1/cdc-admin", password_file="/etc/tsdb/cdc-admin.pw") as stream,
+    tsdb_client.Client("127.0.0.1", port=7070, user="plant1/cdc-admin", password_file="/etc/tsdb/cdc-admin.pw") as ack,
+):
+    # Idempotent when slot already exists with matching spec
+    ack.feed_slot_create(slot_name, max_age_s=86_400, max_bytes=32 << 30)
+
+    def on_event(ev):
+        if ev.kind == "end":
+            return True
+        src = {
+            "connector": "tsdb",
+            "volume": ev.cursor.volume,
+            "feed_id": ev.cursor.feed_id,
+            "event": ev.cursor.event,
+            "ts_ms": ev.commit_ms,
+        }
+        if ev.kind == "rows":
+            # Note: state series emit integer dictionary codes (resolve labels via ack.state_name if needed)
+            for t, v in zip(ev.ts, ev.values):
+                if isinstance(v, float) and not math.isfinite(v):
+                    v = None
+                env = {
+                    "payload": {
+                        "before": None,
+                        "after": {"series": ev.name, "ts": int(t), "value": v},
+                        "source": src,
+                        "op": "c",
+                        "ts_ms": ev.commit_ms,
+                    }
+                }
+                payload = json.dumps(env, allow_nan=False).encode("utf-8")
+                producer.produce(topic, key=ev.name.encode("utf-8"), value=payload)
+        elif ev.kind == "delete":
+            env = {
+                "payload": {
+                    "before": {"series": ev.name, "start": ev.start, "end": ev.end},
+                    "after": None,
+                    "source": src,
+                    "op": "d",
+                    "ts_ms": ev.commit_ms,
+                }
+            }
+            payload = json.dumps(env, allow_nan=False).encode("utf-8")
+            producer.produce(topic, key=ev.name.encode("utf-8"), value=payload)
+
+        # Flush Kafka acks before advancing the durable tsdb slot (at-least-once, zero loss)
+        producer.flush()
+        ack.feed_advance(slot_name, [ev.cursor])
+        return True
+
+    stream.feed(on_event, select=["prefix:plant1/"], slot=slot_name, numpy=False)
+```
+
+```java
+// Java: publish durable tsdb Change Feed events to Kafka as Debezium-shaped JSON envelopes
+String slotName = "plant1/kafka-bridge"; // plant1/cdc-admin holds `admin prefix:plant1/`
+ConnectOptions login = ConnectOptions.defaults()
+        .user("plant1/cdc-admin")
+        .passwordFile(Path.of("/etc/tsdb/cdc-admin.pw"));
+try (TsdbClient stream = TsdbClient.connect("127.0.0.1", 7070, login);
+     TsdbClient ack = TsdbClient.connect("127.0.0.1", 7070, login);
+     KafkaProducer<String, String> producer = new KafkaProducer<>(kafkaProps)) {
+
+    // Idempotent when slot already exists with matching spec
+    ack.feedSlotCreate(new FeedSlotSpec(slotName, null, null, 86_400L, 32L << 30),
+            FeedSlotSpec.ALL_VOLUMES);
+
+    FeedOptions opts = FeedOptions.defaults().select(Selector.prefix("plant1/"));
+    stream.feedSlot(slotName, opts, ev -> {
+        if (ev.kind() == FeedEvent.Kind.END) {
+            return true;
+        }
+        String qSeries = jsonString(ev.name()); // escapes quotes, backslashes, and control chars
+        String src = String.format(
+                "{\"connector\":\"tsdb\",\"volume\":%d,\"feed_id\":%d,\"event\":%d,\"ts_ms\":%d}",
+                ev.cursor().volume(), ev.cursor().feedId(), ev.cursor().event(), ev.commitMs());
+        if (ev.kind() == FeedEvent.Kind.ROWS) {
+            long[] ts = ev.timestamps();
+            Column col = ev.values();
+            for (int i = 0; i < ts.length; i++) {
+                String val = jsonValue(col, i); // handles all ValueTypes and maps non-finite floats to null
+                String json = String.format(
+                        "{\"payload\":{\"before\":null,\"after\":{\"series\":%s,\"ts\":%d,\"value\":%s},"
+                        + "\"source\":%s,\"op\":\"c\",\"ts_ms\":%d}}",
+                        qSeries, ts[i], val, src, ev.commitMs());
+                producer.send(new ProducerRecord<>("tsdb.plant1.readings", ev.name(), json));
+            }
+        } else if (ev.kind() == FeedEvent.Kind.DELETE) {
+            String json = String.format(
+                    "{\"payload\":{\"before\":{\"series\":%s,\"start\":%d,\"end\":%d},"
+                    + "\"after\":null,\"source\":%s,\"op\":\"d\",\"ts_ms\":%d}}",
+                    qSeries, ev.start(), ev.end(), src, ev.commitMs());
+            producer.send(new ProducerRecord<>("tsdb.plant1.readings", ev.name(), json));
+        }
+        // Flush broker acks before advancing the durable tsdb slot
+        producer.flush();
+        ack.feedAdvance(slotName, List.of(ev.cursor()), 0);
+        return true;
+    });
+}
+
+// Helper for typed Column -> JSON literal (state series emit integer dictionary codes)
+static String jsonValue(Column col, int i) {
+    if (col.isNull(i)) return "null";
+    return switch (col.type()) {
+        case FLOAT32, FLOAT64 -> {
+            double d = col.getDouble(i);
+            yield Double.isFinite(d) ? Double.toString(d) : "null";
+        }
+        case INT64 -> Long.toString(col.longs()[i]);
+        case COUNTER -> Long.toString(col.counters()[i]);
+        case BOOL -> Boolean.toString(col.bools()[i]);
+        case STATE -> Integer.toString(col.states()[i]);
+    };
+}
+
+static String jsonString(String s) {
+    StringBuilder sb = new StringBuilder(s.length() + 2).append('"');
+    for (int i = 0; i < s.length(); i++) {
+        char ch = s.charAt(i);
+        if (ch == '"' || ch == '\\') sb.append('\\').append(ch);
+        else if (ch < 0x20) sb.append(String.format("\\u%04x", (int) ch));
+        else sb.append(ch);
+    }
+    return sb.append('"').toString();
+}
+```
+
+## CDC recovery and resync
+
+```sh
+# After restoring a database backup from disk, mint a fresh feed_id before starting tsdbd
+# so downstream consumers receive FEED_RESET instead of reading mismatched event numbers
+tsdb /data/sensors feed new-id
+
+# Reset a fallen-behind slot into RESYNCING state after FEED_GONE / cap invalidation
+tsdb /data/sensors feed slot reset plant1/cdc
+
+# Monitor per-volume feed lag, retained WAL bytes, and slot states via CLI and Prometheus
+tsdb /data/sensors feed info
+tsdb /data/sensors feed slot list
+curl -s http://127.0.0.1:9170/metrics | grep '^tsdb_feed_'
+```

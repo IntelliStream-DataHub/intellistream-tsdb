@@ -1,9 +1,11 @@
 # The change feed
 
 The change feed lets a program follow every write of a database as it happens: to keep a copy somewhere else, to react
-to new readings, or to forward them to another system. It works with a single server and with an embedded database. It
-does not work on cluster volumes, read-only handles or NFS followers yet, and named server-side positions ("slots") and a
-Pulsar source are designed ([design-cdc.md](design-cdc.md)) but not built.
+to new readings, or to forward them to another system. In tsdb 1.0 it works on embedded databases, standalone `tsdbd`,
+read-only NFS followers (via durable `FEEDPOS` markers), and replicated or erasure-coded cluster volumes (including
+optional `replica_ok` reads), with named server-side durable slots (`FEED_SLOT_CREATE` / `FEED_ADVANCE`, Protocol 19)
+and the Apache Pulsar `TsdbSource` + mirror `TsdbSink` connector ([connectors/pulsar/README.md](../connectors/pulsar/README.md);
+full design in [design-cdc.md](design-cdc.md)).
 
 ## Turn it on
 
