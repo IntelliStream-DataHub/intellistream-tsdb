@@ -850,11 +850,16 @@ int shvol_diverged(uint32_t v)
 
 void shvol_ack_divergence(uint32_t v)
 {
+    int cleared = 0;
     pthread_mutex_lock(&S.mu);
     struct shvol_slot *s = shv_find_locked(v);
-    if (s)
+    if (s) {
         s->diverged = false;
+        cleared = 1;
+    }
     pthread_mutex_unlock(&S.mu);
+    if (cleared)
+        cluster_beat_now();
 }
 
 int shvol_read_barrier(uint32_t v)

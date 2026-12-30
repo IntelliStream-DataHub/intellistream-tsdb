@@ -1514,6 +1514,9 @@ static struct {
     int pend_settings;       /* set around propose() by admin_settings_set (struct pend owns it after) */
     struct uwait *uwait;     /* applied user ops waiting for the members (users_duty) */
     size_t nuwait, capuwait;
+    uint32_t *div_acked;     /* shared volumes acked in the current leader term's META_DOM_ROLLED_BACK episode */
+    size_t ndiv_acked, div_acked_cap;
+    uint64_t div_acked_term;
     uint64_t users_floor;    /* a Raft leader's commit index heard in this run (cluster_users_caught_up); 0: none */
     uint64_t uw_n, uw_max;   /* the users' count and highest version last pushed to the users watch */
     uint64_t uw_at;          /* the applied index whose users the watch has taken (the barrier waits for it) */
@@ -5324,6 +5327,7 @@ static void ret_cands_after_apply(const struct meta_state *sm, const struct ret_
 /* the state was replaced (a RESTORE, a snapshot from the watch stream): everyone watching starts from it */
 static void state_replaced(void)
 {
+    C.ndiv_acked = 0;
 #ifdef TSDB_TEST_BUMP
     (void)test_bump_rules_mask();
 #endif
@@ -5349,6 +5353,8 @@ static void apply_entry(struct meta_state *m, int own, uint64_t index, uint64_t 
     const uint64_t ret_op_mask = (1ull << META_OP_STRIPE_SET) | (1ull << META_OP_REPLICA_ADD);
     int may_add_ret = own && type == RAFT_ENTRY_NORMAL && m->initialised &&
                       meta_entry_has_op_mask(data, len, ret_op_mask);
+    int has_dom_op = own && type == RAFT_ENTRY_NORMAL && C.ndiv_acked > 0 &&
+                     meta_entry_has_op_mask(data, len, 1ull << META_OP_DOMAIN_STATE);
     if (may_add_ret) {
         pre_nm = m->nmembers;
         pre_nv = m->nvolumes;
@@ -5403,8 +5409,11 @@ static void apply_entry(struct meta_state *m, int own, uint64_t index, uint64_t 
             for (size_t i = 1; i < sizeof rcs / sizeof rcs[0]; i++)
                 if (rcs[i] != META_OK)
                     say("entry %" PRIu64 " secondary op %zu refused: %s", index, i, meta_strerror(rcs[i]));
-        if (own)
+        if (own) {
             restore_on_applied(m, prev_restore_active);
+            if (has_dom_op)
+                C.ndiv_acked = 0;
+        }
     } else {
         meta_apply_other(m, index, term, type == RAFT_ENTRY_CONFIG ? data : NULL,
                          type == RAFT_ENTRY_CONFIG ? len : 0);
@@ -5865,6 +5874,10 @@ static void pump(void)
             break;
         case RAFT_ACT_STATE: {
             uint64_t now = iso_now_ns();
+            if (a.u.state.role != C.role || a.u.state.term != C.div_acked_term) {
+                C.ndiv_acked = 0;
+                C.div_acked_term = a.u.state.term;
+            }
             if (a.u.state.role == RAFT_LEADER && C.role != RAFT_LEADER) {
                 loop_check(now, now); /* a stop before the election is no part of the leadership (leader_settled) */
                 C.leader_since = now;
@@ -6471,6 +6484,7 @@ static void core_stop(struct meta_state *next)
         free(C.pend[i].text);
     }
     C.npend = 0;
+    C.ndiv_acked = 0;
     close_watches();
     ring_reset();
 }
@@ -8061,6 +8075,29 @@ static void admin_volume_relocate(struct conn *c, uint32_t reqid, struct rd *r)
 
 static void vmsg_send(const struct cluster_vmsg *m, uint32_t to);
 
+static int div_acked_has(uint32_t vol)
+{
+    for (size_t i = 0; i < C.ndiv_acked; i++)
+        if (C.div_acked[i] == vol)
+            return 1;
+    return 0;
+}
+
+static void div_acked_add(uint32_t vol)
+{
+    if (div_acked_has(vol))
+        return;
+    if (C.ndiv_acked == C.div_acked_cap) {
+        size_t ncap = C.div_acked_cap ? C.div_acked_cap * 2 : 16;
+        uint32_t *p = realloc(C.div_acked, ncap * sizeof *p);
+        if (!p)
+            oom();
+        C.div_acked = p;
+        C.div_acked_cap = ncap;
+    }
+    C.div_acked[C.ndiv_acked++] = vol;
+}
+
 static void admin_volume_ack_divergence(struct conn *c, uint32_t reqid, struct rd *r)
 {
     uint32_t vol = get32(r);
@@ -8086,15 +8123,26 @@ static void admin_volume_ack_divergence(struct conn *c, uint32_t reqid, struct r
     struct cluster_vmsg am = {.kind = CL_VMSG_SH_ACK_DIV, .volume = vol, .epoch = v->epoch};
     for (uint32_t k = 0; k < v->nrep; k++)
         vmsg_send(&am, v->rep[k].node);
-    /* Reset domain metadata from ROLLED_BACK -> NORMAL only if no other volume in that domain
-     * is still reporting LOCAL_FAULT; per-volume shvol_ack_divergence is what clears each volume's flag. */
+    /* Clear any cached LOCAL_FAULT for `vol` in heard right away so fast back-to-back acks on
+     * sibling volumes do not see a stale heartbeat before shvol's fresh heartbeat arrives. */
+    struct heard *vh = heard_get(v->leader);
+    if (vh) {
+        for (uint32_t j = 0; j < vh->nvols; j++) {
+            if (vh->vols[j].v.volume == vol && vh->vols[j].v.health == CL_HEALTH_LOCAL_FAULT)
+                vh->vols[j].v.health = CL_HEALTH_OK;
+        }
+    }
+    /* Reset domain metadata from ROLLED_BACK -> NORMAL only if no other un-acked volume in that
+     * domain is still reporting LOCAL_FAULT; C.div_acked is only populated while in ROLLED_BACK
+     * and cleared on applied META_OP_DOMAIN_STATE, Raft role/term change, snapshot restore, or stop. */
     const char *dkey = v->st.group[0] ? v->st.group : v->st.path;
     const struct meta_domain *md = meta_domain(&C.sm, dkey);
     if (md && md->state == META_DOM_ROLLED_BACK) {
+        div_acked_add(vol);
         int others_diverged = 0;
         for (uint32_t i = 0; i < C.sm.nvolumes; i++) {
             const struct meta_volume *ov = &C.sm.volumes[i];
-            if (ov->kind != META_VOL_SHARED || ov->number == vol)
+            if (ov->kind != META_VOL_SHARED || ov->number == vol || div_acked_has(ov->number))
                 continue;
             const char *okey = ov->st.group[0] ? ov->st.group : ov->st.path;
             if (strcmp(okey, dkey) != 0)
@@ -14842,6 +14890,9 @@ void cluster_stop(void)
         creport_heard_clear(&C.heard[i].ext);
     }
     free(C.heard);
+    free(C.div_acked);
+    C.div_acked = NULL;
+    C.ndiv_acked = C.div_acked_cap = 0;
     pthread_mutex_lock(&g_cm_mu);
     memset(&g_cm_snap, 0, sizeof g_cm_snap);
     g_cm_lease_until = 0;

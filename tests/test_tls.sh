@@ -864,9 +864,32 @@ for _ in $(seq 1 80); do
 done
 [ "${up_cnt:-0}" -ge 3 ] || { echo "FAIL: 3-node mTLS cluster did not reach 3 UP members:"; echo "$st"; cat "$dir/cl/log1"; exit 1; }
 
+# Retry helper for mutating cluster admin commands while Raft voter promotion/leadership settles (esp. under ASan/TSan).
+cl_admin() {
+    local i out rc
+    for i in $(seq 1 40); do
+        out=$("$@" 2>&1) && return 0
+        rc=$?
+        case "$out" in
+            *"not the Raft leader"*|*"outcome is unknown"*|*"leader changed"*|*"fewer live members take volumes"*|*"is not up"*)
+                sleep 0.2
+                continue
+                ;;
+            *"already exists"*|*"exists"*|*"leads it already"*)
+                # Previous attempt committed right before a leadership change / CLUSTER_ERR_RETRY.
+                [ "$i" -gt 1 ] && return 0
+                ;;
+        esac
+        printf '%s\n' "$out" >&2
+        return "$rc"
+    done
+    printf '%s\n' "$out" >&2
+    return 1
+}
+
 # Add superuser and 3-replica volume over peer mTLS.
-TSDB_PASSWORD=s3cret-pass "$B/tsdb" --config "$dir/cl/tsdb.properties" cluster user add "$n2_p" admin --superuser >/dev/null
-"$B/tsdb" --config "$dir/cl/tsdb.properties" cluster volume add "$n3_p" v1 --replicas 3 >/dev/null
+TSDB_PASSWORD=s3cret-pass cl_admin "$B/tsdb" --config "$dir/cl/tsdb.properties" cluster user add "$n2_p" admin --superuser
+cl_admin "$B/tsdb" --config "$dir/cl/tsdb.properties" cluster volume add "$n3_p" v1 --replicas 3
 
 # Wait for volume v1 to have a leader and full ISR of 1,2,3 (exercises peerlink log links over peer mTLS).
 isr_ok=0
@@ -882,8 +905,8 @@ done
 
 # Regression test: admin request > 1 KiB over peer mTLS (exercises buffered TLS plaintext past 2*HS_FRAME_MAX).
 long_pfx=$(python3 -c 'print("tenant_" + "a" * 1200 + ".")')
-TSDB_PASSWORD=reader-pass "$B/tsdb" --config "$dir/cl/tsdb.properties" cluster user add "$n2_p" bigreader >/dev/null
-"$B/tsdb" --config "$dir/cl/tsdb.properties" cluster user grant "$n3_p" bigreader "prefix:$long_pfx" read >/dev/null
+TSDB_PASSWORD=reader-pass cl_admin "$B/tsdb" --config "$dir/cl/tsdb.properties" cluster user add "$n2_p" bigreader
+cl_admin "$B/tsdb" --config "$dir/cl/tsdb.properties" cluster user grant "$n3_p" bigreader "prefix:$long_pfx" read
 "$B/tsdb" --config "$dir/cl/tsdb.properties" cluster user list "$n1_p" bigreader | grep -qF "prefix:${long_pfx}" || \
     { echo "FAIL: >1 KiB cluster admin grant over peer mTLS was not persisted"; exit 1; }
 
@@ -903,7 +926,7 @@ done
 cur_ldr=$("$B/tsdb" --config "$dir/cl/tsdb.properties" cluster status volume 1 "$n1_p" | awk '/leader/ {print $2; exit}')
 tgt_ldr=2
 [ "${cur_ldr:-1}" = "2" ] && tgt_ldr=3
-"$B/tsdb" --config "$dir/cl/tsdb.properties" cluster volume transfer "$n1_p" 1 "$tgt_ldr" >/dev/null
+cl_admin "$B/tsdb" --config "$dir/cl/tsdb.properties" cluster volume transfer "$n1_p" 1 "$tgt_ldr"
 new_ldr=""
 for _ in $(seq 1 60); do
     new_ldr=$("$B/tsdb" --config "$dir/cl/tsdb.properties" cluster status volume 1 "$n1_p" | awk '/leader/ {print $2; exit}')

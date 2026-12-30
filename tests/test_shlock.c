@@ -838,6 +838,7 @@ static void test_shared_cluster_e2e(void)
     }
     CHECK(saw_div);
     CHECK(run_cli(ack1, out, sizeof out) == 0);
+    int ack1_reset = (strstr(out, "domain nfs1 reset to normal") != NULL);
     bool acked1_ok = false;
     for (int tries = 0; tries < 40 && !acked1_ok; tries++) {
         if (query_count_on(nodes[1].cport, sid, &lv) == 4 && lv == 40.0)
@@ -849,6 +850,9 @@ static void test_shared_cluster_e2e(void)
     /* Volume 2 MUST remain unavailable (per-volume isolation)! */
     CHECK(query_count_on(nodes[1].cport, sid_s1, NULL) == TSDB_ERR_UNAVAILABLE);
     CHECK(run_cli(ack2, out, sizeof out) == 0);
+    int ack2_reset = (strstr(out, "domain nfs1 reset to normal") != NULL);
+    /* Domain nfs1 MUST have been reset back to normal by ack2 (or ack1 if vol 2 had not yet heartbeated fault). */
+    CHECK(ack1_reset || ack2_reset);
     bool acked2_ok = false;
     for (int tries = 0; tries < 40 && !acked2_ok; tries++) {
         if (query_count_on(nodes[1].cport, sid_s1, &lv) == 1 && lv == 77.0)
